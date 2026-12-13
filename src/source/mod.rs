@@ -467,7 +467,106 @@ pub(crate) async fn init_read_session(
     }
 }
 
+/// The read endpoint's GTID wait (PR G §3), in the flavor's own statement: the MySQL family asks
+/// `WAIT_FOR_EXECUTED_GTID_SET` with the operator's cap, MariaDB asks its own
+/// (`maria::gtid_wait`, whose answer the connector reads out of a set comparison rather than a
+/// return code), and Percona takes MySQL's through `percona.rs`. The engine's read loop asks *this*
+/// one question per batch (S4f: no per-product statement table outside the flavor modules); the
+/// meaning of the answer — visible, timed out, unreadable — stays with the caller, which owns the
+/// lag error. Service-gated because the read loop is the only caller and it is host code.
+///
+/// `ceil_s` is `LAZYVIEW_READ_MAX_LAG_MS` in whole seconds, asked of the server: one statement per
+/// read batch, never a client-side loop.
+#[cfg(feature = "service")]
+pub(crate) async fn gtid_wait(
+    conn: &mut mysql_async::Conn,
+    flavor: Flavor,
+    target: &str,
+    ceil_s: u64,
+) -> anyhow::Result<Option<Option<i64>>> {
+    match flavor {
+        Flavor::MySql => mysql::gtid_wait_timeout(conn, target, ceil_s).await,
+        Flavor::Percona => percona::gtid_wait(conn, target, ceil_s).await,
+        Flavor::MariaDb => maria::gtid_wait(conn, target, ceil_s).await,
+        // A PostgreSQL read endpoint has no GTID set to wait on: its fence is the fail-closed
+        // `pg_last_wal_replay_lsn() >= needed_lsn` on the read connection (read-endpoint plan PR G,
+        // ha plan §4), which no MySQL wait can stand in for — so the honest answer is the refusal,
+        // never an `Ok` that lets the batch read stale.
+        Flavor::Postgres => Err(anyhow::anyhow!(
+            "PostgreSQL read endpoints are not supported yet (read-endpoint plan PR G): the fence \
+             for this flavor is pg_last_wal_replay_lsn() >= needed_lsn, never a MySQL GTID wait"
+        )),
+    }
+}
+
 impl Flavor {
+    /// The statement that answers *which server wrote this binlog*: a saved position means something
+    /// only on the server that wrote it, so the engine asks one question and the flavor states the
+    /// variable that holds the answer on its servers (`mysql::IDENTITY_SQL` names the uuid every
+    /// event of the MySQL family's binlog carries, `maria::IDENTITY_SQL` the `server_id` with the
+    /// GTID domain a MariaDB server numbers its events in — two MariaDB servers sharing a uuid are
+    /// still different writers, which is why the statement is the flavor's and not the engine's).
+    ///
+    /// PostgreSQL has no such session variable: its identity is the cluster identity of the slot
+    /// row's server (`pg_control_system`'s `system_identifier` with the database name, ha plan
+    /// §3.2), carried on the cursor and compared by `pgsrc::resume::verdict`. Asking it for
+    /// `@@server_uuid` would be the MySQL-shaped lie the explicit arm refuses; nothing reaches this
+    /// arm anyway (the config refuses a `postgres://` source and [`Reader::arm_of`] refuses the
+    /// family until the S-series wires it).
+    ///
+    /// [`Reader::arm_of`]: Reader::arm_of
+    pub fn identity_sql(self) -> anyhow::Result<&'static str> {
+        match self {
+            Flavor::MySql => Ok(mysql::IDENTITY_SQL),
+            Flavor::Percona => Ok(percona::IDENTITY_SQL),
+            Flavor::MariaDb => Ok(maria::IDENTITY_SQL),
+            Flavor::Postgres => Err(anyhow::anyhow!(
+                "PostgreSQL sources are not supported yet: this family's identity is not a session \
+                 variable but the cluster identity of the slot row's server (pg_control_system), \
+                 carried on the cursor and compared by pgsrc::resume::verdict"
+            )),
+        }
+    }
+
+    /// The `domain-server` pair this flavor's server would refuse to anchor a dump on: `Some(pair)`
+    /// when the saved set never saw a pair the server has written, `None` when the set can anchor
+    /// one. The rule is MariaDB's alone — its server can only *locate* a dump on a state that names
+    /// every pair it has written, so a set that never saw one is not a slower path but a dead connect
+    /// (`Could not find GTID state requested by slave in any binlog files`), and the file/pos dump,
+    /// which asks for nothing the server has to recognize, is the resume that stands. The MySQL
+    /// family has no such state to be recognised in (`mysql::dump_anchor_gap`), so it never holds a
+    /// run back; PostgreSQL answers the gap because its cursor's `[g=…]` field carries the cluster
+    /// identity (H1) and names no position at all, so nothing on that side could anchor a dump.
+    ///
+    /// The engine reads `@@GLOBAL.gtid_binlog_state` itself (`crate::binlog::gtid_state`: the status
+    /// read is the network edge and stays in the host) and hands the text here; a state that could
+    /// not be read is `""` from the caller, which every arm reads as no answer to anchor on. Ask
+    /// [`Self::dump_anchor_needs_state`] first: it is the flavor's answer to whether the read is
+    /// worth paying for at all.
+    pub fn dump_anchor_gap(self, node_state: &str, saved: &str) -> Option<String> {
+        match self {
+            Flavor::MySql => mysql::dump_anchor_gap(),
+            Flavor::Percona => percona::dump_anchor_gap(),
+            Flavor::MariaDb => maria::dump_anchor_gap(node_state, saved),
+            Flavor::Postgres => postgres::dump_anchor_gap(),
+        }
+    }
+
+    /// Whether this flavor's answer to [`Self::dump_anchor_gap`] is a question about the server's
+    /// *current* state, and so worth the `crate::binlog::gtid_state` read the caller would pay for.
+    /// MariaDB's is (the set is compared against `@@GLOBAL.gtid_binlog_state`); the other three
+    /// answer from the flavor alone, so a run on them never sends the statement. The engine asks this
+    /// before the read, which is why the pair of questions is on the flavor and not a product test at
+    /// the call site (S4f, §1.8).
+    pub fn dump_anchor_needs_state(self) -> bool {
+        match self {
+            Flavor::MySql => mysql::DUMP_ANCHOR_NEEDS_STATE,
+            Flavor::Percona => percona::DUMP_ANCHOR_NEEDS_STATE,
+            Flavor::MariaDb => maria::DUMP_ANCHOR_NEEDS_STATE,
+            Flavor::Postgres => postgres::DUMP_ANCHOR_NEEDS_STATE,
+        }
+    }
+
     /// Flavor from a `VERSION()` string (`10.11.14-MariaDB-log` → MariaDB). Percona's
     /// `VERSION()` is indistinguishable from MySQL's, so it takes [`from_version_comment`].
     ///
@@ -1835,6 +1934,270 @@ mod tests {
                 assert!(text.contains(&needle), "`{flag}` is not answered in {file}");
             }
         }
+    }
+
+    /// What a server may be called, including the name that lives on this side of the source
+    /// seam: `postgres` joins the four MySQL-family ones because the audit's file set reaches the
+    /// host-side code that reads it (a name still only ever in a message or a refusal there,
+    /// which the check below is what proves).
+    const AUDIT_NAMES: [&str; 5] = ["mariadb", "mysql", "percona", "oracle", "postgres"];
+
+    /// The jobs outside the source seam allowed to read a server's own words: the flavor
+    /// detections and the family detection that turns a DSN scheme into a
+    /// [`crate::dialect::Family`]. The same allowance as [`source_caps_are_the_only_behaviour_switch`]
+    /// makes inside `src/source/`, widened for the files that own those detections.
+    const AUDIT_READERS: [&str; 6] = [
+        "fn from_version",
+        "fn from_version_comment",
+        "fn is_this",
+        "fn from_dsn",
+        "fn scheme_of",
+        "fn detect",
+    ];
+
+    /// The line outside `src/source/` the heuristic still fires on and the tree keeps, named here
+    /// so the exemption is one visible decision rather than a silenced failure: `tests/common/mod.rs`'s
+    /// `is_mariadb` reads the *lane label* the harness was handed (`Server::flavor` is the compose
+    /// service's name, e.g. `mariadb114` — a harness selector, not the server's self-report). A
+    /// test that asks what the server *is* asks the server: `reader_is_mariadb`
+    /// (`tests/read_endpoint.rs`) and `myf_is_mariadb` (`tests/indexes.rs`) are that pattern (#480).
+    const AUDIT_EXEMPT: [&str; 1] = ["fn is_mariadb"];
+
+    /// Every `.rs` under `dir`, name-sorted, skipping `tests` subdirectories — their files assert
+    /// on names on purpose (see
+    /// [`no_server_name_decides_behaviour_in_the_copy_set`]).
+    fn audit_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "tests") {
+                    continue;
+                }
+                out.extend(audit_files(&p));
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Whether `first` occurs in `line` and `then` occurs after it — the shape of the audit's
+    /// greps `if .*flavor ==` and `match .*flavor {`, without a regex dependency.
+    fn ordered(line: &str, first: &str, then: &str) -> bool {
+        line.find(first)
+            .is_some_and(|i| line[i + first.len()..].contains(then))
+    }
+
+    /// The net brace change of a comment-free, string-blanked line. Character and byte literals
+    /// (`'{'`, `b'}'`) are blanked too: only the *count* matters here, and one of these inside a
+    /// test module would otherwise open or close the region walk early.
+    fn brace_delta(code: &str) -> i32 {
+        let b: Vec<char> = code.chars().collect();
+        let (mut d, mut i) = (0i32, 0usize);
+        while i < b.len() {
+            let q = if b[i] == '\'' {
+                Some(i)
+            } else if b[i] == 'b' && b.get(i + 1) == Some(&'\'') {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q) = q {
+                // A literal is quote, one char or one escape, quote; anything else (a lifetime)
+                // holds no brace and passes through.
+                let j = q + 1;
+                let k = if b.get(j) == Some(&'\\') {
+                    j + 2
+                } else {
+                    j + 1
+                };
+                if b.get(k) == Some(&'\'') {
+                    i = k + 1;
+                    continue;
+                }
+            }
+            d += match b[i] {
+                '{' => 1,
+                '}' => -1,
+                _ => 0,
+            };
+            i += 1;
+        }
+        d
+    }
+
+    /// The other half of #57's audit, as a rule the tree holds itself (PR S4f): the files outside
+    /// `src/source/` that decide what the stream, the dedup core and the planner do — the dialect
+    /// seam, the analyzers, the engine and the suite harness — may not decide behaviour by a
+    /// server's name either. The rule is the source seam's ([`source_caps_are_the_only_behaviour_switch`],
+    /// whose own files this test therefore does not need to re-read): a name may sit in prose, in
+    /// a message the protocol needs, in an error that names what it is, and in the detections that
+    /// read the server's own words — never in a comparison. Plus the two greps the audit ran by
+    /// hand before this test existed:
+    ///
+    /// * `if …flavor ==` and `match …flavor {` in `src/dedup` and `src/dialect`: those modules take
+    ///   their answers from capability flags and from [`crate::dialect::Family`]'s seam, so a
+    ///   flavor test back there is one product's rule re-entering code that must hold for all of
+    ///   them (§1.8);
+    /// * `crate::fence` in `src/source/postgres`: the source seam never reaches back into the
+    ///   host's fence module (decision D5 — an embedder copies these files and compiles them
+    ///   without the host).
+    ///
+    /// What the heuristic does not read, and why:
+    ///
+    /// * `#[cfg(test)]` items: test code *asserts* on names on purpose — a refusal message has to
+    ///   name what it refuses — so the region of each such attribute, through the braces of the
+    ///   `mod` or `fn` it annotates, is outside the audit. This tree always puts the attribute
+    ///   alone on its line and never stacks a second attribute on it, which is what makes the
+    ///   brace walk sound;
+    /// * files whose whole module is test-only (an inner `#![cfg(test)]`, the `#[path]`-included
+    ///   `src/analyzer/rename.rs` and friends) and `src/**/tests/` files, for the same reason:
+    ///   they compile into no server-facing build at all — which is also why the renaming's
+    ///   `SYSTEM_SCHEMAS` table stayed in `rename.rs` when S4f moved the rest: a test-only list
+    ///   decides nothing a server can observe, so #57's rule does not reach it;
+    /// * [`AUDIT_EXEMPT`] names the one line the exemption keeps, with its reason.
+    #[test]
+    fn no_server_name_decides_behaviour_in_the_copy_set() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rel = |p: &std::path::Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+        let lines_of = |p: &std::path::Path| -> Vec<String> {
+            std::fs::read_to_string(p)
+                .unwrap_or_else(|e| panic!("{}: {e}", rel(p)))
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+
+        // The greps, on raw lines exactly as the audit ran them (prose included: the grep fired
+        // on a comment too, and a `match flavor {` written in prose is a rule someone will copy).
+        let mut flavor_tests = Vec::new();
+        for dir in ["src/dedup", "src/dialect"] {
+            for file in audit_files(&root.join(dir)) {
+                for (no, line) in lines_of(&file).iter().enumerate() {
+                    if ordered(line, "if ", "flavor ==") || ordered(line, "match ", "flavor {") {
+                        flavor_tests.push(format!("{}:{}: {}", rel(&file), no + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            flavor_tests.is_empty(),
+            "a flavor test decides behaviour in src/dedup / src/dialect (§1.8: ask the capability \
+             flag or the Family seam):\n{}",
+            flavor_tests.join("\n")
+        );
+
+        let mut fences = Vec::new();
+        for file in audit_files(&root.join("src/source/postgres")) {
+            for (no, line) in lines_of(&file).iter().enumerate() {
+                if line.contains("crate::fence") {
+                    fences.push(format!("{}:{}: {}", rel(&file), no + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            fences.is_empty(),
+            "the source seam reaches back into the host's fence module (D5: an embedder compiles \
+             these files without the host):\n{}",
+            fences.join("\n")
+        );
+
+        // The name heuristic, over the files `source_caps_are_the_only_behaviour_switch` does not
+        // cover: `src/source/` is its set, this set is the rest of the S4f scope.
+        let mut files = Vec::new();
+        for dir in ["src/dialect", "src/analyze", "src/analyzer", "src/engine"] {
+            files.extend(audit_files(&root.join(dir)));
+        }
+        for rel_file in ["src/engine.rs", "tests/common/mod.rs"] {
+            let p = root.join(rel_file);
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+        let mut offenders = Vec::new();
+        for file in files {
+            let text =
+                std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", rel(&file)));
+            // A module that is test-only whole — an inner `#![cfg(test)]`, the shape of the
+            // `#[path]`-included files (`src/analyzer/rename.rs`, `src/analyzer/tests_rename.rs`):
+            // it compiles into no server-facing build at all, the same class as a `tests/` file.
+            if text
+                .lines()
+                .map(code_of)
+                .any(|c| c.trim().starts_with("#![cfg(test)]"))
+            {
+                continue;
+            }
+            let mut current = String::new();
+            let mut depth: i32 = 0;
+            let mut pending = false; // saw `#[cfg(test)]`, waiting for the item it annotates
+            let mut region: Option<i32> = None; // depth the test-only item opened at
+            for (no, raw) in text.lines().enumerate() {
+                let (code, lits) = split_strings(&code_of(raw));
+                let delta = brace_delta(&code);
+                if let Some(entry) = region {
+                    depth += delta;
+                    if depth <= entry {
+                        region = None;
+                    }
+                    continue;
+                }
+                if pending {
+                    // Between the attribute and its item: only blank or attribute lines.
+                    if code.trim().is_empty() || code.trim().starts_with('#') {
+                        continue;
+                    }
+                    let entry = depth;
+                    depth += delta;
+                    if depth > entry {
+                        region = Some(entry);
+                    }
+                    pending = false;
+                    continue;
+                }
+                if code.contains("#[cfg(test)]") {
+                    pending = true;
+                    continue;
+                }
+                if let Some(f) = fn_of(&code) {
+                    current = f;
+                }
+                if !DECISIONS.iter().any(|t| code.contains(t)) {
+                    depth += delta;
+                    continue;
+                }
+                for lit in lits {
+                    let low = lit.trim().to_ascii_lowercase();
+                    if low.len() < 4 {
+                        continue;
+                    }
+                    let named = AUDIT_NAMES.iter().any(|n| low.contains(n))
+                        || AUDIT_NAMES.iter().any(|n| n.contains(&low));
+                    let allowed = AUDIT_READERS.iter().any(|f| current.starts_with(f))
+                        || AUDIT_EXEMPT.iter().any(|f| current.starts_with(f));
+                    if named && !allowed {
+                        offenders.push(format!(
+                            "{}:{} in `{current}`: {}",
+                            rel(&file),
+                            no + 1,
+                            raw.trim()
+                        ));
+                    }
+                }
+                depth += delta;
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a server name decides behaviour outside the source seam (the flags and the Family \
+             seam are the switch):\n{}",
+            offenders.join("\n")
+        );
     }
 
     /// `truncate_logged` has ONE meaning and one reader: the engine's statement arm asks a query its

@@ -172,7 +172,10 @@ fn is_keyword(s: &str) -> bool {
 /// share that grammar) — filtered to what [`Names::opaque`] can spell at all: letters and digits,
 /// at least one digit, no underscore. Every other reserved word of those grammars is spelled with
 /// letters or an underscore, so it can never be minted; a server that reserves a new word of this
-/// shape only needs it added here.
+/// shape only needs it added here. The list guards both ends of a renaming: [`Names::opaque`]
+/// never mints such a word and [`needs_quote`] quotes any name that spells one, at mint time and
+/// at emission (issue #483: `needs_quote` consulted only the parser's lists and emitted `INT1`
+/// and `INT3` bare).
 const SERVER_RESERVED_WORDS: &[&str] =
     &["INT1", "INT2", "INT3", "INT4", "INT8", "FLOAT4", "FLOAT8"];
 
@@ -183,7 +186,10 @@ pub fn is_server_reserved_word(s: &str) -> bool {
     SERVER_RESERVED_WORDS.contains(&u.as_str())
 }
 
-/// Whether `s` must be backtick-quoted to be read as an identifier.
+/// Whether `s` must be backtick-quoted to be read as an identifier — including the words a
+/// tested server refuses bare but the parser library does not know (`INT1`, `INT3`), which
+/// [`is_server_reserved_word`] knows (issue #483: quoting decided from the parser's lists alone
+/// emitted a source name spelled `INT1`/`INT3` bare, the #325 shape).
 pub fn needs_quote(s: &str) -> bool {
     s.is_empty()
         || !s
@@ -191,6 +197,7 @@ pub fn needs_quote(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
         || s.chars().next().is_some_and(|c| c.is_ascii_digit())
         || is_keyword(s)
+        || is_server_reserved_word(s)
         || RESERVED_WORDS.contains(&s.to_ascii_lowercase().as_str())
 }
 

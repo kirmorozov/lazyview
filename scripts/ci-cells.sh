@@ -303,6 +303,17 @@ tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides. (No
 # apostrophe in this block: it sits inside the single-quoted MAP assignment.)
 tests/pgsrc_fence.rs                     base lts pgsrc
+# the S4f copy-set flags (#57): its two tests ask a real server what the copy-set flags claim --
+# the catalog side (gtid, two_phase, cursor_purgeable and the three MySQL-quirk flags pinned false,
+# each read from pg_catalog) and the decoded-stream side (generated_in_image, old_image,
+# cascades_logged, ddl_in_stream, each asserted as flag == what the server actually did). So they
+# are pgsrc legs of the step "copy-set flag verdict (pg17 + pg18 + pg19, blocking)" of
+# integration-pgsrc, with the same require-by-name gate as the failover readiness and preflight
+# legs. A group cell has no source to decode from, so there they would only print a SKIP for the
+# guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
+# Rule 2 fails when a leg runs where this rule does not route, rule 5 fails when a leg stops being
+# run by name, and rule 7 pins both sides. (No apostrophe in this block.)
+tests/pgsrc_flags.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -316,6 +327,13 @@ tests/tls_harness.rs                     base lts slow pgall
 # rule narrowed back to `base lts slow`: a change to this suite would then stop running the leg, while
 # the cells stay green (the #588 shard-D class, run 47557707367, seen from the other side).
 tests/xa.rs                              base lts slow pg
+# the throughput bench (pg-parity row 1, P2): the source leg stays in shard C (rule 11 pins that
+# cell), and the PostgreSQL-target leg runs in integration-pg -- the step throughput (postgres
+# target), the route tests/indexes.rs and tests/xa.rs above use. The LEGS line below hands the
+# pg-target name to that job and the cells --skip it; rule 2 fails a rule narrowed back to
+# base lts slow, because a change to this suite would then stop running the leg while the cells
+# stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
+tests/bench_throughput.rs                base lts slow pg
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -622,6 +640,23 @@ src/lib.rs                               base lts
 # "catalog live SQL leg" of integration-pgsrc with LAZYVIEW_TEST_REQUIRE_PG=1, the slot legs'
 # shape above. Both filters are the whole module, so rule 5 requires every new leg by name in its
 # step — a leg that stops running turns that step red instead of vanishing quietly.
+# bench_throughput_pg_target (pg-parity inventory row 1, P2, 2026-12-13): the throughput table of
+# tests/bench_throughput.rs with the views on a PostgreSQL TARGET. The name used to live in shard C
+# of the integration job, where no PostgreSQL server exists at all (LAZYVIEW_TEST_PG_DSNS is set
+# only in the three PostgreSQL jobs): the test printed one MEASURED note saying it measured nothing
+# and the cell went green on zero PG numbers — the leg that claims to exist and does not run, which
+# is exactly what the LEGS self-test below exists to catch (its comment tells how the pgsrc line
+# once named pgsrc_replication by hand). The name is a leg of `pg` now: the ci.yml step
+# "throughput (postgres target)" of integration-pg runs it for real — mysql84 next to pg17 on the
+# full tier and pg19 on the fast one, the pair the XA leg uses — with LAZYVIEW_TEST_STRICT=bench_
+# plus REQUIRE_PG=1 (a lost server or a lost opt-in is a FAILED test, tests/common/pg.rs
+# servers_or_skip), the test required BY NAME in the step, a PG-LEG count pin (the indexes step's,
+# tests/common/pg.rs leg_ran) and a refusal of a JSON without windows of leg "pg". The cells lose
+# it to --skips by the rule above, and the SOURCE leg (bench_throughput_shapes) stays in shard C
+# exactly where it is: rule 11 pins that cell as the pull request's correctness gate for this
+# suite, and the nightly table (nightly.yml) stays the advisory report it is. The suite's own rule
+# gained `pg` (the shape of tests/indexes.rs and tests/xa.rs above) so rule 2 routes a change to
+# this suite to the job that runs its PostgreSQL leg.
 # The GROUP BY scoping legs (S4d, #57) are the same shape a third time: the three legs of
 # `pgsrc::group_scope` (the in-crate src/pgsrc/group_scope.rs, gated like fn_vocab's) run the
 # statements whose answers Scoping::POSTGRES carries — `GROUP BY <alias>` resolving and `HAVING
@@ -682,6 +717,8 @@ pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_
 pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
+pgsrc_flags         pgsrc_flags_the_catalog_answers_for_the_copy_set_flags      pgsrc
+pgsrc_flags         pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags  pgsrc
 lib                 pgsrc::fence::tests::                               base pgsrc
 pgsrc_ha            pgsrc_ha_readiness_prints_the_real_statement                    pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
@@ -708,6 +745,7 @@ tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
 tls_harness         *                                               -
 xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
+bench_throughput    bench_throughput_pg_target                                          pg
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -1495,6 +1533,14 @@ self_test() {
   #    main). A change to either must therefore run all of them, so the route is `full`: narrowed
   #    to `base` here, a broken gate would ship while every job it guards stayed green. lint runs
   #    both --self-tests.
+  #    The next two pins are the S4f copy-set flag leg (#57): tests/pgsrc_flags.rs is the only place
+  #    the copy-set SourceCaps answers (Flavor::Postgres::caps, src/source/postgres/mod.rs) are
+  #    checked against what a real server does -- the catalog side asks pg_catalog, the stream side
+  #    decodes pgoutput and compares the message to the flag -- so neither may ever stop selecting
+  #    the job that has a PostgreSQL source: narrowed to `base` alone, a flag that quietly flipped
+  #    (two_phase set for a slot created without it, old_image claimed for a table published with
+  #    no FULL replica identity) would ship while integration-pgsrc stayed green -- the vacuous-flag
+  #    class of bug the #57 audit exists to catch.
   local pin_path pin_need pin_u pin_req pin_x pin_hit
   #    The last pin is scripts/guard-mechanical.sh, the mechanical half of the generic guard: it runs as
   #    a step of `lint`, the job scripts/ci-cells.sh --required names for every code diff, so the route
@@ -1527,6 +1573,8 @@ tests/pgsrc_metrics.rs   pgsrc/full
 src/pgsrc/stream.rs      pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
 src/source/postgres/cursor.rs pgsrc/full
+tests/pgsrc_flags.rs     pgsrc/full
+src/source/postgres/mod.rs pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 scripts/guard-mechanical.sh      base/full

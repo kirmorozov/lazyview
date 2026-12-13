@@ -29,9 +29,18 @@
 //! the writers inherit it; off by default because a shared host has no reserved cores), `_JSON`
 //! (write the rows as JSON to that path, for PR4's CI artifact).
 //!
-//! The second test is the same table with the views on a PostgreSQL target and needs
-//! `LAZYVIEW_TEST_PG_DSNS`; without it the leg prints one `MEASURED` line saying so and measures
-//! nothing (a note, not a `SKIP`: the source-leg table is the proof of this binary).
+//! The second test is the same table with the views on a PostgreSQL target — the PostgreSQL leg
+//! of this binary, in the `with_pg` shape of `tests/indexes.rs`: it extends the MySQL-family run
+//! over the second target family with the SAME shapes, windows and compares, and every shape it
+//! runs against a real PostgreSQL server prints one `PG-LEG` line past libtest's capture
+//! (`common::pg::leg_ran`). There is no quiet pass for this leg: without `LAZYVIEW_TEST_PG_DSNS`
+//! it prints a visible `SKIP` (`common::pg::servers_or_skip`), which is a FAILURE wherever the
+//! leg has its subject — the CI step `throughput (postgres target)` of `integration-pg` runs it
+//! with `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=bench_`, counts the `PG-LEG` lines
+//! and refuses a JSON without `leg: "pg"` rows, and the shard-C cells filter the name out through
+//! `--skips` (the LEGS table of `scripts/ci-cells.sh` gives the name to `integration-pg`). A
+//! green run of this leg always reached a real server (the P2 finding: it used to note that it
+//! measured nothing and stay green).
 
 mod common;
 
@@ -69,16 +78,19 @@ fn bench_throughput_shapes() {
     run(Leg::Source, "bench_throughput");
 }
 
-/// The same shapes with the views on a PostgreSQL target. Without `LAZYVIEW_TEST_PG_DSNS` there is
-/// no such target to measure, and the leg says so on the log instead of skipping: the numbers of
-/// this binary are the source-leg table, which this run also produces.
+/// The same shapes with the views on a PostgreSQL target — the `with_pg` leg of this table
+/// (`tests/indexes.rs`: the MySQL-family source stays the source, the views move to the
+/// PostgreSQL target, and each leg that reaches a real server prints one `PG-LEG` line). A
+/// missing target is never a green run that measured nothing (the P2 finding of the PostgreSQL
+/// parity inventory): `pg::servers_or_skip` prints a visible SKIP, and where this leg has its
+/// subject — the `integration-pg` step `throughput (postgres target)`, which sets
+/// `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=bench_` and requires this test by name
+/// — a missing or unreachable target FAILS the run. The shard-C cells never run this name: its
+/// LEGS row hands it to `integration-pg` and `scripts/ci-cells.sh --skips` filters it out there,
+/// exactly like the PostgreSQL-target test of `tests/xa.rs`.
 #[test]
 fn bench_throughput_pg_target() {
-    if pg::pg_servers().is_none() {
-        engineproc::measured(
-            "bench pg-target leg: no PostgreSQL target in LAZYVIEW_TEST_PG_DSNS, nothing measured here \
-             (the source leg is the table)",
-        );
+    if pg::servers_or_skip("bench_throughput_pg_target").is_none() {
         return;
     }
     run(Leg::PgTarget, "bench_throughput_pg_target");
@@ -180,6 +192,15 @@ async fn run_leg(ctx: Arc<Ctx>, leg: Leg) -> Result<()> {
         Leg::Source => None,
         Leg::PgTarget => pg::pg_servers().and_then(|v| v.into_iter().next()),
     };
+    // A leg measures rates against a real server or it does not run: the test gated with
+    // pg::servers_or_skip (SKIP visible, panic under LAZYVIEW_TEST_REQUIRE_PG=1), so reaching the
+    // measurement without a target is a wiring bug, never a table of zeros (the P2 finding).
+    if leg == Leg::PgTarget {
+        ensure!(
+            pg_server.is_some(),
+            "the pg-target leg reached run() without a server in LAZYVIEW_TEST_PG_DSNS"
+        );
+    }
     header(&ctx, &cfg, leg);
     let targets = match leg {
         Leg::Source => None,
@@ -292,7 +313,15 @@ async fn run_shape(
     ensure_lazyview_table(&mut c).await?;
     add_views(&mut c, &shape.base).await?;
     let pgdb = match (leg, pg_server) {
-        (Leg::PgTarget, Some(s)) => Some(pg::new_pg_db(s, &format!("bt_{}", shape.name)).await?),
+        (Leg::PgTarget, Some(s)) => {
+            let p = pg::new_pg_db(s, &format!("bt_{}", shape.name)).await?;
+            // One PG-LEG line for this shape, printed once its schema exists on a real server
+            // (the pin of tests/indexes.rs): the CI step `throughput (postgres target)` counts
+            // these lines from its own log and fails on zero, so a lost target cannot leave a
+            // green run behind (P2) — the honest sibling of the SKIP that servers_or_skip prints.
+            pg::leg_ran(&ctx.test, shape.name, s);
+            Some(p)
+        }
         _ => None,
     };
     let mut env = match &pgdb {

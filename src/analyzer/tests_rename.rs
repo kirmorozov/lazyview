@@ -929,6 +929,80 @@ fn renaming_leaves_the_server_its_own_names() {
     );
 }
 
+/// A word the servers of the matrix refuse as a bare identifier and the parser library's keyword
+/// list does not know — `INT1`, `INT3`, which is how issue #325's `InT3` reached the server with
+/// ERROR 1064 — is still an ordinary name when the suite spells it as one, and the server refuses
+/// it bare wherever it lands. So the quoting decision (`needs_quote`) must consult the server's
+/// list, not only sqlparser's and `RESERVED_WORDS`: every name the renamer emits that spells one
+/// comes out quoted (issue #483). `Names::opaque` never mints such a word (that leg is pinned by
+/// `ri_generated_names_are_never_reserved_words`); this pins the emitting legs.
+#[test]
+fn server_reserved_source_names_come_out_quoted() {
+    // The decision itself: `ALL_KEYWORDS` has `INT2`, `INT4`, `INT8`, `FLOAT4`, `FLOAT8` and
+    // neither `INT1` nor `INT3` (see `rename.rs`); all of them must read as needing quotes, and
+    // `ident_sql` must emit them quoted, in the letter case they were written in.
+    for w in [
+        "INT1", "int1", "InT1", "INT3", "int3", "InT3", "INT2", "INT4", "INT8", "FLOAT4", "FLOAT8",
+    ] {
+        assert!(needs_quote(w), "{w} reads as a bare identifier");
+        assert_eq!(ident_sql(w), format!("`{w}`"), "{w}");
+    }
+
+    // A user alias spelled like one of them: a name like any other, so the renaming renames it,
+    // and wherever the way back re-emits the original — the mapping of a result set's words
+    // (`unrename_text`), the one spelling `canonical` compares in — it comes out quoted: a bare
+    // `INT1` is the very spelling the server refuses.
+    let mut names = Names::new(0x5eed_0000);
+    names
+        .rename_sql("CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT)")
+        .unwrap();
+    let r = names
+        .rename_sql("SELECT a AS INT1, b AS int3 FROM t1")
+        .unwrap();
+    let (i1, i3) = (names.get("INT1").unwrap(), names.get("int3").unwrap());
+    let mut words: Vec<String> = Vec::new();
+    map_words(&r.sql, &mut |w, q| {
+        if matches!(q, Quote::None | Quote::Backtick) {
+            words.push(w.to_ascii_lowercase());
+        }
+        None
+    });
+    for w in ["int1", "int3"] {
+        assert!(
+            !words.iter().any(|x| x == w),
+            "the alias {w} was not renamed: {}",
+            r.sql
+        );
+    }
+    let back = names.unrename_text(&format!("unknown column {i1} in field list"));
+    assert!(
+        back.contains("`INT1`") && !back.contains(&format!(" {i1} ")),
+        "the original came back bare: {back}"
+    );
+    let back = names.unrename_text(&format!("unknown column {i3} in field list"));
+    assert!(
+        back.contains("`int3`") && !back.contains(&format!(" {i3} ")),
+        "the original came back bare: {back}"
+    );
+    assert_eq!(names.canonical("INT1 + int3"), "`int1` + `int3`");
+
+    // And the renamed statement itself — the text the harness sends to the server — reads the
+    // same way: a name bound to a server-reserved spelling (`bind` hands out the given new name,
+    // the one path by which an emitted name can spell one) goes out quoted from `rename_sql`.
+    let mut names = Names::new(0x5eed_0001);
+    names
+        .rename_sql("CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT)")
+        .unwrap();
+    assert!(names.bind("db", "INT1", Role::Schema), "the bind was taken");
+    let r = names.rename_sql("SELECT a FROM db.t1").unwrap();
+    assert!(
+        r.sql.contains("`INT1`"),
+        "a bound name the server reserves went out bare: {}",
+        r.sql
+    );
+    assert_eq!(names.original("INT1").as_deref(), Some("db"));
+}
+
 /// The positions a renaming rewrites — the ones a test that checks a renaming has to ask. The
 /// round trip over the suites' statements (`tests/rename_invariance.rs`) asks exactly these, so
 /// these cases pin both halves of it: that no position holding no name is asked for (a correct
