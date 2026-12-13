@@ -1,4 +1,4 @@
-//! Shared integer-set module (COPY SET).
+//! Shared integer-set module.
 //!
 //! A set of `u64` integer keys, with order-preserving `i64 <-> u64`
 //! conversions, so signed integer ids can be stored without distorting
@@ -23,9 +23,7 @@
 //! Owner decision 2026-11-04: integer key sets default to the plain hash
 //! set; roaring stays available behind the Cargo feature `roaring`.
 //!
-//! This module is in lazyview's COPY SET: lazy-wire-fire copies it byte for
-//! byte and declares the same `roaring` feature (as
-//! `roaring = ["dep:roaring"]`). The `cfg(feature = "roaring")` appears only
+//! The `cfg(feature = "roaring")` appears only
 //! in this file. It depends on std, foldhash and (under the feature)
 //! roaring only: no intra-crate imports, no logging, no env.
 

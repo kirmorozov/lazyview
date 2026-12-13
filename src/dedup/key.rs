@@ -1,5 +1,5 @@
-//! Key spaces, target ids and deferred items of the dedup core (copy set: std, `crate::datum` and
-//! `crate::intset` only).
+//! Key spaces, target ids and deferred items of the dedup core (host-neutral (H2): std,
+//! `crate::datum` and `crate::intset` only).
 //!
 //! A target's ids live in key spaces: space 0 holds full ids, space `k + 1` the partial ids of the
 //! plan's partial set `k` (`ViewPlan::partial.sets[k]`). An embedding program may add labeled spaces

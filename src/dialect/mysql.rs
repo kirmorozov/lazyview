@@ -6,13 +6,8 @@
 //! the epoch-to-datetime reading back) and the row-value normalizations, moved verbatim from
 //! `crate::analyze::vocab`, `crate::analyze::columns`, `crate::analyze::expr`,
 //! `crate::analyze::parse`, `crate::mv` and `crate::target::mysql`. `std`, `sqlparser`,
-//! `anyhow`, `mysql_async`'s `Value` and `serde_json` only, plus `crate::datum` (a copy-set
-//! file too, the owner of the TIME parameter form) — no host code.
-//!
-//! Copy set: lazy-wire-fire copies this file together with `src/dialect/mod.rs` (its parent,
-//! the [`Family`](super::Family) discriminator) verbatim, as a pair, so the quoting answers, the
-//! function name lists the copy-set forwarders in `crate::analyze::vocab` delegate to, and the row
-//! forms compile standalone.
+//! `anyhow`, `mysql_async`'s `Value` and `serde_json` only, plus `crate::datum` (the owner of
+//! the TIME parameter form) — no host code.
 
 use anyhow::anyhow;
 use mysql_async::Value;

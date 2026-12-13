@@ -1,6 +1,6 @@
 ---
 name: generic-guard
-description: Read-only reviewer that checks a lazyview change (a git range or a patch file) for genericity - no special-casing of table / column names or literals, no reliance on query structure, copyable layering of the analyzer / binlog reader / dedup core, executor hooks instead of core branches, no full-rebuild fallback for incremental views, VERIFIED hot-path cost claims (it opens the called code and bounds every loop, it does not accept a written cost line) and known server-quirk rules. Use it on every patch that touches the analyzer, the plan's access paths, the dedup core or the executors, and on any change to code on the per-event / per-item / per-flush-check path. Give it the checkout path plus BASE and HEAD refs (or a patch file and the base it applies to). It returns a fixed-format verdict, PASS or FAIL, listing the verified complexity of every changed hot-path step.
+description: Read-only reviewer that checks a lazyview change (a git range or a patch file) for genericity - no special-casing of table / column names or literals, no reliance on query structure, host-neutral layering of the source types / AccessPlan / dedup core / telemetry module, executor hooks instead of core branches, no full-rebuild fallback for incremental views, VERIFIED hot-path cost claims (it opens the called code and bounds every loop, it does not accept a written cost line) and known server-quirk rules. Use it on every patch that touches the analyzer, the plan's access paths, the dedup core or the executors, and on any change to code on the per-event / per-item / per-flush-check path. Give it the checkout path plus BASE and HEAD refs (or a patch file and the base it applies to). It returns a fixed-format verdict, PASS or FAIL, listing the verified complexity of every changed hot-path step.
 tools: Read, Grep, Glob, Bash
 ---
 
@@ -28,17 +28,20 @@ The caller gives you either
   planned Mode::Full.
 - A generic DEDUP CORE handles the consumer per source table, the per-target queue and deduplicating
   buffer, position bookkeeping and the target-action hooks.
-- Another tool copies these files VERBATIM: src/binlog.rs, src/datum.rs, src/catalog.rs, src/analyze.rs,
-  src/access.rs (the AccessPlan, the analyzer's public per-source-table output), src/analyzer/*,
-  src/fence.rs (the commit-order visibility fence, #28), src/intset.rs (the shared
-integer set), src/cascade.rs (the in-memory cascade cache), src/source/mod.rs (the flavor-neutral
-  source types the binlog re-exports: `Position`, `Flavor`, `SourceCaps`, `ServerInfo`, `Item`,
-  `RowsKind`; its header keeps the copy-set contract), the opt-in telemetry module
-  (src/otel.rs, src/otel/** — the span vocabulary, the W3C `traceparent` seam and the reader's stamping
-  of it, which the embedder's copy must stamp too; it reads no `LAZYVIEW_*` variable and imports nothing
-  outside the copy set, the host's own settings arriving as parameters of `otel::init`), and the dedup core files
-  (src/dedup.rs, src/dedup/**, or whatever files the change declares as the core). Together they form
-  the COPY SET.
+- Four modules are HOST-NEUTRAL by design, each for a reason of its own: `src/source/mod.rs` holds
+  the flavor-neutral source types the binlog re-exports (`Position`, `Flavor`, `SourceCaps`,
+  `ServerInfo`, `Item`, `RowsKind`) — they describe a source, not a host, and per-flavor behaviour
+  stays in the flavor modules; `src/access.rs` is the AccessPlan, the analyzer's public
+  per-source-table output — plain data + SQL strings, the boundary the executors and the dedup core
+  read; the dedup core (src/dedup/**, or whatever files the change declares as the core) is the
+  generic DEDUP CORE above — the host reaches it only through its target-action hooks; the opt-in
+  telemetry module (src/otel.rs, src/otel/** — the span vocabulary, the W3C `traceparent` seam and
+  the reader's stamping of it) imports nothing outside the module, reads no `LAZYVIEW_*` variable,
+  and takes the host's own settings as parameters of `otel::init`. Each is a module rule in its own
+  right, not a sharing contract: S3 checks their layering, and no other file carries such a rule.
+  CI's mechanical H2 (`scripts/guard-mechanical.sh`) grades exactly these paths — the four module
+  rules are one file list, in the definition and in that script together — and its `--self-test`
+  pins the list, so a line CI fails is a line this check fails and the other way round.
 
 ## What the author must provide
 
@@ -85,11 +88,18 @@ S2. HARD CHECK H1, no special-casing by name. Over the ADDED lines under `src/` 
     which you list as a note. Also read the added non-test code for magic literals that select behaviour (for
     example a specific attribute id or store id compared in code). Each one is an H1 FAIL.
 
-S3. HARD CHECK H2, copyable layering. For every file of the COPY SET that the change touches or adds:
+S3. HARD CHECK H2, host-neutral layering. For every file of the host-neutral modules named in the
+    architecture (`src/source/mod.rs`, `src/access.rs`, the dedup core — src/dedup/** or whatever
+    files the change declares as the core — and the telemetry module `src/otel.rs`, `src/otel/**`)
+    that the change touches or adds:
     `grep -nE 'crate::(engine|mv|meta|config|health|coord|supervisor|metrics|accumulate|lookback|ddl|stats|plan_swap|lib)\b' FILES`
-    Any hit = FAIL H2: COPY SET files may only reference other COPY SET modules, std and external crates.
-    Also FAIL H2 if a COPY SET file reads lazyview-only state (environment variables named LAZYVIEW_*, the
-    lazyview metadata tables) except through a parameter / setter whose defaults are lazyview's.
+    Any hit = FAIL H2: these modules reference no host module — each is host-neutral as a design rule
+    in its own right (the source types describe a source, not a host; the AccessPlan is the
+    analyzer's plain-data output; the dedup core is a generic consumer reached only through its
+    target-action hooks; `otel` takes the host only as parameters of `otel::init`).
+    Also FAIL H2 if the telemetry module reads lazyview-only state (environment variables named
+    LAZYVIEW_*, the lazyview metadata tables) except through a parameter / setter whose defaults are
+    lazyview's.
 
 S3b. HARD CHECK H3, names are opaque. Table, column, alias and schema names are identifiers only. No code path may
     take information from their text: no "a column named id is the key", "`*_id` is a foreign key", "a table

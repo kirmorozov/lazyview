@@ -6,9 +6,6 @@
 //! The generic side reaches this file through the `(flavor, code)` dispatch arms in
 //! [`crate::binlog::stream`] and [`crate::source::position_rule`]; `rotate_target`/`crc32`
 //! deliberately stay generic (they self-detect, no flavor branch).
-//!
-//! Copy set: `std` + `anyhow` + `mysql_async` only, no `crate::` beyond the copy set, no
-//! environment variables (a knob is a parameter the caller passes), no logging.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;

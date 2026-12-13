@@ -49,13 +49,16 @@
 // where a caller exists or something really is dead, is the one CI's lint job lints.
 #![cfg_attr(not(feature = "service"), allow(dead_code))]
 
-// ---- the shared modules: the library shape, and the copy set -------------------------------------
-// What lazy-wire-fire vendors (its `vendor/lazyview.lock`, and lazyview's own copy-set list in
-// tmp/lvs-guard-auto.sh), so what it takes from here instead. These name nothing but std, the
-// external crates of the copy set and each other: a `crate::` path to a service module from under
-// any of these paths breaks `--no-default-features`, and the `pub` items below are the library's
-// semver surface — every one of them a caller, not a hope (the per-use table lazywf keeps and
-// tmp/lvs-lwf-callers.sh read decide it item by item).
+// ---- the shared modules: the library shape, and the host-neutral modules --------------------------
+// Four of these paths are the definition's host-neutral modules (`.claude/agents/generic-guard.md`,
+// S3): `src/source/mod.rs` and the rest of `src/source/`, `src/access.rs`, `src/dedup/`, and
+// `src/otel.rs` and the rest of `src/otel/`. Their rules are the four module rules, in their own
+// headers, and S3's host-module grep is scoped to exactly those paths. What every module below
+// shares is a fact of the build rather than a rule carried here: a `crate::` path to a service
+// module from under any of these paths fails CI's `library shape (--no-default-features)` cell,
+// which builds the library with no service in it. The `pub` items
+// below are the library's semver surface — every one of them a caller, not a hope (the per-use
+// table lazywf keeps and tmp/lvs-lwf-callers.sh read decide it item by item).
 pub mod access;
 pub mod analyze;
 pub mod analyzer;

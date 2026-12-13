@@ -1,8 +1,9 @@
 //! The live proof of the PostgreSQL function vocabulary (PR S4c). `src/dialect/postgres.rs` owns
 //! the lists — which built-ins are nondeterministic, which are NULL-strict, which return text, which
 //! return `jsonb`, and the arrow rule (`->` is `jsonb`, `->>` is text) — and every entry is a claim
-//! about what a real PostgreSQL server does. `dialect/postgres.rs` is a copy-set file and may not
-//! reach `crate::livetest`, so the legs that check those claims against the server live here, in the
+//! about what a real PostgreSQL server does. `dialect/postgres.rs` names std, `sqlparser` and
+//! `anyhow` only, so it may not
+//! reach `crate::livetest`, and the legs that check those claims against the server live here, in the
 //! `pgsrc` host tests (the same reason the `pg_catalog` reads of `crate::pgsrc::catalog` prove
 //! themselves in `catalog`'s own `mod live`).
 //!

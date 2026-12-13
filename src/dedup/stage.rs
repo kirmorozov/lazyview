@@ -1,4 +1,4 @@
-//! Transaction boundaries and staging of the dedup core (proposal §5). Copy set: std,
+//! Transaction boundaries and staging of the dedup core (proposal §5). Host-neutral (H2): std,
 //! `super::{buffer, key}` only.
 //!
 //! Direct mode (`stage_txns == false`, lazyview): the ids of a normal transaction go straight into

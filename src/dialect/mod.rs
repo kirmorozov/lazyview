@@ -11,16 +11,13 @@
 //! identifier case rule. The MySQL family has all of them; [`postgres`] has its parse profile,
 //! its case rule, its source-read rendering (the build read's text `SELECT`, [`source_select`]),
 //! its function vocabularies and type kinds (`pgsrc-fn-vocab`) and its [`Scoping`] answers
-//! (`pgsrc-group-scope`); the copy-set files that decide a `GROUP BY`/`HAVING` scope or a
+//! (`pgsrc-group-scope`); the files that decide a `GROUP BY`/`HAVING` scope or a
 //! construct refusal ask [`scoping`] instead of assuming MySQL's. A new family adds
 //! its own answers next to these rather than branching on a server name at the call site.
 //!
-//! Copy set: lazy-wire-fire copies `src/dialect/mod.rs`, `src/dialect/mysql.rs` and
-//! `src/dialect/postgres.rs` verbatim, as one set (the two family files are this module's only
-//! children). These files reference only each other, std, external crates and [`crate::datum`]
-//! (another copy-set file, whose `time_param` owns the TIME parameter form the row normalizations
-//! ask for) — no host code — so the quoting answers the copy set calls (the forwarders in
-//! `crate::analyze::vocab`) compile standalone. The host layer adds everything lazyview-only: the
+//! These files reference only each other, std, external crates and [`crate::datum`] (whose
+//! `time_param` owns the TIME parameter form the row normalizations ask for) — no host code.
+//! The host layer adds everything lazyview-only: the
 //! DSN rules and the cross-family quoting dispatch live on the target's `Kind`, a re-export of
 //! [`Family`] (see `src/target/mod.rs`).
 
