@@ -2126,7 +2126,8 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
 // has to name the one file the writer still serves, and the set saved with it has to name every
 // transaction the writer had committed **before** the purge. The reader's own current file is rotated
 // out of the writer's list first, so a green run cannot be a case of the two servers' file counters
-// happening to agree, and the purge lands while the run is still behind the writer — a stream that has
+// happening to agree, and the purge takes transactions the run has provably never been sent — written
+// while the run, parked on a gate, had no dump session at all (#747) — because a stream that has
 // consumed everything the writer committed resumes by its GTID set straight over a purge, which is the
 // point of GTID resume and the one thing that would leave this case proving nothing. Opt-in like every
 // case that purges: `LAZYVIEW_TEST_PURGE_BINLOGS=1`.
@@ -2176,12 +2177,6 @@ fn read_endpoint_runtime_rebuild_anchors_at_the_stream_server() {
         ensure!(!before.is_empty(), "the writer reports no GTID set at all");
         // The rebuild policy, and a save often enough that the re-anchored position is in the row
         // when the run has streamed past it (the save's own deadline, not a window this case picks).
-        // The budget is the trigger's other half: the read-ahead queue that runs while a flush
-        // goes is `budget/32`, and with the container's own limit the queue is large enough to
-        // swallow the whole parked batch — the measured escape of every earlier version of this
-        // driver (the r7 lane logs: `anchored on the consumed GTID set` over each purge). Shorn
-        // to the floor the queue gives the run a couple of MiB and the dump thread stays parked,
-        // mid-batch, inside a file the purge is about to take away.
         let mut eng = ready(
             &ctx,
             &db,
@@ -2190,7 +2185,6 @@ fn read_endpoint_runtime_rebuild_anchors_at_the_stream_server() {
             &[
                 ("LAZYVIEW_ON_MISSING_BINLOG", "rebuild"),
                 ("LAZYVIEW_POSITION_PERSIST_MS", "200"),
-                ("LAZYVIEW_MEMORY_BUDGET_BYTES", "64Mi"),
             ],
         )
         .await?;
@@ -2391,52 +2385,6 @@ async fn binlog_files(db: &Db) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Rows one round of [`drive_the_rebuild`] writes, and the rows per statement. The batch has to be
-/// **more binlog than everything between the writer's dump thread and the run's consumed set can
-/// hold**: the read-ahead queue the engine drains while a flush runs (the run's own
-/// `LAZYVIEW_MEMORY_BUDGET_BYTES`/32, the case shrinks to a floor of a few MiB — the measured
-/// escape was the full queue swallowing the whole parked batch), the socket and the driver's
-/// buffers. That is what leaves the server's dump thread parked inside a file the purge is about to
-/// take away with the transactions behind it never delivered — while a run that was handed the
-/// whole batch re-anchors on its consumed GTID set and crosses the purge without a 1236 (what the
-/// first three versions of this case measured inert). Multi-row statements, because the point is
-/// bytes at the least server round-trip cost this host gives. The batch is written while the flush
-/// is parked, so the run can only consume it at one queue-full per refused flush (~5 s each), while
-/// the reader's own applier digests at megabytes a second: the park therefore holds with the bulk
-/// of the batch still in files the purge is about to take, never inferred from a clock.
-const LAG_ROWS: i64 = 200_000;
-const LAG_CHUNK: i64 = 1_000;
-
-/// Writes `count` rows into `entities` and their join partners, `LAG_CHUNK` rows per statement (see
-/// [`LAG_ROWS`] for why the shape of the write is the point).
-async fn add_rows_bulk(db: &Db, from: i64, count: i64) -> Result<()> {
-    let last = from + count - 1;
-    let mut stmts = Vec::new();
-    let mut start = from;
-    while start <= last {
-        let end = (start + LAG_CHUNK - 1).min(last);
-        let mut rows_e = Vec::new();
-        let mut rows_l = Vec::new();
-        for i in start..=end {
-            rows_e.push(format!("({i}, {}, {i})", i % 4));
-            rows_l.push(format!("({i}, {i}, 't{i}')"));
-        }
-        stmts.push(format!(
-            "INSERT INTO entities (id, grp, val) VALUES {}",
-            rows_e.join(",")
-        ));
-        stmts.push(format!(
-            "INSERT INTO links (id, entity_id, tag) VALUES {}",
-            rows_l.join(",")
-        ));
-        start = end + 1;
-    }
-    let mut c = db.conn().await?;
-    exec_all(&mut c, &stmts).await?;
-    c.disconnect().await.ok();
-    Ok(())
-}
-
 /// Moves the writer's writes to a fresh file and returns the name it now writes to: everything
 /// committed before this belongs to older files, which is what the round's purge asks the server to
 /// give up. Twice, so the file the stream was reading is older than the one the server keeps even if
@@ -2456,32 +2404,28 @@ async fn rotate_writer(db: &Db) -> Result<String> {
     opened
 }
 
-/// Whether the run has something left to read: the writer's own committed set against the set in the
-/// row the run saves (which trails the stream's boundary by one save). A run whose saved set already
-/// covers the writer's has consumed everything it can be given, and such a run resumes by its GTID set
-/// straight over a purge — so this is the fact the purge has to land inside of, asked of the servers
-/// rather than assumed from how long the batch took. A wrong "behind" costs a round, never a verdict.
-async fn behind_the_writer(db: &Db, maria: bool) -> Result<bool> {
-    let flavor = flavor_of(maria);
-    let row = saved_cursor(db).await?;
-    let have = lazyview::source::parse_set(flavor, cursor_set(&row).unwrap_or_default());
-    let want = lazyview::source::parse_set(flavor, &writer_set(db, maria).await?);
-    Ok(!lazyview::source::mysql::gtid_missing(&want, &have).is_empty())
+/// The writer's `Binlog Dump` sessions that are the run's: every one that is not the family's. The
+/// ids and the addresses snapshotted before the engine started are the family's own replica IO
+/// thread (see [`dump_sessions`]), and the case that cannot run without it has no business ending it.
+async fn run_dumps(db: &Db, family: &[u64], family_hosts: &[String]) -> Result<Vec<(u64, String)>> {
+    Ok(dump_sessions(db)
+        .await?
+        .into_iter()
+        .filter(|(id, host)| {
+            !family.contains(id) && !family_hosts.iter().any(|h| h == address(host))
+        })
+        .collect())
 }
 
-/// Ends the engine's own `Binlog Dump` sessions on the writer and says what it did. Never the
-/// family's: the ids and the addresses snapshotted before the engine started are its replica's own
-/// IO thread, and the case that cannot run without it has no business ending it. A KILL the writer
-/// answers with "no such thread" is this wants rather than a failure (deleting the file under a dump
-/// thread can end it on its own) — what is refused is a KILL that failed on a session still listed.
+/// Ends the run's own `Binlog Dump` sessions on the writer ([`run_dumps`]) and says what it did. A
+/// KILL the writer answers with "no such thread" is what this wants rather than a failure (the
+/// session can end on its own between the listing and the KILL) — what is refused is a KILL that
+/// failed on a session still listed.
 async fn end_engine_dumps(db: &Db, family: &[u64], family_hosts: &[String]) -> Result<Vec<String>> {
-    let live = dump_sessions(db).await?;
+    let live = run_dumps(db, family, family_hosts).await?;
     let mut c = db.conn().await?;
     let mut notes = Vec::new();
     for (id, host) in live {
-        if family.contains(&id) || family_hosts.iter().any(|h| h == address(&host)) {
-            continue;
-        }
         let r = exec(&mut c, &format!("KILL {id}")).await;
         match r {
             Ok(()) => notes.push(format!("ended the run's dump session {id} ({host})")),
@@ -2537,20 +2481,12 @@ async fn rotate_reader_off_the_writer(db: &Db, base: &str) -> Result<()> {
 const REBUILD_ARM_LINE: &str = "purged; rebuilding all views";
 
 /// Parks the run's flush: a gate session holds a `WRITE` lock on the materialized tables, so the
-/// stream loop stops at its next flush and with it stops pulling events off the socket. This is
-/// the only thing that makes this case's precondition durable, and it is durable because of where
-/// it stops the run: while a flush runs the loop reads ahead exactly one queue —
-/// `Config::mem::drain_max_bytes`, the case's own small `LAZYVIEW_MEMORY_BUDGET_BYTES`/32 — and
-/// then waits (backpressure) for the flush the lock is holding. The parked run therefore consumes
-/// the batch only up to that queue plus what the socket and the driver can still hold, and stands
-/// short of the rest until the lock is released; the batch is written to be several times that
-/// capacity ([`LAG_ROWS`]), so transactions the purge is about to remove are provably still
-/// behind the run's consumed set (the first three versions of this case learned the other way
-/// around by purging under a run that had already been given everything — the engine's log said
-/// `anchored on the consumed GTID set` and the stream did not notice the purge at all). Parked,
-/// the run cannot reach the transactions the purge is about to remove, which is what bars the GTID
-/// anchor (`stream.rs`: "the server has purged a transaction the set does not name") and forces
-/// the file/pos dump that answers 1236.
+/// run's next flush stands on it — and a run standing in a flush cannot open a binlog session. While
+/// a flush runs the stream loop only reads ahead into its bounded queue (`Engine::flush_draining`), a
+/// stream that ends goes into that queue as one more item (the queue closes on it, `Drained::open`),
+/// and a reconnect is started only by the loop, once the flush has returned and the queue has been
+/// handed over (`stream.rs`). The flush gives the gate up only at the engine's own bounds on the
+/// parked write, which [`gate_window`] keeps the case inside.
 ///
 /// The idiom is the one `chaos.rs` and `lifecycle.rs` park a build or a flush with. The returned
 /// session is the lock: it has to stay open until [`let_the_flush_run`] releases it.
@@ -2568,45 +2504,119 @@ async fn park_the_flush(db: &Db) -> Result<Conn> {
 }
 
 /// Releases [`park_the_flush`] and lets the run go: it finishes the parked flush, drains what the
-/// socket still holds, and then meets the missing file — as a dump thread dying on the file that was
-/// taken away under it, or as a reconnect that has to ask the writer for a position inside one.
+/// ended dump session had already sent, and then reconnects — to a writer that purged a transaction
+/// the run never received.
 async fn let_the_flush_run(gate: Conn) {
     let mut gate = gate;
     if let Err(e) = exec(&mut gate, "UNLOCK TABLES").await {
-        eprintln!("read_endpoint r7: releasing the parked flush failed: {e:#}");
+        eprintln!("read_endpoint: releasing the parked flush failed: {e:#}");
     }
     gate.disconnect().await.ok();
 }
 
-/// The set the run has saved as its consumed state, exactly as the row holds it ("" for none). Two
-/// samples of this, with real work asked of the servers between them, is the proof that a run stands
-/// parked: not moving while the writer keeps committing is the state the trigger needs.
-async fn saved_set(db: &Db) -> Result<String> {
-    Ok(cursor_set(&saved_cursor(db).await?)
-        .unwrap_or_default()
-        .to_string())
+/// The run's sessions that stand waiting for the gate's table lock: the processlist rows of this
+/// case's schema in a table-lock wait. The gate's own session holds the lock and waits for nothing,
+/// so it is never one of them; the schema scopes it, since every case of a lane shares the server.
+async fn gate_waiters(db: &Db) -> Result<Vec<u64>> {
+    let mut c = db.conn().await?;
+    let r = session_ids(
+        &mut c,
+        &format!("DB = '{}' AND STATE LIKE 'Waiting for table%lock'", db.name),
+    )
+    .await;
+    c.disconnect().await.ok();
+    r
 }
 
-/// Cuts the running stream on a position inside a purged file, waits for the arm to report itself,
+/// How long the steps between "the run waits on the gate" and the release may take together: half
+/// the shorter of the engine's own two bounds on the parked write — the table-lock wait its sessions
+/// set (`Config::lock_wait_s`) and the op bound it ends a target statement at
+/// (`Config::target_timeout`). Inside it the parked flush cannot have given up, so the run cannot
+/// have left it; the other half is margin for the round trips the steps themselves cost.
+fn gate_window(eng: &Engine) -> Duration {
+    Duration::from_secs(eng.cfg.lock_wait_s).min(eng.cfg.target_timeout) / 2
+}
+
+/// Asks the writer to give up every file older than `newest` until it lists that one file alone,
+/// within `bound`: `PURGE BINARY LOGS TO`, and while files are left the `… BEFORE NOW()` hammer
+/// `failover_purged_past_stops` uses too (MariaDB keeps files whose GTIDs its state still names and
+/// says nothing). What the writer last answered is the failure's evidence.
+async fn purge_to(db: &Db, newest: &str, bound: Duration) -> Result<()> {
+    let last = std::sync::Arc::new(std::sync::Mutex::new(String::from("not asked yet")));
+    let seen = std::sync::Arc::clone(&last);
+    let (d, keep) = (db.clone(), newest.to_string());
+    let r = wait_until(
+        "the writer to serve only the file it is writing to",
+        bound,
+        move || {
+            let (d, keep, last) = (d.clone(), keep.clone(), std::sync::Arc::clone(&last));
+            async move {
+                let mut c = d.conn().await?;
+                let mut answer = Vec::new();
+                let mut names = Vec::new();
+                for sql in [
+                    format!("PURGE BINARY LOGS TO '{keep}'"),
+                    "PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 SECOND".to_string(),
+                ] {
+                    if let Err(e) = exec(&mut c, &sql).await {
+                        answer.push(format!("{sql} said: {e:#}"));
+                    }
+                    names = rows(&mut c, "SHOW BINARY LOGS")
+                        .await?
+                        .into_iter()
+                        .filter_map(|row| row.first().cloned().flatten())
+                        .collect::<Vec<String>>();
+                    if names.len() == 1 && names[0] == keep {
+                        break;
+                    }
+                }
+                c.disconnect().await.ok();
+                *last.lock().unwrap() = format!("{answer:?}; the writer lists {names:?}");
+                Ok(names.len() == 1 && names[0] == keep)
+            }
+        },
+    )
+    .await;
+    r.with_context(|| {
+        format!(
+            "the writer would not come down to {newest} alone (its last answer: {}; the case's \
+             whole trigger is that exactly one file is left to be right about)",
+            seen.lock().unwrap()
+        )
+    })
+}
+
+/// Cuts the running stream on a position inside purged files, waits for the arm to report itself,
 /// and returns the one file the writer kept — the only name a correct re-anchor can produce.
 ///
-/// One round is: park the run's flush, write more binlog than the read-ahead queue, the socket and
-/// the driver's buffers together can hold (so the run is provably short of it and the server's dump
-/// thread is parked too, inside a file that is about to be gone), rotate
-/// the writer twice so those transactions belong to older files, prove the run really is parked and
-/// short of them, purge (`PURGE BINARY LOGS TO`, then the `… BEFORE …` hammer, asked until the server
-/// gives the files up — a file a dump thread still holds is refused outright, and MariaDB is known to
-/// keep files whose GTIDs its state still needs without saying so: the same two refusals
-/// `failover_purged_past_stops` records, with its same second hammer), end the run's dump sessions so
-/// the held file goes and the reconnect is queued, rotate the reader off the writer's list, and let
-/// the run go. Both roads then reach `on_missing_binlog`: the mid-run `Some(Err(_))` arm of
-/// `stream.rs` when the thread's file vanished under it, and the 1236 of a file/pos dump — which is
-/// the only anchor the run may use, because the transactions it can never consume are now in the
-/// server's purged set.
+/// The trigger is placed, not raced (#747). The arm is reached only by a run whose next dump has to
+/// ask the writer for something it purged: the MySQL family holds the anchor back to file/pos while
+/// the server's purged set names a transaction the consumed set does not (`stream.rs`), and MariaDB
+/// refuses the GTID dump itself (1236) when the consumed state is older than its oldest file. Both
+/// need a transaction in the purged files that the run never received — and a park alone cannot
+/// bound what the run receives: everything a dump session has *sent* reaches the run however long it
+/// is parked, because the server's socket, the port proxy and the client's socket buffer it. That
+/// was #747's red (mariadb114a, CI run 49123762983): a 15 MB batch a GitHub runner's buffers
+/// swallowed whole, the ended session's last read at `mariadb-bin.000005:434` — inside the file the
+/// purge kept — and the reconnect `anchored on the consumed GTID set` over each of four purges. So
+/// those transactions are written where no session of the run exists:
 ///
-/// A round that leaves the run streaming without the arm is retried, up to four times: every wait in
-/// here is the harness's bounded wait on a fact (the listing, the saved row, the engine's own log),
-/// none is a window.
+/// 1. park the run's flush on the gate, send it a change, and see its session wait on the gate's
+///    lock (the processlist, scoped to the case's schema): from here the run cannot open a dump
+///    session until the gate is released ([`park_the_flush`]);
+/// 2. end the run's dump sessions, and see the writer list none;
+/// 3. write the transactions: committed while no session of the run is open, they can reach the run
+///    only through a dump it opens later;
+/// 4. rotate the writer twice and purge down to the newest file;
+/// 5. rotate the reader off the writer's list (a re-anchor asked on the read endpoint then names a
+///    file no dump can open);
+/// 6. prove from the servers that the park held across steps 2-5 — the run still waits on the gate
+///    and still has no dump session — and release it.
+///
+/// The released run finishes its flush, drains what the ended session had sent, and its next dump
+/// asks for a position the writer purged: the arm, in one round. Every wait is the harness's bounded
+/// wait on a fact; steps 2-5 share one budget ([`gate_window`]), so the engine's own clock cannot
+/// release the gate first.
 async fn drive_the_rebuild(
     ctx: &Ctx,
     db: &Db,
@@ -2620,161 +2630,101 @@ async fn drive_the_rebuild(
         .iter()
         .map(|(_, host)| address(host).to_string())
         .collect();
-    let mut from = 1000i64;
-    for round in 0..4u32 {
-        let gate = park_the_flush(db).await?;
-        let mut newest = String::new();
-        let mut parked = false;
-        for attempt in 0..3 {
-            add_rows_bulk(db, from, LAG_ROWS).await?;
-            from += LAG_ROWS;
-            newest = rotate_writer(db).await?;
-            // The park's proof, from the servers rather than from a clock: the saved set must be
-            // short of the writer's committed set (so the run has something it cannot reach) and must
-            // not have moved across a real round trip (so it is not merely about to catch up).
-            let (before, behind) = (saved_set(db).await?, behind_the_writer(db, maria).await?);
-            let listed = binlog_files(db).await?;
-            let after = saved_set(db).await?;
-            let once_more = saved_set(db).await?;
-            parked = behind && before == after && after == once_more;
-            ctx.log(format!(
-                "round {round} attempt {attempt}: parked={parked} saved set {before:?} after the \
-                 writer's listing {after:?}, short of its committed set: {behind} (the writer holds \
-                 {} file(s), purging to {newest})",
-                listed.len()
-            ));
-            if parked {
-                break;
-            }
-        }
-        if !parked {
-            let_the_flush_run(gate).await;
-            ctx.log(format!(
-                "round {round}: the run would not stay parked on the view tables, so nothing was \
-                 purged this round"
-            ));
-            continue;
-        }
-        let stmt = format!("PURGE BINARY LOGS TO '{newest}'");
-        let late = "PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 SECOND".to_string();
-        let why = std::sync::Arc::new(std::sync::Mutex::new(String::from("not asked yet")));
-        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let polls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (db2, fam, hosts, newest2) = (
-            db.clone(),
-            family_ids.clone(),
-            family_hosts.clone(),
-            newest.clone(),
-        );
-        let (why2, notes2, polls2) = (
-            std::sync::Arc::clone(&why),
-            std::sync::Arc::clone(&notes),
-            std::sync::Arc::clone(&polls),
-        );
-        let purged = wait_until(
-            "the writer to serve only the file it is writing to",
-            Duration::from_secs(120),
-            move || {
-                let (d, sql, late, why, notes, polls, keep, fam, hosts) = (
-                    db2.clone(),
-                    stmt.clone(),
-                    late.clone(),
-                    std::sync::Arc::clone(&why2),
-                    std::sync::Arc::clone(&notes2),
-                    std::sync::Arc::clone(&polls2),
-                    newest2.clone(),
-                    fam.clone(),
-                    hosts.clone(),
-                );
-                async move {
-                    let n = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let mut c = d.conn().await?;
-                    let mut answer = match exec(&mut c, &sql).await {
-                        Ok(()) => String::from("the purge answered"),
-                        Err(e) => format!("{sql} said: {e:#}"),
-                    };
-                    let left = rows(&mut c, "SHOW BINARY LOGS").await?;
-                    c.disconnect().await.ok();
-                    let names: Vec<String> = left
-                        .iter()
-                        .filter_map(|row| row.first().cloned().flatten())
-                        .collect();
-                    if names.len() == 1 && names[0] == keep {
-                        *why.lock().unwrap() = answer;
-                        return Ok(true);
-                    }
-                    // A file the parked run's dump thread still holds is what a server will not give
-                    // up, so after a few polls of refusal that thread is ended: the run stays parked,
-                    // so this cannot let it slip ahead, and the reconnect it queues is exactly the
-                    // connect that has to fail with the 1236 this case is about.
-                    if n >= 20 {
-                        let note = end_engine_dumps(&d, &fam, &hosts).await?;
-                        if !note.is_empty() {
-                            let held = notes.lock().unwrap();
-                            if held.is_empty() {
-                                drop(held);
-                                notes.lock().unwrap().extend(note);
-                            }
-                        }
-                    }
-                    if n >= 400 {
-                        let mut c = d.conn().await?;
-                        let r = exec(&mut c, &late).await;
-                        c.disconnect().await.ok();
-                        r.context("the writer's answer to PURGE BINARY LOGS BEFORE NOW()")?;
-                        answer.push_str(
-                            "; PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 SECOND asked too",
-                        );
-                    }
-                    *why.lock().unwrap() = format!("{answer}; the writer lists {names:?}");
-                    Ok(false)
-                }
-            },
-        )
-        .await;
-        // The run's own dump sessions are ended whether the purge needed help or not: it releases a
-        // file the parked thread was reading, and it is what queues the reconnect that reaches the
-        // arm by the second road (`stream.rs`'s hold-back: the run may not anchor on a GTID set while
-        // the server has purged a transaction its set does not name — and these it can never consume).
-        let killed = end_engine_dumps(db, &family_ids, &family_hosts).await?;
-        if !killed.is_empty() {
-            ctx.log(format!(
-                "round {round}: {newest} purged, {}",
-                killed.join(", ")
-            ));
-        }
-        rotate_reader_off_the_writer(db, base).await?;
-        let_the_flush_run(gate).await;
-        purged.with_context(|| {
+    let window = gate_window(eng);
+    let gate = park_the_flush(db).await?;
+    let placed =
+        purge_behind_the_parked_run(ctx, db, base, maria, window, &family_ids, &family_hosts).await;
+    let_the_flush_run(gate).await;
+    let newest = placed?;
+    // The released flush first applies what was queued while it was parked; the stream then meets
+    // the ended session and the reconnect that has to ask the writer for a purged position. The
+    // bound is the harness's own, not a window: the arm's line answers the moment the 1236 arrives.
+    let line = wait_line(eng, REBUILD_ARM_LINE, t_catchup())
+        .await
+        .with_context(|| {
             format!(
-                "the writer would not come down to {newest} alone (its last answer: {}; the case's \
-                 whole trigger is that exactly one file is left to be right about)",
-                why.lock().unwrap()
+                "the run was parked with no dump session while the writer committed, rotated and \
+                 purged past it, so its next dump had to ask for a purged position — and the \
+                 runtime MissingBinlog arm (LAZYVIEW_ON_MISSING_BINLOG=rebuild) never said so \
+                 (the writer serves only {newest})"
             )
         })?;
-        // The released flush first applies what the parked read-ahead queued (one queue-full of
-        // the run's own shrunk budget), and only then does the stream meet the closed dump
-        // session and the reconnect that asks the writer for a position in a purged file. The
-        // bound is the harness's generous one, not a window: the arm's line answers the moment
-        // the 1236 arrives.
-        match wait_line(eng, REBUILD_ARM_LINE, Duration::from_secs(180)).await {
-            Ok(line) => {
-                ctx.log(format!(
-                    "round {round}: the arm was entered once the writer served only {newest} — the \
-                     engine says {line}"
-                ));
-                return Ok(newest);
-            }
-            Err(e) => ctx.log(format!(
-                "round {round}: the purge left the run streaming (no {REBUILD_ARM_LINE:?} yet: \
-                 {e:#}); parking it again and asking once more"
-            )),
-        }
-    }
-    bail!(
-        "four rounds of parking the run, writing behind it and purging under it never reached the \
-         runtime MissingBinlog arm (LAZYVIEW_ON_MISSING_BINLOG=rebuild)"
+    ctx.log(format!(
+        "the arm was entered once the writer served only {newest} — the engine says {line}"
+    ));
+    Ok(newest)
+}
+
+/// Steps 1-6 of [`drive_the_rebuild`], all while the gate is held; returns the one file the writer
+/// kept. The caller releases the gate whatever this answers.
+async fn purge_behind_the_parked_run(
+    ctx: &Ctx,
+    db: &Db,
+    base: &str,
+    maria: bool,
+    window: Duration,
+    family: &[u64],
+    family_hosts: &[String],
+) -> Result<String> {
+    // 1. A change both views read sends the run into a flush on the gated tables.
+    add_rows(db, 1000, 1000).await?;
+    converge(
+        "the run's flush to wait on the gate's table lock",
+        t_catchup(),
+        || async { Ok(!gate_waiters(db).await?.is_empty()) },
     )
+    .await
+    .context("the run never stood on the gate: no session of its schema waited for the lock")?;
+    let parked = gate_waiters(db).await?;
+    let until = Instant::now() + window;
+    let left = move || until.saturating_duration_since(Instant::now());
+
+    // 2. The run's dump sessions end; the parked run cannot open another.
+    let ended = end_engine_dumps(db, family, family_hosts).await?;
+    converge(
+        "the writer to list no dump session of the run",
+        left(),
+        || async { Ok(run_dumps(db, family, family_hosts).await?.is_empty()) },
+    )
+    .await
+    .context("the run's dump sessions outlived their KILL")?;
+
+    // 3. What the run can never have been sent.
+    add_rows(db, 1001, 1003).await?;
+    let committed = writer_set(db, maria).await?;
+
+    // 4. Into older files, and those files gone.
+    let newest = rotate_writer(db).await?;
+    purge_to(db, &newest, left()).await?;
+
+    // 5. The reader's own file off the writer's list.
+    rotate_reader_off_the_writer(db, base).await?;
+
+    // 6. The park held across 2-5, from the servers: the run still waits on the gate, and the writer
+    //    lists no dump session of the run — a run that had left its flush would have reconnected,
+    //    and its new session would have been sent everything above.
+    let still = gate_waiters(db).await?;
+    let dumps = run_dumps(db, family, family_hosts).await?;
+    ensure!(
+        !still.is_empty(),
+        "the run left the gate before it was released (its sessions {parked:?} waited on it, none \
+         does now): the window {window:?} did not hold inside the engine's own bounds"
+    );
+    ensure!(
+        dumps.is_empty(),
+        "the run opened a dump session while it was meant to stand on the gate ({dumps:?}): the \
+         transactions written behind it may have reached it"
+    );
+    ctx.log(format!(
+        "parked on the gate (sessions {parked:?}, still {still:?}); {}; wrote behind it to \
+         {committed:?}; the writer serves only {newest}; no dump session of the run",
+        if ended.is_empty() {
+            "the run had no dump session to end".to_string()
+        } else {
+            ended.join(", ")
+        }
+    ));
+    Ok(newest)
 }
 
 /// One read on a session that carries the guard the engine sets on a Group Replication reader.
