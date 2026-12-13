@@ -1272,7 +1272,10 @@ fn overload_log_gate(slot: &mut (Option<Instant>, u64), now: Instant) -> Option<
 /// chain; this WARN is what makes the lag visible at the default level. Returns `Some(count)`
 /// when this call logged (and `None` when it folded) so the unit test can watch the rate
 /// limiter without a live engine or a log subscriber. Called from the overload arm only
-/// (rare by definition: the source or target just overloaded).
+/// (rare by definition: the source or target just overloaded). A write's lock conflict (a 1213
+/// deadlock, a 1205 lock wait timeout) also names the statement it ended (#331,
+/// [`mv::LockConflict`]): which of a chunk's statements crossed another writer's is the question
+/// such a line has to answer.
 fn note_overload(
     metrics: &Metrics,
     what: &str,
@@ -1303,11 +1306,15 @@ fn note_overload(
         }
     };
     let count = due?;
+    let statement = e
+        .downcast_ref::<mv::LockConflict>()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
     warn!(
         policy = policy.name,
         attempt,
         count,
-        "{what}: {}; retry {attempt} of {}",
+        "{what}: {}{statement}; retry {attempt} of {}",
         e.root_cause(),
         policy.attempts
     );
