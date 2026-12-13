@@ -12,7 +12,7 @@ accounts and their `GRANT`s: [server setup](server-setup.md#advanced-setup-recom
 | run | command | what it does | account |
 |---|---|---|---|
 | setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and safe to run twice at once or again after a run that was killed: an `ADD` another setup run already made converges, and a run that converged re-checks the whole schema with the operations run's own pre-flight before it says ready. It builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
-| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It issues no DDL on lazyview's own tables except one `CREATE TABLE IF NOT EXISTS` of the commit fence, which it sends itself when the server orders commits and that table is absent (`src/fence.rs:78-95`); everything else it checks through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account. Because that CREATE runs only while the table is absent, an account without `CREATE` works once the table exists (`src/fence.rs:75-77`) | consumption (no DDL on lazyview's own tables beyond that one fence `CREATE`) |
+| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It issues no DDL on lazyview's own tables except one `CREATE TABLE IF NOT EXISTS` of the commit fence, which it sends itself when the server orders commits and that table is absent (`probe`, [`src/fence.rs`](../src/fence.rs)); everything else it checks through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account. Because that CREATE runs only while the table is absent, an account without `CREATE` works once the table exists | consumption (no DDL on lazyview's own tables beyond that one fence `CREATE`) |
 
 View tables are **not** lazyview's own tables: their DDL (build, swap, drop) stays in the
 operations run, as always. `lazyview setup` is also a CI check: an invalid definition is exit `1`.
@@ -187,34 +187,34 @@ curl -s -H "Authorization: Bearer $(cat /run/secrets/lazyview_health_token)" \
 
 How long a catch-up may take. `applied` moves only when a flush finishes, so two of the engine's
 own retry bounds say how long a healthy instance can stand still. Both numbers are the harness's
-own public bounds, `statement_op` and `connect_cycle` (`tests/common/engine.rs:472` and `:461`),
+own public bounds, `statement_op` and `connect_cycle` ([`tests/common/engine.rs`](../tests/common/engine.rs)),
 which is also how the suites size their waits. One statement of a refresh, on a target that
 answers nothing until the timeout, costs `LAZYVIEW_TARGET_TIMEOUT_MS` (60 s) for every try the
-statement policy allows: the live `Policy::STATEMENTS` (`src/supervisor.rs:65-73`,
+statement policy allows: the live `Policy::STATEMENTS` ([`src/supervisor.rs`](../src/supervisor.rs),
 `pub const STATEMENTS`) is 3 retries on top of the first try, and `retrying` runs the operation
-until `next_try` says no more (`src/supervisor.rs:1327-1349`), so
+until `next_try` says no more ([`src/supervisor.rs`](../src/supervisor.rs)), so
 `Policy::STATEMENTS.attempts + 1` tries — priced the same way by the policy's own comment as
-`(Policy::STATEMENTS.attempts + 1) × target_timeout` (`src/supervisor.rs:43-52`) — plus the
+`(Policy::STATEMENTS.attempts + 1) × target_timeout` (`Policy`'s doc comment, [`src/supervisor.rs`](../src/supervisor.rs)) — plus the
 `backoff` waits between the tries, `base · 2^(n−1)` capped and jittered ±50 %
-(`src/supervisor.rs:312-325`; `supervisor::backoff_max` gives the widest case, `:327-336`):
+(`backoff` and `backoff_max`, [`src/supervisor.rs`](../src/supervisor.rs)):
 about 240.5 s. Both loops, `retrying` and `retrying_mut`, decide through that one shared step
-`supervisor::next_try` (`src/supervisor.rs:1299-1325`) — the overload predicate, the two
+`next_try` ([`src/supervisor.rs`](../src/supervisor.rs)) — the overload predicate, the two
 counters, the folding WARN and the liveness beat — so the statement retry never repeats a failed
 write connect or a zombie fence that could not confirm. One failed reconnect round of the
 binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
-`src/engine/connect.rs:226`), the waits between them (1 s doubling, capped at 30 s;
-`src/supervisor.rs:82-89`) and the one cap wait that follows a run which failed entirely
-(`src/engine/stream.rs:678-682`): about 152.5 s. That bound counts the policy's attempts as tries; the
-stream loop runs the same policy through `retrying` (`src/engine/stream.rs:643-664`), so a run that
+[`src/engine/connect.rs`](../src/engine/connect.rs)), the waits between them (1 s doubling, capped at 30 s;
+`Policy::CONNECT` in [`src/supervisor.rs`](../src/supervisor.rs)) and the one cap wait that follows a run which failed entirely
+(the reconnect loop in `stream`, [`src/engine/stream.rs`](../src/engine/stream.rs)): about 152.5 s. That bound counts the policy's attempts as tries; the
+stream loop runs the same policy through `retrying` (the same `stream`, [`src/engine/stream.rs`](../src/engine/stream.rs)), so a run that
 goes to its widest is one timeout and one wait longer. The two can follow one another — a flush
 whose statement times out, then the stream's own reconnect — so an engine can go a little over
 393 s by these bounds without advancing `applied` and be perfectly healthy: the retry loop beats
 the liveness heartbeat every round, so `/livez` stays up while it retries. A source that goes
 silent under one of the engine's own statements is bounded the same way: the statement is given
 up after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound
-(`supervisor::CONNECT_TIMEOUT`, 10 s, `src/supervisor.rs:117`) — the engine ends it only when a
+(`supervisor::CONNECT_TIMEOUT`, 10 s, [`src/supervisor.rs`](../src/supervisor.rs)) — the engine ends it only when a
 connect of its own to the source gets no answer — and the reconnect that follows costs one more
-connect bound every 30 s while the silence lasts (`SRC_PING`, `src/engine/connect.rs:285`). A
+connect bound every 30 s while the silence lasts (`SRC_PING`, [`src/engine/connect.rs`](../src/engine/connect.rs)). A
 silent metadata endpoint is bounded the same way: a position save or a state-row write on it ends
 after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound, and the reconnect that
 follows costs one more connect bound at every save the loop attempts while that endpoint stays
