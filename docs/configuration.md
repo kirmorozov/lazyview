@@ -401,7 +401,7 @@ lock and the fence counter, and it is not telemetry's to use.
 ### What is traced
 
 Spans, one per unit of work, with the attributes a backend groups on. `lazyview.binlog.*` are opened
-by the copy-set reader ([`src/binlog/stream.rs`](https://github.com/kirmorozov/lazyview/blob/main/src/binlog/stream.rs));
+by the binlog reader ([`src/binlog/stream.rs`](https://github.com/kirmorozov/lazyview/blob/main/src/binlog/stream.rs));
 the rest by the engine and the coordinator.
 
 | span | one per | attributes |
@@ -437,15 +437,19 @@ by 3 s so a collector that has gone cannot hold a shutdown open.
 
 ### Why an embedder sees the same traces
 
-`src/otel.rs`, `src/otel/**` and the binlog reader are copied verbatim by
-[lazy-wire-fire](https://github.com/kirmorozov/lazy-wire-fire) (its copy set). The `traceparent` of a
-source transaction is therefore stamped **inside the reader**, at read time, and handed out by
-`BinlogReader::tx_parent()`: a copied reader stamps it too, and the delivery it later merges those
-rows into can link back to the transaction — in the same process or another one. The module reads no
-`LAZYVIEW_*` variable and imports nothing outside the copy set: what the host knows (the resolved
-file, the service name and version, the source's identity) arrives as parameters of `otel::init`,
-which is how lazy-wire-fire feeds its own — its own switch, `LAZYWF_OTEL`, stays on its side of that
-seam.
+[lazy-wire-fire](https://github.com/kirmorozov/lazy-wire-fire) does not copy this code: it takes the
+crate as a git dependency pinned to one rev, with `default-features = false` plus `otel-otlp` (and
+`testkit` for its tests). The binlog reader and the telemetry module it runs are this crate's own
+code at that rev, so a fix to shared code lands here first and lazy-wire-fire bumps its pin. The
+`traceparent` of a source transaction is stamped **inside the reader**, at read time, and handed out
+by `BinlogReader::tx_parent()`: the same reader stamps it for the embedder, and the delivery it
+later merges those rows into can link back to the transaction — in the same process or another one.
+The telemetry module reads no `LAZYVIEW_*` variable and imports nothing outside `src/otel.rs` and
+`src/otel/**`: what the host knows (the resolved config file, the service name and version, the
+source's identity, and the instrumentation scope that names its spans and attributes) arrives as
+parameters of `otel::init`, which is how lazy-wire-fire feeds its own — its switch is the standard
+`OTEL_CONFIG_FILE`, which the host reads and hands to `otel::gate`, so it stays on that host's side
+of the seam.
 
 ### Prometheus, and the other two signals
 
