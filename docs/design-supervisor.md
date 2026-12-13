@@ -178,7 +178,7 @@ everywhere are under it. A slow target stalls admission, then reads, then (§3) 
 | `LAZYVIEW_MAX_TARGET_CONCURRENCY` | `4` | write pool size per target (incl. `source`); override `LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY` |
 | `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` | row admission budget (§4.5) |
 | `LAZYVIEW_CPU_WORKERS` | `min(4, max(1, cores/4))` | concurrent off-reactor diffs |
-| `LAZYVIEW_STALE_AFTER_MS` | — | **removed** (nothing read it). What holds the saved position back is each maintained version's own floor instead: a definition change not reconciled yet, the changes the live version owes its table, an id the dedup core holds, the images remembered for a lookup, a behind target, a build in flight (`FloorPin`, `src/engine/mod.rs:244`; `floor_pins_of`, `src/engine/lag.rs:398`) — and a view in `error` is skipped by the whole scan, so it holds nothing back |
+| `LAZYVIEW_STALE_AFTER_MS` | — | **removed** (nothing read it). What holds the saved position back is each maintained version's own floor instead: a definition change not reconciled yet, the changes the live version owes its table, an id the dedup core holds, the images remembered for a lookup, a behind target, a build in flight (`FloorPin`, [`src/engine/mod.rs`](../src/engine/mod.rs); `floor_pins_of`, [`src/engine/lag.rs`](../src/engine/lag.rs)) — and a view in `error` is skipped by the whole scan, so it holds nothing back |
 
 Code constants, documented in `supervisor.rs`: L0 = 2, band 1.3/1.8, tolerance 1.5, decrease factors
 0.5/0.75, 24 sub-windows of 5 s, min chunk 100, offload at 4096 rows / 64k datums, 3 retries, 50 ms backoff.

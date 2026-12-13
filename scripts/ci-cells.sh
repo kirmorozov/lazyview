@@ -300,6 +300,17 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
 # Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides. (No
 # apostrophe in this block: it sits inside the single-quoted MAP assignment.)
+# the S4f copy-set flags (#57): its two tests ask a real server what the copy-set flags claim --
+# the catalog side (gtid, two_phase, cursor_purgeable and the three MySQL-quirk flags pinned false,
+# each read from pg_catalog) and the decoded-stream side (generated_in_image, old_image,
+# cascades_logged, ddl_in_stream, each asserted as flag == what the server actually did). So they
+# are pgsrc legs of the step "copy-set flag verdict (pg17 + pg18 + pg19, blocking)" of
+# integration-pgsrc, with the same require-by-name gate as the failover readiness and preflight
+# legs. A group cell has no source to decode from, so there they would only print a SKIP for the
+# guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
+# Rule 2 fails when a leg runs where this rule does not route, rule 5 fails when a leg stops being
+# run by name, and rule 7 pins both sides. (No apostrophe in this block.) Both rules are PGSRC_PATHS
+# of the leg files that run these suites, which pgsrc_rules_table() splices above.
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -737,9 +748,12 @@ pgsrc_legs_table() {
         for (i = 1; i <= n; i++) {
           if (i <= 2) continue                                    # the runner and the manifest
           if (w[i] == "--") { dd = 1; continue }
-          if (!dd) { if (bin == "" && w[i] !~ /^-/) bin = w[i]; continue }
+          if (!dd) { if (bin == "" && w[i] !~ /^-/ && w[i] != "") bin = w[i]; continue }
           if (w[i] == "--exact") { ex = 1; continue }
-          if (ex && w[i] !~ /^-/) names[++nn] = w[i]
+          # the documented value ends with a space before its closing quote, and split() on whitespace
+          # hands that trailing space back as one empty token: an empty name printed a leg row with no
+          # filter, which is the shape rule 2 of the self-test died on ("uu[0]: unbound variable").
+          if (ex && w[i] !~ /^-/ && w[i] != "") names[++nn] = w[i]
         }
         next
       }
@@ -1306,18 +1320,18 @@ self_test() {
   #     ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN scripts/pgsrc-legs.d/ -- scripts/ci-pgsrc-legs.sh
   #     holds the same names as its PGSRC_LEGS_PINNED so the CI step refuses a shortened directory and
   #     not only the gate, and the two cases after this one fail when the lists drift from each other or
-  #     from the directory. Nothing here is a formality: the rule the twenty-two step bodies this job
+  #     from the directory. Nothing here is a formality: the rule the twenty-three step bodies this job
   #     moved out of .github/workflows/ci.yml used to state in their own comments was "a leg that stops
   #     running turns that step red instead of vanishing quietly", and the two false greens of
   #     2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the same
   #     class of hole -- a gate that reads what is there instead of what must be there.
   local leg_pin='
     build-read                boundaries                  cursor                    ddl-check
-    fence                     generic                     items                     metrics
-    pg-source-tests           pgsrc-catalog               pgsrc-fn-vocab            pgsrc-group-scope
-    pgsrc-walsender-tests     preflight                   publication-truncate      ready
-    row-decode                slot                        smoke                     transport
-    transport-tls-pg17-tls    truncation
+    fence                     flags                       generic                   items
+    metrics                   pg-source-tests             pgsrc-catalog             pgsrc-fn-vocab
+    pgsrc-group-scope         pgsrc-walsender-tests       preflight                 publication-truncate
+    ready                     row-decode                  slot                      smoke
+    transport                 transport-tls-pg17-tls      truncation
   '
   local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
   # the names as the directory declares them: the same lines the readers parse, with any quoting the
@@ -1618,6 +1632,14 @@ self_test() {
   #    main). A change to either must therefore run all of them, so the route is `full`: narrowed
   #    to `base` here, a broken gate would ship while every job it guards stayed green. lint runs
   #    both --self-tests.
+  #    The next two pins are the S4f copy-set flag leg (#57): tests/pgsrc_flags.rs is the only place
+  #    the copy-set SourceCaps answers (Flavor::Postgres::caps, src/source/postgres/mod.rs) are
+  #    checked against what a real server does -- the catalog side asks pg_catalog, the stream side
+  #    decodes pgoutput and compares the message to the flag -- so neither may ever stop selecting
+  #    the job that has a PostgreSQL source: narrowed to `base` alone, a flag that quietly flipped
+  #    (two_phase set for a slot created without it, old_image claimed for a table published with
+  #    no FULL replica identity) would ship while integration-pgsrc stayed green -- the vacuous-flag
+  #    class of bug the #57 audit exists to catch.
   local pin_path pin_need pin_u pin_req pin_x pin_hit
   #    The last pin is scripts/guard-mechanical.sh, the mechanical half of the generic guard: it runs as
   #    a step of `lint`, the job scripts/ci-cells.sh --required names for every code diff, so the route
@@ -1650,6 +1672,8 @@ tests/pgsrc_metrics.rs   pgsrc/full
 src/pgsrc/stream.rs      pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
 src/source/postgres/cursor.rs pgsrc/full
+tests/pgsrc_flags.rs     pgsrc/full
+src/source/postgres/mod.rs pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 scripts/guard-mechanical.sh      base/full

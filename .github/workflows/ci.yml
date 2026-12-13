@@ -3927,6 +3927,18 @@ jobs:
     # writable session is accepted for, so the refusal is the session and not the table; the primary
     # renders synced false even beside a real physical slot (docs 17 §52.19) and the test pins that
     # this never gates the verdict.
+    # Part (12), the S4f copy-set flag verdict (tests/pgsrc_flags.rs), runs on that same grid and
+    # gate: the SourceCaps the copy set answers for this flavor (src/source/postgres/mod.rs) are
+    # checked against what the SERVER says, both sides of it. The catalog side asks pg_catalog —
+    # is GTID a property of a PostgreSQL source, is two-phase off because the slot was created
+    # without the option, can the cursor be purged away — and the three MySQL-quirk flags a
+    # PostgreSQL server cannot have are pinned false by the server's own answers. The stream side
+    # decodes the pgoutput records pgsrc::stream delivered and asserts each flag as what the server
+    # did: a generated column arrives in the image or it does not, the old image comes as a full
+    # image or it does not, a cascade arrives as rows of its own, a DDL arrives as no record at all.
+    # Each flag is an equality between the copy set's answer and the server's, so the vacuous-flag
+    # class of bug the #57 audit exists to catch — a flag quietly flipped, the stream then
+    # trusting it — fails here on the first pin instead of shipping green.
     name: integration (postgres source, pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -4042,7 +4054,7 @@ jobs:
       # exact command of its row (the header of scripts/ci-pgsrc-legs.sh is the format). A new
       # PostgreSQL-source PR adds a file there and touches no shared list: neither this job's steps
       # nor the tables of scripts/ci-cells.sh (#707's `# ci-run-block:` convention, extended to
-      # this job). The prose of the twenty-two steps this one replaces lives in the files, above
+      # this job). The prose of the twenty-three steps this one replaces lives in the files, above
       # each row's fields; the readers scripts/ci-cells.sh and scripts/named-flakes-check.sh parse
       # those files the same way they parsed the step bodies here, so what runs, what the map
       # routes and which names must be green are still read from CI's own text.
