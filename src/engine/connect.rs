@@ -564,7 +564,9 @@ pub(super) async fn session_sql_mode(conn: &mut Conn) -> Result<String> {
 }
 
 /// Identity of the server that writes the binlog: a saved position only means something on
-/// that server. MySQL/Percona: `@@server_uuid`; MariaDB: server id and GTID domain.
+/// that server. The *statement* is the flavor's (`Flavor::identity_sql`: the MySQL family names the
+/// uuid its events carry, MariaDB its `server_id` with the GTID domain, S4f), so this function holds
+/// no table of per-product SQL — it asks, reads the one row, and owns the test hook.
 /// `fail_first` (test hook `LAZYVIEW_TEST_FAIL_IDENTITY`) fails the first such `try_no` reads
 /// of one start: a stand-in for a connection blip on this read.
 pub(crate) async fn server_identity(
@@ -576,17 +578,7 @@ pub(crate) async fn server_identity(
     if fail_first.is_some_and(|n| try_no <= n) {
         bail!("injected identity failure");
     }
-    let sql = match flavor {
-        Flavor::MySql | Flavor::Percona => "SELECT CAST(@@server_uuid AS CHAR)",
-        Flavor::MariaDb => "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)",
-        // The identity of this flavor is not a session variable: it is the cluster identity of
-        // the slot row's server (`pg_control_system`'s `system_identifier` with the database
-        // name, ha plan §3.2), carried on the cursor and compared by `pgsrc::resume::verdict`.
-        // Asking a PostgreSQL server for `@@server_uuid` would be the MySQL-shaped lie the
-        // explicit arm exists to refuse; nothing reaches it anyway (the config refuses a
-        // `postgres://` source and `Reader::arm_of` refuses the family until the S-series).
-        Flavor::Postgres => bail!("PostgreSQL sources are not supported yet"),
-    };
+    let sql = flavor.identity_sql()?;
     let v: Option<Option<String>> = conn.query_first(sql).await?;
     Ok(v.flatten().unwrap_or_default())
 }

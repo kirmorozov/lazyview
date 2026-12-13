@@ -303,6 +303,17 @@ tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides. (No
 # apostrophe in this block: it sits inside the single-quoted MAP assignment.)
 tests/pgsrc_fence.rs                     base lts pgsrc
+# the S4f copy-set flags (#57): its two tests ask a real server what the copy-set flags claim --
+# the catalog side (gtid, two_phase, cursor_purgeable and the three MySQL-quirk flags pinned false,
+# each read from pg_catalog) and the decoded-stream side (generated_in_image, old_image,
+# cascades_logged, ddl_in_stream, each asserted as flag == what the server actually did). So they
+# are pgsrc legs of the step "copy-set flag verdict (pg17 + pg18 + pg19, blocking)" of
+# integration-pgsrc, with the same require-by-name gate as the failover readiness and preflight
+# legs. A group cell has no source to decode from, so there they would only print a SKIP for the
+# guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
+# Rule 2 fails when a leg runs where this rule does not route, rule 5 fails when a leg stops being
+# run by name, and rule 7 pins both sides. (No apostrophe in this block.)
+tests/pgsrc_flags.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -682,6 +693,8 @@ pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_
 pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
+pgsrc_flags         pgsrc_flags_the_catalog_answers_for_the_copy_set_flags      pgsrc
+pgsrc_flags         pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags  pgsrc
 lib                 pgsrc::fence::tests::                               base pgsrc
 pgsrc_ha            pgsrc_ha_readiness_prints_the_real_statement                    pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
@@ -1495,6 +1508,14 @@ self_test() {
   #    main). A change to either must therefore run all of them, so the route is `full`: narrowed
   #    to `base` here, a broken gate would ship while every job it guards stayed green. lint runs
   #    both --self-tests.
+  #    The next two pins are the S4f copy-set flag leg (#57): tests/pgsrc_flags.rs is the only place
+  #    the copy-set SourceCaps answers (Flavor::Postgres::caps, src/source/postgres/mod.rs) are
+  #    checked against what a real server does -- the catalog side asks pg_catalog, the stream side
+  #    decodes pgoutput and compares the message to the flag -- so neither may ever stop selecting
+  #    the job that has a PostgreSQL source: narrowed to `base` alone, a flag that quietly flipped
+  #    (two_phase set for a slot created without it, old_image claimed for a table published with
+  #    no FULL replica identity) would ship while integration-pgsrc stayed green -- the vacuous-flag
+  #    class of bug the #57 audit exists to catch.
   local pin_path pin_need pin_u pin_req pin_x pin_hit
   #    The last pin is scripts/guard-mechanical.sh, the mechanical half of the generic guard: it runs as
   #    a step of `lint`, the job scripts/ci-cells.sh --required names for every code diff, so the route
@@ -1527,6 +1548,8 @@ tests/pgsrc_metrics.rs   pgsrc/full
 src/pgsrc/stream.rs      pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
 src/source/postgres/cursor.rs pgsrc/full
+tests/pgsrc_flags.rs     pgsrc/full
+src/source/postgres/mod.rs pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 scripts/guard-mechanical.sh      base/full
