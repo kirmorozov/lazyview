@@ -304,6 +304,18 @@ The binlog stream reports why one round of the binlog loop ended and the reader 
 `stream_reconnect_undecodable`, `_transient`, `_closed` and `_silence` (each counted per round,
 never per event), so `/metrics` tells a reader stuck on one event (`stream_reconnect_undecodable`
 rising while the applied position does not move) from a source that keeps cutting the connection.
+`stream_reconnect_silence` counts rounds in which the binlog connection received nothing at all
+for 3 × `LAZYVIEW_HEARTBEAT_MS`, never less than 15 s
+([`stream_silence`](../src/engine/connect.rs)): no event, no heartbeat, not a byte. That is a
+half-open connection, and the engine reconnects from its saved boundary. A single event that takes
+longer than that to arrive is not silence: a row with a large BLOB or TEXT value, or a whole
+transaction that `binlog_transaction_compression=ON` writes as one `Transaction_payload` event,
+over a slow link. The server sends no heartbeat in the middle of an event, but the event's bytes
+keep arriving — the bound asks what the socket received
+([`Liveness::receiving`](../src/engine/liveness.rs)) — so the engine keeps reading. Once per bound
+it logs at INFO `no complete binlog event for <bound>, but the binlog socket is still receiving:
+one large event is arriving over a slow link; reading on`. If the connection dies in the middle of
+such an event, the engine notices within two bounds of the last byte it received.
 `events_undecodable` counts events the decoder could not map, once per event. A reconnecting round
 re-reads from the saved boundary, so none of these counters means a change was lost. DML that
 arrives as a statement-format `QUERY` event (a session whose `binlog_format` was moved away from
