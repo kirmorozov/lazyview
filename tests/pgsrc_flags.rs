@@ -360,28 +360,27 @@ async fn pgsrc_flags_the_catalog_answers_for_the_copy_set_flags() {
         .expect("a second session, for the slot handle that `Slot` owns");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module derives is usable");
     let made = handle.create().await;
-    // The teardown is taken before the asserts: a slot that outlives a failed leg pins WAL on a
-    // server every other leg shares.
-    let dropped = handle.r#drop().await;
-    made.expect("the module's own statement creates its slot");
-    let slot_row = {
+    // The slot is read back while it still exists, and nothing asserts before the teardown: a
+    // failed leg must not leave a slot pinning WAL on a server every other leg shares.
+    let slot_read = {
         let client = pg::connect(dsn)
             .await
             .expect("a session to read the slot back");
-        let row = client
+        client
             .query_opt(
                 "SELECT slot_type::text, plugin::text, two_phase \
                    FROM pg_catalog.pg_replication_slots WHERE slot_name::text = $1",
-                &[&slot.clone()],
+                &[&slot],
             )
             .await
-            .unwrap_or_else(|e| {
-                panic!(
-                    "reading `{slot}` back from pg_replication_slots: {}",
-                    said(&e)
-                )
-            });
-        let row = row
+            .map_err(|e| said(&e))
+    };
+    let dropped = handle.r#drop().await;
+    made.expect("the module's own statement creates its slot");
+    dropped.expect("the slot is dropped");
+    let slot_row = {
+        let row = slot_read
+            .unwrap_or_else(|e| panic!("reading `{slot}` back from pg_replication_slots: {e}"))
             .unwrap_or_else(|| panic!("the slot this run created is not in pg_replication_slots"));
         (
             row.try_get::<_, Option<String>>(0)
@@ -410,7 +409,6 @@ async fn pgsrc_flags_the_catalog_answers_for_the_copy_set_flags() {
          leg read is not a logical slot's, not that the server answered the question",
         two_phase
     );
-    dropped.expect("the slot is dropped");
 
     // `cursor_purgeable`: the flag says a resume point the source no longer serves is an expected
     // event, because the SERVER decides how long a slot keeps WAL and it can decide "not longer
@@ -487,7 +485,8 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
     admin
         .batch_execute(&format!(
             "CREATE TABLE {gen}(id int primary key, v text, \
-                     g text GENERATED ALWAYS AS (upper(v)) STORED) REPLICA IDENTITY FULL; \
+                     g text GENERATED ALWAYS AS (upper(v)) STORED); \
+             ALTER TABLE {gen} REPLICA IDENTITY FULL; \
              CREATE TABLE {par}(id int primary key); \
              CREATE TABLE {chd}(id int primary key, par int REFERENCES {par}(id) ON DELETE CASCADE, \
                                 v text); \
