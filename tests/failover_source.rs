@@ -1738,7 +1738,7 @@ fn failover_endpoint_switch_mid_run() {
             endpoint::host_port(&ctx.server().base_dsn)?,
             endpoint::host_port(&b_dsn)?,
         );
-        let ep = endpoint::Endpoint::bind(&a_at).await?;
+        let ep = endpoint::Endpoint::bind(&a_at)?;
         let via = ep.dsn(&db.dsn)?;
         let env = engine_env(&[("LAZYVIEW_DSN", via.as_str())]);
         let id_a = identity_of(&db).await?;

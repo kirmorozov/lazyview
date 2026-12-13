@@ -7,10 +7,18 @@
 //! cut at once (both of its sockets closed), the way a moved VIP or a restarted proxy ends them.
 //! What a client sees is what it sees in production: the same host and port, a dropped
 //! connection, and on the next connect another server.
+//!
+//! The name runs on a runtime of its own, the way a VIP runs on hardware of its own. The test
+//! waits for an engine with blocking calls ([`super::engineproc::EngineProc::stop`] and its
+//! `wait_exit`), which hold a worker of the scenario runtime for seconds; a relay task parked in
+//! that worker's LIFO slot cannot be stolen by another worker, so a name on the scenario runtime
+//! went silent exactly while the engine under test needed it (its shutdown writes and its lock
+//! beat timed out through it). Nothing the test thread does can stall a name on its own threads.
 
 use super::*;
 use std::sync::Mutex as StdMutex;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
 /// The upstream new connections reach and the relays that are open. One lock for both: a
@@ -25,7 +33,9 @@ struct Relays {
 pub struct Endpoint {
     port: u16,
     relays: Arc<StdMutex<Relays>>,
-    accept: JoinHandle<()>,
+    /// The name's own runtime (see the module doc). `None` only inside `drop`, which shuts it
+    /// down without blocking: a runtime dropped inside the scenario's async task would panic.
+    rt: Option<Runtime>,
 }
 
 /// `host:port` of a `mysql://user:pass@host:port/db?...` DSN.
@@ -43,17 +53,26 @@ pub fn host_port(dsn: &str) -> Result<String> {
 
 impl Endpoint {
     /// Opens the name on a free loopback port, with `upstream` (`host:port`) behind it.
-    pub async fn bind(upstream: &str) -> Result<Endpoint> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("binding the endpoint")?;
+    pub fn bind(upstream: &str) -> Result<Endpoint> {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").context("binding the endpoint")?;
+        listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("test-endpoint")
+            .enable_io()
+            .build()
+            .context("the endpoint's runtime")?;
         let relays = Arc::new(StdMutex::new(Relays {
             upstream: upstream.to_string(),
             open: Vec::new(),
         }));
         let shared = relays.clone();
-        let accept = tokio::spawn(async move {
+        rt.spawn(async move {
+            let Ok(listener) = TcpListener::from_std(listener) else {
+                return;
+            };
             // An accept error ends the name: a client then fails to connect, which is loud, where
             // a loop over a persistent error would spin.
             while let Ok((mut down, _)) = listener.accept().await {
@@ -71,7 +90,7 @@ impl Endpoint {
         Ok(Endpoint {
             port,
             relays,
-            accept,
+            rt: Some(rt),
         })
     }
 
@@ -103,10 +122,9 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.accept.abort();
-        let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
-        for h in &r.open {
-            h.abort();
+        // Ends the accept loop and every relay (their sockets close) without waiting for them.
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
         }
     }
 }
