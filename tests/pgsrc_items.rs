@@ -1643,7 +1643,10 @@ async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped()
 
     // --- the plain table: the identity layout ------------------------------------------------
     admin
-        .execute(&format!("INSERT INTO {plain}(id, v) VALUES (7, 'seven')"), &[])
+        .execute(
+            &format!("INSERT INTO {plain}(id, v) VALUES (7, 'seven')"),
+            &[],
+        )
         .await
         .expect("the committed INSERT into the plain table");
     let (rel_id, item) = read_row_of(&mut reader, &plain).await;
@@ -1657,9 +1660,15 @@ async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped()
         .expect("the record of a relation the stream described decodes")
     {
         DecodedRow::Images(imgs) => imgs,
-        DecodedRow::Fenced { op, why } => panic!("a full image of a plain table is fenced: {op:?} {why}"),
+        DecodedRow::Fenced { op, why } => {
+            panic!("a full image of a plain table is fenced: {op:?} {why}")
+        }
     };
-    assert_eq!(imgs.columns.len(), 2, "the image is read against the catalog's columns");
+    assert_eq!(
+        imgs.columns.len(),
+        2,
+        "the image is read against the catalog's columns"
+    );
     assert!(
         imgs.image().is_none(),
         "a relation that publishes every column is the identity layout: positions are slots, which \
@@ -1668,12 +1677,19 @@ async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped()
     assert_eq!(imgs.slot_of(0), Some(0), "id");
     assert_eq!(imgs.slot_of(1), Some(1), "v");
     let after = imgs.after().expect("an INSERT has a new row");
-    assert_eq!(after.len(), 2, "and the tuple is as wide as the published list");
+    assert_eq!(
+        after.len(),
+        2,
+        "and the tuple is as wide as the published list"
+    );
     assert!(imgs.before().is_none(), "an INSERT has no old row");
 
     // --- the generated column: the base-only layout ------------------------------------------
     admin
-        .execute(&format!("INSERT INTO {gen}(id, v) VALUES (21, 'twenty-one')"), &[])
+        .execute(
+            &format!("INSERT INTO {gen}(id, v) VALUES (21, 'twenty-one')"),
+            &[],
+        )
         .await
         .expect("the committed INSERT into the table with a generated column");
     let (rel_id, item) = read_row_of(&mut reader, &gen).await;
@@ -1696,10 +1712,10 @@ async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped()
             panic!("a generated column is the mapped layout, not a fence: {op:?} {why}")
         }
     };
-    let map = imgs
-        .image()
-        .expect("a publication that leaves a column out is the mapped layout: every reader of a \
-                 value must ask the map, never the position");
+    let map = imgs.image().expect(
+        "a publication that leaves a column out is the mapped layout: every reader of a \
+                 value must ask the map, never the position",
+    );
     assert_eq!(
         imgs.slot_of(0),
         Some(0),

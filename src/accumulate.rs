@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use mysql_async::binlog::row::BinlogRow;
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
 use crate::binlog::ImageMap;
 use crate::cascade;
@@ -15,6 +14,7 @@ use crate::dedup::consumer::changed;
 use crate::intset::{self, IntSet};
 use crate::metrics::unix_now;
 use crate::stats::Tally;
+use mysql_async::binlog::row::BinlogRow;
 
 /// Hash set of non-integer keys (and row images): std HashSet with the foldhash hasher.
 pub type KeySet = HashSet<Key, foldhash::fast::RandomState>;
@@ -799,10 +799,9 @@ fn const_passes(
         || row.len() != m.len()
         || filters.iter().all(|f| match m.slot_of(f.col) {
             None => true,
-            Some(s) => !row.present_at(s)
-                || f
-                    .values
-                    .contains(&row.datum(s, &table.columns[f.col])),
+            Some(s) => {
+                !row.present_at(s) || f.values.contains(&row.datum(s, &table.columns[f.col]))
+            }
         })
 }
 
@@ -846,13 +845,15 @@ fn kept_mapped(
     let values = m
         .cols
         .iter()
-        .map(|&k| match slot_of(Some(im), k).filter(|&s| r.readable_at(s)) {
-            None => {
-                complete = false;
-                None
-            }
-            Some(s) => Some(r.datum(s, &t.columns[k])),
-        })
+        .map(
+            |&k| match slot_of(Some(im), k).filter(|&s| r.readable_at(s)) {
+                None => {
+                    complete = false;
+                    None
+                }
+                Some(s) => Some(r.datum(s, &t.columns[k])),
+            },
+        )
         .collect();
     let key = m.key.iter().map(|&k| datum(r, k)).collect();
     Some((

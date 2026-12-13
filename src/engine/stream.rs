@@ -1289,7 +1289,10 @@ impl Engine {
                 // gives no time either, so the engine's clock is the only honest source of "when the
                 // stream handed this over" — see `SourceClock`'s doc's last paragraph.
                 self.pg_txn_ts = self.clock.now();
-                debug!(xid, final_lsn, "PostgreSQL: a transaction's changes begin to arrive");
+                debug!(
+                    xid,
+                    final_lsn, "PostgreSQL: a transaction's changes begin to arrive"
+                );
                 Ok(())
             }
             PgItem::Commit { end, cursor } => {
