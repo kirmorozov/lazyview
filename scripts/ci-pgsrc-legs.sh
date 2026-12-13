@@ -234,7 +234,13 @@ leg_parse_cmd() {
   for i in $(seq $((dd + 1)) $(( ${#CMD_WORDS[@]} - 1 )) ); do
     [ "${CMD_WORDS[i]}" = "--exact" ] && ex=$i
   done
-  [ "$ex" -ge 0 ] || die "$PGSRC_LEG_FILE: PGSRC_CMD must pass --exact: the leg names its tests one by one, which is what makes the by-name grep and the map rows mean something"
+  if [ "${PGSRC_WHOLE:-0}" = 1 ]; then
+    # a whole-binary leg (main's (6f) shape): the binary runs UNFILTERED and the by-name gate
+    # names its tests from the PGSRC_LEGS rows -- the same names the map carries.
+    [ "$ex" -lt 0 ] || die "$PGSRC_LEG_FILE: PGSRC_WHOLE=1 and --exact cannot mix: a whole-binary leg filters nothing"
+  else
+    [ "$ex" -ge 0 ] || die "$PGSRC_LEG_FILE: PGSRC_CMD must pass --exact: the leg names its tests one by one, which is what makes the by-name grep and the map rows mean something. A leg that must run the WHOLE binary the way main's step did sets PGSRC_WHOLE=1 and names its gates on the PGSRC_LEGS rows"
+  fi
   CMD_ARGS=(); CMD_TESTS=()
   local seen=0 t
   for t in "${CMD_WORDS[@]:$((dd + 1))}"; do
@@ -245,7 +251,14 @@ leg_parse_cmd() {
     [ "$t" = "--exact" ] && { seen=1; }
     CMD_ARGS+=("$t")
   done
-  [ "${#CMD_TESTS[@]}" -gt 0 ] || die "$PGSRC_LEG_FILE: --exact names no test: a leg that names no test runs nothing and stays green"
+  if [ "${PGSRC_WHOLE:-0}" = 1 ] && [ "${#CMD_TESTS[@]}" -eq 0 ]; then
+    local _l _t _u
+    for _l in ${PGSRC_LEGS[@]+"${PGSRC_LEGS[@]}"}; do
+      read -r _ _t _u <<<"$_l"
+      CMD_TESTS+=("$_t")
+    done
+  fi
+  [ "${#CMD_TESTS[@]}" -gt 0 ] || die "$PGSRC_LEG_FILE: --exact names no test: a leg that names no test runs nothing and stays green (a PGSRC_WHOLE=1 leg names its gates on the PGSRC_LEGS rows)"
   for t in "${CMD_TESTS[@]}"; do
     case $t in
       '' | *[[:space:]]* | *'"'*) die "$PGSRC_LEG_FILE: test name '$t' is empty or carries a quote -- PGSRC_CMD must end the value with a space before the closing quote so the last name tokenises clean" ;;
