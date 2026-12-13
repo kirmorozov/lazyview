@@ -1100,7 +1100,7 @@ Workflows in `.github/workflows/`:
   step calls: the `integration` job's shard-D step is `run: scripts/ci-shard-d.sh` — 21 characters, no
   interpolation — with the four matrix values its body reads arriving as that step's `env:` entries
   (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`,
-  `.github/workflows/ci.yml:2373-2376`). Its block had reached 18,406 of those characters with 10
+  `.github/workflows/ci.yml:2381-2384`). Its block had reached 18,406 of those characters with 10
   interpolations, so the next row of its filter list was the cliff. Such a script says which step it
   is with a marker line in its header, within its first eight lines:
 
@@ -1113,9 +1113,9 @@ Workflows in `.github/workflows/`:
   files the same way. They are the gates that read a step's scope out of `ci.yml`, and both run in
   `lint`: `scripts/ci-cells.sh`'s `invocations()` attributes the script's
   `scripts/ci-run-binaries.sh` runs to the named job (its `step_scripts()` discovery and the reader:
-  `scripts/ci-cells.sh:994-1037`), so the rule "the workflow runs exactly the binaries the legs say"
+  `scripts/ci-cells.sh:1085-1128`), so the rule "the workflow runs exactly the binaries the legs say"
   still sees shard D's per-flavor `ddl` run — a binary no leg names, which is why case 3a of its
-  `--self-test` (`scripts/ci-cells.sh:1075-1085`) pins exactly that — and
+  `--self-test` (`scripts/ci-cells.sh:1251-1261`) pins exactly that — and
   `scripts/named-flakes-check.sh` runs its workflow extractor over the same marked scripts
   (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
   its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
@@ -1124,7 +1124,7 @@ Workflows in `.github/workflows/`:
   proves the marked side, since the case 3a pin above is what fails when the marker line is dropped,
   and `named-flakes-check.sh --self-test` proves both sides — its `phantom_script_case` name blocks
   inside a marked step script, while the same name in an unmarked one is ordinary shell its extractor
-  never reads (`scripts/named-flakes-check.sh:1228-1239`). So a new step body under `scripts/` needs
+  never reads (`scripts/named-flakes-check.sh:1295-1306`). So a new step body under `scripts/` needs
   that one line and nothing else — and losing it is the trap: the step's scope vanishes from both gates
   **silently**, and only a self-test says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
   with no pull request (`gh workflow run ci.yml --ref <branch>`): GitHub answers the dispatch itself at
