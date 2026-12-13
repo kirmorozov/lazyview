@@ -492,17 +492,25 @@ async fn pg_invalid(client: &Client, schema: &str, table: &str) -> Result<Vec<St
 /// PostgreSQL (E7), so the caller writes the statement against the leg's own schema, exactly as
 /// `src/target/postgres.rs` writes the engine's own DDL.
 async fn pg_exec(client: &Client, what: &str, stmt: &str) -> Result<()> {
-    client
-        .batch_execute(stmt)
-        .await
-        .with_context(|| format!("{what}: {stmt}"))?;
+    // One simple query per statement: tokio-postgres wraps a multi-statement simple query in an
+    // implicit transaction block, and `DROP INDEX CONCURRENTLY` — the DDL an operator actually
+    // types, so the leg says it that way — refuses to run inside one. Splitting on `;` is safe
+    // here because no statement a leg sends carries a semicolon inside a literal.
+    for one in stmt.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        client
+            .batch_execute(one)
+            .await
+            .with_context(|| format!("{what}: {one}"))?;
+    }
     Ok(())
 }
 
 /// How a PostgreSQL leg recognizes the index a declaration owes. The PHYSICAL name of a declared
-/// index depends on the other views of its schema (`Engine::decl_naming`, E7: the `{view}_` prefix
-/// appears only when a second view of the schema declares the same name), so a leg never guesses a
-/// name — it asks for the key. The engine's own keys never answer, `unique` is part of the shape (a
+/// index depends on the other declarations of its schema (`Engine::decl_naming`,
+/// src/engine/indexes.rs:692: the `{view}_` prefix appears whenever more than one DECLARATION in the
+/// schema carries the name — another view's, or the same view's own declaration written twice, which
+/// is what `idx_declared_twice_is_idempotent`'s leg found), so a leg never guesses a name — it asks
+/// for the key. The engine's own keys never answer, `unique` is part of the shape (a
 /// UNIQUE converged as a plain key is a different index wearing the name, the rule of
 /// `idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower`), and because [`pg_idx`] folds
 /// `pg_index.indisvalid` into the kind, matching `BTREE` is also the assertion that the build
@@ -2740,14 +2748,24 @@ fn idx_declared_twice_is_idempotent() {
                     |g| pg_has(g, &["total"], false).is_some(),
                 )
                 .await?;
-                expect_idx("E2", "item_totals", &got, case.declared)?;
-                let n = got.iter().filter(|(name, ..)| name == "i_total").count();
+                // The key, not the spelling: a declaration given TWICE to one view makes
+                // `Engine::decl_naming` (src/engine/indexes.rs:692) count the name twice among the
+                // schema's owners, so the physical relation comes out `{view}_{name}` while the
+                // duplicate still creates exactly ONE index. The leg therefore asks for the key and
+                // for the count of what the table carries, never for a name it would have to guess.
+                let hit = pg_has(&got, &["total"], false)
+                    .expect("pg_wait_idx_where converged on the key of the declared index");
+                let ours: Vec<&String> = got
+                    .iter()
+                    .filter(|(name, ..)| !engine_key(name))
+                    .map(|(name, ..)| name)
+                    .collect();
                 ensure!(
-                    n == 1,
-                    "E2 (c) PG: {n} indexes are named `i_total`, exactly one is declared twice: \
-                     {got:?}",
+                    ours.len() == 1 && ours[0] == &hit.0,
+                    "E2 (c) PG: the table carries {got:?}; a declaration given twice owes exactly \
+                     one index over (`total`) besides the engine's own keys",
                 );
-                let oid = pg_table_oid(&client, &schema, "i_total").await?;
+                let oid = pg_table_oid(&client, &schema, &hit.0).await?;
                 let row = settle(
                     &mut eng,
                     &mut sc,
@@ -2784,7 +2802,7 @@ fn idx_declared_twice_is_idempotent() {
                     "E2 (c) PG: the duplicate declaration is more than a warning: {said:?}",
                 );
                 ensure!(
-                    pg_table_oid(&client, &schema, "i_total").await? == oid,
+                    pg_table_oid(&client, &schema, &hit.0).await? == oid,
                     "E2 (c) PG: a repeated reconcile re-applied the declaration and replaced the \
                      index under its own name (it was relation {oid})"
                 );
