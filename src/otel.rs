@@ -1,13 +1,13 @@
 //! Opt-in OpenTelemetry: the declarative-config reader, the init + conventions module, and the W3C
 //! seam.
 //!
-//! **Copy set.** `src/otel.rs` and `src/otel/**` are copied verbatim by lazy-wire-fire (its
-//! `vendor/lazyview.lock` takes the glob at the re-sync that first carries them), so the rules of
-//! the copy set hold here: no `crate::` import of anything outside the copy set, and no
-//! lazyview-only state read — what the host knows (the resolved config file, the service name and
-//! version, the source's identity, and the instrumentation scope and span-name prefix) arrives as
-//! parameters of [`init`], which is how lazywf feeds its own values too (#466: a copy-set file must
-//! not name its spans after a host it is not, so the scope and span prefix are the host's, never a
+//! **Host-neutral by design** (the generic guard's H2 module rule,
+//! `.claude/agents/generic-guard.md`): `src/otel.rs` and `src/otel/**` import nothing outside the
+//! module and read no lazyview-only state — what the host knows (the resolved config file, the
+//! service name and version, the source's identity, and the instrumentation scope and span-name
+//! prefix) arrives as parameters of [`init`], which is how lazywf feeds its own values too
+//! (#466: a host-neutral module must not name its spans after a host it is not, so the scope and
+//! span prefix are the host's, never a
 //! `lazyview` constant baked in here). The environment is read in exactly two places, both the
 //! specification's rather than lazyview's: the host reads the standard `OTEL_CONFIG_FILE` name
 //! itself and passes what
@@ -34,7 +34,7 @@
 //! # What is exported, and what never is
 //!
 //! Span and attribute names are [`span`] and [`attr`]. A span's full name is `{scope}.{suffix}`:
-//! the suffixes are [`span`] (the copy set's conformance contract) and the `scope` prefix is the
+//! the suffixes are [`span`] (the module's conformance contract) and the `scope` prefix is the
 //! host's, given to [`init`] so each host names its own spans. An attribute key is named the same
 //! way, with one exception (#495): where the OTel semantic conventions already name the attribute
 //! (`db.system.name`, `error.type`) every host emits the **standard** name verbatim, and every other
@@ -117,12 +117,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use self::config::{Exporter, OtlpGrpc, Plan, Processor, Sampler};
 
-/// Span-name suffixes — lazyview's half of the vocabulary and the conformance contract the copy set
-/// ships with. A span's full name is `{scope}.{suffix}`: the suffixes below are fixed by the copy
-/// set, the `scope` prefix is the host's (a parameter of [`init`], so each host names its own spans
+/// Span-name suffixes — lazyview's half of the vocabulary and the conformance contract the module
+/// ships with. A span's full name is `{scope}.{suffix}`: the suffixes below are fixed by this
+/// module, the `scope` prefix is the host's (a parameter of [`init`], so each host names its own spans
 /// and a lazywf process never exports spans named `lazyview.*`, #466). The suffixes are ours — a
-/// backend groups on the whole name — and they are stable across the copy set. Attribute keys are
-/// named the same way ([`attr`]: `{scope}.{suffix}`), except where the OTel semantic conventions
+/// backend groups on the whole name — and they are stable for every host of the module. Attribute
+/// keys are named the same way ([`attr`]: `{scope}.{suffix}`), except where the OTel semantic conventions
 /// already name the attribute, which every host emits verbatim (#495).
 pub mod span {
     /// One batch of events read from the binlog between two flushes.
@@ -369,8 +369,9 @@ pub mod outcome {
 /// (agreement §3: links, and links that cannot grow the hot path).
 pub const MAX_LINKS: usize = 16;
 
-/// What the host tells the module: everything this copy-set file may not read for itself. Every
-/// field is plain data the host already has, and each side feeds it from its own configuration.
+/// What the host tells the module: everything this host-neutral module may not read for itself.
+/// Every field is plain data the host already has, and each side feeds it from its own
+/// configuration.
 #[derive(Debug, Clone)]
 pub struct Host<'a> {
     /// The operator's declarative-config file, as [`gate`] resolves it from the standard
@@ -388,8 +389,8 @@ pub struct Host<'a> {
     /// module opens, the prefix of every span name (`{scope}.{suffix}`, the suffixes in [`span`]),
     /// and the prefix of every attribute key that the OTel semantic conventions do not name
     /// (`{scope}.{suffix}`, the suffixes in [`attr`]). Each host names its own — `lazyview` for
-    /// lazyview, `lazy-wire-fire` for the embedder — so a copier never exports spans or attributes
-    /// named after a host it is not (#466, #495). There is deliberately **no default**: the copy set
+    /// lazyview, `lazy-wire-fire` for the embedder — so a host never exports spans or attributes
+    /// named after a host it is not (#466, #495). There is deliberately **no default**: the module
     /// must stay generic-and-neutral, so the compiler forces every host to decide its own name
     /// rather than silently inheriting `lazyview`. The attributes the conventions do name
     /// ([`Attr::is_standard`]) keep their standard name in every host.
@@ -634,8 +635,8 @@ fn build_exporter(exporter: &Exporter) -> Result<Built, String> {
 /// one thing the library shape (`otel-otlp` off) leaves out. A file that asks for it in that build is
 /// refused the way a file that asks for `otlp_http` is: tracing stays off and one `WARN` says why,
 /// the start never fails. The shared modules still span into the SDK's provider either way, which is
-/// the guarantee the copy set's other host is built on — lazy-wire-fire takes this crate without
-/// `service`, and the exporter it copies today comes with `otel-otlp` alone.
+/// the guarantee lazy-wire-fire is built on — it takes this crate without `service`, and the
+/// exporter it builds comes with `otel-otlp` alone.
 #[cfg(not(feature = "otel-otlp"))]
 fn build_otlp_grpc_exporter(g: &OtlpGrpc) -> Result<Built, String> {
     let _ = g;

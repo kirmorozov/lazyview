@@ -2,8 +2,9 @@
 //! (PR S4d). `crate::dialect::Scoping::POSTGRES` carries the claims — an output alias resolves in
 //! `GROUP BY` and not in `HAVING`, a grouped **primary key** determines the rest of that row, `LATERAL`
 //! and `DISTINCT ON` exist on the server and lazyview does not accept them — and every one of them is a
-//! claim about what a real PostgreSQL server does. `crate::dialect` is a copy-set file and may not
-//! reach `crate::livetest`, so the legs that check those claims live here, in the `pgsrc` host tests,
+//! claim about what a real PostgreSQL server does. `crate::dialect` names std, `sqlparser` and
+//! `anyhow` only, so it may not reach `crate::livetest`, and the legs that check those claims
+//! live here, in the `pgsrc` host tests,
 //! exactly like the vocabulary legs of [`crate::pgsrc::fn_vocab`] and `catalog`'s own `mod live`.
 //!
 //! Each leg runs the statement on the server and asserts the answer, with the `try_get`/

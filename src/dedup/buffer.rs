@@ -1,6 +1,6 @@
 //! The per-target buffer of the dedup core: the exact ids per key space, the deferred items, and the
-//! generation being worked off (keymap §4, proposal §6). Copy set: std, foldhash, `crate::datum`,
-//! `crate::intset` and `super::key` only.
+//! generation being worked off (keymap §4, proposal §6). Host-neutral (H2): std, foldhash,
+//! `crate::datum`, `crate::intset` and `super::key` only.
 //!
 //! [`Buffer::begin`] moves everything pending into a generation in O(1) (the per-space sets are
 //! swapped, no id is copied). Jobs take bounded chunks from it ([`Buffer::take`]); ids marked meanwhile

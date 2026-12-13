@@ -36,8 +36,8 @@ use std::time::Duration;
 /// What the file may ask the exporter to compress with (`otlp_grpc.compression`).
 ///
 /// This is the reader's own type, not `opentelemetry_otlp::Compression`, on purpose: this module is
-/// in the copy set and reads an operator's file, and a file reader that cannot be compiled without
-/// an HTTP/2 transport is a reader no library host can vendor. The two variants are the two this
+/// host-neutral (H2) and reads an operator's file, and a file reader that cannot be compiled
+/// without an HTTP/2 transport is a reader no library host can take. The two variants are the two this
 /// build sends; `crate::otel`'s exporter maps them onto the SDK's when the `otel-otlp` feature —
 /// and so the transport — is in the build. A file that names anything else is warn-and-none here,
 /// never a rejected start.
@@ -80,9 +80,9 @@ const SECTIONS: [&str; 5] = [
 // The gate
 // ---------------------------------------------------------------------------------------------
 
-/// What an operator's value for `OTEL_CONFIG_FILE` means. The host reads the variable — the copy set
-/// reads no host env of its own — and asks [`gate`] what follows from the value: either a file to
-/// build from, or off.
+/// What an operator's value for `OTEL_CONFIG_FILE` means. The host reads the variable — this
+/// host-neutral module reads no host env of its own — and asks [`gate`] what follows from the
+/// value: either a file to build from, or off.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gate {
     /// The file to build from: only ever an existing, readable, regular file.
@@ -360,8 +360,9 @@ fn text(y: &Value) -> Option<String> {
     }
 }
 
-/// A `Number` as text, the **same text in both `serde_json` feature sets** the copy set runs
-/// under. lazy-wire-fire vendors `serde_json` with `preserve_order,arbitrary_precision`, which
+/// A `Number` as text, the **same text in both `serde_json` feature sets** this host-neutral
+/// module runs under. lazy-wire-fire vendors `serde_json` with `preserve_order,arbitrary_precision`,
+/// which
 /// makes `Number` keep its raw source text, so `Number::to_string()` alone answers differently in
 /// the two hosts for one JSON number (the probe recorded `1e3` rendering `1000.0` in ours and
 /// `1e+3` in theirs; a float-formatted whole number keeps its `.0` in both). So the number is
@@ -873,8 +874,8 @@ fn one_entry<'a>(
 /// reader accepts is what the exporter can send). A name that fails is warn-and-skip, naming the
 /// header — never its value.
 ///
-/// Spelled here rather than called through `tonic` because this reader is in the copy set and must
-/// compile with no transport in the build (the `otel-otlp` feature); `the_metadata_rules_are_the_
+/// Spelled here rather than called through `tonic` because this reader is host-neutral (H2) and
+/// must compile with no transport in the build (the `otel-otlp` feature); `the_metadata_rules_are_the_
 /// transport_s_own` checks the two spellings agree on every pair that matters. The rule is RFC 9110's
 /// `token`: the RFC 7230 special set plus digits and letters, and never empty.
 fn metadata_name_ok(k: &str) -> bool {

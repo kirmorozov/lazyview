@@ -7,14 +7,12 @@
 //! [`crate::binlog`]: the reader, the engine and the catalog all speak them, and only `binlog`
 //! talks `mysql_async`. Flavor-specific code joins them in this module as it leaves `binlog`.
 //!
-//! Copy set: `std` + `anyhow` + `mysql_async` only, no `crate::` beyond the copy set, no
-//! environment variables (a knob is a parameter the caller passes), no logging.
+//! Host-neutral by design (the generic guard's H2 module rule, `.claude/agents/generic-guard.md`):
+//! these types describe a source, not a host — no `crate::` host module, per-flavor behaviour
+//! stays in the flavor modules.
 //!
-//! Host code stays out of this directory entirely (decision D5): nothing under `src/source/` may
-//! use the host's own modules (`target`, `mv`, `engine`, `meta`, `supervisor`), nor *declare* a
-//! module that does — a `mod` declaration is an import too, and an embedder copying these files
-//! verbatim would not compile. Host-side PostgreSQL source code lives in `pgsrc`, declared from
-//! `src/lib.rs`.
+//! Host code stays out of this directory by design (decision D5): host-side PostgreSQL source
+//! code lives in `pgsrc`, declared from `src/lib.rs`.
 
 /// The MySQL-family side (MySQL and Percona run the same server): preflight, the status
 /// statement spelling, GTID text, transaction payloads, the QUERY/XA classifications and the
@@ -35,11 +33,11 @@ pub(crate) mod percona;
 /// and the target's diff read call the same ones — one codec, one home (issue #57 §0.2).
 pub(crate) mod pgtext;
 
-/// The PostgreSQL flavor's copy-set rules (D5): the LSN text, the numeric order and the carried
+/// The PostgreSQL flavor's host-neutral rules (D5): the LSN text, the numeric order and the carried
 /// cluster identity of a [`Cursor`], plus the family's capability answers — the siblings of what
 /// `mysql.rs` and `maria.rs` hold for the MySQL family. Everything that reaches the PostgreSQL
 /// server is host code and lives in [`crate::pgsrc`], declared from `src/lib.rs`; this module
-/// shares nothing with it but the text of an LSN, which is what keeps the copy set copyable.
+/// shares nothing with it but the text of an LSN, which is what keeps this module host-neutral.
 pub(crate) mod postgres;
 
 /// The MariaDB anchor rule, public because it is the product's own: a run whose saved set does not
@@ -181,7 +179,7 @@ impl Cursor {
     }
 
     /// The same cursor now carrying `gtid` — the set a GTID dump request starts from. Additive
-    /// copy-set API (PR A); the set is the flavor's to canonicalize and the engine's to keep
+    /// API (PR A); the set is the flavor's to canonicalize and the engine's to keep
     /// merged (it never reaches the per-event path, only the cursor a stream is opened from and
     /// the status row it is saved to).
     pub fn with_gtid(mut self, gtid: Option<String>) -> Cursor {
@@ -640,10 +638,10 @@ impl Flavor {
             Flavor::MariaDb => maria::caps(),
             Flavor::MySql => mysql::caps(),
             Flavor::Percona => percona::caps(),
-            // The family's own answers, stated in the flavor's copy-set module (the same shape as
-            // the three above: the module answers for the family, which keeps server names out of
-            // behaviour branches). S2e's preflight (#668) landed the OTHER copy — the one the
-            // probes fill and `pgsrc::catalog` builds a `Column` from — and the copy set may not
+            // The family's own answers, stated in the flavor's host-neutral module (the same shape
+            // as the three above: the module answers for the family, which keeps server names out
+            // of behaviour branches). S2e's preflight (#668) landed the OTHER copy — the one the
+            // probes fill and `pgsrc::catalog` builds a `Column` from — and this module may not
             // read the host (D5), so the two are kept equal by
             // `pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps`.
             Flavor::Postgres => postgres::caps(),
@@ -844,7 +842,7 @@ fn measured_base_only(version: &str) -> bool {
 /// The releases [`MEASURED_BASE_ONLY`] measured to write base-only images, in table order, as
 /// `"11.4.13"`: so the setup refusal of a STORED generated column names them without a second
 /// copy of the versions in its text (accumulate's `derive_refusal`, the known limitation of
-/// issue #462). std only (the copy-set rule).
+/// issue #462). std only (this module's rule, H2).
 pub(crate) fn measured_base_only_releases() -> Vec<String> {
     MEASURED_BASE_ONLY
         .iter()
@@ -940,7 +938,7 @@ pub(crate) struct FenceState {
 }
 
 /// What the commit-order seam ([`mysql::commit_order`]) reports for the engine to log (the
-/// copy set does not log) once per process.
+/// this module logs nothing) once per process.
 #[derive(Debug, Default)]
 pub(crate) struct FenceReport {
     /// A WARN to log once per process (the fence ruled out; the engine's `warn_fence`).
@@ -1132,7 +1130,7 @@ pub enum Item {
         gtid: String,
     },
     /// The source reports possibly lost changes (an `INCIDENT` event: it could not log the rows
-    /// of a statement, e.g. an unsafe statement written in row format). The copy set only reads
+    /// of a statement, e.g. an unsafe statement written in row format). This module only reads
     /// it; the caller logs it. `pos` is the position right after the event, not a boundary: the
     /// transaction continues.
     Incident {
@@ -1160,7 +1158,7 @@ pub enum ReaderArm {
     /// A plain tag: it names no host type, which is why it is the one part of the arm that is not
     /// gated. The reader it stands for is host code behind `service`, so
     /// `Reader::Postgres` and every arm that matches it are `#[cfg(feature = "service")]`, and this
-    /// build (the copy set's, without `service`) answers "that family has an arm; the reader that
+    /// build (the host-neutral one, without `service`) answers "that family has an arm; the reader that
     /// fills it is not in this build" — `Reader::connect` says so by name.
     Postgres,
 }
@@ -1174,8 +1172,8 @@ pub enum ReaderArm {
 /// engine holds a `Reader` and a [`SourceItem`] and never the driver's pair, so a reader and an
 /// item of another family cannot be handed to each other.
 ///
-/// Copy set: it forwards to [`crate::binlog::BinlogReader`] (another copy-set file) and names no
-/// host type. The binlog reader's telemetry parents are that reader's own spans, so the caller
+/// Host-neutral (H2): it forwards to [`crate::binlog::BinlogReader`] (a shared library module) and
+/// names no host type. The binlog reader's telemetry parents are that reader's own spans, so the caller
 /// that stamps them takes the arm through [`Reader::mysql`] rather than this enum naming them.
 /// The PostgreSQL arm is `#[cfg(feature = "service")]` for exactly that rule: its reader lives in
 /// `pgsrc`, which is host code (decision D5), so under `--no-default-features` — the build the
@@ -1584,7 +1582,7 @@ impl Reader {
 
     /// The MySQL arm's own reader: for the two places that stamp a span with the batch's and the
     /// transaction's telemetry parent, which are the binlog reader's own ([`Reader`]'s doc says
-    /// why the copy-set enum does not name them). It takes no event and holds nothing across an
+    /// why this enum does not name them). It takes no event and holds nothing across an
     /// `await`, so the loop's `Send` shape is unchanged.
     pub fn mysql(&self) -> &crate::binlog::BinlogReader {
         match self {
@@ -1839,12 +1837,14 @@ mod tests {
     }
 
     /// [`SourceCaps`] is the only behaviour switch of the source seam: none of these files chooses
-    /// what to do by a server's name. The copy-set rule (another embedder compiles a verbatim copy
-    /// of these files) makes that more than style: a product name in a behaviour position is a rule
+    /// what to do by a server's name. The host-neutral rule of these modules (H2/S3: no host
+    /// module, one shape for every server) makes that more than style: a product name in a
+    /// behaviour position is a rule
     /// about one server sitting inside code that has to hold for all of them, and the first thing a
     /// new family would fall through. So a server name may appear in prose, in a message the
     /// server's own protocol needs, in an error that names what it is, and in the flavor detection
-    /// that reads the server's `VERSION()` — never where a decision is made. The wider copy set has
+    /// that reads the server's `VERSION()` — never where a decision is made. The wider naming
+    /// cleanup has
     /// its own audit PR; these are the files whose answers decide the stream.
     #[test]
     fn source_caps_are_the_only_behaviour_switch() {
