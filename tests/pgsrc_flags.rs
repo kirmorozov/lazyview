@@ -486,7 +486,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
     admin
         .batch_execute(&format!(
             "CREATE TABLE {gen}(id int primary key, v text, \
-                     g text GENERATED ALWAYS AS (upper(v)) STORED); \
+                     g text GENERATED ALWAYS AS (upper(v) || '!') STORED); \
              CREATE TABLE {full}(id int primary key, v text); \
              ALTER TABLE {full} REPLICA IDENTITY FULL; \
              CREATE TABLE {par}(id int primary key); \
@@ -643,10 +643,10 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
         other => panic!("the record for the INSERT is not an INSERT: {other:?}"),
     };
     println!("probe generated_in_image: catalog has {stored_cols} stored generated column(s); the image is {image:?}");
-    let image_carries_generated = image
-        .iter()
-        .flatten()
-        .any(|v| v.eq_ignore_ascii_case("ABC"));
+    // The generated value is `upper(v) || '!'` = "ABC!" — chosen so it differs from every base
+    // cell by CONTENT, not case: a probe that ignored case would answer on the base column's own
+    // "abc" and prove nothing.
+    let image_carries_generated = image.iter().flatten().any(|v| v == "ABC!");
     assert!(
         !image_carries_generated,
         "the image of a row whose STORED generated column the catalog knows ({stored_cols} of them) \
