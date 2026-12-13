@@ -737,7 +737,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
     let child_rows = cascade.rows_of(chd_oid);
     println!(
         "probe cascades_logged: one DELETE of `{par}` arrived as {} record(s) for it and {} for the \
-         child, in {} transaction(s)",
+         child ({} record(s) in the transaction)",
         parent_rows.len(),
         child_rows.len(),
         cascade.rows.len()
@@ -771,13 +771,29 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
         assert_eq!(
             tag,
             OldTuple::Key,
-            "a table with a primary key and no `REPLICA IDENTITY` sends the key alone — the shape \
+            "a table with a primary key and no `REPLICA IDENTITY` sends the key — the shape \
              `pgsrc::preflight` refuses for a streamed table: {old_cells:?}"
         );
+        // The key tuple is FULL-WIDTH: pgoutput pads every column outside the replica identity
+        // with an 'n' (measured on pg17: a key tuple for a 3-column table carries ncols 3 and
+        // reads [Some("11"), None, None]). So "the key alone" on the wire is: one cell carries a
+        // value, and it is the primary-key column — which is exactly why a route may not read a
+        // unit key out of a key tuple and `pgsrc::preflight` refuses such a table.
         assert_eq!(
             old_cells.len(),
+            3,
+            "a key tuple is as wide as the table, the non-identity columns sent as null \
+             placeholders: {old_cells:?}"
+        );
+        assert_eq!(
+            old_cells.iter().flatten().count(),
             1,
-            "and the key is one column here, so `old_image`'s `true` is the FULL arm and not this one"
+            "and exactly one of its cells carries a value — the key alone: {old_cells:?}"
+        );
+        assert!(
+            matches!(old_cells.first(), Some(Some(v)) if v == "11" || v == "12"),
+            "and the cell that carries it is the first column, the primary key, with the row's \
+             own id: {old_cells:?}"
         );
     }
     assert!(
