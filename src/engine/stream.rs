@@ -553,7 +553,7 @@ impl Engine {
         let mut build_rx = self.build_rx.take().expect("stream runs once");
         let mut pos = start;
         // Not even the server's heartbeats for this long: the connection is dead (half-open).
-        let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
+        let silence = super::stream_silence(self.cfg.heartbeat);
         // The place the reader is stuck on, and how many rounds in a row it has stopped there
         // (A-02): the position is what makes "log it once" and "grow the backoff" the same state.
         // It is the round's resume boundary, never the reader's read position — see the round-end

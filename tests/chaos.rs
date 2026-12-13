@@ -1317,6 +1317,195 @@ fn chaos_src_limit_data_mid_binlog_event() {
     });
 }
 
+/// What the engine logs when the silence bound passes in the middle of an event whose bytes are
+/// still arriving (issue #669): the witness that the event of the scenario below really outlasted
+/// the bound, so a green run is not one whose event happened to be small or fast.
+const STILL_RECEIVING: &str = "the binlog socket is still receiving";
+
+/// `n` bytes of a seeded SplitMix64 stream: incompressible, so a compressed transaction stays as
+/// large as its row, and reproducible from the scenario's seed.
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut s = seed;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// How many lines of the engine's log contain `needle` so far.
+fn log_count(f: &Fix, needle: &str) -> Result<usize> {
+    Ok(soakchaos::log_lines(&f.eng.log_path)?
+        .map_or(0, |l| l.iter().filter(|l| l.contains(needle)).count()))
+}
+
+/// The largest event the server wrote in `start.file` after `start`: its type and its length
+/// (`End_log_pos - Pos`), read back from `SHOW BINLOG EVENTS`, so the scenario proves the event it
+/// meant to write is really one event of that size before it waits on the engine.
+async fn largest_event_after(
+    c: &mut mysql_async::Conn,
+    start: &lazyview::binlog::Position,
+) -> Result<(String, u64)> {
+    let all = rows(
+        c,
+        &format!(
+            "SHOW BINLOG EVENTS IN {} FROM {} LIMIT 500",
+            q(&start.file),
+            start.pos
+        ),
+    )
+    .await?;
+    all.iter()
+        .filter_map(|r| {
+            let at: u64 = r.get(1)?.as_deref()?.parse().ok()?;
+            let end: u64 = r.get(4)?.as_deref()?.parse().ok()?;
+            Some((r.get(2)?.clone()?, end.saturating_sub(at)))
+        })
+        .max_by_key(|(_, len)| *len)
+        .with_context(|| format!("no binlog event after {start}"))
+}
+
+/// Issue #669: ONE binlog event whose transfer outlasts the stream's silence bound
+/// (`lazyview::engine::stream_silence`, 15 s at `LAZYVIEW_HEARTBEAT_MS=200`). The server sends no
+/// heartbeat while it is sending an event, so the bytes of that event are the only sign of life on
+/// the link while it crosses: an engine that measures silence in *completed* events declares the
+/// link dead in the middle of the event, re-reads it from the boundary, and does so forever — the
+/// views never advance.
+///
+/// `bandwidth{R}` on the dump link (downstream), and an event of 1.5 × silence × R bytes: a
+/// large-BLOB row event on every flavor and, where the family compresses a whole transaction into
+/// ONE event (`binlog_transaction_compression`, the MySQL family; MariaDB's own compressed events
+/// are unreadable by design, `tests/exclusive.rs`), a `Transaction_payload` of incompressible bytes.
+/// Each event's transaction also changes a row a view reads, so the view can only advance once the
+/// engine has read past the event. Each must converge inside three crossings with no silence
+/// reconnect, and the engine's own line saying the socket kept receiving past the bound proves the
+/// event really outlasted it. The writers stay off: the event is the only traffic on the link.
+#[test]
+fn chaos_src_binlog_large_event_over_a_slow_link() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_src_binlog_large_event_over_a_slow_link",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            let seed = ctx.sub_seed("chaos_src_binlog_large_event_over_a_slow_link");
+            let mut f = setup(&ctx, "chaos_s10", &toxi, &["binlog"]).await?;
+            f.wait_streaming().await?;
+            // The setup's heartbeat (`LAZYVIEW_HEARTBEAT_MS=200`), through the engine's own formula.
+            let silence = lazyview::engine::stream_silence(Duration::from_millis(200));
+            // Toxiproxy's `rate` is KB/s: it forwards `rate × 100` bytes every 100 ms.
+            const RATE_KBPS: u64 = 32;
+            let rate = RATE_KBPS * 1_000; // bytes per second
+            let size = (rate as u128 * silence.as_millis() * 3 / 2 / 1_000) as usize;
+            let crossing = Duration::from_millis((size as u64) * 1_000 / rate);
+            let mut c = f.db.conn().await?;
+            exec(
+                &mut c,
+                "CREATE TABLE big_rows (id INT PRIMARY KEY, b LONGBLOB NOT NULL)",
+            )
+            .await?;
+            // The DDL is read before the link gets slow: only the large events cross the toxic.
+            let head = server_position(&mut c).await?;
+            f.eng.wait_applied(&head, t_catchup()).await?;
+            f.arm(
+                "binlog",
+                &Toxic::bandwidth(RATE_KBPS, Dir::Downstream).named("slow"),
+            )
+            .await?;
+            let mut cases = vec![("row", "Write_rows")];
+            if !ctx.server().is_mariadb() {
+                cases.push(("compressed", "Transaction_payload"));
+            }
+            for (n, (case, kind)) in cases.into_iter().enumerate() {
+                let silent_before = f.eng.metrics.snapshot().stream_reconnect_silence;
+                let kept_before = log_count(&f, STILL_RECEIVING)?;
+                if case == "compressed" {
+                    exec(&mut c, "SET SESSION binlog_transaction_compression = ON").await?;
+                }
+                let start = server_position(&mut c).await?;
+                let (stmts, _) = items_txn(&f.ids, 1);
+                let blob = noise(derive_seed(seed, case), size);
+                exec(&mut c, "START TRANSACTION").await?;
+                c.exec_drop(
+                    "INSERT INTO big_rows (id, b) VALUES (?, ?)",
+                    (n as i64 + 1, blob),
+                )
+                .await?;
+                for s in &stmts {
+                    exec(&mut c, s).await?;
+                }
+                exec(&mut c, "COMMIT").await?;
+                let committed = Instant::now();
+                if case == "compressed" {
+                    exec(&mut c, "SET SESSION binlog_transaction_compression = OFF").await?;
+                }
+                let head = server_position(&mut c).await?;
+                // The fault is what it claims to be: one event of at least `size` bytes, of the
+                // kind the case names, so at `rate` it cannot cross in under 1.5 × silence.
+                let (got, len) = largest_event_after(&mut c, &start).await?;
+                ensure!(
+                    got.starts_with(kind) && len >= size as u64,
+                    "{case}: the largest event after {start} is a {len}-byte {got}, not one {kind} \
+                     of at least {size} bytes: the scenario would not outlast the {silence:?} bound"
+                );
+                if let Err(e) = f.eng.wait_applied(&head, crossing * 3).await {
+                    let m = f.eng.metrics.snapshot();
+                    return Err(e).with_context(|| {
+                        format!(
+                            "{case}: one {len}-byte {got} event over {RATE_KBPS} KB/s (a \
+                             {crossing:?} crossing, longer than the {silence:?} silence bound) \
+                             never applied within three crossings: {} silence reconnect(s) \
+                             while it was crossing, applied={:?}, head={head}",
+                            m.stream_reconnect_silence.saturating_sub(silent_before),
+                            f.eng.applied().map(|p| p.to_string()),
+                        )
+                    });
+                }
+                let took = committed.elapsed();
+                let silent = f
+                    .eng
+                    .metrics
+                    .snapshot()
+                    .stream_reconnect_silence
+                    .saturating_sub(silent_before);
+                ensure!(
+                    silent == 0,
+                    "{case}: the stream was declared silent {silent} time(s) while one {len}-byte \
+                     event was still arriving"
+                );
+                let kept = log_count(&f, STILL_RECEIVING)?.saturating_sub(kept_before);
+                ensure!(
+                    kept > 0,
+                    "{case}: the fault never landed: the {len}-byte {got} event applied in \
+                     {took:?} and the engine never logged '{STILL_RECEIVING}', so it never \
+                     outlasted the {silence:?} bound"
+                );
+                ctx.log(format!(
+                    "{case}: one {len}-byte {got} event over {RATE_KBPS} KB/s applied in {took:?} \
+                     (silence bound {silence:?}, {kept} 'still receiving' line(s), 0 silence \
+                     reconnects)"
+                ));
+            }
+            c.disconnect().await.ok();
+            f.disarm("binlog", "slow").await?;
+            let mut idle: Writers = (Vec::new(), Vec::new());
+            finish(&ctx, &mut f, &mut idle, "after the large events").await?;
+            ensure!(
+                f.counter("full_rebuilds") == 0,
+                "a large event over a slow link cost {} whole rebuild(s)",
+                f.counter("full_rebuilds")
+            );
+            Ok(())
+        },
+    );
+}
+
 /// `limit_data` inside the *result set* of a refresh's lookup query (`lv_<s>_query`, downstream):
 /// the lookup dies at the network edge, the refresh is retried with backoff and must never apply a
 /// partial result. `reg_failing_refresh_retries_without_rebuild` (`availability.rs:186`) is the
