@@ -27,9 +27,9 @@ impl ReadRole {
 }
 
 /// The operator's setting that turns the read endpoint on, as every refusal text names it. The
-/// copied flavor files (`src/source/{mysql,maria}.rs`, lazy-wire-fire's copy set) never name a
-/// setting of their own: the host hands this name to `source::read_preflight` — one setter, so a
-/// copy of those files names its own setting instead of lazyview's.
+/// flavor files (`src/source/{mysql,maria}.rs`) name no setting of their own: the host hands this
+/// name to `source::read_preflight` — one setter, so another host of those files names its own
+/// setting instead of lazyview's.
 pub(super) const READ_SETTING: &str = "LAZYVIEW_READ_DSN";
 
 /// The allowance, in ms, added to the operator's batch bound ([`READ_SETTING`] /

@@ -1,5 +1,5 @@
 //! The consumer of the dedup core (keymap §4): per source table, every occurrence of that table in
-//! every target's plans, compiled from the plans' access paths. Copy set: std,
+//! every target's plans, compiled from the plans' access paths. Host-neutral (H2): std,
 //! `crate::{access, analyze, catalog, cascade, datum, intset}` and `super::*` only — it reads a row
 //! through `datum::RowImage`, never through a source's own row type (S1b).
 //!

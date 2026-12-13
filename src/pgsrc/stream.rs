@@ -44,7 +44,7 @@
 //!   ([`crate::pgsrc::walsender::Worker::note_server_wal`]). No query, no allocation, no round trip:
 //!   the server's position is the one its last message carried and the flushed position is the one
 //!   this session last promised, both already in this instance's hands.
-//! - **Per `TRUNCATE`**: one pass over the record with the copy set's decoder ([`crate::pgoutput::parse`],
+//! - **Per `TRUNCATE`**: one pass over the record with the shared decoder ([`crate::pgoutput::parse`],
 //!   the one reader of that layout) and one `Vec` of the relation OIDs it names — the numbers the
 //!   engine needs to say *which* views the statement empties (PR S3e). Per statement, never per row.
 //!

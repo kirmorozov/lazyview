@@ -44,7 +44,9 @@
   answer — the units the event touched, where the images still name the unit columns of all that
   version's routes on the table, and `accumulate::mark_all`, one whole-view refresh, otherwise; a
   version whose rows go to the de-duplication core's consumer always takes the whole-view refresh,
-  because that consumer is copy-set code and cannot tell a compacted image from a full one. Columns
+  because that consumer is host-neutral shared code (`src/dedup/**`, reached only through its
+  target-action hooks) that sees rows as `RowImage` values and cannot tell a compacted image from a
+  full one. Columns
   above the prefix are don't-care, which is what keeps an image that leaves a trailing VIRTUAL
   generated column out legal rather than short (the VIRTUAL-column row images of
   [server setup](server-setup.md#caveats-per-line), issue #7).

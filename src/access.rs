@@ -1,4 +1,5 @@
-//! The analyzer's public, per-source-table output; plain data; the copy set.
+//! The analyzer's public, per-source-table output; plain data + SQL strings; host-neutral by
+//! design — the boundary the executors and the dedup core read, referencing no host module.
 //! One projection per view definition ([`AccessPlan::of`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

@@ -1783,8 +1783,8 @@ fn feed_mapped_cascade(
 
 // --- The cascade cache's byte budget (review R-01, budget PR M4) -------------------------
 //
-// `src/cascade.rs` is in the verbatim-copy set for lazy-wire-fire, so the counter and the
-// stop-keep live here, at the call sites, and the cache itself is untouched. The budget arrives
+// The counter and the stop-keep live here, at the call sites, and `src/cascade.rs` itself is
+// untouched: the cache stays plain data with no accounting of its own. The budget arrives
 // once at engine startup (`set_cascade_budget`, beside the other budgets resolved from
 // `Config::mem`): what the hot path pays per event that touches a cached route is one relaxed
 // atomic load and one deterministic size estimate — no allocation, and nothing at all for the

@@ -2745,6 +2745,236 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
     });
 }
 
+/// Commits `count` transactions into `table`, each of them one more interval of the server's GTID
+/// set: MariaDB under a `gtid_domain_id` of its own (one `domain-server-seq` entry per domain, the
+/// domains [`fragment_gtid_stream`] uses), the MySQL family under `uuid` at an odd number of its own
+/// (consecutive numbers would merge into one interval). Returns the server's own set text length.
+async fn widen_gtid_set(
+    c: &mut mysql_async::Conn,
+    maria: bool,
+    uuid: &str,
+    table: &str,
+    count: usize,
+) -> Result<usize> {
+    for i in 0..count {
+        if maria {
+            exec(
+                c,
+                &format!(
+                    "SET SESSION gtid_domain_id = {}",
+                    4_000_000_000u64 + i as u64
+                ),
+            )
+            .await?;
+        } else {
+            exec(
+                c,
+                &format!("SET @@SESSION.GTID_NEXT = '{uuid}:{}'", i * 2 + 1),
+            )
+            .await?;
+        }
+        exec(
+            c,
+            &format!("INSERT INTO {table} (id, pad) VALUES ({i}, 'w')"),
+        )
+        .await?;
+    }
+    if maria {
+        exec(c, "SET SESSION gtid_domain_id = 0").await?;
+    } else {
+        exec(c, "SET @@SESSION.GTID_NEXT = 'AUTOMATIC'").await?;
+    }
+    Ok(server_gtid_set(c, maria).await?.len())
+}
+
+/// `name=<digits>` out of one engine log line, for the numbers a line reports about a statement.
+fn log_field(line: &str, name: &str) -> Option<u64> {
+    let at = line.find(&format!(" {name}="))? + name.len() + 2;
+    let digits: String = line[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// #743: one slow **small** save must not price a large GTID set out of the row.
+///
+/// CI's `exclusive_idle_rotation_moves_the_position` (mariadb1011, run 49108768486) waited 30 s for
+/// the row to follow a `FLUSH BINARY LOGS` and saw it stay in the old file: the engine's first save
+/// — 27 bytes of position, its seeded set still held back — took 282 ms on a busy server, the price
+/// read that as 10 ms a byte, priced the 75,646-byte set the row owed next at 791 s against a 60 s
+/// budget, and refused it on every flush. Only a save of the set could have replaced that sample,
+/// and that was the save being refused, so the row waited for the 30-interval hold bound (150 s at
+/// the shipped cadence) while the stream had long applied the rotation.
+///
+/// The fault is placed, not raced: a trigger holds the engine's first cursor save in `GET_LOCK` on
+/// a lock this test holds, and the test widens the server's set to a CI-sized one (thousands of
+/// intervals) while the save waits, so that save is a few dozen bytes that took seconds. Then the
+/// set is owed on a link that is healthy again, and the row has to reach the rotated file by the
+/// price's own decision: the engine's "went past its hold bound" line is the one way the
+/// rotation's save got there on main, after the bound's 150 s. The shipped persist cadence, so the
+/// bound is the one production runs with.
+#[test]
+fn lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row() {
+    scenario("lc_slow_save", |ctx| async move {
+        use mysql_async::prelude::Queryable;
+        let db = ctx.new_db("lc_slow_save").await?;
+        let mut c = db.conn().await?;
+        let maria = ctx.flavor().starts_with("mariadb");
+        if !maria {
+            let mode = scalar(&mut c, "SELECT CAST(@@GLOBAL.gtid_mode AS CHAR)").await?;
+            if mode.as_deref() != Some("ON") {
+                ctx.skip(&format!(
+                    "gtid_mode is {} on this server: it assigns no GTIDs, so there is no set to \
+                     grow and none for the row to owe",
+                    mode.as_deref().unwrap_or("OFF")
+                ));
+                return Ok(());
+            }
+        }
+        for s in [
+            "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL)",
+            // The widening lands here: no view reads it, so the engine only reads its events.
+            "CREATE TABLE lc_widen (id INT PRIMARY KEY, pad VARCHAR(8) NOT NULL)",
+            "INSERT INTO entities VALUES (10, 1, 'new'), (11, 1, 'paid'), (12, 2, 'new')",
+        ] {
+            exec(&mut c, s).await?;
+        }
+        let specs = vec![ViewSpec::new(
+            "lc_slow_counts",
+            Kind::Incremental,
+            "SELECT grp, COUNT(*) AS n FROM entities GROUP BY grp",
+        )];
+        ensure_lazyview_table(&mut c).await?;
+        add_views(&mut c, &specs).await?;
+        // The status table exists before the engine does, so the gate is in place for its first
+        // save: a trigger that waits on this test's lock whenever a statement changes the cursor
+        // column, and on nothing else (the claim's epoch bump and the position-only probe pass).
+        setup_run(&db).await?;
+        let gate = format!("lv_gate_{}", db.name);
+        let mut g = db.conn().await?;
+        ensure!(
+            scalar_i64(&mut g, &format!("SELECT GET_LOCK('{gate}', 0)")).await? == 1,
+            "the test could not take its own gate lock {gate}"
+        );
+        exec(
+            &mut c,
+            &format!(
+                "CREATE TRIGGER lv_gate_status BEFORE UPDATE ON _lazyview_status FOR EACH ROW \
+                 BEGIN \
+                 IF NOT (NEW.binlog_cursor <=> OLD.binlog_cursor) THEN \
+                 DO GET_LOCK('{gate}', 600); \
+                 DO RELEASE_LOCK('{gate}'); \
+                 END IF; \
+                 END"
+            ),
+        )
+        .await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        {
+            let w = tokio::sync::Mutex::new(&mut c);
+            let held = format!("DB = {} AND INFO LIKE '%{gate}%'", q(&db.name));
+            wait_until(
+                "the engine's first cursor save to wait in the gate",
+                t_ready(),
+                || {
+                    let (w, held) = (&w, &held);
+                    async move { Ok(!session_ids(&mut **w.lock().await, held).await?.is_empty()) }
+                },
+            )
+            .await?;
+        }
+        // While that save waits, the server's set grows to CI's size: ~75 KB of cursor text, the
+        // MariaDB family at ~15 bytes a domain, the MySQL family at ~42 bytes an interval (the
+        // cursor names the uuid on every interval). The save's own clock runs all the while.
+        let uuid = {
+            let (a, b) = (
+                rand::rng().random_range(0..u64::MAX),
+                rand::rng().random_range(0..u64::MAX),
+            );
+            format!(
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                a >> 32,
+                (a >> 16) & 0xffff,
+                a & 0xffff,
+                b >> 48,
+                b & 0xffff_ffff_ffff
+            )
+        };
+        let count = if maria { 5_200 } else { 1_900 };
+        let server_set = widen_gtid_set(&mut c, maria, &uuid, "lc_widen", count).await?;
+        exec(&mut g, &format!("DO RELEASE_LOCK('{gate}')")).await?;
+        exec(&mut c, "DROP TRIGGER lv_gate_status").await?;
+        g.disconnect().await.ok();
+        let first = eng
+            .wait_log_line("the status row's whole cursor went", t_ready())
+            .await?;
+        let (first_bytes, first_ms) = (
+            log_field(&first, "bytes").context("the first save's line names no bytes")?,
+            log_field(&first, "elapsed_ms").context("the first save's line names no time")?,
+        );
+        ctx.log(format!(
+            "the engine's first save: {first_bytes} bytes in {first_ms} ms; {count} transactions \
+             widened the server's set to {server_set} bytes of text"
+        ));
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+
+        exec(&mut c, "FLUSH BINARY LOGS").await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        let head = lazyview::binlog::current_position(&mut c).await?;
+        let caught_up = std::time::Instant::now();
+        let dbr = &db;
+        let file = &head.file;
+        wait_until(
+            "the saved position to follow the rotation",
+            t_catchup(),
+            || async move {
+                let mut p = dbr.conn().await?;
+                let saved: Option<String> = p
+                    .query_first("SELECT CAST(binlog_file AS CHAR) FROM _lazyview_status")
+                    .await?;
+                p.disconnect().await.ok();
+                Ok(saved.as_deref() == Some(file.as_str()))
+            },
+        )
+        .await?;
+        let moved_ms = caught_up.elapsed().as_millis();
+        let set_bytes = scalar_i64(
+            &mut c,
+            "SELECT COALESCE(LENGTH(binlog_cursor), 0) FROM _lazyview_status",
+        )
+        .await? as u64;
+        // The trap was armed: the first save is slow enough that reading its time as a per-byte
+        // rate prices the set the row ends up holding past the data path's budget (the engine's
+        // default `LAZYVIEW_TARGET_TIMEOUT_MS`, which this run keeps) — the arithmetic of CI's line.
+        let budget_ms = lazyview::config::DEFAULT_TARGET_TIMEOUT_MS;
+        ensure!(
+            first_bytes > 0 && first_ms * set_bytes / first_bytes >= budget_ms,
+            "the scenario did not reproduce #743's shape: a first save of {first_bytes} bytes in \
+             {first_ms} ms, read per byte, prices the {set_bytes}-byte set the row holds under the \
+             {budget_ms} ms budget, so no price would have refused it"
+        );
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        ensure!(
+            !log.contains("went past its hold bound"),
+            "the row reached {file} only when the hold bound overrode the price, {moved_ms} ms \
+             after the stream had applied the rotation: a {first_bytes}-byte save that took \
+             {first_ms} ms priced the {set_bytes}-byte set out of reach on a healthy link (#743); \
+             {}",
+            eng.log_path.display()
+        );
+        ctx.log(format!(
+            "the row followed the rotation {moved_ms} ms after the stream did, holding a \
+             {set_bytes}-byte cursor, by the price's own decision"
+        ));
+        verify(&ctx, &mut eng, &db, &specs, "after the rotation").await?;
+        eng.stop().await?;
+        c.disconnect().await.ok();
+        Ok(())
+    });
+}
+
 /// A cursor that does not fit even the MEDIUMTEXT column is **refused**: `meta::save_position`
 /// answers an error naming the size, the limit and the cause, the engine stops on it, and the row
 /// keeps the cursor it had — never the first bytes of the one it was given. #356 shed the set

@@ -182,7 +182,7 @@ LAZYVIEW_TARGET_REPORTING_DSN=mysql://lazyview:change-me@reporting-db:3306/repor
 | `LAZYVIEW_BUILD_CONCURRENCY` | `2` | view builds running at once; each holds one source connection plus one per target |
 | `LAZYVIEW_SWAP_LOCK_WAIT_S` | `5` | how long one try of the online rebuild's shadow-table swap waits for the view table's metadata lock (MySQL `lock_wait_timeout` / PostgreSQL `lock_timeout`, set on the swap's own statements only), a bounded number of tries. A swap that cannot get the lock is reported at WARN and left to the next full rebuild: the process does not fail, the view is not marked broken, and the live table stays serving its readers. It is never retried on the binlog loop. Every other statement keeps the general session table-lock wait of 60 s (`SET SESSION lock_wait_timeout`) |
 | `LAZYVIEW_VISIBILITY_DELAY_MS` | `20` | fallback wait before reading the sources when no exact visibility check is available: Oracle MySQL with GTIDs off and `binlog_order_commits=OFF`, or when lazyview cannot write `_lazyview_fence` (both logged as a warning). Unused otherwise |
-| `LAZYVIEW_HEARTBEAT_MS` | `5000` | replication heartbeat period (minimum `100`) |
+| `LAZYVIEW_HEARTBEAT_MS` | `5000` | replication heartbeat period (minimum `100`); 3 × this (at least 15 s) with nothing received from the source marks the binlog connection dead (see [metrics](operations.md#metrics)) |
 | `LAZYVIEW_POSITION_PERSIST_MS` | `5000` | how often the binlog position is saved when nothing else is written |
 | `LAZYVIEW_LOCK_HEARTBEAT_MS` | `5000` | period (minimum `1000`) of the leadership lock's own session: a `DO 1` and an ownership check on a connection of its own, from a task of its own — never on the binlog loop and never per binlog event. Also how fast a lost lock is noticed: two periods without an answered beat close every write gate. Nothing to do with `LAZYVIEW_HEARTBEAT_MS` above but the name (that one is the binlog heartbeat) |
 | `LAZYVIEW_LOCK_LEASE_MS` | `20000` | the `wait_timeout` (minimum `2000`) the leadership lock's own session sets for itself: the server ends a session it has heard nothing from this long, and a MySQL named lock dies with its session. How long a lost node keeps the lock, so the main term of how long a replacement waits for it (see [duplicate instances](operations.md#duplicate-instances-and-hot-standby)). Must be at least `4 × LAZYVIEW_LOCK_HEARTBEAT_MS` — two periods to notice the beats have stopped and one more to confirm the lock on the way back have to end before the lease does, and startup refuses a combination that does not |
@@ -401,7 +401,7 @@ lock and the fence counter, and it is not telemetry's to use.
 ### What is traced
 
 Spans, one per unit of work, with the attributes a backend groups on. `lazyview.binlog.*` are opened
-by the copy-set reader ([`src/binlog/stream.rs`](https://github.com/kirmorozov/lazyview/blob/main/src/binlog/stream.rs));
+by the binlog reader ([`src/binlog/stream.rs`](https://github.com/kirmorozov/lazyview/blob/main/src/binlog/stream.rs));
 the rest by the engine and the coordinator.
 
 | span | one per | attributes |
@@ -437,15 +437,19 @@ by 3 s so a collector that has gone cannot hold a shutdown open.
 
 ### Why an embedder sees the same traces
 
-`src/otel.rs`, `src/otel/**` and the binlog reader are copied verbatim by
-[lazy-wire-fire](https://github.com/kirmorozov/lazy-wire-fire) (its copy set). The `traceparent` of a
-source transaction is therefore stamped **inside the reader**, at read time, and handed out by
-`BinlogReader::tx_parent()`: a copied reader stamps it too, and the delivery it later merges those
-rows into can link back to the transaction — in the same process or another one. The module reads no
-`LAZYVIEW_*` variable and imports nothing outside the copy set: what the host knows (the resolved
-file, the service name and version, the source's identity) arrives as parameters of `otel::init`,
-which is how lazy-wire-fire feeds its own — its own switch, `LAZYWF_OTEL`, stays on its side of that
-seam.
+[lazy-wire-fire](https://github.com/kirmorozov/lazy-wire-fire) does not copy this code: it takes the
+crate as a git dependency pinned to one rev, with `default-features = false` plus `otel-otlp` (and
+`testkit` for its tests). The binlog reader and the telemetry module it runs are this crate's own
+code at that rev, so a fix to shared code lands here first and lazy-wire-fire bumps its pin. The
+`traceparent` of a source transaction is stamped **inside the reader**, at read time, and handed out
+by `BinlogReader::tx_parent()`: the same reader stamps it for the embedder, and the delivery it
+later merges those rows into can link back to the transaction — in the same process or another one.
+The telemetry module reads no `LAZYVIEW_*` variable and imports nothing outside `src/otel.rs` and
+`src/otel/**`: what the host knows (the resolved config file, the service name and version, the
+source's identity, and the instrumentation scope that names its spans and attributes) arrives as
+parameters of `otel::init`, which is how lazy-wire-fire feeds its own — its switch is the standard
+`OTEL_CONFIG_FILE`, which the host reads and hands to `otel::gate`, so it stays on that host's side
+of the seam.
 
 ### Prometheus, and the other two signals
 
