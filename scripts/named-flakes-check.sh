@@ -729,14 +729,42 @@ run_check() {
       while IFS= read -r f; do
         awk -v F="$f" '
           BEGIN { OFS = "\t" }
-          function stripcmds(s,   out, p, q) {
+          # GitHub workflow commands, and NOTHING else. An annotation is stripped or its title and
+          # message are read as a test path: the step that reports `echo "::error::$t did not run"`
+          # would otherwise look like a step pinning that name. Both halves of the match are anchored
+          # to the SHAPE of the command, never to a substring of the line:
+          #   * the keyword is the WHOLE word: `::group` must be followed straight away by the closing
+          #     `::` or by its parameter list (`::warning title=x::`), so a segment spelled
+          #     `group_scope` is no annotation; and `[^:]*` cannot reach past the closing `::`, which
+          #     is what kept the old pattern eating a line from its first keyword to its LAST `::` and
+          #     taking a pinned module segment with it (#728: `analyzer::tests::group_scope::` came
+          #     back as `analyzer::tests`, and a path the checker cannot see is a path it never checks);
+          #   * the keyword STARTS a word: the char before the leading `::` may not be one that
+          #     continues a name, the same boundary the token scan below reads. `a::b::group::x` is a
+          #     Rust path whose segment only happens to be spelled like a keyword, and a pinned path
+          #     is exactly what this class has to CHECK — it is never something to throw away.
+          # What is removed is the command AND its message, nothing more: the message runs to the end
+          # of the shell word that carries it, so to the closing quote of `echo "::error::what broke"`
+          # and to the end of the line when the word is not quoted. Everything GitHub prints after
+          # the closing `::` is text, never an --exact argument or a filter, so a path in it gates on
+          # nothing — while what the line puts to work AROUND the annotation stays visible, which the
+          # old greedy match ate along with the command (`for t in a::b::tests::x; do echo
+          # "::error::gone"; done` lost the filter, and an invisible name is an unchecked name).
+          function stripcmds(s,   out, pre, q) {
             out = ""
-            while (1) {
-              if (match(s, /::(error|warning|notice|debug|group|endgroup|stop-commands)[^\n]*::/)) {
-                out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH); continue
+            while (match(s, /::(error|warning|notice|debug|group|endgroup|stop-commands)([ \t]+[^:]*)?::/)) {
+              if (RSTART > 1) pre = substr(s, RSTART - 1, 1)
+              else            pre = (out == "") ? "" : substr(out, length(out), 1)
+              if (pre != "" && pre ~ /[A-Za-z0-9_.\/:-]/) {   # a path segment spelled like a keyword:
+                out = out substr(s, 1, RSTART); s = substr(s, RSTART + 1); continue   # keep it, look on
               }
-              return out s
+              out = out substr(s, 1, RSTART - 1)              # what came before the command stays
+              s = substr(s, RSTART + RLENGTH)                 # the command is gone; now its message
+              if (pre == "\"" || pre == "\047" || pre == "`") {   # ... as far as its own quotes reach
+                q = index(s, pre); s = (q > 0) ? substr(s, q + 1) : ""
+              } else s = ""
             }
+            return out s
           }
           {
             line = stripcmds($0)
@@ -929,7 +957,7 @@ if [ "$selftest" -eq 1 ]; then
   fresh_repo() {
     rm -rf "$repo"
     mkdir -p "$repo/tests/common" "$repo/tests/regressions" "$repo/src/widget" \
-             "$repo/.github/workflows" "$repo/docs" "$repo/scripts"
+             "$repo/src/analyzer/tests" "$repo/.github/workflows" "$repo/docs" "$repo/scripts"
 
     cat >"$repo/tests/chaos.rs" <<'EOF'
 mod common;
@@ -968,6 +996,7 @@ fn reg_theta_pinned_seed() {}
 EOF
     cat >"$repo/src/lib.rs" <<'EOF'
 pub mod widget;
+pub mod analyzer;
 EOF
     cat >"$repo/src/widget/mod.rs" <<'EOF'
 #[cfg(test)]
@@ -978,6 +1007,27 @@ EOF
 fn widget_theta_lib_case() {}
 #[tokio::test(flavor = "multi_thread")]
 async fn widget_iota_async_case() {}
+EOF
+    # A module whose segment STARTS LIKE a GitHub workflow keyword (group_, error_, debug...): the
+    # name-stripping of GitHub's own commands must not touch it, so these are the paths that prove
+    # the anchor is a shape match and not a substring match (see stripcmds in pinned_tokens).
+    cat >"$repo/src/analyzer/mod.rs" <<'EOF'
+#[cfg(test)]
+mod tests;
+EOF
+    cat >"$repo/src/analyzer/tests/mod.rs" <<'EOF'
+mod group_scope;
+mod error_paths;
+EOF
+    cat >"$repo/src/analyzer/tests/group_scope.rs" <<'EOF'
+#[test]
+fn group_scope_case() {}
+#[test]
+async fn group_scope_async_case() {}
+EOF
+    cat >"$repo/src/analyzer/tests/error_paths.rs" <<'EOF'
+#[tokio::test]
+async fn error_paths_case() {}
 EOF
     cat >"$repo/tests/chaos-known-red.txt" <<'EOF'
 # the fixture list
@@ -1017,8 +1067,25 @@ LEGS='
 lib    widget::tests::              base
 lib    widget::tests::widget_theta_ base
 '
+# The same three shapes under a module whose segment STARTS LIKE a workflow keyword (#728): a
+# checker that removed those words wherever it matched them would drop the module out of the path
+# and gate on nothing at all — the name, the module filter and the prefix filter must all survive.
+for t in analyzer::tests::group_scope::group_scope_case; do
+  grep -q "^test $t ... ok$" lib.log || exit 1
+done
+LEGS_ANALYZER='
+lib    analyzer::tests::group_scope::              base
+lib    analyzer::tests::group_scope::group_scope_  base
+'
+# and what GitHub PRINTS is not what the step gates on: the phantom names below live in no crate,
+# they ride inside annotations, so a checker that read them as pins would block this very fixture —
+# while a path the same line puts to work AFTER an annotation stays visible to the gates.
+echo "::error title=named-flakes fixture::analyzer::tests::group_scope::phantom_from_an_error_line did not run" >&2
+echo "::group::the phantom::tests::phantom_from_a_group_line suite" && echo "::endgroup::"
+echo "::error title=named-flakes fixture::nothing to see here" >&2; cargo test -- --exact analyzer::tests::error_paths::error_paths_case 2>&1 | tee e.log
 # prose may name anything: widget::notes::anything_a_comment_may_mention is not a gate
 echo "$LEGS"
+echo "$LEGS_ANALYZER"
 EOF
     { printf '%s\n' "Run \`scripts/${FIX_SCRIPT}\` and read tests/slow-tier.txt for the tier list."
       printf '%s\n' 'The gate itself is scripts/chaos-gate.sh; the scratch scripts of the shared'
@@ -1285,6 +1352,34 @@ EOF
   sed -i 's/anything_a_comment_may_mention/any_other_dead_name_a_comment_may_carry/' \
     "$repo/scripts/ci-pinned-paths.sh"
   expect "prose in a script may name a dead path" 0 '!title=named-flakes::'
+
+  # The #728 shape, both sides of one anchor. A module segment spelled like a GitHub workflow
+  # keyword (group_, error_, debug...) is a MODULE, not an annotation: the old stripcmds() removed
+  # `::group_scope::` wherever it matched, the pin came back as `analyzer::tests`, and every path
+  # under such a module stopped being checked — invisibly, with a green run. So a wrong name under
+  # the keyword-named module MUST block (the pin was seen), and the annotations that carry a
+  # phantom name MUST still be stripped (they are what GitHub prints, not what the step gates on).
+  fresh_repo
+  expect "an annotation line is stripped, and its phantom payload blocks nothing" 0 \
+    "0 findings" "!::error" '!phantom_from_an_error_line' '!phantom_from_a_group_line'
+
+  fresh_repo
+  sed -i 's/group_scope_case/group_scope_typo/; s/error_paths_case/error_paths_typo/' \
+    "$repo/scripts/ci-pinned-paths.sh"
+  expect "a wrong name under a keyword-named module still blocks" 1 \
+    'analyzer::tests::group_scope::group_scope_typo' 'analyzer::tests::error_paths::error_paths_typo' \
+    'resolves to nothing' '!phantom_from_an_error_line' '!phantom_from_a_group_line'
+
+  # The module part of those paths is checked too, not only the last segment: move the module and
+  # the name filter, the module filter and the whole-path pin of the fixture all have to block
+  # (#664's shape, one level deeper — and the reason the strip cannot simply drop the segment).
+  fresh_repo
+  mv "$repo/src/analyzer/tests/group_scope.rs" "$repo/src/analyzer/tests/grouped.rs"
+  sed -i 's/^mod group_scope;$/mod grouped;/' "$repo/src/analyzer/tests/mod.rs"
+  expect "a keyword-named module that moved blocks its filters too" 1 \
+    'module filter analyzer::tests::group_scope::' 'runs nothing' \
+    'name filter analyzer::tests::group_scope::group_scope_' \
+    'the test path analyzer::tests::group_scope::group_scope_case'
 
   # A named script that is not in the repo, and a named list file that is not there: the two names
   # come from the pieces above so the gate does not flag its own source for the shapes it tests.
