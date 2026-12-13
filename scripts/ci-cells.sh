@@ -584,9 +584,9 @@ src/lib.rs                               base lts
 # STRICT=pgsrc_): a group cell has no PostgreSQL source to ask, so each would only print a SKIP and
 # the #285 guard would turn the cells red. The filter is the whole module, so rule 5 asks every new
 # leg to be named in that step too. The analyzer's half of the same claims — the plans the flags
-# produce, both directions of each — is lib tests of `analyzer::tests::group_scope::`, which every
-# lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP rows both
-# route base).
+# produce, both directions of each — is the lib tests in src/analyzer/tests/group_scope.rs, which
+# every lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP
+# rows both route base).
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
