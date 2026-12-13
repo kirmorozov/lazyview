@@ -1295,10 +1295,16 @@ async fn status_said(c: &mut mysql_async::Conn, maria: bool) -> Option<String> {
 ///   server, and it is #568's subject anyway; what a restart of that applier reads is
 ///   `gtid_slave_pos`, and that is what stays intact and proven here. The lane proves the premise and
 ///   the outcome together (`tmp/lv-worker-promote-cleanup-pair.sh`, phase C): it runs the leg's
-///   `RESET MASTER` on the pair's reader, reads both GTID variables across it, starts the applier and
-///   makes the writer write — and the leg fails if that applier does not carry. Say plainly what that
-///   leaves: this arm is never executed by the scenario itself, because CI runs this scenario on the
-///   mysql84 pair only — the mariadb114 promote step is #568-red and gated out (`.github/workflows/
+///   `RESET MASTER` on the pair's reader, reads both GTID variables across it (`@@gtid_slave_pos`
+///   `0-33414-12` -> `0-33414-12`, so the applier's position survives it; `@@gtid_binlog_state`
+///   `0-33414-12` -> ``), starts the applier and makes the writer write — and the leg fails if that
+///   applier does not carry. `@@gtid_binlog_state` is left alone on purpose: phase C also measured
+///   that `SET GLOBAL gtid_binlog_state` is ACCEPTED on a running server (rc=0, no error text), so
+///   the variable is reachable — but it is that server's own binlog state, it is #568's subject, and a
+///   test that wrote it would be declaring the answer to an open issue instead of leaving the server's
+///   state as the leg left it. Say plainly what all of that leaves: this arm is never executed by the
+///   scenario itself, because CI runs this scenario on the mysql84 pair only — the mariadb114 promote
+///   step is #568-red and gated out (`.github/workflows/
 ///   ci.yml`, the comment above that step) — so on this flavor the arm is proven where the lane can
 ///   reach it and is not claimed beyond that.
 async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool) -> Result<()> {
