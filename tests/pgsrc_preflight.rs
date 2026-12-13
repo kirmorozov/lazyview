@@ -19,7 +19,9 @@
 //!    (the harness's own `lv` is a superuser, which would answer every role probe);
 //!  * every misconfiguration the harness can create on a live server is refused, with the ONE line
 //!    and the exact statement the DBA runs: a role that may not read a slot, a publication that
-//!    does not exist, one that omits a row kind (no `delete`), one that does not cover a planned
+//!    does not exist, one that omits a row kind (no `delete`, and no `truncate` — the last of these
+//!    is the operator's own deviation, and the one that leaves a view sitting on rows the source
+//!    emptied with nothing in the stream to say so), one that does not cover a planned
 //!    table, one that publishes a partition tree by its root (`publish_via_partition_root`), two
 //!    that publish a table only partly (a row filter, a column list), and a planned table whose
 //!    `relreplident` cannot carry the key — `DEFAULT` on a table with no primary key, and `NOTHING`;
@@ -385,6 +387,7 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
     let sfx = rand::random::<u32>();
     let good = name("good", sfx);
     let nodelete = name("nodelete", sfx);
+    let notruncate = name("notrunc", sfx);
     let covered = name("covered", sfx);
     let uncovered = name("uncovered", sfx);
     let root = name("root", sfx);
@@ -395,6 +398,7 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
     let nothing = name("nothing", sfx);
     let pub_good = name("pub_good", sfx);
     let pub_nodelete = name("pub_nodelete", sfx);
+    let pub_notruncate = name("pub_notrunc", sfx);
     let pub_other = name("pub_other", sfx);
     let pub_root = name("pub_root", sfx);
     let pub_filter = name("pub_filter", sfx);
@@ -431,6 +435,17 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         format!(
             "CREATE PUBLICATION {pub_nodelete} FOR TABLE {nodelete} \
              WITH (publish = 'insert,update,truncate')"
+        ),
+        // The `truncate` case, the operator deviation this leg's operator rule is about: every row
+        // kind the publication publishes EXCEPT `truncate`. A `TRUNCATE` of that table then never
+        // reaches the stream at all — the view goes stale with nothing in the stream to say so — so
+        // the pre-flight refuses it rather than warn (the stream's own half of that is the live leg
+        // in `tests/pgsrc_items.rs`, which reads a real TRUNCATE with and without the keyword).
+        format!("CREATE TABLE {notruncate}(id int PRIMARY KEY, v text)"),
+        format!("ALTER TABLE {notruncate} REPLICA IDENTITY FULL"),
+        format!(
+            "CREATE PUBLICATION {pub_notruncate} FOR TABLE {notruncate} \
+             WITH (publish = 'insert,update,delete')"
         ),
         format!("CREATE TABLE {covered}(id int PRIMARY KEY, v text)"),
         format!("ALTER TABLE {covered} REPLICA IDENTITY FULL"),
@@ -593,21 +608,33 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         .await,
     );
     if let Some(report) = &report {
-        // The two probed flags are the server's answer read off the rows the probes took: a table at
-        // `REPLICA IDENTITY FULL`, a publication that publishes `TRUNCATE`. The refusal of anything
-        // below FULL is what keeps `old_image` honest (the guard's note on #486), so a source that
-        // got this far is the only shape in which the flag is ever `true`.
+        // The one probed flag is the server's answer read off the row the probe took: the table is
+        // at `REPLICA IDENTITY FULL`. The refusal of anything below FULL is what keeps `old_image`
+        // honest (the guard's note on #486), so a source that got this far is the only shape in
+        // which the flag is ever `true`.
         if !report.caps.old_image {
             ledger
                 .problems
                 .push("a configured source answers old_image = false".to_string());
         }
-        if !report.caps.truncate_logged {
+        // `truncate_logged` is the family's answer to the STATEMENT question, not this publication's
+        // answer to the message question: the passing publication publishes `TRUNCATE` (case (4b) is
+        // the one that does not, and it is refused), yet pgoutput still sends the emptying as a
+        // message of its own and never as a statement — so the engine's statement arm, the flag's
+        // only reader, must not be asked to read a keyword a PostgreSQL stream never writes. The
+        // live proof of the two behaviours is `tests/pgsrc_items.rs`, which reads a real `TRUNCATE`
+        // through the reader with the publication's keyword and without it.
+        if report.caps.truncate_logged {
             ledger.problems.push(
-                "a publication that publishes TRUNCATE answers truncate_logged = false".to_string(),
+                "a PostgreSQL source answers truncate_logged = true: the flag asks whether a \
+                 statement of the stream names TRUNCATE, and pgoutput sends the emptying as a \
+                 message (PgItem::Truncate) — whether that message arrives at all is the \
+                 publication's fact, settled by the pre-flight's refusal of a publication that \
+                 leaves truncate out of its publish list (case (4b)), not by this flag"
+                    .to_string(),
             );
         }
-        // The family's fixed answers come with them: this is the one `SourceCaps` value the reader
+        // The family's fixed answers come with it: this is the one `SourceCaps` value the reader
         // holds for the life of the connection, so it is what S2f's decoder and S3d's re-check see.
         if report.caps.ddl_in_stream || report.caps.two_phase || report.caps.generated_in_image {
             ledger.problems.push(format!(
@@ -698,6 +725,33 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         ],
     );
 
+    // (4b) A publication that publishes every row kind but `truncate` — the deviation an operator
+    // introduces by hand (`CREATE PUBLICATION … WITH (publish = 'insert,update,delete')`). It is
+    // refused with the same one line, naming THIS publication and the `ALTER PUBLICATION` that adds
+    // the keyword, because a `TRUNCATE` of a table it publishes never arrives: the view of that
+    // table stays full of rows the source emptied and reports itself fresh while it does (what
+    // arrives and what does not is the live leg in `tests/pgsrc_items.rs`).
+    ledger.refusal(
+        "a publication without truncate",
+        &probe(
+            &base_dsn,
+            &role_rep,
+            &password,
+            None,
+            &pub_notruncate,
+            &plan(&[notruncate.as_str()]),
+        )
+        .await,
+        &[
+            "does not publish truncations",
+            &pub_notruncate,
+            &format!(
+                "ALTER PUBLICATION \"{pub_notruncate}\" SET \
+                 (publish = 'insert, update, delete, truncate');"
+            ),
+        ],
+    );
+
     // (5) A publication that does not cover a planned table — and it is `pg_publication_tables`
     // that says so: the other table of the same schema, published whole, is not this one.
     ledger.refusal(
@@ -733,8 +787,9 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         &[
             "publishes a partition tree by its root",
             // The server's option name, which is NOT the catalog column's name: the lib test
-            // `caps_truncate_follows_the_publication` pins this same text, and this is the case where
-            // pasting a wrong word into psql would have failed the DBA.
+            // `truncate_logged_answers_the_statement_and_the_publication_is_the_gate` pins this same
+            // text, and this is the case where pasting a wrong word into psql would have failed the
+            // DBA.
             &format!("ALTER PUBLICATION \"{pub_root}\" SET (publish_via_partition_root = false);"),
         ],
     );
@@ -986,6 +1041,7 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         [
             &pub_good,
             &pub_nodelete,
+            &pub_notruncate,
             &pub_other,
             &pub_root,
             &pub_filter,
@@ -999,8 +1055,19 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
     );
     drops.extend(
         [
-            &good, &nodelete, &covered, &uncovered, &leaf, &root, &filtered, &listed, &dflt,
-            &nothing, &twin, &twin_cols,
+            &good,
+            &nodelete,
+            &notruncate,
+            &covered,
+            &uncovered,
+            &leaf,
+            &root,
+            &filtered,
+            &listed,
+            &dflt,
+            &nothing,
+            &twin,
+            &twin_cols,
         ]
         .map(|t| format!("DROP TABLE IF EXISTS {t}")),
     );
