@@ -50,14 +50,15 @@ changing them needs a server restart, then restart lazyview to clear the
 warning.
 
 How the check works, and what it covers: the two checks run once, at startup, from `Engine::start`
-(`src/engine/startup.rs:418`, `:451`). The two lists are columns 2 and 3 of that same status statement
-(`binlog_filters`, `src/binlog/probe.rs:53`, exported at `src/binlog.rs:63`). A schema counts as
+([`src/engine/startup.rs`](../src/engine/startup.rs)). The two lists are columns 2 and 3 of that same status statement
+([`binlog_filters`](../src/binlog/probe.rs), exported at [`src/binlog.rs`](../src/binlog.rs)). A schema counts as
 excluded when a non-empty `binlog-do-db` leaves it out, or when `binlog-ignore-db` names it
-(`schema_filtered`, `src/binlog/probe.rs:87`) — comma-separated lists, spaces around the entries
+([`schema_filtered`](../src/binlog/probe.rs)) — comma-separated lists, spaces around the entries
 ignored, names compared exactly and case-sensitively, as the server compares database names on the
-platform; the unit test `schema_filtered_by_binlog_filters` (`src/binlog/tests.rs:686`) pins those
+platform; the unit test [`schema_filtered_by_binlog_filters`](../src/binlog/tests.rs) pins those
 cases. A server whose status cannot be read is debug-logged rather than warned
-(`src/engine/startup.rs:210-217`): the filters are one possible reason for missing changes, not something a
+(`binlog_filter_checks`,
+[`src/engine/startup.rs`](../src/engine/startup.rs)): the filters are one possible reason for missing changes, not something a
 run needs in order to start.
 
 | excluded schema | what stops arriving | what to do |
@@ -65,14 +66,14 @@ run needs in order to start.
 | lazyview's own (`LAZYVIEW_DATABASE`) | its metadata and visibility-fence writes are not binlogged, so the fence cannot prove visibility | remove the filter or include the schema |
 | a source schema (the source DSN's default, when it differs from it) | changes to tables in that schema never reach lazyview | remove the filter or include the schema |
 
-Both are branches of `binlog_filter_checks` (`src/engine/startup.rs:202`), and only the first of the two
+Both are branches of `binlog_filter_checks` ([`binlog_filter_checks`](../src/engine/startup.rs)), and only the first of the two
 warnings names the remedy: it ends `remove the filter or include {schema}`
-(`src/engine/startup.rs:220-225`), while the other stops at `changes to tables in {s} never reach
-lazyview` (`src/engine/startup.rs:229-232`). The server asked is the one whose binlog lazyview reads, the
+(`binlog_filter_checks`, [`src/engine/startup.rs`](../src/engine/startup.rs)), while the other stops at `changes to tables in {s} never reach
+lazyview` (`binlog_filter_checks`, [`src/engine/startup.rs`](../src/engine/startup.rs)). The server asked is the one whose binlog lazyview reads, the
 writer: the control connection when `LAZYVIEW_READ_DSN` moves the `SELECT`s to a replica
-(`src/engine/startup.rs:418`), the source connection when there is no read split (`:451`). A replica is
+(`start`, [`src/engine/startup.rs`](../src/engine/startup.rs)), the source connection when there is no read split. A replica is
 not asked — its own status statement speaks for its own log, and these are writer-side checks,
-"properties of the server the stream comes from" (`src/engine/startup.rs:394-396`).
+"properties of the server the stream comes from" (`start`, [`src/engine/startup.rs`](../src/engine/startup.rs)).
 
 ### sql_mode
 
@@ -366,7 +367,7 @@ themselves: `lazyview_setup`, `lazyview_control`, `lazyview_svc`.
 |---|---|---|
 | setup | `lazyview setup` only — at install and at upgrade, never at run time | `CREATE`, `ALTER`, `INDEX`, `CREATE VIEW`, `DROP` on lazyview's own schema (its tables and the `_lazyview_overview` view), `INSERT` and `UPDATE` on `_lazyview_status` (the run takes the instance lock, whose fencing epoch lives there), `SELECT` on every schema a definition reads: validating a definition plans it, and a table the account cannot see reads as missing — and, with the definitions in a schema of their own, `SELECT`, `CREATE`, `ALTER` and `INDEX` there: it is the setup account that creates `_lazyview` and widens its `rebuild` counter |
 | control | whoever writes the definitions (your control plane); the service never does | `SELECT` on lazyview's own schema; `INSERT`, `UPDATE`, `DELETE` on `_lazyview` — it alone changes definitions, enables and disables them, sets `targets` and asks for a rebuild (`rebuild = rebuild + 1`) |
-| consumption | the operations run: the service | `SELECT` on `_lazyview` and nothing else there; `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the status tables; no DDL on lazyview's own tables except the commit fence's one `CREATE TABLE IF NOT EXISTS`, which the service sends itself when commits are ordered and that table is absent (`src/fence.rs:78-95`) — so `CREATE` in that schema is needed only until the table exists, and a setup run or an administrator having created it is enough; its DDL rights are for the view tables it builds; `REPLICATION SLAVE`, `REPLICATION CLIENT` on `*.*` of the servers whose binlog it reads |
+| consumption | the operations run: the service | `SELECT` on `_lazyview` and nothing else there; `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the status tables; no DDL on lazyview's own tables except the commit fence's one `CREATE TABLE IF NOT EXISTS`, which the service sends itself when commits are ordered and that table is absent ([`probe`](../src/fence.rs)) — so `CREATE` in that schema is needed only until the table exists, and a setup run or an administrator having created it is enough; its DDL rights are for the view tables it builds; `REPLICATION SLAVE`, `REPLICATION CLIENT` on `*.*` of the servers whose binlog it reads |
 
 The status tables are `_lazyview_state` (one row per view and target, upserted),
 `_lazyview_status` (the saved position per instance) and `_lazyview_fence` (the
@@ -385,7 +386,7 @@ current service needs neither.
 The two runs are what makes the split exact. `lazyview setup`, run with the setup account, is the
 run that creates and migrates lazyview's own tables; the operations run issues none of that DDL —
 with one exception, the commit fence's `CREATE TABLE IF NOT EXISTS`, which it sends itself when
-commits are ordered and that table is absent (`src/fence.rs:78-95`, the pre-check below) — and
+commits are ordered and that table is absent ([`probe`](../src/fence.rs), the pre-check below) — and
 otherwise it checks them through `information_schema` with `SELECT` rights only and refuses to start
 (exit `2`) naming the setup run when one is missing ([the two runs](operations.md#the-two-runs)). So
 the install and upgrade step is one `lazyview setup` with the setup account's credentials, and
@@ -395,11 +396,10 @@ Two setup runs at once, or a repeat of a run that was killed, converge instead o
 another `lazyview setup` adds the column between this run's `information_schema` read and its
 statement, as two pods' `setup` initContainers can, or when the pass after a `SIGKILL`ed one meets
 the `ALTER` its dead client left the server running — the run reads `information_schema` once more
-and continues on what the other run added (`ensure`, `src/meta.rs:537-553` and
-`src/meta.rs:623-642`). Every `ADD` is still decided by such a read first, so a run with nothing to
+and continues on what the other run added ([`ensure`](../src/meta.rs)). Every `ADD` is still decided by such a read first, so a run with nothing to
 migrate issues no DDL at all, and a run that converged does not take its own word for the result: it
 passes the operations run's own pre-flight over the whole schema before it reports the tables ready
-(`verify`, `src/meta.rs:425`, called at `src/meta.rs:670-677`). Every other failure of an `ADD`
+(`verify`, [`src/meta.rs`](../src/meta.rs), called from `verify_mysql`). Every other failure of an `ADD`
 stays the error you see, a refused privilege is still the same `SetupRequired` message, and nothing
 about the grants changes: it runs the same DDL as before, with the same `CREATE`, `ALTER` and
 `INDEX` rights. On Kubernetes the `setup` initContainer runs it on every pod start; the advanced
@@ -462,9 +462,9 @@ GRANT INSERT, UPDATE, DELETE ON lazyview._lazyview TO 'lazyview_control'@'%';
 
 **GRANT script — consumption account, control database on the source.** The service, the operations
 run: no DDL on lazyview's own tables except the commit fence's one `CREATE TABLE IF NOT EXISTS`,
-which it sends when commits are ordered and that table is absent (`src/fence.rs:78-95`). The
+which it sends when commits are ordered and that table is absent ([`probe`](../src/fence.rs)). The
 `CREATE` on `lazyview.*` at the end of this script covers it; an account without that privilege
-works once the table exists, created by a setup run or by an administrator (`src/fence.rs:75-77`).
+works once the table exists, created by a setup run or by an administrator (`probe`'s comment, [`src/fence.rs`](../src/fence.rs)).
 
 ```sql
 CREATE USER 'lazyview_svc'@'%' IDENTIFIED BY 'change-me';
@@ -519,20 +519,19 @@ LAZYVIEW_DEFINITIONS_DATABASE=shop_views                       # where _lazyview
 ```
 
 Both runs read the variable, so give the setup run the same value: pointed at no definitions
-schema, it creates `_lazyview` in the service's own schema (`ensure`, `src/meta.rs:511-513`, the
-fallback `src/engine/startup.rs:352-355`) and the operations run then stops with
+schema, it creates `_lazyview` in the service's own schema ([`ensure`](../src/meta.rs), the
+fallback in `start`, [`src/engine/startup.rs`](../src/engine/startup.rs)) and the operations run then stops with
 ``lazyview's own tables are not ready (table `lazyview`.`_lazyview` is missing). Fix: run
-`lazyview setup` with the setup account, then start the service again``, exit `2` (`verify`,
-the message at `src/meta.rs:435`, `SetupRequired`, `src/meta.rs:313-324`, exit
-`src/main.rs:169-174`). A service that started with the setting logs ``definitions table
-`shop_views`.`_lazyview` (the service reads it only)`` (`src/engine/startup.rs:356-360`).
+`lazyview setup` with the setup account, then start the service again``, exit `2` ([`verify`](../src/meta.rs) raises
+[`SetupRequired`](../src/meta.rs) naming it, and `main` turns that into exit `2` ([`src/main.rs`](../src/main.rs))). A service that started with the setting logs ``definitions table
+`shop_views`.`_lazyview` (the service reads it only)`` (`start`, [`src/engine/startup.rs`](../src/engine/startup.rs)).
 
 And the definitions schema has to be binlogged: a definition you change there reaches the service
-as a binlog event on that table, which the service treats as one of its own for this (`own_defs`, `src/engine/stream.rs:1266`, the pair built at `src/engine/startup.rs:683`), so a `binlog-do-db` / `binlog-ignore-db`
+as a binlog event on that table, which the service treats as one of its own for this ([`own_defs`](../src/engine/stream.rs), the pair built in `start`, [`src/engine/startup.rs`](../src/engine/startup.rs)), so a `binlog-do-db` / `binlog-ignore-db`
 that drops it leaves the service seeing the definitions only at its next restart — the startup
 check says exactly that
 (`binlog-do-db / binlog-ignore-db exclude the definitions schema {defs_schema}: … noticed only when
-the service restarts; remove the filter or include {defs_schema}`, `src/engine/startup.rs:237-243`, and see
+the service restarts; remove the filter or include {defs_schema}`, `binlog_filter_checks`, [`src/engine/startup.rs`](../src/engine/startup.rs), and see
 [binlog-do-db / binlog-ignore-db](#binlog-do-db--binlog-ignore-db)).
 
 **GRANT script — setup account, definitions in their own schema.** Run once as an admin. The
@@ -557,7 +556,7 @@ GRANT SELECT ON app.* TO 'lazyview_setup'@'%';            -- the schemas its def
 definitions schema and nothing else there. With only those rights the service still reads the
 definitions, serves a rebuild request and acknowledges it in its own schema. It runs no migration there: the DDL is the setup run's, and a setup run whose account is refused
 one of its statements stops with the same message rather than half-migrating (the server's 1044,
-1142 and 1143, `access_denied`, `src/meta.rs:330`); the operations run asks
+1142 and 1143, [`access_denied`](../src/meta.rs)); the operations run asks
 `information_schema` first and stops with a message naming the missing table or column and the
 `lazyview setup` that adds it (exit `2`). On `lazyview.*` and on the source schemas it holds
 exactly what the consumption script above grants:
@@ -586,8 +585,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON shop_views._lazyview TO 'lazyview_contro
 **The pending-check query.** A request is pending while the counter and the acknowledged value
 differ, and that is exactly what the service checks before it builds: the definition's counter
 against the minimum `rebuild_served` of its own state rows for that view's current name and current
-targets (`served_sofar`, `src/engine/startup.rs:282-297`; the acknowledged `UPDATE` is `serve_rebuild`,
-`src/meta.rs:744-769`). The same rule as a query, over the two schemas of this layout:
+targets ([`served_sofar`](../src/engine/startup.rs); the acknowledged `UPDATE` is
+[`serve_rebuild`](../src/meta.rs)). The same rule as a query, over the two schemas of this layout:
 
 ```sql
 SELECT d.id, d.name, d.rebuild, MIN(s.rebuild_served) AS rebuild_served
@@ -601,62 +600,63 @@ HAVING d.rebuild <> MIN(s.rebuild_served);
 ```
 
 What it returns is what the service will rebuild the next time it reads the table: at its start, or
-on a binlog change of it. `targets` NULL means `source` (`parse_targets`, `src/meta.rs:695-708`). A
+on a binlog change of it. `targets` NULL means `source` ([`parse_targets`](../src/meta.rs)). A
 definition with no state row yet has nothing acknowledged and is built as a new view anyway, so it
 is not listed here; a `CREATE VIEW` definition whose `name` column is NULL is keyed by the view name
-its statement gives (`parse_definition`, `src/analyze/parse.rs:121`), so compare against that name.
+its statement gives ([`parse_definition`](../src/analyze/parse.rs)), so compare against that name.
 
 **The pre-check, and which run issues the DDL.** The operations run asks `information_schema`
 whether the definitions schema and lazyview's own tables are ready: the table present, every
-required column present, and `rebuild` a `BIGINT` counter (`verify`, `src/meta.rs:425-504`, the
-counter check at `src/meta.rs:450-466`). Something missing is a startup error naming the fix
-(`table `x`.`_lazyview` is missing`, `src/meta.rs:435`), exit `2` (`src/main.rs:169-174`). Against
+required column present, and `rebuild` a `BIGINT` counter ([`verify`](../src/meta.rs), with the
+counter check in [`REQUIRED`](../src/meta.rs)). Something missing is a startup error naming the fix
+(`table `x`.`_lazyview` is missing`, [`SetupRequired`](../src/meta.rs)), exit `2`
+(`main`, [`src/main.rs`](../src/main.rs)). Against
 the definitions, state and status tables it issues no DDL: which run checks and which run creates is
-decided at one branch (`src/engine/startup.rs:475-483`), the setup run is the only caller of
-`ensure` (`src/meta.rs:510`), and for those tables `ensure` is the only place they are created or
+decided at one branch in `start` ([`src/engine/startup.rs`](../src/engine/startup.rs)), the setup run is the only caller of
+[`ensure`](../src/meta.rs), and for those tables `ensure` is the only place they are created or
 altered — the commit fence, below, is the one exception. Its CREATEs, `ADD COLUMN` migrations,
-`rebuild` widening and `ADD UNIQUE KEY` run through `own_ddl` (`src/meta.rs:512`, `:521`, `:537`,
-`:572`, `:624`), so a refused privilege on one of those is still the `SetupRequired`
-`no right to create or alter` message (`src/meta.rs:405-414`); the other two statements go directly
-to the server — the `_lazyview_status.binlog_cursor` widening (`src/meta.rs:604`) and the
-`_lazyview_state.name` key-collation fix (`src/meta.rs:616-619`) — so there a refused privilege
+`rebuild` widening and `ADD UNIQUE KEY` run through
+[`own_ddl`](../src/meta.rs), so a refused privilege on one of those is still the
+[`SetupRequired`](../src/meta.rs) `no right to create or alter` message; the other two statements go directly
+to the server — the `_lazyview_status.binlog_cursor` widening and the
+`_lazyview_state.name` key-collation fix ([`src/meta.rs`](../src/meta.rs)) — so there a refused privilege
 reaches the operator as the server's own privilege error, not that message. The convenience view is
-issued directly too (`src/meta.rs:662`), but there a refusal is only a `warn!` (`src/meta.rs:663`),
+issued directly too, but there a refusal is only a `warn!` ([`src/meta.rs`](../src/meta.rs)),
 never a failed run. The service's one statement against the definitions table is the read
-(`load_definitions`, `src/meta.rs:771`). The one crossover goes the other way: a setup run that
+([`load_definitions`](../src/meta.rs)). The one crossover goes the other way: a setup run that
 converged on an `ADD` another setup run had already made did not issue every statement this schema
 is made of, so `ensure` runs this same `verify` over the whole schema before it says the tables are
-ready (`src/meta.rs:670-677`).
+ready (`verify_mysql`, [`src/meta.rs`](../src/meta.rs)).
 
 **The one table the operations run creates: the commit fence.** `verify` requires `_lazyview_fence`
-with the others — its name is the configurable `fence::table()` (`src/meta.rs:426`), and its `id`
-and `n` columns are checked as any other required table's are (`src/meta.rs:431`) — and the setup
-run creates it beside the status tables (`ensure`: the entry at `src/meta.rs:518`, the `own_ddl` at
-`:521`, the text in `create_fence`, `src/meta.rs:237-243`). It is also the one table of lazyview's
+with the others — its name is the configurable `fence::table()` and its `id`
+and `n` columns are checked as any other required table's are ([`REQUIRED`](../src/meta.rs)) — and the setup
+run creates it beside the status tables ([`ensure`](../src/meta.rs), the text in
+[`create_fence`](../src/meta.rs)). It is also the one table of lazyview's
 own that the service creates by itself: when the server orders commits and the table is absent (the
-two reads and the decision at `src/fence.rs:79-89`, the count at `:90-91`), `probe` sends
-`CREATE TABLE IF NOT EXISTS` (issued at `src/fence.rs:92`, the text built at `:52-58`) before the
-fence's own row (`commit`, `src/fence.rs:99-105`). That is the operations run's only DDL against a
-table it pre-checks. It runs once per connection from `commit_order` (the cached probe at
-`src/source/mysql.rs:259-261`, the fence row that follows it at `:283`; `src/fence.rs` reaches the
-MySQL family through the re-export at `src/source/mysql.rs:36`), whose only caller is the engine's
-fence step (`src/engine/fence.rs:668`). So the CREATE lands in the default schema of that
-connection, the code's own words for it (`src/fence.rs:73-77`): the service's query-role source
-connection (`Engine::src`, `src/engine/mod.rs:959`, opened at `src/engine/startup.rs:363-368`),
-whose database is the one its DSN names (`role_opts`, `src/engine/connect.rs:253`) —
+two reads and the decision in [`probe`](../src/fence.rs)), it sends `CREATE TABLE IF NOT EXISTS`
+before the fence's own row ([`commit`](../src/fence.rs)). That is the operations run's only DDL against a
+table it pre-checks. It runs once per connection from
+[`commit_order`](../src/source/mysql.rs) (`src/fence.rs` reaches the MySQL family through the re-export
+there), whose only caller is the engine's fence step
+([`src/engine/fence.rs`](../src/engine/fence.rs)). So the CREATE lands in the default schema of that
+connection, the code's own words for it
+([`src/fence.rs`](../src/fence.rs)): the service's query-role source connection
+([`Engine::src`](../src/engine/mod.rs), opened in `start`, [`src/engine/startup.rs`](../src/engine/startup.rs)),
+whose database is the one its DSN names ([`role_opts`](../src/engine/connect.rs)) —
 `LAZYVIEW_DSN`'s unless a source role is pointed elsewhere, so normally the `schema` `verify` checks
-(`src/engine/startup.rs:348`) and the same schema `ensure` creates the table in. The fence is a
+(`start`, [`src/engine/startup.rs`](../src/engine/startup.rs)) and the same schema `ensure` creates the table in. The fence is a
 writer-side mechanism: it is not tried on a read endpoint, where the read's own position wait is the
-fence, nor on a read-only node (`src/engine/fence.rs:550-567`, `:643-654`). Two consequences for the
+fence, nor on a read-only node ([`src/engine/fence.rs`](../src/engine/fence.rs), the writer-side gate). Two consequences for the
 grants. The CREATE is `IF NOT EXISTS` and is sent only while the table is absent, so a service
 account without the `CREATE` privilege works once the table exists — created once by a setup run or
-by an administrator (`src/fence.rs:75-77`). And where such an account does meet the table missing,
+by an administrator (`probe`'s comment, [`src/fence.rs`](../src/fence.rs)). And where such an account does meet the table missing,
 the refused CREATE is not a failed start: the fence is ruled out, the run warns and falls back to
-`LAZYVIEW_VISIBILITY_DELAY_MS` (`src/source/mysql.rs:269-277`).
+`LAZYVIEW_VISIBILITY_DELAY_MS` (`commit_order`, [`src/source/mysql.rs`](../src/source/mysql.rs)).
 
 One thing to know about this layout: whoever reads `_lazyview_overview` needs the read right in
 **both** schemas. The view is created `SQL SECURITY INVOKER` and joins the definitions table
-(`create_overview`, `src/meta.rs:223-234`), so its reader is checked against both sides — add
+([`create_overview`](../src/meta.rs)), so its reader is checked against both sides — add
 `GRANT SELECT ON shop_views._lazyview TO 'lazyview_monitor'@'%';` to the monitor script above,
 next to the `SELECT` on `lazyview._lazyview_overview`.
 

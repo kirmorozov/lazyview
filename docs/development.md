@@ -149,7 +149,7 @@ line naming what was ignored (`src/config.rs`).
   ([`ensure_lazyview_table`](../tests/common/meta.rs)), deliberately: every scenario that pre-loads
   definitions gets a table the harness's own setup step has to migrate, because `EngineProc::start`
   runs [`setup_run`](../tests/common/mod.rs), called at
-  [`start_with`](../tests/common/engineproc.rs))
+  [`start_with`](../tests/common/engineproc.rs),
   exactly as an upgrade of an installed deployment does. Syncing the fixture with [`CREATE_DEFS`](../src/meta.rs) would look like a tidy-up and would silently leave the `ADD COLUMN`
   migrations of [`MIGRATIONS`](../src/meta.rs), and the way two setup runs converge on a
   column the other added first (#602), with nothing covering them.
