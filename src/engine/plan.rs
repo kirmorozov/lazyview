@@ -686,7 +686,6 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::*;
     // Only the tests below build images by hand; the planner itself is neutral over both families
     // (PR S2j), so this is not a top-level import.
     use mysql_async::binlog::row::BinlogRow;

@@ -2753,6 +2753,117 @@ fn partial_parent_image(view: &str, parent: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The fixtures below build `BinlogRow`s cell by cell; the top-level import went when the feed
+    // helpers stopped naming a binlog type (PR S2j), and this is the only place that still does.
+    use mysql_async::binlog::value::BinlogValue;
+
+    // ---- the tests speak the binlog family's row type (PR S2j) -------------------------------
+    //
+    // The feed helpers' parameters became neutral `RowImage` when a pgoutput tuple started flowing
+    // through them, while every fixture here still builds a `mysql_async` `BinlogRow` (the helpers
+    // below). These adapters let the ~150 fixture sites keep saying `Some(&row)`: they wrap with
+    // the same `RowImage::Binlog` the identity entries at the top of this file apply, and decide
+    // nothing — the assertions all run against `super`'s real feed, the one the engine calls.
+    fn feed_with_image(
+        plan: &ViewPlan,
+        alias: usize,
+        dirty: &mut ViewDirty,
+        before: Option<&BinlogRow>,
+        after: Option<&BinlogRow>,
+        image: Option<&ImageMap>,
+    ) -> Fed {
+        super::feed_with_image(
+            plan,
+            alias,
+            dirty,
+            before.map(RowImage::Binlog),
+            after.map(RowImage::Binlog),
+            image,
+        )
+    }
+
+    fn feed_cascade_with_image(
+        plan: &ViewPlan,
+        ci: usize,
+        dirty: &mut ViewDirty,
+        before: Option<&BinlogRow>,
+        after: Option<&BinlogRow>,
+        image: Option<&ImageMap>,
+    ) -> Fed {
+        super::feed_cascade_with_image(
+            plan,
+            ci,
+            dirty,
+            before.map(RowImage::Binlog),
+            after.map(RowImage::Binlog),
+            image,
+        )
+    }
+
+    fn feed_map_with_image(
+        plan: &ViewPlan,
+        ci: usize,
+        dirty: &mut ViewDirty,
+        before: Option<&BinlogRow>,
+        after: Option<&BinlogRow>,
+        image: Option<&ImageMap>,
+    ) -> Fed {
+        super::feed_map_with_image(
+            plan,
+            ci,
+            dirty,
+            before.map(RowImage::Binlog),
+            after.map(RowImage::Binlog),
+            image,
+        )
+    }
+
+    fn replay_with_image(
+        plan: &ViewPlan,
+        table: &(String, String),
+        dirty: &mut ViewDirty,
+        before: Option<&BinlogRow>,
+        after: Option<&BinlogRow>,
+        image: Option<&ImageMap>,
+    ) -> Fed {
+        super::replay_with_image(
+            plan,
+            table,
+            dirty,
+            before.map(RowImage::Binlog),
+            after.map(RowImage::Binlog),
+            image,
+        )
+    }
+
+    fn changed_mapped(
+        before: &BinlogRow,
+        after: &BinlogRow,
+        mask: &[bool],
+        image: Option<&ImageMap>,
+        table: Option<&crate::catalog::TableInfo>,
+    ) -> bool {
+        super::changed_mapped(
+            RowImage::Binlog(before),
+            RowImage::Binlog(after),
+            mask,
+            image,
+            table,
+        )
+    }
+
+    fn project(row: &BinlogRow, image: Option<&ImageMap>, a: &AliasPlan, cols: &[usize]) -> Key {
+        super::project(RowImage::Binlog(row), image, a, cols)
+    }
+
+    fn const_passes(
+        filters: &[ConstFilter],
+        row: &BinlogRow,
+        table: &crate::catalog::TableInfo,
+        image: Option<&ImageMap>,
+    ) -> bool {
+        super::const_passes(filters, RowImage::Binlog(row), table, image)
+    }
 
     #[test]
     fn warnings_are_throttled_to_one_a_minute() {
