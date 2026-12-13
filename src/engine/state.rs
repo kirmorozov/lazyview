@@ -765,8 +765,8 @@ impl Engine {
         //
         //  - the **whole row** goes when the set the row holds is not the set this run has *and* the
         //    price says one statement of that size is inside what the data path already allows
-        //    ([`Self::set_write_affordable`], read off the per-byte cost this run's own timed statements
-        //    report — [`Self::price_set_write`] makes sure that reading is current), or when `force` says
+        //    ([`Self::set_write_affordable`], read off the per-byte cost of the probe
+        //    [`Self::price_set_write`] times for this very decision), or when `force` says
         //    the run is starting or ending —
         //    where nothing waits on the statement and the row must tell the whole truth (the confirmed
         //    rule of 2026-11-26: a clean stop writes both halves whatever they cost);
@@ -851,13 +851,10 @@ impl Engine {
                 // Whether the bound can end this hold at all: `false` says the loop has work waiting,
                 // and then the price rules alone until it does not — the row lags, by design.
                 bound_fires = !backlog,
-                last_set_write_ms = self
-                    .last_set_write
-                    .map_or(0, |(_, d, _)| d.as_millis() as u64),
-                last_set_bytes = self.last_set_write.map_or(0, |(_, _, n)| n as u64),
                 pair_write_ms = self
                     .last_cheap_write
                     .map_or(0, |(_, d, _)| d.as_millis() as u64),
+                pair_bytes = self.last_cheap_write.map_or(0, |(_, _, n)| n as u64),
                 pair_age_ms = self.pair_sample_age().map_or(0, |d| d.as_millis() as u64),
                 pair_sample = self.last_cheap_write.is_some(),
                 "the cursor's set is not saved this time: the priced rewrite would cost more than \
@@ -909,10 +906,9 @@ impl Engine {
                 }
             }
             let saved = saved?;
+            // Timed for the log line below, never for the price: a rewrite's duration is not a
+            // per-byte rate the next decision may use (#743, [`Self::set_write_cost`]).
             let took = began.elapsed();
-            // Measured on the real link, which is the only clock the price can use: this statement's
-            // own bytes are one of the two rates a cursor rewrite is priced with.
-            self.last_set_write = Some((Instant::now(), took, text_len));
             // The accepted half of the same honesty as the refusal below: a leg that times out with
             // no line in its log cannot say which statement it waited on, and these legs are exactly
             // where that question is the finding.

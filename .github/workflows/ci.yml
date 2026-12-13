@@ -679,6 +679,25 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # #684: the server behind ONE endpoint name changes under a running engine (a VIP or DNS
+      # failover, no restart). The scenario puts its own name in front of each pair (a loopback
+      # relay inside the test process) and moves it from the writer to the promoted reader: the run
+      # must end before it asks the new server anything, and on mysql84 the restart through the same
+      # name resumes there by the set, exact (on mariadb114 the resume is #568's, gated above). Last
+      # in the lane on purpose: it promotes both readers and writes on both nodes of the mysql84
+      # pair, which no re-pair to the writer's state can undo, so nothing may run on the pairs after it.
+      - name: move one endpoint name from the writer to the promoted reader mid-run (both pairs)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84a=mysql://lv:lv@127.0.0.1:33484/lvtest,mariadb114a=mysql://lv:lv@127.0.0.1:33414/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: mysql84b=mysql://lv:lv@127.0.0.1:33485/lvtest,mariadb114b=mysql://lv:lv@127.0.0.1:33415/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_endpoint_switch_mid_run"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_endpoint_switch_mid_run 2>&1 | tee failover-endpoint-switch.log
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" failover-endpoint-switch.log || { echo "::error::failover_endpoint_switch_mid_run did not run and pass on the two pairs"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
