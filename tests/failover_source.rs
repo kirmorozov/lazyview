@@ -1135,6 +1135,25 @@ async fn writer_exec(dsn: &str, sql: &str) -> Result<()> {
     r
 }
 
+/// Why a canary wait failed, in the channel's own words — and the canary taken off the writer on the
+/// way out, because a leaked one would meet the next run of this scenario at its `CREATE` instead of
+/// at its proof. The wait that got here waited on `has_schema`, so the message has to say what the
+/// applier is doing instead: a timeout with no word from the channel would mean the wait was a window.
+async fn canary_missed(
+    reader_dsn: &str,
+    writer_dsn: &str,
+    maria: bool,
+    canary: &str,
+    what: &str,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let why = applier_said(reader_dsn, maria).await;
+    let _ = writer_exec(writer_dsn, &format!("DROP DATABASE IF EXISTS {canary}")).await;
+    anyhow::anyhow!(
+        "the re-pair canary {canary} was never seen to {what} on the reader: {why} ({e})"
+    )
+}
+
 /// What the channel itself says about why it is not applying, for a failure message: the applier
 /// threads' own state (both flavors keep that in `information_schema.processlist`) plus, on the
 /// MySQL family, the connection/worker error text where the server keeps one. Never fails: a
@@ -1189,7 +1208,7 @@ async fn applier_said(base: &str, maria: bool) -> String {
 /// Positional because the driver hands rows back without column names here, so this keeps the values
 /// that read like a failure rather than guessing at an index that moves between versions. Diagnostic
 /// only: nothing is asserted from it, and it never fails.
-async fn status_said(c: &mut Conn, maria: bool) -> Option<String> {
+async fn status_said(c: &mut mysql_async::Conn, maria: bool) -> Option<String> {
     let stmt = if maria {
         "SHOW SLAVE STATUS"
     } else {
@@ -1240,10 +1259,13 @@ async fn status_said(c: &mut Conn, maria: bool) -> Option<String> {
 /// truth here: the reader applied every one of those transactions before the cutover and the writer
 /// has written nothing since. Then the applier is started and PROVEN with a canary, the way the
 /// lane's own wiring step proves its pair — an applier that merely claims to be running is what left
-/// the landmine, so the canary is the assertion, not a courtesy: the writer creates one schema and
-/// drops it, and the reader must be seen to apply both. `read_only` goes back on the reader too,
-/// which [`promote`] lifted, and the canary arrives while it is on — the same proof the lane's own
-/// re-pair step makes.
+/// the landmine, so the canary is the assertion, not a courtesy. One seed-named schema, three
+/// questions, each a bounded wait on the fact itself: the reader must be seen NOT to have it after
+/// the writer cleared it (a copy an earlier failed run left on the reader would otherwise satisfy
+/// the next question without anything having been carried), to have it after the writer created it,
+/// and to have lost it after the writer dropped it. `read_only` goes back on the reader too, which
+/// [`promote`] lifted, and the canary arrives while it is on — the same proof the lane's own re-pair
+/// step makes.
 ///
 /// Two deliberate differences from that step, both about what this harness may not know:
 ///
@@ -1259,9 +1281,13 @@ async fn status_said(c: &mut Conn, maria: bool) -> Option<String> {
 ///   seen. `@@gtid_binlog_state`, which the leg *does* empty, has no runtime lever on a running
 ///   server, and it is #568's subject anyway; what a restart of that applier reads is
 ///   `gtid_slave_pos`, and that is what stays intact and proven here. The lane proves the premise and
-///   the outcome together (`tmp/lv-worker-promote-cleanup-pair.sh`, phase B): it runs the leg's
+///   the outcome together (`tmp/lv-worker-promote-cleanup-pair.sh`, phase C): it runs the leg's
 ///   `RESET MASTER` on the pair's reader, reads both GTID variables across it, starts the applier and
-///   makes the writer write — and the leg fails if that applier does not carry.
+///   makes the writer write — and the leg fails if that applier does not carry. Say plainly what that
+///   leaves: this arm is never executed by the scenario itself, because CI runs this scenario on the
+///   mysql84 pair only — the mariadb114 promote step is #568-red and gated out (`.github/workflows/
+///   ci.yml`, the comment above that step) — so on this flavor the arm is proven where the lane can
+///   reach it and is not claimed beyond that.
 async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool) -> Result<()> {
     // What the writer holds now is what the reader's data is declared to be.
     let want = executed_state(writer_dsn, maria).await?;
@@ -1324,23 +1350,8 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
             async move { Ok(has_schema(&d, &n).await? == want_present) }
         }
     };
-    // Every exit from here drops the canary again: one left on the writer would meet the next run of
-    // this scenario at its `CREATE`, not at its proof.
-    let clean = || {
-        let d = writer_dsn.to_string();
-        let n = canary.clone();
-        async move {
-            let _ = writer_exec(&d, &format!("DROP DATABASE IF EXISTS {n}")).await;
-        }
-    };
-    let failed = |what: &str, e: anyhow::Error| async {
-        let why = applier_said(reader_dsn, maria).await;
-        clean().await;
-        anyhow::anyhow!(
-            "the re-pair canary {canary} was never seen to {what} on the reader: {why} ({e})"
-        )
-    };
-
+    // The name comes from the seed, so the wait paths take the canary off the writer on the way out
+    // (see [`canary_missed`]), and the clear step below covers a run that dies at a statement itself.
     writer_exec(writer_dsn, &format!("DROP DATABASE IF EXISTS {canary}"))
         .await
         .with_context(|| format!("the re-pair: clearing any old canary {canary} on the writer"))?;
@@ -1351,7 +1362,15 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
     )
     .await
     {
-        return Err(failed("clear (a copy an earlier run left)", e).await);
+        return Err(canary_missed(
+            reader_dsn,
+            writer_dsn,
+            maria,
+            &canary,
+            "clear (a copy an earlier run left)",
+            e,
+        )
+        .await);
     }
     writer_exec(writer_dsn, &format!("CREATE DATABASE {canary}"))
         .await
@@ -1363,7 +1382,7 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
     )
     .await
     {
-        return Err(failed("arrive", e).await);
+        return Err(canary_missed(reader_dsn, writer_dsn, maria, &canary, "arrive", e).await);
     }
     writer_exec(writer_dsn, &format!("DROP DATABASE {canary}"))
         .await
@@ -1375,7 +1394,7 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
     )
     .await
     {
-        return Err(failed("go away", e).await);
+        return Err(canary_missed(reader_dsn, writer_dsn, maria, &canary, "go away", e).await);
     }
 
     // The channel carried both canaries, so on the MySQL family the reader now covers the writer's
