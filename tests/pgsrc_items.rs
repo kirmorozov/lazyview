@@ -1575,3 +1575,190 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
     dropped_on.expect("the second slot is dropped");
     cleaned.expect("both publications and the table are dropped");
 }
+
+/// The layout half of PR S2j, live: the two ways a PostgreSQL relation's row images are read, and
+/// which one a table is in — the fact `source::image_layouts(Flavor::Postgres)` now names
+/// (`&[Skip::None, Skip::Base]`) and the fact the de-duplication core's gate is built on.
+///
+/// Why it runs against a server and not in a lib test: `ImageRead` is decided by the `Relation`
+/// message's **published** column list against the catalog, and the one thing that puts a PostgreSQL
+/// relation in the mapped layout is pgoutput's own rule about generated columns — probed on 17.12
+/// and pinned here on every major the source floor keeps, because it is a server behaviour and not a
+/// parser behaviour:
+///
+/// * a table with no generated column publishes every column: its images are read by catalog
+///   **positions** (`RowImages::image` is `None`), which is what lets the core index them by
+///   position at all;
+/// * a table with a STORED `GENERATED` column publishes everything **except** that column — it is in
+///   `pg_attribute`, in the reader's catalog and in neither the `Relation` message nor the tuple — so
+///   its layout is the base-only one: `RowImages::image` answers the map, the omitted column has no
+///   slot, and the columns around it keep their published order. A plan that reads past such a column
+///   cannot be served by the core, and `Dedup::layout_refusal` (deciding on the layouts above) is what
+///   keeps it on the viewplan executor, which reads through this map.
+///
+/// This is also the reason the engine's shape check uses the catalog's column count and never a
+/// record's published width (`Engine::postgres_row_feed`): the two numbers differ exactly here, on
+/// this table, and the difference is the layout — not a DDL the engine has to re-plan for.
+#[tokio::test]
+async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped() {
+    const TEST: &str = "pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = format!(
+        "{}?options=-c%20wal_sender_timeout%3D1s",
+        servers[0].base_dsn
+    );
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let instance = format!("genlayout{sfx}");
+    let plain = format!("lvsrc_genlayout_plain_{sfx}");
+    let gen = format!("lvsrc_genlayout_gen_{sfx}");
+    let publication = format!("lvsrc_genlayout_pub_{sfx}");
+    let slot = lazyview::pgsrc::slot::slot_name(&instance);
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {plain}(id int primary key, v text); \
+             CREATE TABLE {gen}(id int primary key, v text, total int GENERATED ALWAYS AS (id * 2) \
+              STORED); \
+             CREATE PUBLICATION {publication} FOR TABLE {plain}, {gen} \
+               WITH (publish = 'insert,update,delete,truncate');"
+        ))
+        .await
+        .expect("the two published tables: one plain, one with a STORED generated column");
+
+    let mut reader = Reader::connect_postgres(Config {
+        dsn: &dsn,
+        instance_id: &instance,
+        publication: &publication,
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+    })
+    .await
+    .expect("the slot, the walsender session and START_REPLICATION over both tables");
+
+    // --- the plain table: the identity layout ------------------------------------------------
+    admin
+        .execute(&format!("INSERT INTO {plain}(id, v) VALUES (7, 'seven')"), &[])
+        .await
+        .expect("the committed INSERT into the plain table");
+    let (rel_id, item) = read_row_of(&mut reader, &plain).await;
+    let info = reader
+        .relation(rel_id)
+        .unwrap_or_else(|e| panic!("the stream described its own relation {rel_id}: {e:#}"));
+    assert_eq!(info.name, plain, "the oid is the table the row came from");
+    assert_eq!(info.columns.len(), 2, "the catalog's column count");
+    let imgs = match reader
+        .decoded_row(&item)
+        .expect("the record of a relation the stream described decodes")
+    {
+        DecodedRow::Images(imgs) => imgs,
+        DecodedRow::Fenced { op, why } => panic!("a full image of a plain table is fenced: {op:?} {why}"),
+    };
+    assert_eq!(imgs.columns.len(), 2, "the image is read against the catalog's columns");
+    assert!(
+        imgs.image().is_none(),
+        "a relation that publishes every column is the identity layout: positions are slots, which \
+         is what makes it safe for the core's consumer to index it by position"
+    );
+    assert_eq!(imgs.slot_of(0), Some(0), "id");
+    assert_eq!(imgs.slot_of(1), Some(1), "v");
+    let after = imgs.after().expect("an INSERT has a new row");
+    assert_eq!(after.len(), 2, "and the tuple is as wide as the published list");
+    assert!(imgs.before().is_none(), "an INSERT has no old row");
+
+    // --- the generated column: the base-only layout ------------------------------------------
+    admin
+        .execute(&format!("INSERT INTO {gen}(id, v) VALUES (21, 'twenty-one')"), &[])
+        .await
+        .expect("the committed INSERT into the table with a generated column");
+    let (rel_id, item) = read_row_of(&mut reader, &gen).await;
+    let info = reader
+        .relation(rel_id)
+        .unwrap_or_else(|e| panic!("the stream described its own relation {rel_id}: {e:#}"));
+    assert_eq!(info.name, gen);
+    assert_eq!(
+        info.columns.len(),
+        3,
+        "the catalog has the generated column: `id`, `v`, `total` — the engine's shape check reads \
+         this number, never the record's published width"
+    );
+    let imgs = match reader
+        .decoded_row(&item)
+        .expect("the record of a relation the stream described decodes")
+    {
+        DecodedRow::Images(imgs) => imgs,
+        DecodedRow::Fenced { op, why } => {
+            panic!("a generated column is the mapped layout, not a fence: {op:?} {why}")
+        }
+    };
+    let map = imgs
+        .image()
+        .expect("a publication that leaves a column out is the mapped layout: every reader of a \
+                 value must ask the map, never the position");
+    assert_eq!(
+        imgs.slot_of(0),
+        Some(0),
+        "the columns before the omitted one keep their published order"
+    );
+    assert_eq!(imgs.slot_of(1), Some(1), "v");
+    assert_eq!(
+        imgs.slot_of(2),
+        None,
+        "`total` is in the catalog and in no image: reading it by position would land on another \
+         column's value, which is exactly what `Dedup::layout_refusal` keeps off the core"
+    );
+    for c in 0..3 {
+        assert_eq!(
+            map.slot_of(c),
+            imgs.slot_of(c),
+            "the map the feeds are handed is the same answer the images read by — one layout, one \
+             source of it (the relation's owner)"
+        );
+    }
+    let after = imgs.after().expect("an INSERT has a new row");
+    assert_eq!(
+        after.len(),
+        2,
+        "the tuple is two cells wide while the catalog is three: the width the shape check must NOT \
+         be built from"
+    );
+
+    // --- teardown: the slot, the publications and the tables ---------------------------------
+    drop(reader);
+    admin
+        .batch_execute(&format!(
+            "SELECT pg_drop_replication_slot('{slot}'); \
+             DROP PUBLICATION {publication}; \
+             DROP TABLE {plain}, {gen};"
+        ))
+        .await
+        .expect("the slot, the publication and both tables are dropped");
+}
+
+/// Reads forward (bounded) until a transaction carries a row of `table`, and hands back that
+/// relation's oid with the item, so the caller can decode it through `Reader::decoded_row` — the
+/// same call the engine's row arm makes.
+async fn read_row_of(reader: &mut Reader, table: &str) -> (u32, PgItem) {
+    let deadline = Instant::now() + STREAM_DEADLINE;
+    while Instant::now() < deadline {
+        let item = tokio::time::timeout(RECV_WAIT, reader.next())
+            .await
+            .expect("an item within the recv bound (the keepalives keep the session alive)")
+            .expect("the stream stays readable")
+            .expect("the server does not end the stream mid-transaction");
+        let SourceItem::Postgres(item) = item else {
+            panic!("the PostgreSQL reader answered with another family's arm");
+        };
+        if let PgItem::Row { rel_id, .. } = &item {
+            if reader.relation(*rel_id).is_ok_and(|t| t.name == table) {
+                return (*rel_id, item);
+            }
+        }
+    }
+    panic!("no row of {table} arrived through the generic arm inside {STREAM_DEADLINE:?}")
+}

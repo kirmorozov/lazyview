@@ -369,19 +369,6 @@ impl<'a> RowImages<'a> {
             ImageRead::Positional | ImageRead::Refused => None,
         }
     }
-
-    /// Whether these images are read by catalog **positions**: the whole catalog column list in
-    /// catalog order. The de-duplication core's consumer indexes an image by catalog position, so
-    /// this is the gate that decides whether the core may be handed the row at all, or only the
-    /// `RouteT` feeds — which read every column through [`Self::image`]'s map — may (PR S2j,
-    /// `Engine::postgres_row_feed`). It is the same fact [`Self::image`] answers, named for the
-    /// question the engine asks, and it is why a relation whose publication leaves a generated
-    /// column out runs on the executor that reads images through a map, exactly as a MySQL-family
-    /// table does when its server compacts its row images.
-    #[inline]
-    pub fn is_positional(&self) -> bool {
-        matches!(self.read, ImageRead::Positional)
-    }
 }
 
 /// What `PgReader::decoded_row` was handed, for the message that says it was not a row.

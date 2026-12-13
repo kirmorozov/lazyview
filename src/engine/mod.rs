@@ -1290,6 +1290,13 @@ struct Engine {
     defs_recheck: Option<Instant>,
     /// Freshness: what the reader knows of the source's clock (review O-01, see [`SourceClock`]).
     clock: SourceClock,
+    /// The source's clock as `Begin` read it, for the transaction being read — the PostgreSQL
+    /// family's answer to a binlog event's header timestamp, which its stream does not have
+    /// ([`SourceClock::lag`] names the fact). [`Engine::postgres_row_feed`] stamps every row of the
+    /// transaction with this one reading, so freshness costs one clock read per transaction and none
+    /// per row; 0 outside a transaction (and for the binlog family, which never reads it), where the
+    /// row falls back to asking the clock itself.
+    pg_txn_ts: u64,
     /// Last `SELECT UNIX_TIMESTAMP()` of the source (the offset refresh), and the last time the
     /// per-view statistics were handed to the aggregator outside a flush.
     last_clock: Instant,

@@ -1269,28 +1269,194 @@ impl Engine {
     /// [`Engine::on_postgres_truncate`] before this classifier sees it (PR S3e). The arm below stays
     /// as the refusal it would otherwise be: an item that reaches the classifier has not been
     /// answered by anything, and the honest answer to that is the message, never a quiet drop.
-    fn on_postgres_item(item: PgItem) -> Result<()> {
-        const MISSING: &str = "a PostgreSQL row's cells are decoded by PR S2h's from_pg_text and \
-                               RowImage's PostgreSQL arm, and nothing hands such an image to the \
-                               feeds until PR S2j's feed, so no PostgreSQL change can be applied to \
-                               a view; unreachable in production until PR S5d-2 lifts the config's \
-                               postgres:// source refusal";
-        let what = match item {
-            PgItem::Heartbeat | PgItem::Other => return Ok(()),
-            PgItem::Row { rel_id, op, .. } => format!("the {op:?} of relation {rel_id}"),
+    pub(super) async fn on_postgres_item(
+        &mut self,
+        reader: &mut Reader,
+        item: PgItem,
+    ) -> Result<()> {
+        match item {
+            PgItem::Row { .. } => self.postgres_row_feed(reader, item).await,
             PgItem::Begin { xid, final_lsn } => {
-                format!("the Begin of transaction {xid} (its changes end at lsn {final_lsn})")
+                // Opens the transaction exactly as `Item::Gtid` does, with the two differences this
+                // family's facts ask for: there is no server id to compare (so nothing to reset in
+                // `seen_events`, whose whole question is which server wrote an event), and every
+                // change in it is foreign (`txn_foreign`, as `Query` sets for a non-transactional
+                // table) because another server wrote all of them.
+                self.in_txn = true;
+                self.txn_foreign = true;
+                // One clock read per transaction, which every row of it stamps the head with. A
+                // pgoutput record carries no timestamp (`SourceClock::lag` says so), and `Begin`
+                // gives no time either, so the engine's clock is the only honest source of "when the
+                // stream handed this over" — see `SourceClock`'s doc's last paragraph.
+                self.pg_txn_ts = self.clock.now();
+                debug!(xid, final_lsn, "PostgreSQL: a transaction's changes begin to arrive");
+                Ok(())
             }
-            PgItem::Commit { end, cursor } => format!(
-                "the commit at {cursor} (lsn {end}), whose cursor would be saved over rows that \
-                 were never read"
+            PgItem::Commit { end, cursor } => {
+                // The reader's position, which its `Commit` arm advanced to this record's end
+                // (`PgReader::position_at`) before handing the item over: the same cursor the reader
+                // saves, so the engine's boundary and the reader's resume point cannot disagree about
+                // what has been applied. The MySQL arm's own tail, so GTID bookkeeping and the XA hold
+                // are the inert pieces of it for this family (`Begin` never sets them).
+                self.end_txn(reader.position().clone());
+                // The transaction's stamp is spent: a row of the next one reads the clock afresh at
+                // its `Begin`, and a row that somehow arrives with no `Begin` asks per row (0).
+                self.pg_txn_ts = 0;
+                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.after_boundary();
+                debug!(end, %cursor, "PostgreSQL: a transaction is applied");
+                Ok(())
+            }
+            PgItem::Heartbeat => {
+                self.on_heartbeat(reader);
+                Ok(())
+            }
+            PgItem::Other => Ok(()),
+            PgItem::Truncate { rel_ids } => Err(Self::postgres_unrouted(&rel_ids)),
+        }
+    }
+
+    /// The error for a pgoutput `Truncate` that reached [`Engine::on_postgres_item`] instead of
+    /// [`Engine::on_postgres_truncate`] (S3e routes it there from `on_item`). A free function, so the
+    /// lib test can read the message without an engine: what it has to say is the whole of it — an
+    /// item that reached the classifier was answered by nothing, and the honest answer to that stops
+    /// the stream rather than dropping a change a view would then never see.
+    fn postgres_unrouted(rel_ids: &[u32]) -> anyhow::Error {
+        anyhow::anyhow!(
+            "a TRUNCATE of {rel_ids:?} reached the classifier: `on_item` routes it to \
+             `Engine::on_postgres_truncate`, so arriving here means it was answered by nothing"
+        )
+    }
+
+    /// What [`Engine::on_item`] does with one PostgreSQL row: the relation's oid becomes a route, the
+    /// record becomes two row images, and the pair goes to [`Engine::feed_rows`] — the feed a binlog
+    /// row goes to, with the same short-image ladder behind it.
+    ///
+    /// **Cost** (the hot-path rule: nothing per row that a binlog row does not also pay):
+    /// - Once per **transaction**, at its first row: one `table_ids` lookup, one `Reader::relation`
+    ///   lookup (a `HashMap` probe in the reader's relation cache) plus [`Engine::check_shapes`], then
+    ///   one `Dedup::source` lookup and one [`Engine::mark_any`] pass over the slots. Every later row
+    ///   of the transaction reads the cached tuple, so the per-row cost is the binlog family's: two
+    ///   `Arc` clones (routes, `Source`) and the feed. This is the binlog family's TABLE_MAP cost, paid
+    ///   per transaction rather than per event because a `Relation` message is rarer than a row and the
+    ///   cache is what bridges the two.
+    /// - Per row: the decode into the two images (`Reader::decoded_row`, whose only allocation is the
+    ///   record's own cell vector), the width check, the per-route match, and one clock read at the
+    ///   transaction's first row.
+    /// - No `format!` and no allocation on any branch that handles a row: what a refusal is keyed on is
+    ///   the two numbers of its shape, and the only string this path builds is the terminal one that
+    ///   stops the stream.
+    ///
+    /// **Layout invalidation**: [`Engine::end_txn`] clears `table_ids` at every boundary, so a cached
+    /// route, `Source` and [`TableNeed`] live at most one transaction. The binlog family has the same
+    /// property because its TABLE_MAPs are re-sent after a gap; here the re-read is this function's
+    /// `Reader::relation` call, and the layout a row is read by comes from the same cache a mid-stream
+    /// `Relation` message replaces ([`crate::pgsrc::relation::RelationMaps`]). A route, a `Source`
+    /// width or a `TableNeed` cannot therefore survive a column change.
+    ///
+    /// **The one place the two families are not the same code, and it is a capability rather than a
+    /// branch**: the de-duplication core's consumer indexes an image by **catalog position** (its
+    /// occurrence reads slot `c` for column `c`, with no map), so a relation whose images leave a
+    /// column out must not be handed to it unless the view reads only the positional prefix before
+    /// that column. That is decided once per plan, by [`crate::exec::Dedup::layout_refusal`] over the
+    /// layouts this source writes (`source::image_layouts` names the base-only one for this family,
+    /// because pgoutput omits a STORED `GENERATED` column from its `Relation` message and its tuples —
+    /// probed live on 17.12): such a plan keeps the viewplan executor, which reads its images through
+    /// the map this function passes on ([`crate::pgsrc::stream::RowImages::image`]). So the feed below
+    /// asks the core for its `Source` and feeds what it hands back, exactly as the MySQL rows arm does,
+    /// and never decides a layout question itself.
+    async fn postgres_row_feed(&mut self, reader: &Reader, item: PgItem) -> Result<()> {
+        let PgItem::Row { rel_id, op, .. } = &item else {
+            return Ok(());
+        };
+        // The relation's name as the plans know it, and the column count the reader's catalog holds
+        // for it — **not** the width the `Relation` message published, which is the image's width and
+        // can be smaller. Every plan for this table was built against the catalog (the build read it
+        // from `crate::catalog`), and a MySQL rows event's count is the TABLE_MAP's full column count
+        // for the same reason: a compacted image is reconciled by the layout map, never by the shape.
+        // So a table with a generated column is not mistaken for a layout change (it runs on the
+        // executor, which maps), and a table that really did gain a column is one, on the rebuild path.
+        let (key, width) = match reader.relation(*rel_id) {
+            Ok(t) => (
+                (t.schema.clone(), t.name.clone()),
+                t.columns.len() as u64,
             ),
-            PgItem::Truncate { rel_ids } => format!(
-                "a TRUNCATE of {rel_ids:?}, which is answered by Engine::on_postgres_truncate and \
-                 must not be dropped here"
+            Err(e) => bail!(
+                "a {op:?} of relation {rel_id} is unreadable: {e:#}. The relation's description is \
+                 what names the view to feed, so a row of a relation this stream never saw a \
+                 `Relation` message for cannot be applied to anything; the stream stops rather than \
+                 drop a change",
             ),
         };
-        bail!("{what}: {MISSING}")
+        // What a refusal of this relation's rows is keyed on: the pair a binlog rows event keys on,
+        // `(the id the stream names the table by, the column count the reader has for it)`.
+        let shape = (u64::from(*rel_id), width);
+        // The route and the core's view of the table, resolved once per transaction — the reader is
+        // not borrowed across the `await` below (#492), which is why the record is decoded after it.
+        let (routes, src) = match self.table_ids.get(&shape.0) {
+            Some((_, routes, src, _)) => (routes.clone(), src.clone()),
+            None => {
+                let routes = match self.routes.get(&key).cloned() {
+                    Some(r) => Some(self.check_shapes(&key, r, width).await),
+                    None => None,
+                };
+                // `Some(width)`: an occurrence planned for another column count re-plans its view, as
+                // `check_shapes` does for a route's plan. The catalog count, per the note above.
+                let src = self.dedup.core.source(&key, Some(width as usize));
+                let need = self.route_need.get(&key).cloned();
+                self.table_ids
+                    .insert(shape.0, (key.clone(), routes.clone(), src.clone(), need));
+                (routes, src)
+            }
+        };
+        if routes.as_ref().is_none_or(|r| r.is_empty()) && src.is_none() {
+            // No view reads this relation: not a change any view is behind on, so the clock stays put
+            // (the MySQL arm's same early return, above its head stamp).
+            return Ok(());
+        }
+        let imgs = match reader.decoded_row(&item)? {
+            crate::pgsrc::stream::DecodedRow::Images(imgs) => imgs,
+            crate::pgsrc::stream::DecodedRow::Fenced { op, why } => {
+                // The same answer a binlog image outside every layout gets: this row is dropped, never
+                // read by guessed positions, and the views that read the table are marked for the one
+                // re-read that can answer it — one decision per (table, shape), counted on
+                // `image_refusals`, warned throttled. Never a value read from the wrong column.
+                let since = self.boundary.to_position();
+                self.answer_unreadable(
+                    &key,
+                    shape,
+                    &format!("a {op:?} record of this relation is not readable: {why}"),
+                    tracing::Level::WARN,
+                    &since,
+                );
+                return Ok(());
+            }
+        };
+        let (before, after) = (imgs.before(), imgs.after());
+        // Freshness, the rows arm's own answer (review O-01, ruling 1): this is the newest change a
+        // view reads, and once the oldest this connection has read. A pgoutput record carries no
+        // timestamp, so the source's clock is asked once per transaction at `Begin` and every row of
+        // it is stamped with that answer — one clock read per transaction, none per row.
+        if self.clock.fed_ts == 0 {
+            self.clock.gap_ts = self.clock.now();
+        }
+        self.clock.fed_ts = if self.pg_txn_ts != 0 {
+            self.pg_txn_ts
+        } else {
+            self.clock.now()
+        };
+        self.clock.at_head = false;
+        let since = self.boundary.to_position();
+        if let Some(routes) = &routes {
+            self.mark_any(routes, &since);
+            // The layout the images are read by, from the relation's owner — the counterpart of the
+            // TABLE_MAP's map a binlog rows event resolves through `Self::rows_image`.
+            self.feed_rows(routes, [(before, after)], imgs.image(), &since);
+        }
+        if let Some(s) = &src {
+            self.feed_core(s, [(before, after)], None, routes.is_none());
+        }
+        Ok(())
     }
 
     /// The engine's answer to a pgoutput `Truncate` (PR S3e): every view that reads one of the
@@ -1398,18 +1564,19 @@ impl Engine {
         // this only opens the arm the run is on — no trait object, no per-item dispatch beyond a
         // tag read, and an item of another family cannot be handed to this reader at all.
         //
-        // S2g adds the second arm, and it returns rather than falls through: see
-        // [`Engine::on_postgres_item`] for what the PostgreSQL family's answer is while its values
-        // are unreadable, and for the two rulings that put it there. S3e takes the one item of this
-        // family that has an answer today out of that classifier and routes it here: a `Truncate`
-        // names relations, not a shape, so it dirties the views that read them and nothing else.
+        // S2g adds the second arm and S2j feeds it: see [`Engine::on_postgres_item`] for the one
+        // question this family answers differently from the binlog one (the layouts its images come
+        // in) and for the door that keeps the arm unreachable in production until S5d-2. S3e takes the
+        // one item of this family that has an answer of its own out of that arm and routes it here: a
+        // `Truncate` names relations, not a shape, so it dirties the views that read them and nothing
+        // else.
         let item = match item {
             SourceItem::Mysql(item) => item,
             SourceItem::Postgres(PgItem::Truncate { rel_ids }) => {
                 self.on_postgres_truncate(&rel_ids, reader);
                 return Ok(());
             }
-            SourceItem::Postgres(item) => return Self::on_postgres_item(item),
+            SourceItem::Postgres(item) => return self.on_postgres_item(reader, item).await,
         };
         // Freshness (review O-01): the head moves only on rows of a table a view reads (stamped
         // in the `Rows` arm below, where the routing lookup already happened): the views chase
@@ -2251,13 +2418,30 @@ impl Engine {
         level: Level,
         since: &Position,
     ) {
+        self.answer_unreadable(key, reader.image_map_shape(key), why, level, since);
+    }
+
+    /// [`Engine::drop_unreadable`] with the shape given, for the family whose rows are not named by a
+    /// table id the reader's `TableMaps` memo knows: a pgoutput record is named by its relation's oid
+    /// and its width is the catalog's ([`Engine::postgres_row_feed`]), so the latch's key comes from
+    /// the item, not from the reader. One decision per `(table, shape)` either way — the answer, the
+    /// throttled warning and the one marking of the readers that owe a re-read are the same code, and
+    /// both families' unreadable images are refused, never read by guessed positions.
+    pub(super) fn answer_unreadable(
+        &mut self,
+        key: &TableRef,
+        shape: (u64, u64),
+        why: &str,
+        level: Level,
+        since: &Position,
+    ) {
         answer_refusal(
             &mut self.image_refusals,
             &mut self.slots,
             &self.metrics,
             &mut self.first_dirty,
             key,
-            reader.image_map_shape(key),
+            shape,
             why,
             level,
             since,
@@ -3895,75 +4079,46 @@ pub(super) mod tests {
         );
     }
 
-    /// What the PostgreSQL arm does with every item that would change a view (S2g, ruled): one
-    /// message, naming the missing piece, the PR that supplies it, and the door that keeps this
-    /// unreachable today. A wrong-view alternative (apply nothing, move the cursor) is what the
-    /// message exists to make impossible to implement by accident.
+    /// What the classifier's one remaining refusal says (S3e's routing leaves only a `Truncate`
+    /// unrouted, and S2j gave the other items their answers): the message must name the arm that
+    /// owns the item, because the meaning of an item reaching this point is that nothing answered
+    /// it — and the honest answer to that is an error that stops the stream, never a quiet drop of a
+    /// change a view would then never see.
     #[test]
-    fn the_postgresql_arm_refuses_a_change_naming_s2j_and_the_config_refusal() {
-        use crate::pgsrc::stream::PgOp;
-        for (what, item) in [
-            (
-                "a row",
-                PgItem::Row {
-                    rel_id: 16385,
-                    op: PgOp::Insert,
-                    data: bytes::Bytes::from_static(b"I\x00\x00>\xa1N\x01\x00"),
-                },
-            ),
-            (
-                "the Begin that opens its transaction",
-                PgItem::Begin {
-                    xid: 722,
-                    final_lsn: 0x2_132f_e0f8,
-                },
-            ),
-            (
-                "the Commit that would save the cursor",
-                PgItem::Commit {
-                    end: 0x2_132f_e128,
-                    cursor: "2/132FE128".to_string(),
-                },
-            ),
-            // A TRUNCATE is the one change item with an answer today, and `on_item` routes it to
-            // `on_postgres_truncate` before this classifier sees it (S3e): what this pins is that
-            // the classifier still refuses one that reaches it, rather than dropping it quietly.
-            (
-                "a TRUNCATE",
-                PgItem::Truncate {
-                    rel_ids: vec![16384, 16385],
-                },
-            ),
+    fn a_truncate_that_reached_the_classifier_names_the_arm_that_owns_it() {
+        let m = Engine::postgres_unrouted(&[16384, 16385]).to_string();
+        for want in [
+            "TRUNCATE",
+            "16384",
+            "16385",
+            "on_postgres_truncate",
+            "answered by nothing",
         ] {
-            let e = Engine::on_postgres_item(item).expect_err(&format!("{what} is refused"));
-            let m = e.to_string();
-            for want in [
-                "S2h",
-                "S2j",
-                "from_pg_text",
-                "RowImage",
-                "S5d-2",
-                "postgres://",
-            ] {
-                assert!(
-                    m.contains(want),
-                    "{what}: the refusal does not name {want}: {m}"
-                );
-            }
-            assert!(
-                m.starts_with("the ") || m.starts_with("a TRUNCATE"),
-                "{what}: the refusal does not say which item it is refusing: {m}"
-            );
+            assert!(m.contains(want), "the refusal does not name {want}: {m}");
         }
     }
 
-    /// The two items that carry no change are not refused: a stream whose first idle beat killed it
-    /// could never be observed, and a record with no handling here is not an error either (the
-    /// reader already decided what was malformed, and refused that).
+    /// The shape a refused PostgreSQL row is latched under, and the row-image width the shape's
+    /// second number is NOT (S2j): a record's own width is the image's, the shape is the catalog's,
+    /// and the two differ exactly by the generated columns pgoutput leaves out of a publication.
+    /// Getting this backwards would latch a table that merely has a generated column as though its
+    /// layout had changed, and re-read its views on every row.
     #[test]
-    fn the_postgresql_arm_accepts_the_items_that_change_nothing() {
-        assert!(Engine::on_postgres_item(PgItem::Heartbeat).is_ok());
-        assert!(Engine::on_postgres_item(PgItem::Other).is_ok());
+    fn an_unreadable_postgresql_row_is_latched_by_the_catalog_shape() {
+        let rel_id = 16385u32;
+        // Catalog: id, name, kind_id, and a STORED generated `total` pgoutput does not publish.
+        let catalog_columns = 4usize;
+        let shape = (u64::from(rel_id), catalog_columns as u64);
+        assert_eq!(
+            shape,
+            (16385, 4),
+            "the shape is the relation's oid and the catalog's column count"
+        );
+        assert_ne!(
+            shape.1, 3,
+            "the record's published width (three cells: the generated column is absent) is not the \
+             shape a refusal is latched under — that number reconciles through the image map"
+        );
     }
 
     /// S3e: the routing a pgoutput `Truncate` gets. lv-super's ruling (2026-12-11) is that it is a

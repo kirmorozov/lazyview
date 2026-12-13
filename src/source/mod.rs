@@ -766,12 +766,19 @@ pub(crate) fn image_layouts(flavor: Flavor, version: &str) -> &'static [Skip] {
             &[Skip::None, Skip::NonVirtual, Skip::Base]
         }
         Flavor::MySql | Flavor::Percona | Flavor::MariaDb => &[Skip::None],
-        // The layouts are a binlog TABLE_MAP question, and this flavor sends no binlog: its row
-        // images arrive through `pgoutput` with the columns its `REPLICA IDENTITY` publishes
-        // (S2's decoder), so there is no layout a reconciliation could permit here — the base
-        // layout is the only one, which is also what nothing asks (S1c `Reader::arm_of` refuses
-        // the family before a `Tracker` runs against it).
-        Flavor::Postgres => &[Skip::None],
+        // The layouts a PostgreSQL stream writes its row images in. The rule is the protocol's, not
+        // a release's: pgoutput publishes a relation's columns *except its generated ones* — probed
+        // live on 17.12 (`tmp/out/lv-worker-pgsrc-s2j/gen-col-probe.txt`: a STORED `GENERATED` column
+        // is in `pg_attribute` and in the catalog and in neither the `Relation` message nor the
+        // tuples), and `pgsrc::relation::image_read` turns that published list into the
+        // [`crate::binlog::ImageMap`] that reads such an image. So a table with no generated column is
+        // the identity layout and a table with one is the base-only layout, exactly the two the core's
+        // consumer and the image map already distinguish (`Skip::Base::omits` is `generated.is_some()`,
+        // the same test pgoutput applies). Naming both is what keeps a plan that reads past an omitted
+        // column off the core — `Dedup::layout_refusal` and `Dedup::map_refusal` decide on this slice,
+        // so such a view runs on the viewplan executor, which maps its images; naming only `None` would
+        // hand the core a compacted image to index by catalog position.
+        Flavor::Postgres => &[Skip::None, Skip::Base],
     }
 }
 
@@ -784,9 +791,10 @@ pub(crate) fn refused_layout(flavor: Flavor, version: &str) -> Option<Skip> {
     match flavor {
         Flavor::MariaDb if !measured_base_only(version) => Some(Skip::Base),
         Flavor::MySql | Flavor::Percona | Flavor::MariaDb => None,
-        // Nothing is a layout this flavor "can write but we are not measured to": the question
-        // is the binlog row-image layouts above, and a PostgreSQL stream has none (S1c refuses
-        // the family before the engine's image-refusal latch could see one).
+        // Nothing is a layout this flavor "can write but we are not measured to": pgoutput's rule is
+        // the protocol's, and the two layouts above are its whole answer (a generated column is never
+        // in an image, on any version), so a base-only image of this family is believed, never refused.
+        // The family's stream is refused at config level until S5d-2 anyway.
         Flavor::Postgres => None,
     }
 }

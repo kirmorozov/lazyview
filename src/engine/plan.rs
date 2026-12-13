@@ -11,7 +11,6 @@ use crate::source;
 use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::binlog::row::BinlogRow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -688,6 +687,9 @@ impl Engine {
 pub(super) mod tests {
     use super::*;
     use crate::engine::*;
+    // Only the tests below build images by hand; the planner itself is neutral over both families
+    // (PR S2j), so this is not a top-level import.
+    use mysql_async::binlog::row::BinlogRow;
 
     /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
     /// the view reads changed. With no map (every MySQL-family table, every MariaDB release
