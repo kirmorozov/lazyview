@@ -3482,7 +3482,7 @@ fn chaos_tgt_reset_mid_write_txn() {
 }
 
 /// #6 against a PostgreSQL target (T8, plan §6): the same reset on `lv_<s>_pgt1`, upstream
-/// `pg16:5432` — a different executor (`target/postgres`'s write pool and its zombie fence) eats
+/// `pg17:5432` — a different executor (`target/postgres`'s write pool and its zombie fence) eats
 /// the same fault. Skips, not fails, when `LAZYVIEW_TEST_PG_DSNS` lists no server, in C1's shape
 /// (`pg::servers_or_skip`).
 #[test]
@@ -3510,7 +3510,7 @@ fn chaos_tgt_pg_reset_mid_write_txn() {
 /// comparison mid-stream compares two instants, not a state), and convergence must complete
 /// **while the proxied target is still black-holed** — a flush pipeline that let one dead target
 /// stall the healthy one fails here, and that independence is the point. In the PostgreSQL family
-/// the black-holed target is `pg` on the `pg16` proxy (T8) and the healthy direct target stays a
+/// the black-holed target is `pg` on the `pg17` proxy (T8) and the healthy direct target stays a
 /// MySQL `t2`: a dead PG target may not stall the MySQL write path either.
 async fn tgt_blackhole(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -> Result<()> {
     let (tag, sname, tname) = match pg_server {
@@ -4306,7 +4306,7 @@ async fn wait_target_exact(
 }
 
 /// #7 against a PostgreSQL target (T8, plan §6): the black hole on `lv_<s>_pgt1`, upstream
-/// `pg16:5432`, while the direct MySQL `t2` proves the PG write pool's stall does not spread.
+/// `pg17:5432`, while the direct MySQL `t2` proves the PG write pool's stall does not spread.
 /// Skips, not fails, with no server in `LAZYVIEW_TEST_PG_DSNS` (C1's shape).
 #[test]
 fn chaos_tgt_pg_blackhole_during_flush() {
@@ -4332,7 +4332,7 @@ fn chaos_tgt_pg_blackhole_during_flush() {
 /// `LAZYVIEW_TARGET_TIMEOUT_MS=2000` deciding when a too-slow write counts as behind. The target
 /// falls behind, is reported over budget, and then drains: the applied-position gap is measured at
 /// both points, as bounded waits (writers keep the source position moving; the two samples
-/// straddle the toxic removal). In the PostgreSQL family (T8) the starved link is the `pg16`
+/// straddle the toxic removal). In the PostgreSQL family (T8) the starved link is the `pg17`
 /// proxy: the PG extended-protocol write round-trips are what the cap starves, and the same
 /// `lag_over_budget`/`target_catchups` pair plus the engine's own too-slow reports are the proof.
 async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -> Result<()> {
@@ -4530,7 +4530,7 @@ fn chaos_tgt_bandwidth_starvation() {
 }
 
 /// #8 against a PostgreSQL target (T8, plan §6): the capped link is `lv_<s>_pgt1` upstream
-/// `pg16:5432`, starving the PG executor's own write pool. Skips, not fails, with no server in
+/// `pg17:5432`, starving the PG executor's own write pool. Skips, not fails, with no server in
 /// `LAZYVIEW_TEST_PG_DSNS` (C1's shape).
 #[test]
 fn chaos_tgt_pg_bandwidth_starvation() {
@@ -5963,7 +5963,7 @@ fn chaos_tgt_slow_full_catchup_lands() {
     });
 }
 
-/// #645 against a PostgreSQL target: the same slow link on `lv_<s>_pgt1`, upstream `pg16:5432`.
+/// #645 against a PostgreSQL target: the same slow link on `lv_<s>_pgt1`, upstream `pg17:5432`.
 /// The PostgreSQL swap is its own statements (`PgConn::swap`), held to the same rule. Skips, not
 /// fails, with no server in `LAZYVIEW_TEST_PG_DSNS` (C1's shape).
 #[test]

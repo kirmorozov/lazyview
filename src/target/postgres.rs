@@ -45,35 +45,39 @@ pub use connect::{parse_target_dsn, TlsPolicy};
 
 /// One PostgreSQL target connection: the driver's `Client`, the backend `pid` (read once at
 /// connect with `SELECT pg_backend_pid()`, so the zombie fence of PR T5 kills exactly this
-/// backend) and the DSN it came from.
+/// backend), the DSN it came from and the server's version — read once at connect too, the one
+/// number the target's version floor is decided on.
 pub struct PgConn {
     pub(crate) client: tokio_postgres::Client,
     /// Read once at connect; the write pool (T5.1) hands it to `write_once` and
     /// [`fence_and_wait`] terminates exactly this backend.
     pub(crate) pid: i32,
     pub(crate) dsn: String,
+    /// `current_setting('server_version_num')`, read once on the connect that made this backend
+    /// (`major * 10000 + minor` from 10 on: `170000` is 17.0, `160016` is 16.16). Its reader is
+    /// [`PgConn::connect_target`], which refuses a backend below [`connect::MIN_TARGET_MAJOR`]; a
+    /// leg that has to know which major it is writing to reads it here rather than asking again.
+    pub(crate) server_version_num: u32,
 }
 
 impl PgConn {
-    /// [`WriteOpts`] from `server_version_num` (T1.5): no packet limit, so batching is bounded
-    /// by rows and bytes only (the MySQL `max_packet/2` cap is skipped) and upserts are
-    /// `ON CONFLICT (row key) DO UPDATE` (rendered by T4).
+    /// [`WriteOpts`] for a PostgreSQL target (T1.5): no packet limit, so batching is bounded by
+    /// rows and bytes only (the MySQL `max_packet/2` cap is skipped — PostgreSQL has no such cap to
+    /// honour) and upserts are `ON CONFLICT (row key) DO UPDATE` (rendered by T4).
+    ///
+    /// Nothing here depends on the server's major, and the floor is what makes that safe: no
+    /// backend below [`MIN_TARGET_MAJOR`] ever reaches a write. What this used to do is ask the
+    /// server for its version on every call — one `SELECT` per batch for an answer that is a
+    /// property of the backend — and [`PgConn::connect`] reads that once now.
+    #[allow(clippy::unused_self)] // the engine's dispatch calls this as a method on the connection,
+                                  // as it calls `mysql::write_opts`; the version it used to ask for
+                                  // arrived at connect, so `self` stays for that shape and nothing else
     pub(crate) async fn write_opts(
         &self,
         kind: crate::target::Kind,
         batch_rows: usize,
         batch_bytes: usize,
     ) -> Result<WriteOpts> {
-        let version: i64 = self
-            .client
-            .query_one("SELECT current_setting('server_version_num')::int8", &[])
-            .await?
-            .get(0);
-        tracing::debug!(
-            dsn = %self.dsn,
-            server_version_num = version,
-            "connected to a PostgreSQL target"
-        );
         Ok(WriteOpts {
             batch_rows: batch_rows.max(1),
             batch_bytes: batch_bytes.max(1024),
@@ -520,7 +524,8 @@ pub(crate) async fn write_opts(
 /// moment; the pool itself holds no connection (the op's [`PgConn`] is the only owner, and
 /// dropping it ends the driver task and closes the backend — there is nothing idle to
 /// keep, unlike the MySQL pool). The session settings run at connect (T1.4,
-/// [`PgConn::connect`] — the analogue of the MySQL pool's `.setup(setup)`).
+/// [`PgConn::connect_target`]), which is also where the target's version floor is answered: every
+/// backend this pool hands out has passed it. The analogue of the MySQL pool's `.setup(setup)`.
 pub(crate) struct PgPool {
     dsn: String,
     lock_wait_s: u64,
@@ -534,8 +539,10 @@ impl PgPool {
     /// One dedicated backend for a write op; the caller fences it with its `pid` and
     /// drops it when the op is done. `Endpoint::conn` wraps this in
     /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), as it wraps `get_conn`.
+    /// This is the TARGET's connect, so every backend this pool hands out has already
+    /// passed the target's version floor.
     pub(crate) async fn conn(&self) -> Result<PgConn> {
-        PgConn::connect(
+        PgConn::connect_target(
             &self.dsn,
             self.lock_wait_s,
             crate::supervisor::CONNECT_TIMEOUT,
@@ -3473,10 +3480,10 @@ mod live {
         }
     }
 
-    /// A fresh [`PgConn`] on the leg's DSN (the write pool's own connect: session settings and
-    /// `pg_backend_pid()` included, T1.4).
+    /// A fresh [`PgConn`] on the leg's DSN (the write pool's own connect: session settings,
+    /// `pg_backend_pid()`, the server's version and the target floor included, T1.4).
     async fn conn(server: &Server) -> PgConn {
-        PgConn::connect(&server.dsn, 0, Duration::from_secs(30))
+        PgConn::connect_target(&server.dsn, 0, Duration::from_secs(30))
             .await
             .unwrap()
     }
