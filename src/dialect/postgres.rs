@@ -849,8 +849,11 @@ fn read_item(
     a: usize,
     b: usize,
 ) -> Option<String> {
-    // The alias, if the plan wrote one: the last `AS` at this item's depth 0. An `AS` inside a
-    // call (`CAST(x AS int)`) is deeper than 0 and belongs to the expression.
+    // The alias, if the plan wrote one: the **only** `AS` at this item's depth 0. An `AS` inside a
+    // call (`CAST(x AS int)`) is deeper than 0 and belongs to the expression. Two of them at depth
+    // 0 is an item no rewrite of ours is safe on (`a AS x AS y`), and it is refused here, by name,
+    // rather than being rendered and caught by the parse guard afterwards: the guard says the read
+    // does not parse, this says which item of the plan is the problem.
     let mut depth = 0i32;
     let mut alias_at: Option<usize> = None;
     for (i, t) in words.iter().enumerate().take(b).skip(a) {
@@ -860,6 +863,9 @@ fn read_item(
             Token::Word(ref w)
                 if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("AS") =>
             {
+                if alias_at.is_some() {
+                    return None;
+                }
                 alias_at = Some(i);
             }
             _ => {}
@@ -867,7 +873,7 @@ fn read_item(
     }
     let expr = match alias_at {
         Some(j) => {
-            // One name after the `AS`, and nothing else: `a AS x AS y` is not an item to rewrite.
+            // One name after the `AS`, and nothing else.
             if j + 1 != b - 1 {
                 return None;
             }
@@ -929,8 +935,9 @@ fn labeled_item(
     b: usize,
     label: &str,
 ) -> Option<String> {
-    // The alias, if the plan wrote one: the last `AS` at this item's depth 0, found exactly as
-    // [`read_item`] finds it — an `AS` inside a call belongs to the expression.
+    // The alias, if the plan wrote one: the **only** `AS` at this item's depth 0, found exactly as
+    // [`read_item`] finds it — an `AS` inside a call belongs to the expression, and a second one at
+    // depth 0 refuses the item (see [`read_item`]).
     let mut depth = 0i32;
     let mut alias_at: Option<usize> = None;
     for (i, t) in words.iter().enumerate().take(b).skip(a) {
@@ -940,6 +947,9 @@ fn labeled_item(
             Token::Word(ref w)
                 if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("AS") =>
             {
+                if alias_at.is_some() {
+                    return None;
+                }
                 alias_at = Some(i);
             }
             _ => {}
@@ -947,7 +957,7 @@ fn labeled_item(
     }
     let expr = match alias_at {
         Some(j) => {
-            // One name after the `AS`, and nothing else: `a AS x AS y` is not an item to rewrite.
+            // One name after the `AS`, and nothing else.
             if j + 1 != b - 1 {
                 return None;
             }

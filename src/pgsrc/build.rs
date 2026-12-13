@@ -242,12 +242,7 @@ impl ExportSession {
     /// lazyview session and the caller passes one pair of settings. The name goes through the
     /// transport's own [`check_slot_name`] — the rule that lets it stand unquoted in the
     /// statement — before the session is even opened.
-    pub async fn open(
-        dsn: &str,
-        slot: &str,
-        publication: &str,
-        options: &Options,
-    ) -> Result<Self> {
+    pub async fn open(dsn: &str, slot: &str, publication: &str, options: &Options) -> Result<Self> {
         check_slot_name(slot)
             .with_context(|| format!("the export session's slot name `{slot}`"))?;
         let (cfg, tls) = super::transport::replication_config(dsn, slot, publication, options)?;
@@ -278,16 +273,12 @@ impl ExportSession {
     /// without the export "so that something can proceed".
     pub async fn export(&self) -> Result<ExportedSnapshot> {
         let sql = export_create_sql(&self.slot);
-        let rows = self
-            .ws
-            .simple_query(&sql)
-            .await
-            .with_context(|| {
-                format!(
-                    "creating the first build's slot `{}` with its snapshot",
-                    self.slot
-                )
-            })?;
+        let rows = self.ws.simple_query(&sql).await.with_context(|| {
+            format!(
+                "creating the first build's slot `{}` with its snapshot",
+                self.slot
+            )
+        })?;
         // The statement answers exactly one row of the four documented columns; anything else
         // is the session answering something other than this statement, and nothing below a
         // misread row can be trusted.

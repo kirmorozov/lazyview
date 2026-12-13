@@ -222,7 +222,7 @@ async fn case_of(
         let c = src
             .columns
             .iter()
-            .find(|c| &c.name == *n)
+            .find(|c| c.name == *n)
             .with_context(|| format!("{table} has no column {n:?} as the server names it"))?;
         cols.push(MvCol {
             src_name: c.name.clone(),
@@ -429,26 +429,21 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
                     row_op = Some(op);
                 }
             }
-            PgItem::Commit { end, cursor } => {
-                if row_rel.is_some() {
-                    commit_end = end;
-                    commit_cursor = cursor;
-                }
+            PgItem::Commit { end, cursor } if row_rel.is_some() => {
+                commit_end = end;
+                commit_cursor = cursor;
             }
             _ => {}
         }
     }
     // The stream's own description of the relation its row named, taken while the reader lives.
-    let described_name = match row_rel {
-        Some(rel) => Some(
-            reader
-                .table(rel)
-                .unwrap_or_else(|e| panic!("the stream described the table its row names: {e:#}"))
-                .name
-                .clone(),
-        ),
-        None => None,
-    };
+    let described_name = row_rel.map(|rel| {
+        reader
+            .table(rel)
+            .unwrap_or_else(|e| panic!("the stream described the table its row names: {e:#}"))
+            .name
+            .clone()
+    });
     drop(reader);
     // Teardown before the asserts (the house rule: a failure leaves no slot holding WAL).
     teardown(&db.dsn, &slot, &publication).await;
@@ -869,7 +864,7 @@ async fn pgsrc_build_nullable_columns_arrive_as_nulls() {
     assert_eq!(full[1], Value::Bytes(b"x".to_vec()), "text");
     assert_eq!(full[2], Value::Int(7), "integer");
     assert!(
-        !full.iter().any(|v| *v == Value::NULL),
+        !full.contains(&Value::NULL),
         "no cell of the filled row is NULL"
     );
 }
