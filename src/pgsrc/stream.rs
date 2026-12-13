@@ -58,6 +58,7 @@
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 
+use super::ddl_check::{DdlCheck, Verdict};
 use super::relation::RelationMaps;
 use super::slot::Slot;
 use super::transport::{Event, Options, ReplicationStream};
@@ -278,6 +279,11 @@ pub struct PgReader {
     stream: ReplicationStream,
     /// The `Relation` messages of this session, resolved against the catalog.
     maps: RelationMaps,
+    /// The fingerprints of those relations as `pg_catalog` last confirmed them, and the re-check
+    /// that compares them once per flush (PR S3d). Beside `maps` for the same reason: the two
+    /// questions a row raises — what is this relation, and is it still the one we were told about —
+    /// belong to the same owner and the same ordinary session.
+    ddl: DdlCheck,
     /// The transaction whose `Begin` has been delivered and whose `Commit` has not.
     open: Option<Open>,
     /// Where the stream started, from the slot: the baseline a resume decision is measured against.
@@ -365,6 +371,7 @@ impl PgReader {
             slot,
             stream,
             maps: RelationMaps::default(),
+            ddl: DdlCheck::new(),
             open: None,
             start,
             pos: position_at(start),
@@ -441,6 +448,49 @@ impl PgReader {
     #[allow(dead_code)] // the value feed that asks it is PR S2h (`RowImage`'s PostgreSQL arm)
     pub(crate) fn image(&self, rel_id: u32, width: usize) -> Result<ImageRead> {
         self.maps.image(rel_id, width)
+    }
+
+    /// The per-flush catalog re-check of PR S3d: the one `pg_catalog` statement that notices a DDL
+    /// this stream never carried, over the relations whose rows this session decodes.
+    ///
+    /// The engine calls it once per flush, at the flush boundary
+    /// (`crate::engine::flush::Engine::ddl_recheck`), and nothing calls it per event: a stream of a
+    /// million rows between two commits asks the server nothing about the catalog, because the rows
+    /// it carries were described by the `Relation` messages that precede them.
+    ///
+    /// It runs on the ordinary session the slot's statements and the `Relation` catalog reads already
+    /// use — the session this reader owns and keeps warm — so a flush costs one round trip on a
+    /// connection the stream pays for anyway, and the walsender session is untouched.
+    ///
+    /// It changes nothing about this reader's cached descriptions, and [`super::ddl_check`]'s module
+    /// doc says why: the statement reads the catalog now while the stream still carries what was
+    /// committed before, and a row of the layout this session was told about is decodable no matter
+    /// what `pg_attribute` says at the moment the flush asks. What to do about the verdict at the
+    /// level above — drop the [`crate::catalog::Catalog`] entry, re-plan the views that read the
+    /// table, or put them in their error state — is the engine's decision, not this reader's.
+    pub async fn recheck_catalog(&mut self) -> Result<Verdict> {
+        let relations = self.maps.described();
+        self.ddl
+            .check(self.slot.client(), &relations)
+            .await
+            .with_context(|| {
+                format!(
+                    "re-checking the catalog of the stream of slot `{}`",
+                    self.slot.name()
+                )
+            })
+    }
+
+    /// How many relations the per-flush re-check is watching: the relations whose rows this session
+    /// decodes, so the ones a fingerprint can invalidate.
+    ///
+    /// A diagnostic, for the live leg of [`super::ddl_check`]: it is what lets that leg assert that a
+    /// relation the stream described joins the set and a relation the catalog stopped answering for
+    /// leaves it, which is the difference between "one statement per flush" and "one statement per
+    /// flush per table, forever". The engine asks nothing of it — the verdict, not the count, is what
+    /// the engine acts on.
+    pub fn watched(&self) -> usize {
+        self.ddl.watched()
     }
 
     /// The open transaction's id and where its changes end: what PR S3c's fence compares against the

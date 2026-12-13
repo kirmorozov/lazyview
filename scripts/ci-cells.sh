@@ -247,14 +247,28 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # inside a single-quoted assignment.)
 tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
-# the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
+# the S2g item stream (#57) and the publication gate of #668-s follow-up: three tests, each needing a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
-# Relation message a row depends on, which a replication session refuses to answer. It is a `pgsrc`
-# leg of the step "items + descriptions + ack (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
-# with the same require-by-name gate. A group cell has no source, so there it would only print a
-# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
-# instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
+# Relation message a row depends on, which a replication session refuses to answer (and the third one
+# also needs TWO publications over ONE table, to read the same TRUNCATE twice: as a message where the
+# publish list carries truncate and as nothing where it does not). They are `pgsrc` legs of the steps
+# "items + descriptions + ack", "generic arm + position" and "the publication decides a TRUNCATE"
+# (pg17 + pg18 + pg19, blocking) of integration-pgsrc, each with the same require-by-name gate. A group
+# cell has no source, so there each would only print a SKIP for the guard of #285 to turn red; as a leg
+# of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
+# does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
+# the S3d catalog re-check (#57): its test holds a live slot open through ALTER TABLE and DROP
+# TABLE, so it needs a PostgreSQL SOURCE twice over like the suite above — the walsender session for
+# the changes and the ordinary session for the one pg_catalog statement of the flush. It is a
+# `pgsrc` leg of the step "catalog re-check (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
+# with the same require-by-name gate. The statement COUNT (one per flush, zero per event, the
+# query_typed form) is proved by a statement-log seam in the lib tests, not on the server, so only
+# the catalog-answer test is a live leg. A group cell has no source, so there it would only print a
+# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
+# instead. Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides.
+# (No apostrophe: this block sits inside a single-quoted assignment.)
+tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # the S3a xid visibility fence (#57): its two tests drive the fence on a real server — the reader
 # batch the stream itself filled fences Exact, a transaction a second session holds open answers
 # NotYet (the live meaning of pg_visible_in_snapshot saying no, the one state a flush must not
@@ -1225,11 +1239,11 @@ self_test() {
   #     2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the same
   #     class of hole -- a gate that reads what is there instead of what must be there.
   local leg_pin='
-    build-read              boundaries                cursor                  fence
-    generic                 items                       pg-source-tests         pgsrc-catalog
-    pgsrc-fn-vocab          pgsrc-walsender-tests       preflight               ready
-    slot                    smoke                       transport               transport-tls-pg17-tls
-    truncation
+    build-read                boundaries                  cursor                    ddl-check
+    fence                     generic                     items                     pg-source-tests
+    pgsrc-catalog             pgsrc-fn-vocab              pgsrc-walsender-tests     preflight
+    publication-truncate      ready                       slot                      smoke
+    transport                 transport-tls-pg17-tls      truncation
   '
   local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
   # the names as the directory declares them: the same lines the readers parse, with any quoting the

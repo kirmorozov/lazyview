@@ -10,6 +10,10 @@
 # superuser, which would answer every role probe), with the headroom numbers the report carries
 # read back against pg_settings. The refusal half, each with the ONE line and the statement the DBA
 # pastes: a role that may not read a slot, a publication that is not there, one that omits delete,
+# one that omits TRUNCATE (the operator's own deviation, created with WITH (publish =
+# 'insert,update,delete'): a TRUNCATE of a table it publishes never reaches the stream, so that view
+# would sit on rows the source emptied and call itself fresh, which is why it is refused rather than
+# warned about -- the "truncate record + publish list" leg reads that silence on these same servers),
 # one that does not cover a planned table, one that publishes a partition tree by its root, one
 # that publishes a table with a row filter and one with a column list, and a planned table whose
 # relreplident cannot carry the key (DEFAULT with no primary key, and NOTHING). Two halves only a

@@ -292,7 +292,7 @@ nf_wf_awk='
   # ---- a step body that lives in a SCRIPT: one file, one step ---------------------------------
   # The steps of a workflow file are cut by their own `- ` lines; the whole body of a script is one
   # step, so its records have to flush -- and its scope, the binaries of its invocation, reset --
-  # when the NEXT file starts. Without this the records of the seventeen files of
+  # when the NEXT file starts. Without this the records of the nineteen files of
   # scripts/pgsrc-legs.d/ would all be printed once, at END, in the scope of the LAST file read.
   FNR == 1 { flush_step(); step_suites = ""; step_unknown = 0 }
   # ---- boundaries ---------------------------------------------------------------------------
