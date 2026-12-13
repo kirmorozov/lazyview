@@ -289,11 +289,15 @@ line naming what was ignored (`src/config.rs`).
   a successful run by default); `LAZYVIEW_TEST_SKIP_SETUP=1` leaves the test schema untouched by
   the harness's setup step, for tests that drive the two runs themselves.
 * `LAZYVIEW_TEST_PG_DSNS=<label>=<postgres://…>,...` (for example
-  `pg16=postgres://lv:lv@127.0.0.1:35432/lvtest`) names the PostgreSQL servers the target
+  `pg17=postgres://lv:lv@127.0.0.1:35433/lvtest`) names the PostgreSQL servers the target
   scenarios use — never `LAZYVIEW_TEST_DSNS`, which is the source list. Without it the pg legs
   print a skip note; `LAZYVIEW_TEST_REQUIRE_PG=1` turns the missing server into a failure (CI
-  sets it). `docker-compose.test.yml` carries the services `pg14`–`pg19` (host ports
-  35431–35434, 35436, 35437) that CI wires here.
+  sets it). `docker-compose.test.yml` carries the services `pg17` (35433), `pg18` (35434) and
+  `pg19` (35437) that CI wires here, plus `pg17-tls` (35443), the grid's one TLS-enabled
+  PostgreSQL service. The
+  `pg14`/`pg15`/`pg16` rows and their ports (35431/35432/35436) went with the target floor of
+  2026-12-06 and stay unassigned, so nothing that remembers them can dial a server that is not
+  what it expects.
 * `LAZYVIEW_TEST_BINLOG_DSN`, `LAZYVIEW_TEST_QUERY_DSN` and `LAZYVIEW_TEST_META_DSN` (each also as
   the usual `_HOST`/`_PORT`/`_USER`/`_PASSWORD`/`_TLS` set): per-role source endpoints — the
   binlog dump, the reads and the metadata connection each go to a server of their own when set
@@ -398,7 +402,7 @@ to read from: `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin that route)
 unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per view: every
 MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
 PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `tls_harness` (the six cases proving the harness's
-own clients speak TLS the way the engine does: four against `pg16-tls`, read on `pg_stat_ssl` (TLS
+own clients speak TLS the way the engine does: four against `pg17-tls`, read on `pg_stat_ssl` (TLS
 for a DSN that asks, plaintext for one without `sslmode`, the host-name and `verify-ca` refusals),
 two against `mysql84-tls`, read on `Ssl_cipher` (TLS for `require_ssl=true`, and the refusal of the
 same DSN with every TLS parameter stripped — the control that makes a cipher evidence about the
@@ -819,7 +823,7 @@ default set is `--cells "groups supoff chaos2"`: the MySQL and MariaDB shards A�
 tier included (coverage wants every test), the supervisor-off shards A–D, and one chaos cell
 per family plus the supervisor-off leg — the fault paths in `src/` are flavor-independent, the
 same argument that keeps the chaos binary out of the plain shards — plus the PostgreSQL target
-matrix with the `pg16-tls` verify-full leg of #521, the mysql-family-source × `pg16` grid, the
+matrix with the `pg17-tls` verify-full leg of #521, the mysql-family-source × `pg17` grid, the
 `pg17` + `pg18` + `pg19` source job with the S2a-tls walsender-over-TLS leg, the multi-server
 job, and the unit tests. A `workflow_dispatch` with `full_matrix` switches to
 `scripts/ci-cells.sh --cells full` — the comprehensive 38 cells: every flavor's own chaos cell
@@ -1050,7 +1054,7 @@ Workflows in `.github/workflows/`:
     built manifest, so a leg whose filter matches no test, or a test no job selects, breaks the
     build instead of shipping uncovered. Concretely:
     `tests/xa.rs::xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read` runs in
-    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)", on pg16 (the
+    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)", on pg17 (the
     comprehensive tier) or pg19 (the fast one) next to the `mysql84` source, and the cells never
     get it.
 * **What a pull request lands on** (lv-super, 2026-12-03): every check
@@ -1096,7 +1100,7 @@ Workflows in `.github/workflows/`:
   step calls: the `integration` job's shard-D step is `run: scripts/ci-shard-d.sh` — 21 characters, no
   interpolation — with the four matrix values its body reads arriving as that step's `env:` entries
   (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`,
-  `.github/workflows/ci.yml:2373-2376`). Its block had reached 18,406 of those characters with 10
+  `.github/workflows/ci.yml:2381-2384`). Its block had reached 18,406 of those characters with 10
   interpolations, so the next row of its filter list was the cliff. Such a script says which step it
   is with a marker line in its header, within its first eight lines:
 
@@ -1109,9 +1113,9 @@ Workflows in `.github/workflows/`:
   files the same way. They are the gates that read a step's scope out of `ci.yml`, and both run in
   `lint`: `scripts/ci-cells.sh`'s `invocations()` attributes the script's
   `scripts/ci-run-binaries.sh` runs to the named job (its `step_scripts()` discovery and the reader:
-  `scripts/ci-cells.sh:994-1037`), so the rule "the workflow runs exactly the binaries the legs say"
+  `scripts/ci-cells.sh:1085-1128`), so the rule "the workflow runs exactly the binaries the legs say"
   still sees shard D's per-flavor `ddl` run — a binary no leg names, which is why case 3a of its
-  `--self-test` (`scripts/ci-cells.sh:1075-1085`) pins exactly that — and
+  `--self-test` (`scripts/ci-cells.sh:1251-1261`) pins exactly that — and
   `scripts/named-flakes-check.sh` runs its workflow extractor over the same marked scripts
   (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
   its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
@@ -1120,30 +1124,35 @@ Workflows in `.github/workflows/`:
   proves the marked side, since the case 3a pin above is what fails when the marker line is dropped,
   and `named-flakes-check.sh --self-test` proves both sides — its `phantom_script_case` name blocks
   inside a marked step script, while the same name in an unmarked one is ordinary shell its extractor
-  never reads (`scripts/named-flakes-check.sh:1228-1239`). So a new step body under `scripts/` needs
+  never reads (`scripts/named-flakes-check.sh:1295-1306`). So a new step body under `scripts/` needs
   that one line and nothing else — and losing it is the trap: the step's scope vanishes from both gates
   **silently**, and only a self-test says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
   with no pull request (`gh workflow run ci.yml --ref <branch>`): GitHub answers the dispatch itself at
   once, so an over-cap block is a 422 there in seconds rather than an hour of a run that never started
   — and it proves the file only, never the checks, which are the pull request's own run's job (the
   bullets above).
-* The PostgreSQL jobs: `integration-pg` (every supported major as a TARGET on the baseline
-  source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon; a run of the `pg`
-  unit alone gets the newest GA major, `pg19`, and `pgall` or a full run the whole grid),
-  `integration-pg-multi` (every MySQL-family source against the baseline target `pg16`; the
-  `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE over the majors its floor keeps,
-  `pg17` + `pg18` + `pg19` — `MIN_SOURCE_MAJOR` in `src/pgsrc/transport.rs`; `pg14`–`pg16` stay in
-  `docker-compose.test.yml` because the TARGET jobs read every major), with the
+* The PostgreSQL jobs: `integration-pg` (the majors of the target floor — `pg17` + `pg18` + `pg19` —
+  as a TARGET on the baseline source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the
+  daemon; a run of the `pg` unit alone gets the newest GA major, `pg19`, and `pgall` or a full run
+  the whole grid), `integration-pg-multi` (every MySQL-family source against the baseline target
+  `pg17`; the `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE over the majors its
+  floor keeps, `pg17` + `pg18` + `pg19` — `MIN_SOURCE_MAJOR` in `src/pgsrc/transport.rs`;
+  `pg14`–`pg16` are gone from `docker-compose.test.yml` as well: the target floor of 2026-12-06
+  left them no target code either), with the
   logical-replication smoke, the `pgsrc_transport` walsender legs (stream + ack, transaction
   boundaries + heartbeat, and a TLS leg against `pg17-tls`), the `pgsrc_slot` slot lifecycle, the
   `pgsrc_ha` failover-readiness verdict, the `pgsrc_items` item streams, the `pgsrc_preflight`
   connect probes, the `pgsrc_cursor` cursor
   grammar and the `pgsrc_source_select` build read in steps of their own, each per-major leg run
   on all three pins with the test's own name grepped out of its log so a skip cannot be green.
+  The target floor has a step of its own in `integration-pg` — "target floor (a pre-17 PostgreSQL
+  target is refused at connect)", a `lib` leg
+  (`target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17`) that boots no
+  server and is gated by the same by-name grep; `scripts/ci-cells.sh` keeps it a `base` + `pg` leg.
   On the comprehensive tier `integration-pg` also boots
   `mysql84-tls` (a `mysql:8.4.13` with `--require-secure-transport=ON`, the flag the managed
-  parameter family sets) next to `pg16-tls` and runs the six `tls_harness` cases in the step
-  "harness TLS leg (pg16-tls + mysql84-tls, six cases, blocking)": it sets
+  parameter family sets) next to `pg17-tls` and runs the six `tls_harness` cases in the step
+  "harness TLS leg (pg17-tls + mysql84-tls, six cases, blocking)": it sets
   `LAZYVIEW_TEST_PG_TLS_DSN`/`LAZYVIEW_TEST_PG_TLS_CA` (from `scripts/pg-tls-cert.sh`) and
   `LAZYVIEW_TEST_MYSQL_TLS_DSN` with the require switches — `LAZYVIEW_TEST_REQUIRE_PG_TLS=1`
   turns a missing TLS pair into a panic, `LAZYVIEW_TEST_STRICT=harness_` turns the suite's skip

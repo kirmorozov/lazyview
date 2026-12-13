@@ -23,6 +23,11 @@ use crate::analyze::Presence;
 use crate::datum::{Datum, Key};
 use crate::metrics::Metrics;
 use crate::mv::{Applied, Diff, Layout, MvCol, Upsert, WriteOpts};
+// The PostgreSQL text parsers, called from their one home (`src/source/pgtext.rs`) rather than
+// kept here: the source's row decode reads the same text and must not grow a second codec (§0.2).
+use crate::source::pgtext::{
+    bit_cell, bytes, float_cell, int_cell, parse_bytea, parse_date_text, parse_time_text,
+};
 use crate::target::{
     lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, KeyPart,
     KeyPlan, Kind, MvFilter, RowIndex, MARKER_PREFIX, PG_KEY_BYTES,
@@ -40,35 +45,39 @@ pub use connect::{parse_target_dsn, TlsPolicy};
 
 /// One PostgreSQL target connection: the driver's `Client`, the backend `pid` (read once at
 /// connect with `SELECT pg_backend_pid()`, so the zombie fence of PR T5 kills exactly this
-/// backend) and the DSN it came from.
+/// backend), the DSN it came from and the server's version — read once at connect too, the one
+/// number the target's version floor is decided on.
 pub struct PgConn {
     pub(crate) client: tokio_postgres::Client,
     /// Read once at connect; the write pool (T5.1) hands it to `write_once` and
     /// [`fence_and_wait`] terminates exactly this backend.
     pub(crate) pid: i32,
     pub(crate) dsn: String,
+    /// `current_setting('server_version_num')`, read once on the connect that made this backend
+    /// (`major * 10000 + minor` from 10 on: `170000` is 17.0, `160016` is 16.16). Its reader is
+    /// [`PgConn::connect_target`], which refuses a backend below [`connect::MIN_TARGET_MAJOR`]; a
+    /// leg that has to know which major it is writing to reads it here rather than asking again.
+    pub(crate) server_version_num: u32,
 }
 
 impl PgConn {
-    /// [`WriteOpts`] from `server_version_num` (T1.5): no packet limit, so batching is bounded
-    /// by rows and bytes only (the MySQL `max_packet/2` cap is skipped) and upserts are
-    /// `ON CONFLICT (row key) DO UPDATE` (rendered by T4).
+    /// [`WriteOpts`] for a PostgreSQL target (T1.5): no packet limit, so batching is bounded by
+    /// rows and bytes only (the MySQL `max_packet/2` cap is skipped — PostgreSQL has no such cap to
+    /// honour) and upserts are `ON CONFLICT (row key) DO UPDATE` (rendered by T4).
+    ///
+    /// Nothing here depends on the server's major, and the floor is what makes that safe: no
+    /// backend below [`MIN_TARGET_MAJOR`] ever reaches a write. What this used to do is ask the
+    /// server for its version on every call — one `SELECT` per batch for an answer that is a
+    /// property of the backend — and [`PgConn::connect`] reads that once now.
+    #[allow(clippy::unused_self)] // the engine's dispatch calls this as a method on the connection,
+                                  // as it calls `mysql::write_opts`; the version it used to ask for
+                                  // arrived at connect, so `self` stays for that shape and nothing else
     pub(crate) async fn write_opts(
         &self,
         kind: crate::target::Kind,
         batch_rows: usize,
         batch_bytes: usize,
     ) -> Result<WriteOpts> {
-        let version: i64 = self
-            .client
-            .query_one("SELECT current_setting('server_version_num')::int8", &[])
-            .await?
-            .get(0);
-        tracing::debug!(
-            dsn = %self.dsn,
-            server_version_num = version,
-            "connected to a PostgreSQL target"
-        );
         Ok(WriteOpts {
             batch_rows: batch_rows.max(1),
             batch_bytes: batch_bytes.max(1024),
@@ -515,7 +524,8 @@ pub(crate) async fn write_opts(
 /// moment; the pool itself holds no connection (the op's [`PgConn`] is the only owner, and
 /// dropping it ends the driver task and closes the backend — there is nothing idle to
 /// keep, unlike the MySQL pool). The session settings run at connect (T1.4,
-/// [`PgConn::connect`] — the analogue of the MySQL pool's `.setup(setup)`).
+/// [`PgConn::connect_target`]), which is also where the target's version floor is answered: every
+/// backend this pool hands out has passed it. The analogue of the MySQL pool's `.setup(setup)`.
 pub(crate) struct PgPool {
     dsn: String,
     lock_wait_s: u64,
@@ -529,8 +539,10 @@ impl PgPool {
     /// One dedicated backend for a write op; the caller fences it with its `pid` and
     /// drops it when the op is done. `Endpoint::conn` wraps this in
     /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), as it wraps `get_conn`.
+    /// This is the TARGET's connect, so every backend this pool hands out has already
+    /// passed the target's version floor.
     pub(crate) async fn conn(&self) -> Result<PgConn> {
-        PgConn::connect(
+        PgConn::connect_target(
             &self.dsn,
             self.lock_wait_s,
             crate::supervisor::CONNECT_TIMEOUT,
@@ -1976,22 +1988,18 @@ pub(crate) fn cell_value(text: Option<&str>, col: &MvCol, nullable: bool) -> Val
         // TIME is stored as text (D1): the only case the target type alone cannot tell apart.
         return parse_time_text(text).unwrap_or_else(|| bytes(text));
     }
-    // BIT is `UInt` here as it is in `normalize` (`src/mv.rs`: the binlog gives it as big-endian
-    // bytes), whatever the map made of the column: `smallint`, `bigint`, or the `numeric` of a
-    // BIT wider than 63 bits. Keying this on the target type would lose the shape above 63 bits.
+    // BIT keeps the `UInt` shape `normalize` gives it (`src/mv.rs`), whatever the map made of the
+    // column: the `numeric` of a BIT wider than 63 bits must still read as `UInt`, so the column's
+    // own type cannot answer this — the parser in `src/source/pgtext.rs` does.
     if dt == "bit" {
-        return text
-            .parse::<u64>()
-            .map_or_else(|_| bytes(text), Value::UInt);
+        return bit_cell(text);
     }
     match pg_type(col).as_str() {
         "smallint" | "integer" | "bigint" => int_cell(text, false),
         // `bigint unsigned`: u64, and `Int` where it fits so binlog- and query-sourced keys
         // compare equal (see [`crate::datum::Datum::uint`]).
         "numeric(20,0)" => int_cell(text, true),
-        "real" | "double precision" => text
-            .parse::<f64>()
-            .map_or_else(|_| bytes(text), Value::Double),
+        "real" | "double precision" => float_cell(text),
         "bytea" => parse_bytea(text),
         "date" => parse_date_text(text).unwrap_or_else(|| bytes(text)),
         s if s.starts_with("timestamp") => parse_date_text(text).unwrap_or_else(|| bytes(text)),
@@ -2063,137 +2071,11 @@ fn paren_inner(column_type: &str) -> Option<&str> {
     Some(&column_type[open..open + close])
 }
 
-/// The date family of the map (the columns D5's zero-date rule speaks of).
+/// The date family of the map (the columns D5's zero-date rule speaks of). One definition, in the
+/// copy set, shared with [`crate::datum::Datum::from_pg_text`]: the source's row decode reads the
+/// same text and must not answer the rule differently.
 fn is_date_type(data_type: &str) -> bool {
-    matches!(
-        data_type.to_ascii_lowercase().as_str(),
-        "date" | "datetime" | "timestamp"
-    )
-}
-
-/// `Int` for the integer family; with `wide` (a `numeric(20,0)`), `UInt` above `i64::MAX`.
-fn int_cell(text: &str, wide: bool) -> Value {
-    if let Ok(u) = text.parse::<u64>() {
-        return match i64::try_from(u) {
-            // `Int` where it fits, so binlog- and query-sourced keys compare equal.
-            Ok(i) => Value::Int(i),
-            // A u64 above `i64::MAX`: `UInt` in the column the map made for it (`numeric(20,0)`),
-            // elsewhere the bytes, which keep the surprise visible instead of losing the row.
-            Err(_) if wide => Value::UInt(u),
-            Err(_) => bytes(text),
-        };
-    }
-    if let Ok(i) = text.parse::<i64>() {
-        return Value::Int(i);
-    }
-    bytes(text)
-}
-
-fn bytes(text: &str) -> Value {
-    Value::Bytes(text.as_bytes().to_vec())
-}
-
-/// `\x0102ff` - the text form of `bytea` under the session's `bytea_output = 'hex'` - to the raw
-/// bytes. Anything else is kept as written, so a role that overrode the GUC shows up as a diff.
-fn parse_bytea(text: &str) -> Value {
-    let hexed = match text
-        .strip_prefix("\\x")
-        .or_else(|| text.strip_prefix("\\X"))
-    {
-        Some(h) if !h.is_empty() && h.len() % 2 == 0 => h,
-        _ => return bytes(text),
-    };
-    match hex::decode(hexed) {
-        Ok(b) => Value::Bytes(b),
-        Err(_) => bytes(text),
-    }
-}
-
-/// The `DateStyle = 'ISO'` text of `date`, `timestamp` and `timestamp with time zone`
-/// (`2024-02-29 23:59:58.000001+00`) as `Value::Date`. The session is UTC (T1.4), so the only
-/// suffix is PostgreSQL's `+00` (or an ISO `Z`); stripping it is what makes the value exact.
-fn parse_date_text(text: &str) -> Option<Value> {
-    let (date, time) = match text.split_once([' ', 'T']) {
-        Some((d, x)) => (d, Some(x)),
-        None => (text, None),
-    };
-    let mut d = date.split('-');
-    let (Some(y), Some(m), Some(day)) = (d.next(), d.next(), d.next()) else {
-        return None;
-    };
-    let (h, i, s, us) = match time {
-        None => (0, 0, 0, 0),
-        Some(x) => {
-            let x = x.split(['+', 'Z']).next()?;
-            let (clock, frac) = match x.split_once('.') {
-                Some((c, f)) => (c, Some(f)),
-                None => (x, None),
-            };
-            let mut c = clock.split(':');
-            let (Some(h), Some(i), Some(s)) = (c.next(), c.next(), c.next()) else {
-                return None;
-            };
-            (
-                h.parse().ok()?,
-                i.parse().ok()?,
-                s.parse().ok()?,
-                match frac {
-                    None => 0,
-                    Some(f) => {
-                        let mut six = f.to_owned();
-                        while six.len() < 6 {
-                            six.push('0');
-                        }
-                        six.truncate(6);
-                        six.parse().ok()?
-                    }
-                },
-            )
-        }
-    };
-    Some(Value::Date(
-        y.parse().ok()?,
-        m.parse().ok()?,
-        day.parse().ok()?,
-        h,
-        i,
-        s,
-        us,
-    ))
-}
-
-/// The canonical TIME text `[-]HH:MM:SS.uuuuuu` (`HH = days*24 + hours`, D1) as `Value::Time`,
-/// the shape [`crate::mv::Layout::normalize`] keeps TIME in.
-fn parse_time_text(text: &str) -> Option<Value> {
-    let (neg, rest) = match text.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let mut p = rest.split(':');
-    let (Some(h), Some(m), Some(sec)) = (p.next(), p.next(), p.next()) else {
-        return None;
-    };
-    let hours: u32 = h.parse().ok()?;
-    let s = sec.split('.').next()?.parse().ok()?;
-    let us = match sec.split_once('.') {
-        None => 0,
-        Some((_, f)) => {
-            let mut six = f.to_owned();
-            while six.len() < 6 {
-                six.push('0');
-            }
-            six.truncate(6);
-            six.parse().ok()?
-        }
-    };
-    Some(Value::Time(
-        neg,
-        hours / 24,
-        (hours % 24) as u8,
-        m.parse().ok()?,
-        s,
-        us,
-    ))
+    crate::datum::is_date_family(data_type)
 }
 
 #[cfg(test)]
@@ -2461,6 +2343,100 @@ mod tests {
             cell_value(Some("nope"), &col("c", "int", "int"), true),
             Value::Bytes(b"nope".to_vec())
         );
+    }
+
+    /// The one rule the shared codec in `src/source/pgtext.rs` exists to keep: the **stream's** row
+    /// decode ([`Datum::from_pg_text`], on a cell of a pgoutput tuple) and this file's **diff read**
+    /// ([`cell_value`], on a cell of a row the target wrote) answer the same PostgreSQL text with
+    /// the same datum. Where they disagree, a row keys one way from the stream and another way from
+    /// a build read of the same table, and the view drifts with no error anywhere — so this is not
+    /// a courtesy test of two callers, it is the guard against a second codec (issue #57 §0.2).
+    ///
+    /// The columns are built the way each reader really sees them: the pair
+    /// [`crate::pgsrc::catalog::catalog_types`] answers for the PostgreSQL type (the target's map
+    /// read backwards, pinned by `pgsrc`'s `pg_type_inverse_matches_the_target_map`) as the source
+    /// catalog's `Column` on one side and as this file's `MvCol` on the other.
+    #[test]
+    fn cell_value_agrees_with_from_pg_text() {
+        use crate::pgsrc::catalog::catalog_types;
+        // (the PostgreSQL type, a text a publisher prints for it) — one per row of the map, plus the
+        // forms the map folds into `text` and the two surprises every parser must fall back on.
+        let cases: &[(&str, &str)] = &[
+            ("smallint", "-7"),
+            ("integer", "2147483647"),
+            ("bigint", "-9223372036854775808"),
+            ("boolean", "t"),
+            ("boolean", "f"),
+            ("numeric(10,2)", "-12.50"),
+            ("numeric(20,0)", "18446744073709551615"),
+            ("real", "1.5"),
+            ("double precision", "-2.25"),
+            ("date", "2024-02-29"),
+            ("timestamp", "2024-02-29 23:59:58.000001"),
+            ("timestamp with time zone", "2024-02-29 23:59:58.000001+00"),
+            ("time", "-838:59:58.990000"),
+            ("time", "01:02:03"),
+            ("bytea", "\\x0102ff"),
+            ("text", "a b"),
+            ("character varying", "a b"),
+            ("jsonb", r#"{"a": 1}"#),
+            // What the map makes `text`, and what no parser here claims to understand.
+            ("uuid", "f47ac10b-58cc-4372-a567-0e02b2c3d479"),
+            ("bit", "101"),
+            ("interval", "1 day"),
+            ("date", "29/02/2024"),
+            ("bytea", "not hex"),
+            ("integer", "12x"),
+            ("text", ""),
+        ];
+        for (pg, text) in cases {
+            let (data_type, column_type) = catalog_types(pg);
+            // The text each reader can actually be **handed** for the same value. One row needs it:
+            // PostgreSQL prints a `boolean` `t` / `f`, and the target's map stores that column as a
+            // `smallint` the loader fills with `1` / `0` — so the stream's `t` and the diff read's
+            // `1` are the same value in the two texts the two sessions show. Asking `cell_value`
+            // about `t` instead would assert nothing about the row: `t` is text that column's writer
+            // never sends, and its answer there is the visible-bytes fallback, not a datum.
+            let stored = match (*pg, *text) {
+                ("boolean", "t") => "1",
+                ("boolean", "f") => "0",
+                _ => text,
+            };
+            let mv = col("c", &data_type, &column_type);
+            let src =
+                crate::catalog::Column::new("c", &data_type, &column_type, None, None, None, false);
+            assert_eq!(
+                Datum::from_pg_text(Some(text), &src),
+                Datum::from_value(cell_value(Some(stored), &mv, true)),
+                "the stream's decode and the diff read disagree about {pg} {text:?} \
+                 (data_type {data_type}, column_type {column_type}, read back as {stored:?})",
+            );
+            // And the NULL, which no text carries: D5's rule, stated once for both readers.
+            for nullable in [true, false] {
+                let src = crate::catalog::Column {
+                    nullable,
+                    ..crate::catalog::Column::new(
+                        "c",
+                        &data_type,
+                        &column_type,
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                };
+                let mv = MvCol {
+                    nullable,
+                    ..col("c", &data_type, &column_type)
+                };
+                assert_eq!(
+                    Datum::from_pg_text(None, &src),
+                    Datum::from_value(cell_value(None, &mv, nullable)),
+                    "the two readers disagree about a NULL in a {pg} column \
+                     (nullable {nullable}, data_type {data_type})",
+                );
+            }
+        }
     }
 
     /// D5: the zero date leaves as NULL and returns as the zero date in a NOT NULL date column.
@@ -3504,10 +3480,10 @@ mod live {
         }
     }
 
-    /// A fresh [`PgConn`] on the leg's DSN (the write pool's own connect: session settings and
-    /// `pg_backend_pid()` included, T1.4).
+    /// A fresh [`PgConn`] on the leg's DSN (the write pool's own connect: session settings,
+    /// `pg_backend_pid()`, the server's version and the target floor included, T1.4).
     async fn conn(server: &Server) -> PgConn {
-        PgConn::connect(&server.dsn, 0, Duration::from_secs(30))
+        PgConn::connect_target(&server.dsn, 0, Duration::from_secs(30))
             .await
             .unwrap()
     }

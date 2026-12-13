@@ -12,7 +12,7 @@
 //! | `failover_upgrade_cursor_no_set` | one server | the upgrade case: a saved cursor whose text predates lazyview's GTID set (no `[g=]`) still resumes on its own server by file/pos, with no rebuild, and regains the set (§2.4 upgrade, §7.4 text shape) |
 //! | `failover_crash_resume_gtid_anchor` | one server | SIGKILL mid-load, restart on the same server: the views are exact (nothing lost, nothing doubled), the saved position advanced past the backlog, and the cursor text round-trips `file:pos[g=…]` through `_lazyview_status` (101 scenario 3, §7.4) |
 //! | `failover_adopted_cursor_moves_into_this_servers_coordinates` | one server | #576 without the pair: a cursor another server wrote (its file beyond this server's, its set covered here) is adopted by GTID, and from then on the applied position `/metrics` publishes and the status row are this server's coordinates; a SIGKILL right after the adoption resumes; writes after it converge exact. GTIDs off: the set-less cursor is refused and the row left alone |
-//! | `failover_async_promote_and_resume` | `failover-async` pair (§3.1/§3.2), one run per writer flavor | promote-and-resume on a promoted async replica (the RDS Multi-AZ analogue): the new `@@server_uuid` and its own binlog series are adopted by GTID with zero rebuilds, and the resumed engine publishes and saves the promoted node's own coordinates (#576); an older restore of that node stops cleanly naming the missing ranges (§7.2); a source whose binlogs moved past the saved resume point stops with the §7.3 pre-check; the rebuild knob is the only rebuild path |
+//! | `failover_async_promote_and_resume` | `failover-async` pair (§3.1/§3.2), one run per writer flavor | promote-and-resume on a promoted async replica (the RDS Multi-AZ analogue): the new `@@server_uuid` and its own binlog series are adopted by GTID with zero rebuilds, and the resumed engine publishes and saves the promoted node's own coordinates (#576); an older restore of that node stops cleanly naming the missing ranges (§7.2); a source whose binlogs moved past the saved resume point stops with the §7.3 pre-check; the rebuild knob is the only rebuild path; and the pair is put back at the end (re-paired to the writer's executed state, applier running, canary-proven), because the older-restore leg is what takes the reader out of it |
 //! | `failover_galera_member_switch` | `galera114` (§3.3) | node 1 streams, node 1 is shut down for good, the engine resumes on node 2 (`wsrep_gtid_mode` continuity): by GTID, no rebuild, views exact, writes flow on node 2 |
 //! | `failover_pxc_member_switch` | `pxc84` (§3.4) | the same member switch on Percona XtraDB Cluster 8.4 with the MySQL GTID text |
 //! | `failover_gr_primary_change` | `gr84` (§3.5) | primary change in Group Replication single-primary: members stamp with the group uuid, so the change is a non-event for the cursor — resume on the new primary, no rebuild |
@@ -1113,6 +1113,341 @@ async fn promote(writer_dsn: &str, reader_dsn: &str, maria: bool) -> Result<()> 
     Ok(())
 }
 
+/// Whether `base` has a schema called `name` — the question the re-pair canary asks of the server
+/// that is supposed to have applied it.
+async fn has_schema(base: &str, name: &str) -> Result<bool> {
+    let mut c = connect(base).await?;
+    let n = scalar_i64(
+        &mut c,
+        &format!("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='{name}'"),
+    )
+    .await?;
+    c.disconnect().await.ok();
+    Ok(n == 1)
+}
+
+/// One statement on the writer, for the re-pair canary (clear, create, drop): each gets its own
+/// connection, so a canary statement that fails cannot poison the connection a later one needs.
+async fn writer_exec(dsn: &str, sql: &str) -> Result<()> {
+    let mut c = connect(dsn).await?;
+    let r = exec(&mut c, sql).await;
+    c.disconnect().await.ok();
+    r
+}
+
+/// Why a canary wait failed, in the channel's own words — and the canary taken off the writer on the
+/// way out, because a leaked one would meet the next run of this scenario at its `CREATE` instead of
+/// at its proof. The wait that got here waited on `has_schema`, so the message has to say what the
+/// applier is doing instead: a timeout with no word from the channel would mean the wait was a window.
+async fn canary_missed(
+    reader_dsn: &str,
+    writer_dsn: &str,
+    maria: bool,
+    canary: &str,
+    what: &str,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let why = applier_said(reader_dsn, maria).await;
+    let _ = writer_exec(writer_dsn, &format!("DROP DATABASE IF EXISTS {canary}")).await;
+    anyhow::anyhow!(
+        "the re-pair canary {canary} was never seen to {what} on the reader: {why} ({e})"
+    )
+}
+
+/// What the channel itself says about why it is not applying, for a failure message: the applier
+/// threads' own state (both flavors keep that in `information_schema.processlist`) plus, on the
+/// MySQL family, the connection/worker error text where the server keeps one. Never fails: a
+/// diagnostic that can break the run is worse than no diagnostic.
+async fn applier_said(base: &str, maria: bool) -> String {
+    let mut c = match connect(base).await {
+        Ok(c) => c,
+        Err(e) => return format!("the reader is not reachable: {e}"),
+    };
+    let threads = scalar(
+        &mut c,
+        // The columns both families keep in their processlist: NAME is performance_schema's, and
+        // asking for it here is how a diagnostic ends up saying nothing at all.
+        "SELECT IFNULL(GROUP_CONCAT(CONCAT(ID,':',IFNULL(COMMAND,''),'/',IFNULL(STATE,'')) \
+         SEPARATOR ' | '), 'no applier threads') \
+         FROM information_schema.processlist WHERE USER='system user'",
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "<unreadable>".to_string());
+    let err = if maria {
+        None
+    } else {
+        scalar(
+            &mut c,
+            "SELECT CONCAT('io=[', IFNULL((SELECT LAST_ERROR_MESSAGE \
+                     FROM performance_schema.replication_connection_status \
+                     WHERE CHANNEL_NAME='' LIMIT 1), '<none>'), \
+                     '] sql=[', IFNULL((SELECT LAST_ERROR_MESSAGE \
+                     FROM performance_schema.replication_applier_status_by_worker LIMIT 1), '<none>'), ']')",
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|e| e != "io=[<none>] sql=[<none>]")
+    };
+    // Where the server keeps no error of its own to show (nothing failed, or the flavor's error
+    // tables are not populated on this server — `mysql84b` starts with `--performance-schema=OFF`),
+    // the status statement itself still carries the words, so the diagnostic does not go silent
+    // exactly when it is needed.
+    let err = match err {
+        Some(e) => Some(e),
+        None => status_said(&mut c, maria).await,
+    };
+    c.disconnect().await.ok();
+    match err {
+        Some(e) => format!("applier threads: {threads}; channel said: {e}"),
+        None => format!("applier threads: {threads}"),
+    }
+}
+
+/// The error fields of the flavor's own `SHOW REPLICA STATUS` / `SHOW SLAVE STATUS`, as one string.
+/// Positional because the driver hands rows back without column names here, so this keeps the values
+/// that read like a failure rather than guessing at an index that moves between versions. Diagnostic
+/// only: nothing is asserted from it, and it never fails.
+async fn status_said(c: &mut mysql_async::Conn, maria: bool) -> Option<String> {
+    let stmt = if maria {
+        "SHOW SLAVE STATUS"
+    } else {
+        "SHOW REPLICA STATUS"
+    };
+    let said: Vec<String> = rows(c, stmt)
+        .await
+        .ok()?
+        .into_iter()
+        .next()?
+        .into_iter()
+        .flatten()
+        .filter(|v| {
+            let l = v.to_lowercase();
+            v.len() > 8
+                && [
+                    "error",
+                    "duplicate",
+                    "fatal",
+                    "errno",
+                    "could not",
+                    "denied",
+                ]
+                .iter()
+                .any(|k| l.contains(k))
+        })
+        .collect();
+    if said.is_empty() {
+        None
+    } else {
+        Some(said.join(" | "))
+    }
+}
+
+/// Puts the writer→reader pair back the way the older-restore leg of
+/// [`failover_async_promote_and_resume`] left it, which is not the way the lane found it. Measured
+/// on the pre-change bytes, from the server itself (`tmp/lv-worker-promote-cleanup-pair.sh`): the
+/// leg's `RESET BINARY LOGS AND GTIDS` (MySQL) / `RESET MASTER` (MariaDB) leaves the a→b channel up
+/// but stopped (`IO=No SQL=No`, `Auto_Position=1`), `read_only` off, and the reader's
+/// `@@GLOBAL.gtid_executed` and `@@GLOBAL.gtid_purged` holding ONLY the reader's own uuid —
+/// `GTID_SUBSET(<the writer's set>, @@GLOBAL.gtid_executed)` is 0, so as far as the reader now
+/// records, it has never seen one transaction of the writer's. The pair keeps looking healthy for one
+/// reason only: the relay logs still remember where the IO thread stopped, and a bare
+/// `STOP REPLICA; START REPLICA` on those bytes does resume and apply (also measured). That memory is
+/// what the next step on the pair throws away — CI's re-pair recipe is
+/// `RESET REPLICA ALL; CHANGE REPLICATION SOURCE TO ... SOURCE_AUTO_POSITION=1; START REPLICA` — and
+/// once it is gone the request position is recomputed from those two sets, so the writer is asked for
+/// its WHOLE history and the coordinator dies on its first non-idempotent write: 1062 "Duplicate
+/// entry" on the wiring step's `INSERT INTO lvcl.entities VALUES (1,1),(2,2),(777,777)` — the shape
+/// that made #556's read step red (run 48660030850: the applier died, every pair case then SKIPped
+/// and `LAZYVIEW_TEST_STRICT` refused them). The mutant in this PR's evidence record pins the
+/// mechanism to this file: `repair_pair` with the one `SET GLOBAL gtid_purged` below made a no-op and
+/// everything else kept, and the canary is never carried — same 1062, on the same row — because
+/// `RESET REPLICA` is what clears that memory, which is why the fix has to be a declared position and
+/// not a start. The read step defends itself against this; a step that tests on the pair owns the
+/// pair it tests on, so the leg that cut the pair puts it back.
+///
+/// The reader's data is declared to be the writer's executed state (`gtid_purged`), and that is the
+/// truth here: the reader applied every one of those transactions before the cutover and the writer
+/// has written nothing since. Then the applier is started and PROVEN with a canary, the way the
+/// lane's own wiring step proves its pair — an applier that merely claims to be running is what left
+/// the landmine, so the canary is the assertion, not a courtesy. One seed-named schema, three
+/// questions, each a bounded wait on the fact itself: the reader must be seen NOT to have it after
+/// the writer cleared it (a copy an earlier failed run left on the reader would otherwise satisfy
+/// the next question without anything having been carried), to have it after the writer created it,
+/// and to have lost it after the writer dropped it. `read_only` goes back on the reader too, which
+/// [`promote`] lifted, and the canary arrives while it is on — the same proof the lane's own re-pair
+/// step makes.
+///
+/// Two deliberate differences from that step, both about what this harness may not know:
+///
+/// * the channel is kept, not dropped. `RESET REPLICA` (without `ALL`) clears the relay logs and the
+///   saved position and keeps the connection config, which holds the replication account's password:
+///   `lvdoc:doc` is the lane's business (the CI step and `tmp/lvs-cluster.sh` each hardcode it) and a
+///   test that dropped the channel would have to hardcode it a third time to rebuild it, then fail on
+///   any lane that wires the pair with another account.
+/// * the MariaDB arm rewrites no state at all. That flavor positions its applier from
+///   `@@gtid_slave_pos`, and `RESET MASTER` moves only the flavor's own binlog state, not that
+///   position — so restarting that applier resumes where the cutover left it instead of replaying the
+///   writer's history: the landmine is the MySQL family's, and this arm claims nothing it has not
+///   seen. `@@gtid_binlog_state`, which the leg *does* empty, is the one thing this arm deliberately
+///   does not touch, and the lane measured that this is a choice and not a limitation (phase C:
+///   `SET GLOBAL gtid_binlog_state` on the running reader returns rc=0, so the variable is reachable);
+///   what a restart of that applier reads is `gtid_slave_pos`, and that is what stays intact and
+///   proven here. The lane proves the premise and
+///   the outcome together (`tmp/lv-worker-promote-cleanup-pair.sh`, phase C): it runs the leg's
+///   `RESET MASTER` on the pair's reader, reads both GTID variables across it (`@@gtid_slave_pos`
+///   `0-33414-12` -> `0-33414-12`, so the applier's position survives it; `@@gtid_binlog_state`
+///   `0-33414-12` -> ``), starts the applier and makes the writer write — and the leg fails if that
+///   applier does not carry. `@@gtid_binlog_state` is left alone on purpose: phase C also measured
+///   that `SET GLOBAL gtid_binlog_state` is ACCEPTED on a running server (rc=0, no error text), so
+///   the variable is reachable — but it is that server's own binlog state, it is #568's subject, and a
+///   test that wrote it would be declaring the answer to an open issue instead of leaving the server's
+///   state as the leg left it. Say plainly what all of that leaves: this arm is never executed by the
+///   scenario itself, because CI runs this scenario on the mysql84 pair only — the mariadb114 promote
+///   step is #568-red and gated out (`.github/workflows/
+///   ci.yml`, the comment above that step) — so on this flavor the arm is proven where the lane can
+///   reach it and is not claimed beyond that.
+async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool) -> Result<()> {
+    // What the writer holds now is what the reader's data is declared to be.
+    let want = executed_state(writer_dsn, maria).await?;
+
+    let mut cr = connect(reader_dsn).await?;
+    let r = async {
+        exec(&mut cr, if maria { "STOP SLAVE" } else { "STOP REPLICA" })
+            .await
+            .context("the re-pair: stopping the reader's applier")?;
+        if !maria {
+            exec(&mut cr, "RESET REPLICA")
+                .await
+                .context("the re-pair: clearing the reader's saved applier position")?;
+            exec(&mut cr, "RESET BINARY LOGS AND GTIDS")
+                .await
+                .context("the re-pair: clearing the promoted node's own binlog series")?;
+            exec(&mut cr, &format!("SET GLOBAL gtid_purged='{want}'"))
+                .await
+                .with_context(|| {
+                    format!("the re-pair: the reader refused to be declared at {want}")
+                })?;
+            exec(
+                &mut cr,
+                "CHANGE REPLICATION SOURCE TO SOURCE_AUTO_POSITION=1",
+            )
+            .await
+            .context("the re-pair: re-affirming the GTID start on the lane's channel")?;
+        }
+        exec(
+            &mut cr,
+            if maria {
+                "START SLAVE"
+            } else {
+                "START REPLICA"
+            },
+        )
+        .await
+        .context("the re-pair: starting the reader's applier")?;
+        exec(&mut cr, "SET GLOBAL read_only=1")
+            .await
+            .context("the re-pair: putting read_only back on the reader")?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    cr.disconnect().await.ok();
+    r?;
+
+    // The canary, in both directions: a GTID-safe DDL keeps the writer's data (the wiring row, the
+    // other lanes' schemas) untouched, and create-then-drop proves the channel is *carrying*, not
+    // merely configured. Bounded waits on the condition itself, at the shared 50 ms beat. The name
+    // comes from the seed, so a canary a failed earlier run left behind is cleared first — and
+    // cleared on the reader too, by the applier under test: a stale copy there would otherwise
+    // satisfy the "arrived" half without anything having been carried.
+    let canary = format!("lvt_repair_{:x}", ctx.sub_seed("pair-repair-canary"));
+    let applied = |want_present: bool| {
+        let d = reader_dsn.to_string();
+        let n = canary.clone();
+        move || {
+            let (d, n) = (d.clone(), n.clone());
+            async move { Ok(has_schema(&d, &n).await? == want_present) }
+        }
+    };
+    // The name comes from the seed, so the wait paths take the canary off the writer on the way out
+    // (see [`canary_missed`]), and the clear step below covers a run that dies at a statement itself.
+    writer_exec(writer_dsn, &format!("DROP DATABASE IF EXISTS {canary}"))
+        .await
+        .with_context(|| format!("the re-pair: clearing any old canary {canary} on the writer"))?;
+    if let Err(e) = wait_until(
+        "the reader to clear the old re-pair canary",
+        T_NODE,
+        applied(false),
+    )
+    .await
+    {
+        return Err(canary_missed(
+            reader_dsn,
+            writer_dsn,
+            maria,
+            &canary,
+            "clear (a copy an earlier run left)",
+            e,
+        )
+        .await);
+    }
+    writer_exec(writer_dsn, &format!("CREATE DATABASE {canary}"))
+        .await
+        .with_context(|| format!("the re-pair: writing the canary {canary} on the writer"))?;
+    if let Err(e) = wait_until(
+        "the reader to apply the re-pair canary",
+        T_NODE,
+        applied(true),
+    )
+    .await
+    {
+        return Err(canary_missed(reader_dsn, writer_dsn, maria, &canary, "arrive", e).await);
+    }
+    writer_exec(writer_dsn, &format!("DROP DATABASE {canary}"))
+        .await
+        .with_context(|| format!("the re-pair: dropping the canary {canary} on the writer"))?;
+    if let Err(e) = wait_until(
+        "the reader to drop the re-pair canary",
+        T_NODE,
+        applied(false),
+    )
+    .await
+    {
+        return Err(canary_missed(reader_dsn, writer_dsn, maria, &canary, "go away", e).await);
+    }
+
+    // The channel carried both canaries, so on the MySQL family the reader now covers the writer's
+    // state — the question the lane's wiring step asks its own pair. MariaDB cannot be asked it in
+    // those terms: the flavor has no MySQL-style uuid set to compare with. Its applier positions from
+    // `@@gtid_slave_pos`, a `domain-server_id-seq` series of the reader's own (the lane read
+    // `0-33414-12` there), which is neither a superset of the writer's state nor comparable to it.
+    // What the leg does empty on that flavor is `@@gtid_binlog_state`; the lane measured that writing
+    // it is reachable at runtime (`SET GLOBAL` returned rc=0) and this arm still leaves it, so the two
+    // canaries above are that flavor's whole proof.
+    if !maria {
+        let now = executed_state(writer_dsn, maria).await?;
+        let mut cr = connect(reader_dsn).await?;
+        let covers = scalar(
+            &mut cr,
+            &format!("SELECT GTID_SUBSET('{now}', @@GLOBAL.gtid_executed)"),
+        )
+        .await?;
+        cr.disconnect().await.ok();
+        ensure!(
+            covers.as_deref() == Some("1"),
+            "the re-paired reader does not cover the writer's state {now}: it applied the canaries \
+             without GTID continuity"
+        );
+    }
+    ctx.log(format!(
+        "pair restored: the reader is at {} with the applier running and read_only=1 (canary {canary})",
+        if maria { "the writer's state" } else { want.as_str() }
+    ));
+    Ok(())
+}
+
 /// `PURGE BINARY LOGS` up to the newest file, after moving the current writes out of it. Returns
 /// the file that remains (the engine must never be asked to read anything older).
 async fn purge_to_newest(db: &Db) -> Result<String> {
@@ -1135,6 +1470,11 @@ async fn purge_to_newest(db: &Db) -> Result<String> {
 /// as a restore from an older dump of another node would leave it) stops cleanly naming the
 /// missing ranges (§7.2); then a source whose binlogs moved past the saved resume point stops with
 /// the §7.3 pre-check. The rebuild knob is the only path that rebuilds.
+///
+/// The scenario ends by putting the family back ([`repair_pair`]): the older-restore leg is what
+/// takes the reader out of the pair, and a stopped applier whose GTID state is empty is a landmine
+/// for anything on these servers afterwards, so the leg that cut the pair re-establishes it and
+/// proves it with a canary.
 #[test]
 fn failover_async_promote_and_resume() {
     scenario("failover_async_promote_and_resume", |ctx| async move {
@@ -1285,6 +1625,14 @@ fn failover_async_promote_and_resume() {
             recovery::assert_views_exact(&db_b, &views).await?;
             e6.stop()?;
         }
+
+        // ---- 4. the pair, as the lane found it ----------------------------------------------
+        // Legs 1 and 2 took the reader out of the family: `promote` stopped its applier and made
+        // it writable, the older restore emptied the GTID state the applier positions itself by.
+        // Nothing left in this scenario needs the pair, but the next thing that runs on these
+        // servers does (CI's read-endpoint step is the one that already pays for it), so the leg
+        // that cut the pair puts it back and proves it. See [`repair_pair`].
+        repair_pair(&ctx, &ctx.server().base_dsn, &b_base, kind.maria).await?;
         Ok(())
     });
 }

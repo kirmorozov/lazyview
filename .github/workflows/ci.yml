@@ -105,15 +105,15 @@ name: ci
 # unit, e2e, deny (cargo-deny advisories + licenses), features (the optional cargo features built and
 # tested; their clippy runs sit in `lint`), scan-image (trivy), the integration matrix,
 # integration-multi, integration-pg (PostgreSQL
-# as a TARGET: every supported major, on the baseline source mysql84), integration-pg-multi (the same
-# target grid the other way round: every MySQL-family source on the baseline target pg16) and
+# as a TARGET: every major of the target floor, on the baseline source mysql84), integration-pg-multi
+# (the same target grid the other way round: every MySQL-family source on the baseline target pg17) and
 # integration-pgsrc (PostgreSQL as a SOURCE: pg17 + pg18 + pg19, the three majors the owner's
 # source floor of 2026-12-03 keeps -- below 17 the source refuses at connect). The integration
 # matrix runs ONE build
 # (`build-tests`, once; the unit tests run from the same artifact, so a run compiles the test profile
 # once) and then only RUN jobs -- (server group x binary shard) cells that download
 # the binaries from the build artifact, start their group's servers with ONE `docker compose up`
-# and execute their shard against ALL of them at once, the way the PostgreSQL jobs run pg14-pg19
+# and execute their shard against ALL of them at once, the way the PostgreSQL jobs run pg17-pg19
 # in one job (owner 2026-11-26: "build once, fan out the runs ... make sure we efficient on code";
 # "every supported flavor stays blocking on main"): the comprehensive set is 38 cells -- the
 # latest-LTS, mysql, mariadb, advisory and supervisor-off groups x binary shards (23: the latest-LTS
@@ -564,7 +564,11 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           # Strict on the named tests: a SKIP here fails the step instead of hiding a lost lane
           # (the read endpoint must not be able to go unproven quietly).
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          # Plus the runtime MissingBinlog::Rebuild case (#577/#578), which purges the writer's
+          # binlogs: the shared opt-in every case that purges obeys, safe on this leg because the
+          # run is `--test-threads=1` on the family's own pair (no other binlog reader on it).
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence,read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
         shell: bash
         run: |
           # Re-pair the mysql84 family first (round 6, run 48660030850). The promote step above
@@ -614,7 +618,7 @@ jobs:
           # one. The same list is the anti-vacuity check below, so a case that stops being
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
-          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mysql84a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
@@ -643,7 +647,11 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           # The §6 refusal is demanded here too: its condition is the flavor's own unfenceable
           # state (MASTER_GTID_WAIT refused with gtid_strict_mode off), created on the reader.
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          # Plus the runtime MissingBinlog::Rebuild case (#577/#578), which purges the writer's
+          # binlogs: the shared opt-in every case that purges obeys, safe on this leg because the
+          # run is `--test-threads=1` on the family's own pair (no other binlog reader on it).
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence,read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
         run: |
           # Only the cases this family can run, named: a case that needs a shape the family
           # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
@@ -651,7 +659,7 @@ jobs:
           # one. The same list is the anti-vacuity check below, so a case that stops being
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
-          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mariadb114a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
@@ -2118,7 +2126,7 @@ jobs:
     # binaries from `build-tests`, starts its GROUP's servers with ONE `docker compose up` and runs
     # its binary shard against all of them at once -- LAZYVIEW_TEST_DSNS names them all and
     # tests/common/mod.rs:967 (scenario()) runs each test against every server in parallel, exactly
-    # how the PostgreSQL jobs run pg14-pg19 in one job. No run job compiles anything. The 33 CELLS
+    # how the PostgreSQL jobs run pg17-pg19 in one job. No run job compiles anything. The 33 CELLS
     # above are the comprehensive set: a push, a ci:full pull request and a manual run get all of
     # them, a ready pull request gets the ones `scope` selects from its paths (scripts/ci-cells.sh,
     # owner 2026-12-01: "a pull request's own run covers what it touches").
@@ -2264,7 +2272,7 @@ jobs:
           echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
       # The group's LAZYVIEW_TEST_DSNS value: every server of the group, comma-separated, in the
       # harness's label=dsn form (tests/common/mod.rs:164). scenario() then runs each test against
-      # all of them in parallel -- this is what the PostgreSQL jobs already do with pg14-pg19.
+      # all of them in parallel -- this is what the PostgreSQL jobs already do with pg17-pg19.
       - name: build the ${{ matrix.group }} DSN list
         run: |
           dsns=()
@@ -2422,7 +2430,7 @@ jobs:
         #                                              kills" (this cell's daemon + its one server;
         #                                              all 15 legs incl. the supervisor-off one)
         #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
-        #                                              kill on a PostgreSQL target" (pg16 next to
+        #                                              kill on a PostgreSQL target" (pg17 next to
         #                                              mysql84, REQUIRE_PG=1)
         # harness_selftest's selftest_multi_skip_probe is a child-only fixture (tests/harness-children.txt,
         # #422): scripts/ci-run-binaries.sh passes it a `--skip selftest_multi_skip_probe` in EVERY tier,
@@ -2442,7 +2450,7 @@ jobs:
         # one GitHub expression, capped at 21000 characters.)
         # (The C3 + D1 paragraph below moved out of the run: script, the way #482 moved the filter
         #  prose: a run: block that contains ${{ }} is parsed as ONE GitHub expression and has a
-        #  length cap, and this file's shard-d script had reached it -- the two pgsrc_items legs of
+        #  length cap, and this file's shard-d script had reached it -- the pgsrc_items legs of
         #  tests/pgsrc_items.rs needed the room their table entries take. Comments only moved.)
         # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
         # Both are tests of this shard whose own source skips a leg the server cannot serve, so
@@ -2988,8 +2996,9 @@ jobs:
 
   integration-pg:
     # A MySQL-family source maintained into PostgreSQL (issue #56): the PostgreSQL TARGET matrix on
-    # the baseline source mysql84 — pg14 (AWS-only tier: community EOL 2026-11-12, still run by
-    # Amazon RDS, the mysql80/mariadb106 precedent), pg15, pg16 (the supported baseline), pg17,
+    # the baseline source mysql84 — pg17 (the owner's target floor of 2026-12-06: "we dont need to
+    # support <17 target"; under it `MIN_TARGET_MAJOR` in src/target/postgres/connect.rs refuses the
+    # server at connect, so no leg below 17 has a code path to run),
     # pg18 and pg19 (the latest GA, 19.0 shipped: it was the advisory pg19rc2 leg, and the matrix
     # rule's "latest GA is blocking" made it blocking the moment it went GA; owner's
     # maximum-coverage rule, lead decisions 2026-11-13 and 2026-11-16). Folded into ONE job on one
@@ -2999,13 +3008,13 @@ jobs:
     # five gates only, never the whole corpus (the 13-server matrix shows what a fan-out costs) —
     # against its own server on its own host port, with LAZYVIEW_TEST_REQUIRE_PG=1 so no PostgreSQL
     # test may skip. The source is a normal matrix flavor; PostgreSQL is only ever a target here.
-    name: integration (postgres target, mysql84 + pg14-pg19 blocking)
+    name: integration (postgres target, mysql84 + pg17-pg19 blocking)
     # scope's pg: off | fast (unit pg: the newest GA major pg19 only) | full (unit pgall and the
     # comprehensive set: every major + the chaos scenarios). Never a draft or docs-only PR.
     if: needs.scope.outputs.pg == 'fast' || needs.scope.outputs.pg == 'full'
     needs: [scope, build-tests]
     runs-on: ubuntu-24.04
-    # 6 blocking target legs + the chaos_tgt_pg_ scenarios (3 x ~120 s worst
+    # 3 blocking target legs + the chaos_tgt_pg_ scenarios (3 x ~120 s worst
     # case) + the servers' wait (no compile: the binaries are the build-tests artifact).
     timeout-minutes: 90
     env:
@@ -3015,10 +3024,13 @@ jobs:
       COMPOSE_PROFILES: ${{ needs.scope.outputs.pg == 'full' && 'chaos' || '' }}
       # pg fast starts the source and the newest GA major only (owner 2026-11-27: "the
       # postgres-target job on the newest PG"); pg full every major and the daemon.
-      # pg16-tls (full only) is the TLS-enabled target for the verify-full leg of #521 below, and
-      # mysql84-tls (full only) is the TLS-REQUIRING MySQL-family server of the harness TLS leg under
-      # it: both are the pair tests/tls_harness.rs needs, so they are in the tier that step is gated on.
-      SERVICES: ${{ needs.scope.outputs.pg == 'full' && 'mysql84 mysql84-tls pg14 pg15 pg16 pg16-tls pg17 pg18 pg19 toxiproxy' || 'mysql84 pg19' }}
+      # pg17-tls (full only) is the grid's one TLS-enabled PostgreSQL server, serving the verify-full
+      # TARGET leg of #521 below and the walsender SOURCE leg of integration-pgsrc: one TLS service,
+      # both roles, since the target's own floor took the separate TLS target row of #521 away (a 16
+      # server cannot pass that floor any more). mysql84-tls (full only) is the TLS-REQUIRING
+      # MySQL-family server of the harness TLS leg under it: both are the pair tests/tls_harness.rs
+      # needs, so they are in the tier that step is gated on.
+      SERVICES: ${{ needs.scope.outputs.pg == 'full' && 'mysql84 mysql84-tls pg17 pg17-tls pg18 pg19 toxiproxy' || 'mysql84 pg19' }}
       FULL: ${{ needs.scope.outputs.pg == 'full' }}
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-multi: start servers (toxiproxy with them, profile `chaos`),
@@ -3091,14 +3103,14 @@ jobs:
         # below is local after it -- compose pulls only what is missing.
         timeout-minutes: 15
         run: scripts/ci-compose-pull.sh $SERVICES
-      - name: generate the pg16-tls certificate (verify-full leg, #521)
+      - name: generate the pg17-tls certificate (verify-full leg, #521)
         # The TLS target needs its certificate before it boots (ssl=on reads them at start), so this
         # runs before the servers come up. scripts/pg-tls-cert.sh is the single place that makes this
         # material -- the same script a local full-tier run uses (see its header), so a developer
         # reproducing the leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted at /certs):
         # a self-signed CA and a server certificate naming only `localhost`, the leaf key chowned to
         # the container's postgres (uid 999) so it can read it. Full tier only, the same gate that
-        # puts pg16-tls in SERVICES.
+        # puts pg17-tls in SERVICES.
         if: needs.scope.outputs.pg == 'full'
         run: scripts/pg-tls-cert.sh
       - name: start the servers (in the background)
@@ -3126,7 +3138,7 @@ jobs:
           # case measures, so a flavor that lost the flag at boot shows here instead of turning that
           # case's STRICT skip into a mystery later.
           echo "mysql84-tls: $(docker compose exec -T mysql84-tls sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION(), @@require_secure_transport"')"
-          for s in pg14 pg15 pg16 pg16-tls pg17 pg18 pg19; do
+          for s in pg17 pg17-tls pg18 pg19; do
             case " $SERVICES " in *" $s "*) ;; *) continue;; esac
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
@@ -3134,12 +3146,35 @@ jobs:
           # the first scenario.
           [ "$FULL" = true ] && curl -fsS http://127.0.0.1:18474/version
           exit 0
+      # The target floor itself, proven where the target lives (owner ruling 2026-12-06: "we dont
+      # need to support <17 target"). `MIN_TARGET_MAJOR` in src/target/postgres/connect.rs refuses a
+      # 16 server at connect with the owner's text, the way `MIN_SOURCE_MAJOR` in
+      # src/pgsrc/transport.rs refuses one as a SOURCE (#513) -- the two constants stay separate
+      # because the two rulings have different reasons, and each is named by its own job's step. The
+      # test needs no server (the answer it checks is a number, not a socket), so this is the one
+      # PostgreSQL step of this job that boots nothing; it runs HERE rather than only in `unit`
+      # because this is the job that owns the target, and the by-name grep below makes a SKIP as red
+      # as a failure -- a floor nobody runs is a floor that has already been lost.
+      - name: target floor (a pre-17 PostgreSQL target is refused at connect)
+        env:
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/pg-target-floor.log"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+            --color never --test-threads=1 --exact --nocapture \
+            target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17 2>&1 \
+            | tee "$log"
+          grep -q "^test target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17 \.\.\. ok$" "$log" \
+            || { echo "::error::target floor: the leg did not run and pass (see $log)"; exit 1; }
       # The blocking majors, one leg per major against its own server. The binary is in the artifact
       # above, so a leg only runs; each leg's five named gates must be seen passing in its own log, and
       # LAZYVIEW_TEST_REQUIRE_PG=1 turns any PG skip into a failure (a major that is not up cannot
-      # leave the job green). Ports: pg16 keeps its historic 35432, pg15/pg17/pg18 are the ones
-      # integration-pgsrc uses, pg14 35436 and pg19 35437 are C2's.
-      - name: postgres target tests (pg16 + pg15 + pg17 + pg18 + pg14 + pg19, blocking)
+      # leave the job green). Ports: pg17 and pg18 are the ones integration-pgsrc uses too, pg19
+      # 35437 is C2's. The majors below the floor have no leg and no service: the engine refuses a
+      # target under 17 at connect, so their servers left docker-compose.test.yml with them.
+      - name: postgres target tests (pg17 + pg18 + pg19, blocking)
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -3164,11 +3199,8 @@ jobs:
             done
           }
           if [ "$FULL" = true ]; then
-            pgtarget pg16 35432
-            pgtarget pg15 35431
             pgtarget pg17 35433
             pgtarget pg18 35434
-            pgtarget pg14 35436
             pgtarget pg19 35437
           else
             pgtarget pg19 35437  # fast tier: the newest GA major
@@ -3176,12 +3208,12 @@ jobs:
       # lazyview's own metadata tables on PostgreSQL (src/meta/postgres.rs, PR #667): its DDL,
       # its translated migration list, its name index, its convenience view and its position
       # column, proven against the servers that have to run them. One leg per major, the same
-      # ports the target legs above use -- pg16 included, because these are ordinary tables, not
-      # a replication slot, so the source floor that keeps pg16 out of the SOURCE legs does not
-      # apply here. LAZYVIEW_TEST_REQUIRE_PG=1 plus the require-by-name gate below mean a major
+      # ports the target legs above use. These are ordinary tables, not a replication slot, so it is
+      # not the source floor that bounds this list but the target's own — and that one is 17 too.
+      # LAZYVIEW_TEST_REQUIRE_PG=1 plus the require-by-name gate below mean a major
       # that is not up cannot leave this step green, and the suite's own no-DDL and no-privilege
       # proofs (its step 4) run on every one of them.
-      - name: postgres metadata DDL tests (pg16 + pg17 + pg18 + pg19, blocking)
+      - name: postgres metadata DDL tests (pg17 + pg18 + pg19, blocking)
         env:
           LAZYVIEW_HEALTH_ADDR: "off"
           LAZYVIEW_TEST_REQUIRE_PG: "1"
@@ -3200,7 +3232,6 @@ jobs:
               || { echo "::error::$name: pgsrc_meta_ddl_full_schema_migrations_and_position_converge did not run and pass"; exit 1; }
           }
           if [ "$FULL" = true ]; then
-            pgmeta pg16 35432
             pgmeta pg17 35433
             pgmeta pg18 35434
             pgmeta pg19 35437
@@ -3208,8 +3239,8 @@ jobs:
             pgmeta pg19 35437  # fast tier: the newest GA major
           fi
       # The chaos_tgt_pg_ scenarios of #242 for real, where the PostgreSQL target actually is: the
-      # same faults the matrix jobs arm against their own server, here against pg16 through the
-      # toxiproxy daemon started above (the harness proxies pg16:5432 inside the compose network).
+      # same faults the matrix jobs arm against their own server, here against pg17 through the
+      # toxiproxy daemon started above (the harness proxies pg17:5432 inside the compose network).
       # Strict, so a scenario that cannot reach the daemon or the PG server fails instead of
       # skipping, and required, gated by scripts/chaos-gate.sh on tests/chaos-known-red.txt: these
       # scenarios used to be filtered out of every job that had a server for them and ran nowhere.
@@ -3219,14 +3250,15 @@ jobs:
       - name: PostgreSQL target TLS leg (verify-full connects, wrong host refused, #521)
         # The regression this PR fixes: LAZYVIEW_TLS=verify-full used to be rejected by tokio-postgres
         # at DSN parse time, so the target never connected. The two lib tests reach the real
-        # PgConn::connect over TLS to pg16-tls: as `localhost` it connects (chain + host name verified),
+        # PgConn::connect_target over TLS to pg17-tls: as `localhost` it connects (chain + host name
+        # verified),
         # as `127.0.0.1` it is refused (no IP SAN). Gated on the full set (the only tier that starts
-        # pg16-tls) and on the servers being up, the way the other PG steps are.
+        # pg17-tls) and on the servers being up, the way the other PG steps are.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
         timeout-minutes: 10
         env:
           # The certificate names only `localhost`; the good leg uses it, the bad leg swaps to 127.0.0.1.
-          LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35442/lvtest
+          LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35443/lvtest
           LAZYVIEW_TEST_PG_TLS_CA: ${{ github.workspace }}/tmp/ci-pg-tls/ca.crt
           # Strict: this step has the server, so a missing LAZYVIEW_TEST_PG_TLS_DSN / _CA is a panic,
           # never a printed SKIP that the gate would otherwise read as green (the same opt-in the PG
@@ -3290,11 +3322,8 @@ jobs:
             done
           }
           if [ "$FULL" = true ]; then
-            tgtlive pg16 35432
-            tgtlive pg15 35431
             tgtlive pg17 35433
             tgtlive pg18 35434
-            tgtlive pg14 35436
             tgtlive pg19 35437
           else
             tgtlive pg19 35437  # fast tier: the newest GA major, as the targets step above
@@ -3306,7 +3335,7 @@ jobs:
       # reader recognises as "your client is plaintext", and the row would bill for its hours anyway.
       # tests/common/pg.rs now reads the DSN with the product's own parser and builds its client with
       # the product's own rustls builder, and these six cases are what proves that, each assertion made
-      # on the SERVER rather than in the client: four on `pg_stat_ssl` against pg16-tls (TLS for a DSN
+      # on the SERVER rather than in the client: four on `pg_stat_ssl` against pg17-tls (TLS for a DSN
       # that asks, plaintext for one that does not — the case every other PostgreSQL leg is in, so the
       # change is provably additive — a host the certificate does not name refused, and
       # `sslmode=verify-ca` refused with the ENGINE's own message: no unverified path anywhere), and two
@@ -3314,14 +3343,14 @@ jobs:
       # cipher evidence about the DSN's `require_ssl=true` rather than about a driver default: the same
       # server with every TLS parameter stripped from that DSN must REFUSE the session. Gated on the
       # tier that puts both TLS services in SERVICES, and on the servers being up, like the step above.
-      - name: harness TLS leg (pg16-tls + mysql84-tls, six cases, blocking)
+      - name: harness TLS leg (pg17-tls + mysql84-tls, six cases, blocking)
         if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
         timeout-minutes: 10
         env:
           # The PostgreSQL pair, from scripts/pg-tls-cert.sh (the cert step above). The leaf names only
           # `localhost`, which is what makes the refused half meaningful: the connecting case says
           # `localhost`, the refused case swaps it for `127.0.0.1` (no IP SAN).
-          LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35442/lvtest
+          LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35443/lvtest
           LAZYVIEW_TEST_PG_TLS_CA: ${{ github.workspace }}/tmp/ci-pg-tls/ca.crt
           # The MySQL-family pair: this server boots with `require_secure_transport=ON` (see the
           # service in docker-compose.test.yml — the same flag the managed parameter family sets), and
@@ -3368,7 +3397,7 @@ jobs:
         # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran these suites
         # against a server or a proxy that never started (run 46880663529). See the up-check step.
         # needs.scope.outputs.pg == 'full' is this branch's path map (scripts/ci-cells.sh): the full
-        # pg16 target grid, which a PR runs where its paths select unit pgall -- main's
+        # pg17 target grid, which a PR runs where its paths select unit pgall -- main's
         # needs.scope.outputs.full == 'true' here meant "the comprehensive set", which the map now
         # decides per path instead of per label.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
@@ -3376,7 +3405,7 @@ jobs:
         timeout-minutes: 15
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
-          LAZYVIEW_TEST_PG_DSNS: pg16=postgres://lv:lv@127.0.0.1:35432/lvtest
+          LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
           # The PG target must be there (it is: the step above runs the targets suite against it).
           LAZYVIEW_TEST_REQUIRE_PG: "1"
@@ -3397,13 +3426,14 @@ jobs:
       # PR #307: the same SIGKILL the chaos cells land on a MySQL-only view, landed while the join
       # view is materialized on a SECOND MySQL server AND on PostgreSQL: the kill mid-flush must
       # lose and duplicate nothing on either target. This job is that test's subject cell -- the
-      # only one that has pg16 next to mysql84. Filtered out of the chaos cells (no PG server) and
+      # only one that has a PostgreSQL target next to mysql84. Filtered out of the chaos cells (they
+      # have no PG server) and
       # of the plain shards (no PG server anywhere), the same shape as chaos_tgt_pg_ above; strict
       # (LAZYVIEW_TEST_STRICT=rec_) plus REQUIRE_PG=1, so a lost server or a lost opt-in is a
       # FAILED test, never a printed SKIP. scenario_multi reuses the one server for both MySQL
       # seats (tests/common/mod.rs: the seats are distinct schemas), so REQUIRE_MULTI=1 and one
       # DSN is still a real two-MySQL-target run. Gated on the comprehensive set like the step
-      # above (the fast tier starts only the newest GA major, no pg16).
+      # above (the fast tier starts only the newest GA major, no pg17).
       - name: recovery kill on a PostgreSQL target
         # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran these suites
         # against a server or a proxy that never started (run 46880663529). See the up-check step.
@@ -3413,7 +3443,7 @@ jobs:
         timeout-minutes: 15
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
-          LAZYVIEW_TEST_PG_DSNS: pg16=postgres://lv:lv@127.0.0.1:35432/lvtest
+          LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
           # The PG target must be there (the blocking step above just ran targets_pg_ against it),
           # and so must the multi-server run: both skips would fail instead of print.
@@ -3431,8 +3461,8 @@ jobs:
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "postgres target recovery" chaos-recovery-pg.log
       # #278/#358: the PostgreSQL legs of tests/indexes.rs, for real. The matrix's shard-D cells have
       # no PostgreSQL target, so every PG leg there only logs a skip note naming this step; here the
-      # whole indexes binary runs against the baseline source mysql84 with a PostgreSQL target (pg16,
-      # the supported baseline; the fast tier starts only pg19, so a PR runs it there), strict on
+      # whole indexes binary runs against the baseline source mysql84 with a PostgreSQL target (pg17,
+      # the floor's oldest major; the fast tier starts only pg19, so a PR runs it there), strict on
       # idx_, and is gated by scripts/chaos-gate.sh on tests/indexes-known-red.txt exactly like the
       # shard-D step (lv-super msg_4f3de6bdd7a4). Each PG leg that runs prints one `PG-LEG` line past
       # libtest's capture; the step counts them from its own log and fails if none ran (a lost
@@ -3441,7 +3471,7 @@ jobs:
         timeout-minutes: 30
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
-          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg16=postgres://lv:lv@127.0.0.1:35432/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg17=postgres://lv:lv@127.0.0.1:35433/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
           LAZYVIEW_TEST_REQUIRE_PG: "1"
           LAZYVIEW_TEST_REQUIRE_MULTI: "1"
           LAZYVIEW_TEST_STRICT: "idx_"
@@ -3473,7 +3503,7 @@ jobs:
       # allowlist -- run 47557707367 lost "integration (latest-lts group, shard D)" and "integration
       # (supervisor-off group, shard D, supervisor off)" on exactly that line, while every local run had
       # the test for real. So the case runs here, where a PostgreSQL target sits next to mysql84: the same
-      # pair as the step above (pg16 on the full tier, pg19 on the fast one) and the same discipline as
+      # pair as the step above (pg17 on the full tier, pg19 on the fast one) and the same discipline as
       # the #521 TLS leg -- strict on the xa_ prefix plus REQUIRE_PG=1 turns a skip into a failure, and
       # the log is then read for this test BY NAME, so a run that never executed it cannot be green. What
       # it measures is the finding: the shed rows of a table are paid back with ONE whole read of a view
@@ -3484,9 +3514,10 @@ jobs:
         timeout-minutes: 15
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
-          # The full tier has pg16, the supported baseline and the server this finding was priced on; the
-          # fast tier boots only the newest GA major, so the leg follows the choice the step above makes.
-          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg16=postgres://lv:lv@127.0.0.1:35432/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          # The full tier has the floor's oldest major, the server this finding is priced on (it was
+          # the 16 row when 16 was still in the grid); the fast tier boots only the newest GA major,
+          # so the leg follows the choice the step above makes.
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg17=postgres://lv:lv@127.0.0.1:35433/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
           # The target must be there: a lost service or a lost opt-in fails, it does not skip (the rule of
           # every PostgreSQL step in this job).
           LAZYVIEW_TEST_REQUIRE_PG: "1"
@@ -3561,7 +3592,7 @@ jobs:
     # The other half of the PostgreSQL target grid (owner, 2026-11-16: "expand postgres
     # source/target matrix"; the review's M-02/M-03 acceptance is "the matrix covers every supported
     # LTS and pre-release"). The job above pins one source (mysql84) and rotates the target major;
-    # this one pins the target (pg16, the supported baseline) and rotates the SOURCE: every
+    # this one pins the target (pg17, the supported baseline) and rotates the SOURCE: every
     # MySQL-family LTS and AWS-only source plus the latest GA MariaDB line — mysql80, mysql84,
     # mysql97, percona84, percona97, mariadb106, mariadb1011, mariadb114, mariadb118, mariadb123
     # and mariadb131 (13.1 is GA now, so its leg is blocking like the rest of the matrix) — and
@@ -3569,7 +3600,7 @@ jobs:
     # What differs per source family is the point: the type map into PostgreSQL (MySQL's BIT/YEAR/
     # JSON, MariaDB's UUID/INET6, mariadb130's utf8mb4_uca1400_ai_ci collations the MySQL targets
     # lack), the per-flavor binlog reader quirks, and the visibility fence each flavor's snapshot
-    # position gives. mysql84 x pg16 therefore appears in both jobs on purpose: it is the grid's
+    # position gives. mysql84 x pg17 therefore appears in both jobs on purpose: it is the grid's
     # baseline pairing, and the leg that shows a failure here is the source's, not the harness's.
     # ONE job on ONE runner with the sources looped inside it, the way integration-multi loops
     # flavors and integration-pg loops target majors: the repo is runner-bound, so these 14 legs cost
@@ -3579,7 +3610,7 @@ jobs:
     # keeps LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=targets_pg_ — neither the PostgreSQL
     # target nor any targets_pg_ scenario may skip — and the five gates must be seen passing in that
     # leg's own log.
-    name: integration (postgres target, mysql-family sources + pg16)
+    name: integration (postgres target, mysql-family sources + pg17)
     if: needs.scope.outputs.pg == 'full'  # scope: unit pgall or the comprehensive set; never a draft or docs-only PR
     runs-on: ubuntu-24.04
     # 11 blocking legs + 3 advisory legs + 15 image pulls + the servers' wait (no build: the
@@ -3591,11 +3622,11 @@ jobs:
       COMPOSE_FILE: docker-compose.test.yml
       # `prerelease` unlocks mariadb132-pre, the one pre-release source left (the same profile the
       # integration matrix runs it under). No `chaos`: the chaos_tgt_pg_ scenarios need
-      # the toxiproxy daemon and run once, in integration-pg, against this same pg16.
+      # the toxiproxy daemon and run once, in integration-pg, against this same pg17.
       COMPOSE_PROFILES: prerelease
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
       SERVICES: >-
-        pg16
+        pg17
         mysql80 mysql84 mysql97 percona84 percona97
         mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb131
         mysql2610 mariadb130 mariadb132-pre
@@ -3687,17 +3718,17 @@ jobs:
         run: scripts/ci-compose-require-up.sh $SERVICES
       - name: server versions
         run: |
-          echo "pg16: $(docker compose exec -T pg16 psql -U lv -d lvtest -Atc 'select version()')"
+          echo "pg17: $(docker compose exec -T pg17 psql -U lv -d lvtest -Atc 'select version()')"
           for s in mysql80 mysql84 mysql97 percona84 percona97 mariadb106 mariadb1011 mariadb114 \
                    mariadb118 mariadb123 mariadb131 mysql2610 mariadb130 mariadb132-pre; do
             echo "$s: $(docker compose exec -T "$s" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
           done
-      # The blocking sources, one leg each against the one pg16 server. Ports are the services' own
+      # The blocking sources, one leg each against the one pg17 server. Ports are the services' own
       # (docker-compose.test.yml): 33080 33084 33097 33184 33197 for the MySQL family and Percona,
-      # 33106 33111 33114 33118 33123 33131 for MariaDB, pg16 on its historic 35432.
-      - name: postgres target tests (11 MySQL-family sources -> pg16, blocking)
+      # 33106 33111 33114 33118 33123 33131 for MariaDB, pg17 on its historic 35433.
+      - name: postgres target tests (11 MySQL-family sources -> pg17, blocking)
         env:
-          LAZYVIEW_TEST_PG_DSNS: pg16=postgres://lv:lv@127.0.0.1:35432/lvtest
+          LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
           LAZYVIEW_TEST_REQUIRE_PG: "1"
           # One source server per leg: the multi-server scenarios are filtered out below by the
@@ -3709,7 +3740,7 @@ jobs:
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           pgsource() {
-            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-target-$1-to-pg16.log"
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-target-$1-to-pg17.log"
             LAZYVIEW_TEST_DSNS="$name=mysql://lv:lv@127.0.0.1:$port/lvtest" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets -- \
               --test-threads=1 --color never targets_pg_ 2>&1 \
@@ -3718,7 +3749,7 @@ jobs:
                      targets_pg_swap_keeps_readers targets_pg_target_down_does_not_hold_the_others \
                      targets_pg_group_by_unindexable_key; do
               grep -q "^test $t \.\.\. ok$" "$log" \
-                || { echo "::error::$name -> pg16: $t did not run and pass"; exit 1; }
+                || { echo "::error::$name -> pg17: $t did not run and pass"; exit 1; }
             done
           }
           pgsource mysql80      33080
@@ -3736,11 +3767,11 @@ jobs:
       # failure annotates the run and never blocks it (the same tier these hold in the integration
       # matrix). mariadb131 left this list for the step above when 13.1 went GA; mariadb130 and
       # mysql2610 stay here as they were, and mariadb132-pre leaves when 13.2 ships GA.
-      - name: postgres target tests (mysql2610 + mariadb130 + mariadb132-pre -> pg16, advisory)
+      - name: postgres target tests (mysql2610 + mariadb130 + mariadb132-pre -> pg17, advisory)
         id: pgsrcadv
         continue-on-error: true
         env:
-          LAZYVIEW_TEST_PG_DSNS: pg16=postgres://lv:lv@127.0.0.1:35432/lvtest
+          LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
           LAZYVIEW_TEST_REQUIRE_PG: "1"
           LAZYVIEW_TEST_REQUIRE_MULTI: "1"
@@ -3749,7 +3780,7 @@ jobs:
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS/advisory"
           pgsource() {
-            local name=$1 port=$2 log="$LV_TEST_LOGS/advisory/pg-target-$1-to-pg16.log"
+            local name=$1 port=$2 log="$LV_TEST_LOGS/advisory/pg-target-$1-to-pg17.log"
             LAZYVIEW_TEST_DSNS="$name=mysql://lv:lv@127.0.0.1:$port/lvtest" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets -- \
               --test-threads=1 --color never targets_pg_ 2>&1 \
@@ -3758,7 +3789,7 @@ jobs:
                      targets_pg_swap_keeps_readers targets_pg_target_down_does_not_hold_the_others \
                      targets_pg_group_by_unindexable_key; do
               grep -q "^test $t \.\.\. ok$" "$log" \
-                || { echo "::error::$name -> pg16: $t did not run and pass"; exit 1; }
+                || { echo "::error::$name -> pg17: $t did not run and pass"; exit 1; }
             done
           }
           pgsource mysql2610      33261
@@ -3777,8 +3808,8 @@ jobs:
       - name: advisory source legs failed
         if: steps.pgsrcadv.outcome == 'failure'
         run: |
-          echo "::warning title=advisory sources failed::mysql2610, mariadb130 or mariadb132-pre failed against pg16 (advisory, tested but not required for a release): see the pg-target-*-to-pg16 logs"
-          echo "### :warning: advisory MySQL-family sources failed against pg16" >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory sources failed::mysql2610, mariadb130 or mariadb132-pre failed against pg17 (advisory, tested but not required for a release): see the pg-target-*-to-pg17 logs"
+          echo "### :warning: advisory MySQL-family sources failed against pg17" >> "$GITHUB_STEP_SUMMARY"
           echo "One of mysql2610, mariadb130, mariadb132-pre failed the targets_pg_ scenarios as a source into PostgreSQL 16. It does not block this run; check the log before the flavor is promoted to the blocking set." >> "$GITHUB_STEP_SUMMARY"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
@@ -3825,9 +3856,10 @@ jobs:
     # runner-bound; like integration-multi, versions are folded into a single job rather than one
     # job per version, so this adds no jobs to the run). The floor is not a CI preference:
     # `src/pgsrc/transport.rs` refuses a source below 17 at connect, with the owner's text and no
-    # path below it, so pg14/pg15/pg16 have no source code left to run — they stay in
-    # docker-compose.test.yml because the TARGET jobs (integration-pg, integration-pg-multi)
-    # still read every supported major, 14-19. The gate has four parts, each required to
+    # path below it, so pg14/pg15/pg16 have no source code left to run — and the target's own
+    # floor (`MIN_TARGET_MAJOR`, src/target/postgres/connect.rs, the owner's 2026-12-06 ruling)
+    # leaves them no target code either, which is why the three are gone from
+    # docker-compose.test.yml as well. The gate has four parts, each required to
     # pass and checked by name so a skip cannot leave the job green: (1) the PG-as-source code
     # landed so far — the Postgres parse profile (S4b, a regression to refusal fails), the
     # pg_catalog row mapping (#210), the source floor itself (16 refused with the owner's
@@ -3977,7 +4009,7 @@ jobs:
       - name: generate the pg17-tls certificate (walsender TLS leg, S2a-tls)
         # The TLS source needs its certificate BEFORE it boots (`ssl = on` reads the pair at start), so
         # this runs ahead of the servers. scripts/pg-tls-cert.sh is the single place that makes this
-        # material -- the same script the pg16-tls TARGET leg of #521 uses, so a developer reproducing
+        # material -- the same script the pg17-tls TARGET leg of #521 uses, so a developer reproducing
         # this leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted read-only at /certs): a
         # throwaway CA plus a leaf naming only `localhost`, the leaf key chowned to the container's
         # postgres (uid 999) so it can read it. The CA is what the test pins through
@@ -4063,6 +4095,8 @@ jobs:
             pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
             pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
             pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+            pgsrc::slot::tests::max_slot_wal_keep_size_is_read_in_whichever_shape_the_server_prints_it \
+            pgsrc::slot::tests::the_keep_size_warning_fires_once_per_crossing_of_the_bound \
             pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
             pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
             pgsrc::preflight::tests::preflight_needs_logical_wal \
@@ -4089,6 +4123,7 @@ jobs:
             pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
             pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
             pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+            pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked \
             pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
             pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
             pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
@@ -4104,7 +4139,7 @@ jobs:
             source::postgres::cursor::tests::cursor_text_round_trip \
             source::postgres::cursor::tests::flavor_mismatch_never_orders_equal \
             source::postgres::cursor::tests::can_resume_postgres_bails \
-            engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
+            engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2j_and_the_config_refusal \
             engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
             engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
             engine::stream::tests::the_postgresql_stream_is_refused_before_it_reaches_the_engine \
@@ -4124,6 +4159,8 @@ jobs:
                    pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
                    pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
                    pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+                   pgsrc::slot::tests::max_slot_wal_keep_size_is_read_in_whichever_shape_the_server_prints_it \
+                   pgsrc::slot::tests::the_keep_size_warning_fires_once_per_crossing_of_the_bound \
                    pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
                    pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
                    pgsrc::preflight::tests::preflight_needs_logical_wal \
@@ -4150,6 +4187,7 @@ jobs:
                    pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
                    pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
                    pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+                   pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked \
                    pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
                    pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
                    pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
@@ -4165,7 +4203,7 @@ jobs:
                    source::postgres::cursor::tests::cursor_text_round_trip \
                    source::postgres::cursor::tests::flavor_mismatch_never_orders_equal \
                    source::postgres::cursor::tests::can_resume_postgres_bails \
-                   engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
+                   engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2j_and_the_config_refusal \
                    engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
                    engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
                    engine::stream::tests::the_postgresql_stream_is_refused_before_it_reaches_the_engine; do
@@ -4253,6 +4291,47 @@ jobs:
           fnvocab pg17 35433
           fnvocab pg18 35434
           fnvocab pg19 35437
+      - name: GROUP BY scoping live SQL leg (pg17 + pg18 + pg19, blocking)
+        # PR S4d (#57): the live legs of `src/pgsrc/group_scope.rs`, in-crate and run by name per
+        # source major like the two steps above (same grid, REQUIRE_PG=1 so a missing server fails,
+        # STRICT=pgsrc_ so a SKIP fails, the same grep-by-name belt). They run the statements whose
+        # answers `dialect::Scoping::POSTGRES` carries: `GROUP BY <alias>` resolving to the expression
+        # it names while `HAVING <alias>` on the same statement is 42703 (so the PostgreSQL family
+        # splits the two clauses MySQL joins); a grouped PRIMARY KEY — single or composite — letting
+        # the select list name that table's other columns while a UNIQUE NOT NULL key, a nullable
+        # UNIQUE, half a composite key, a non-key column and a joined table's column are all 42803
+        # (so the analyzer's merge trusts the primary key and nothing beside it); and `LATERAL` plus
+        # `SELECT DISTINCT ON` running on the server, which is what makes refusing them the analyzer's
+        # own v1 choice rather than the server's limit. A claim the flags mis-state reads red here.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          gscope() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pgsrc-group-scope-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+              --color never --test-threads=1 --exact --nocapture \
+              pgsrc::group_scope::output_aliases_resolve_in_group_by_and_not_in_having \
+              pgsrc::group_scope::a_grouped_primary_key_determines_the_row_and_a_key_beside_it_does_not \
+              pgsrc::group_scope::lateral_and_distinct_on_run_on_the_server 2>&1 | tee "$log"
+            for t in output_aliases_resolve_in_group_by_and_not_in_having \
+                     a_grouped_primary_key_determines_the_row_and_a_key_beside_it_does_not \
+                     lateral_and_distinct_on_run_on_the_server; do
+              grep -qF "SKIP pgsrc::group_scope::$t:" "$log" \
+                && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
+              grep -q "^test pgsrc::group_scope::$t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+            # And the count, not only the names: --exact on a name the binary does not have prints
+            # "running 0 tests / 0 passed" and exits 0, which is how a by-name gate goes falsely
+            # green. All three legs run in this one invocation, so the line must say three.
+            grep -q "^test result: ok. 3 passed; 0 failed" "$log" \
+              || { echo "::error::$name: expected 3 passed, the log does not say so (see $log)"; exit 1; }
+          }
+          gscope pg17 35433
+          gscope pg18 35434
+          gscope pg19 35437
       - name: logical replication smoke (pg17 + pg18 + pg19, blocking)
         run: |
           smoke() {
@@ -4354,6 +4433,7 @@ jobs:
             pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
             pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
             pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
+            pgsrc::walsender::tests::the_two_positions_the_slot_gauges_are_measured_from \
             pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
             pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
             tls::tests::split_tls_params_leaves_everything_else_as_it_was \
@@ -4373,6 +4453,7 @@ jobs:
                    pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
                    pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
                    pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
+                   pgsrc::walsender::tests::the_two_positions_the_slot_gauges_are_measured_from \
                    pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
                    pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
                    tls::tests::split_tls_params_leaves_everything_else_as_it_was; do
@@ -4465,9 +4546,10 @@ jobs:
       # connect is the PostgreSQL one, the item survives the SourceItem::Postgres wrap (boundaries,
       # the row's own record, the commit's cursor), and the position a flush persists is the same
       # LSN the commit's cursor carries — the two forms of the resume point cannot tell two stories,
-      # which is the property PR S3c's resume builds on. The arm's other half — that a change whose
-      # values do not exist yet (PR S2h) is refused with a message naming what is missing, and that
-      # the config keeps a postgres:// source out of the engine entirely — is the four names under
+      # which is the property PR S3c's resume builds on. The arm's other half — that a change is
+      # still refused, because nothing hands a decoded image to the core's feeds until PR S2j's feed
+      # (the refusal names S2h's decode, S2j's feed and the S5d-2 config gate), and that the config
+      # keeps a postgres:// source out of the engine entirely — is the four names under
       # engine::stream::tests:: that the "postgres source code" step below runs and greps by name.
       - name: generic arm + position (pg17 + pg18 + pg19, blocking)
         run: |
@@ -4594,6 +4676,30 @@ jobs:
           published pg17 35433
           published pg18 35434
           published pg19 35437
+      # (6h) The S2h row decode (tests/pgsrc_items.rs, the same binary), same three pins, same gate.
+      # This is the layer the two above stop at: the record's **cells**. One column of every type
+      # family a PostgreSQL column has comes out of a live slot as a Datum the core keys and binds by,
+      # so the ground truth is the server's own rendering of each type (a numeric(10,2)'s trailing
+      # zero, jsonb's normalised spacing, bytea's \x, a time with its fraction trimmed) read through
+      # the catalog pair catalog_types answered from pg_attribute — none of which a lib test holding
+      # hand-built bytes can pin. Both images of an UPDATE and of a DELETE are read (REPLICA IDENTITY
+      # FULL), every nullable column of every family has a live NULL, and a table whose identity is
+      # not FULL comes back fenced with a reason instead of a half-applied record. REQUIRE_PG=1 +
+      # STRICT=pgsrc_ + grep by name, so a skip cannot be green.
+      - name: row decode, one column per type family (pg17 + pg18 + pg19, blocking)
+        run: |
+          decoded() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/decoded-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_items -- --color never --exact \
+                pgsrc_decoded_row_reads_every_type_family_the_server_prints 2>&1 | tee "$log"
+            grep -q "^test pgsrc_decoded_row_reads_every_type_family_the_server_prints \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_decoded_row_reads_every_type_family_the_server_prints did not run and pass"; exit 1; }
+          }
+          decoded pg17 35433
+          decoded pg18 35434
+          decoded pg19 35437
       # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
       # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
       # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
@@ -4753,6 +4859,51 @@ jobs:
           ready pg17 35433
           ready pg18 35434
           ready pg19 35437
+      # (11) The S2i slot gauges (tests/pgsrc_metrics.rs), same three pins, same require-by-name
+      # gate. This is the row between the walsender session and /metrics: the flush pass
+      # (crate::engine::flush) publishes what PgReader::observe_slot returns and health/prometheus
+      # renders exactly that, so what only a live server can answer is whether those two numbers are
+      # the SERVER's numbers. The first test acks a commit and reads the slot back: confirmed_flush_lsn
+      # becomes the reader's flush_lsn, no more and no less (the position a restart really resumes
+      # from), and the gap it publishes sits where the server's own pg_current_wal_flush_lsn puts it —
+      # then a burst the consumer does NOT ack moves the server while the resume point stands, so the
+      # published gap grows by the burst and the session is caught holding the batch for its consumer
+      # (Pending). The second test bounds the SERVER its own run boots with max_slot_wal_keep_size:
+      # `ALTER SYSTEM SET max_slot_wal_keep_size = '<n>kB'` plus `SELECT pg_catalog.pg_reload_conf()`,
+      # with `ALTER SYSTEM RESET` plus a reload both at the leg's start (a clean slate whatever an
+      # earlier run left standing, since a bound left on a shared box makes every later slot on it
+      # invalidatable) and the moment the measurement is over, before anything else can fail. It is a
+      # server setting because it is no session setting, which the live servers showed twice: the
+      # startup packet's `options` (the route `pgsrc_items` uses for `wal_sender_timeout`) answers
+      # `FATAL: parameter "max_slot_wal_keep_size" cannot be changed now`, and `ALTER DATABASE ... SET`
+      # answers the same words as an `ERROR 55P02`. And it is a server setting because that is the only
+      # place it counts: PostgreSQL invalidates a slot whose reserved WAL passes the bound from the
+      # process that recycles WAL, which reads the server's own value (-1 on the grid), so a bound only
+      # this leg's sessions could see would measure a warning the server never had a reason to make
+      # true. The reader turns what pg_settings prints — a bare number with the scale in its own column
+      # — into bytes at connect, and the crossing of that bound is ONE WARN, whatever number of flushes
+      # measured it; the leg proves the warning without racing an invalidation and without a checkpoint.
+      # REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip cannot be green; objects are named per
+      # run and dropped before the asserts.
+      - name: slot gauges + the keep_size warning (pg17 + pg18 + pg19, blocking)
+        timeout-minutes: 15
+        run: |
+          gauges() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/metrics-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_metrics -- --color never --exact \
+                pgsrc_metrics_publishes_the_slots_positions_for_the_gauges \
+                pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size 2>&1 | tee "$log"
+            for t in pgsrc_metrics_publishes_the_slots_positions_for_the_gauges \
+                     pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+          }
+          gauges pg17 35433
+          gauges pg18 35434
+          gauges pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
