@@ -3022,7 +3022,10 @@ mod tests {
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
             .unwrap();
-        assert!(!pg.contains("UNIX_TIMESTAMP"), "no epochs on the PostgreSQL read: {pg}");
+        assert!(
+            !pg.contains("UNIX_TIMESTAMP"),
+            "no epochs on the PostgreSQL read: {pg}"
+        );
         for name in ["\"g\"", "\"mx\"", "\"n\""] {
             assert!(pg.contains(&format!("AS {name}")), "{pg}");
         }
@@ -3030,7 +3033,10 @@ mod tests {
         // it from the source server). The unlabeled read refuses that item — the shape has no
         // name in the text — and the build read names it with the layout's column, quoted.
         let p = ev_plan("CREATE VIEW v AS SELECT id, g+1 FROM ev");
-        let cols = vec![col("id", "int", "int", None), col("expr", "int", "int", None)];
+        let cols = vec![
+            col("id", "int", "int", None),
+            col("expr", "int", "int", None),
+        ];
         let l = layout(cols, 2, vec![0], true);
         assert!(
             crate::dialect::source_select(
