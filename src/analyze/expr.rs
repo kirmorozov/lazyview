@@ -615,13 +615,17 @@ pub(crate) fn col_refs(e: &Expr, scope: &Scope) -> Vec<ColRef> {
     out
 }
 
-/// Whether a unit (group) expression is a JSON value computed by a function, `->` or a CAST.
-pub(crate) fn json_computed(e: &Expr) -> bool {
+/// Whether a unit (group) expression is a JSON value computed by a function, `->` or a CAST,
+/// judged by `for_family`'s vocabulary: the `json_producing` list is the family's (`json_*` on
+/// MySQL, the `jsonb_*` family on PostgreSQL, [`crate::dialect::postgres`]'s tables read live by
+/// `crate::pgsrc::fn_vocab`). Who acts on the answer is a plan-time rule of the family too —
+/// [`crate::dialect::Scoping::jsonb_units`] decides whether a `true` here refuses the view or is a
+/// plan (`crate::analyze::plan_block_for`, PR S4e) — but the answer itself is the server's, so it
+/// is always asked of the family the block is planned for.
+pub(crate) fn json_computed(e: &Expr, for_family: crate::dialect::Family) -> bool {
     match e {
-        Expr::Nested(x) => json_computed(x),
-        Expr::Function(f) => {
-            crate::dialect::json_producing(PLAN_FAMILY).contains(&function_name(f).as_str())
-        }
+        Expr::Nested(x) => json_computed(x, for_family),
+        Expr::Function(f) => crate::dialect::json_producing(for_family).contains(&function_name(f).as_str()),
         Expr::Cast { data_type, .. }
         | Expr::Convert {
             data_type: Some(data_type),
@@ -642,35 +646,41 @@ pub(crate) fn json_computed(e: &Expr) -> bool {
 /// Whether a unit expression's value has the JSON type: a JSON column (`json_col`), a value
 /// computed as JSON ([`json_computed`]), or a choice one of whose values has it (`IFNULL`,
 /// `COALESCE`, `NULLIF`, `IF`, `CASE`). Text and scalars over JSON (`->>`, JSON_UNQUOTE,
-/// JSON_VALUE, JSON_LENGTH, `CAST(… AS CHAR)`) are not.
-pub(crate) fn json_valued(e: &Expr, json_col: &dyn Fn(&Expr) -> bool) -> bool {
-    let any = |xs: &[&Expr]| xs.iter().any(|x| json_valued(x, json_col));
+/// JSON_VALUE, JSON_LENGTH, `CAST(… AS CHAR)`) are not. The three choice tables are the family's,
+/// so the whole question is asked of `for_family` — the family whose `Scoping::jsonb_units` answer
+/// acts on it in `crate::analyze::plan_block_for`.
+pub(crate) fn json_valued(
+    e: &Expr,
+    json_col: &dyn Fn(&Expr) -> bool,
+    for_family: crate::dialect::Family,
+) -> bool {
+    let any = |xs: &[&Expr]| xs.iter().any(|x| json_valued(x, json_col, for_family));
     match e {
-        Expr::Nested(x) => json_valued(x, json_col),
+        Expr::Nested(x) => json_valued(x, json_col, for_family),
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => json_col(e),
         Expr::Function(f) => match (function_name(f).as_str(), function_args(f)) {
-            (n, Some(a)) if crate::dialect::json_all_arg_functions(PLAN_FAMILY).contains(&n) => {
+            (n, Some(a)) if crate::dialect::json_all_arg_functions(for_family).contains(&n) => {
                 any(&a)
             }
-            (n, Some(a)) if crate::dialect::json_first_arg_functions(PLAN_FAMILY).contains(&n) => {
+            (n, Some(a)) if crate::dialect::json_first_arg_functions(for_family).contains(&n) => {
                 any(&a[..a.len().min(1)])
             }
-            (n, Some(a)) if crate::dialect::json_tail_arg_functions(PLAN_FAMILY).contains(&n) => {
+            (n, Some(a)) if crate::dialect::json_tail_arg_functions(for_family).contains(&n) => {
                 any(&a[a.len().min(1)..])
             }
-            _ => json_computed(e),
+            _ => json_computed(e, for_family),
         },
         Expr::Case {
             conditions,
             else_result,
             ..
         } => {
-            conditions.iter().any(|w| json_valued(&w.result, json_col))
+            conditions.iter().any(|w| json_valued(&w.result, json_col, for_family))
                 || else_result
                     .as_deref()
-                    .is_some_and(|x| json_valued(x, json_col))
+                    .is_some_and(|x| json_valued(x, json_col, for_family))
         }
-        _ => json_computed(e),
+        _ => json_computed(e, for_family),
     }
 }
 

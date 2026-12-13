@@ -33,6 +33,7 @@ mod vocab;
 
 pub(crate) use self::build::expand_star_over_using;
 pub use self::build::{plan, plan_block};
+pub(crate) use self::build::plan_block_for;
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
 pub(crate) use self::expr::null_propagating;

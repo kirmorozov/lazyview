@@ -636,6 +636,19 @@ src/lib.rs                               base lts
 # produce, both directions of each — is the lib tests in src/analyzer/tests/group_scope.rs, which
 # every lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP
 # rows both route base).
+# The jsonb and text unit keys (S4e, #57) are the same shape a fourth time: the three legs of
+# `pgsrc::jsonb_units` (the in-crate src/pgsrc/jsonb_units.rs, gated like fn_vocab's) bind a unit
+# filter's keys the way `target::postgres`'s `unit_filter` does — raw `Value::Bytes`, untyped — and
+# measure that a `jsonb` column equals such a parameter by jsonb value in the single `(c) = $n` and
+# in the multi-row `(g, c) IN (($1,$2),($3,$4))` the engine's filter for several units is, that
+# `->` is `jsonb` while `->>` is unquoted `text` (the byte equality a plain unit rests on), and that
+# a `jsonb_*` result compares by value like the column — the arm the MariaDB asymmetry refuses on
+# the MySQL family. pg17/pg18/pg19, by name, REQUIRE_PG=1 and STRICT=pgsrc_, in the step "jsonb and
+# text unit keys live SQL leg" of integration-pgsrc: legs of pgsrc alone, for the same reason as
+# the three above. The filter is the whole module, so rule 5 asks every new leg to be named in that
+# step too. The analyzer's half — the two refusals the flag turns into plans, asked of both
+# families — is the lib tests in src/analyzer/tests/jsonb_units.rs, which every lib cell runs as a
+# base leg.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -689,6 +702,7 @@ lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::fn_vocab::                                 pgsrc
 lib                 pgsrc::group_scope::                              pgsrc
+lib                 pgsrc::jsonb_units::                              pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc
