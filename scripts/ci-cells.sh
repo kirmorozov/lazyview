@@ -247,13 +247,16 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # inside a single-quoted assignment.)
 tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
-# the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
+# the S2g item stream (#57) and the publication gate of #668-s follow-up: three tests, each needing a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
-# Relation message a row depends on, which a replication session refuses to answer. It is a `pgsrc`
-# leg of the step "items + descriptions + ack (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
-# with the same require-by-name gate. A group cell has no source, so there it would only print a
-# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
-# instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
+# Relation message a row depends on, which a replication session refuses to answer (and the third one
+# also needs TWO publications over ONE table, to read the same TRUNCATE twice: as a message where the
+# publish list carries truncate and as nothing where it does not). They are `pgsrc` legs of the steps
+# "items + descriptions + ack", "generic arm + position" and "the publication decides a TRUNCATE"
+# (pg17 + pg18 + pg19, blocking) of integration-pgsrc, each with the same require-by-name gate. A group
+# cell has no source, so there each would only print a SKIP for the guard of #285 to turn red; as a leg
+# of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
+# does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
 # the S2i slot metrics (#57): its two tests read a real slot through PgReader and compare the two
 # numbers /metrics publishes for it against the server that owns the slot -- the acked position
@@ -635,9 +638,10 @@ pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
+pgsrc_items         pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it  pgsrc
+pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
 pgsrc_metrics       pgsrc_metrics_publishes_the_slots_positions_for_the_gauges  pgsrc
 pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size  pgsrc
-pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
 pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
