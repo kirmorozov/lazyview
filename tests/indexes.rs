@@ -1188,17 +1188,13 @@ async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) ->
 /// The target of a PostgreSQL leg, and the rule that keeps such a leg from being a green that
 /// measured nothing: `Some` when `LAZYVIEW_TEST_PG_DSNS` publishes one; otherwise the skip note
 /// `with_pg` has always printed, so a cell with no PostgreSQL target (the integration matrix's
-/// shard
-/// D) stays green with a note naming the step that runs the leg for real.
-/// `LAZYVIEW_TEST_REQUIRE_PG=1`
-/// — the env of the CI step that DOES run these legs (`indexes (postgres target)`, ci.yml) —
-/// turns a
-/// missing target into a FAILED test instead of a note: a leg that cannot reach its server must
-/// never
-/// be the run that ships the feature (the owner's rule of pg-parity row 2, 2026-12-13; the same
-/// discipline `pg::servers_or_skip` holds for the suites that use it, with the harness `SKIP` line
-/// kept out because the job that has no target runs these tests too and its skip guard reads
-/// `SKIP`).
+/// shard D) stays green with a note naming the step that runs the leg for real.
+/// `LAZYVIEW_TEST_REQUIRE_PG=1` — the env of the CI step that DOES run these legs
+/// (`indexes (postgres target)`, ci.yml) — turns a missing target into a FAILED test instead of a
+/// note: a leg that cannot reach its server must never be the run that ships the feature (the
+/// owner's rule of pg-parity row 2, 2026-12-13; the same discipline `pg::servers_or_skip` holds
+/// for the suites that use it, with the harness `SKIP` line kept out because the job that has no
+/// target runs these tests too and its skip guard reads `SKIP`).
 fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
     match pg::pg_servers().and_then(|v| v.into_iter().next()) {
         Some(server) => Some(server),
@@ -1216,17 +1212,6 @@ fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
             None
         }
     }
-}
-
-/// One line per PostgreSQL leg that runs for real, written past libtest's capture (like `SKIP`),
-/// so a CI step counts from its own output the legs it executed instead of trusting a skip note.
-fn pg_leg_ran(test: &str, leg: &str, server: &pg::Server) {
-    use std::io::Write as _;
-    let _ = writeln!(
-        std::io::stderr(),
-        "PG-LEG {test} {leg}: ran on {}",
-        server.flavor
-    );
 }
 
 /// (c) on a PostgreSQL target, by the side of the MySQL-family leg: the source stays MySQL, the
@@ -1248,7 +1233,7 @@ where
         return Ok(());
     };
     let pgdb = pg::new_pg_db(&server, case.tag).await?;
-    pg_leg_ran(&ctx.test, case.id, &server);
+    pg::leg_ran(&ctx.test, case.id, &server);
     let spec = spec_of(case, targets);
     let env = target_env(&[("pg", &pgdb.dsn)]);
     let mut ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
@@ -2188,7 +2173,7 @@ fn idx_fanout_all_targets_converge() {
         let pgdb = match pg_target_or_note(&ctx, "H7") {
             Some(server) => {
                 let pgdb = pg::new_pg_db(&server, "idx_h7_pg").await?;
-                pg_leg_ran(&ctx.test, "H7", &server);
+                pg::leg_ran(&ctx.test, "H7", &server);
                 Some(pgdb)
             }
             None => None,
@@ -2968,7 +2953,7 @@ fn idx_column_list_view_names() {
             return Ok(());
         };
         let pgdb = pg::new_pg_db(&server, "idx_543").await?;
-        pg_leg_ran(&ctx.test, "543", &server);
+        pg::leg_ran(&ctx.test, "543", &server);
         let spec2 = spec.with_targets("pg");
         let env = target_env(&[("pg", &pgdb.dsn)]);
         let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
@@ -3088,7 +3073,7 @@ fn idx_declared_during_inflight_build() {
             return Ok(());
         };
         let pgdb = pg::new_pg_db(&server, "idx_e4_pg").await?;
-        pg_leg_ran(&ctx.test, "E4-pg", &server);
+        pg::leg_ran(&ctx.test, "E4-pg", &server);
         let mut spec =
             ViewSpec::new("item_totals", Kind::Incremental, SEL_TOTALS).with_targets("pg");
         spec.definition = format!("/*long_build*/ CREATE VIEW item_totals AS {SEL_TOTALS};");
@@ -3538,7 +3523,7 @@ fn idx_name_collision_two_views() {
         // silent 42P07 death of the second build is the failure this clause forbids.
         if let Some(server) = pg_target_or_note(&ctx, "E7") {
             let pgdb = pg::new_pg_db(&server, "idx_e7_pg").await?;
-            pg_leg_ran(&ctx.test, "E7", &server);
+            pg::leg_ran(&ctx.test, "E7", &server);
             let mut c2 = src.conn().await?;
             for v in ["v_items", "v_ent"] {
                 drop_definition(&mut c2, v).await?;
@@ -6337,7 +6322,7 @@ fn idx_declared_after_semicolon_never_rebuilds() {
             };
             for restart in [false, true] {
                 let pgdb = pg::new_pg_db(&server, "idx_semi_pg").await?;
-                pg_leg_ran(&ctx.test, "E-semi", &server);
+                pg::leg_ran(&ctx.test, "E-semi", &server);
                 let r = semicolon_leg(&ctx, Some(&pgdb), restart).await;
                 // Cleanup whatever the assertions said.
                 let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
@@ -6650,7 +6635,7 @@ fn idx_fulltext_declared_later_never_blocks_writes() {
                 pg: true,
             }));
             let pgdb = pg::new_pg_db(&server, "idx_ft_live_pg").await?;
-            pg_leg_ran(&ctx.test, "FT-live", &server);
+            pg::leg_ran(&ctx.test, "FT-live", &server);
             let env = target_env(&[("pg", &pgdb.dsn)]);
             let (_src, mut eng, mut sc) = open(
                 &ctx,
@@ -6781,7 +6766,7 @@ fn idx_pg_concurrently_invalid_swept() {
             return Ok(());
         };
         let pgdb = pg::new_pg_db(&server, "idx_pg_inv").await?;
-        pg_leg_ran(&ctx.test, "PG-invalid", &server);
+        pg::leg_ran(&ctx.test, "PG-invalid", &server);
         let mut spec = ViewSpec::new("links", Kind::Incremental, SEL_LINKS).with_targets("pg");
         spec.definition = script("links", SEL_LINKS, &["CREATE INDEX i_dup ON links (id)"]);
         let env = target_env(&[("pg", &pgdb.dsn)]);
@@ -9007,7 +8992,7 @@ fn idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start() {
             let Some(server) = pg_target_or_note(&ctx, case.id) else {
                 return Ok(());
             };
-            pg_leg_ran(&ctx.test, case.id, &server);
+            pg::leg_ran(&ctx.test, case.id, &server);
             let pgdb = pg::new_pg_db(&server, case.tag).await?;
             let spec = spec_of(case, Some("pg"));
             let env = target_env(&[("pg", &pgdb.dsn)]);
@@ -9185,7 +9170,7 @@ fn idx_a_rebuild_during_a_pass_keeps_the_declared_index_pg_target() {
             let Some(server) = pg_target_or_note(&ctx, case.id) else {
                 return Ok(());
             };
-            pg_leg_ran(&ctx.test, case.id, &server);
+            pg::leg_ran(&ctx.test, case.id, &server);
             let pgdb = pg::new_pg_db(&server, case.tag).await?;
             let r = rebuild_during_a_pass(&ctx, case, &pgdb).await;
             let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
@@ -9394,7 +9379,7 @@ fn idx_a_carry_naming_a_declared_index_never_costs_the_view_it_pg_target() {
             let Some(server) = pg_target_or_note(&ctx, case.id) else {
                 return Ok(());
             };
-            pg_leg_ran(&ctx.test, id, &server);
+            pg::leg_ran(&ctx.test, id, &server);
             let pgdb = pg::new_pg_db(&server, case.tag).await?;
             let spec = spec_of(case, Some("pg"));
             let env = target_env(&[("pg", &pgdb.dsn)]);
@@ -9499,7 +9484,7 @@ fn idx_a_refused_taken_name_never_drops_another_tables_index_pg_target() {
             let Some(server) = pg_target_or_note(&ctx, case.id) else {
                 return Ok(());
             };
-            pg_leg_ran(&ctx.test, id, &server);
+            pg::leg_ran(&ctx.test, id, &server);
             let pgdb = pg::new_pg_db(&server, case.tag).await?;
             let client = pg::connect(&pgdb.dsn).await?;
             let schema = pgdb.schema.clone();
@@ -9620,7 +9605,7 @@ fn idx_dropped_declared_index_returns_during_the_recheck_and_at_a_start() {
                 return Ok(());
             };
             let pgdb = pg::new_pg_db(&server, "lvt_im_back_pg").await?;
-            pg_leg_ran(&ctx.test, "IM-back", &server);
+            pg::leg_ran(&ctx.test, "IM-back", &server);
             let env = target_env(&[("pg", &pgdb.dsn)]);
             let (src, mut eng, mut sc) = open(
                 &ctx,
@@ -9850,7 +9835,7 @@ fn idx_a_removed_declaration_drops_what_lazyview_built_and_nothing_else() {
             };
             let pgcase = im_case("lvt_im_undecl_pg", &[IM_DECL]);
             let pgdb = pg::new_pg_db(&server, "lvt_im_undecl_pg").await?;
-            pg_leg_ran(&ctx.test, "IM-undecl", &server);
+            pg::leg_ran(&ctx.test, "IM-undecl", &server);
             let env = target_env(&[("pg", &pgdb.dsn)]);
             let (src, mut eng, mut sc) = open(
                 &ctx,
@@ -10803,7 +10788,7 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             };
             let pgcase = im_case("lvt_im_broken_pg", &[IM_DECL]);
             let pgdb = pg::new_pg_db(&server, "lvt_im_broken_pg").await?;
-            pg_leg_ran(&ctx.test, "IM-broken", &server);
+            pg::leg_ran(&ctx.test, "IM-broken", &server);
             let env = target_env(&[("pg", &pgdb.dsn)]);
             let (src, mut eng, mut sc) = open(
                 &ctx,
@@ -11064,7 +11049,7 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 return Ok(());
             };
             let pgdb = pg::new_pg_db(&server, "lvt_im_reads_pg").await?;
-            pg_leg_ran(&ctx.test, "IM-reads", &server);
+            pg::leg_ran(&ctx.test, "IM-reads", &server);
             let src2 = ctx.new_db("lvt_im_reads_pg").await?;
             let mut c2 = src2.conn().await?;
             exec_all(&mut c2, B).await?;

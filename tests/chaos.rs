@@ -1317,6 +1317,228 @@ fn chaos_src_limit_data_mid_binlog_event() {
     });
 }
 
+/// What the engine logs when the silence bound passes in the middle of an event whose bytes are
+/// still arriving (issue #669): the witness that the event of the scenario below really outlasted
+/// the bound, so a green run is not one whose event happened to be small or fast.
+const STILL_RECEIVING: &str = "the binlog socket is still receiving";
+
+/// `n` bytes of a seeded SplitMix64 stream: incompressible, so a compressed transaction stays as
+/// large as its row, and reproducible from the scenario's seed.
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut s = seed;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// How many lines of the engine's log contain `needle` so far.
+fn log_count(f: &Fix, needle: &str) -> Result<usize> {
+    Ok(soakchaos::log_lines(&f.eng.log_path)?
+        .map_or(0, |l| l.iter().filter(|l| l.contains(needle)).count()))
+}
+
+/// The largest event of type `kind` (a prefix: MariaDB says `Write_rows_v1`) the server wrote in
+/// `start.file` after `start`: its type and its length, read back from `SHOW BINLOG EVENTS`, so the
+/// scenario proves the event it meant to write is really one event of that size before it waits on
+/// the engine. Only that kind is measured: MariaDB also logs the statement as an `Annotate_rows`
+/// event, here the INSERT with its blob inlined (1,048,382 bytes beside a 720,042-byte
+/// `Write_rows_v1`). The length is the distance to the next listed event's `Pos`: MariaDB lists
+/// `End_log_pos` 0 for the events inside a transaction (`Annotate_rows@145900..0
+/// Table_map@1194527..0 Write_rows_v1@1194596..0`), so only the last listed event is measured by
+/// its own `End_log_pos`. The third value is what the server listed
+/// (`type@pos..end`, at most 40 entries), for the message of a scenario whose event is not what it
+/// meant to write.
+async fn largest_event_after(
+    c: &mut mysql_async::Conn,
+    start: &lazyview::binlog::Position,
+    kind: &str,
+) -> Result<(String, u64, String)> {
+    let all = rows(
+        c,
+        &format!(
+            "SHOW BINLOG EVENTS IN {} FROM {} LIMIT 500",
+            q(&start.file),
+            start.pos
+        ),
+    )
+    .await?;
+    let cell = |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+    let listed = all
+        .iter()
+        .take(40)
+        .map(|r| format!("{}@{}..{}", cell(r, 2), cell(r, 1), cell(r, 4)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let at = |r: &Vec<Option<String>>, i: usize| cell(r, i).parse::<u64>().ok();
+    let (got, len) = all
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| cell(r, 2).starts_with(kind))
+        .filter_map(|(i, r)| {
+            let pos = at(r, 1)?;
+            let end = match all.get(i + 1) {
+                Some(next) => at(next, 1)?,
+                None => at(r, 4).filter(|e| *e > pos)?,
+            };
+            Some((cell(r, 2), end.saturating_sub(pos)))
+        })
+        .max_by_key(|(_, len)| *len)
+        .with_context(|| format!("no measurable {kind} event after {start} (listed: {listed})"))?;
+    Ok((got, len, format!("{} event(s): {listed}", all.len())))
+}
+
+/// Issue #669: ONE binlog event whose transfer outlasts the stream's silence bound
+/// (`lazyview::engine::stream_silence`, 15 s at `LAZYVIEW_HEARTBEAT_MS=200`). The server sends no
+/// heartbeat while it is sending an event, so the bytes of that event are the only sign of life on
+/// the link while it crosses: an engine that measures silence in *completed* events declares the
+/// link dead in the middle of the event, re-reads it from the boundary, and does so forever — the
+/// views never advance.
+///
+/// `bandwidth{R}` on the dump link (downstream), and an event of 1.5 × silence × R bytes: a
+/// large-BLOB row event on every flavor and, where the family compresses a whole transaction into
+/// ONE event (`binlog_transaction_compression`, the MySQL family; MariaDB's own compressed events
+/// are unreadable by design, `tests/exclusive.rs`), a `Transaction_payload` of incompressible bytes.
+/// Each event's transaction also changes a row a view reads, so the view can only advance once the
+/// engine has read past the event. Each must converge inside three crossings with no silence
+/// reconnect, and the engine's own line saying the socket kept receiving past the bound proves the
+/// event really outlasted it. The writers stay off: the event is the only traffic on the link.
+#[test]
+fn chaos_src_binlog_large_event_over_a_slow_link() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_src_binlog_large_event_over_a_slow_link",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            let seed = ctx.sub_seed("chaos_src_binlog_large_event_over_a_slow_link");
+            let mut f = setup(&ctx, "chaos_s10", &toxi, &["binlog"]).await?;
+            f.wait_streaming().await?;
+            // The setup's heartbeat (`LAZYVIEW_HEARTBEAT_MS=200`), through the engine's own formula.
+            let silence = lazyview::engine::stream_silence(Duration::from_millis(200));
+            // Toxiproxy's `rate` is KB/s: it forwards `rate × 100` bytes every 100 ms.
+            const RATE_KBPS: u64 = 32;
+            let rate = RATE_KBPS * 1_000; // bytes per second
+            let size = (rate as u128 * silence.as_millis() * 3 / 2 / 1_000) as usize;
+            let mut c = f.db.conn().await?;
+            exec(
+                &mut c,
+                "CREATE TABLE big_rows (id INT PRIMARY KEY, b LONGBLOB NOT NULL)",
+            )
+            .await?;
+            // The DDL is read before the link gets slow: only the large events cross the toxic.
+            let head = server_position(&mut c).await?;
+            f.eng.wait_applied(&head, t_catchup()).await?;
+            f.arm(
+                "binlog",
+                &Toxic::bandwidth(RATE_KBPS, Dir::Downstream).named("slow"),
+            )
+            .await?;
+            let mut cases = vec![("row", "Write_rows")];
+            if !ctx.server().is_mariadb() {
+                cases.push(("compressed", "Transaction_payload"));
+            }
+            for (n, (case, kind)) in cases.into_iter().enumerate() {
+                let silent_before = f.eng.metrics.snapshot().stream_reconnect_silence;
+                let kept_before = log_count(&f, STILL_RECEIVING)?;
+                if case == "compressed" {
+                    exec(&mut c, "SET SESSION binlog_transaction_compression = ON").await?;
+                }
+                let start = server_position(&mut c).await?;
+                let (stmts, _) = items_txn(&f.ids, 1);
+                let blob = noise(derive_seed(seed, case), size);
+                exec(&mut c, "START TRANSACTION").await?;
+                c.exec_drop(
+                    "INSERT INTO big_rows (id, b) VALUES (?, ?)",
+                    (n as i64 + 1, blob),
+                )
+                .await?;
+                for s in &stmts {
+                    exec(&mut c, s).await?;
+                }
+                exec(&mut c, "COMMIT").await?;
+                let committed = Instant::now();
+                if case == "compressed" {
+                    exec(&mut c, "SET SESSION binlog_transaction_compression = OFF").await?;
+                }
+                let head = server_position(&mut c).await?;
+                // The most the dump link can be asked to carry for this transaction is its whole
+                // span in the binlog: MariaDB also writes the statement as an `Annotate_rows` event
+                // (here the INSERT with its blob inlined), which reaches a replica only if its dump
+                // asked for it. Measured, never guessed: the wait below is three such crossings.
+                ensure!(
+                    head.file == start.file,
+                    "{case}: the binlog rotated inside the transaction ({start} -> {head})"
+                );
+                let crossing = Duration::from_millis((head.pos - start.pos) * 1_000 / rate);
+                // The fault is what it claims to be: one event of at least `size` bytes, of the
+                // kind the case names, so at `rate` it cannot cross in under 1.5 × silence.
+                let (got, len, listed) = largest_event_after(&mut c, &start, kind).await?;
+                ensure!(
+                    len >= size as u64,
+                    "{case}: the largest {kind} event after {start} is a {len}-byte {got}, not one \
+                     of at least {size} bytes: the scenario would not outlast the {silence:?} bound \
+                     (head {head}; the server listed {listed})"
+                );
+                if let Err(e) = f.eng.wait_applied(&head, crossing * 3).await {
+                    let m = f.eng.metrics.snapshot();
+                    return Err(e).with_context(|| {
+                        format!(
+                            "{case}: one {len}-byte {got} event over {RATE_KBPS} KB/s (a \
+                             {crossing:?} crossing, longer than the {silence:?} silence bound) \
+                             never applied within three crossings: {} silence reconnect(s) \
+                             while it was crossing, applied={:?}, head={head}",
+                            m.stream_reconnect_silence.saturating_sub(silent_before),
+                            f.eng.applied().map(|p| p.to_string()),
+                        )
+                    });
+                }
+                let took = committed.elapsed();
+                let silent = f
+                    .eng
+                    .metrics
+                    .snapshot()
+                    .stream_reconnect_silence
+                    .saturating_sub(silent_before);
+                ensure!(
+                    silent == 0,
+                    "{case}: the stream was declared silent {silent} time(s) while one {len}-byte \
+                     event was still arriving"
+                );
+                let kept = log_count(&f, STILL_RECEIVING)?.saturating_sub(kept_before);
+                ensure!(
+                    kept > 0,
+                    "{case}: the fault never landed: the {len}-byte {got} event applied in \
+                     {took:?} and the engine never logged '{STILL_RECEIVING}', so it never \
+                     outlasted the {silence:?} bound"
+                );
+                ctx.log(format!(
+                    "{case}: one {len}-byte {got} event over {RATE_KBPS} KB/s applied in {took:?} \
+                     (silence bound {silence:?}, {kept} 'still receiving' line(s), 0 silence \
+                     reconnects)"
+                ));
+            }
+            c.disconnect().await.ok();
+            f.disarm("binlog", "slow").await?;
+            let mut idle: Writers = (Vec::new(), Vec::new());
+            finish(&ctx, &mut f, &mut idle, "after the large events").await?;
+            ensure!(
+                f.counter("full_rebuilds") == 0,
+                "a large event over a slow link cost {} whole rebuild(s)",
+                f.counter("full_rebuilds")
+            );
+            Ok(())
+        },
+    );
+}
+
 /// `limit_data` inside the *result set* of a refresh's lookup query (`lv_<s>_query`, downstream):
 /// the lookup dies at the network edge, the refresh is retried with backoff and must never apply a
 /// partial result. `reg_failing_refresh_retries_without_rebuild` (`availability.rs:186`) is the
@@ -4569,8 +4791,8 @@ fn chaos_tgt_pg_bandwidth_starvation() {
 /// every flush (the shape of the first cursor fix — the byte-exact read-back plus the whole set,
 /// every 200 ms, over a link that costs 2 ms per byte) this leg is red on `mysql84` at CI's seed
 /// 864590356776; with the set going only when the link can carry its size
-/// (`Engine::set_write_affordable`, priced at the worst per-byte cost the run's own timed statements
-/// report on that link) while the position
+/// (`Engine::set_write_affordable`, priced at the per-byte cost of the probe timed on that link for
+/// the decision) while the position
 /// goes whenever it moves, it is green — and what the run pays instead is a restart that re-reads
 /// binlog it has already applied, the case
 /// `lifecycle_resumes_from_a_cursor_behind_the_applied_position` holds to the oracle.

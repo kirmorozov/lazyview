@@ -14,29 +14,29 @@ the tools are the same ones this page's numbers come from.
 ## The operations, and what each costs
 
 "The core" is the dedup core the read loop drives (`src/dedup/`): one
-[`Core`](../src/dedup/mod.rs) per engine with one target per live view version
-(`src/exec.rs:115-117`), each target owning its buffer of pending ids and its job
-lane (`src/dedup/mod.rs:163-175`). **Counted work** means allocations made by the
+[`Core`](../src/dedup/mod.rs) per engine with one [`Target`](../src/dedup/mod.rs)
+per live view version, each target owning its [`Buffer`](../src/dedup/buffer.rs)
+of pending ids and its job [`Lane`](../src/dedup/lane.rs). **Counted work** means allocations made by the
 engine's own thread, counted by the instrumented `#[global_allocator]` of
 `src/alloc_measure.rs`: the same number on every machine, which is why it — and not
 wall time — is the measure the nightly's verdict reads
-([`src/scale_check.rs`](../src/scale_check.rs) module docs, lines 12–17).
+([`src/scale_check.rs`](../src/scale_check.rs) module docs, and `core_scale`).
 
 | operation | what the code does | where it is verified |
 |---|---|---|
-| one binlog **item** of the read loop | route lookup plus the flush/bound check: `flush_due_within` asks `Core::over_bound`, which is a sum of per-buffer counters maintained as ids come and go — `O(1)` per core target, no walk of the pending ids, since PR #607 (`3106ccb`). Row decoding runs once per event, and only when something needs the rows — a view reads the table, or a prepared XA is keeping it | [`src/engine/flush.rs:427-439`](../src/engine/flush.rs), [`src/dedup/mod.rs:1135-1158`](../src/dedup/mod.rs), [`src/dedup/buffer.rs:291-293`](../src/dedup/buffer.rs); test `over_bound_walks_no_id` ([`src/dedup/mod.rs:2142`](../src/dedup/mod.rs)); the commit's own measurement: `over_bound` at 50k pending tuple ids 61 µs → 7 ns, median of 3 (`git show 3106ccb`) |
-| one **unique id** of one flush window — **integer** key | counted work ≈ **1.00 allocations/id**, flat from 1k to 100k unique ids. The id is stored as an `u64` in an integer set (`Key::Int`, order-preserving map, `intset`), 16 estimated bytes pending per id | nightly run [48069821717](https://github.com/kirmorozov/lazyview/actions/runs/48069821717), `SCALE_CORE key=int` lines (the table below); [`src/dedup/key.rs:35-48`](../src/dedup/key.rs), [`src/intset.rs`](../src/intset.rs) |
-| one **unique id** — **tuple** key | counted work ≈ **4.00 allocations/id** (2 feed + 2 flush), flat from 1k to 10k; the `flush` column steps to **3.80/id at 100k** — 1.89× its 1k value, under the nightly's 2× warning line but the column to watch: **not proven `O(1)` yet, cause under investigation (task hot-p5b)**. 72 estimated bytes pending per id | same run, `SCALE_CORE key=tuple` lines; [`src/dedup/key.rs:38-39`](../src/dedup/key.rs) |
-| one extra **target** a view is written to | counted work per id grows **linearly in the target count**: feed 2.00 → 20.01 → 200.13 allocations/id at 1 → 10 → 100 targets of the same table, i.e. **constant per (id, target)**. Each core target has its own buffer and lane; each write is that target's own chunk op | same run, `SCALE_CORE ... views=10 / views=100` lines; [`src/dedup/mod.rs:163-175`](../src/dedup/mod.rs) |
-| one extra **live view** | per item: one `O(1)` counter read per live version in the key-count check ([`src/engine/state.rs:473-480`](../src/engine/state.rs)) and one `O(1)` byte sum in `over_bound`; per flush: one prepared refresh and one executor run's worth of chunk ops per version, paced by that view's own dirty set, not the fleet's ([`src/engine/refresh.rs:1339-1364`](../src/engine/refresh.rs), [`src/supervisor.rs:895`](../src/supervisor.rs)) | code above; `feed` counted work per id is unchanged between 1 and 100 targets apart from the per-(id, target) term |
-| one **flush** (a window's drain) | the window's ids leave the core in chunks (`LAZYVIEW_QUERY_CHUNK`-bounded): one read op per chunk of units on the source pool, one write op per chunk and target on its pool ([`src/supervisor.rs:895-935`](../src/supervisor.rs)). The diff of a big chunk — old + new rows ≥ 4096 (`OFFLOAD_ROWS`) or ≥ 65 536 values (`OFFLOAD_DATUMS`) — runs off the async threads in `spawn_blocking`, gated by the `LAZYVIEW_CPU_WORKERS` semaphore ([`src/supervisor.rs:104-107,1762-1768`](../src/supervisor.rs)). At 100k ids the window drains in ten jobs per target (`flush_jobs=10` at `n=100000`, run 48069821717) | counted `flush` column, same run; offload constants in `src/supervisor.rs` |
-| **whole-view refresh** of a streamable view | the two unit cursors stream the units and the chunks are applied as they arrive: "its memory is a chunk's and not the view's" — started once per whole refresh, never per event, one chunk of keys allocated at a time; a restart re-runs the sweep, which is idempotent. A round applies at most 32 chunks / 250 ms, so the binlog reader is never starved | [`src/mv.rs:1390-1415`](../src/mv.rs) (`UnitStream`), [`src/engine/sweep.rs:57-63`](../src/engine/sweep.rs) (`CHUNKS_PER_ROUND`, `ROUND_BUDGET`) |
-| **whole read** of a view no cursor can walk (a window function, a top-N, a plan without a unit, a non-incremental plan — or a view on a PostgreSQL target, whose unit cursor ships with the sweep's PG leg) | keeps a whole read: `read_source(chunk: None)` reads the view at once, so its peak is the view's own size. A global aggregate is exempt: one row. This peak is **not bounded yet** — see [what is not bounded](#what-is-not-bounded-yet) | [`src/mv.rs:1182-1207`](../src/mv.rs) (`streamable`), [`src/engine/sweep.rs:34-40`](../src/engine/sweep.rs), [`src/mv.rs:1095-1112`](../src/mv.rs) |
-| **build / rebuild** (the shadow-table fill) | one streaming, non-locking `SELECT` from the source, written out in chunks: the engine holds a chunk, not the table ([`src/mv.rs:926-978`](../src/mv.rs), `fill`). Full-mode views ride this path on the `LAZYVIEW_FULL_REFRESH_MS` cadence | code above |
-| **declared-index reconcile** | never on the event path: four triggers — a declaration change, a rebuild/swap, every start, and a periodic `RECHECK` every **8 s** — and every round trip runs off the binlog loop on a task of its own; a target reads the catalog once per turn for all views queued for it | [`src/engine/indexes.rs:16-26`](../src/engine/indexes.rs), [`src/engine/reconcile.rs:1-22`](../src/engine/reconcile.rs) |
-| **catch-up** after a build (the buffered set applied to the shadow before the swap) | the supervisor's chunked run on a task of its own with connections of its own: "the task holds one chunk at a time"; work is linear in the buffered changes at the per-id costs above; the loop keeps beating, so `/livez` needs nothing from it. How long a healthy stall of any kind may last (the retry-bound arithmetic, ≈ 393 s by the shipped defaults) is in [operations](operations.md#health-endpoints) | [`src/engine/catchup.rs:1-15`](../src/engine/catchup.rs) |
-| **lagging target** (keys kept while it is behind) | its keys are kept to its share of the lag hold and `LAZYVIEW_LAG_HOLD_MAX_MS`; past that the keys are shed and the target is owed the whole view, which a **streamed** catch-up build fills — that build's buffer is bounded (a quarter of the build hold) and dropped when it passes its budget, so a starved target never pauses the shared reader | [`src/exec.rs:102-113`](../src/exec.rs), [`src/engine/stream.rs:894-902`](../src/engine/stream.rs), [`src/mem.rs`](../src/mem.rs) (`lag_build_hold_bytes`) |
-| a prepared **XA transaction**, per rows event | everything the unresolved transactions keep is held to **one shared `xa` pot** (PR #588, [the hold below](#memory-what-is-bounded-and-by-what)): the rows of tables **no** view reads *and* the rows of tables a view **does** read. An event of such a transaction asks the gate **once**, on the arm its routing takes, and on the path that fits pays **one relaxed load of the pot plus one `fetch_add`**; at a full pot the same ask additionally looks at **one** prepared transaction — the oldest that still keeps rows — and compares its age with [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), never at every unresolved one, whatever the pot holds (the age order is maintained where its entries come and go, not recomputed per ask). Giving somebody up costs the pass over *that* transaction's rows, and that is the shed's cost, not the event's | [`src/engine/stream.rs:1523-1561`](../src/engine/stream.rs) (the unrouted arm), [`src/engine/stream.rs:1670-1693`](../src/engine/stream.rs) (the routed one), [`src/engine/stream.rs:2100-2138`](../src/engine/stream.rs) (`xa_holds_more`, `xa_keep_rows`), [`src/engine/mod.rs:689-823`](../src/engine/mod.rs) (`XaPending` and its age order), [`src/accumulate.rs:1886-1893`](../src/accumulate.rs) (`KeptBytes::add`); the counted proof: `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds` ([`src/engine/stream.rs:3378`](../src/engine/stream.rs)) |
+| one binlog **item** of the read loop | route lookup plus the flush/bound check: `flush_due_within` asks `Core::over_bound`, which is a sum of per-buffer counters maintained as ids come and go — `O(1)` per core target, no walk of the pending ids, since PR #607 (`3106ccb`). Row decoding runs once per event, and only when something needs the rows — a view reads the table, or a prepared XA is keeping it | [`flush_due_within`](../src/engine/flush.rs), [`Core::over_bound`](../src/dedup/mod.rs), [`Buffer::bytes`](../src/dedup/buffer.rs); test `over_bound_walks_no_id` ([`src/dedup/mod.rs`](../src/dedup/mod.rs)); the commit's own measurement: `over_bound` at 50k pending tuple ids 61 µs → 7 ns, median of 3 (`git show 3106ccb`) |
+| one **unique id** of one flush window — **integer** key | counted work ≈ **1.00 allocations/id**, flat from 1k to 100k unique ids. The id is stored as an `u64` in an integer set (`Key::Int`, order-preserving map, `intset`), 16 estimated bytes pending per id | nightly run [48069821717](https://github.com/kirmorozov/lazyview/actions/runs/48069821717), `SCALE_CORE key=int` lines (the table below); [`Key::Int`](../src/dedup/key.rs), [`src/intset.rs`](../src/intset.rs) |
+| one **unique id** — **tuple** key | counted work ≈ **4.00 allocations/id** (2 feed + 2 flush), flat from 1k to 10k; the `flush` column steps to **3.80/id at 100k** — 1.89× its 1k value, under the nightly's 2× warning line but the column to watch: **not proven `O(1)` yet, cause under investigation (task hot-p5b)**. 72 estimated bytes pending per id | same run, `SCALE_CORE key=tuple` lines; [`Key::Tuple`](../src/dedup/key.rs) |
+| one extra **target** a view is written to | counted work per id grows **linearly in the target count**: feed 2.00 → 20.01 → 200.13 allocations/id at 1 → 10 → 100 targets of the same table, i.e. **constant per (id, target)**. Each core target has its own buffer and lane; each write is that target's own chunk op | same run, `SCALE_CORE ... views=10 / views=100` lines; [`Target`](../src/dedup/mod.rs) |
+| one extra **live view** | per item: one `O(1)` counter read per live version in the key-count check ([`key_count`](../src/engine/state.rs)) and one `O(1)` byte sum in `over_bound`; per flush: one prepared refresh and one executor run's worth of chunk ops per version, paced by that view's own dirty set, not the fleet's ([`prepare_refresh`](../src/engine/refresh.rs), [`chunk_size`](../src/supervisor.rs)) | code above; `feed` counted work per id is unchanged between 1 and 100 targets apart from the per-(id, target) term |
+| one **flush** (a window's drain) | the window's ids leave the core in chunks (`LAZYVIEW_QUERY_CHUNK`-bounded): one read op per chunk of units on the source pool, one write op per chunk and target on its pool ([`chunk_size`](../src/supervisor.rs)). The diff of a big chunk — old + new rows ≥ 4096 (`OFFLOAD_ROWS`) or ≥ 65 536 values (`OFFLOAD_DATUMS`) — runs off the async threads in `spawn_blocking`, gated by the `LAZYVIEW_CPU_WORKERS` semaphore ([`OFFLOAD_ROWS`, `OFFLOAD_DATUMS`](../src/supervisor.rs)). At 100k ids the window drains in ten jobs per target (`flush_jobs=10` at `n=100000`, run 48069821717) | counted `flush` column, same run; offload constants in `src/supervisor.rs` |
+| **whole-view refresh** of a streamable view | the two unit cursors stream the units and the chunks are applied as they arrive: "its memory is a chunk's and not the view's" — started once per whole refresh, never per event, one chunk of keys allocated at a time; a restart re-runs the sweep, which is idempotent. A round applies at most 32 chunks / 250 ms, so the binlog reader is never starved | [`UnitStream`](../src/mv.rs), [`CHUNKS_PER_ROUND`, `ROUND_BUDGET`](../src/engine/sweep.rs) |
+| **whole read** of a view no cursor can walk (a window function, a top-N, a plan without a unit, a non-incremental plan — or a view on a PostgreSQL target, whose unit cursor ships with the sweep's PG leg) | keeps a whole read: `read_source(chunk: None)` reads the view at once, so its peak is the view's own size. A global aggregate is exempt: one row. This peak is **not bounded yet** — see [what is not bounded](#what-is-not-bounded-yet) | [`streamable`](../src/mv.rs), [`src/engine/sweep.rs`](../src/engine/sweep.rs) (module docs), [`read_source`](../src/mv.rs) |
+| **build / rebuild** (the shadow-table fill) | one streaming, non-locking `SELECT` from the source, written out in chunks: the engine holds a chunk, not the table ([`fill`](../src/mv.rs)). Full-mode views ride this path on the `LAZYVIEW_FULL_REFRESH_MS` cadence | code above |
+| **declared-index reconcile** | never on the event path: four triggers — a declaration change, a rebuild/swap, every start, and a periodic `RECHECK` every **8 s** — and every round trip runs off the binlog loop on a task of its own; a target reads the catalog once per turn for all views queued for it | [`RECHECK`](../src/engine/indexes.rs), [`src/engine/reconcile.rs`](../src/engine/reconcile.rs) (module docs) |
+| **catch-up** after a build (the buffered set applied to the shadow before the swap) | the supervisor's chunked run on a task of its own with connections of its own: "the task holds one chunk at a time"; work is linear in the buffered changes at the per-id costs above; the loop keeps beating, so `/livez` needs nothing from it. How long a healthy stall of any kind may last (the retry-bound arithmetic, ≈ 393 s by the shipped defaults) is in [operations](operations.md#health-endpoints) | [`src/engine/catchup.rs`](../src/engine/catchup.rs) (module docs) |
+| **lagging target** (keys kept while it is behind) | its keys are kept to its share of the lag hold and `LAZYVIEW_LAG_HOLD_MAX_MS`; past that the keys are shed and the target is owed the whole view, which a **streamed** catch-up build fills — that build's buffer is bounded (a quarter of the build hold) and dropped when it passes its budget, so a starved target never pauses the shared reader | [`LagPolicy`](../src/exec.rs), [`exec::Dedup::lag_overflow`](../src/exec.rs), [`src/mem.rs`](../src/mem.rs) (`lag_build_hold_bytes`) |
+| a prepared **XA transaction**, per rows event | everything the unresolved transactions keep is held to **one shared `xa` pot** (PR #588, [the hold below](#memory-what-is-bounded-and-by-what)): the rows of tables **no** view reads *and* the rows of tables a view **does** read. An event of such a transaction asks the gate **once**, on the arm its routing takes, and on the path that fits pays **one relaxed load of the pot plus one `fetch_add`**; at a full pot the same ask additionally looks at **one** prepared transaction — the oldest that still keeps rows — and compares its age with [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), never at every unresolved one, whatever the pot holds (the age order is maintained where its entries come and go, not recomputed per ask). Giving somebody up costs the pass over *that* transaction's rows, and that is the shed's cost, not the event's | [`on_item`](../src/engine/stream.rs) (the unrouted arm), [`on_item`](../src/engine/stream.rs) (the routed one), [`xa_holds_more`, `xa_keep_rows`](../src/engine/stream.rs), [`XaPending`](../src/engine/mod.rs) (and its age order), [`KeptBytes::add`](../src/accumulate.rs); the counted proof: `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds` ([`src/engine/stream.rs`](../src/engine/stream.rs)) |
 
 ## Measured scaling: the nightly scale check
 
@@ -96,7 +96,7 @@ Reading it:
 One total decides every byte budget, resolved once at startup
 ([`src/mem.rs`](../src/mem.rs)): `LAZYVIEW_MEMORY_BUDGET_BYTES` when set, else the
 cgroup v2 limit (`memory.max`), else the v1 limit, else the historical fallback of
-**1152 MiB** (`FALLBACK_TOTAL_BYTES`, `src/mem.rs:102`). From the total, a reserve
+**1152 MiB** (`FALLBACK_TOTAL_BYTES` in [`src/mem.rs`](../src/mem.rs)). From the total, a reserve
 `R = clamp(total / 8, 32 MiB, 128 MiB)` is kept for everything the budgets do not
 police (pools, in-flight rows, the stats task, allocator slack), and `U = total − R`
 is what the budgets are cut from. The startup log names the total, where it came
@@ -105,31 +105,31 @@ from and the budgets it gave. The setting and its syntax:
 
 Two facts of the rule matter when you size the total: every budget has a floor of **1 MiB**,
 so a limit too small for the split still starts — with buffers a fraction of what the rule
-would give ([`src/mem.rs:87,240-241`](../src/mem.rs)); and to survive an outage during which
+would give (`MIN_BYTES` in [`src/mem.rs`](../src/mem.rs)); and to survive an outage during which
 the changes of one view touch `E` distinct ids, the lag hold wants
 `U / 4 ≥ E × 96 B` (`16 B` per id for integer keys) times the `1.5` margin the engine's byte
-estimate carries for wide images ([`src/mem.rs:18-25`](../src/mem.rs)). Missing that second
+estimate carries for wide images ([`src/mem.rs`](../src/mem.rs) module docs). Missing that second
 one is not an outage: the behind target's keys are shed and it is owed the whole view, which
 the streamed catch-up build fills ([metrics](operations.md#metrics)).
 
 On Kubernetes and Docker this means **the container's memory limit *is* the engine's
 budget** — they cannot disagree. The chart ships `requests.memory: 128Mi` and
-`limits.memory: 512Mi` ([`deploy/helm/lazyview/values.yaml`](../deploy/helm/lazyview/values.yaml),
-lines 203–211); raise `limits.memory` before a large first build or a workload with
+`limits.memory: 512Mi` (the service container's `resources` block in
+[`deploy/helm/lazyview/values.yaml`](../deploy/helm/lazyview/values.yaml)); raise `limits.memory` before a large first build or a workload with
 wide rows, since the limit is what every bound below derives from.
 
 | buffer | bound | where it acts |
 |---|---|---|
-| binlog read-ahead queue (read while a flush runs) | 100 000 events (`DRAIN_MAX_EVENTS`, a constant) **and** `U / 32` bytes (32 MiB at the fallback); the stream waits past it (`binlog_backpressure`) | [`src/engine/stream.rs:255-268`](../src/engine/stream.rs) |
-| dedup core buffers (pending ids + running chunks + hop cache) | `U / 4` (256 MiB at the fallback): `Core::over_bound` forces a flush past it | [`src/dedup/mod.rs:85-86,1156-1158`](../src/dedup/mod.rs), [`src/engine/flush.rs:453-459`](../src/engine/flush.rs) |
-| changes buffered while a **build** runs (the build hold) | `U / 4`; past it the reader pauses until a build is applied (`binlog reading paused until a build is applied`) — the engine's only remaining reader hold | [`src/engine/stream.rs`](../src/engine/stream.rs) (`hold_for_builds`, [lines 894-909](../src/engine/stream.rs)) |
-| the rows the **unresolved XA transactions** keep — of tables no view reads *and* of tables a view reads (the **XA hold**) | **one pot of `U / 4` (256 MiB at the fallback) for both kinds**, the process's `xa` kind ([`crate::metrics::xa_held_gauge`](../src/metrics.rs)): nothing at all is kept past it, so an unresolved prepared transaction cannot grow it. Past it, the prepared transaction that has waited longest ([`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), default 60 000 ms) gives its kept rows up — the binlog reader never waits for one — and each of its tables a view reads is answered with **one whole-view refresh**, never a rebuild. `/metrics`: `lazyview_bytes_held{kind="xa"}`, `lazyview_budget_decisions_total{kind="xa"}`, `lazyview_xa_rows_dropped_total`, `lazyview_xa_txn_shed_total` ([metrics](operations.md#metrics)) | [`src/engine/stream.rs:2100-2138`](../src/engine/stream.rs) (the keep gate), [`src/engine/stream.rs:2140-2188`](../src/engine/stream.rs) (the aged shed), [`src/engine/mod.rs:689-823`](../src/engine/mod.rs) (`XaPending`), [`src/engine/fence.rs:477-539`](../src/engine/fence.rs) (the refresh at the commit) |
-| keys kept for **behind targets** (the lag hold) | `U / 4` in total, with a per-target share (`Config::mem::lag_target_bytes`) and the `LAZYVIEW_LAG_HOLD_MAX_MS` deadline; at the deadline the target is shed and reported (`lazyview_lag_keys_dropped`) — it never holds the reader ([`src/engine/stream.rs:898-902`](../src/engine/stream.rs)) | [`src/exec.rs:102-113`](../src/exec.rs), [`src/mem.rs`](../src/mem.rs) |
-| a behind target's whole-view **catch-up build** buffer | a quarter of the build hold (`lag_build_hold_bytes`), all such builds together; dropped past it rather than pausing the reader | [`src/mem.rs`](../src/mem.rs) (module docs), [`src/engine/stream.rs:894-906`](../src/engine/stream.rs) |
+| binlog read-ahead queue (read while a flush runs) | 100 000 events (`DRAIN_MAX_EVENTS`, a constant) **and** `U / 32` bytes (32 MiB at the fallback); the stream waits past it (`binlog_backpressure`) | [`DRAIN_MAX_EVENTS`](../src/engine/stream.rs) |
+| dedup core buffers (pending ids + running chunks + hop cache) | `U / 4` (256 MiB at the fallback): `Core::over_bound` forces a flush past it | [`Core::over_bound`](../src/dedup/mod.rs), [`flush_due_within`](../src/engine/flush.rs) |
+| changes buffered while a **build** runs (the build hold) | `U / 4`; past it the reader pauses until a build is applied (`binlog reading paused until a build is applied`) — the engine's only remaining reader hold | [`src/engine/stream.rs`](../src/engine/stream.rs) (`hold_for_builds`) |
+| the rows the **unresolved XA transactions** keep — of tables no view reads *and* of tables a view reads (the **XA hold**) | **one pot of `U / 4` (256 MiB at the fallback) for both kinds**, the process's `xa` kind ([`crate::metrics::xa_held_gauge`](../src/metrics.rs)): nothing at all is kept past it, so an unresolved prepared transaction cannot grow it. Past it, the prepared transaction that has waited longest ([`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), default 60 000 ms) gives its kept rows up — the binlog reader never waits for one — and each of its tables a view reads is answered with **one whole-view refresh**, never a rebuild. `/metrics`: `lazyview_bytes_held{kind="xa"}`, `lazyview_budget_decisions_total{kind="xa"}`, `lazyview_xa_rows_dropped_total`, `lazyview_xa_txn_shed_total` ([metrics](operations.md#metrics)) | [`xa_keep_rows`](../src/engine/stream.rs) (the keep gate), [`shed_aged_xa_rows`](../src/engine/stream.rs) (the aged shed), [`XaPending`](../src/engine/mod.rs), [`xa_committed`](../src/engine/fence.rs) (the refresh at the commit) |
+| keys kept for **behind targets** (the lag hold) | `U / 4` in total, with a per-target share (`Config::mem::lag_target_bytes`) and the `LAZYVIEW_LAG_HOLD_MAX_MS` deadline; at the deadline the target is shed and reported (`lazyview_lag_keys_dropped`) — it never holds the reader ([`exec::Dedup::lag_overflow`](../src/exec.rs)) | [`LagPolicy`](../src/exec.rs), [`src/mem.rs`](../src/mem.rs) |
+| a behind target's whole-view **catch-up build** buffer | a quarter of the build hold (`lag_build_hold_bytes`), all such builds together; dropped past it rather than pausing the reader | [`src/mem.rs`](../src/mem.rs) (`lag_build_hold_bytes`) |
 | the in-memory **cascade caches** (child rows kept for mapped FK cascades) | **one pot of `U / 8` for the whole process** (PR #592): every view and live version draws from the same counter, so the number of views cannot multiply it; first-come, nothing is evicted, so it sits at `U / 8` plus one row's overshoot; a refused keep costs a bounded name read or the whole-view refresh, never a rebuild | [`src/mem.rs`](../src/mem.rs) (module docs, "What that sum actually commits"), [`src/accumulate.rs`](../src/accumulate.rs) (`cache_child`); metrics: [`operations.md#metrics`](operations.md#metrics) |
-| rows **in flight** (read but not yet written to every target) | `LAZYVIEW_MAX_INFLIGHT_ROWS` (200 000): a chunk read starts only under it, so in-flight rows stay ≤ budget + one chunk's rows per read admitted just under it (`Budget::admit` waits while `used ≥ max`; a read charges the budget when it lands) | [`src/supervisor.rs:622-665,1496`](../src/supervisor.rs) |
-| keys buffered for the next flush | forced early at `LAZYVIEW_BATCH_MAX_KEYS` (50 000); a target keeps its pending buffer plus at most one generation in flight (`running: Option<Running>`) | [`src/engine/flush.rs:432-438`](../src/engine/flush.rs), [`src/dedup/mod.rs:178`](../src/dedup/mod.rs), [`src/dedup/buffer.rs:289-298`](../src/dedup/buffer.rs) |
-| a whole-view **unit cursor** sweep | one chunk of `LAZYVIEW_QUERY_CHUNK` keys allocated at a time; 32 chunks / 250 ms per round | [`src/mv.rs:1390-1415`](../src/mv.rs), [`src/engine/sweep.rs:57-63`](../src/engine/sweep.rs) |
+| rows **in flight** (read but not yet written to every target) | `LAZYVIEW_MAX_INFLIGHT_ROWS` (200 000): a chunk read starts only under it, so in-flight rows stay ≤ budget + one chunk's rows per read admitted just under it (`Budget::admit` waits while `used ≥ max`; a read charges the budget when it lands) | [`Budget::admit`](../src/supervisor.rs) |
+| keys buffered for the next flush | forced early at `LAZYVIEW_BATCH_MAX_KEYS` (50 000); a target keeps its pending buffer plus at most one generation in flight (`running: Option<Running>`) | [`flush_due_within`](../src/engine/flush.rs), [`Running`](../src/dedup/mod.rs), [`Buffer`](../src/dedup/buffer.rs) |
+| a whole-view **unit cursor** sweep | one chunk of `LAZYVIEW_QUERY_CHUNK` keys allocated at a time; 32 chunks / 250 ms per round | [`UnitStream`](../src/mv.rs), [`CHUNKS_PER_ROUND`, `ROUND_BUDGET`](../src/engine/sweep.rs) |
 | write statements | `LAZYVIEW_WRITE_BATCH_ROWS` rows and `LAZYVIEW_WRITE_BATCH_BYTES` bytes (at most half the server's `max_allowed_packet`, 60 000 placeholders) | [configuration](configuration.md#concurrent-refreshes) |
 | per-view **statistics** aggregation | the aggregator may fall at most 64 flushes behind; a further batch is dropped and counted (`lazyview_stats_batches_dropped_total`) instead of growing the queue | [`operations.md#per-view-update-statistics`](operations.md#per-view-update-statistics) |
 | connections on the servers | source: 4 dedicated + `LAZYVIEW_MAX_SOURCE_CONCURRENCY` + `LAZYVIEW_MAX_TARGET_CONCURRENCY` (source write pool) + `LAZYVIEW_BUILD_CONCURRENCY` × (1 + targets on the source); each other target: 1 + `LAZYVIEW_MAX_TARGET_CONCURRENCY` + `LAZYVIEW_BUILD_CONCURRENCY`; pooled connections close after 30 s idle | [configuration](configuration.md#concurrent-refreshes), [`src/supervisor.rs`](../src/supervisor.rs) (`INACTIVE_TTL`) |
@@ -141,16 +141,15 @@ Named openly, with the open work that closes each:
 * **The whole read of a view no cursor can walk** — a window-function or top-N view,
   a plan with no unit, a non-incremental plan, or a unit cursor owed to a PostgreSQL
   target — reads the view at once, so its peak is `O(view size)`
-  ([`src/engine/sweep.rs:34-40`](../src/engine/sweep.rs),
-  [`src/mv.rs:1182-1207`](../src/mv.rs)). PR
+  ([`src/engine/sweep.rs`](../src/engine/sweep.rs) module docs,
+  [`streamable`](../src/mv.rs)). PR
   [#588](https://github.com/kirmorozov/lazyview/pull/588) landed the refusal gate that
   defuses that peak rather than removing it: each such read asks the `xa` pot for its
   share before it starts, so the many-small case is bounded and the refused views keep
   their debt and ask again after a backoff; when the pot has no share left, exactly one
   read goes through alone and uncharged — the progress guarantee that a view bigger than
   the pot can still pay what it owes
-  ([`admit_whole_read`](../src/engine/sweep.rs),
-  [`src/engine/sweep.rs:406-463`](../src/engine/sweep.rs)). The chunked form of the read
+  ([`admit_whole_read`](../src/engine/sweep.rs)). The chunked form of the read
   itself is open task `02-mem-chunk-whole-read`.
 
 Everything else above the line is bounded by a setting or a constant named with its
@@ -162,7 +161,7 @@ limit sized for the workload is the whole of the operator's job here.
 A throughput rate on this page is a rate a **scheduled nightly of `main`** published,
 with the run id of that night — the way the scale table above cites its run. The
 machinery for it is PR #676 (2026-12-10): the advisory `throughput` job of the nightly
-workflow ([`.github/workflows/nightly.yml:119-289`](../.github/workflows/nightly.yml))
+workflow (the [`throughput`](../.github/workflows/nightly.yml) job)
 runs [`tests/bench_throughput.rs`](../tests/bench_throughput.rs) in **release**, per view
 shape on three legs, and
 [`scripts/throughput-check.sh`](../scripts/throughput-check.sh) turns that run's lines
@@ -175,16 +174,16 @@ the scale table above names run 48069821717 — so check the nightly's runs for 
 `nightly throughput (advisory, <leg>)` before quoting a rate: if such a run exists while this page
 still says "no rate", this page is behind, and the fix is to copy that run's table with its run id,
 never to invent a number. The schedule is 02:17 UTC
-([`.github/workflows/nightly.yml:32-33`](../.github/workflows/nightly.yml)). The pre-#676 picture —
+(the `schedule` trigger of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)). The pre-#676 picture —
 the 2–4 % CPU / tens-of-µs-per-change figures of
 [design-supervisor.md](design-supervisor.md) §1 (*Evidence*) — came from local scripts
 that are not in the repository and predates the current engine: design evidence, not an
 expectation to plan against.
 
 **The three legs** the nightly measures
-([`.github/workflows/nightly.yml:151-175`](../.github/workflows/nightly.yml)), one job per leg, each
+(the leg matrix of the [`throughput`](../.github/workflows/nightly.yml) job), one job per leg, each
 building the release binary and the suite from the same commit
-([`.github/workflows/nightly.yml:237-241`](../.github/workflows/nightly.yml)):
+(the "build the release binary and the throughput suite" step of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)):
 
 | leg | flavor (image) | where the views live | the test | what it answers |
 |---|---|---|---|---|
@@ -196,69 +195,77 @@ Per shape the run is: build every view to `ready`, write a fixed row budget with
 seeded writers of [`tests/common/benchwork.rs`](../tests/common/benchwork.rs), wait for
 the engine's applied position to reach the source position, and take the window between
 them; that repeats `LAZYVIEW_TEST_BENCH_REPS` times (the nightly sets 3,
-[`.github/workflows/nightly.yml:190-192`](../.github/workflows/nightly.yml)) and **the median of the
+in the "measure ... (3 rounds per shape)" step of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) and **the median of the
 rounds, with its min..max, is the published number**. Every rate is a delta of the
 engine's own `/metrics` counters over that window, CPU and RSS are sampled from `/proc`
 by the harness, and after every window each view is compared with its oracle by the
 server — so a published rate is a rate the views were still exactly right at
-([`tests/bench_throughput.rs:1-33`](../tests/bench_throughput.rs)).
+([`tests/bench_throughput.rs`](../tests/bench_throughput.rs) module docs).
 
-**What each column of that table is** (the columns `scripts/throughput-check.sh:346`
-prints, read off the suite's `TABLE` lines, `tests/bench_throughput.rs:625-659`):
+**What each column of that table is** (the columns
+[`report()`](../scripts/throughput-check.sh) prints, read off the suite's `TABLE` lines
+([`print_table`](../tests/bench_throughput.rs))):
 
 | column | what it measures |
 |---|---|
-| shape | one of the five shapes of [`tests/common/benchwork.rs:44-130`](../tests/common/benchwork.rs): `simple`, `join`, `aggregate`, `cascade`, `setop` (`setop` is a full-mode view, so its rate is the whole-refresh cadence's, not the incremental path's) |
-| rounds | the measured windows the median is taken over; the nightly promises 3 and the reporter refuses a run that measured fewer (`--rounds`, `.github/workflows/nightly.yml:270`) |
+| shape | one of the five shapes of [`shapes`](../tests/common/benchwork.rs): `simple`, `join`, `aggregate`, `cascade`, `setop` (`setop` is a full-mode view, so its rate is the whole-refresh cadence's, not the incremental path's) |
+| rounds | the measured windows the median is taken over; the nightly promises 3 and the reporter refuses a run that measured fewer (`--rounds`, the "measure ... (3 rounds per shape)" step of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) |
 | events/s | binlog events applied per second — the engine's own counter over the window; the primary rate |
 | rows/s | materialized rows written per second over the same window |
 | spread | `(max − min) / median` of the rounds, in percent, for `events/s` and `rows/s`; over 25 % the reporter calls the night noisy (a `::warning::`) and the median stands |
 | flushes/s, rows/flush | flush windows per second and their mean size: the pace that produced the rate |
 | cpu cores, RSS med MiB, RSS peak MiB | what the engine's process cost during the windows, sampled by the harness from `/proc` so the engine pays nothing for it |
-| rebuilds, cascades | `full_rebuilds` and cascade rows summed over the shape's windows: for an incremental shape a rebuild is a defect, not a cost (the owner's rule, `tests/bench_throughput.rs:15-18`) |
+| rebuilds, cascades | `full_rebuilds` and cascade rows summed over the shape's windows: for an incremental shape a rebuild is a defect, not a cost (the owner's rule, [`tests/bench_throughput.rs`](../tests/bench_throughput.rs) module docs) |
 
 **The job is advisory in every sense**, which is why its numbers are a report and never a
 budget: `continue-on-error: true`, `needs: []`, no scope output and no check
 name in `scripts/ci-cells.sh --jobs`
-([`.github/workflows/nightly.yml:131-146`](../.github/workflows/nightly.yml)), and no pull request can
+(the [`throughput`](../.github/workflows/nightly.yml) job header), and no pull request can
 reach it at all, because the workflow's own `on:` is the schedule and a manual run
-([`.github/workflows/nightly.yml:31-43`](../.github/workflows/nightly.yml)). `scripts/throughput-check.sh`
+(the `on:` block of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)). `scripts/throughput-check.sh`
 holds **no rate threshold**, so a slower number is never red
-([`scripts/throughput-check.sh:25-28`](../scripts/throughput-check.sh)); what it refuses with an
+([`scripts/throughput-check.sh`](../scripts/throughput-check.sh) header comment); what it refuses with an
 `::error::` is a run that cannot be trusted — a shape missing from the table, no libtest
 verdict, a skipped leg, a round count no window line backs, a rate of zero, a `TABLE`
 line of another flavor or leg than the job names
-([`scripts/throughput-check.sh:28-40`](../scripts/throughput-check.sh)) — and a noisy runner
+(the `::error::` reasons in [`report()`](../scripts/throughput-check.sh)) — and a noisy runner
 earns a `::warning::` (round spread or PSI `some avg10` over 25 %,
 `--spread-warn` / `--psi-warn`). Every summary records the runner, its image, cores,
 loadavg, PSI and the build sha the numbers came from
-([`scripts/throughput-check.sh:140-157`](../scripts/throughput-check.sh)), and the job prints the
+([`runner_context`](../scripts/throughput-check.sh)), and the job prints the
 servers' exact versions before measuring
-([`.github/workflows/nightly.yml:228-236`](../.github/workflows/nightly.yml)), because a rate without its
+(the "prove the servers are up before any measurement" and "server versions" steps of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)), because a rate without its
 machine and its server build is an anecdote. The report script's own contract is tested
-by `--self-test` in `lint` ([`.github/workflows/ci.yml:1443-1452`](../.github/workflows/ci.yml)),
+by `--self-test` in `lint` (the `throughput-check.sh self-test` step of [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)),
 and rule 11 of the path map pins the job to the script, the legs, the release build and
-the rounds it promises ([`scripts/ci-cells.sh:1179-1255`](../scripts/ci-cells.sh)).
+the rounds it promises ([rule 11 of `ci-cells.sh`](../scripts/ci-cells.sh)).
 
-The pull-request tier of the same suite is unchanged and stays a correctness gate: the
-integration cells run `tests/bench_throughput.rs` for real (its `c` shard,
-[`scripts/ci-cells.sh:418-430`](../scripts/ci-cells.sh)) and the shapes must converge —
-a quiet nightly cannot hide a broken throughput suite, and a red nightly blocks nothing.
+The pull-request tier of the same suite stays a correctness gate, and it runs both families: the
+integration cells run the source table of `tests/bench_throughput.rs` for real (its `c` shard —
+the `c` row of the `SHARDS` table in [`scripts/ci-cells.sh`](../scripts/ci-cells.sh)), and
+`integration-pg` runs the PostgreSQL-target leg (`bench_throughput_pg_target`) in its
+`throughput (postgres target)` step, where the target is required (`LAZYVIEW_TEST_REQUIRE_PG=1`
+with `LAZYVIEW_TEST_STRICT=bench_`), the test is required by name, the step pins the `PG-LEG`
+count and the emitted JSON must hold windows of `leg: "pg"`. The shapes must converge — a quiet
+nightly cannot hide a broken throughput suite, a red nightly blocks nothing, and a leg that
+reaches no server fails instead of noting that it measured nothing.
 
 **Cite a rate the way the scale table cites its run**: the nightly's run id, the leg, the
 flavor with the image version the run printed, the shape, the round count, and the runner
 context the summary printed with it. Only a **scheduled** run of `main` qualifies: a
 `workflow_dispatch` run proves a branch, on whatever runner took it, sometimes for a
 commit that never merged
-([`.github/workflows/nightly.yml:201-208`](../.github/workflows/nightly.yml) is why the cargo cache is
+(the `save-if: github.ref == 'refs/heads/main'` on the [`throughput`](../.github/workflows/nightly.yml) job's cache step is why the cargo cache is
 written by `main` alone), and a rate from a development host — least of all a debug one,
 which measures the harness and not the engine — is yours, not the project's.
 
 The rest of the machinery, for measuring rather than publishing:
 
 * `tests/bench_throughput.rs` has the two legs by name (`bench_throughput_shapes`,
-  `bench_throughput_pg_target`, [`tests/bench_throughput.rs:68-80`](../tests/bench_throughput.rs)); the
-  PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a note without it.
+  `bench_throughput_pg_target`, [`tests/bench_throughput.rs`](../tests/bench_throughput.rs)); the
+  PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a visible `SKIP` without it
+  (`tests/common/pg.rs` `servers_or_skip`) — a failure, not a quiet pass, wherever the leg has its
+  subject.
 * `examples/throughput.rs` is the single-scenario tool: rate, freshness (p50/p95
   probe lag), catch-up capacity and RSS, with `--report` for a machine-readable
   line. It publishes nothing.

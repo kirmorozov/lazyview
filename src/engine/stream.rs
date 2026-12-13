@@ -10,6 +10,7 @@ use crate::datum::{Datum, Key, RowImage};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
+use crate::engine::liveness::Liveness;
 use crate::engine::plan::columns_changed;
 use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
@@ -552,8 +553,10 @@ impl Engine {
     ) -> Result<()> {
         let mut build_rx = self.build_rx.take().expect("stream runs once");
         let mut pos = start;
-        // Not even the server's heartbeats for this long: the connection is dead (half-open).
-        let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
+        // Not a byte from the server for this long, not even a heartbeat: the connection is dead
+        // (half-open). Bytes, not items (#669): one event can take longer than this to arrive.
+        let silence = super::stream_silence(self.cfg.heartbeat);
+        let mut live = Liveness::new();
         // The place the reader is stuck on, and how many rounds in a row it has stopped there
         // (A-02): the position is what makes "log it once" and "grow the backoff" the same state.
         // It is the round's resume boundary, never the reader's read position — see the round-end
@@ -622,19 +625,22 @@ impl Engine {
                 held_back = Some("an XA commit arrived without its prepared transaction");
                 gtid = None;
             }
-            // A fourth condition, MariaDB's own ([`crate::source::maria::dump_state_covers`]): the
-            // server can only *locate* a dump on a state that names every `domain-server` pair it
-            // has written, so a set that never saw such a pair — a writer with its own
+            // A fourth condition, one flavor's own ([`crate::source::maria::dump_state_covers`]):
+            // that server can only *locate* a dump on a state that names every `domain-server` pair
+            // it has written, so a set that never saw such a pair — a writer with its own
             // `gtid_domain_id`, a restored or multi-source history — cannot anchor a dump at all,
             // whatever its intervals look like. Asking anyway is not a
             // slower path but a dead connect (`Could not find GTID state requested by slave in any
             // binlog files`), which the run reports as a lost position; the file/pos dump asks for
-            // nothing the server has to recognize, so that is the resume that stands. (Cost note:
+            // nothing the server has to recognize, so that is the resume that stands. Which flavor
+            // has that rule, and what it says about this state, is the flavor's answer
+            // ([`Flavor::dump_anchor_needs_state`], [`Flavor::dump_anchor_gap`], S4f): the engine
+            // asks the two questions and holds no product test of its own. (Cost note:
             // the same one status read per connect attempt as the purged check above, on the
-            // connect path only.)
-            if gtid.is_some() && self.flavor == Flavor::MariaDb {
+            // connect path only, and only for the flavor whose answer needs it.)
+            if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
                 let unnamed = match self.on_stream(async |c| binlog::gtid_state(c).await).await {
-                    Ok(st) => source::maria::dump_state_unnamed(
+                    Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
                     ),
@@ -743,7 +749,7 @@ impl Engine {
                 ..Default::default()
             };
             self.refresh_source_clock().await;
-            let mut last_event = Instant::now();
+            live.proved();
             let mut delivered = false;
             // Why this round ends, once it breaks (A-02); `None` is a round that ended because the
             // process is shutting down or the source told the reader to start over.
@@ -794,6 +800,7 @@ impl Engine {
                         wake.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
                             .into(),
                     );
+                    let silent_at = live.deadline(silence);
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => {
@@ -802,21 +809,34 @@ impl Engine {
                             }
                         }
                         Some(done) = build_rx.recv() => self.on_build_done(done),
-                        item = reader.next() => {
-                            last_event = Instant::now();
+                        item = live.read(reader.next()) => {
+                            live.proved();
                             read = Some(item);
                         }
                         // Polled last: fires only while the stream has nothing to deliver.
                         _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
-                        _ = tokio::time::sleep_until((last_event + silence).into()) => {
-                            // The gauge goes to 0 BEFORE the line (#437): this line is the witness
-                            // the chaos scenario waits on, and `/metrics` must already agree with it
-                            // when the line can be read — see [`Metrics::set_and_report`].
-                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
-                                warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
-                            });
-                            end = Some(StreamEnd::Silence);
-                            break;
+                        _ = tokio::time::sleep_until(silent_at.into()) => {
+                            if live.receiving() {
+                                // #669: no whole item for a bound, but the socket received bytes:
+                                // one event larger than the link carries in that time is still
+                                // arriving (the server sends no heartbeat in the middle of an
+                                // event). Re-armed from now; once per bound, never per event.
+                                info!(
+                                    "no complete binlog event for {silence:?}, but the binlog \
+                                     socket is still receiving: one large event is arriving \
+                                     over a slow link; reading on"
+                                );
+                            } else {
+                                // The gauge goes to 0 BEFORE the line (#437): this line is the
+                                // witness the chaos scenario waits on, and `/metrics` must already
+                                // agree with it when the line can be read — see
+                                // [`Metrics::set_and_report`].
+                                Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                    warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
+                                });
+                                end = Some(StreamEnd::Silence);
+                                break;
+                            }
                         }
                     }
                 }
@@ -914,7 +934,7 @@ impl Engine {
                     self.defs_dirty || self.flush_due_within(CATCH_UP_BATCH)
                 };
                 if !self.in_txn && flush {
-                    self.flush_draining(&mut reader, &mut drained, &mut last_event)
+                    self.flush_draining(&mut reader, &mut drained, &mut live)
                         .await?;
                     // Once per flush, never per event: the builds a view will be served from, over
                     // their budget, hold the reader until one is applied — a lagging target's
@@ -934,7 +954,7 @@ impl Engine {
                             .hold_for_builds(
                                 &mut reader,
                                 &mut drained,
-                                &mut last_event,
+                                &mut live,
                                 &mut build_rx,
                                 shutdown,
                             )
@@ -1243,9 +1263,11 @@ impl Engine {
     /// The engine's answer to a PostgreSQL item while the family's values are unreadable (PR S2g;
     /// lv-super's ruling of 2026-12-10, option (b)).
     ///
-    /// The arm is real — the reader, the items and their live proof on pg17/18/19 exist — but the
-    /// values inside a pgoutput row are `TupleData`, and reading them is PR S2h's (`from_pg_text`
-    /// and `RowImage`'s PostgreSQL arm). Until that lands there is nothing honest to do with a
+    /// The arm is real — the reader, the items and their live proof on pg17/18/19 exist — and PR
+    /// S2h landed the reading of a record's cells (`Datum::from_pg_text`, `RowImage`'s PostgreSQL
+    /// arm, [`crate::pgsrc::stream::PgReader::decoded_row`]). What is still missing is the feed that
+    /// carries such an image into the de-duplication core: `feed_rows` is the MySQL family's shape,
+    /// and the PostgreSQL one is PR S2j's. Until that lands there is nothing honest to do with a
     /// change: applying nothing while the saved cursor moves produces a view that reports itself
     /// fresh and is wrong, and skipping the row produces one that stays wrong. So every item that
     /// would change a view answers one message, naming what is missing and the reason nobody can
@@ -1268,10 +1290,11 @@ impl Engine {
     /// as the refusal it would otherwise be: an item that reaches the classifier has not been
     /// answered by anything, and the honest answer to that is the message, never a quiet drop.
     fn on_postgres_item(item: PgItem) -> Result<()> {
-        const MISSING: &str = "PostgreSQL row values need PR S2h's from_pg_text (pgoutput's \
-                               TupleData decode and RowImage's PostgreSQL arm), so no PostgreSQL \
-                               change can be applied to a view; unreachable in production until PR \
-                               S5d-2 lifts the config's postgres:// source refusal";
+        const MISSING: &str = "a PostgreSQL row's cells are decoded by PR S2h's from_pg_text and \
+                               RowImage's PostgreSQL arm, and nothing hands such an image to the \
+                               feeds until PR S2j's feed, so no PostgreSQL change can be applied to \
+                               a view; unreachable in production until PR S5d-2 lifts the config's \
+                               postgres:// source refusal";
         let what = match item {
             PgItem::Heartbeat | PgItem::Other => return Ok(()),
             PgItem::Row { rel_id, op, .. } => format!("the {op:?} of relation {rel_id}"),
@@ -3898,7 +3921,7 @@ pub(super) mod tests {
     /// unreachable today. A wrong-view alternative (apply nothing, move the cursor) is what the
     /// message exists to make impossible to implement by accident.
     #[test]
-    fn the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal() {
+    fn the_postgresql_arm_refuses_a_change_naming_s2j_and_the_config_refusal() {
         use crate::pgsrc::stream::PgOp;
         for (what, item) in [
             (
@@ -3935,7 +3958,14 @@ pub(super) mod tests {
         ] {
             let e = Engine::on_postgres_item(item).expect_err(&format!("{what} is refused"));
             let m = e.to_string();
-            for want in ["S2h", "from_pg_text", "RowImage", "S5d-2", "postgres://"] {
+            for want in [
+                "S2h",
+                "S2j",
+                "from_pg_text",
+                "RowImage",
+                "S5d-2",
+                "postgres://",
+            ] {
                 assert!(
                     m.contains(want),
                     "{what}: the refusal does not name {want}: {m}"

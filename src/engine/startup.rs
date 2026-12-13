@@ -802,7 +802,6 @@ impl Engine {
                 pos: 0,
             },
             last_persist: Instant::now(),
-            last_set_write: None,
             last_cheap_write: None,
             set_pending: false,
             set_held_logged: false,
@@ -1214,19 +1213,20 @@ impl Engine {
     /// them) and never skips one.
     ///
     /// `None` keeps the cursor as it was. That happens when the set cannot anchor a dump on this
-    /// server, which the adoption rules leave open only on MariaDB (a `domain-server` pair the set
-    /// never saw, the stream's fourth condition), or when no dump could be opened. The stream then
+    /// server, which the adoption rules leave open only for the flavor whose server *locates* a dump
+    /// in its own written state ([`crate::source::Flavor::dump_anchor_needs_state`]: a
+    /// `domain-server` pair the set never saw, the stream's fourth condition), or when no dump could
+    /// be opened. The stream then
     /// meets the same refusal and answers it as before.
     ///
     /// Cost: one dump connection, opened and closed once per adopted start, on the start path.
     pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Option<Position> {
         let set = start.gtid()?.to_string();
-        if self.flavor == source::Flavor::MariaDb {
+        if self.flavor.dump_anchor_needs_state() {
             let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
-                Ok(st) => source::maria::dump_state_unnamed(
-                    st.binlog_state.as_deref().unwrap_or(""),
-                    &set,
-                ),
+                Ok(st) => self
+                    .flavor
+                    .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), &set),
                 Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
             };
             if unnamed.is_some() {
