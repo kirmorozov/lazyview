@@ -13,6 +13,7 @@
 //! | `failover_crash_resume_gtid_anchor` | one server | SIGKILL mid-load, restart on the same server: the views are exact (nothing lost, nothing doubled), the saved position advanced past the backlog, and the cursor text round-trips `file:pos[g=…]` through `_lazyview_status` (101 scenario 3, §7.4) |
 //! | `failover_adopted_cursor_moves_into_this_servers_coordinates` | one server | #576 without the pair: a cursor another server wrote (its file beyond this server's, its set covered here) is adopted by GTID, and from then on the applied position `/metrics` publishes and the status row are this server's coordinates; a SIGKILL right after the adoption resumes; writes after it converge exact. GTIDs off: the set-less cursor is refused and the row left alone |
 //! | `failover_async_promote_and_resume` | `failover-async` pair (§3.1/§3.2), one run per writer flavor | promote-and-resume on a promoted async replica (the RDS Multi-AZ analogue): the new `@@server_uuid` and its own binlog series are adopted by GTID with zero rebuilds, and the resumed engine publishes and saves the promoted node's own coordinates (#576); an older restore of that node stops cleanly naming the missing ranges (§7.2); a source whose binlogs moved past the saved resume point stops with the §7.3 pre-check; the rebuild knob is the only rebuild path; and the pair is put back at the end (re-paired to the writer's executed state, applier running, canary-proven), because the older-restore leg is what takes the reader out of it |
+//! | `failover_endpoint_switch_mid_run` | `failover-async` pair behind one endpoint name the test moves | #684: the server behind the same name changes under a running engine (a VIP or DNS failover, no restart): the run ends by itself before it asks the new server anything (exit 3, one WARN naming both servers, nothing written there), and the restart through the same name adopts the cursor by the set, in the new server's coordinates, exact at convergence; the failback to the old writer the same way. MariaDB stops after the run ends (the resume there is #568's) |
 //! | `failover_galera_member_switch` | `galera114` (§3.3) | node 1 streams, node 1 is shut down for good, the engine resumes on node 2 (`wsrep_gtid_mode` continuity): by GTID, no rebuild, views exact, writes flow on node 2 |
 //! | `failover_pxc_member_switch` | `pxc84` (§3.4) | the same member switch on Percona XtraDB Cluster 8.4 with the MySQL GTID text |
 //! | `failover_gr_primary_change` | `gr84` (§3.5) | primary change in Group Replication single-primary: members stamp with the group uuid, so the change is a non-event for the cursor — resume on the new primary, no rebuild |
@@ -40,6 +41,7 @@
 mod common;
 
 use anyhow::{ensure, Context, Result};
+use common::endpoint;
 use common::engineproc::EngineProc;
 use common::recovery;
 use common::*;
@@ -1633,6 +1635,190 @@ fn failover_async_promote_and_resume() {
         // servers does (CI's read-endpoint step is the one that already pays for it), so the leg
         // that cut the pair puts it back and proves it. See [`repair_pair`].
         repair_pair(&ctx, &ctx.server().base_dsn, &b_base, kind.maria).await?;
+        Ok(())
+    });
+}
+
+/// The identity a node reports (`@@server_uuid`, MariaDB's `server_id:domain`): the value the
+/// engine's own server check compares.
+async fn identity_of(db: &Db) -> Result<String> {
+    let mut c = db.conn().await?;
+    let id = recovery::server_identity(&mut c).await?;
+    c.disconnect().await.ok();
+    Ok(id)
+}
+
+/// The engine stops by itself at a server change behind its endpoint (#684): exit code 3, one
+/// WARN that names both servers, and no `fatal:` line (a failover is an event, not an error).
+async fn expect_server_change(
+    e: &mut EngineProc,
+    found: &str,
+    expected: &str,
+    who: &str,
+) -> Result<()> {
+    let st = e
+        .wait_exit(T_FATAL)
+        .with_context(|| format!("{who}: the engine did not stop at the server change"))?;
+    let tail = e.log_tail(400);
+    ensure!(
+        st.code() == Some(3),
+        "{who}: the engine exited {st}, not with the server change's exit code 3; log tail:\n{}",
+        e.log_tail(40)
+    );
+    let said = format!(
+        "the source endpoint now reaches server {found}, but the stream's positions belong to \
+         server {expected}"
+    );
+    let named = tail
+        .lines()
+        .filter(|l| l.contains(&said))
+        .collect::<Vec<_>>();
+    ensure!(
+        named.len() == 1 && named[0].contains("WARN"),
+        "{who}: the stop is not one WARN naming {found} and {expected} ({} lines); log tail:\n{}",
+        named.len(),
+        e.log_tail(40)
+    );
+    ensure!(
+        !tail.contains("fatal:"),
+        "{who}: the server change was reported as a fatal error; log tail:\n{}",
+        e.log_tail(40)
+    );
+    Ok(())
+}
+
+/// #684: the server behind the SAME endpoint changes under a running engine, with no restart in
+/// between — a VIP or DNS failover (the RDS Multi-AZ shape), here the async pair behind one name
+/// the test moves ([`endpoint::Endpoint`], a loopback relay inside the test process). Every
+/// engine connection, the binlog dump, the query and the metadata sessions and the view writes,
+/// goes through the name; the harness itself reads each node directly.
+///
+/// The writer's binlog is rotated before the switch, so its coordinates run ahead of the promoted
+/// node's: the shape in which a position of one server passes a caught-up check on the other
+/// (#576), and in which the writer's files do not exist on the promoted node at all. Before the
+/// fix the reconnect landed on the promoted node with the writer's positions: a dump by file and
+/// position asked it for a file it does not have (ERROR 1236, the views marked unusable), and a
+/// dump by the set streamed on with the writer's file and position as its applied position.
+///
+/// 1. The run streams from A through the name, every view live and exact.
+/// 2. B is promoted and the name moved to it, every open connection cut. The run ends by itself
+///    before it asked B for anything: exit code 3, one WARN naming both servers. B's status row
+///    is not rewritten with A's position, and no view is marked unusable there.
+/// 3. The restart a supervisor makes, through the same name: the cursor is adopted by the GTID set
+///    (#576's start path), with no rebuild, in B's own coordinates (no false caught-up); writes on
+///    B converge exact.
+/// 4. The failback: the name moves back to A, which never saw B's writes. The run on B ends the
+///    same way, and the restart on A resumes from A's own row, the pair A's views and data make,
+///    exact at convergence.
+///
+/// MariaDB stops after step 2: every start on the promoted node writes there before it adopts
+/// (the leadership epoch), and that pair of its own holds the GTID anchor back — #568 (open), whose
+/// CI step is gated for the same reason. The server change itself is this test's subject on both
+/// flavors.
+#[test]
+fn failover_endpoint_switch_mid_run() {
+    scenario("failover_endpoint_switch_mid_run", |ctx| async move {
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        if kind.wsrep || kind.gr {
+            wrong_topology(&ctx, "the async writer/reader pair (failover-async)");
+            return Ok(());
+        }
+        let role = if kind.maria {
+            "mariadb114b"
+        } else {
+            "mysql84b"
+        };
+        let Some(b_dsn) = role_dsn(role) else {
+            wrong_topology(&ctx, &format!("LAZYVIEW_TEST_FAILOVER_DSNS lacks {role}"));
+            return Ok(());
+        };
+        let (db, views) = neutral_db(&ctx, "fail_vip", ctx.sub_seed("vip")).await?;
+        let db_b = role_db(role, &b_dsn, &db.name);
+        let (a_at, b_at) = (
+            endpoint::host_port(&ctx.server().base_dsn)?,
+            endpoint::host_port(&b_dsn)?,
+        );
+        let ep = endpoint::Endpoint::bind(&a_at)?;
+        let via = ep.dsn(&db.dsn)?;
+        let env = engine_env(&[("LAZYVIEW_DSN", via.as_str())]);
+        let id_a = identity_of(&db).await?;
+        let id_b = identity_of(&db_b).await?;
+        ensure!(
+            id_a != id_b,
+            "the pair's nodes report one identity ({id_a}): nothing could tell them apart"
+        );
+
+        // ---- 1. the run on A, through the name ------------------------------------------
+        let mut e1 = EngineProc::start(&ctx, &db, &env).await?;
+        recovery::recover(&mut e1, &db, T_CATCH).await?;
+        insert_rows(&db, 60_000, 40).await?;
+        recovery::recover(&mut e1, &db, T_CATCH).await?;
+        assert_live_before_switch(&e1, &db, &views, "the name's first server").await?;
+        {
+            let mut c = db.conn().await?;
+            for _ in 0..3 {
+                exec(&mut c, "FLUSH BINARY LOGS").await?;
+            }
+            c.disconnect().await.ok();
+        }
+
+        // ---- 2. B promoted, the name moved: the run ends before it asks B anything -------
+        promote(
+            &ctx.server().base_dsn,
+            &dsn_with_db(&b_dsn, "lvtest"),
+            kind.maria,
+        )
+        .await?;
+        let cut = ep.switch(&b_at);
+        ensure!(
+            cut > 0,
+            "the switch cut no connection: the engine was not using the name"
+        );
+        expect_server_change(&mut e1, &id_b, &id_a, "the run on A").await?;
+        // B's row is still the one A's run left there (it replicated): never re-attributed to B
+        // next to a position of A's, and no view marked unusable.
+        let (row_id, row_cur) = status_row(&db_b).await?;
+        ensure!(
+            row_id == id_a,
+            "B's status row names {row_id:?} next to {row_cur:?}: the run that met B wrote there"
+        );
+        let owed = recovery::owed_first_builds(&db_b, &recovery::specs(&views)).await?;
+        ensure!(
+            owed.is_empty(),
+            "views not live on B after the run that met it ended: {owed:?}; state rows [{}]",
+            state_rows_dump(&db_b).await?
+        );
+        if kind.maria {
+            ctx.log(
+                "MariaDB: the server change ended the run cleanly; the resume on the promoted \
+                 node is #568's (open): the start's own write there holds the GTID anchor back",
+            );
+            return Ok(());
+        }
+
+        // ---- 3. the restart, through the same name: adopted by the set, B's coordinates ---
+        let who = "the restart behind the moved name";
+        let mut e2 = EngineProc::start(&ctx, &db_b, &env).await?;
+        recovery::recover(&mut e2, &db_b, T_CATCH).await?;
+        assert_resumed_by_gtid(&e2, who)?;
+        assert_no_rebuild(who, &e2, &owed).await?;
+        assert_in_own_coordinates(&e2, &db_b, who).await?;
+        insert_rows(&db_b, 61_000, 40).await?;
+        recovery::recover(&mut e2, &db_b, T_CATCH).await?;
+        recovery::assert_views_exact(&db_b, &views).await?;
+        assert_in_own_coordinates(&e2, &db_b, "at convergence on B").await?;
+
+        // ---- 4. the failback to A, which never saw B's writes -----------------------------
+        let cut = ep.switch(&a_at);
+        ensure!(cut > 0, "the failback cut no connection");
+        expect_server_change(&mut e2, &id_a, &id_b, "the run on B").await?;
+        let mut e3 = EngineProc::start(&ctx, &db, &env).await?;
+        recovery::recover(&mut e3, &db, T_CATCH).await?;
+        insert_rows(&db, 62_000, 40).await?;
+        recovery::recover(&mut e3, &db, T_CATCH).await?;
+        recovery::assert_views_exact(&db, &views).await?;
+        assert_in_own_coordinates(&e3, &db, "after the failback").await?;
+        e3.stop()?;
         Ok(())
     });
 }

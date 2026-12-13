@@ -551,6 +551,8 @@ src/lib.rs                               base lts
 # steps are gated off with `if: false` while their issues block them (#568 galera, #569 pxc,
 # #570 gr; the mysql84 promote leg runs again since the #576 fix) -- blocked legs, recorded as
 # such in ci.yml, not passing ones; one line each re-arms them when the issues land.
+# failover_endpoint_ (#684) is a fifth cluster leg of the same kind: it moves one endpoint name from
+# the async pair's writer to its promoted reader under a running engine, so it needs the pair too.
 #
 # read_endpoint (PR G2) is `cluster` alone, not `cells cluster` like the two rows above it: every
 # case of that binary -- the anti-vacuity one included, which asserts that a reader the run was *not*
@@ -732,6 +734,7 @@ lib                 pgsrc::preflight::tests::                         base pgsrc
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
+failover_source     failover_endpoint_                    cluster
 failover_source     failover_galera_                    cluster
 failover_source     failover_pxc_                    cluster
 failover_source     failover_gr_                    cluster
