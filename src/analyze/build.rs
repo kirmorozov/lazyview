@@ -772,7 +772,10 @@ pub(crate) fn plan_block_for(
                     .resolve(x)
                     .is_some_and(|(a, c)| aliases[a].1.columns[c].data_type == "json")
             };
-            if let Some(u) = unit_refs.iter().find(|u| json_valued(u, &json_col, for_family)) {
+            if let Some(u) = unit_refs
+                .iter()
+                .find(|u| json_valued(u, &json_col, for_family))
+            {
                 return Ok(full(&format!(
                     "JSON value `{}` in a composite group key: MySQL compares JSON by representation in multi-row IN lists",
                     u.to_string().replace('`', "")

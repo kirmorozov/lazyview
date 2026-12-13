@@ -625,7 +625,9 @@ pub(crate) fn col_refs(e: &Expr, scope: &Scope) -> Vec<ColRef> {
 pub(crate) fn json_computed(e: &Expr, for_family: crate::dialect::Family) -> bool {
     match e {
         Expr::Nested(x) => json_computed(x, for_family),
-        Expr::Function(f) => crate::dialect::json_producing(for_family).contains(&function_name(f).as_str()),
+        Expr::Function(f) => {
+            crate::dialect::json_producing(for_family).contains(&function_name(f).as_str())
+        }
         Expr::Cast { data_type, .. }
         | Expr::Convert {
             data_type: Some(data_type),
@@ -675,7 +677,9 @@ pub(crate) fn json_valued(
             else_result,
             ..
         } => {
-            conditions.iter().any(|w| json_valued(&w.result, json_col, for_family))
+            conditions
+                .iter()
+                .any(|w| json_valued(&w.result, json_col, for_family))
                 || else_result
                     .as_deref()
                     .is_some_and(|x| json_valued(x, json_col, for_family))
