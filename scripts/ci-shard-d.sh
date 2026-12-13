@@ -224,6 +224,25 @@ fi
 #                                            no source to open a second walsender on and
 #                                            nothing to compare a persisted position
 #                                            against (S2g, #57)
+#   pgsrc_ddl_check_finds_a_changed_defini..-> runs for real: integration-pgsrc, the step
+#   tion_and_a_lost_one_on_a_live_server         "catalog re-check (pg17 + pg18 + pg19,
+#                                            blocking)": that binary, this one by name, the
+#                                            same gate; a cell has no PostgreSQL SOURCE to
+#                                            hold a slot open through an ALTER TABLE and a
+#                                            DROP TABLE and answer right from its real
+#                                            pg_attribute (the flush's statement COUNT is
+#                                            proved by a statement-log seam in the lib
+#                                            tests, never by counting commits in a
+#                                            statistics view — S3d, #57)
+#   pgsrc_items_a_truncate_arrives_only_..  -> runs for real: integration-pgsrc, the step
+#   _from_a_publication_that_publishes_it          "the publication decides a TRUNCATE (pg17
+#                                            + pg18 + pg19, blocking)": that binary, --exact
+#                                            on this test, the same gate; a cell has no
+#                                            PostgreSQL SOURCE to publish a table from, so
+#                                            it would only print a SKIP (#668's follow-up:
+#                                            the publication's publish list, not the caps
+#                                            flag, decides whether the Truncate message
+#                                            arrives, and the pre-flight refuses the silence)
 #   pgsrc_fence_committed_transactions_are..-> runs for real: integration-pgsrc, the step
 #   _exact_and_a_held_open_one_is_not_yet        "the xid fence (pg17 + pg18 + pg19,
 #   pgsrc_fence_a_session_that_cannot_be_ask..   blocking)": that binary, --exact on these
@@ -243,6 +262,13 @@ fi
 #                                            on these seven, the same gate; a cell has no
 #                                            PostgreSQL SOURCE to run a plan read against,
 #                                            so each would only print a SKIP (S3b, #57)
+#   pgsrc_decoded_row_reads_every_type_fam..-> runs for real: integration-pgsrc, the step
+#   ily_the_server_prints                        "row decode, one column per type family
+#                                            (pg17 + pg18 + pg19, blocking)": that binary, --exact on
+#                                            this test, the same gate; a cell has no PostgreSQL source
+#                                            to print the text this leg decodes — pgoutput sends
+#                                            every value through the type's output function, so the
+#                                            ground truth is the server's own rendering (S2h, #57)
 #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
 #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
 # (the list above is now scripts/ci-cells.sh --skips, printed here for the log: both

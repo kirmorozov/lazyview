@@ -73,12 +73,42 @@ pub fn plan(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
-    match analyze(def, default_schema, tables, &Options::default())? {
+    match analyze_for(def, default_schema, tables, &Options::default(), family())? {
         Outcome::Plan(p) => Ok(p),
         Outcome::NeedsInternal(_) | Outcome::Branches(_) => {
             unreachable!("internal views and branch plans are not enabled")
         }
     }
+}
+
+/// Plans a definition for one family's server. The public entry points above ask for [`family`],
+/// which is the MySQL family until the S5d-2 lift gives a definition its own; this is how the
+/// PostgreSQL answers of [`crate::dialect::Scoping`] are proven (PR S4d) before any live PostgreSQL
+/// plan exists — the same shape S4c used for the vocabularies, whose lib tests call
+/// `crate::dialect::nondeterministic(Family::Postgres)` directly.
+//  Dead outside `cfg(test)` until the S5d-2 lift hands a definition its own family: that row (the
+//  one replacing `PLAN_FAMILY` in [`family`]) is what makes this a caller-facing entry point, exactly
+//  as it makes `scoping(Family::Postgres)` live. The lib tests of `crate::analyzer::tests::group_scope`
+//  are the callers today.
+#[allow(dead_code)]
+pub(crate) fn plan_for(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    for_family: crate::dialect::Family,
+) -> Result<ViewPlan> {
+    match analyze_for(def, default_schema, tables, &Options::default(), for_family)? {
+        Outcome::Plan(p) => Ok(p),
+        Outcome::NeedsInternal(_) | Outcome::Branches(_) => {
+            unreachable!("internal views and branch plans are not enabled")
+        }
+    }
+}
+
+/// The family the analyzer answers for: the plan family of [`crate::analyze`], read at one seam so
+/// the S5d-2 lift changes this line and nothing else.
+fn family() -> crate::dialect::Family {
+    crate::analyze::PLAN_FAMILY
 }
 
 /// Most base-table references one join block of the inlined (flat) form may have (each UNION
@@ -97,7 +127,19 @@ pub fn analyze(
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     opts: &Options,
 ) -> Result<Outcome> {
-    let out = analyze_block(def, default_schema, tables, opts)?;
+    analyze_for(def, default_schema, tables, opts, family())
+}
+
+/// [`analyze`] for one family's server: the scoping questions of build and normalization
+/// ([`crate::dialect::Scoping`]) are asked of `for_family`, and every block keeps it.
+pub(crate) fn analyze_for(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    opts: &Options,
+    for_family: crate::dialect::Family,
+) -> Result<Outcome> {
+    let out = analyze_block(def, default_schema, tables, opts, for_family)?;
     if let Outcome::Plan(p) = &out {
         if !matches!(p.mode, Mode::Full(_)) {
             let n = p.select_sql(&[], None).len();
@@ -117,6 +159,7 @@ fn analyze_block(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     opts: &Options,
+    for_family: crate::dialect::Family,
 ) -> Result<Outcome> {
     if opts.internal && def.name.starts_with("_lv_int_") {
         // The block planner reserves `_lv_` names for lazyview: plan under a stand-in name.
@@ -126,13 +169,15 @@ fn analyze_block(
             internal: false,
             ..opts.clone()
         };
-        return Ok(match analyze(&d, default_schema, tables, &inner)? {
-            Outcome::Plan(mut p) => {
-                p.name = def.name.clone();
-                Outcome::Plan(p)
-            }
-            other => other,
-        });
+        return Ok(
+            match analyze_for(&d, default_schema, tables, &inner, for_family)? {
+                Outcome::Plan(mut p) => {
+                    p.name = def.name.clone();
+                    Outcome::Plan(p)
+                }
+                other => other,
+            },
+        );
     }
     let plan_as_written = || analyze::plan_block(def, default_schema, tables).map(Outcome::Plan);
     let full = |why: &str| lower::full_plan(def, default_schema, tables, why).map(Outcome::Plan);
@@ -179,6 +224,7 @@ fn analyze_block(
         schema: default_schema,
         tables,
         text: &text,
+        family: for_family,
         next_semi: Cell::new(0),
         depth: Cell::new(0),
     };

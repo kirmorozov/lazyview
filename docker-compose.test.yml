@@ -10,11 +10,12 @@
 #                                                 # plus the chaos proxy (profile `chaos`)
 #   scripts/test-servers.sh dsns                  # LAZYVIEW_TEST_DSNS for the servers that are up
 #   scripts/test-servers.sh compose down          # stop; `compose clean` also drops the data
-#   pg16 (PostgreSQL 16, the *source matrix* baseline; also the *target* server of the postgres-
-#   target jobs, read from LAZYVIEW_TEST_PG_DSNS): docker compose -f docker-compose.test.yml up -d --wait pg16
-#   pg14/pg15/pg17/pg18/pg19 (the other majors, pg14 AWS-only, pg19 the newest GA major; all six
-#   blocking) — all six on one CI runner per job:
-#   up -d --wait pg14 pg15 pg16 pg17 pg18 pg19
+#   pg17 (PostgreSQL 17, the *target* floor's oldest major and the baseline; also the *source*
+#   matrix's baseline, read from LAZYVIEW_TEST_PG_DSNS):
+#   docker compose -f docker-compose.test.yml up -d --wait pg17
+#   pg18/pg19 (the other majors of the target grid, pg19 the newest GA major; all three blocking) —
+#   all three on one CI runner per job:
+#   up -d --wait pg17 pg18 pg19
 #
 # or plain compose:
 #
@@ -49,7 +50,8 @@
 #   blocking, latest GA:       mysql2610 mariadb130 mariadb131   (Percona has no Innovation line: 9.7 LTS is its latest)
 #   blocking, AWS-only:        mysql80 mariadb106     (community EOL, still run by RDS / Aurora)
 #   advisory, pre-release:     mariadb132-pre   (profile `prerelease`)
-#   PostgreSQL (source+target): pg14 (AWS-only) pg15 pg16 pg17 pg18 pg19, all blocking
+#   PostgreSQL (source+target): pg17 pg18 pg19, all blocking (the owner's target floor of 2026-12-06
+#   cut pg14/15/16: "we dont need to support <17 target")
 # PostgreSQL images are pinned by digest like the pre-release image above (tag + @sha256), per the
 # database-matrix rule; lv-devops keeps the pins. These flavors are NOT in scripts/test-servers.sh's
 # MATRIX_FLAVORS (its `dsns` and the default `compose up` list stay MySQL-only): the harness reads
@@ -99,17 +101,19 @@ x-mariadb-common: &mariadb-common
         memory: 2g
   restart: "no"
 
-# PostgreSQL, as a SOURCE and as a TARGET (issues #57/#56). The version matrix (owner's maximum-
-# coverage rule, lead decisions 2026-11-13 and 2026-11-16; 19.0 GA 2026-11): pg14 (AWS-only:
-# community EOL 2026-11-12, still run by Amazon RDS — the mysql80/mariadb106 precedent), pg15, pg16
-# (the supported baseline), pg17, pg18 and pg19 (the latest GA) are all BLOCKING. postgres:19 went
-# GA (19.0 on Docker Hub), which is what moved the old advisory pg19rc2 leg into the blocking set.
+# PostgreSQL, as a SOURCE and as a TARGET (issues #57/#56). The version matrix is pg17, pg18 and
+# pg19 (the latest GA), all BLOCKING: the owner's maximum-coverage rule (lead decisions 2026-11-13
+# and 2026-11-16) put every then-supported major in the grid, and the owner's floor of 2026-12-06
+# ("we dont need to support <17 target") cut pg14, pg15 and pg16 out of it — the engine refuses a
+# target below 17 at connect (`MIN_TARGET_MAJOR`, src/target/postgres/connect.rs), so a server under
+# the floor has no code path left and nothing here boots one. postgres:19 went GA (19.0 on Docker
+# Hub), which is what moved the old advisory pg19rc2 leg into the blocking set.
 # Majors share everything but image tag (each pinned by digest), host port and data volume; the CI
 # `integration-pg` job uses them as targets (a MySQL-family source, LAZYVIEW_TEST_PG_DSNS) and
 # `integration-pgsrc` runs the source gate on the majors it needs. `wal_level=logical` is what the
 # logical-replication reader needs (the pgoutput decoder + the gated slot smoke); it is harmless for
 # the target use too. Start one:
-# docker compose -f docker-compose.test.yml up -d --wait pg16.
+# docker compose -f docker-compose.test.yml up -d --wait pg17.
 x-pg-common: &pg-common
   command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
   environment:
@@ -314,31 +318,10 @@ services:
   # stream from these same services (logical WAL). Not in scripts/test-servers.sh's matrix: the
   # harness reads them from LAZYVIEW_TEST_PG_DSNS, never from LAZYVIEW_TEST_DSNS. Every image is
   # pinned by digest (tag + @sha256), as the preview images above; lv-devops keeps the pins.
-  # One template (x-pg-common), six majors differing only by image tag, host port and volume. The
-  # CI jobs (`integration-pg`, `integration-pgsrc`) start them on one runner.
-  # Ports: 35431..35434 + pg14 35436 + pg19 35437 (pg16 keeps its historic 35432).
-  pg14:
-    <<: *pg-common
-    image: postgres:14.25@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
-    # AWS-only tier (mysql80/mariadb106 precedent): community EOL 2026-11-12, still run by Amazon RDS.
-    ports: ["127.0.0.1:35436:5432"]
-    volumes:
-      - pg14:/var/lib/postgresql/data
-
-  pg15:
-    <<: *pg-common
-    image: postgres:15.20@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
-    ports: ["127.0.0.1:35431:5432"]
-    volumes:
-      - pg15:/var/lib/postgresql/data
-
-  pg16:
-    <<: *pg-common
-    image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
-    ports: ["127.0.0.1:35432:5432"]
-    volumes:
-      - pg16:/var/lib/postgresql/data
-
+  # One template (x-pg-common), the three majors of the floor (17, 18, 19) differing only by image
+  # tag, host port and volume. The CI jobs (`integration-pg`, `integration-pgsrc`) start them on one
+  # runner. Ports: 35433 pg17, 35434 pg18, 35437 pg19 (the ports the deleted pg14/15/16 rows used,
+  # 35431/35432/35436, stay free: nothing in CI or the harness dials them any more).
   pg17:
     <<: *pg-common
     image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
@@ -366,58 +349,39 @@ services:
     volumes:
       - pg19:/var/lib/postgresql
 
-  # pg16 with TLS on — the PostgreSQL target's `LAZYVIEW_TLS=verify-full` leg (issue #521).
-  # A self-signed certificate naming only `localhost` (SAN=DNS:localhost, no IP SAN) is generated by
-  # scripts/pg-tls-cert.sh into tmp/ci-pg-tls and mounted read-only; the key is chowned to the postgres
-  # uid (999) so the server can read it. That one script backs both the CI `integration-pg` cert step and
-  # any local full-tier run (bring the certs up with it before `docker compose up pg16-tls`), so local and
-  # CI produce the same material. Because it is self-signed,
-  # the client trusts the certificate itself (LAZYVIEW_TEST_PG_TLS_CA points at a copy of it), and
-  # because it names only `localhost`: connecting as `localhost` verifies the chain AND the host name
-  # (the #521 fix — verify-full used to be rejected by tokio-postgres before TLS), while connecting
-  # as `127.0.0.1` (no IP SAN) is refused by the host-name check. A dedicated service, not pg16
-  # itself, so no existing PostgreSQL job ever touches TLS. The server still accepts plaintext
-  # (ssl=on, not hostssl), so nothing else about this major changes.
-  pg16-tls:
-    <<: *pg-common
-    image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
-    ports: ["127.0.0.1:35442:5432"]
-    # command overrides the template's: same logical-replication flags plus the TLS settings.
-    command:
-      - postgres
-      - -c
-      - wal_level=logical
-      - -c
-      - max_replication_slots=10
-      - -c
-      - max_wal_senders=10
-      - -c
-      - ssl=on
-      - -c
-      - ssl_cert_file=/certs/server.crt
-      - -c
-      - ssl_key_file=/certs/server.key
-    volumes:
-      - pg16-tls:/var/lib/postgresql/data
-      - ./tmp/ci-pg-tls:/certs:ro
-
-  # pg17-tls: the source's walsender TLS leg (issue #57, PR S2a-tls). NOT a matrix member — the same
-  # pinned pg17 image as above, with `ssl = on`, because no other service here speaks TLS on a major
-  # the source floor accepts, and the row's proof is a real handshake against a real server:
-  # tests/pgsrc_transport.rs::pgsrc_transport_streams_over_tls_verified streams a commit over a
-  # verified TLS session and reads the server's own `pg_stat_ssl` to confirm it, then shows the SAME
+  # The one TLS-enabled PostgreSQL service: `pg17` with `ssl = on`, used in BOTH roles.
+  #
+  # TARGET role (issue #521, and #524's TLS matrix rows): the target's `LAZYVIEW_TLS=verify-full`
+  # leg. A self-signed certificate naming only `localhost` (SAN=DNS:localhost, no IP SAN) is
+  # generated by scripts/pg-tls-cert.sh into tmp/ci-pg-tls and mounted read-only; the key is chowned
+  # to the postgres uid (999) so the server can read it. That one script backs both the CI
+  # `integration-pg` cert step and any local full-tier run (bring the certs up with it before
+  # `docker compose up pg17-tls`), so local and CI produce the same material. Because it is
+  # self-signed, the client trusts the certificate itself (LAZYVIEW_TEST_PG_TLS_CA points at a copy
+  # of it), and because it names only `localhost`: connecting as `localhost` verifies the chain AND
+  # the host name (the #521 fix — verify-full used to be rejected by tokio-postgres before TLS),
+  # while connecting as `127.0.0.1` (no IP SAN) is refused by the host-name check. A dedicated
+  # service, not pg17 itself, so no other PostgreSQL job ever touches TLS. The server still accepts
+  # plaintext (ssl=on, not hostssl), so nothing else about this major changes. This row is what the
+  # deleted `pg16-tls` used to be: the target floor of 2026-12-06 made a TLS target below 17
+  # unreachable, and the grid has one TLS service rather than one per role.
+  #
+  # SOURCE role (issue #57, row S2a-tls): the walsender TLS leg. tests/pgsrc_transport.rs::
+  # pgsrc_transport_streams_over_tls_verified streams a commit over a verified TLS session against
+  # this same server and reads the server's own `pg_stat_ssl` to confirm it, then shows the SAME
   # server is refused on a host name the certificate does not name, and by a client that trusts the
-  # webpki roots instead of the DSN's `sslrootcert`.
-  # Why not `pg16-tls`, the TLS target above? Because the source refuses pg16 outright (the floor is
-  # 17+): a TLS session on a major the source will not connect to proves nothing.
+  # webpki roots instead of the DSN's `sslrootcert`. Both roles can share one service because both
+  # majors are 17: neither the source floor nor the target's refuses it, which is exactly why a
+  # pg16 TLS row could not serve both.
+  #
   # The certificate is NOT made here. `scripts/pg-tls-cert.sh` writes tmp/ci-pg-tls — mounted
   # read-only at /certs — BEFORE the container boots (`ssl = on` reads the pair at start), and it is
-  # the single place that produces this material, the same one the pg16-tls target leg uses, so a
-  # local run and CI cannot drift. It is a throwaway CA plus a leaf naming `localhost`, which is why
-  # the test's DSN spells the host `localhost`: `verify-full` matches the SANs against the DSN host,
-  # so `127.0.0.1` is the refused case, and that asymmetry IS the assert. The keys stay on the host
-  # side of a read-only mount (0600, owned by uid 999, the container's postgres); `tmp/` is
-  # git-ignored, so no key material is ever committed.
+  # the single place that produces this material, so a local run and CI cannot drift. It is a
+  # throwaway CA plus a leaf naming `localhost`, which is why both roles' test DSNs spell the host
+  # `localhost`: `verify-full` matches the SANs against the DSN host, so `127.0.0.1` is the refused
+  # case, and that asymmetry IS the assert. The keys stay on the host side of a read-only mount
+  # (0600, owned by uid 999, the container's postgres); `tmp/` is git-ignored, so no key material is
+  # ever committed.
   pg17-tls:
     <<: *pg-common
     image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
@@ -1269,16 +1233,13 @@ volumes:
   gr84-1:
   gr84-2:
   gr84-3:
-  pg14:
-  pg15:
-  pg16:
-  pg16-tls:
   pg17:
   pg18:
   pg19:
-  # the TLS source of the S2a-tls leg (see the pg17-tls service): its data dir only — the certificate
-  # it serves comes from tmp/ci-pg-tls, mounted read-only, so a re-issue is `scripts/pg-tls-cert.sh`
-  # plus a restart and there is no certificate volume to keep in step with anything.
+  # the one TLS-enabled PostgreSQL service (see the pg17-tls service): its data dir only — the
+  # certificate it serves comes from tmp/ci-pg-tls, mounted read-only, so a re-issue is
+  # `scripts/pg-tls-cert.sh` plus a restart and there is no certificate volume to keep in step with
+  # anything.
   pg17-tls:
   # the TLS-requiring MySQL-family server of the harness TLS leg (see the mysql84-tls service): the
   # one flag at boot is what makes that leg's non-empty `Ssl_cipher` evidence about the DSN's

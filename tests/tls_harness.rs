@@ -38,7 +38,9 @@
 //!
 //! Gated like the product's TLS legs, on the same variables CI already uses
 //! (`LAZYVIEW_TEST_PG_TLS_DSN` + `LAZYVIEW_TEST_PG_TLS_CA`, from `scripts/pg-tls-cert.sh` and the
-//! `pg16-tls`/`pg17-tls` services of `docker-compose.test.yml`, plus `LAZYVIEW_TEST_MYSQL_TLS_DSN`
+//! `pg17-tls` service of `docker-compose.test.yml` — the grid's one TLS-enabled PostgreSQL server,
+//! which this file's target half and the source's walsender leg both boot from, plus
+//! `LAZYVIEW_TEST_MYSQL_TLS_DSN`
 //! for the MySQL-family half): without them the legs print a SKIP, and with
 //! `LAZYVIEW_TEST_REQUIRE_PG_TLS=1` (or `LAZYVIEW_TEST_REQUIRE_PG=1`) a missing pair fails instead.
 //!
@@ -78,7 +80,7 @@ fn tls_server_or_skip(test: &str) -> Option<(String, String)> {
         common::skip_scenario(
             test,
             "no TLS-enabled PostgreSQL target: LAZYVIEW_TEST_PG_TLS_DSN and LAZYVIEW_TEST_PG_TLS_CA \
-             name the server and the CA that signed its certificate (scripts/pg-tls-cert.sh, pg16-tls)",
+             name the server and the CA that signed its certificate (scripts/pg-tls-cert.sh, pg17-tls)",
         );
         return None;
     }

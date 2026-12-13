@@ -23,10 +23,14 @@
 //!
 //! # The cost, stated (owner's rule: no hidden cost on the per-event path)
 //!
-//! - **Per row**: nothing. The payload's [`Bytes`] is handed over unmoved (one refcount bump), the
+//! - **Per item**: nothing. The payload's [`Bytes`] is handed over unmoved (one refcount bump), the
 //!   operation and the relation OID are a tag byte and four bytes read off its front, and the
 //!   relation's catalog entry is one `HashMap` probe made by the caller. No allocation, no copy, no
 //!   tuple parse.
+//! - **Per decoded row** ([`PgReader::decoded_row`], S2h): that one probe, the walk of the tuple's
+//!   cell headers up to the highest slot the caller reads, and the values it asks for — no value
+//!   vector, no names, no refcount bump for the image layout. Stated per row, with the code it rests
+//!   on, in the PR body of `pgsrc-pgdatum`; pinned by `alloc_measure`.
 //! - **Per transaction**: one [`Open`] — the `u32` transaction id and the `u64` position its changes
 //!   end at — stored on the reader, plus the one small `String` the commit's cursor renders to
 //!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text), plus the same pair
@@ -35,6 +39,11 @@
 //!   never per row.
 //! - **Per relation description**: one catalog read, and only when the definition is not the one
 //!   already cached ([`RelationMaps::needs`]).
+//! - **Per flush** (PR S2i's two gauges, [`PgReader::observe_slot`]): two atomic loads and one
+//!   comparison, and one atomic store per network read for the position one of them reads
+//!   ([`crate::pgsrc::walsender::Worker::note_server_wal`]). No query, no allocation, no round trip:
+//!   the server's position is the one its last message carried and the flushed position is the one
+//!   this session last promised, both already in this instance's hands.
 //! - **Per `TRUNCATE`**: one pass over the record with the copy set's decoder ([`crate::pgoutput::parse`],
 //!   the one reader of that layout) and one `Vec` of the relation OIDs it names — the numbers the
 //!   engine needs to say *which* views the statement empties (PR S3e). Per statement, never per row.
@@ -45,11 +54,11 @@
 //!
 //! # What is NOT here yet
 //!
-//! - **Reading a value out of a row**: [`PgItem::Row`]'s `data` is the pgoutput record, and the
-//!   tuple → value conversion of pgoutput's text format (what
-//!   [`crate::binlog::BinlogReader::decoded_rows`] answers for the binlog) is PR S2h's, together with the
-//!   [`crate::datum::RowImage`] arm that carries a PostgreSQL image to the feeds. This layer
-//!   resolves a relation and refuses an unknown one; it never looks at cells.
+//! - **Feeding a decoded row to the engine**: [`PgReader::decoded_row`] answers what a record means
+//!   (its two images, its columns, its layout, or the reason to fence it), but the engine's
+//!   PostgreSQL arm still refuses [`PgItem::Row`] rather than feeding it: `feed_rows` is the MySQL
+//!   family's shape, and the feed that carries a `RowImage::Pg` to it is PR S2j. This layer resolves
+//!   a relation, reads cells, and never applies anything.
 //! - **Resuming from a saved position**: the reader starts where the slot says, which is right while
 //!   the engine's saved position for this family can only be the slot's own. PR S3c adds the fence
 //!   ([`Open`]'s two values are what it compares) and the re-anchor.
@@ -57,12 +66,15 @@
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
+use tracing::{info, warn};
 
-use super::relation::RelationMaps;
-use super::slot::Slot;
-use super::transport::{Event, Options, ReplicationStream};
+use super::ddl_check::{DdlCheck, Verdict};
+use super::relation::{RelationMaps, RowAnswer};
+use super::slot::{Crossing, KeepSize, Slot};
+use super::transport::{Event, Options, Pending, ReplicationStream};
 use crate::binlog::ImageRead;
 use crate::catalog::TableInfo;
+use crate::datum::{PgRowImage, RowImage};
 use crate::pgoutput;
 
 /// How long the catalog session lets a read block: it only ever reads `pg_catalog`, and the stream
@@ -110,9 +122,10 @@ pub enum PgItem {
     /// of the [`PgItem::Commit`] that closes it by the size of the commit record.
     Begin { xid: u32, final_lsn: u64 },
     /// One row changed in `rel_id` — the publisher-side `pg_class` OID, which is the key the
-    /// `Relation` message described it under ([`PgReader::table`], [`PgReader::image`]).
+    /// `Relation` message described it under ([`PgReader::table`], [`PgReader::decoded_row`]).
     ///
-    /// `data` is the whole pgoutput record, tag byte and all: reading cells out of it is PR S2h's.
+    /// `data` is the whole pgoutput record, tag byte and all: [`PgReader::decoded_row`] reads the
+    /// cells out of it, borrowed from these bytes.
     Row {
         /// The relation the row is of, as the `Relation` message named it.
         rel_id: u32,
@@ -263,6 +276,96 @@ fn rel_id_of(payload: &[u8], tag: u8) -> Result<u32> {
     Ok(u32::from_be_bytes(bytes))
 }
 
+/// One [`PgItem::Row`] decoded into the images the core reads, as
+/// [`PgReader::decoded_row`] answers it: this family's counterpart of
+/// [`crate::binlog::DecodedRows`], one record at a time (a pgoutput record is one row, where a
+/// binlog rows event is a batch of them).
+#[derive(Debug)]
+pub enum DecodedRow<'a> {
+    /// The record's row, with both sides answered against the relation's cached description.
+    Images(RowImages<'a>),
+    /// Nothing of this record may be applied: its old tuple is not the whole old row (a replica
+    /// identity changed mid-stream), or no image layout of its relation fits its width. `why` is
+    /// the reason to raise the fence-shaped [`crate::dedup::CoreEvent::Unknown`] with — the same
+    /// answer the MySQL side gives for an image it cannot read, and the reason this is a variant
+    /// rather than a `None`: a caller must not be able to apply the half it happens to look at.
+    Fenced {
+        /// Which statement the record claimed to be, for the log line and the fence.
+        op: PgOp,
+        /// What the operator has to fix, in the words of the rule in [`crate::pgsrc::relation`].
+        why: &'static str,
+    },
+}
+
+/// The two images of one row record, with the columns and the layout they are read by — borrowed
+/// from the reader's cache and from the record's bytes, which is why the [`PgItem`] they were
+/// decoded from has to outlive them.
+#[derive(Debug)]
+pub struct RowImages<'a> {
+    /// Which statement changed the row.
+    pub op: PgOp,
+    /// The relation's catalog columns, in catalog order: the [`crate::catalog::Column`] to read a
+    /// slot with, shared with the entry the layout was resolved against (the MySQL side shares its
+    /// [`crate::catalog::TableInfo`] the same way).
+    pub columns: &'a [crate::catalog::Column],
+    /// How this relation's images are read: the `Relation` message's own column list against the
+    /// catalog. Borrowed — an `ImageRead` of a mapped layout is two `Arc<[u16]>`s, and a per-row
+    /// clone of one is the cost this file's hot-path rule forbids.
+    read: &'a ImageRead,
+    /// The old image: the whole old row, for an update or a delete. `None` for an insert, which
+    /// has none (`Fenced` is the answer when a row that should carry one does not carry a usable
+    /// one).
+    before: Option<PgRowImage<'a>>,
+    /// The new image, `None` for a delete.
+    after: Option<PgRowImage<'a>>,
+}
+
+impl<'a> RowImages<'a> {
+    /// The whole old row as the core reads it, or `None` for an insert.
+    pub fn before(&self) -> Option<RowImage<'_>> {
+        self.before.as_ref().map(RowImage::Pg)
+    }
+
+    /// The new row as the core reads it, or `None` for a delete.
+    pub fn after(&self) -> Option<RowImage<'_>> {
+        self.after.as_ref().map(RowImage::Pg)
+    }
+
+    /// The image slot that holds catalog column `column`, or `None` when this relation's layout
+    /// leaves the column out — the same question [`crate::binlog::ImageMap::slot_of`] answers for
+    /// a binlog image, asked here of the `Relation` message's own published column list
+    /// ([`crate::pgsrc::relation`]'s rule: an image is mapped by that list, never by the catalog's
+    /// order). A caller reads a column of an image as `image.datum(slot, &columns[c])`.
+    pub fn slot_of(&self, column: usize) -> Option<usize> {
+        match self.read {
+            // Every catalog column, in catalog order: an image of this relation is read by
+            // positions, as long as it is as wide as the catalog — which `RelationMaps::row`
+            // checked against the `Relation` message's declared count before handing this out.
+            ImageRead::Positional => Some(column),
+            ImageRead::Mapped(m) => m.slot_of(column),
+            // Unreachable: `RelationMaps::row` fences a record whose width no layout has, so no
+            // `RowImages` carries a refused layout. Answering `None` keeps that a short image (a
+            // rebuild) rather than a panic, should the cache and a record ever disagree.
+            ImageRead::Refused => None,
+        }
+    }
+}
+
+/// What `PgReader::decoded_row` was handed, for the message that says it was not a row.
+fn item_kind(item: &PgItem) -> &'static str {
+    match item {
+        PgItem::Begin { .. } => "a Begin",
+        PgItem::Row { .. } => "a row",
+        PgItem::Commit { .. } => "a Commit",
+        // `..` and not a bare path: #712's S3e made this a struct variant carrying the truncated
+        // relations, so the kind name is all this message can quote — the caller says what a
+        // non-row record costs, the OIDs are the engine's to name (`Reader::table`).
+        PgItem::Truncate { .. } => "a Truncate",
+        PgItem::Heartbeat => "a heartbeat",
+        PgItem::Other => "a record with no handling",
+    }
+}
+
 /// The PostgreSQL source's reader: the two sessions, the relation cache, and the items between them.
 ///
 /// ```text
@@ -278,6 +381,11 @@ pub struct PgReader {
     stream: ReplicationStream,
     /// The `Relation` messages of this session, resolved against the catalog.
     maps: RelationMaps,
+    /// The fingerprints of those relations as `pg_catalog` last confirmed them, and the re-check
+    /// that compares them once per flush (PR S3d). Beside `maps` for the same reason: the two
+    /// questions a row raises — what is this relation, and is it still the one we were told about —
+    /// belong to the same owner and the same ordinary session.
+    ddl: DdlCheck,
     /// The transaction whose `Begin` has been delivered and whose `Commit` has not.
     open: Option<Open>,
     /// Where the stream started, from the slot: the baseline a resume decision is measured against.
@@ -290,6 +398,44 @@ pub struct PgReader {
     /// `Begin`, which is what one [`PgReader::fence`] call answers for (PR S3a). One bounded push
     /// per transaction — the S2g cost line for knowing the xid, unchanged.
     unacked: super::fence::Batch,
+    /// The server's `max_slot_wal_keep_size` and whether the last measurement was already past it
+    /// (PR S2i). Read once, at connect, on the ordinary session, and consulted once per flush by
+    /// [`PgReader::observe_slot`] — never on the per-event path, which is what keeps the crossing
+    /// at one line per change of state instead of one per measurement.
+    keep_size: KeepSize,
+}
+
+/// What the engine publishes about this stream's slot, in the one pass that flushes (PR S2i).
+///
+/// Both numbers come from the walsender session itself, so reading them costs two atomic loads and
+/// no round trip: the server's position is the `wal_end` its last message carried and the flushed
+/// position is the one this session last told it was durable — the same number the server shows as
+/// the slot's `confirmed_flush_lsn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotLag {
+    /// The position reported to the server as durable: the `flush` of the last standby status
+    /// update, `0` while nothing has been acknowledged. Rendered as `lazyview_pg_flush_lsn`.
+    pub flush_lsn: u64,
+    /// How far behind the server's own WAL position that leaves the slot: the last `wal_end` this
+    /// session heard, minus [`Self::flush_lsn`], never below zero. `None` while either side is
+    /// unknown: before the server has reported a position on this session, or while nothing has been
+    /// acknowledged — which is the state from a connect until the flush pass first acks a commit.
+    /// That is why the gauge is absent rather than zero then: a zero would read as "no lag" to an
+    /// operator watching for a slot that holds WAL, and the raw difference would read as "the whole
+    /// server" (gigabytes on a real one) to the same operator watching for a bound of megabytes.
+    ///
+    /// The gap is measured from what was acked. PostgreSQL's own trigger is the WAL the slot
+    /// *reserves*, measured from `restart_lsn`, which sits at or below the acked position — so this
+    /// number is at most what `max_slot_wal_keep_size` is compared against, and the server's own
+    /// invalidation can arrive at or before the warning here. That is the honest reading, and it is
+    /// still the useful one: this is the half the instance owns (the WAL it has not drained), which
+    /// is what a slow consumer, a stalled target or a paused process is guilty of. See
+    /// [`super::slot::KeepSize`].
+    pub slot_lag_bytes: Option<u64>,
+    /// `max_slot_wal_keep_size` as the server set it, in bytes; `None` when it bounds nothing
+    /// (`-1`, the default) or when the reader could not ask. Carried for the log line that names
+    /// the bound, and for a caller that wants to say how much of it is left.
+    pub keep_size_bytes: Option<u64>,
 }
 
 /// What a stream is opened on: where, as what, and how long to wait for it.
@@ -361,13 +507,30 @@ impl PgReader {
             .start()
             .await
             .with_context(|| format!("START_REPLICATION SLOT {}", slot.name()))?;
+        // PR S2i: the bound the slot's lag is compared against, read once here on the ordinary
+        // session so the flush pass never has to ask the server anything. A server that bounds
+        // nothing (`-1`, the default) leaves the comparison off; a session that cannot answer is
+        // one warning and the same off state, because publishing a gauge is never a reason to stop
+        // a stream.
+        let keep_size = match super::slot::read_keep_size(slot.client()).await {
+            Ok(bytes) => KeepSize::new(bytes),
+            Err(e) => {
+                warn!(
+                    "cannot read `max_slot_wal_keep_size` on the catalog session: {e:#}; the slot's \
+                     lag will be published with no bound to warn against"
+                );
+                KeepSize::new(None)
+            }
+        };
         Ok(Self {
             slot,
             stream,
             maps: RelationMaps::default(),
+            ddl: DdlCheck::new(),
             open: None,
             start,
             pos: position_at(start),
+            keep_size,
             unacked: super::fence::Batch::default(),
         })
     }
@@ -436,11 +599,109 @@ impl PgReader {
         self.maps.table(rel_id).map(AsRef::as_ref)
     }
 
-    /// How to read a row image of `rel_id` that is `width` cells wide: the `Relation` message's own
-    /// column list against the catalog, which is the rule [`crate::pgsrc::relation`] exists for.
-    #[allow(dead_code)] // the value feed that asks it is PR S2h (`RowImage`'s PostgreSQL arm)
-    pub(crate) fn image(&self, rel_id: u32, width: usize) -> Result<ImageRead> {
-        self.maps.image(rel_id, width)
+    /// One [`PgItem::Row`] decoded into the images the de-duplication core reads: this family's
+    /// counterpart of [`crate::binlog::BinlogReader::decoded_rows`], and the answer the module doc
+    /// named as PR S2h's ("the tuple → value conversion of pgoutput's text format").
+    ///
+    /// The record is parsed once, the relation is probed once (both images are answered from the
+    /// same cache entry, see [`RelationMaps::row`]), and the values stay where they are: the cells
+    /// are read from the record's bytes as the core asks for a slot, so per row this costs
+    ///
+    /// - one `HashMap` probe,
+    /// - one walk of the tuple's cell headers up to the highest slot read (a tuple is variable
+    ///   length and carries no index — see [`crate::datum::PgRowImage::cell`]), and
+    /// - the [`crate::datum::Datum`]s the caller actually reads, which is the same cost the MySQL
+    ///   path pays for the values it builds.
+    ///
+    /// and **no allocation** of its own: no value vector (the MySQL decoder's one per row), no
+    /// column names, no reference-count bump for the image layout. `alloc_measure` pins it.
+    ///
+    /// A record the cache cannot read is not an error and not a skip: it comes back as
+    /// [`DecodedRow::Fenced`] with the reason, which is what a `CoreEvent::Unknown` names —
+    /// applying part of such a record is the wrong view the fence exists to prevent.
+    pub fn decoded_row<'a>(&'a self, item: &'a PgItem) -> Result<DecodedRow<'a>> {
+        let PgItem::Row { rel_id, op, data } = item else {
+            return Err(anyhow!(
+                "`decoded_row` was given {}, which is not a row record (issue #57)",
+                item_kind(item)
+            ));
+        };
+        let (op, rel_id, data) = (*op, *rel_id, data.as_ref());
+        let msg = pgoutput::parse(data).map_err(|e| {
+            anyhow!(
+                "the row record of relation {rel_id} is one pgoutput's parser refused: {e} \
+                 ({} bytes)",
+                data.len()
+            )
+        })?;
+        // The item layer keyed `op` off the tag byte and this reads the message behind the same
+        // byte, so the two disagreeing is a decoder bug; loud, and nothing is applied.
+        let (new, old) = match (op, msg) {
+            (PgOp::Insert, pgoutput::Message::Insert { new, .. }) => (Some(new), None),
+            (PgOp::Update, pgoutput::Message::Update { old, new, .. }) => (Some(new), old),
+            (PgOp::Delete, pgoutput::Message::Delete { old, .. }) => (None, Some(old)),
+            (op, _) => {
+                return Err(anyhow!(
+                    "a row record the item layer calls {op:?} does not decode to that pgoutput \
+                     message (relation {rel_id}, {} bytes, tag {:?})",
+                    data.len(),
+                    data.first()
+                ))
+            }
+        };
+        match self.maps.row(rel_id, op != PgOp::Insert, new, old)? {
+            RowAnswer::Fenced(why) => Ok(DecodedRow::Fenced { op, why }),
+            RowAnswer::Readable(r) => Ok(DecodedRow::Images(RowImages {
+                op,
+                columns: r.columns,
+                read: r.read,
+                before: old.map(|(_, t)| PgRowImage::new(t)),
+                after: new.map(PgRowImage::new),
+            })),
+        }
+    }
+
+    /// The per-flush catalog re-check of PR S3d: the one `pg_catalog` statement that notices a DDL
+    /// this stream never carried, over the relations whose rows this session decodes.
+    ///
+    /// The engine calls it once per flush, at the flush boundary
+    /// (`crate::engine::flush::Engine::ddl_recheck`), and nothing calls it per event: a stream of a
+    /// million rows between two commits asks the server nothing about the catalog, because the rows
+    /// it carries were described by the `Relation` messages that precede them.
+    ///
+    /// It runs on the ordinary session the slot's statements and the `Relation` catalog reads already
+    /// use — the session this reader owns and keeps warm — so a flush costs one round trip on a
+    /// connection the stream pays for anyway, and the walsender session is untouched.
+    ///
+    /// It changes nothing about this reader's cached descriptions, and [`super::ddl_check`]'s module
+    /// doc says why: the statement reads the catalog now while the stream still carries what was
+    /// committed before, and a row of the layout this session was told about is decodable no matter
+    /// what `pg_attribute` says at the moment the flush asks. What to do about the verdict at the
+    /// level above — drop the [`crate::catalog::Catalog`] entry, re-plan the views that read the
+    /// table, or put them in their error state — is the engine's decision, not this reader's.
+    pub async fn recheck_catalog(&mut self) -> Result<Verdict> {
+        let relations = self.maps.described();
+        self.ddl
+            .check(self.slot.client(), &relations)
+            .await
+            .with_context(|| {
+                format!(
+                    "re-checking the catalog of the stream of slot `{}`",
+                    self.slot.name()
+                )
+            })
+    }
+
+    /// How many relations the per-flush re-check is watching: the relations whose rows this session
+    /// decodes, so the ones a fingerprint can invalidate.
+    ///
+    /// A diagnostic, for the live leg of [`super::ddl_check`]: it is what lets that leg assert that a
+    /// relation the stream described joins the set and a relation the catalog stopped answering for
+    /// leaves it, which is the difference between "one statement per flush" and "one statement per
+    /// flush per table, forever". The engine asks nothing of it — the verdict, not the count, is what
+    /// the engine acts on.
+    pub fn watched(&self) -> usize {
+        self.ddl.watched()
     }
 
     /// The open transaction's id and where its changes end: what PR S3c's fence compares against the
@@ -514,6 +775,56 @@ impl PgReader {
         self.unacked.as_slice()
     }
 
+    /// What this instance's slot looks like from here, measured once per flush (PR S2i): the two
+    /// numbers `/metrics` carries for it, and the `max_slot_wal_keep_size` warning the measurement
+    /// crossed — one line when the lag goes past the bound, one when it comes back under, nothing
+    /// in between however often this is called.
+    ///
+    /// Two atomic loads and no round trip: both positions are what the walsender session already
+    /// heard and promised, kept in [`crate::pgsrc::walsender`]'s shared atomics for exactly this
+    /// question. The engine's flush pass is the only caller
+    /// ([`crate::source::Reader::slot_lag`], from `crate::engine::flush`).
+    pub fn observe_slot(&mut self) -> SlotLag {
+        let flush_lsn = self.stream.flush_lsn();
+        let server = self.stream.server_wal_end();
+        let slot_lag_bytes = gap_bytes(server, flush_lsn);
+        if let Some(gap) = slot_lag_bytes {
+            match self.keep_size.note(gap) {
+                Some(Crossing::Above) => {
+                    // A crossing exists only when there was a bound to cross.
+                    let limit = self.keep_size.bytes().unwrap_or_default();
+                    warn!(
+                        "the slot `{}` is {gap} bytes behind the server's WAL position, past \
+                         `max_slot_wal_keep_size` = {limit} bytes — PostgreSQL will invalidate the \
+                         slot, and the resume point with it, if this lasts. Either this instance is \
+                         not keeping up or the parameter has to grow.",
+                        self.slot.name(),
+                    )
+                }
+                Some(Crossing::Below) => info!(
+                    "the slot `{}` is back inside `max_slot_wal_keep_size`: {gap} bytes behind the \
+                     server's WAL position",
+                    self.slot.name(),
+                ),
+                None => {}
+            }
+        }
+        SlotLag {
+            flush_lsn,
+            slot_lag_bytes,
+            keep_size_bytes: self.keep_size.bytes(),
+        }
+    }
+
+    /// What the walsender session still holds for this reader: the bytes queued behind the next
+    /// event and the bound they are held to (PR S2i, the `Client::pending`-shaped question of the
+    /// upstream client). Two relaxed loads; nothing in lazyview waits on the answer — the engine's
+    /// own drain queue is what brakes the reader, and this session's brake is TCP flow control. It
+    /// is here to say *why* the two numbers of [`Self::observe_slot`] sit where they do.
+    pub fn pending(&self) -> Pending {
+        self.stream.pending()
+    }
+
     /// Ends both sessions: the walsender's (a `'X'` and the server's reply, bounded inside the
     /// transport) and then the catalog session, whose driver task ends when the client is dropped.
     pub async fn close(self) -> Result<()> {
@@ -522,6 +833,34 @@ impl PgReader {
         drop(slot.into_client());
         r
     }
+}
+
+/// The gap [`SlotLag`] publishes, from the two positions the walsender session holds: how far the
+/// server's own WAL end stands ahead of what this instance promised was durable.
+///
+/// Three rules, all of them the difference between a gauge an operator can alert on and one that
+/// lies:
+///
+/// - **`0` is not a position, on either side.** A session that has heard no `XLogData` and no
+///   `KeepAlive` yet holds `0` in its server-position atomic, and `0 − 0` would publish a lag of `0`
+///   — "caught up" — for a stream that has not been told anything. And a stream whose consumer has
+///   not acknowledged a single commit holds `0` in its *acked* atomic, where `server − 0` would
+///   publish the server's whole WAL end as "the WAL this instance has not drained": on a real server
+///   that is gigabytes, so the gauge would scream at every fresh instance until its first flush, and
+///   [`PgReader::observe_slot`]'s `max_slot_wal_keep_size` warning — whose point is a gap that
+///   threatens a bound of megabytes — would fire once at startup on every deployment. The live
+///   pg17 server is what caught this (`pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size`
+///   measured `51802976` before its first ack, against a 2 MiB bound, while its acked measurements
+///   sat at 25 MiB). `None` is the honest answer for either missing side, and the gauge stays at its
+///   starting `0` for it (`src/health/prometheus.rs` says so in its HELP).
+/// - **Never below zero.** The two numbers are read at different instants on two threads — the
+///   worker stores the server's position, the flush pass loads the acked one — so an ack of a
+///   position the last message did not report (a commit whose end the loop learned from the record
+///   it forwarded earlier) can leave the ack ahead of the remembered position. A slot is never
+///   *negatively* behind, and a counter that went backwards on a Prometheus scrape is worse than the
+///   flat line `saturating_sub` gives.
+fn gap_bytes(server_wal_end: u64, flush_lsn: u64) -> Option<u64> {
+    (server_wal_end != 0 && flush_lsn != 0).then(|| server_wal_end.saturating_sub(flush_lsn))
 }
 
 /// The `Position` pair of an LSN: the text [`super::slot::cursor_text`] renders (what the metadata

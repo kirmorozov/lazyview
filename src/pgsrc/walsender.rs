@@ -71,7 +71,13 @@
 //! # What it does NOT do
 //!
 //! - No retries (the supervisor's `Policy::CONNECT` is the one policy, at the caller).
-//! - No `stop_at_lsn`, no metrics: the crate's features S2a never set and no caller reads.
+//! - No `stop_at_lsn`, and no metrics of its own: the crate's features S2a never set, and this
+//!   loop publishes nothing (`/metrics` is the engine's flush pass, `crate::engine`). What it does
+//!   keep for its consumer are the three numbers that flush pass reads: the server's own WAL
+//!   position as the last message carried it ([`Walsender::server_wal_end`]), the position last
+//!   reported as durable ([`Walsender::flushed`]) and what the queue still holds
+//!   ([`Walsender::pending`]) — each one atomic read on the consumer's side and one relaxed store
+//!   on this loop's, per message.
 //!   (`binary` still renders into the statement when set on the config, so the wire stays
 //!   byte-identical to the S2a client for everything it actually sent.)
 //! - No md5 auth: like the S2a crate build (no `md5` feature), a server answering
@@ -102,6 +108,8 @@ use pgwire_replication::{Lsn, PgWireError, QueryRow, ReplicationConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::Instant;
+
+use crate::pgsrc::transport::Pending;
 
 /// The read buffer between the socket and the framing reader — the crate's own size (its
 /// `run_on_stream` wraps the stream in a 128 KiB `BufReader`), so batch delivery of WAL messages
@@ -276,8 +284,17 @@ pub(crate) struct Walsender {
     progress: Arc<Progress>,
     /// Bytes the queue currently holds: the worker charges them before a send, this half releases
     /// them as events are read out (single producer, single consumer — the bound holds at
-    /// `max_queued_bytes`, plus at most one in-flight charge of a single message).
+    /// `max_queued_bytes`, plus at most one in-flight charge of a single message). The consumer
+    /// reads the same counter for its backpressure question ([`Walsender::pending`]).
     queued: Arc<AtomicU64>,
+    /// The bound [`Self::queued`] is held to, kept on this side so `pending` can answer "how full"
+    /// and not only "how much" (the consumer has no other way to know the ceiling: it is this
+    /// layer's, never the DSN's).
+    budget: QueueBudget,
+    /// The furthest WAL position the server has reported on this session (the `wal_end` of the
+    /// last `XLogData` or `KeepAlive`). Shared because the slot's lag gauge is
+    /// `server_wal_end − flushed`, and only this loop hears the server's positions.
+    server_wal: Arc<AtomicU64>,
     /// Signalled with every refund above, waking a producer the budget had parked.
     budget_wake: Arc<Notify>,
     /// See `Worker::parks`; the tests read the same counter the parked loop writes.
@@ -319,6 +336,7 @@ impl Walsender {
         let (ready_tx, ready_rx) = oneshot::channel::<WireResult<()>>();
         let progress = Arc::new(Progress::new());
         let queued = Arc::new(AtomicU64::new(0));
+        let server_wal = Arc::new(AtomicU64::new(0));
         let budget_wake = Arc::new(Notify::new());
         #[cfg(test)]
         let parks = Arc::new(AtomicU64::new(0));
@@ -332,6 +350,7 @@ impl Walsender {
             stop_rx,
             progress: Arc::clone(&progress),
             queued: Arc::clone(&queued),
+            server_wal: Arc::clone(&server_wal),
             budget_wake: Arc::clone(&budget_wake),
             #[cfg(test)]
             parks: Arc::clone(&parks),
@@ -374,6 +393,8 @@ impl Walsender {
             events,
             progress,
             queued,
+            budget,
+            server_wal,
             budget_wake,
             #[cfg(test)]
             parks,
@@ -443,6 +464,36 @@ impl Walsender {
         self.progress.raise(Lsn::from_u64(durable));
     }
 
+    /// Where the server says its WAL ends: the `wal_end` the last `XLogData` or `KeepAlive`
+    /// carried, kept as the highest of them (see [`Worker::note_server_wal`]). `0` until the
+    /// session has heard one, which is how "the server has not told us yet" stays tellable apart
+    /// from a position of `0`. The slot's lag is this minus [`Self::flushed`], the number PR S2i
+    /// publishes as `lazyview_pg_slot_lag_bytes`.
+    pub(crate) fn server_wal_end(&self) -> u64 {
+        self.server_wal.load(Ordering::Relaxed)
+    }
+
+    /// The position the consumer last promised as durable: what a standby status update carries (or
+    /// will carry) as `write`/`flush`/`apply`, and what the server records as the slot's
+    /// `confirmed_flush_lsn`. `0` until a caller acknowledged something — the transport never acks
+    /// on its own ([`crate::pgsrc::transport`]'s contract). PR S2i publishes this as
+    /// `lazyview_pg_flush_lsn`.
+    pub(crate) fn flushed(&self) -> u64 {
+        self.progress.load().as_u64()
+    }
+
+    /// What this session still holds for its consumer: the bytes queued behind the next [`Self::next`]
+    /// and the bound they are held to. The `Client::pending`-shaped backpressure question of the
+    /// upstream client, in bytes rather than in messages because #482's guard note bounds this
+    /// queue by bytes (a message count would let one 1 GiB record through). Cost: two relaxed
+    /// loads; nothing here waits, and nothing here decides for the consumer.
+    pub(crate) fn pending(&self) -> Pending {
+        Pending {
+            bytes: self.queued.load(Ordering::Relaxed),
+            bound: self.budget.max_queued_bytes,
+        }
+    }
+
     /// Graceful teardown of a started session: the worker writes `CopyDone`, the task finishes,
     /// the socket closes. A slot outlives its session (that is what a slot is); dropping the slot
     /// is the caller's separate decision, on a normal connection, AFTER this returned (PostgreSQL
@@ -478,6 +529,10 @@ impl std::fmt::Debug for Walsender {
             .field(
                 "queued_bytes",
                 &self.queued.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field(
+                "server_wal_end",
+                &self.server_wal.load(std::sync::atomic::Ordering::Relaxed),
             )
             .field(
                 "applied",
@@ -583,6 +638,9 @@ struct Worker {
     stop_rx: watch::Receiver<bool>,
     progress: Arc<Progress>,
     queued: Arc<AtomicU64>,
+    /// Where the server says its WAL ends, as the messages said it (see
+    /// [`Worker::note_server_wal`]); [`Walsender::server_wal_end`] reads it.
+    server_wal: Arc<AtomicU64>,
     /// Woken by `Walsender::next` on every refund; the parked producer waits on this instead of
     /// re-checking the counter on a clock (see `send_event`).
     budget_wake: Arc<Notify>,
@@ -852,7 +910,11 @@ impl Worker {
             b'X' => Ok(true), // the server closed its side of the copy stream
             b'd' => match parse_copy_data(msg.payload)? {
                 ReplicationCopyData::KeepAlive {
-                    reply_requested, ..
+                    wal_end,
+                    reply_requested,
+                    // The crate also carries the server's clock here; the slot's lag is a distance
+                    // between two WAL positions, so this loop needs no clock of the server's.
+                    server_time_micros: _,
                 } => {
                     // The requested reply goes out first and unconditionally: surfacing the beat
                     // must never cost the session its `wal_sender_timeout` (ruling of
@@ -860,6 +922,9 @@ impl Worker {
                     if reply_requested {
                         self.send_feedback(wire, true).await?;
                     }
+                    // The beat also carries the server's own position, which is what the slot's
+                    // lag is measured against (see [`Worker::note_server_wal`]).
+                    self.note_server_wal(wal_end);
                     self.try_heartbeat();
                     Ok(false)
                 }
@@ -868,39 +933,42 @@ impl Worker {
                     wal_end,
                     data,
                     ..
-                } => match pgoutput_head(&data)? {
-                    PgoutputHead::Commit(end) => {
-                        self.send_event(wire, StreamEvent::Commit { end: end.0 })
+                } => {
+                    self.note_server_wal(wal_end);
+                    match pgoutput_head(&data)? {
+                        PgoutputHead::Commit(end) => {
+                            self.send_event(wire, StreamEvent::Commit { end: end.0 })
+                                .await
+                        }
+                        PgoutputHead::Begin(final_lsn, xid) => {
+                            self.send_event(
+                                wire,
+                                StreamEvent::Begin {
+                                    xid,
+                                    final_lsn: final_lsn.0,
+                                },
+                            )
                             .await
+                        }
+                        PgoutputHead::LogicalMessage => {
+                            // Boundary records that carry nothing the item layer needs stay dropped,
+                            // as the crate's contract had them: a `Message`'s content is S3e's, and
+                            // its payload would be charged to a queue no consumer reads.
+                            Ok(false)
+                        }
+                        PgoutputHead::Other => {
+                            self.send_event(
+                                wire,
+                                StreamEvent::Data {
+                                    payload: data,
+                                    start: wal_start.0,
+                                    end: wal_end.0,
+                                },
+                            )
+                            .await
+                        }
                     }
-                    PgoutputHead::Begin(final_lsn, xid) => {
-                        self.send_event(
-                            wire,
-                            StreamEvent::Begin {
-                                xid,
-                                final_lsn: final_lsn.0,
-                            },
-                        )
-                        .await
-                    }
-                    PgoutputHead::LogicalMessage => {
-                        // Boundary records that carry nothing the item layer needs stay dropped,
-                        // as the crate's contract had them: a `Message`'s content is S3e's, and
-                        // its payload would be charged to a queue no consumer reads.
-                        Ok(false)
-                    }
-                    PgoutputHead::Other => {
-                        self.send_event(
-                            wire,
-                            StreamEvent::Data {
-                                payload: data,
-                                start: wal_start.0,
-                                end: wal_end.0,
-                            },
-                        )
-                        .await
-                    }
-                },
+                }
             },
             // Notices and parameter statuses can arrive on a copy stream; anything else on one is
             // a protocol violation worth naming.
@@ -923,6 +991,19 @@ impl Worker {
         self.last_sent = Some(applied);
         self.last_status_sent = Instant::now();
         Ok(())
+    }
+
+    /// Records where the server says its WAL ends, as this message carried it (PR S2i's lag gauge
+    /// is `server_wal_end − flushed`, and only this loop ever hears the number).
+    ///
+    /// A `fetch_max`, never a plain store: PostgreSQL's position does not move backwards, but the
+    /// `wal_end` beside a record it emitted outside any transaction's WAL range is `0` (see
+    /// [`crate::pgsrc::transport::Event::Data`]), and a store there would report a session that has
+    /// heard the server's position as one that has not. One relaxed store per streamed message:
+    /// this loop's share of the gauge, and the consumer's share is one relaxed load.
+    fn note_server_wal(&self, wal_end: Lsn) {
+        self.server_wal
+            .fetch_max(wal_end.as_u64(), Ordering::Relaxed);
     }
 
     /// Queues one event, holding the byte bound and keeping the session alive while waiting: a
@@ -2216,6 +2297,80 @@ mod tests {
         assert_status(&server.status().await, 300, true);
     }
 
+    /// PR S2i's two slot gauges are made of exactly two numbers from this session, and this is the
+    /// seam that keeps them: the furthest `wal_end` the server said, and the position the caller
+    /// acknowledged. A beat counts as a position as much as a record does, because a beat is what an
+    /// idle source sends and an idle source is exactly when a slot starts to rot. Both are asserted
+    /// in one test because the published gauge is a **difference**: each number right on its own can
+    /// still describe a lag that is wrong.
+    #[tokio::test]
+    async fn the_two_positions_the_slot_gauges_are_measured_from() {
+        let cfg = config();
+        let (mut ws, mut server) = connected(&cfg).await;
+        started(&mut ws, &mut server, &cfg).await;
+
+        // A session the server has not said a position to yet. `0` is that answer and nothing else,
+        // which is why the lag gauge is absent for such a stream instead of claiming it is caught up
+        // (see [`crate::pgsrc::stream::PgReader::observe_slot`]).
+        assert_eq!(ws.server_wal_end(), 0, "no message has carried a position");
+        assert_eq!(ws.flushed(), 0, "and nothing has been promised");
+
+        // A beat carries the server's position even when it asks for no reply.
+        server.keepalive(100, false).await;
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Heartbeat),
+            "the beat is the consumer's news as well"
+        );
+        assert_eq!(
+            ws.server_wal_end(),
+            100,
+            "the beat is the server saying where its WAL ends"
+        );
+        assert_eq!(ws.flushed(), 0, "and it acknowledges nothing of its own");
+
+        // A record's `wal_end` moves it too, and a later beat that carries a lower one does not
+        // move it back: the gauge is the furthest position the server reported, which is what a
+        // `fetch_max` in `note_server_wal` buys (a record emitted outside any transaction's WAL
+        // range arrives with `wal_end` 0, and a plain store there would say the server had never
+        // spoken at all).
+        server.xlog(90, 200, &insert_record(b"one")).await;
+        assert!(matches!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Data { .. })
+        ));
+        assert_eq!(
+            ws.server_wal_end(),
+            200,
+            "a record's wal_end is a position too"
+        );
+        server.keepalive(150, false).await;
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Heartbeat),
+            "a beat behind the record is still a beat"
+        );
+        assert_eq!(
+            ws.server_wal_end(),
+            200,
+            "the server's position is the furthest it said, not the last one it said"
+        );
+
+        // The consumer's number moves only on the caller's promise (the test above is the proof of
+        // that half), so the whole gap the gauge publishes here is 200 − 0 = 200 bytes of WAL the
+        // server still has to keep for a slot this instance has not drained.
+        ws.acknowledge(150);
+        assert_eq!(
+            ws.flushed(),
+            150,
+            "the gauge follows the promise, not the wire: it is the resume point"
+        );
+        server.keepalive(200, true).await;
+        // The same number the wire carries, in all three slots: the server records it as the slot's
+        // `confirmed_flush_lsn`, so the gauge and `pg_replication_slots` cannot drift apart.
+        assert_status(&server.status().await, 150, true);
+    }
+
     /// The transaction is the unit the consumer is handed (S2g), so the loop owes it the
     /// transaction's own boundaries, in the server's order, carrying the values only these records
     /// have: `Begin` gives the transaction id and where its changes end (`final_lsn`, below the
@@ -2558,6 +2713,18 @@ mod tests {
             ws.queued.load(Ordering::Relaxed),
             cost * 2,
             "the queue holds exactly its bound and no more"
+        );
+        // The same fact as the consumer asks it (PR S2i): the number behind the next `next()` and the
+        // bound it is held to. A caller comparing the two sees "the consumer is what the stream is
+        // waiting on", which is the difference between a lag that means a slow target and one that
+        // means the network or the server.
+        assert_eq!(
+            ws.pending(),
+            Pending {
+                bytes: cost * 2,
+                bound: cost * 2,
+            },
+            "the bound the producer is parked at is the bound `pending` names"
         );
 
         // Reading one event refunds it, the parked charge lands, and the loop is back on the socket

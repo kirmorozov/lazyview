@@ -30,6 +30,11 @@ use mysql_async::binlog::row::BinlogRow;
 pub(crate) mod maria;
 pub(crate) mod percona;
 
+/// The PostgreSQL text codec: the parsers that turn a value PostgreSQL *printed* (a diff read of
+/// the target's own rows, or one cell of a pgoutput tuple) into a `Value`. The source's row decode
+/// and the target's diff read call the same ones — one codec, one home (issue #57 §0.2).
+pub(crate) mod pgtext;
+
 /// The PostgreSQL flavor's copy-set rules (D5): the LSN text, the numeric order and the carried
 /// cluster identity of a [`Cursor`], plus the family's capability answers — the siblings of what
 /// `mysql.rs` and `maria.rs` hold for the MySQL family. Everything that reaches the PostgreSQL
@@ -705,13 +710,21 @@ pub struct SourceCaps {
     /// InnoDB applies a cascade inside the storage engine and logs no rows for the parent, so
     /// the engine pre-loads every cascade parent's catalog entry and traces the cascade itself.
     pub cascades_logged: bool,
-    /// `TRUNCATE TABLE` reaches this source's stream as a statement the reader hands over, so
-    /// the emptying of a view's table is found where the statement is read. `false` means a
-    /// statement never says it — a source that reports an emptied table as a message of its own
-    /// is never asked, and routing that message is the only way the engine learns of it. A
-    /// PostgreSQL source answers `false` either way (a `TRUNCATE` is a message, never a
-    /// statement), and whether that message arrives at all follows the publication's `publish`
-    /// list (`pg_publication.pubtruncate`, read by `crate::pgsrc::preflight` at connect).
+    /// `TRUNCATE TABLE` reaches this source's stream as a **statement** the reader hands over, so
+    /// the emptying of a view's table is found where the statement is read. This is the flag's one
+    /// meaning, and it has one reader: the engine's statement arm, which asks the query its first
+    /// keyword and, on `TRUNCATE`, rebuilds the views whose own table that statement emptied
+    /// (the `Item::Statement` arm of the host's stream loop). `false` means a statement never says it,
+    /// so asking the keyword could only ever find nothing — a source that reports an emptied table
+    /// some other way is found where that message is handled, keyed on the message itself. The
+    /// MySQL family logs a `TRUNCATE` as a `QUERY` event and answers `true`; a PostgreSQL source
+    /// answers `false`: `pgoutput` sends a `Truncate` record
+    /// ([`crate::pgsrc::stream::PgItem::Truncate`]), never a statement. Whether that record
+    /// arrives at all is a fact of the publication (`pg_publication.pubtruncate`) and nothing to
+    /// do with this flag: a publication whose `publish` list leaves `truncate` out is a pre-flight
+    /// finding, refused at connect by `crate::pgsrc::preflight::check_publication` with the
+    /// `ALTER PUBLICATION` that adds it, because such a view goes stale with nothing in the stream
+    /// to say so (never degrade silently, D2 #6).
     pub truncate_logged: bool,
     /// DDL reaches this source's stream as statements, so a layout reconciled against the old
     /// catalog is dropped at the statement that changed it (the engine's statement arm: its
@@ -1323,7 +1336,8 @@ impl Reader {
             Self::Postgres(_) => Err(anyhow::anyhow!(
                 "this is the binlog row decoder: it takes mysql_async's Event. A PostgreSQL row \
                  is the pgoutput record a `SourceItem::Postgres` row item carries, and reading its \
-                 cells is PR S2h's (the `from_pg_text` / `RowImage` arm), not this call"
+                 cells is `PgReader::decoded_row`'s (PR S2h's `from_pg_text` / `RowImage::Pg` \
+                 pair), not this call"
             )),
         }
     }
@@ -1343,7 +1357,8 @@ impl Reader {
             #[cfg(feature = "service")]
             Self::Postgres(_) => Err(anyhow::anyhow!(
                 "this is the engine's binlog row path: it decodes mysql_async's Event into table \
-                 ordinals. A PostgreSQL row's values need PR S2h's from_pg_text, and asking the \
+                 ordinals. A PostgreSQL row's values are decoded by `PgReader::decoded_row` (PR \
+                 S2h's from_pg_text), and asking the \
                  binlog decoder for them would answer with the wrong table's columns"
             )),
         }
@@ -1399,6 +1414,60 @@ impl Reader {
         }
     }
 
+    /// What this stream's replication slot looks like from inside the session that reads it
+    /// (PR S2i): the position last reported to the server as durable, and how far that position
+    /// trails the server's own WAL position. Both come from the walsender session's own atomics, so
+    /// this costs two relaxed loads and no round trip, and it is also where the gap is compared with
+    /// the server's `max_slot_wal_keep_size` (one log line per crossing of it, never one per call).
+    ///
+    /// `None` for a stream that has no slot: the MySQL arm publishes nothing here, and its reader
+    /// answers nothing about `confirmed_flush_lsn`. The caller is the host's flush step, once per
+    /// flush next to [`Self::end_read_batch`] — never per event.
+    #[cfg(feature = "service")]
+    pub fn slot_lag(&mut self) -> Option<crate::pgsrc::stream::SlotLag> {
+        match self {
+            Self::Mysql(_) => None,
+            Self::Postgres(r) => Some(r.observe_slot()),
+        }
+    }
+
+    /// What the stream's own session still holds for this reader: the bytes queued behind the next
+    /// item and the bound they are held to (PR S2i) — the `Client::pending`-shaped question the
+    /// upstream replication client asks itself, in bytes because this session's queue is bounded by
+    /// bytes (#482's guard note). `None` for the MySQL arm, whose read-ahead is `mysql_async`'s.
+    ///
+    /// Nothing in lazyview waits on the answer: what brakes a slow consumer is the host's own drain
+    /// queue and, behind it, TCP flow control. This is the number
+    /// that says *why* [`Self::slot_lag`] sits where it does — a queue at its bound names a consumer
+    /// that cannot keep up, an empty one names the network or the server.
+    #[cfg(feature = "service")]
+    pub fn pending(&self) -> Option<crate::pgsrc::transport::Pending> {
+        match self {
+            Self::Mysql(_) => None,
+            Self::Postgres(r) => Some(r.pending()),
+        }
+    }
+
+    /// The per-flush catalog re-check of PR S3d: has any relation this stream decodes rows of
+    /// changed definition since the last flush. The answer is what the engine acts on
+    /// (`Engine::ddl_recheck`, `src/engine/flush.rs`); nothing is decided here.
+    ///
+    /// One arm asks and one does not, exactly as [`SourceCaps::ddl_in_stream`] says
+    /// ([`crate::pgsrc::catalog`]'s PostgreSQL answers, set by S1a): a MySQL-family source logs its
+    /// `ALTER TABLE` in the stream itself, so `on_tables_changed` (`src/engine/routes.rs`) already
+    /// knows about the change and asking the server again would be a statement per flush for nothing.
+    /// The PostgreSQL arm's answer is `pg_catalog`'s, once.
+    ///
+    /// Cost on the MySQL path: one tag read and one empty verdict, no allocation beyond the two empty
+    /// vectors — and per event, nothing at all on either arm.
+    #[cfg(feature = "service")]
+    pub async fn ddl_recheck(&mut self) -> anyhow::Result<crate::pgsrc::ddl_check::Verdict> {
+        match self {
+            Self::Mysql(_) => Ok(crate::pgsrc::ddl_check::Verdict::default()),
+            Self::Postgres(r) => r.recheck_catalog().await,
+        }
+    }
+
     /// Closes the stream. Consumes the reader, as the arm's `close` does.
     pub async fn close(self) -> anyhow::Result<()> {
         match self {
@@ -1423,7 +1492,8 @@ impl Reader {
             // The memo answers "how do I read an image of this table's width"; the PostgreSQL
             // answer is the one this enum already has for a table it could not reconcile: refuse,
             // never guess. (Nothing asks it yet: the engine's PostgreSQL row arm refuses the change
-            // before reading an image, and PR S2h replaces both with the real feed.)
+            // before reading an image, and PR S2j's feed is what will ask it: a PostgreSQL
+            // relation's layout comes from `crate::pgsrc::relation`, never from this memo.)
             #[cfg(feature = "service")]
             Self::Postgres(_) => crate::binlog::ImageRead::Refused,
         }
@@ -1446,7 +1516,7 @@ impl Reader {
             #[cfg(feature = "service")]
             Self::Postgres(_) => Err(format!(
                 "the PostgreSQL arm has no image memo: a relation is described by its Relation \
-                 message, not by a TABLE_MAP of `{}`.`{}` (PR S2h's feed is what will read it)",
+                 message, not by a TABLE_MAP of `{}`.`{}` (PR S2j's feed is what will read it)",
                 table.0, table.1
             )),
         }
@@ -1477,7 +1547,7 @@ impl Reader {
         match self {
             Self::Mysql(r) => r.forget_all_image_maps(),
             // nothing to forget: the memo is the MySQL family's. A PostgreSQL relation's layout
-            // lives in `crate::pgsrc::relation`, and S2h owns the reads of it.
+            // lives in `crate::pgsrc::relation`, and `PgReader::decoded_row` reads it per row.
             #[cfg(feature = "service")]
             Self::Postgres(_) => {}
         }
@@ -2084,6 +2154,34 @@ mod tests {
             "a server name decides behaviour outside the source seam (the flags and the Family \
              seam are the switch):\n{}",
             offenders.join("\n")
+        );
+    }
+
+    /// `truncate_logged` has ONE meaning and one reader: the engine's statement arm asks a query its
+    /// first keyword, so the flag answers "does a **statement** of this source's stream ever name
+    /// `TRUNCATE`, so that the emptying of a view's table is found where the statement is read".
+    /// Each flavor answers for its own stream, and the two answers are what that arm needs: the
+    /// MySQL family logs a `TRUNCATE` as a `QUERY` event, so the keyword is there to ask; a
+    /// PostgreSQL source has no statement that ever says it (`pgoutput` sends a `Truncate` record,
+    /// `crate::pgsrc::stream::PgItem::Truncate`, and the engine reads that message instead), so it
+    /// answers `false`. It is NOT the other reading the field once carried — "the publication
+    /// publishes `TRUNCATE`" — which is a pre-flight fact of `pg_publication.pubtruncate` that
+    /// `crate::pgsrc::preflight`'s publication check refuses rather than degrades (lv-super's ruling
+    /// of 2026-12-11, #668's follow-up): one field cannot mean both, and its only reader decides.
+    #[test]
+    fn the_truncate_flag_answers_the_statement_for_each_flavor() {
+        for flavor in [Flavor::MySql, Flavor::Percona, Flavor::MariaDb] {
+            assert!(
+                flavor.detect().truncate_logged,
+                "{flavor:?} logs a TRUNCATE as a QUERY event, so its statements carry the keyword \
+                 the engine's statement arm reads"
+            );
+        }
+        assert!(
+            !Flavor::Postgres.detect().truncate_logged,
+            "a PostgreSQL TRUNCATE is a message of the stream (PgItem::Truncate), never a \
+             statement: a source whose publication publishes TRUNCATE still answers `false`, \
+             because `true` would have the engine ask a keyword no statement of this family says"
         );
     }
 

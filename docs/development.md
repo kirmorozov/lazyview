@@ -289,11 +289,15 @@ line naming what was ignored (`src/config.rs`).
   a successful run by default); `LAZYVIEW_TEST_SKIP_SETUP=1` leaves the test schema untouched by
   the harness's setup step, for tests that drive the two runs themselves.
 * `LAZYVIEW_TEST_PG_DSNS=<label>=<postgres://…>,...` (for example
-  `pg16=postgres://lv:lv@127.0.0.1:35432/lvtest`) names the PostgreSQL servers the target
+  `pg17=postgres://lv:lv@127.0.0.1:35433/lvtest`) names the PostgreSQL servers the target
   scenarios use — never `LAZYVIEW_TEST_DSNS`, which is the source list. Without it the pg legs
   print a skip note; `LAZYVIEW_TEST_REQUIRE_PG=1` turns the missing server into a failure (CI
-  sets it). `docker-compose.test.yml` carries the services `pg14`–`pg19` (host ports
-  35431–35434, 35436, 35437) that CI wires here.
+  sets it). `docker-compose.test.yml` carries the services `pg17` (35433), `pg18` (35434) and
+  `pg19` (35437) that CI wires here, plus `pg17-tls` (35443), the grid's one TLS-enabled
+  PostgreSQL service. The
+  `pg14`/`pg15`/`pg16` rows and their ports (35431/35432/35436) went with the target floor of
+  2026-12-06 and stay unassigned, so nothing that remembers them can dial a server that is not
+  what it expects.
 * `LAZYVIEW_TEST_BINLOG_DSN`, `LAZYVIEW_TEST_QUERY_DSN` and `LAZYVIEW_TEST_META_DSN` (each also as
   the usual `_HOST`/`_PORT`/`_USER`/`_PASSWORD`/`_TLS` set): per-role source endpoints — the
   binlog dump, the reads and the metadata connection each go to a server of their own when set
@@ -398,7 +402,7 @@ to read from: `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin that route)
 unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per view: every
 MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
 PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `tls_harness` (the six cases proving the harness's
-own clients speak TLS the way the engine does: four against `pg16-tls`, read on `pg_stat_ssl` (TLS
+own clients speak TLS the way the engine does: four against `pg17-tls`, read on `pg_stat_ssl` (TLS
 for a DSN that asks, plaintext for one without `sslmode`, the host-name and `verify-ca` refusals),
 two against `mysql84-tls`, read on `Ssl_cipher` (TLS for `require_ssl=true`, and the refusal of the
 same DSN with every TLS parameter stripped — the control that makes a cipher evidence about the
@@ -530,9 +534,9 @@ the daemon-free kills in the plain shards — under
 ([CI and publishing](#ci-and-publishing)) and before any pilot. GitHub Actions have time limits, so
 the multi-hour soak is not a CI job; CI keeps the two bounded ones (`soak-pr`, the 5-minute smoke
 on `mysql84` and `mariadb1011`, which runs wherever the map's `soak` unit leads and in every
-comprehensive run, and `soak-smoke`, the 30-minute smoke on the same two flavors, which no pull
-request runs: it is the nightly's and a manual run's), and the long mode here runs the very same
-`soak_long` test.
+comprehensive run, and `soak-smoke`, the 30-minute smoke on the same two flavors, the job of
+`soak.yml` that no pull request runs: it is the nightly's and a manual run's), and the long mode here
+runs the very same `soak_long` test.
 
 ```sh
 scripts/soak.sh smoke [flavor]   # the 30-minute smoke (default mysql84), the whole run under the
@@ -819,7 +823,7 @@ default set is `--cells "groups supoff chaos2"`: the MySQL and MariaDB shards A�
 tier included (coverage wants every test), the supervisor-off shards A–D, and one chaos cell
 per family plus the supervisor-off leg — the fault paths in `src/` are flavor-independent, the
 same argument that keeps the chaos binary out of the plain shards — plus the PostgreSQL target
-matrix with the `pg16-tls` verify-full leg of #521, the mysql-family-source × `pg16` grid, the
+matrix with the `pg17-tls` verify-full leg of #521, the mysql-family-source × `pg17` grid, the
 `pg17` + `pg18` + `pg19` source job with the S2a-tls walsender-over-TLS leg, the multi-server
 job, and the unit tests. A `workflow_dispatch` with `full_matrix` switches to
 `scripts/ci-cells.sh --cells full` — the comprehensive 38 cells: every flavor's own chaos cell
@@ -926,10 +930,11 @@ Workflows in `.github/workflows/`:
     gate reads (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files,
     and the manifest and lockfile are not prose: the map routes each of them to the full set. The
     other workflow files are not on that list: `publish-image.yml` routes to `base e2e`, and
-    `nightly.yml` and `ci-full-label.yml` to `base` under `.github/*` — a pull request that touches
-    one of them runs those jobs, not the full set. `src/scale_check.rs` is the exception at the
-    other end: a `cfg(test)`-only report of the lib test binary that no cell reads, so it routes to
-    `base` alone, its leg in `scripts/ci-cells.sh` is `none`, and the debug lib steps of `ci.yml`
+    `nightly.yml`, `soak.yml` (the graph it calls, #327) and `ci-full-label.yml` to `base` under
+    `.github/*` — a pull request that touches one of them runs those jobs, not the full set.
+    `src/scale_check.rs` is the exception at the other end: a `cfg(test)`-only report of the lib test
+    binary that no cell reads, so it routes to `base` alone, its leg in `scripts/ci-cells.sh` is
+    `none`, and the debug lib steps of `ci.yml`
     (`unit tests`, `features`) filter it out with `--skip scale_check::core_scale` — the sweep costs
     850 s in debug and its wall column there means nothing. The `none` leg is what tells the
     self-test that the run which has that test is the nightly. There is no
@@ -947,10 +952,11 @@ Workflows in `.github/workflows/`:
     pushed again (a finished PR where the author adds the label instead of an empty commit), not the
     only way to get it. The `pull_request` event does not fire on a label, so adding it costs exactly
     one run; when that run is green, `scripts/ci-cover.sh` lets it cover the PR's next run of the
-    same sha. That dispatch is a `workflow_dispatch`, so it carries the 30-minute soak; the PR's own
-    `ci:full` run never does — no pull request runs the 30-minute smoke (`scripts/ci-cells.sh`
-    rule 6), so a pull request's run can never be the proof for a manual run. Any other label starts
-    only `ci-full-label.yml`, whose one job is skipped.
+    same sha. That dispatch is a `workflow_dispatch` too, and since #327 it runs exactly what the PR's
+    own `ci:full` run runs: the 30-minute smoke is no check of `ci.yml` at all (it is `soak.yml`'s
+    `soak-smoke`, `scripts/ci-cells.sh` rule 6), so the two differ only in their event, and a completed
+    successful pull request run of the same head covers a manual run like any other tier (the cover
+    bullet below). Any other label starts only `ci-full-label.yml`, whose one job is skipped.
   * the label **`ci:selected`** on a pull request runs the PATH-SELECTED required set — the
     units a *ready* pull request of the same diff runs — on the **draft** (owner, 2026-12-06:
     "will it speed up ci/cd?"). It is not the cheap draft base set and not the comprehensive
@@ -984,9 +990,13 @@ Workflows in `.github/workflows/`:
     30-minute smoke, which the nightly runs on main. Concurrency is per workflow and ref: the
     next push to a pull request's branch cancels its in-flight run, a run of `main` is never
     cancelled — one goes, at most one waits, and a newer merge replaces the waiting run.
-  * a **manual run** (`workflow_dispatch`, `gh workflow run ci.yml --ref <branch>`) gets the
-    comprehensive set *with* the 30-minute soak: that is how a branch proves the smoke before
-    merge. Its `long_soak` box adds the two advisory cluster legs.
+  * a **manual run** (`workflow_dispatch`, `gh workflow run ci.yml --ref <branch>`) gets the same
+    comprehensive set of `ci.yml` a push to `main` gets, so no 30-minute smoke in it: that smoke is a
+    job of `soak.yml` since #327. A branch proves the smoke and the two advisory cluster legs with
+    `gh workflow run nightly.yml --ref <branch> -f long_soak=true` (without the box, that run proves
+    the smoke alone) — the wrapper's `soak` job forwards that box to `soak.yml`, and dispatching
+    `soak.yml` by name works once the file is on the default branch (`ci.yml` has no `long_soak` box
+    any more).
   * **one proof per commit** (lv-super, 2026-12-03): a run of `ci.yml` short-circuits when a
     COMPLETED, SUCCESSFUL run of `ci.yml` on the SAME head sha already passed every check this run
     would run. The `scope` job asks `scripts/ci-cover.sh --decide`; on a cover the scope keys come
@@ -1002,23 +1012,32 @@ Workflows in `.github/workflows/`:
       (full ≥ ready ≥ fast), so every check name this run needs — from `scripts/ci-cells.sh --jobs`,
       the same names `ci ok` reads — is among the candidate's SUCCESSFUL job names. A tier is read
       off the candidate's own job names, never off a label.
-    * a manual run's proof set also holds its 30-minute smoke (and, with the `long_soak` box, the two
-      advisory cluster legs): no pull request starts them, so no pull request covers a manual run.
+    * no run of `ci.yml` has a manual-only check any more (#327): the 30-minute smoke and the two
+      advisory cluster legs are `soak.yml`'s jobs, so a manual run's proof set is exactly the
+      comprehensive set of this file and a completed successful pull request run of the same head
+      covers it under the same all-or-nothing rule. A run of `soak.yml` is never covered: the schedule
+      proves its own tree and a manual run of it is an explicit ask.
     * a stale proof is no proof: the candidate started within `LV_COVER_MAX_AGE_HOURS` (24) and at or
       after the pull request's base commit date, so a run from before `main` moved — which tested an
       older merge ref — never covers.
-  * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak jobs only — `soak-smoke` and
-    `report`, below — because every push to `main` already ran the comprehensive set on that very
-    commit; the two jobs it runs outside that called graph are its own advisory reports,
-    `scale` ([the nightly scale report](#the-nightly-scale-report)) and `throughput`
+  * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak graph only — `soak.yml`'s `soak-smoke`,
+    its `soak-proved` guard, the two advisory cluster legs and `report`, below — because every push to
+    `main` already ran the comprehensive set on that very commit; the two jobs it runs outside that
+    called graph are its own advisory reports, `scale`
+    ([the nightly scale report](#the-nightly-scale-report)) and `throughput`
     ([the nightly throughput report](#the-nightly-throughput-report)).
   * **the soaks**: the 5-minute `soak-pr` on `mysql84` and `mariadb1011` is the pull request's
     soak; it runs wherever the map's `soak` unit leads (`tests/soak.rs`, `tests/common/soak*`,
     the orchestration and the replication core) and in every comprehensive run. The 30-minute
-    `soak-smoke` is NEVER a pull request's check, not `ci:full` and not a diff of the soak's own
-    files: `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails
-    the map if it ever stops doing that. It is the nightly's on `main` and a manual run's on a
-    branch.
+    `soak-smoke` of `soak.yml` is NEVER a pull request's check, not `ci:full` and not a diff of the
+    soak's own files, and that is held in three places, none of them the wording of a job's `if:`:
+    `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails the map if
+    it ever stops doing that; `soak.yml` has no `pull_request` trigger at all — grep `^on:` of
+    `.github/workflows/soak.yml` for it (`workflow_call` and `workflow_dispatch` only, main
+    ~:46-60) — and the self-test fails if it grows one, or if `ci.yml` ever calls `soak.yml`; and
+    `soak-proved` turns any run of that graph red whose smoke did not actually run and pass, so an
+    excluded leg cannot pass as a nightly that ran. It is the nightly's on `main` and a manual run
+    of the nightly's on a branch.
   * a test whose subject is a **PostgreSQL target** (`pg::servers_or_skip`,
     `LAZYVIEW_TEST_PG_DSNS`) does not belong in the catch-all shard of the integration cells: no
     cell has a PostgreSQL server, so there it can only print `SKIP`, and the job-ending skip guard
@@ -1035,7 +1054,7 @@ Workflows in `.github/workflows/`:
     built manifest, so a leg whose filter matches no test, or a test no job selects, breaks the
     build instead of shipping uncovered. Concretely:
     `tests/xa.rs::xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read` runs in
-    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)", on pg16 (the
+    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)", on pg17 (the
     comprehensive tier) or pg19 (the fast one) next to the `mysql84` source, and the cells never
     get it.
 * **What a pull request lands on** (lv-super, 2026-12-03): every check
@@ -1072,23 +1091,68 @@ Workflows in `.github/workflows/`:
   the job summary with its issue — and a listed test that PASSES fails the step until its line is
   removed, so a declared red cannot outlive the issue that justified it (the gate's own parser is
   checked by `--self-test` in the lint job).
-* The PostgreSQL jobs: `integration-pg` (every supported major as a TARGET on the baseline
-  source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon; a run of the `pg`
-  unit alone gets the newest GA major, `pg19`, and `pgall` or a full run the whole grid),
-  `integration-pg-multi` (every MySQL-family source against the baseline target `pg16`; the
-  `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE over the majors its floor keeps,
-  `pg17` + `pg18` + `pg19` — `MIN_SOURCE_MAJOR` in `src/pgsrc/transport.rs`; `pg14`–`pg16` stay in
-  `docker-compose.test.yml` because the TARGET jobs read every major), with the
+* A step's commands do not have to sit inside the workflow file. GitHub parses a `run:` block that
+  contains an interpolation as **one expression**, and an expression has a length cap (quoted 21,000;
+  every byte of the block counts, block-scalar comments included). Past the cap the whole file fails
+  to parse: no job of the run starts, there is no failing step to read, and the only symptom is a 422
+  `Exceeded max expression length` from the workflow that dispatched the file — `ci-selected-label.yml`
+  (#689, the way #482's wall was found). So a step body big enough to approach the cap is a script the
+  step calls: the `integration` job's shard-D step is `run: scripts/ci-shard-d.sh` — 21 characters, no
+  interpolation — with the four matrix values its body reads arriving as that step's `env:` entries
+  (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`,
+  `.github/workflows/ci.yml:2373-2376`). Its block had reached 18,406 of those characters with 10
+  interpolations, so the next row of its filter list was the cliff. Such a script says which step it
+  is with a marker line in its header, within its first eight lines:
+
+  ```
+  # ci-run-block: integration "integration tests (shard <shard>)"
+  ```
+
+  Only the job id is read — the reader takes the line's third field — and the quoted step name is for
+  the reader's eye; the eight-line window is the `head -n 8` of the two readers, which discover these
+  files the same way. They are the gates that read a step's scope out of `ci.yml`, and both run in
+  `lint`: `scripts/ci-cells.sh`'s `invocations()` attributes the script's
+  `scripts/ci-run-binaries.sh` runs to the named job (its `step_scripts()` discovery and the reader:
+  `scripts/ci-cells.sh:994-1037`), so the rule "the workflow runs exactly the binaries the legs say"
+  still sees shard D's per-flavor `ddl` run — a binary no leg names, which is why case 3a of its
+  `--self-test` (`scripts/ci-cells.sh:1075-1085`) pins exactly that — and
+  `scripts/named-flakes-check.sh` runs its workflow extractor over the same marked scripts
+  (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
+  its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
+  `--exact`/`--skip` filters that now live in the script stay checked, in the scope they were read in
+  before the move. The two self-tests cover the marker from different sides: `ci-cells.sh --self-test`
+  proves the marked side, since the case 3a pin above is what fails when the marker line is dropped,
+  and `named-flakes-check.sh --self-test` proves both sides — its `phantom_script_case` name blocks
+  inside a marked step script, while the same name in an unmarked one is ordinary shell its extractor
+  never reads (`scripts/named-flakes-check.sh:1228-1239`). So a new step body under `scripts/` needs
+  that one line and nothing else — and losing it is the trap: the step's scope vanishes from both gates
+  **silently**, and only a self-test says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
+  with no pull request (`gh workflow run ci.yml --ref <branch>`): GitHub answers the dispatch itself at
+  once, so an over-cap block is a 422 there in seconds rather than an hour of a run that never started
+  — and it proves the file only, never the checks, which are the pull request's own run's job (the
+  bullets above).
+* The PostgreSQL jobs: `integration-pg` (the majors of the target floor — `pg17` + `pg18` + `pg19` —
+  as a TARGET on the baseline source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the
+  daemon; a run of the `pg` unit alone gets the newest GA major, `pg19`, and `pgall` or a full run
+  the whole grid), `integration-pg-multi` (every MySQL-family source against the baseline target
+  `pg17`; the `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE over the majors its
+  floor keeps, `pg17` + `pg18` + `pg19` — `MIN_SOURCE_MAJOR` in `src/pgsrc/transport.rs`;
+  `pg14`–`pg16` are gone from `docker-compose.test.yml` as well: the target floor of 2026-12-06
+  left them no target code either), with the
   logical-replication smoke, the `pgsrc_transport` walsender legs (stream + ack, transaction
   boundaries + heartbeat, and a TLS leg against `pg17-tls`), the `pgsrc_slot` slot lifecycle, the
   `pgsrc_ha` failover-readiness verdict, the `pgsrc_items` item streams, the `pgsrc_preflight`
   connect probes, the `pgsrc_cursor` cursor
   grammar and the `pgsrc_source_select` build read in steps of their own, each per-major leg run
   on all three pins with the test's own name grepped out of its log so a skip cannot be green.
+  The target floor has a step of its own in `integration-pg` — "target floor (a pre-17 PostgreSQL
+  target is refused at connect)", a `lib` leg
+  (`target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17`) that boots no
+  server and is gated by the same by-name grep; `scripts/ci-cells.sh` keeps it a `base` + `pg` leg.
   On the comprehensive tier `integration-pg` also boots
   `mysql84-tls` (a `mysql:8.4.13` with `--require-secure-transport=ON`, the flag the managed
-  parameter family sets) next to `pg16-tls` and runs the six `tls_harness` cases in the step
-  "harness TLS leg (pg16-tls + mysql84-tls, six cases, blocking)": it sets
+  parameter family sets) next to `pg17-tls` and runs the six `tls_harness` cases in the step
+  "harness TLS leg (pg17-tls + mysql84-tls, six cases, blocking)": it sets
   `LAZYVIEW_TEST_PG_TLS_DSN`/`LAZYVIEW_TEST_PG_TLS_CA` (from `scripts/pg-tls-cert.sh`) and
   `LAZYVIEW_TEST_MYSQL_TLS_DSN` with the require switches — `LAZYVIEW_TEST_REQUIRE_PG_TLS=1`
   turns a missing TLS pair into a panic, `LAZYVIEW_TEST_STRICT=harness_` turns the suite's skip
@@ -1122,17 +1186,40 @@ Workflows in `.github/workflows/`:
   scope), and `scope`, `lint` and `unit tests` must have SUCCEEDED — except on a covered run, where
   `scope` is the only gate that ran and `lint` and `unit tests` are skipped by the cover, their proof
   being the covering run `ci ok` names in its summary with its id, tier and URL. Advisory legs are
-  `continue-on-error` and already report success, and `soak-smoke` is skipped on every pull request:
-  no pull request runs the 30-minute smoke.
-* `nightly.yml` calls `ci.yml` on the schedule (02:17 UTC), where only the soak jobs run — every
-  push already ran the comprehensive set on that very commit, so `scope`, `lint`, `unit tests` and
-  `ci ok` skip there: `soak-smoke`, the 30-minute smoke on `mysql84` and `mariadb1011`, the two
-  advisory cluster legs, and `report`, which opens or updates the one open issue labelled `nightly`
-  after a failed nightly. Both soaks are strict: a soak that skipped fails the job. The long soak
-  is not a CI job — GitHub Actions have time limits, so it runs locally as the release gate
-  ([running the soak](#running-the-soak-the-release-gate)). Besides calling `ci.yml`, the wrapper
-  runs two jobs of its own, both advisory and both outside the called graph: `scale` (check name
-  `dedup core scale (per-unique-id, advisory)`), the in-process report of the dedup core described
+  `continue-on-error` and already report success. The bounded `soak-pr` is in its list and the
+  30-minute smoke is not: since #327 `soak-smoke` is a job of `soak.yml`, so `ci ok` judges only what
+  `ci.yml` itself can run — and no pull request runs the smoke either (rule 6 of the map).
+* `nightly.yml` calls `soak.yml` on the schedule (02:17 UTC), the graph that holds the nightly's jobs
+  (#327) — `soak-smoke`, the 30-minute smoke on `mysql84` and `mariadb1011`, its `soak-proved` guard,
+  the two advisory cluster legs, and `report`, which opens or updates the one open issue labelled
+  `nightly` after a failed nightly. A run of it holds none of `ci.yml`'s checks — no `scope`, `lint`,
+  `unit tests` or `ci ok`: every push to `main` already ran those on that very commit. The graph is a
+  file of its own rather than a slice of `ci.yml` because GitHub checks a called reusable workflow's
+  WHOLE graph against the caller's permission ceiling, `if`-skipped jobs included: calling `ci.yml`
+  forced this read-only schedule to grant the `packages`/`attestations`/`id-token` write its
+  `image`/`release` jobs ask for (#326, #327). The smoke is strict — `LAZYVIEW_TEST_STRICT=soak_` plus
+  the job's own skip guard — so a soak that skipped fails the job (the bounded `soak-pr` is strict the
+  same way).
+* `soak-proved` (check name `soak smoke proved (guard)`) is the nightly's honesty guard (#717).
+  `soak-smoke` is the schedule's MANDATORY leg, and a SKIPPED job does not redden a run, so a nightly
+  that ran no smoke could report success. The guard `needs: [soak-smoke]`, keeps its own `!cancelled()`,
+  carries no `continue-on-error`, and exits non-zero unless `needs.soak-smoke.result` is `success`. It
+  also prints `github.event_name` on every run of the graph — the name #717 had to measure rather than
+  guess, because inside a called reusable workflow it is the CALLER's trigger, never `workflow_call`
+  (which is why the two advisory legs' `schedule` arm matches on the nightly). An event name is
+  therefore a fine way to EXCLUDE an event and a bad way to MANDATE one: a name that stops matching
+  skips the job GREEN. So `soak-smoke`'s `if:` says only what must be excluded
+  (`!cancelled() && github.event_name != 'pull_request'`) and the mandate rests on the guard's outcome.
+  Rule 6 of `scripts/ci-cells.sh --self-test` keeps both honest: the smoke's `if:` must keep its
+  `!cancelled()`, must be able to come out false and must not select the pull request; `soak.yml`'s
+  `on:` must stay free of a `pull_request` arm and `ci.yml` must never call `soak.yml`; and the guard
+  must still need the smoke, keep its `!cancelled()`, and still END THE RUN on that one comparison —
+  the words of its step are free, its verdict is not.
+* The long soak is not a CI job — GitHub Actions have time limits, so it runs locally as the release
+  gate ([running the soak](#running-the-soak-the-release-gate)).
+* Besides calling `soak.yml`, the wrapper runs two jobs of its own, both advisory and both outside
+  that called graph: `scale` (check name `dedup core scale (per-unique-id, advisory)`), the in-process
+  report of the dedup core described
   in [the nightly scale report](#the-nightly-scale-report), and `throughput` (check name
   `nightly throughput (advisory, <leg>)`, one job per leg — `mysql97`, `mariadb123`,
   `mysql97-pg19`), the release-build rates of `tests/bench_throughput.rs` described in
@@ -1143,7 +1230,16 @@ Workflows in `.github/workflows/`:
   `scope` output, a check name in `scripts/ci-cells.sh --jobs` or a slot in `ci ok`'s allowlist —
   putting either in `ci.yml` would only add a job every pull request's run has to skip. A
   `workflow_dispatch` of the nightly takes `scale_only` or `throughput_only` (default off) to run
-  one of the two alone: how a branch proves a check without running the soak graph.
+  one of the two alone: how a branch proves a check without running the soak graph. Its third box,
+  `long_soak`, asks the called graph for the two advisory cluster legs, and the `soak` job forwards it
+  COERCED — the line `long_soak: ${{ inputs.long_soak == true }}` in the `soak` job's `with:`
+  (`.github/workflows/nightly.yml`, main ~:335 — grep for that exact string, the needle rule 11
+  greps for). The `== true` is the fix, not decoration (#717): `inputs` exists only for
+  `workflow_dispatch`, so the bare `${{ inputs.long_soak }}` hands the call a null on the schedule
+  and GitHub refuses the whole call before the called graph is built — #717's nightly went red with
+  `nightly.yml`'s own jobs green, no `soak.yml` job at all, and no failed step in the log. Rule 11
+  of `scripts/ci-cells.sh --self-test` pins the coercion, so tidying it back to the bare input
+  fails the map instead of reopening the issue.
 * `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
   offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
   end-to-end run.

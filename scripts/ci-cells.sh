@@ -12,8 +12,10 @@
 #   scripts/ci-cells.sh --soak30-names          the check names of the 30-minute smoke (its own matrix;
 #                                               NEVER one a pull request runs, so never from --jobs)
 #   scripts/ci-cells.sh --nightly-jobs          the job ids of soak.yml, the graph nightly.yml calls
-#                                               (soak-smoke and the two advisory legs, #327): the jobs the
-#                                               map knows that are not in ci.yml
+#                                               (soak-smoke, its `soak-proved` guard #717, and the two
+#                                               advisory legs): the jobs the map knows are NOT in ci.yml,
+#                                               so rule 6 refuses any of them there -- which is what keeps
+#                                               the guard from being swapped for a same-named stub
 #   scripts/ci-cells.sh --required BASE HEAD    the blocking check names a ready PR with that diff must pass
 #   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
 #                                               LABELS in the environment and the PR's files on stdin
@@ -46,7 +48,8 @@
 #           graph nightly.yml calls (self_test rule 6 keeps it off every pull request and keeps the
 #           names coming from that file)
 #   pg      the PostgreSQL target on its newest GA major (pg19)
-#   pgall   the PostgreSQL target on every major + its chaos scenarios + every MySQL-family source x pg16
+#   pgall   the PostgreSQL target on every major the target floor keeps (pg17-pg19) + its chaos
+#           scenarios + every MySQL-family source x pg17
 #   pgsrc   the PostgreSQL source: pg17 + pg18 + pg19, the majors the owner's source floor keeps
 #   multi   the multi-server job (mysql84 + percona97 + mariadb130)
 #   e2e     the image smoke + end-to-end + the image scan
@@ -226,10 +229,11 @@ tests/pgsrc_preflight.rs                 base lts pgsrc
 tests/pgsrc_cursor.rs                    base lts pgsrc
 # the metadata DDL of src/meta/postgres.rs (PR #667 r2): its one test applies the full DDL, every
 # migration and the saved position against a real PostgreSQL server, so it is a `pg` leg of the
-# step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg16 to
+# step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg17 to
 # pg19), with the same require-by-name gate the targets_pg_ legs use. The tables are ordinary
-# tables, not a replication slot, so the source floor does not apply and pg16 is a leg like any
-# other. A group cell has no PostgreSQL target of its own to name, so there the test would only
+# tables, not a replication slot, so it is not the source floor that bounds that list but the target
+# floor (MIN_TARGET_MAJOR, the owner ruling of 2026-12-06), and that one is 17 too. A group cell has
+# no PostgreSQL target of its own to name, so there the test would only
 # print a SKIP for the guard of #285 to turn red: as a leg of `pg` alone it lands in the --skip
 # list of the cells instead. Rule 2 fails when the legs run where this rule does not route, and
 # rule 7 pins both sides from the map. (No apostrophe: this block sits inside a single-quoted
@@ -245,14 +249,48 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # inside a single-quoted assignment.)
 tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
-# the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
+# the S2g item stream (#57) and the publication gate of #668-s follow-up: three tests, each needing a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
-# Relation message a row depends on, which a replication session refuses to answer. It is a `pgsrc`
-# leg of the step "items + descriptions + ack (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
-# with the same require-by-name gate. A group cell has no source, so there it would only print a
-# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
-# instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
+# Relation message a row depends on, which a replication session refuses to answer (and the third one
+# also needs TWO publications over ONE table, to read the same TRUNCATE twice: as a message where the
+# publish list carries truncate and as nothing where it does not). They are `pgsrc` legs of the steps
+# "items + descriptions + ack", "generic arm + position" and "the publication decides a TRUNCATE"
+# (pg17 + pg18 + pg19, blocking) of integration-pgsrc, each with the same require-by-name gate. A group
+# cell has no source, so there each would only print a SKIP for the guard of #285 to turn red; as a leg
+# of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
+# does not route, and rule 7 pins both sides.
+# Counted with the S2h row decode this PR adds, the file carries FOUR legs and this rule routes all
+# four: the fourth is the step "row decode, one column per type family", which reads a real slot the
+# same twice over and is the leg that reads the CELLS of the record - one column of every type family
+# a PostgreSQL column has, Datum by Datum, against the rendering the server itself prints for each
+# type (the trailing zero of a numeric(10,2), the normalised spacing of jsonb, the hex prefix of
+# bytea), which no lib test holding hand-built bytes can pin. It is a `pgsrc` leg of its own step
+# with the same require-by-name gate, so the reasoning above holds for it unchanged: never in a group
+# cell, always in the --skip list.
 tests/pgsrc_items.rs                     base lts pgsrc
+# the S2i slot metrics (#57): its two tests read a real slot through PgReader and compare the two
+# numbers /metrics publishes for it against the server that owns the slot -- the acked position
+# against confirmed_flush_lsn of that slot, the gap against pg_current_wal_flush_lsn, and the bound
+# the warning names against what pg_settings prints for max_slot_wal_keep_size -- so both need a
+# PostgreSQL SOURCE twice over, a walsender session and a catalog session, exactly as the suite above
+# does. They are the two `pgsrc` legs of the step "slot gauges + the keep_size warning (pg17 + pg18 +
+# pg19, blocking)" of integration-pgsrc, with the same require-by-name gate. A group cell has no
+# PostgreSQL source to hold a slot, so there both tests would only print a SKIP for the guard of #285
+# to turn red; as legs of `pgsrc` they land in the --skip list of the cells instead. Rule 2 fails when
+# a leg runs where this rule does not route, and rule 7 pins both sides from the map. (No apostrophe:
+# this block sits inside the single-quoted MAP assignment.)
+tests/pgsrc_metrics.rs                   base lts pgsrc
+# the S3d catalog re-check (#57): its test holds a live slot open through ALTER TABLE and DROP
+# TABLE, so it needs a PostgreSQL SOURCE twice over like the suite above — the walsender session for
+# the changes and the ordinary session for the one pg_catalog statement of the flush. It is a
+# `pgsrc` leg of the step "catalog re-check (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
+# with the same require-by-name gate. The statement COUNT (one per flush, zero per event, the
+# query_typed form) is proved by a statement-log seam in the lib tests, not on the server, so only
+# the catalog-answer test is a live leg. A group cell has no source, so there it would only print a
+# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
+# instead. Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides.
+# (No apostrophe: this block sits inside a single-quoted assignment.)
+tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # the S3a xid visibility fence (#57): its two tests drive the fence on a real server — the reader
 # batch the stream itself filled fences Exact, a transaction a second session holds open answers
 # NotYet (the live meaning of pg_visible_in_snapshot saying no, the one state a flush must not
@@ -279,7 +317,7 @@ tests/pgsrc_flags.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
-# docker-compose.test.yml (pg16-tls and the TLS-requiring mysql84-tls), which only the comprehensive pg
+# docker-compose.test.yml (pg17-tls and the TLS-requiring mysql84-tls), which only the comprehensive pg
 # tier boots, so the route is the one tests/indexes.rs uses -- the cheap tier cells plus the pgall job
 # that runs them. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/tls_harness.rs                     base lts slow pgall
@@ -404,7 +442,8 @@ src/lib.rs                               base lts
 # only print a SKIP, which #285's skip guard turns red. As legs of `chaos` and `pgall` they fall into
 # the cells' --skip args by the rule above, and run for real where ci.yml runs them: m3 in the chaos
 # cells' step "recovery kills", m1 in integration-pg's "recovery kill on a PostgreSQL target" (that
-# step needs the comprehensive set's pg16, so the leg is `pgall`, tests/chaos.rs's shape).
+# step needs the comprehensive set's PostgreSQL target, so the leg is `pgall`, tests/chaos.rs's
+# shape).
 # The S2a walsender transport (#482) is the same shape: its tests open a real walsender session and
 # assert the SERVER's confirmed_flush_lsn, so they need a PostgreSQL SOURCE; a group cell has none, so
 # tests/common/pg.rs's servers_or_skip would only print a SKIP, which #285's guard turns red. As legs
@@ -427,9 +466,9 @@ src/lib.rs                               base lts
 # a beat a full queue drops, the byte charge of the new events — is the new lib tests under
 # `pgsrc::walsender::tests::`, which the same "walsender loop" step names one by one.
 # The #521 TLS legs of `lib` are that shape on the target side: the two verify_full_* tests of
-# src/target/postgres/connect.rs open a real TLS connection to the pg16-tls target, and only the
+# src/target/postgres/connect.rs open a real TLS connection to the pg17-tls target, and only the
 # comprehensive set starts that service, so in a group cell they would only print a SKIP. As a leg
-# of `pgall` (the unit of the pg=full tier, the one that puts pg16-tls in SERVICES) they run for real
+# of `pgall` (the unit of the pg=full tier, the one that puts pg17-tls in SERVICES) they run for real
 # in integration-pg's step "PostgreSQL target TLS leg", which greps each name and refuses a SKIP.
 #
 # S2c (#57) is the same shape again: both tests of tests/pgsrc_slot.rs need a PostgreSQL SOURCE (a
@@ -457,10 +496,27 @@ src/lib.rs                               base lts
 # as Reader::next answers, which is what the engine's on_item sits on, and it needs a source for the
 # same two reasons plus a slot to compare the persisted position against. The step is "generic arm +
 # position (pg17 + pg18 + pg19, blocking)"; the four names under `engine::stream::tests::` that pin
-# the arm's answers (a change refused with a message naming S2h, the no-change items accepted, the
-# drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
+# the arm's answers (a change refused with a message naming S2h's decode and S2j's feed, the
+# no-change items accepted, the drain queue's charges, and the config refusal that keeps the arm
+# unreachable) are named one by one
 # in "postgres source code", beside the six that pin the mapping below it.
 #
+# S2i (#57) is the same shape again, on what the engine publishes for a slot. The two tests of
+# tests/pgsrc_metrics.rs read a real slot through PgReader and compare the two gauges' numbers with
+# the server that owns the slot: lazyview_pg_flush_lsn against that slot's confirmed_flush_lsn after
+# the ack (the position a restart really resumes from), lazyview_pg_slot_lag_bytes against the server's
+# own pg_current_wal_flush_lsn and against what the burst it just wrote costs, and the bound of the
+# warning against what pg_settings prints for max_slot_wal_keep_size on a session that was opened with
+# that setting (the parse of both of the setting's shapes is proven live, not only in the unit test).
+# Like the two suites above, they need a source twice over — the walsender session and the catalog
+# session — so the cells skip them and the step "slot gauges + the keep_size warning
+# (pg17 + pg18 + pg19, blocking)" of integration-pgsrc runs each by name with the same gate. Their
+# scripted half needs no server and is named in the two steps that already own those modules:
+# pgsrc::walsender::tests::the_two_positions_the_slot_gauges_are_measured_from (the two positions the
+# walsender shares, in the "walsender loop" step beside the backpressure test whose queue it also
+# reads now) and pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked
+# with the two slot rules — the parse and the one-line-per-crossing latch — in "postgres source code"
+# beside the six stream tests and the slot rules of S2c.
 # H1 (#57, the failover plan) is the same shape a fourth time: the three tests of
 # tests/pgsrc_cursor.rs ask the server for the LSN text and order (pg_lsn output and operators)
 # and for the cluster identity (pg_control_system, current_database) that the copy-set Cursor
@@ -522,7 +578,7 @@ src/lib.rs                               base lts
 # they are into every suite (28 of its 34 tests), and the cells run them in the other binaries. All six
 # cases are
 # `pgall` legs of the one step that has both servers, integration-pg's "harness TLS leg" -- the tier
-# that puts pg16-tls AND the TLS-requiring mysql84-tls in that job's SERVICES. Four of them are the
+# that puts pg17-tls AND the TLS-requiring mysql84-tls in that job's SERVICES. Four of them are the
 # PostgreSQL half (pg_stat_ssl says TLS for a DSN that asks and plaintext for one that does not, and the
 # host-name and `verify-ca` refusals), two the MySQL-family half (`Ssl_cipher` for `require_ssl=true`,
 # and the refusal of the same DSN with every TLS parameter stripped).
@@ -542,7 +598,7 @@ src/lib.rs                               base lts
 # (supervisor-off group, shard D, supervisor off)" exactly that way, while every local run had the test
 # for real. So it is a leg of `pg`: the cells lose it to --skips by the rule above (neither shard-D leg is
 # given it any more) and integration-pg runs it for real in its step "XA rows shed on a PostgreSQL target"
-# -- mysql84 next to pg16 on the full tier, next to pg19 on the fast tier, the pair its precedent uses
+# -- mysql84 next to pg17 on the full tier, next to pg19 on the fast tier, the pair its precedent uses
 # (the indexes PostgreSQL leg, ci.yml step "indexes (postgres target)", with the require-by-name gate of
 # the #521 TLS leg). `pg` and not `pgall`: the step runs in BOTH tiers of that one job, and integration-
 # pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
@@ -553,6 +609,15 @@ src/lib.rs                               base lts
 # majors the source floor keeps -- they are legs of pgsrc alone (the step "build read of a PostgreSQL
 # source" of integration-pgsrc runs them by this filter), so the cells skip them: a cell has no
 # PostgreSQL source to run a plan read against and each would only print a SKIP.
+# The target floor (owner ruling 2026-12-06, "we dont need to support <17 target") adds one lib leg
+# of its own: `target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17` names
+# the number MIN_TARGET_MAJOR refuses, the way the two `pgsrc::transport::tests::` legs above name
+# the source's floor. It needs no server — the answer it checks is the number, not a socket — so it
+# is a `base` leg like every other lib test, and a `pg` leg on top: ci.yml's step
+# "target floor (a pre-17 PostgreSQL target is refused at connect)" of integration-pg names it with
+# the require-by-name gate, so the job that owns the target proves the floor too. `pg` and not
+# `pgall`: the step runs in BOTH tiers of that job, exactly like the
+# `target::postgres::live::` leg below.
 # The SQL audit (task_e8ea84d243ab, 2026-12-10) adds two lib legs rows below:
 # `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
 # setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
@@ -568,6 +633,20 @@ src/lib.rs                               base lts
 # "catalog live SQL leg" of integration-pgsrc with LAZYVIEW_TEST_REQUIRE_PG=1, the slot legs'
 # shape above. Both filters are the whole module, so rule 5 requires every new leg by name in its
 # step — a leg that stops running turns that step red instead of vanishing quietly.
+# The GROUP BY scoping legs (S4d, #57) are the same shape a third time: the three legs of
+# `pgsrc::group_scope` (the in-crate src/pgsrc/group_scope.rs, gated like fn_vocab's) run the
+# statements whose answers Scoping::POSTGRES carries — `GROUP BY <alias>` resolving and `HAVING
+# <alias>` answering 42703, a grouped PRIMARY KEY determining the row while a UNIQUE NOT NULL key,
+# half a composite key, an expression on a key and another table's key in a join all answer 42803,
+# and LATERAL plus DISTINCT ON running on the server while lazyview refuses both by name — on the
+# three majors the source floor keeps. They are legs of pgsrc alone (the step "GROUP BY scoping
+# live SQL leg" of integration-pgsrc runs them by name, per major, with REQUIRE_PG=1 and
+# STRICT=pgsrc_): a group cell has no PostgreSQL source to ask, so each would only print a SKIP and
+# the #285 guard would turn the cells red. The filter is the whole module, so rule 5 asks every new
+# leg to be named in that step too. The analyzer's half of the same claims — the plans the flags
+# produce, both directions of each — is the lib tests in src/analyzer/tests/group_scope.rs, which
+# every lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP
+# rows both route base).
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -575,6 +654,7 @@ lib                 pgsrc::tests::                                  base pgsrc
 lib                 pgsrc::walsender::tests::                                   base pgsrc
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
+lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
 lib                 target::postgres::connect::tests::verify_full_  pgall
 lib                 target::postgres::live::                        pg
 lib                 scale_check::                               none the nightly report of the dedup core: the scale job of .github/workflows/nightly.yml measures it in release, advisory and never on a pull request, and the debug lib steps of ci.yml filter it out
@@ -605,7 +685,12 @@ pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
+pgsrc_items         pgsrc_decoded_row_reads_every_type_family_the_server_prints        pgsrc
+pgsrc_items         pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it  pgsrc
 pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
+pgsrc_metrics       pgsrc_metrics_publishes_the_slots_positions_for_the_gauges  pgsrc
+pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size  pgsrc
+pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
 pgsrc_flags         pgsrc_flags_the_catalog_answers_for_the_copy_set_flags      pgsrc
@@ -616,6 +701,7 @@ lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::fn_vocab::                                 pgsrc
+lib                 pgsrc::group_scope::                              pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc
@@ -763,13 +849,18 @@ cells_json() { # units...
 # the `name:` of a job (plain names; the matrix jobs are rendered below). The awks read to the
 # end: an early exit would SIGPIPE `git show` and fail the pipeline under pipefail.
 CI_YML=.github/workflows/ci.yml
-# #327: the nightly's jobs -- `soak-smoke`, `gr84-mp`, `galera114-rsu` -- live in soak.yml, the graph
-# nightly.yml calls, because a called reusable workflow's WHOLE graph is checked against the caller's
-# permission ceiling, and ci.yml's graph carries the publishing `image`/`release` jobs. The map here
-# is still the one definition of what CI runs, so the name and invocation readers cover BOTH files: a
-# check name of the nightly's smoke is as much this map's as a check name of `integration`.
+# #327: the nightly's jobs -- `soak-smoke`, its `soak-proved` guard (#717), `gr84-mp`, `galera114-rsu` --
+# live in soak.yml, the graph nightly.yml calls, because a called reusable workflow's WHOLE graph is
+# checked against the caller's permission ceiling, and ci.yml's graph carries the publishing
+# `image`/`release` jobs. The map here is still the one definition of what CI runs, so the name and
+# invocation readers cover BOTH files: a check name of the nightly's smoke is as much this map's as a
+# check name of `integration`. That is exactly why the list has to be COMPLETE: `job_name` reads both
+# files, so an id missing here is answered by a same-named job ANYWHERE (rule 9's --names cannot see the
+# difference), and rule 6's loop here refuses these ids in ci.yml only for the ids it holds. `soak-proved`
+# joined it for #717: deleting it from soak.yml and adding a stub that prints ok to ci.yml was otherwise
+# invisible to the self-test -- the nightly loses its guard and the map still prints ok.
 SOAK_YML=.github/workflows/soak.yml
-NIGHTLY_JOBS=" soak-smoke gr84-mp galera114-rsu "   # job ids that live in $SOAK_YML, not in $CI_YML
+NIGHTLY_JOBS=" soak-smoke soak-proved gr84-mp galera114-rsu "   # job ids that live in $SOAK_YML, not in $CI_YML
 yml_text() { local f=$1; if [ -n "${CI_REF:-}" ]; then git show "$CI_REF:$f"; else cat "$f"; fi; }
 ci_text() { yml_text "$CI_YML"; }
 # soak.yml at CI_REF may not exist yet (--required asks a branch that predates #327): an empty answer is
@@ -969,8 +1060,8 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) and the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) on the same pair"
-  echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) and the target floor's own lib test on the same pair"
+  echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
   echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
@@ -1047,6 +1138,91 @@ invocations() {
       if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
       cont = 0; flush(line) }
   ' "$CI_YML" "$SOAK_YML" $(step_scripts)
+}
+
+# The teeth of #717's guard, read by rule 6. soak.yml's `soak-proved` is the one job that reddens a
+# nightly which ran no 30-minute smoke, so the map pins that it still JUDGES the smoke. The step's WORDS
+# are free -- the read may be the SMOKE_RESULT env or an inline `${{ needs.soak-smoke.result }}`, the test
+# may be `[` or `[[`, the two operands may swap -- its VERDICT is not: one top-level `if` whose whole
+# condition is that one value compared against the literal `success` with `!=`, and a then-branch that ends
+# the run. Every other shape is a guard that judges nothing, and a guard that judges nothing is exactly how
+# #717 stayed a green nightly with no soak in it. Reads the job block (rule 6's extraction) on stdin and
+# prints one word, for rule 6 to put a message on:
+#   ok        the guard bites
+#   none      no comparison of the smoke's result with `success` is left in the step
+#   detached  what it compares is not a value THIS job binds to needs.soak-smoke.result -- a constant
+#             reads the same on every night, which is the "made constant" shape
+#   positive  it tests FOR success instead of against it: red on a good nightly, green on an empty one
+#   crowded   the condition is more than that one comparison, so an added clause can neuter it silently
+#   toothless it compares, but the failing branch never exits nonzero (`exit 1` gone, or turned to exit 0)
+soak_guard_verdict() {
+  awk '
+    function trim(s)  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    # How far a line is indented. The script of a step has its OWN top level: the indentation of its
+    # first line after `run: |`. A comparison tucked inside another `if` is not the guard judging anything.
+    function indent(s,   p) { p = match(s, /[^ \t]/); return (p ? p - 1 : 100000) }
+    # an operand stripped of syntax only: the quotes, the $ and the braces of an expansion
+    function strip(s) { gsub(/["\047`]/, "", s); gsub(/[${}[:space:]]/, "", s); return s }
+    function cnt(s, t,   n, x) { n = 0; x = index(s, t); while (x) { n++; s = substr(s, x + length(t)); x = index(s, t) } return n }
+    function word(s, op) { return (s ~ ("(^|[[:space:]])" op "([[:space:]]|$)")) ? 1 : 0 }
+    # a name the step compares is the smoke result only if THIS job binds it to needs.soak-smoke.result
+    function bound(n,   k) {
+      for (k = 1; k <= NR; k++)
+        if (L[k] ~ ("(^|[^A-Za-z0-9_])" n "[[:space:]]*[:=]") && L[k] ~ /needs\.soak-smoke\.result/) return 1
+      return 0 }
+    # the branch a true condition takes, up to its else/elif/fi, has to end the run
+    function bites(i,   k, t) {
+      for (k = i; k <= NR; k++) {
+        t = trim(L[k])
+        if (k == i && sub(/^.*then[[:space:]]*/, "", t) == 0) continue
+        if (t ~ /^(else|elif|fi)([^A-Za-z0-9_]|$)/) return 0
+        if (t ~ /(^|[;&|([:space:]])exit[[:space:]]+"?[1-9]/) return 1 }
+      return 0 }
+    # "" for "this line is not a comparison", else the code for the shape that is left
+    function verdict(i,   t, c, r, bangs, ops, neq, a, b, lit, P) {
+      t = trim(L[i])
+      if (t !~ /^(if|elif)[[:space:]]/) return ""
+      c = t; sub(/^if[[:space:]]+/, "", c); sub(/^elif[[:space:]]+/, "", c)
+      sub(/;[[:space:]]*then[[:space:]]*$/, "", c)
+      gsub(/\[\[/, " ", c); gsub(/\]\]/, " ", c); gsub(/\[/, " ", c); gsub(/\]/, " ", c)
+      bangs = 0
+      while (c ~ /^![[:space:]]*/) { bangs++; sub(/^![[:space:]]*/, "", c) }
+      gsub(/[[:space:]]-ne[[:space:]]+/, " != ", c); gsub(/[[:space:]]-eq[[:space:]]+/, " == ", c)
+      r = c; gsub(/!=/, " ", r); gsub(/==/, " ", r)
+      ops = cnt(c, "!=") + cnt(c, "==") + cnt(r, "=") + cnt(r, "&&") + cnt(r, "||") + cnt(r, "!") \
+            + word(r, "-a") + word(r, "-o") + word(r, "-lt") + word(r, "-le") + word(r, "-gt") + word(r, "-ge")
+      if (ops == 0) return ""
+      if (ops != 1) return "crowded"
+      if (cnt(c, "!=") == 1)      { neq = 1; split(c, P, "!=") }
+      else if (cnt(c, "==") == 1) { neq = 0; split(c, P, "==") }
+      else                        { neq = 0; split(c, P, "=") }
+      a = strip(P[1]); b = strip(P[2])
+      if (a ~ /needs\.soak-smoke\.result/ || (a ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && bound(a)))      lit = b
+      else if (b ~ /needs\.soak-smoke\.result/ || (b ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && bound(b))) lit = a
+      else return "detached"
+      if (lit !~ /(^|[^A-Za-z0-9_])success([^A-Za-z0-9_]|$)/) return "none"
+      if ((neq && bangs % 2 == 0) || (!neq && bangs % 2 == 1)) return (bites(i) ? "ok" : "toothless")
+      return "positive" }
+    { L[NR] = $0 }
+    END {
+      # each `run: |` block has its own top level: the indentation of its first line
+      base = -1; inrun = 0
+      for (i = 1; i <= NR; i++) {
+        t = L[i]
+        if (t ~ /^[[:space:]]*run:[[:space:]]*[|>]/) { inrun = 1; base = -1; continue }
+        if (!inrun || t ~ /^[[:space:]]*$/) continue
+        n = indent(t)
+        if (base < 0) base = n
+        if (n < base) { inrun = 0; continue }
+        TOP[i] = (n == base) }
+      code = "none"
+      for (i = 1; i <= NR; i++) {
+        if (!TOP[i]) continue
+        v = verdict(i)
+        if (v == "ok") { print "ok"; exit }
+        if (v != "" && code == "none") code = v }
+      print code
+    }'
 }
 
 # ---- the self-test ------------------------------------------------------------------------------------
@@ -1218,9 +1394,74 @@ self_test() {
     !done && /^  soak-smoke:[[:space:]]*$/ { f = 1; next }
     f && /^  [^ #]/ { done = 1; next }
     f && !done && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; done = 1 }' "$SOAK_YML")
-  [ -n "$sm_if" ] || err "soak.yml's soak-smoke job has no if: the self-test cannot read which events run it"
-  case $sm_if in *pull_request*) err "soak.yml's soak-smoke if names pull_request ($sm_if): the 30-minute smoke is the nightly's";; esac
-  case $sm_if in *schedule*workflow_call*) ;; *) err "soak.yml's soak-smoke if must keep the nightly, schedule and workflow_call: '$sm_if'";; esac
+  [ -n "$sm_if" ] || err "soak.yml's soak-smoke job has no if: the self-test cannot read what runs the nightly's mandatory leg"
+  # #717: this used to demand the WORDS of a positive event list (`schedule` then `workflow_call`, no
+  # `pull_request` anywhere in the line). That is a wording snapshot, and a wording snapshot is what let the
+  # schedule run no soak at all: an `if` that asks github.event_name to be one of a list does not fail when
+  # the name stops matching, it skips the job, and a skipped job is green. Read the INVARIANT instead — the
+  # mandatory leg must keep its status check, must be able to be false, and must not be able to run on a
+  # pull request. The last one is enforced below, where it actually lives: this file's own `on:` arms.
+  case $sm_if in *'!cancelled()'*) ;; *) err "soak.yml's soak-smoke if lost the !cancelled() status check ($sm_if): without it a cancelled run and a run that skipped the mandatory smoke read the same";; esac
+  local sm_rest="${sm_if#*'!cancelled()'}"
+  sm_rest="${sm_rest//'\${{'/}"; sm_rest="${sm_rest//'}}'/}"
+  sm_rest=$(tr -d '[:space:]' <<<"$sm_rest"); sm_rest=${sm_rest//&&/}
+  if [ -z "$sm_rest" ] || [ "$sm_rest" = true ]; then
+    err "soak.yml's soak-smoke if is trivially true ($sm_if): a mandatory leg whose if cannot come out false lets a genuine skip pass as green (#717: a nightly that runs nothing is worse than a red one)"
+  fi
+  case $sm_if in *"== 'pull_request'"*|*'== "pull_request"'*) err "soak.yml's soak-smoke if selects pull_request ($sm_if): the 30-minute smoke is the nightly's, no pull request runs it (#449's ready run 46774329279)";; esac
+  # an "everything except" gate is honest only if the event it excludes IS the pull request
+  if grep -q "event_name != " <<<"$sm_if" && ! grep -qE "event_name != 'pull_request'|event_name != \"pull_request\"" <<<"$sm_if"; then
+    err "soak.yml's soak-smoke if excludes an event other than the pull request ($sm_if): an 'everything except' gate that still includes pull_request would put a 30-minute soak on a pull request"
+  fi
+  # Where rule 6's purpose really lives, and what its substring ban only imitated: no pull request can
+  # reach this file at all. Both halves are structural, so neither depends on how a job's `if` is worded.
+  if awk '/^on:/ { f = 1; next } f && /^[^ #]/ { exit } f' "$SOAK_YML" | grep -qE '^[[:space:]]+pull_request\b'; then
+    err "$SOAK_YML grew a pull_request arm: the 30-minute smoke would become reachable from a pull request, which no run of ci.yml may pay for and no PR may skip-green (#327, #717)"
+  fi
+  if grep -qE 'uses:[[:space:]]*\./\.github/workflows/soak\.yml' "$CI_YML"; then
+    err "$CI_YML calls $SOAK_YML: every event of ci.yml, pull_request included, would then reach the nightly's 30-minute smoke — the job belongs to soak.yml, which only nightly.yml calls (#327, #717)"
+  fi
+  #    And the teeth, which everything above only surrounds. What keeps a nightly that ran NO 30-minute
+  #    smoke from reading green is one job: soak.yml's `soak-proved`. #717's review found that the map pinned
+  #    everything AROUND it — the matrix names, the `on:` arms, the smoke's own `if` — but never that the
+  #    guard still JUDGES anything, so the defect class #717 is about could return through a second door:
+  #    somebody tidies the step, the guard stops comparing, `--self-test` still prints ok. Each of these was
+  #    silent before: the `needs:` edge to the smoke deleted (its needs.soak-smoke.result is then nobody's
+  #    result), the comparison removed, turned round, made to compare a constant, or neutered by a second
+  #    clause, the failing branch without its `exit`, `continue-on-error` added to the one job whose whole job
+  #    is to redden the run, the job's `!cancelled()` dropped, and the job replaced in ci.yml by a same-named
+  #    stub (which `--names` cannot see, since `job_name` reads both files — that half is `NIGHTLY_JOBS` above
+  #    plus the loop that reads it). Probe runs 48966163521
+  #    (success, both smokes and the guard green) and 48970001712 (failure, smokes skipped, guard red) prove
+  #    the BEHAVIOUR is right today; these pins keep the map able to say so, so nobody has to read the step
+  #    to find out whether it bites. The step's words stay free (see soak_guard_verdict); its verdict is not.
+  local gp gp_needs gp_if gp_coe gv
+  gp=$(awk '!s && /^  soak-proved:[[:space:]]*$/ { s = 1; next } s && /^  [^ #]/ { exit } s' "$SOAK_YML")
+  if [ -z "$gp" ]; then
+    err "soak.yml has no soak-proved job at all: the guard that reddens a nightly which ran no 30-minute smoke is gone, so a skipped smoke would read green (#717; rule 9 reports the missing check name too)"
+  else
+    gp_needs=$(awk '
+      !k && /^    needs:/ { k = 1; sub(/^    needs:[[:space:]]*/, ""); if ($0 ~ /[^[:space:]]/) { print; exit } next }
+      k && /^      [-A-Za-z0-9_]/ { sub(/^[[:space:]-]+/, ""); print; next }
+      k { exit }' <<<"$gp")
+    case $gp_needs in *soak-smoke*) ;; *)
+      err "soak.yml's soak-proved guard does not need soak-smoke (its needs: is '${gp_needs:-nothing}'): with no edge to the smoke, needs.soak-smoke.result is nobody's result, so the guard judges nothing and a nightly that ran no smoke reads green (#717)";; esac
+    gp_if=$(awk '/^    if:/{ sub(/^    if:[[:space:]]*/, ""); print; exit }' <<<"$gp")
+    case $gp_if in *'!cancelled()'*) ;; *)
+      err "soak.yml's soak-proved guard lost its !cancelled() (its if reads '${gp_if:-nothing}'): a nightly whose smoke was SKIPPED would skip the guard with it, and a skipped guard is green — that is exactly how #717 stayed a nightly with no soak in it";; esac
+    gp_coe=$(awk '/^[[:space:]]*continue-on-error:/ { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); if (v != "false") printf "%s ", v }' <<<"$gp")
+    [ -z "$gp_coe" ] || err "soak.yml's soak-proved guard has continue-on-error ($gp_coe): a guard you can tell to keep going is not a guard — the mandate to have run the smoke has to be able to redden the nightly (#717)"
+    gv=$(soak_guard_verdict <<<"$gp")
+    case $gv in
+      ok) ;;
+      none)      err "soak.yml's soak-proved guard no longer compares anything with success: a guard that judges nothing lets a nightly that ran no 30-minute smoke read green. Its step must test the value it reads from needs.soak-smoke.result against success and end the run when it differs (#717)";;
+      positive)  err "soak.yml's soak-proved guard tests FOR success instead of against it: the nightly would go red on a good smoke and stay green when none ran — the teeth, inverted (#717)";;
+      detached)  err "soak.yml's soak-proved guard compares a value this job never binds to needs.soak-smoke.result: a constant reads the same on every night, so the guard cannot see a smoke that never ran (#717)";;
+      crowded)   err "soak.yml's soak-proved guard judges more than the one comparison of needs.soak-smoke.result with success, so a second clause can neuter it in silence: keep the guard's if a single test (#717)";;
+      toothless) err "soak.yml's soak-proved guard reports what it found without ending the run: its failing branch has no nonzero exit, so a nightly with no smoke prints an annotation and stays green (#717)";;
+      *)         err "soak.yml's soak-proved guard's verdict could not be read ('$gv'): the step that decides whether the smoke ran is not a shape the map can check, and an unchecked guard is an absent one (#717)";;
+    esac
+  fi
   # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
   #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
   #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the
@@ -1252,6 +1493,14 @@ self_test() {
   #    attributes -- and src/pgsrc/preflight.rs is the module that suite proves, so neither may ever
   #    stop selecting the job that has a PostgreSQL source: narrowed to `base` alone, a probe reading
   #    the wrong catalog row would ship while integration-pgsrc stayed green.
+  #    S2i's two pins are the slot gauges (#57): tests/pgsrc_metrics.rs is the only place the two
+  #    numbers /metrics carries for a slot are compared with the server that owns the slot -- the acked
+  #    position with that slot's confirmed_flush_lsn, the published gap with the server's own WAL end,
+  #    and the bound the warning names with what pg_settings prints for max_slot_wal_keep_size on a
+  #    session that carries it -- and src/pgsrc/stream.rs is the module that publishes them. Neither
+  #    may ever stop selecting the job with a PostgreSQL source: narrowed to `base` alone, a gauge
+  #    measuring the wrong session, or a warning firing per measurement instead of per crossing, would
+  #    ship while integration-pgsrc stayed green.
   #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
   #    scripts/ci-compose-require-up.sh stand in front of the first test step of the jobs that boot
   #    servers -- in this workflow 14 jobs pull their images through the first and 11 gate their
@@ -1295,6 +1544,8 @@ tests/pgsrc_fence.rs     pgsrc/full
 src/pgsrc/fence.rs       pgsrc/full
 tests/pgsrc_preflight.rs pgsrc/full
 src/pgsrc/preflight.rs   pgsrc/full
+tests/pgsrc_metrics.rs   pgsrc/full
+src/pgsrc/stream.rs      pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
 src/source/postgres/cursor.rs pgsrc/full
 tests/pgsrc_flags.rs     pgsrc/full
@@ -1372,7 +1623,7 @@ PINS
   #    soak-smoke names -- and they must never be a line of any --jobs set, which is what keeps a pull
   #    request's run from claiming the nightly's check. A typo here would silently un-name a check.
   local n
-  for n in gr84-mp galera114-rsu soak-smoke scope lint unit ci-ok; do
+  for n in gr84-mp galera114-rsu soak-smoke soak-proved scope lint unit ci-ok; do
     [ -n "$(job_name "$n")" ] || err "--names $n prints nothing: $(yml_of_job "$n") has no named job '$n'"
   done
   local s30; s30=$(soak30_names)
@@ -1579,10 +1830,16 @@ src/totally_new_module.rs                 | full                                
   # before soak.yml's first merge the call below is the only way to its two advisory legs. A dropped
   # `with:` (or a dropped input) makes nightly.yml's `long_soak` box ask for the legs and silently get
   # the smoke only, which is the one coverage the split could lose without anything else noticing.
+  # #717 pins the COERCION, not the old text: `inputs` exists only for workflow_dispatch, so forwarding
+  # the raw input hands the call a null on every other trigger, and a null for a `type: boolean` input is
+  # refused before the called graph is created (`evaluate reusable workflow inputs:
+  # .github/workflows/nightly.yml (Line: 323, Col: 18): Unexpected value ''`, schedule run 48846317597:
+  # the wrapper's own 4 jobs green, soak.yml zero, no step failed). `== true` is the whole fix, so it is
+  # what this needle asks for — a "cleanup" back to the bare input re-opens the issue silently.
   local soak_call
   soak_call=$(awk '/^  soak:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl")
-  grep -qF -- 'long_soak: ${{ inputs.long_soak }}' <<<"$soak_call" \
-    || err "$nl's soak job does not forward 'long_soak: \${{ inputs.long_soak }}' to $SOAK_YML: the manual box would ask for the two advisory cluster legs and get none, and a branch would have no way to prove them (#327)"
+  grep -qF -- 'long_soak: ${{ inputs.long_soak == true }}' <<<"$soak_call" \
+    || err "$nl's soak job does not forward the box COERCED ('long_soak: \${{ inputs.long_soak == true }}') to $SOAK_YML: the bare \${{ inputs.long_soak }} is null on the schedule, and GitHub then refuses the whole call, so the nightly runs no soak at all (#327, #717)"
   grep -qE '^      long_soak:$' <<<"$on_block" \
     || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
