@@ -3,9 +3,9 @@
 //! that reads them all, of PR S2g, the xid visibility fence of PR S3a, the connect-time preflight of
 //! PR S2e, and the catalog re-check of PR S3d that notices the DDL the stream never carries.
 //!
-//! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
-//! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
-//! the copy-set files may never make, so no embedder copies it. It lives here rather than under
+//! This is host code (decision D5): it reaches PostgreSQL through `tokio_postgres` and calls the
+//! target's type map and `crate::mv` (source plan §0.2) — the flavor-neutral source modules never
+//! do either. It lives here rather than under
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 /// The first build of a PostgreSQL source (PR S3b): the slot created `SNAPSHOT 'export'`, the

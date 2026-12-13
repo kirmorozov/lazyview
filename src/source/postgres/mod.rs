@@ -1,4 +1,4 @@
-//! The copy-set half of the PostgreSQL flavor: the text and order rules of the flavor's cursor
+//! The pure-text half of the PostgreSQL flavor: the text and order rules of the flavor's cursor
 //! and the capability answers of the family — the twin of what [`crate::source::mysql`] holds for
 //! the MySQL family.
 //!
@@ -6,12 +6,8 @@
 //! travels with [`crate::source::Cursor`]: everything that reaches the server —
 //! `pg_replication_slots`, `pg_create_logical_replication_slot`, the walsender session, the
 //! catalog load — is host code and lives in [`crate::pgsrc`], declared from `src/lib.rs`. What
-//! lives here is pure text and order, which is what lets an embedder copy
-//! [`crate::source`] verbatim and still get a complete `Cursor`: every arm of its flavor matches
-//! reaches a file of this copy set, never into the host.
-//!
-//! Copy set: `std` + `anyhow` (the one refusal of [`cursor::resume_bails`]), no `crate::` beyond
-//! the copy set, no environment variables (a knob is a parameter the caller passes), no logging.
+//! lives here is pure text and order: every arm of `Cursor`'s flavor matches reaches a file of
+//! this module, never into the host.
 
 pub(crate) mod cursor;
 
@@ -26,7 +22,7 @@ use crate::source::SourceCaps;
 /// its own caps. The PROBED copy of these eleven flags is the host's: the connect preflight of S2e
 /// (#668) fills the one the server answers and is what
 /// [`crate::pgsrc::catalog`]'s `Column` construction builds from, through
-/// [`crate::pgsrc::preflight::pg_caps`]. The copy set may not read the host (D5: `std` + `anyhow`,
+/// [`crate::pgsrc::preflight::pg_caps`]. This module may not read the host (D5: `std` + `anyhow`,
 /// no `crate::` beyond itself), so the same answer is stated in both places and
 /// `pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps` is what keeps them
 /// one answer — a flag that moves in one home and not the other is red there, not a drift.
@@ -83,3 +79,23 @@ pub(crate) fn caps() -> SourceCaps {
         generated_in_image: false,
     }
 }
+
+/// The family's answer to `Flavor::dump_anchor_gap`: there is nothing on this side to anchor a dump
+/// on. The rule the question is about belongs to another family's server (a dump a node can only
+/// *locate* in its own written state); what this family's cursor carries in its `[g=…]` field is the
+/// cluster identity — `pg_control_system`'s `system_identifier` with the database name (H1, ha plan
+/// §3.2) — which names no position at all. So the answer is the gap: a resume asks for its LSN, and
+/// the identity is carried to be *compared* (`pgsrc::resume::verdict`), never to be located in.
+pub(crate) fn dump_anchor_gap() -> Option<String> {
+    Some(
+        "pg_control_system system_identifier with the database name: this family's [g=…] carries \
+         the cluster identity, never a written position"
+            .to_string(),
+    )
+}
+
+/// The family's answer to `Flavor::dump_anchor_needs_state`: `false` — the gap above is stated by
+/// the family alone (the cursor's `[g=…]` field carries the cluster identity whatever the server's
+/// current state is, and this family's stream never anchors a dump by a set at all), so a caller
+/// on this flavor is never asked to pay the `gtid_binlog_state` read.
+pub(crate) const DUMP_ANCHOR_NEEDS_STATE: bool = false;

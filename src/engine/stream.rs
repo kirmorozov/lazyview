@@ -10,6 +10,7 @@ use crate::datum::{Datum, Key, RowImage};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
+use crate::engine::liveness::Liveness;
 use crate::engine::plan::columns_changed;
 use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
@@ -552,14 +553,19 @@ impl Engine {
     ) -> Result<()> {
         let mut build_rx = self.build_rx.take().expect("stream runs once");
         let mut pos = start;
-        // Not even the server's heartbeats for this long: the connection is dead (half-open).
-        let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
+        // Not a byte from the server for this long, not even a heartbeat: the connection is dead
+        // (half-open). Bytes, not items (#669): one event can take longer than this to arrive.
+        let silence = super::stream_silence(self.cfg.heartbeat);
+        let mut live = Liveness::new();
         // The place the reader is stuck on, and how many rounds in a row it has stopped there
         // (A-02): the position is what makes "log it once" and "grow the backoff" the same state.
         // It is the round's resume boundary, never the reader's read position — see the round-end
         // report, where both are named and only the boundary is the key.
         let mut stuck_at: Option<Position> = None;
         let mut stuck_streak: u32 = 0;
+        // #684: a binlog connection that reached another server than this run's (`stream_server`)
+        // ends the run with this error, after the shutdown path below.
+        let mut switched: Option<anyhow::Error> = None;
         'reconnect: loop {
             // The core's boundary is where reading starts: on the first connect the resume
             // position, on a reconnect the last boundary. Buffered ids then pin real positions,
@@ -622,19 +628,22 @@ impl Engine {
                 held_back = Some("an XA commit arrived without its prepared transaction");
                 gtid = None;
             }
-            // A fourth condition, MariaDB's own ([`crate::source::maria::dump_state_covers`]): the
-            // server can only *locate* a dump on a state that names every `domain-server` pair it
-            // has written, so a set that never saw such a pair — a writer with its own
+            // A fourth condition, one flavor's own ([`crate::source::maria::dump_state_covers`]):
+            // that server can only *locate* a dump on a state that names every `domain-server` pair
+            // it has written, so a set that never saw such a pair — a writer with its own
             // `gtid_domain_id`, a restored or multi-source history — cannot anchor a dump at all,
             // whatever its intervals look like. Asking anyway is not a
             // slower path but a dead connect (`Could not find GTID state requested by slave in any
             // binlog files`), which the run reports as a lost position; the file/pos dump asks for
-            // nothing the server has to recognize, so that is the resume that stands. (Cost note:
+            // nothing the server has to recognize, so that is the resume that stands. Which flavor
+            // has that rule, and what it says about this state, is the flavor's answer
+            // ([`Flavor::dump_anchor_needs_state`], [`Flavor::dump_anchor_gap`], S4f): the engine
+            // asks the two questions and holds no product test of its own. (Cost note:
             // the same one status read per connect attempt as the purged check above, on the
-            // connect path only.)
-            if gtid.is_some() && self.flavor == Flavor::MariaDb {
+            // connect path only, and only for the flavor whose answer needs it.)
+            if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
                 let unnamed = match self.on_stream(async |c| binlog::gtid_state(c).await).await {
-                    Ok(st) => source::maria::dump_state_unnamed(
+                    Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
                     ),
@@ -680,6 +689,7 @@ impl Engine {
                             &pos,
                             gtid.as_deref(),
                             self.cfg.heartbeat,
+                            Some(&self.stream_server),
                         ),
                     )
                     .await
@@ -689,8 +699,30 @@ impl Engine {
             .await;
             self.metrics.beat();
             let mut reader = match connected {
-                Ok(r) => r,
+                Ok(r) => {
+                    // The start could not read the identity (a fresh start, nothing to check
+                    // against): this connection's answer is the run's from here on.
+                    if self.stream_server.is_empty() {
+                        if let Some(id) = r.server_identity() {
+                            self.stream_server = id.to_string();
+                        }
+                    }
+                    r
+                }
                 Err(e) => {
+                    // #684: the endpoint reaches another server now (a VIP or DNS failover under a
+                    // running stream). Every position this run holds names a place in the binlog
+                    // of the server it started on, and none of them means anything on this one, so
+                    // the run ends here, before this server was asked for anything: the boundary,
+                    // the pins and the saved pair stay one server's. The next start attributes the
+                    // saved cursor to the new server by the adoption rules (#576): it moves into
+                    // that server's coordinates by the GTID set, or refuses when the set cannot
+                    // prove the new server holds what the views consumed. The connect path only:
+                    // the check is the one identity read `Reader::connect` makes.
+                    if source::server_changed(&e).is_some() {
+                        switched = Some(e);
+                        break 'reconnect;
+                    }
                     if Self::binlog_unusable(&e) {
                         self.on_missing_binlog(&e).await?;
                         pos = self.boundary.to_position();
@@ -743,7 +775,7 @@ impl Engine {
                 ..Default::default()
             };
             self.refresh_source_clock().await;
-            let mut last_event = Instant::now();
+            live.proved();
             let mut delivered = false;
             // Why this round ends, once it breaks (A-02); `None` is a round that ended because the
             // process is shutting down or the source told the reader to start over.
@@ -794,6 +826,7 @@ impl Engine {
                         wake.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
                             .into(),
                     );
+                    let silent_at = live.deadline(silence);
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => {
@@ -802,21 +835,34 @@ impl Engine {
                             }
                         }
                         Some(done) = build_rx.recv() => self.on_build_done(done),
-                        item = reader.next() => {
-                            last_event = Instant::now();
+                        item = live.read(reader.next()) => {
+                            live.proved();
                             read = Some(item);
                         }
                         // Polled last: fires only while the stream has nothing to deliver.
                         _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
-                        _ = tokio::time::sleep_until((last_event + silence).into()) => {
-                            // The gauge goes to 0 BEFORE the line (#437): this line is the witness
-                            // the chaos scenario waits on, and `/metrics` must already agree with it
-                            // when the line can be read — see [`Metrics::set_and_report`].
-                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
-                                warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
-                            });
-                            end = Some(StreamEnd::Silence);
-                            break;
+                        _ = tokio::time::sleep_until(silent_at.into()) => {
+                            if live.receiving() {
+                                // #669: no whole item for a bound, but the socket received bytes:
+                                // one event larger than the link carries in that time is still
+                                // arriving (the server sends no heartbeat in the middle of an
+                                // event). Re-armed from now; once per bound, never per event.
+                                info!(
+                                    "no complete binlog event for {silence:?}, but the binlog \
+                                     socket is still receiving: one large event is arriving \
+                                     over a slow link; reading on"
+                                );
+                            } else {
+                                // The gauge goes to 0 BEFORE the line (#437): this line is the
+                                // witness the chaos scenario waits on, and `/metrics` must already
+                                // agree with it when the line can be read — see
+                                // [`Metrics::set_and_report`].
+                                Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                    warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
+                                });
+                                end = Some(StreamEnd::Silence);
+                                break;
+                            }
                         }
                     }
                 }
@@ -914,7 +960,7 @@ impl Engine {
                     self.defs_dirty || self.flush_due_within(CATCH_UP_BATCH)
                 };
                 if !self.in_txn && flush {
-                    self.flush_draining(&mut reader, &mut drained, &mut last_event)
+                    self.flush_draining(&mut reader, &mut drained, &mut live)
                         .await?;
                     // Once per flush, never per event: the builds a view will be served from, over
                     // their budget, hold the reader until one is applied — a lagging target's
@@ -934,7 +980,7 @@ impl Engine {
                             .hold_for_builds(
                                 &mut reader,
                                 &mut drained,
-                                &mut last_event,
+                                &mut live,
                                 &mut build_rx,
                                 shutdown,
                             )
@@ -1068,7 +1114,13 @@ impl Engine {
                 _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
             }
         }
-        if !self.in_txn {
+        // A run that ended on a server change (#684) writes nothing more, neither the final flush
+        // nor the final save below: the endpoint now resolves to another server, and with lazyview's
+        // tables on the source (the simple setup) the save would put this server's position and set
+        // into the other server's row, next to view tables that hold that server's rows. Nothing is
+        // lost: what the flush would apply is pinned by the floor, the row keeps the last save, and
+        // the next start re-reads from there.
+        if !self.in_txn && switched.is_none() {
             if let Err(e) = self.flush().await {
                 debug!("final flush at shutdown: {e:#}");
             }
@@ -1091,8 +1143,10 @@ impl Engine {
         // its other end. `persist_position` keeps its own leadership gate, so a fenced instance
         // still writes nothing, and it saves at `save_floor_of`, so nothing ahead of pending work
         // is published.
-        if let Err(e) = self.persist_position(true).await {
-            warn!("the cursor save at shutdown failed: {e:#}");
+        if switched.is_none() {
+            if let Err(e) = self.persist_position(true).await {
+                warn!("the cursor save at shutdown failed: {e:#}");
+            }
         }
         if let Some(sup) = &self.sup {
             sup.disconnect().await;
@@ -1106,7 +1160,10 @@ impl Engine {
         // and now rather than making whoever starts the next instance wait for our lease.
         self.lock_task.stop();
         info!("stopped");
-        Ok(())
+        match switched {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// ER 1236 from the dump thread (except a duplicate server id): the position cannot be
@@ -4207,6 +4264,7 @@ pub(super) mod tests {
             },
             None,
             std::time::Duration::from_secs(1),
+            None,
         )
         .await
         {

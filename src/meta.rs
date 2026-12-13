@@ -356,8 +356,8 @@ FROM {} d LEFT JOIN `_lazyview_state` s ON s.`definition_id` = d.`id`",
 
 /// The commit-fence table (`src/fence.rs`) is lazyview's own table too: `setup` creates it and
 /// the operations run only checks for it (`verify` below). The DDL text mirrors the private
-/// `create_sql` in `src/fence.rs`; that file belongs to the copy set and must not change, so
-/// the text is kept in sync here (unit test: `fence_create_sql_matches`).
+/// `create_sql` in `src/fence.rs`; that file owns the fence table's DDL, so the copy `setup`
+/// writes is kept in sync here (unit test: `fence_create_sql_matches`).
 fn create_fence() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS `{}` (`id` VARCHAR(64) NOT NULL PRIMARY KEY, \
@@ -2164,8 +2164,8 @@ mod tests {
         );
     }
 
-    /// The fence DDL in `create_fence` mirrors `src/fence.rs`'s private `create_sql` (the file
-    /// is copy-set); both texts stay in sync with what `verify` requires.
+    /// The fence DDL in `create_fence` mirrors `src/fence.rs`'s private `create_sql` (that file
+    /// owns the table's DDL); both texts stay in sync with what `verify` requires.
     #[test]
     fn fence_create_sql_matches() {
         let sql = create_fence();

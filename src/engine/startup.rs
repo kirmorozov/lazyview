@@ -802,7 +802,6 @@ impl Engine {
                 pos: 0,
             },
             last_persist: Instant::now(),
-            last_set_write: None,
             last_cheap_write: None,
             set_pending: false,
             set_held_logged: false,
@@ -825,6 +824,7 @@ impl Engine {
             gtid_seed_unproven: false,
             foreign_start: false,
             identity_owed: None,
+            stream_server: String::new(),
             replay_until: None,
             catchup_hooks,
             replay_unread: Vec::new(),
@@ -980,6 +980,8 @@ impl Engine {
             Err(_) if stored.is_none() => String::new(), // nothing to check against: fresh start
             Err(e) => return Err(e).context("cannot read the source server identity"),
         };
+        // #684: every binlog connection of this run must reach this server (`stream_server`).
+        e.stream_server = identity.clone();
         let saved_identity = e
             .meta
             .run(async |c| meta::load_identity(c, &e.cfg.instance_id).await)
@@ -1060,7 +1062,7 @@ impl Engine {
         // this server's binlog, which a caught-up check believes, and a status row naming this
         // server next to another server's file.
         if e.foreign_start {
-            if let Some(at) = e.adopted_start(&start).await {
+            if let Some(at) = e.adopted_start(&start).await? {
                 info!(
                     adopted = %start.to_position(),
                     position = %at,
@@ -1214,23 +1216,31 @@ impl Engine {
     /// them) and never skips one.
     ///
     /// `None` keeps the cursor as it was. That happens when the set cannot anchor a dump on this
-    /// server, which the adoption rules leave open only on MariaDB (a `domain-server` pair the set
-    /// never saw, the stream's fourth condition), or when no dump could be opened. The stream then
+    /// server, which the adoption rules leave open only for the flavor whose server *locates* a dump
+    /// in its own written state ([`crate::source::Flavor::dump_anchor_needs_state`]: a
+    /// `domain-server` pair the set never saw, the stream's fourth condition), or when no dump could
+    /// be opened. The stream then
     /// meets the same refusal and answers it as before.
     ///
+    /// The dump must reach the server the adoption was decided on (`stream_server`, #684): one that
+    /// reached another server behind the same endpoint would hand the run that server's
+    /// coordinates, so it fails the start with [`source::ServerChanged`] and the next start decides
+    /// again.
+    ///
     /// Cost: one dump connection, opened and closed once per adopted start, on the start path.
-    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Option<Position> {
-        let set = start.gtid()?.to_string();
-        if self.flavor == source::Flavor::MariaDb {
+    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Option<Position>> {
+        let Some(set) = start.gtid().map(str::to_string) else {
+            return Ok(None);
+        };
+        if self.flavor.dump_anchor_needs_state() {
             let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
-                Ok(st) => source::maria::dump_state_unnamed(
-                    st.binlog_state.as_deref().unwrap_or(""),
-                    &set,
-                ),
+                Ok(st) => self
+                    .flavor
+                    .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), &set),
                 Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
             };
             if unnamed.is_some() {
-                return None;
+                return Ok(None);
             }
         }
         let from = start.to_position();
@@ -1249,6 +1259,7 @@ impl Engine {
                         &from,
                         Some(&set),
                         self.cfg.heartbeat,
+                        Some(&self.stream_server),
                     ),
                 )
                 .await
@@ -1263,13 +1274,14 @@ impl Engine {
         match opened {
             // The reader starts at `from` and only the opening rotate moves it: a reader still at
             // `from` heard nothing from this server about where it starts.
-            Ok(reader) => Some(reader.position().clone()).filter(|at| *at != from),
+            Ok(reader) => Ok(Some(reader.position().clone()).filter(|at| *at != from)),
+            Err(err) if source::server_changed(&err).is_some() => Err(err),
             Err(err) => {
                 warn!(
                     "cannot locate the adopted cursor on this server: {err:#}; the stream asks \
                        again from the cursor as it was saved"
                 );
-                None
+                Ok(None)
             }
         }
     }

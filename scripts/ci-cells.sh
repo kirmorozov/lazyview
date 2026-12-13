@@ -140,6 +140,11 @@ docker-compose.local.yml                 base
 deploy/k8s/*                             base lts slow
 deploy/*                                 base
 examples/*                               base
+# the leg files of the PostgreSQL-as-source job (scripts/ci-pgsrc-legs.sh runs them, and
+# pgsrc_legs_table()/pgsrc_rules_table() above splice their rows and rules): a PR that adds or
+# edits ONLY these files must still run integration-pgsrc, so the directory selects the same
+# units a pgsrc test file does -- ahead of the scripts/* catch-all, which alone would say base.
+scripts/pgsrc-legs.d/*                       base lts pgsrc
 scripts/*                                base
 Makefile                                 base
 deny.toml                                base
@@ -171,7 +176,6 @@ tests/failover_source.rs                 base cluster
 # there every case of this binary skips (red in run 47514061057: mysql84 D, mariadb D and advisory
 # D each died at the no-allowlist guard over `SKIP read_endpoint_lagging_reader_is_waited_for`).
 tests/read_endpoint.rs                     base cluster
-tests/pgsrc_replication.rs               base lts pgsrc
 # the S2a walsender transport (#482, #57): three tests, all `pgsrc` legs of integration-pgsrc over
 # the three majors the source floor keeps (pg17..pg19), so the path of this suite must name that
 # job too -- rule 2 of the self-test fails when the legs run somewhere the path does not route, and
@@ -182,7 +186,6 @@ tests/pgsrc_replication.rs               base lts pgsrc
 # Heartbeats, and a transaction the publication does not publish is never heard). `lts` is the
 # default `* cells` leg of the binary; none of these tests ever runs in a cell (a cell has no
 # PostgreSQL source, so each would only print a SKIP, see LEGS).
-tests/pgsrc_transport.rs                 base lts pgsrc
 # the S2c slot lifecycle (#57): its two tests create, read and drop a real replication slot on a
 # PostgreSQL SOURCE, so they are `pgsrc` legs of the step "slot lifecycle" of integration-pgsrc over
 # the three pins the floor keeps (pg17..pg19), with the same require-by-name gate as the smoke and
@@ -191,7 +194,6 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 # cells instead. Rule 2 fails when the legs run where this rule does not route, and rule 7 pins both
 # sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
 # assignment, so one would end the string and break the script.)
-tests/pgsrc_slot.rs                      base lts pgsrc
 # the H2 failover readiness verdict (#57): its one test drives `pgsrc::ha::readiness` over the
 # ordinary session against a live PostgreSQL SOURCE -- it makes a slot without the failover flag,
 # re-makes it through the very statement lazyview PRINTED as the fix for an operator (that is how
@@ -207,7 +209,6 @@ tests/pgsrc_slot.rs                      base lts pgsrc
 # the legs run somewhere the path does not route, and rule 7 pins both sides from the map. (No
 # apostrophe anywhere in these blocks: they sit inside a single-quoted assignment, so one would
 # end the string and break the script.)
-tests/pgsrc_ha.rs                        base lts pgsrc
 # the S2e connect preflight (#57): its one test drives the five probes of src/pgsrc/preflight.rs
 # against a live PostgreSQL SOURCE -- the positive (a correctly configured source passes all five,
 # as a role that holds REPLICATION and is no superuser) and every refusal the harness can create on
@@ -217,7 +218,6 @@ tests/pgsrc_ha.rs                        base lts pgsrc
 # catalog from, so there the test would only print a SKIP for the guard of #285 to turn red: as a leg
 # of `pgsrc` it lands in the --skip list of the cells instead. Rule 2 fails when the leg runs where
 # this rule does not route, and rule 7 pins both sides from the map.
-tests/pgsrc_preflight.rs                 base lts pgsrc
 # the H1 cursor grammar (failover plan, #57): its three tests ask the SERVER what an LSN is and
 # how it orders (pg_lsn text and operators) and what the cluster identity is (pg_control_system,
 # current_database), so they are pgsrc legs of the step "cursor grammar live (pg17 + pg18 + pg19,
@@ -226,7 +226,6 @@ tests/pgsrc_preflight.rs                 base lts pgsrc
 # PostgreSQL source, so there each would only print a SKIP for the guard of #285 to turn red; as
 # legs of pgsrc they land in the --skip list of the cells. Rule 2 fails when the legs run where
 # this rule does not route, and rule 7 pins both sides from the map.
-tests/pgsrc_cursor.rs                    base lts pgsrc
 # the metadata DDL of src/meta/postgres.rs (PR #667 r2): its one test applies the full DDL, every
 # migration and the saved position against a real PostgreSQL server, so it is a `pg` leg of the
 # step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg17 to
@@ -247,24 +246,6 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # red: as legs of pgsrc alone they land in the --skip list of the cells instead. LAZYVIEW_TEST_STRICT
 # of the job makes every one of them a failure rather than a skip. (No apostrophe: this block sits
 # inside a single-quoted assignment.)
-tests/pgsrc_source_select.rs             base lts pgsrc
-# the first build on an exported snapshot (PR S3b, #57): its six legs drive the whole moment the
-# first build stands on -- a slot created SNAPSHOT export on the crate own walsender session (the
-# command is a walsender command), its snapshot read by plain sessions while the export session
-# sits idle (the protocol retires the snapshot at that next command), the write committed behind
-# it invisible to the read and then delivered by the stream that starts at the slot, the resume
-# cursor equal to the slot position, the slot failover ready and persistent on a session that
-# never touched the exporter, every identifier shape the requote must carry run through the live
-# server with the result labels equal to the layout names, the unaliased expression item named by
-# the layout, every nullable column arriving as NULL through the target own codec, and the read
-# session carrying exactly the text forms cell_value decodes. All six need a PostgreSQL SOURCE, so
-# all six are legs of pgsrc alone -- the step "first build on an exported snapshot" of
-# integration-pgsrc runs them by name, per major, with the same require-by-name gate. A group cell
-# has no source, so there each would only print a SKIP for the guard of #285 to turn red; as legs
-# of pgsrc alone they land in the --skip list of the cells instead. Rule 2 fails when a leg runs
-# where this rule does not route, and rule 7 pins both sides from the map. (No apostrophe: this
-# block sits inside a single-quoted assignment.)
-tests/pgsrc_build.rs                     base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
 # the S2g item stream (#57) and the publication gate of #668-s follow-up: three tests, each needing a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
@@ -276,15 +257,17 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # cell has no source, so there each would only print a SKIP for the guard of #285 to turn red; as a leg
 # of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
 # does not route, and rule 7 pins both sides.
-# Counted with the S2h row decode this PR adds, the file carries FOUR legs and this rule routes all
-# four: the fourth is the step "row decode, one column per type family", which reads a real slot the
-# same twice over and is the leg that reads the CELLS of the record - one column of every type family
-# a PostgreSQL column has, Datum by Datum, against the rendering the server itself prints for each
-# type (the trailing zero of a numeric(10,2), the normalised spacing of jsonb, the hex prefix of
-# bytea), which no lib test holding hand-built bytes can pin. It is a `pgsrc` leg of its own step
-# with the same require-by-name gate, so the reasoning above holds for it unchanged: never in a group
-# cell, always in the --skip list.
-tests/pgsrc_items.rs                     base lts pgsrc
+# Counted with the S2h row decode (the step "row decode, one column per type family", which reads a
+# real slot the same twice over and is the leg that reads the CELLS of the record - one column of
+# every type family a PostgreSQL column has, Datum by Datum, against the rendering the server itself
+# prints for each type: the trailing zero of a numeric(10,2), the normalised spacing of jsonb, the hex
+# prefix of bytea), which no lib test holding hand-built bytes can pin, the file carries FIVE legs and
+# this rule routes all five: the steps "items + descriptions + ack", "generic arm + position",
+# "truncate record + publish list", "the publication decides a TRUNCATE" and that row decode, each
+# with the same require-by-name gate. So the reasoning above holds for it unchanged: never in a group
+# cell, always in the --skip list. The rule is not written here either: it is PGSRC_PATHS of those leg
+# files, which pgsrc_rules_table() splices above (the header of scripts/ci-pgsrc-legs.sh is the
+# format, and this self-test pins that every such path still routes what its file says).
 # the S2i slot metrics (#57): its two tests read a real slot through PgReader and compare the two
 # numbers /metrics publishes for it against the server that owns the slot -- the acked position
 # against confirmed_flush_lsn of that slot, the gap against pg_current_wal_flush_lsn, and the bound
@@ -296,7 +279,6 @@ tests/pgsrc_items.rs                     base lts pgsrc
 # to turn red; as legs of `pgsrc` they land in the --skip list of the cells instead. Rule 2 fails when
 # a leg runs where this rule does not route, and rule 7 pins both sides from the map. (No apostrophe:
 # this block sits inside the single-quoted MAP assignment.)
-tests/pgsrc_metrics.rs                   base lts pgsrc
 # the S3d catalog re-check (#57): its test holds a live slot open through ALTER TABLE and DROP
 # TABLE, so it needs a PostgreSQL SOURCE twice over like the suite above — the walsender session for
 # the changes and the ordinary session for the one pg_catalog statement of the flush. It is a
@@ -307,7 +289,6 @@ tests/pgsrc_metrics.rs                   base lts pgsrc
 # SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
 # instead. Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides.
 # (No apostrophe: this block sits inside a single-quoted assignment.)
-tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # the S3a xid visibility fence (#57): its two tests drive the fence on a real server — the reader
 # batch the stream itself filled fences Exact, a transaction a second session holds open answers
 # NotYet (the live meaning of pg_visible_in_snapshot saying no, the one state a flush must not
@@ -319,7 +300,17 @@ tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
 # Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides. (No
 # apostrophe in this block: it sits inside the single-quoted MAP assignment.)
-tests/pgsrc_fence.rs                     base lts pgsrc
+# the S4f copy-set flags (#57): its two tests ask a real server what the copy-set flags claim --
+# the catalog side (gtid, two_phase, cursor_purgeable and the three MySQL-quirk flags pinned false,
+# each read from pg_catalog) and the decoded-stream side (generated_in_image, old_image,
+# cascades_logged, ddl_in_stream, each asserted as flag == what the server actually did). So they
+# are pgsrc legs of the step "copy-set flag verdict (pg17 + pg18 + pg19, blocking)" of
+# integration-pgsrc, with the same require-by-name gate as the failover readiness and preflight
+# legs. A group cell has no source to decode from, so there they would only print a SKIP for the
+# guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
+# Rule 2 fails when a leg runs where this rule does not route, rule 5 fails when a leg stops being
+# run by name, and rule 7 pins both sides. (No apostrophe in this block.) Both rules are PGSRC_PATHS
+# of the leg files that run these suites, which pgsrc_rules_table() splices above.
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -333,6 +324,13 @@ tests/tls_harness.rs                     base lts slow pgall
 # rule narrowed back to `base lts slow`: a change to this suite would then stop running the leg, while
 # the cells stay green (the #588 shard-D class, run 47557707367, seen from the other side).
 tests/xa.rs                              base lts slow pg
+# the throughput bench (pg-parity row 1, P2): the source leg stays in shard C (rule 11 pins that
+# cell), and the PostgreSQL-target leg runs in integration-pg -- the step throughput (postgres
+# target), the route tests/indexes.rs and tests/xa.rs above use. The LEGS line below hands the
+# pg-target name to that job and the cells --skip it; rule 2 fails a rule narrowed back to
+# base lts slow, because a change to this suite would then stop running the leg while the cells
+# stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
+tests/bench_throughput.rs                base lts slow pg
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -550,6 +548,8 @@ src/lib.rs                               base lts
 # steps are gated off with `if: false` while their issues block them (#568 galera, #569 pxc,
 # #570 gr; the mysql84 promote leg runs again since the #576 fix) -- blocked legs, recorded as
 # such in ci.yml, not passing ones; one line each re-arms them when the issues land.
+# failover_endpoint_ (#684) is a fifth cluster leg of the same kind: it moves one endpoint name from
+# the async pair's writer to its promoted reader under a running engine, so it needs the pair too.
 #
 # read_endpoint (PR G2) is `cluster` alone, not `cells cluster` like the two rows above it: every
 # case of that binary -- the anti-vacuity one included, which asserts that a reader the run was *not*
@@ -610,64 +610,58 @@ src/lib.rs                               base lts
 # pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
 # this suite. LAZYVIEW_TEST_STRICT=xa_ plus REQUIRE_PG=1 make a skip of this test a failure there, so the
 # number the finding rests on (that read count does not grow with the view) is proven in CI, not assumed.
-# pgsrc_source_select (S3b, #57): the seven cases of the build-read suite each run the SELECT that
-# dialect::postgres::source_select rendered for a real plan, against a PostgreSQL SOURCE, on the three
-# majors the source floor keeps -- they are legs of pgsrc alone (the step "build read of a PostgreSQL
-# source" of integration-pgsrc runs them by this filter), so the cells skip them: a cell has no
-# PostgreSQL source to run a plan read against and each would only print a SKIP.
-# pgsrc_build (S3b, #57): the six legs of the exported-snapshot first build (tests/pgsrc_build.rs)
-# each drive the slot, the snapshot, the read and the stream against a PostgreSQL SOURCE, on the same
-# three majors — the slot is created SNAPSHOT 'export' on the crate's own walsender session, read by
-# plain sessions while that session sits idle (the protocol retires the snapshot at its next command),
-# and the stream from the slot then delivers exactly what the read did not see. They are legs of pgsrc
-# alone (the step "first build on an exported snapshot" of integration-pgsrc runs them by name, per
-# major, with REQUIRE_PG=1 and STRICT=pgsrc_): a group cell has no source to create a slot on, so
-# each would only print a SKIP and the #285 guard would turn the cells red.
 # The target floor (owner ruling 2026-12-06, "we dont need to support <17 target") adds one lib leg
 # of its own: `target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17` names
-# the number MIN_TARGET_MAJOR refuses, the way the two `pgsrc::transport::tests::` legs above name
-# the source's floor. It needs no server — the answer it checks is the number, not a socket — so it
+# the number MIN_TARGET_MAJOR refuses, the way the two `pgsrc::transport::tests::` names of the
+# "postgres source code" leg (scripts/pgsrc-legs.d/01-postgres-source-code.sh) name the source's
+# floor. It needs no server — the answer it checks is the number, not a socket — so it
 # is a `base` leg like every other lib test, and a `pg` leg on top: ci.yml's step
 # "target floor (a pre-17 PostgreSQL target is refused at connect)" of integration-pg names it with
 # the require-by-name gate, so the job that owns the target proves the floor too. `pg` and not
 # `pgall`: the step runs in BOTH tiers of that job, exactly like the
 # `target::postgres::live::` leg below.
-# The SQL audit (task_e8ea84d243ab, 2026-12-10) adds two lib legs rows below:
+# The SQL audit (task_e8ea84d243ab, 2026-12-10) adds the lib leg row below:
 # `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
 # setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
 # reconcile and its INVALID sweep, the write statements, the fence), run by name per major by the
 # ci.yml step "target-side live SQL leg" of integration-pg with LAZYVIEW_TEST_REQUIRE_PG=1 (every
 # major on the full tier, the newest GA on fast). `pg` and not `pgall`: integration-pg-multi runs
 # no such step, and naming it would claim a cell that does not read these tests.
-# `pgsrc::catalog::live::` (unit pgsrc) — the live legs of the pg_catalog reads of
-# src/pgsrc/catalog.rs (COLUMNS_SQL, the relkind probe with its view/matview/sequence refusals,
-# KEYS_SQL — broken when the audit found it, fixed by S2g part 2 (#689) and run live ever since,
-# through load_keys and through the full load_table_pg on a plain table — and FK_SQL), run by
-# name per major by the ci.yml step
-# "catalog live SQL leg" of integration-pgsrc with LAZYVIEW_TEST_REQUIRE_PG=1, the slot legs'
-# shape above. Both filters are the whole module, so rule 5 requires every new leg by name in its
-# step — a leg that stops running turns that step red instead of vanishing quietly.
-# The GROUP BY scoping legs (S4d, #57) are the same shape a third time: the three legs of
-# `pgsrc::group_scope` (the in-crate src/pgsrc/group_scope.rs, gated like fn_vocab's) run the
-# statements whose answers Scoping::POSTGRES carries — `GROUP BY <alias>` resolving and `HAVING
-# <alias>` answering 42703, a grouped PRIMARY KEY determining the row while a UNIQUE NOT NULL key,
-# half a composite key, an expression on a key and another table's key in a join all answer 42803,
-# and LATERAL plus DISTINCT ON running on the server while lazyview refuses both by name — on the
-# three majors the source floor keeps. They are legs of pgsrc alone (the step "GROUP BY scoping
-# live SQL leg" of integration-pgsrc runs them by name, per major, with REQUIRE_PG=1 and
-# STRICT=pgsrc_): a group cell has no PostgreSQL source to ask, so each would only print a SKIP and
-# the #285 guard would turn the cells red. The filter is the whole module, so rule 5 asks every new
-# leg to be named in that step too. The analyzer's half of the same claims — the plans the flags
-# produce, both directions of each — is the lib tests in src/analyzer/tests/group_scope.rs, which
-# every lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP
-# rows both route base).
+# The PostgreSQL-as-source rows (the `pgsrc_*` suite legs and the `lib pgsrc::*::`,
+# `lib dialect::postgres::tests::` and `lib source::postgres::cursor::tests::` filters of the same
+# job) are NOT written here: each leg is a file of scripts/pgsrc-legs.d/ and legs() splices
+# pgsrc_legs_table() below for them -- a row's filter, its units and the names that prove it live in
+# the file that carries the step's command, so a new PG source PR adds one file and never touches
+# this table (the `# ci-run-block:` convention of #707, extended to this job). The prose of those
+# rows lives above the fields of their file, including the catalog legs of src/pgsrc/catalog.rs
+# (COLUMNS_SQL, the relkind probe with its view/matview/sequence refusals, KEYS_SQL — broken when
+# the audit found it and fixed by S2g part 2 (#689) — and FK_SQL, scripts/pgsrc-legs.d/02-...) and
+# the GROUP BY scoping legs of src/pgsrc/group_scope.rs (Scoping::POSTGRES: GROUP BY <alias>
+# resolving while HAVING <alias> answers 42703, a grouped PRIMARY KEY determining the row while a
+# UNIQUE NOT NULL key, half a composite key, an expression on a key and another table's key in a
+# join all answer 42803, and LATERAL plus DISTINCT ON running on the server while lazyview refuses
+# both by name, scripts/pgsrc-legs.d/20-...): each filter is the whole module, so rule 5 requires
+# every new leg of it by name in its leg file. What stays here is what no leg file owns: the
+# target-side rows, the throughput legs of integration-pg below, and every cell leg.
+# bench_throughput_pg_target (pg-parity inventory row 1, P2, 2026-12-13): the throughput table of
+# tests/bench_throughput.rs with the views on a PostgreSQL TARGET. The name used to live in shard C
+# of the integration job, where no PostgreSQL server exists at all (LAZYVIEW_TEST_PG_DSNS is set
+# only in the three PostgreSQL jobs): the test printed one MEASURED note saying it measured nothing
+# and the cell went green on zero PG numbers — the leg that claims to exist and does not run, which
+# is exactly what the LEGS self-test below exists to catch (its comment tells how the pgsrc line
+# once named pgsrc_replication by hand). The name is a leg of `pg` now: the ci.yml step
+# "throughput (postgres target)" of integration-pg runs it for real — mysql84 next to pg17 on the
+# full tier and pg19 on the fast one, the pair the XA leg uses — with LAZYVIEW_TEST_STRICT=bench_
+# plus REQUIRE_PG=1 (a lost server or a lost opt-in is a FAILED test, tests/common/pg.rs
+# servers_or_skip), the test required BY NAME in the step, a PG-LEG count pin (the indexes step's,
+# tests/common/pg.rs leg_ran) and a refusal of a JSON without windows of leg "pg". The cells lose
+# it to --skips by the rule above, and the SOURCE leg (bench_throughput_shapes) stays in shard C
+# exactly where it is: rule 11 pins that cell as the pull request's correctness gate for this
+# suite, and the nightly table (nightly.yml) stays the advisory report it is. The suite's own rule
+# gained `pg` (the shape of tests/indexes.rs and tests/xa.rs above) so rule 2 routes a change to
+# this suite to the job that runs its PostgreSQL leg.
 LEGS='
 lib                 *                                               base
-lib                 dialect::postgres::tests::                      base pgsrc
-lib                 pgsrc::tests::                                  base pgsrc
-lib                 pgsrc::walsender::tests::                                   base pgsrc
-lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
-lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
 lib                 target::postgres::connect::tests::verify_full_  pgall
 lib                 target::postgres::live::                        pg
@@ -685,47 +679,11 @@ chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
-pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
-pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  pgsrc
-pgsrc_transport     pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits  pgsrc
-pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
-pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
-pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
-pgsrc_cursor        pgsrc_cursor_lsn_text_is_the_servers_own_spelling  pgsrc
-pgsrc_cursor        pgsrc_cursor_orders_as_the_server_orders          pgsrc
-pgsrc_cursor        pgsrc_cursor_carried_identity_round_trips_the_servers_own_words  pgsrc
-lib                 source::postgres::cursor::tests::                     base pgsrc
-pgsrc_source_select   pgsrc_source_select_                              pgsrc
-pgsrc_build           pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_covers_the_rest  pgsrc
-pgsrc_build           pgsrc_build_resume_cursor_equals_the_slot_position  pgsrc
-pgsrc_build           pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds  pgsrc
-pgsrc_build           pgsrc_build_unaliased_expression_item_takes_the_layout_name  pgsrc
-pgsrc_build           pgsrc_build_nullable_columns_arrive_as_nulls      pgsrc
-pgsrc_build           pgsrc_build_read_runs_the_session_forms_the_codec_decodes  pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
-pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
-pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
-pgsrc_items         pgsrc_decoded_row_reads_every_type_family_the_server_prints        pgsrc
-pgsrc_items         pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it  pgsrc
-pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
-pgsrc_metrics       pgsrc_metrics_publishes_the_slots_positions_for_the_gauges  pgsrc
-pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size  pgsrc
-pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
-pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
-pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
-lib                 pgsrc::fence::tests::                               base pgsrc
-pgsrc_ha            pgsrc_ha_readiness_prints_the_real_statement                    pgsrc
-lib                 pgsrc::slot::tests::                              base pgsrc
-lib                 pgsrc::ha::tests::                                base pgsrc
-lib                 pgsrc::catalog::live::                            pgsrc
-lib                 pgsrc::fn_vocab::                                 pgsrc
-lib                 pgsrc::group_scope::                              pgsrc
-lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
-pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
-lib                 pgsrc::preflight::tests::                         base pgsrc
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
+failover_source     failover_endpoint_                    cluster
 failover_source     failover_galera_                    cluster
 failover_source     failover_pxc_                    cluster
 failover_source     failover_gr_                    cluster
@@ -739,6 +697,7 @@ tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
 tls_harness         *                                               -
 xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
+bench_throughput    bench_throughput_pg_target                                          pg
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -778,9 +737,78 @@ unit_job_ids() {
 }
 
 die() { echo "ci-cells: $*" >&2; exit 2; }
-rules() { printf '%s\n' "$MAP" | sed -e 's/#.*//' -e '/^[[:space:]]*$/d'; }
+# The MAP rules the leg files carry: every PGSRC_PATHS entry of every marked file of
+# scripts/pgsrc-legs.d/ (with the file's PGSRC_PATH_UNITS, default base lts pgsrc) becomes a rule,
+# first file wins per path. A new PostgreSQL-source PR adds ONE file there and touches no shared
+# list -- neither the LEGS table nor these MAP rows (the deleted-row proof sits in self_test).
+pgsrc_rules_table() {
+  local f
+  for f in scripts/pgsrc-legs.d/*.sh; do
+    [ -f "$f" ] || continue
+    head -n 8 "$f" | grep -qE '^# ci-run-block:[[:space:]]+integration-pgsrc([[:space:]]|$)' || continue
+    awk -v OFS=' ' '
+      function emit(line,   n, w, i) {
+        gsub(/^"|"$/, "", line); gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+        n = split(line, w, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) if (w[i] != "") print w[i], (u == "" ? "base lts pgsrc" : u)
+      }
+      /^PGSRC_PATH_UNITS="/ { u = $0; sub(/^PGSRC_PATH_UNITS="/, "", u); sub(/"$/, "", u); next }
+      /^PGSRC_PATHS=\(/ {
+        line = $0; sub(/^PGSRC_PATHS=\(/, "", line)
+        if (line ~ /\)/) { sub(/\).*/, "", line); emit(line); done = 1; next }
+        inpaths = 1; next
+      }
+      inpaths && !done { if (/^\)/) { inpaths = 0; next } emit($0) }
+    ' "$f"
+  done | awk '!seen[$1]++'
+}
+rules() { pgsrc_rules_table; printf '%s\n' "$MAP" | sed -e 's/#.*//' -e '/^[[:space:]]*$/d'; }
+
+# The LEGS rows of the PostgreSQL-as-source job, read from scripts/pgsrc-legs.d/ (one file per leg,
+# the same files scripts/ci-pgsrc-legs.sh runs and scripts/named-flakes-check.sh reads). A row is
+# the file's PGSRC_LEGS when it declares them (a filter that is a module, not a test name), else
+# one row per test name of its PGSRC_CMD with the file's PGSRC_UNITS. The file is only read when
+# its header carries the `# ci-run-block: integration-pgsrc` marker -- the same line step_scripts()
+# below uses to attribute its invocations -- so a leg file cannot be in the map and out of the job,
+# and self-test rule 3a fails when the directory stops being read at all.
+pgsrc_legs_table() {
+  local f
+  for f in scripts/pgsrc-legs.d/*.sh; do
+    [ -f "$f" ] || continue
+    head -n 8 "$f" | grep -qE '^# ci-run-block:[[:space:]]+integration-pgsrc([[:space:]]|$)' || continue
+    awk '
+      /^PGSRC_UNITS="/ { u = $0; sub(/^PGSRC_UNITS="/, "", u); sub(/"$/, "", u) }
+      /^PGSRC_CMD="/ {
+        line = $0; sub(/^PGSRC_CMD="/, "", line); sub(/"$/, "", line)
+        n = split(line, w, /[[:space:]]+/)
+        dd = 0; ex = 0
+        for (i = 1; i <= n; i++) {
+          if (i <= 2) continue                                    # the runner and the manifest
+          if (w[i] == "--") { dd = 1; continue }
+          if (!dd) { if (bin == "" && w[i] !~ /^-/ && w[i] != "") bin = w[i]; continue }
+          if (w[i] == "--exact") { ex = 1; continue }
+          # the documented value ends with a space before its closing quote, and split() on whitespace
+          # hands that trailing space back as one empty token: an empty name printed a leg row with no
+          # filter, which is the shape rule 2 of the self-test died on ("uu[0]: unbound variable").
+          if (ex && w[i] !~ /^-/ && w[i] != "") names[++nn] = w[i]
+        }
+        next
+      }
+      /^PGSRC_LEGS=\(/ { inlegs = 1; next }
+      inlegs && /^\)/ { inlegs = 0; next }
+      inlegs && /^  "/ { r = $0; sub(/^  "/, "", r); sub(/"$/, "", r); rows[++nr] = r; next }
+      END {
+        if (nr) { for (i = 1; i <= nr; i++) print rows[i] }
+        else for (i = 1; i <= nn; i++) print bin, names[i], (u == "" ? "pgsrc" : u)
+      }
+    ' "$f"
+  done
+  return 0
+}
+
 legs() {
   printf '%s\n' "$LEGS" | sed -e '/^[[:space:]]*$/d'
+  pgsrc_legs_table
   [ -f tests/harness-children.txt ] && awk '$1 !~ /^#/ && NF >= 2 { print $1, $2, "child" }' tests/harness-children.txt
   return 0
 }
@@ -1112,10 +1140,13 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
 # Such a script says which step it is with a `# ci-run-block: <job id>` line in its header, and this
 # reader attributes its invocations to that job, so the rule below -- "the workflow runs exactly the
 # binaries the legs say" -- still sees what the step runs. Scripts/named-flakes-check.sh discovers the
-# same marker line for the same reason (its self-test covers that side); case 3c here covers this one.
+# same marker line for the same reason (its self-test covers that side); case 3a here covers this one.
+# The same discovery reads scripts/pgsrc-legs.d/, where every leg of integration-pgsrc lives (one
+# file per row, each naming that job in its marker): the step bodies of that job left the workflow
+# with them, and their invocations are attributed exactly like shard D's.
 step_scripts() {
   local f
-  for f in scripts/*.sh; do
+  for f in scripts/*.sh scripts/pgsrc-legs.d/*.sh; do
     [ -f "$f" ] || continue
     head -n 8 "$f" | grep -qE '^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+' && printf '%s\n' "$f"
   done
@@ -1290,6 +1321,118 @@ self_test() {
     || err "scripts/ci-shard-d.sh is not read as a CI step body: its header carries no '# ci-run-block: <job id>' line in its first 8 lines, and invocations() attributes a step body outside the workflow files only through that line"
   grep -qx 'integration ddl' <<<"$inv" \
     || err "the integration job no longer names the ddl binary, so shard D's per-flavor ddl run is not being read: it lives in the step's script (scripts/ci-shard-d.sh) since the length-cap move -- check that file's marker line, its path, and its ci-run-binaries.sh invocation"
+  #     The PostgreSQL-source job is the same read one level deeper: EVERY one of its legs is a file
+  #     of scripts/pgsrc-legs.d/ (one per row of the matrix), so the silent-loss case exists twice
+  #     -- the directory stopping to be read as step bodies (its invocations vanish: the job would
+  #     run nothing) and stopping to feed legs() (the map rows vanish: the cells and --explain stop
+  #     routing them). Both are pinned here, and per file on the marker's job id, because a row is
+  #     worth nothing unless the job that owns it runs it.
+  local lg fbin
+  for lg in scripts/pgsrc-legs.d/*.sh; do
+    [ -f "$lg" ] || continue
+    grep -qx "$lg" <<<"$(step_scripts)" \
+      || err "$lg is not read as a CI step body: its header carries no '# ci-run-block: integration-pgsrc <name>' line in its first 8 lines, so invocations() cannot attribute its PGSRC_CMD and the pgsrc job would run no PostgreSQL-source test at all"
+    fbin=$(awk -F'"' '/^PGSRC_CMD="/ { split($2, w, /[ ]+/); print w[3]; exit }' "$lg")
+    grep -qx "integration-pgsrc $fbin" <<<"$inv" \
+      || err "$lg: its PGSRC_CMD runs '$fbin', but invocations() attributes no such binary to integration-pgsrc -- the marker line, the PGSRC_CMD's literal 'scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ' prefix, or the file's path is wrong"
+  done
+  # One file is one step for the reader: it flushes a step's scope when a new script begins, so two
+  # files sharing a step NAME would be read as one step and their gates judged together.
+  local lgn lgu
+  lgn=$(sed -n 's/^# ci-run-block:[ ]*integration-pgsrc[ ]\{1,\}"\{0,1\}\(.*\)"\{0,1\}[ ]*$/\1/p' \
+          scripts/pgsrc-legs.d/*.sh | sort -u | wc -l)
+  lgu=$(ls scripts/pgsrc-legs.d/*.sh 2>/dev/null | wc -l)
+  [ "$lgn" = "$lgu" ] \
+    || err "scripts/pgsrc-legs.d/ holds $lgu leg files but only $lgn distinct step names on their '# ci-run-block:' lines: the reader flushes one step per script, so two files naming one step have their commands and gates judged as a single step (give each row its own name after the job id)"
+  pgsrc_legs_table | grep -qxF 'pgsrc_ha pgsrc_ha_readiness_prints_the_real_statement pgsrc' \
+    || err "the map no longer holds the pgsrc_ha leg row: scripts/pgsrc-legs.d/'s rows reach legs() only through pgsrc_legs_table() -- check that function and the file that carries this row"
+  #     And the SET of legs is pinned, one name at a time. This is the case every reader of the
+  #     directory passes quietly: pgsrc_legs_table() above, the runner's legs, and scripts/named-flakes-check.sh's
+  #     by-name gates all read scripts/pgsrc-legs.d/, so a leg file that is deleted, or renamed to
+  #     something the *.sh glob does not match, makes the three of them agree the leg never existed --
+  #     one fewer leg runs, the map loses its row, the by-name gate is gone, and lint stays GREEN. The
+  #     leg count in this self-test's ok line is a number nobody reads (measured 2026-12-12: a leg file
+  #     moved out of the directory printed 65 -> 63 and exited 0). So the list below is the contract,
+  #     and it is DATA here, in the self-test: one name per PGSRC_LEG= of that directory, sorted.
+  #     ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN scripts/pgsrc-legs.d/ -- scripts/ci-pgsrc-legs.sh
+  #     holds the same names as its PGSRC_LEGS_PINNED so the CI step refuses a shortened directory and
+  #     not only the gate, and the two cases after this one fail when the lists drift from each other or
+  #     from the directory. Nothing here is a formality: the rule the twenty-three step bodies this job
+  #     moved out of .github/workflows/ci.yml used to state in their own comments was "a leg that stops
+  #     running turns that step red instead of vanishing quietly", and the two false greens of
+  #     2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the same
+  #     class of hole -- a gate that reads what is there instead of what must be there.
+  local leg_pin='
+    build-read                boundaries                  cursor                    ddl-check
+    export-snapshot           fence                       flags                     generic
+    items                     metrics                     pg-source-tests           pgsrc-catalog
+    pgsrc-fn-vocab            pgsrc-group-scope           pgsrc-walsender-tests     preflight
+    publication-truncate      ready                       row-decode                slot
+    smoke                     transport                   transport-tls-pg17-tls    truncation
+  '
+  local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
+  # the names as the directory declares them: the same lines the readers parse, with any quoting the
+  # author used taken off (the runner sources the file and would still see the value, so a quoted
+  # PGSRC_LEG must not read here as a leg that does not exist)
+  leg_declared=$(sed -n 's/^PGSRC_LEG=//p' scripts/pgsrc-legs.d/*.sh 2>/dev/null \
+                  | tr -d "\"'" | tr -s ' \t' '\n' | sed '/^$/d')
+  leg_have=$(printf '%s\n' "$leg_declared" | sort -u)
+  # shellcheck disable=SC2086 # word-splitting the list IS the read
+  leg_want=$(printf '%s\n' $leg_pin | sed '/^$/d' | sort)
+  leg_dupes=$(printf '%s\n' "$leg_want" | uniq -d)      # already sorted, so uniq -d needs no sort
+  [ -z "$leg_dupes" ] \
+    || err "the pinned leg set of this self-test names '$(tr '\n' ' ' <<<"$leg_dupes")' twice: the list is the contract, and a name in it twice (the usual shape is a merge that kept both sides) makes the pin accept a directory that has lost the other leg"
+  while read -r leg_name; do
+    [ -n "$leg_name" ] || continue
+    grep -qx -- "$leg_name" <<<"$leg_have" \
+      || err "no leg file of scripts/pgsrc-legs.d/ declares PGSRC_LEG=$leg_name: this self-test pins that leg as one integration-pgsrc runs, and the directory does not hold it. Every reader of that directory reads what is there -- pgsrc_legs_table(), scripts/ci-pgsrc-legs.sh, scripts/named-flakes-check.sh -- so a deleted or renamed leg file drops the leg, its map row and its by-name gate and leaves lint green: that is exactly what this pin exists to stop. Put the file back, or take the name out of the list above (and out of scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED) when the leg was really retired."
+  done <<<"$leg_want"
+  while read -r leg_name; do
+    [ -n "$leg_name" ] || continue
+    grep -qx -- "$leg_name" <<<"$leg_want" \
+      || err "scripts/pgsrc-legs.d/ holds a leg file declaring PGSRC_LEG=$leg_name that the pinned set of this self-test does not name: a leg nobody reviewed, whose map row and by-name gate nothing was ever asked to cover. Add the name to the list above and to scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED in the same commit as the file."
+  done <<<"$leg_have"
+  leg_dupes=$(printf '%s\n' "$leg_declared" | sort | uniq -d)
+  [ -z "$leg_dupes" ] \
+    || err "two leg files of scripts/pgsrc-legs.d/ declare the same PGSRC_LEG=$(tr '\n' ' ' <<<"$leg_dupes"): their logs would overwrite each other and the job's skip guard would judge one run twice (scripts/ci-pgsrc-legs.sh --check refuses this too)"
+  #     The leg directory and its spliced rules (lv-super's routing pass of 2026-12-13). The
+  #     directory must select the pgsrc job on its own -- a PR that edits only a leg file ran no
+  #     pgsrc job and never once ran its leg -- and every path a leg file declares is in the map
+  #     BECAUSE pgsrc_rules_table() splices it: the MAP table no longer carries the eleven
+  #     tests/pgsrc_*.rs rows, so deleting a leg file drops its path's routing and these two
+  #     cases are what catch it.
+  rules | awk '$1=="scripts/pgsrc-legs.d/*"{f=1; if ($2=="base" && $3=="lts" && $4=="pgsrc") ok=1}
+               END{exit ok?0:1}' \
+    || err "scripts/pgsrc-legs.d/* no longer selects base lts pgsrc: a PR that edits only a leg file would never run its leg -- the rule sits beside the scripts/* catch-all"
+  local pp pu prow
+  while IFS=' ' read -r pp pu <&3; do
+    [ -n "$pp" ] || continue
+    prow=$(grep -xF "$pp $pu" <<<"$(rules)")
+    [ -n "$prow" ] \
+      || err "the leg file that declares PGSRC_PATHS $pp no longer routes it to '$pu': pgsrc_rules_table() stopped splicing it, or the leg file is gone -- the MAP table no longer holds these rows, so this pin is their only proof"
+  done 3< <(pgsrc_rules_table)
+  #     The same set, as the RUNNER sees it. scripts/ci-pgsrc-legs.sh carries PGSRC_LEGS_PINNED for its
+  #     own --check and run mode, so (a) the two lists may not drift -- one file's list is not a contract
+  #     -- and (b) the runner may not see a different directory than the map does: --check runs against
+  #     the tree here, in the way ci.yml calls the script, with the --self-test fixture override removed
+  #     from the environment (that variable exists so the runner's own fixtures can name their four legs).
+  leg_chk=$(env -u PGSRC_LEGS_EXPECTED scripts/ci-pgsrc-legs.sh --check 2>&1) || leg_chk_rc=$?
+  [ "$leg_chk_rc" = 0 ] \
+    || err "scripts/ci-pgsrc-legs.sh --check is red on this tree (rc $leg_chk_rc): $(grep -m1 '::error::' <<<"$leg_chk" || echo 'no ::error:: in its output')"
+  # only when --check agreed: its own ::error:: (quoted above) is the message about what it saw, and a
+  # second error listing every leg it never printed says nothing new
+  if [ "$leg_chk_rc" = 0 ]; then
+    leg_rmiss=$(comm -23 <(printf '%s\n' "$leg_want") \
+                        <(sed -n 's/^ok: \([^ ]*\) .*/\1/p' <<<"$leg_chk" | sort))
+    [ -z "$leg_rmiss" ] \
+      || err "scripts/ci-pgsrc-legs.sh --check did not report the leg(s) '$(tr '\n' ' ' <<<"$leg_rmiss")' that this self-test pins: the runner and the map read the same directory, so the runner stopped reading it -- check its PGSRC_LEGS_PINNED, the file's PGSRC_LEG= line, and its '# ci-run-block: integration-pgsrc <name>' marker"
+  fi
+  #     Exec bit, checked here because NOTHING else can: ci.yml runs the runner as a command
+  #     (`run: scripts/ci-pgsrc-legs.sh`), while every local check and this self-test runs it through
+  #     bash, where a lost mode bit is invisible until the job dies 126 in scope (#723, 2026-12-12).
+  [ -x scripts/ci-pgsrc-legs.sh ] \
+    || err "scripts/ci-pgsrc-legs.sh is not executable in the tree: .github/workflows/ci.yml's integration-pgsrc step calls it as a command, so a 100644 mode is an exit 126 in the job. git ls-tree -r HEAD -- scripts/ci-pgsrc-legs.sh must read 100755 (fix the mode with 'chmod +x' and commit it, do not amend around it)."
+
   while read -r b t u; do
     for x in $u; do
       case $x in none|-|child) break;; esac
@@ -1526,6 +1669,14 @@ self_test() {
   #    main). A change to either must therefore run all of them, so the route is `full`: narrowed
   #    to `base` here, a broken gate would ship while every job it guards stayed green. lint runs
   #    both --self-tests.
+  #    The next two pins are the S4f copy-set flag leg (#57): tests/pgsrc_flags.rs is the only place
+  #    the copy-set SourceCaps answers (Flavor::Postgres::caps, src/source/postgres/mod.rs) are
+  #    checked against what a real server does -- the catalog side asks pg_catalog, the stream side
+  #    decodes pgoutput and compares the message to the flag -- so neither may ever stop selecting
+  #    the job that has a PostgreSQL source: narrowed to `base` alone, a flag that quietly flipped
+  #    (two_phase set for a slot created without it, old_image claimed for a table published with
+  #    no FULL replica identity) would ship while integration-pgsrc stayed green -- the vacuous-flag
+  #    class of bug the #57 audit exists to catch.
   local pin_path pin_need pin_u pin_req pin_x pin_hit
   #    The last pin is scripts/guard-mechanical.sh, the mechanical half of the generic guard: it runs as
   #    a step of `lint`, the job scripts/ci-cells.sh --required names for every code diff, so the route
@@ -1558,6 +1709,8 @@ tests/pgsrc_metrics.rs   pgsrc/full
 src/pgsrc/stream.rs      pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
 src/source/postgres/cursor.rs pgsrc/full
+tests/pgsrc_flags.rs     pgsrc/full
+src/source/postgres/mod.rs pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 scripts/guard-mechanical.sh      base/full

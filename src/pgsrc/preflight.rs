@@ -1136,12 +1136,12 @@ mod tests {
 
     /// The two homes of the family's eleven flags answer the same. This module's [`pg_caps`] is the
     /// probed copy — what [`crate::pgsrc::catalog`]'s `Column` construction takes and the reader
-    /// holds — and [`crate::source::Flavor::detect`]'s PostgreSQL arm answers from the copy set's
-    /// [`crate::source::postgres::caps`], which is all an embedder who copies `src/source` verbatim
-    /// gets. They are written twice because the copy set may not read the host (D5: `std` +
+    /// holds — and [`crate::source::Flavor::detect`]'s PostgreSQL arm answers from the flavor's
+    /// own [`crate::source::postgres::caps`], the half of the flavor a host-neutral module can
+    /// carry. They are written twice because that module may not read the host (D5: `std` +
     /// `anyhow`, no `crate::` beyond itself), so this equality is the thing that keeps them ONE
     /// answer — the shape of `slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn`, which pins
-    /// the copy set's LSN grammar to this module's parser. A flag that moves in one home and not
+    /// that module's LSN grammar to this module's parser. A flag that moves in one home and not
     /// the other is red here, and the two `Debug` values name it; the three asserts under the
     /// equality name the flags a correction is likeliest to reach one home only, each with the
     /// reason it holds.

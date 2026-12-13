@@ -5,13 +5,14 @@
 //! spawns nothing, holds no lock across a job and logs nothing: what the caller must know comes back as
 //! [`CoreEvent`]s.
 //!
-//! Copy set: lazy-wire-fire copies `src/dedup/**` verbatim. Its shipping files import only std,
-//! external crates (foldhash) and the copy-set modules access, analyze, catalog, cascade, datum and
-//! intset. None of them names a source's own row type: a row reaches the core as [`RowImage`]
-//! (`crate::datum`, S1b), so the core has one row shape whatever produced the row. Only the test
-//! helpers build an image to feed (`testkit::row`, `acceptance`'s fixtures), and they hand it over
-//! as `RowImage::Binlog` at the same boundary the engine's reader does. No logging, no environment,
-//! no IO, no tokio.
+//! Host-neutral by design (the generic guard's H2 module rule, `.claude/agents/generic-guard.md`):
+//! a generic consumer the host reaches only through its target-action hooks. Its shipping files
+//! import only std, external crates (foldhash) and the shared data modules access, analyze,
+//! catalog, cascade, datum and intset — no host module. None of them names a source's own row
+//! type: a row reaches the core as [`RowImage`] (`crate::datum`, S1b), so the core has one row
+//! shape whatever produced the row. Only the test helpers build an image to feed
+//! (`testkit::row`, `acceptance`'s fixtures), and they hand it over as `RowImage::Binlog` at the
+//! same boundary the engine's reader does. No logging, no environment, no IO, no tokio.
 //!
 //! lazyview: one target per live version of a view on the Dedup route; its action writes every target
 //! database (src/exec.rs). Facts off, no caller items (`NoItem`), no executor jobs (`NoJob`), direct mode.
@@ -92,7 +93,8 @@ pub struct CoreConfig {
     /// parent change took arrive as the stream's own row events.
     ///
     /// This is the consumer's answer to the source's `SourceCaps::cascades_logged` (a plain `bool`,
-    /// never that type: the copy set names no host code, and this module is judged on that rule):
+    /// never that type: the core names no host code (its H2 module rule), and this module is
+    /// judged on that rule):
     /// `false` is MySQL, MariaDB and Percona, whose binlog writes no cascade, which is why the
     /// mapped cascade keeps the child rows in the cache at all; `true` is PostgreSQL, whose logical
     /// stream does. With it the consumer compiles no [`crate::access::Via::Map`] cascade and no map

@@ -5,9 +5,6 @@
 //! after every transaction flushed before it is visible to readers. The caller owns the
 //! connection and the instance id and decides what to do when the fence is unavailable; this
 //! module only knows the table name, the server variables, and the SQL.
-//!
-//! Copy set (see `.claude/agents/generic-guard.md`): only `std`, `anyhow` and `mysql_async`; no
-//! import from this crate, no `LAZYVIEW_*` environment variable, no logging.
 
 use std::sync::OnceLock;
 

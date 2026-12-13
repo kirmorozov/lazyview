@@ -9,10 +9,6 @@
 //! [`Scoping::POSTGRES`](super::Scoping::POSTGRES), which [`unsupported_construct`] reads
 //! (`pgsrc-group-scope`).
 //! `std`, `sqlparser` and `anyhow` only — no host code.
-//!
-//! Copy set: lazy-wire-fire copies this file together with `src/dialect/mod.rs` (its parent, the
-//! [`Family`](super::Family) discriminator) and `src/dialect/mysql.rs` verbatim, as one set, so
-//! the answers of both families compile standalone.
 
 use anyhow::{anyhow, bail};
 use sqlparser::ast::Statement;

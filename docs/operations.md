@@ -12,7 +12,7 @@ accounts and their `GRANT`s: [server setup](server-setup.md#advanced-setup-recom
 | run | command | what it does | account |
 |---|---|---|---|
 | setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and safe to run twice at once or again after a run that was killed: an `ADD` another setup run already made converges, and a run that converged re-checks the whole schema with the operations run's own pre-flight before it says ready. It builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
-| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It issues no DDL on lazyview's own tables except one `CREATE TABLE IF NOT EXISTS` of the commit fence, which it sends itself when the server orders commits and that table is absent (`src/fence.rs:78-95`); everything else it checks through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account. Because that CREATE runs only while the table is absent, an account without `CREATE` works once the table exists (`src/fence.rs:75-77`) | consumption (no DDL on lazyview's own tables beyond that one fence `CREATE`) |
+| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It issues no DDL on lazyview's own tables except one `CREATE TABLE IF NOT EXISTS` of the commit fence, which it sends itself when the server orders commits and that table is absent (`probe`, [`src/fence.rs`](../src/fence.rs)); everything else it checks through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account. Because that CREATE runs only while the table is absent, an account without `CREATE` works once the table exists | consumption (no DDL on lazyview's own tables beyond that one fence `CREATE`) |
 
 View tables are **not** lazyview's own tables: their DDL (build, swap, drop) stays in the
 operations run, as always. `lazyview setup` is also a CI check: an invalid definition is exit `1`.
@@ -132,7 +132,13 @@ Exit codes of the service: `0` after a clean stop (SIGTERM or Ctrl-C), after
 `LAZYVIEW_START_MODE=once` and after a successful `lazyview setup`. `2` for a
 configuration error (`configuration error: …`), an unknown argument, and for a missing
 table or column of lazyview's own (the error names `lazyview setup` with the setup account as
-the fix). `1` for any other fatal
+the fix). `3` when the source endpoint reaches another server under a running stream (a VIP or
+DNS failover, a proxy that moved its backend): one `WARN` line, `the source endpoint now reaches
+server <new>, but the stream's positions belong to server <old>: the run ended before reading
+anything from it …`. Nothing is wrong with lazyview or its data; the restart (the restart policy
+makes it) resumes on the new server by the saved GTID set, or stops with one `ERROR` naming why
+the set cannot prove the new server holds what the views consumed (the server-change bullet under
+[Restart and resume](#restart-and-resume)). `1` for any other fatal
 error (`fatal: …`), including an invalid or schema-less `LAZYVIEW_DSN` and a missing
 `LAZYVIEW_TLS_CA` file (see [configuration](configuration.md)). Run it with a restart
 policy; it resumes from the saved position. To see the last exit and the restart count:
@@ -187,34 +193,34 @@ curl -s -H "Authorization: Bearer $(cat /run/secrets/lazyview_health_token)" \
 
 How long a catch-up may take. `applied` moves only when a flush finishes, so two of the engine's
 own retry bounds say how long a healthy instance can stand still. Both numbers are the harness's
-own public bounds, `statement_op` and `connect_cycle` (`tests/common/engine.rs:472` and `:461`),
+own public bounds, `statement_op` and `connect_cycle` ([`tests/common/engine.rs`](../tests/common/engine.rs)),
 which is also how the suites size their waits. One statement of a refresh, on a target that
 answers nothing until the timeout, costs `LAZYVIEW_TARGET_TIMEOUT_MS` (60 s) for every try the
-statement policy allows: the live `Policy::STATEMENTS` (`src/supervisor.rs:65-73`,
+statement policy allows: the live `Policy::STATEMENTS` ([`src/supervisor.rs`](../src/supervisor.rs),
 `pub const STATEMENTS`) is 3 retries on top of the first try, and `retrying` runs the operation
-until `next_try` says no more (`src/supervisor.rs:1327-1349`), so
+until `next_try` says no more ([`src/supervisor.rs`](../src/supervisor.rs)), so
 `Policy::STATEMENTS.attempts + 1` tries — priced the same way by the policy's own comment as
-`(Policy::STATEMENTS.attempts + 1) × target_timeout` (`src/supervisor.rs:43-52`) — plus the
+`(Policy::STATEMENTS.attempts + 1) × target_timeout` (`Policy`'s doc comment, [`src/supervisor.rs`](../src/supervisor.rs)) — plus the
 `backoff` waits between the tries, `base · 2^(n−1)` capped and jittered ±50 %
-(`src/supervisor.rs:312-325`; `supervisor::backoff_max` gives the widest case, `:327-336`):
+(`backoff` and `backoff_max`, [`src/supervisor.rs`](../src/supervisor.rs)):
 about 240.5 s. Both loops, `retrying` and `retrying_mut`, decide through that one shared step
-`supervisor::next_try` (`src/supervisor.rs:1299-1325`) — the overload predicate, the two
+`next_try` ([`src/supervisor.rs`](../src/supervisor.rs)) — the overload predicate, the two
 counters, the folding WARN and the liveness beat — so the statement retry never repeats a failed
 write connect or a zombie fence that could not confirm. One failed reconnect round of the
 binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
-`src/engine/connect.rs:226`), the waits between them (1 s doubling, capped at 30 s;
-`src/supervisor.rs:82-89`) and the one cap wait that follows a run which failed entirely
-(`src/engine/stream.rs:678-682`): about 152.5 s. That bound counts the policy's attempts as tries; the
-stream loop runs the same policy through `retrying` (`src/engine/stream.rs:643-664`), so a run that
+[`src/engine/connect.rs`](../src/engine/connect.rs)), the waits between them (1 s doubling, capped at 30 s;
+`Policy::CONNECT` in [`src/supervisor.rs`](../src/supervisor.rs)) and the one cap wait that follows a run which failed entirely
+(the reconnect loop in `stream`, [`src/engine/stream.rs`](../src/engine/stream.rs)): about 152.5 s. That bound counts the policy's attempts as tries; the
+stream loop runs the same policy through `retrying` (the same `stream`, [`src/engine/stream.rs`](../src/engine/stream.rs)), so a run that
 goes to its widest is one timeout and one wait longer. The two can follow one another — a flush
 whose statement times out, then the stream's own reconnect — so an engine can go a little over
 393 s by these bounds without advancing `applied` and be perfectly healthy: the retry loop beats
 the liveness heartbeat every round, so `/livez` stays up while it retries. A source that goes
 silent under one of the engine's own statements is bounded the same way: the statement is given
 up after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound
-(`supervisor::CONNECT_TIMEOUT`, 10 s, `src/supervisor.rs:117`) — the engine ends it only when a
+(`supervisor::CONNECT_TIMEOUT`, 10 s, [`src/supervisor.rs`](../src/supervisor.rs)) — the engine ends it only when a
 connect of its own to the source gets no answer — and the reconnect that follows costs one more
-connect bound every 30 s while the silence lasts (`SRC_PING`, `src/engine/connect.rs:285`). A
+connect bound every 30 s while the silence lasts (`SRC_PING`, [`src/engine/connect.rs`](../src/engine/connect.rs)). A
 silent metadata endpoint is bounded the same way: a position save or a state-row write on it ends
 after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound, and the reconnect that
 follows costs one more connect bound at every save the loop attempts while that endpoint stays
@@ -304,6 +310,18 @@ The binlog stream reports why one round of the binlog loop ended and the reader 
 `stream_reconnect_undecodable`, `_transient`, `_closed` and `_silence` (each counted per round,
 never per event), so `/metrics` tells a reader stuck on one event (`stream_reconnect_undecodable`
 rising while the applied position does not move) from a source that keeps cutting the connection.
+`stream_reconnect_silence` counts rounds in which the binlog connection received nothing at all
+for 3 × `LAZYVIEW_HEARTBEAT_MS`, never less than 15 s
+([`stream_silence`](../src/engine/connect.rs)): no event, no heartbeat, not a byte. That is a
+half-open connection, and the engine reconnects from its saved boundary. A single event that takes
+longer than that to arrive is not silence: a row with a large BLOB or TEXT value, or a whole
+transaction that `binlog_transaction_compression=ON` writes as one `Transaction_payload` event,
+over a slow link. The server sends no heartbeat in the middle of an event, but the event's bytes
+keep arriving — the bound asks what the socket received
+([`Liveness::receiving`](../src/engine/liveness.rs)) — so the engine keeps reading. Once per bound
+it logs at INFO `no complete binlog event for <bound>, but the binlog socket is still receiving:
+one large event is arriving over a slow link; reading on`. If the connection dies in the middle of
+such an event, the engine notices within two bounds of the last byte it received.
 `events_undecodable` counts events the decoder could not map, once per event. A reconnecting round
 re-reads from the saved boundary, so none of these counters means a change was lost. DML that
 arrives as a statement-format `QUERY` event (a session whose `binlog_format` was moved away from
@@ -650,10 +668,39 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   again, which the set answers. A restart after the adopted start finds the saved position in the
   new server's coordinates and resumes by the set again; the run never streams from the old
   server's file and position.
+* The same holds when the server behind the source endpoint changes while lazyview runs, with no
+  restart in between (a VIP or DNS failover, RDS Multi-AZ, a proxy that moved its backend). A
+  binlog position means something only in the binlog it names, so every binlog connection first
+  asks the server it reached for its identity (`@@server_uuid`, on MariaDB
+  `server_id:gtid_domain_id`), before it requests a dump. When that is not the server the run
+  started on, the run ends at once: it asks the new server for nothing, writes no final flush and
+  no final position save (with lazyview's tables on the source, that save would land in the new
+  server's row), and exits with code `3` and one `WARN` naming both servers. The restart is a
+  normal start: the saved cursor names the old server, so the adoption rules above decide —
+  resume by the set in the new server's coordinates, or a clean stop when the new server lacks
+  part of what the views consumed. The check costs one `SELECT` per binlog connection and nothing
+  per event. What resumes it is the orchestrator's restart policy, the one fatal errors already
+  rely on: the Helm chart's and the kustomize base's Deployment (`restartPolicy: Always`) and the
+  example compose file (`restart: unless-stopped`) restart it on their own. Without a restart
+  policy, a failover behind the endpoint leaves lazyview stopped with exit code `3` until it is
+  started again.
+
+  The exact line (one `WARN`, the process's last words):
+  `the source endpoint now reaches server <new>, but the stream's positions belong to server
+  <old>: the run ended before reading anything from it, and the next start resumes there by the
+  saved GTID set or refuses when that set cannot prove the server holds what the views consumed
+  (exit code 3: restart lazyview)`.
+
+  MariaDB: the server change is detected and ends the run the same way, but a resume on a
+  promoted MariaDB node is not proven yet: issue #568 (open) — the promoted node's own bootstrap
+  writes leave a `domain-server` pair in its GTID state that the saved set never saw, which holds
+  the dump's anchor back to the old node's file and position, where nothing on the new server can
+  read it.
 * After a fatal error, lazyview exits non-zero. Lost connections are not fatal: the binlog stream
   reconnects with backoff, and the source connection is re-established. That includes a server
   shutting down or restarting (`Server shutdown in progress`) and sessions killed by an admin or a
-  proxy; lazyview waits for the server and goes on.
+  proxy; lazyview waits for the server and goes on. A reconnect that reaches a different server
+  than the run's is the one exception: see the server-change bullet above (exit code `3`).
 * At startup every definition is planned again, views in error included: a view stays in
   `error` only if it still fails (with a fresh `last_error` and `updated_at`), and the state rows
   of definitions deleted while lazyview was stopped are removed.

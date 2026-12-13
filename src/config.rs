@@ -593,9 +593,9 @@ impl Config {
         // the MySQL-only DSN parser).
         let source_family = crate::dialect::Family::from_source_dsn(&dsn)?;
         let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| "default".into());
-        // The telemetry gate, read once and here only: `crate::otel` is copy-set code and takes the
-        // resolved file as a parameter of `init`, so the same module serves lazy-wire-fire's own
-        // value too. The gate opens the file and parses it, so anything that is not an existing
+        // The telemetry gate, read once and here only: `crate::otel` is host-neutral code (H2) and
+        // takes the resolved file as a parameter of `init`, so the same module serves lazy-wire-fire's
+        // own value too. The gate opens the file and parses it, so anything that is not an existing
         // readable regular file *and* a readable declarative config is off — and says so, because a
         // typo in a path that quietly disabled telemetry is worse than a loud start, and a telemetry
         // problem that failed the start would be worse still.

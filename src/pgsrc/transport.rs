@@ -9,8 +9,8 @@
 //! and writes back the durable position the *caller* chose. Nothing else: decoding the pgoutput
 //! payload is [`crate::pgoutput`]'s job, and no engine code calls this yet — the source still
 //! refuses `postgres://` in [`crate::target::Kind::from_source_dsn`], so this module is
-//! unreachable from production until the S-series wires an endpoint to it. It is host code and not
-//! part of the copy set (D5), like the rest of [`crate::pgsrc`].
+//! unreachable from production until the S-series wires an endpoint to it. It is host code (D5),
+//! like the rest of [`crate::pgsrc`].
 //!
 //! The client loop it drives is lazyview's own — [`crate::pgsrc::walsender`] says why (the
 //! replication crate cannot speak TLS without pulling a second crypto provider) and pins the four
