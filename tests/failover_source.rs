@@ -1126,6 +1126,15 @@ async fn has_schema(base: &str, name: &str) -> Result<bool> {
     Ok(n == 1)
 }
 
+/// One statement on the writer, for the re-pair canary (clear, create, drop): each gets its own
+/// connection, so a canary statement that fails cannot poison the connection a later one needs.
+async fn writer_exec(dsn: &str, sql: &str) -> Result<()> {
+    let mut c = connect(dsn).await?;
+    let r = exec(&mut c, sql).await;
+    c.disconnect().await.ok();
+    r
+}
+
 /// What the channel itself says about why it is not applying, for a failure message: the applier
 /// threads' own state (both flavors keep that in `information_schema.processlist`) plus, on the
 /// MySQL family, the connection/worker error text where the server keeps one. Never fails: a
@@ -1159,11 +1168,59 @@ async fn applier_said(base: &str, maria: bool) -> String {
         .await
         .ok()
         .flatten()
+        .filter(|e| e != "io=[<none>] sql=[<none>]")
+    };
+    // Where the server keeps no error of its own to show (nothing failed, or the flavor's error
+    // tables are not populated on this server — `mysql84b` starts with `--performance-schema=OFF`),
+    // the status statement itself still carries the words, so the diagnostic does not go silent
+    // exactly when it is needed.
+    let err = match err {
+        Some(e) => Some(e),
+        None => status_said(&mut c, maria).await,
     };
     c.disconnect().await.ok();
     match err {
         Some(e) => format!("applier threads: {threads}; channel said: {e}"),
         None => format!("applier threads: {threads}"),
+    }
+}
+
+/// The error fields of the flavor's own `SHOW REPLICA STATUS` / `SHOW SLAVE STATUS`, as one string.
+/// Positional because the driver hands rows back without column names here, so this keeps the values
+/// that read like a failure rather than guessing at an index that moves between versions. Diagnostic
+/// only: nothing is asserted from it, and it never fails.
+async fn status_said(c: &mut Conn, maria: bool) -> Option<String> {
+    let stmt = if maria {
+        "SHOW SLAVE STATUS"
+    } else {
+        "SHOW REPLICA STATUS"
+    };
+    let said: Vec<String> = rows(c, stmt)
+        .await
+        .ok()?
+        .into_iter()
+        .next()?
+        .into_iter()
+        .flatten()
+        .filter(|v| {
+            let l = v.to_lowercase();
+            v.len() > 8
+                && [
+                    "error",
+                    "duplicate",
+                    "fatal",
+                    "errno",
+                    "could not",
+                    "denied",
+                ]
+                .iter()
+                .any(|k| l.contains(k))
+        })
+        .collect();
+    if said.is_empty() {
+        None
+    } else {
+        Some(said.join(" | "))
     }
 }
 
@@ -1254,13 +1311,11 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
 
     // The canary, in both directions: a GTID-safe DDL keeps the writer's data (the wiring row, the
     // other lanes' schemas) untouched, and create-then-drop proves the channel is *carrying*, not
-    // merely configured. Bounded waits on the condition itself, at the shared 50 ms beat.
+    // merely configured. Bounded waits on the condition itself, at the shared 50 ms beat. The name
+    // comes from the seed, so a canary a failed earlier run left behind is cleared first — and
+    // cleared on the reader too, by the applier under test: a stale copy there would otherwise
+    // satisfy the "arrived" half without anything having been carried.
     let canary = format!("lvt_repair_{:x}", ctx.sub_seed("pair-repair-canary"));
-    let mut cw = connect(writer_dsn).await?;
-    let r = exec(&mut cw, &format!("CREATE DATABASE {canary}")).await;
-    cw.disconnect().await.ok();
-    r.with_context(|| format!("the re-pair: writing the canary {canary} on the writer"))?;
-
     let applied = |want_present: bool| {
         let d = reader_dsn.to_string();
         let n = canary.clone();
@@ -1269,19 +1324,58 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
             async move { Ok(has_schema(&d, &n).await? == want_present) }
         }
     };
-    for (what, present) in [("apply", true), ("drop", false)] {
-        if let Err(e) = wait_until(
-            &format!("the reader to {what} the re-pair canary"),
-            T_NODE,
-            applied(present),
-        )
-        .await
-        {
-            let why = applier_said(reader_dsn, maria).await;
-            return Err(anyhow::anyhow!(
-                "the re-pair canary {canary} was never seen to {what} on the reader: {why} ({e})"
-            ));
+    // Every exit from here drops the canary again: one left on the writer would meet the next run of
+    // this scenario at its `CREATE`, not at its proof.
+    let clean = || {
+        let d = writer_dsn.to_string();
+        let n = canary.clone();
+        async move {
+            let _ = writer_exec(&d, &format!("DROP DATABASE IF EXISTS {n}")).await;
         }
+    };
+    let failed = |what: &str, e: anyhow::Error| async {
+        let why = applier_said(reader_dsn, maria).await;
+        clean().await;
+        anyhow::anyhow!(
+            "the re-pair canary {canary} was never seen to {what} on the reader: {why} ({e})"
+        )
+    };
+
+    writer_exec(writer_dsn, &format!("DROP DATABASE IF EXISTS {canary}"))
+        .await
+        .with_context(|| format!("the re-pair: clearing any old canary {canary} on the writer"))?;
+    if let Err(e) = wait_until(
+        "the reader to clear the old re-pair canary",
+        T_NODE,
+        applied(false),
+    )
+    .await
+    {
+        return Err(failed("clear (a copy an earlier run left)", e).await);
+    }
+    writer_exec(writer_dsn, &format!("CREATE DATABASE {canary}"))
+        .await
+        .with_context(|| format!("the re-pair: writing the canary {canary} on the writer"))?;
+    if let Err(e) = wait_until(
+        "the reader to apply the re-pair canary",
+        T_NODE,
+        applied(true),
+    )
+    .await
+    {
+        return Err(failed("arrive", e).await);
+    }
+    writer_exec(writer_dsn, &format!("DROP DATABASE {canary}"))
+        .await
+        .with_context(|| format!("the re-pair: dropping the canary {canary} on the writer"))?;
+    if let Err(e) = wait_until(
+        "the reader to drop the re-pair canary",
+        T_NODE,
+        applied(false),
+    )
+    .await
+    {
+        return Err(failed("go away", e).await);
     }
 
     // The channel carried both canaries, so on the MySQL family the reader now covers the writer's
