@@ -10,6 +10,7 @@ use crate::datum::{Datum, Key, RowImage};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
+use crate::engine::liveness::Liveness;
 use crate::engine::plan::columns_changed;
 use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
@@ -552,8 +553,10 @@ impl Engine {
     ) -> Result<()> {
         let mut build_rx = self.build_rx.take().expect("stream runs once");
         let mut pos = start;
-        // Not even the server's heartbeats for this long: the connection is dead (half-open).
-        let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
+        // Not a byte from the server for this long, not even a heartbeat: the connection is dead
+        // (half-open). Bytes, not items (#669): one event can take longer than this to arrive.
+        let silence = super::stream_silence(self.cfg.heartbeat);
+        let mut live = Liveness::new();
         // The place the reader is stuck on, and how many rounds in a row it has stopped there
         // (A-02): the position is what makes "log it once" and "grow the backoff" the same state.
         // It is the round's resume boundary, never the reader's read position — see the round-end
@@ -743,7 +746,7 @@ impl Engine {
                 ..Default::default()
             };
             self.refresh_source_clock().await;
-            let mut last_event = Instant::now();
+            live.proved();
             let mut delivered = false;
             // Why this round ends, once it breaks (A-02); `None` is a round that ended because the
             // process is shutting down or the source told the reader to start over.
@@ -794,6 +797,7 @@ impl Engine {
                         wake.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
                             .into(),
                     );
+                    let silent_at = live.deadline(silence);
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => {
@@ -802,21 +806,34 @@ impl Engine {
                             }
                         }
                         Some(done) = build_rx.recv() => self.on_build_done(done),
-                        item = reader.next() => {
-                            last_event = Instant::now();
+                        item = live.read(reader.next()) => {
+                            live.proved();
                             read = Some(item);
                         }
                         // Polled last: fires only while the stream has nothing to deliver.
                         _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
-                        _ = tokio::time::sleep_until((last_event + silence).into()) => {
-                            // The gauge goes to 0 BEFORE the line (#437): this line is the witness
-                            // the chaos scenario waits on, and `/metrics` must already agree with it
-                            // when the line can be read — see [`Metrics::set_and_report`].
-                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
-                                warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
-                            });
-                            end = Some(StreamEnd::Silence);
-                            break;
+                        _ = tokio::time::sleep_until(silent_at.into()) => {
+                            if live.receiving() {
+                                // #669: no whole item for a bound, but the socket received bytes:
+                                // one event larger than the link carries in that time is still
+                                // arriving (the server sends no heartbeat in the middle of an
+                                // event). Re-armed from now; once per bound, never per event.
+                                info!(
+                                    "no complete binlog event for {silence:?}, but the binlog \
+                                     socket is still receiving: one large event is arriving \
+                                     over a slow link; reading on"
+                                );
+                            } else {
+                                // The gauge goes to 0 BEFORE the line (#437): this line is the
+                                // witness the chaos scenario waits on, and `/metrics` must already
+                                // agree with it when the line can be read — see
+                                // [`Metrics::set_and_report`].
+                                Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                    warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
+                                });
+                                end = Some(StreamEnd::Silence);
+                                break;
+                            }
                         }
                     }
                 }
@@ -914,7 +931,7 @@ impl Engine {
                     self.defs_dirty || self.flush_due_within(CATCH_UP_BATCH)
                 };
                 if !self.in_txn && flush {
-                    self.flush_draining(&mut reader, &mut drained, &mut last_event)
+                    self.flush_draining(&mut reader, &mut drained, &mut live)
                         .await?;
                     // Once per flush, never per event: the builds a view will be served from, over
                     // their budget, hold the reader until one is applied — a lagging target's
@@ -934,7 +951,7 @@ impl Engine {
                             .hold_for_builds(
                                 &mut reader,
                                 &mut drained,
-                                &mut last_event,
+                                &mut live,
                                 &mut build_rx,
                                 shutdown,
                             )

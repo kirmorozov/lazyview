@@ -225,6 +225,15 @@ pub(super) fn note_target_write_err(
 /// wall-clock guess.
 pub const BINLOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long the binlog stream may receive nothing before the engine calls its connection dead
+/// (half-open) and reconnects: three heartbeat periods, never under 15 s.
+///
+/// Public for the same reason as [`BINLOG_CONNECT_TIMEOUT`]: the harness sizes its waits and its
+/// faults from the engine's own bound (issue #669's scenario derives the event that outlasts it).
+pub fn stream_silence(heartbeat: Duration) -> Duration {
+    (heartbeat * 3).max(Duration::from_secs(15))
+}
+
 /// Opens a connection with the service's session settings of the target family `kind` (at most
 /// `lock_wait_s` for a table lock, see [`target::init_session`]).
 pub(super) async fn connect_target(
