@@ -56,7 +56,7 @@ use lazyview::analyze::{parse_definition, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::{Column, TableInfo};
 use lazyview::mv::{layout_from, Layout, MvCol};
-use lazyview::pgsrc::build::{resume_from, BuildRead, ExportedSnapshot, ExportSession};
+use lazyview::pgsrc::build::{resume_from, BuildRead, ExportSession, ExportedSnapshot};
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
 use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader};
 use lazyview::pgsrc::transport::Options;
@@ -174,7 +174,9 @@ async fn load_table(pg: &Client, schema: &str, name: &str) -> Result<TableInfo> 
             columns
                 .iter()
                 .position(|c| Some(&c.name) == col.as_ref())
-                .with_context(|| format!("{schema}.{name}: a primary key column outside pg_attribute"))?,
+                .with_context(|| {
+                    format!("{schema}.{name}: a primary key column outside pg_attribute")
+                })?,
         );
     }
     Ok(TableInfo {
@@ -204,7 +206,12 @@ async fn case_of(
     let d = parse_definition(&format!("CREATE VIEW lv_build_probe AS {def}"))
         .with_context(|| format!("parse {def}"))?;
     for r in referenced_tables(&d.query, schema) {
-        anyhow::ensure!(cat.contains_key(&r), "{def}: the catalog has no {}.{}", r.0, r.1);
+        anyhow::ensure!(
+            cat.contains_key(&r),
+            "{def}: the catalog has no {}.{}",
+            r.0,
+            r.1
+        );
     }
     let plan = plan(&d, schema, cat).with_context(|| format!("plan {def}"))?;
     let src = cat
@@ -281,13 +288,19 @@ async fn run_build_read(
 /// Drops everything a leg created at the server level (the schema's own tables go with the
 /// database when the leg ends, but a slot retains WAL and a publication is database-global —
 /// neither may outlive the leg). The export session must already be dropped: it is never the
-/// slot's holder, but an active streamer would block the drop.
-async fn teardown(pg: &Client, slot: &str, publication: &str) {
-    let handle = Slot::named(pg.clone(), slot);
-    if let Ok(handle) = handle {
-        let _ = handle.drop().await;
-    }
-    let _ = pg
+/// slot's holder, but an active streamer would block the drop. Its own fresh session: `Client`
+/// is not `Clone` and a [`Slot`] handle takes its session by value (the rule [`Slot`] is
+/// documented on), so the handle cannot ride one of the leg's own sessions.
+async fn teardown(dsn: &str, slot: &str, publication: &str) {
+    let Ok(client) = pg::connect(dsn).await else {
+        return;
+    };
+    let Ok(handle) = Slot::named(client, slot) else {
+        return;
+    };
+    let _ = handle.drop().await;
+    let client = handle.into_client();
+    let _ = client
         .batch_execute(&format!("DROP PUBLICATION IF EXISTS {publication}"))
         .await;
 }
@@ -307,7 +320,8 @@ async fn teardown(pg: &Client, slot: &str, publication: &str) {
 /// replayed from below.
 #[tokio::test]
 async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_covers_the_rest() {
-    const TEST: &str = "pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_covers_the_rest";
+    const TEST: &str =
+        "pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_covers_the_rest";
     let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
     };
@@ -325,14 +339,16 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
          INSERT INTO {tbl}(id, v) VALUES (1, 'before'), (2, NULL); \
          CREATE PUBLICATION {publication} FOR TABLE {tbl}"
     ))
-        .await
-        .expect("the source table, its rows and its publication");
+    .await
+    .expect("the source table, its rows and its publication");
 
     let src = load_table(&pg, &db.schema, &tbl).await.unwrap();
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
     let def = format!("SELECT id, v FROM {tbl}");
-    let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &["id", "v"]).await.unwrap();
+    let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &["id", "v"])
+        .await
+        .unwrap();
 
     // (a) the export and its read. The export session stays open and idle across both reads —
     // the protocol's rule is that its next command, or its close, retires the snapshot.
@@ -349,7 +365,10 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
         vec!["id".to_string(), "v".to_string()],
         "the read's columns are the layout's own, exact"
     );
-    assert!(exported.consistent_point > 0, "the slot answered its position");
+    assert!(
+        exported.consistent_point > 0,
+        "the slot answered its position"
+    );
 
     // (b) a write committed behind the snapshot…
     let writer = db.client().await.unwrap();
@@ -366,7 +385,10 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
         .unwrap()
         .try_get(0)
         .unwrap();
-    assert_eq!(visible, 3, "the write is on the server for anybody who looks now");
+    assert_eq!(
+        visible, 3,
+        "the write is on the server for anybody who looks now"
+    );
     drop(writer);
 
     // …invisible to a second fresh read session set to the same snapshot…
@@ -429,7 +451,7 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
     };
     drop(reader);
     // Teardown before the asserts (the house rule: a failure leaves no slot holding WAL).
-    teardown(&pg, &slot, &publication).await;
+    teardown(&db.dsn, &slot, &publication).await;
 
     let described_name = described_name.expect("the post-export INSERT arrived on the stream");
     assert_eq!(described_name, tbl, "the row is ours");
@@ -453,7 +475,9 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
         .map(|mut r| {
             let v = r.pop().unwrap();
             let id = r.pop().unwrap();
-            let Value::Int(id) = id else { panic!("the bigint key decodes to Int, got {id:?}") };
+            let Value::Int(id) = id else {
+                panic!("the bigint key decodes to Int, got {id:?}")
+            };
             let v = match v {
                 Value::NULL => None,
                 Value::Bytes(b) => Some(b),
@@ -510,7 +534,10 @@ async fn pgsrc_build_resume_cursor_equals_the_slot_position() {
         "the persisted text round-trips to the slot's number"
     );
     // A saved position at the point or past it survives; below it is the refused mispair.
-    assert_eq!(resume_from(&exported, Some(resume + 7)).unwrap(), resume + 7);
+    assert_eq!(
+        resume_from(&exported, Some(resume + 7)).unwrap(),
+        resume + 7
+    );
     let e = resume_from(&exported, Some(resume.saturating_sub(1)))
         .unwrap_err()
         .to_string();
@@ -519,15 +546,14 @@ async fn pgsrc_build_resume_cursor_equals_the_slot_position() {
     // The server agrees the slot is there — on a session that never touched the exporter, so
     // "persistent the moment the statement answered" is the server's word, not ours — and its
     // numbers are sane beside the export's (a fresh slot: `restart_lsn` at or below the point,
-    // no flush acked yet).
-    let pg = db.client().await.unwrap();
-    let handle = Slot::named(pg.clone(), &slot).unwrap();
+    // no flush acked yet). The handle takes its own session by value: `Client` is not `Clone`.
+    let handle = Slot::named(db.client().await.unwrap(), &slot).unwrap();
     let current = handle
         .current()
         .await
         .unwrap()
         .expect("the slot the export just made, visible on another session");
-    teardown(&pg, &slot, &format!("lv_unused_pub_{sfx}")).await;
+    teardown(&db.dsn, &slot, &format!("lv_unused_pub_{sfx}")).await;
     assert!(
         current.failover,
         "the first build's slot is failover ready like every slot of this instance"
@@ -584,15 +610,26 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
          VALUES (1, 'a', 'b', 'c', 'd', 'e', 'f'); \
          CREATE PUBLICATION {publication} FOR TABLE {tbl}"
     ))
-        .await
-        .expect("the shapes table");
+    .await
+    .expect("the shapes table");
 
     let src = load_table(&pg, &db.schema, &tbl).await.unwrap();
     // The server kept the case and the odd characters exactly: this is the catalog the layout
     // of a PostgreSQL source is built from.
-    let want_cols = ["id", "Case", "Weird Name", "has\"quote", "with`tick", "select", "Ünïcodé"];
+    let want_cols = [
+        "id",
+        "Case",
+        "Weird Name",
+        "has\"quote",
+        "with`tick",
+        "select",
+        "Ünïcodé",
+    ];
     let got: Vec<&str> = src.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(got, want_cols, "the server answers the names it was given, exactly");
+    assert_eq!(
+        got, want_cols,
+        "the server answers the names it was given, exactly"
+    );
 
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
@@ -625,7 +662,7 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
         .await
         .expect("the shapes read");
     drop(session);
-    teardown(&pg, &slot, &publication).await;
+    teardown(&db.dsn, &slot, &publication).await;
 
     assert_eq!(
         names, want_cols,
@@ -676,12 +713,17 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
          INSERT INTO {tbl}(id) VALUES (4), (21); \
          CREATE PUBLICATION {publication} FOR TABLE {tbl}"
     ))
-        .await
-        .expect("the expression table");
+    .await
+    .expect("the expression table");
 
     let src = load_table(&pg, &db.schema, &tbl).await.unwrap();
+    // The catalog and this leg both need the table: the map gets a clone, the leg keeps the
+    // original to read the key column's types from below.
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
-    cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
+    cat.insert(
+        (src.schema.clone(), src.name.clone()),
+        Arc::new(src.clone()),
+    );
     // The plan's text carries `id * 2` with no name of its own; the layout names the column
     // `Double X2` — the name a source probe with a column list gives it, in the case the view
     // was defined with.
@@ -726,7 +768,7 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
         .await
         .expect("the expression read");
     drop(session);
-    teardown(&pg, &slot, &publication).await;
+    teardown(&db.dsn, &slot, &publication).await;
 
     assert_eq!(
         names,
@@ -736,13 +778,21 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
     let mut pairs: Vec<(i64, i64)> = rows
         .into_iter()
         .map(|mut r| {
-            let Value::Int(v) = r.pop().unwrap() else { panic!("bigint to Int") };
-            let Value::Int(i) = r.pop().unwrap() else { panic!("bigint to Int") };
+            let Value::Int(v) = r.pop().unwrap() else {
+                panic!("bigint to Int")
+            };
+            let Value::Int(i) = r.pop().unwrap() else {
+                panic!("bigint to Int")
+            };
             (i, v)
         })
         .collect();
     pairs.sort();
-    assert_eq!(pairs, vec![(4, 8), (21, 42)], "the expression is the plan's own, computed live");
+    assert_eq!(
+        pairs,
+        vec![(4, 8), (21, 42)],
+        "the expression is the plan's own, computed live"
+    );
 }
 
 /// Every nullable column, live, in one row of all-NULL: each arrives as `Value::NULL` through
@@ -797,7 +847,7 @@ async fn pgsrc_build_nullable_columns_arrive_as_nulls() {
         .await
         .expect("the nullable read");
     drop(session);
-    teardown(&pg, &slot, &publication).await;
+    teardown(&db.dsn, &slot, &publication).await;
     assert_eq!(col_names, names.to_vec());
     assert_eq!(rows.len(), 2);
     let all_null = rows
@@ -818,7 +868,10 @@ async fn pgsrc_build_nullable_columns_arrive_as_nulls() {
         .expect("the filled row");
     assert_eq!(full[1], Value::Bytes(b"x".to_vec()), "text");
     assert_eq!(full[2], Value::Int(7), "integer");
-    assert!(!full.iter().any(|v| *v == Value::NULL), "no cell of the filled row is NULL");
+    assert!(
+        !full.iter().any(|v| *v == Value::NULL),
+        "no cell of the filled row is NULL"
+    );
 }
 
 /// The session the read runs in is the session the codec is written for: `BuildRead::start`
@@ -839,13 +892,15 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
         "CREATE TABLE {tbl}(id bigint PRIMARY KEY, v text); \
          CREATE PUBLICATION {publication} FOR TABLE {tbl}"
     ))
-        .await
-        .expect("the table");
+    .await
+    .expect("the table");
     let src = load_table(&pg, &db.schema, &tbl).await.unwrap();
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
     let def = format!("SELECT id, v FROM {tbl}");
-    let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &["id", "v"]).await.unwrap();
+    let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &["id", "v"])
+        .await
+        .unwrap();
 
     let instance = format!("guc{sfx}");
     let slot = slot_name(&instance);
@@ -859,7 +914,12 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
         .expect("the GUC read opens");
     // What this very session answers for the four forms — not what the code meant to set.
     let mut got: Vec<(String, String)> = Vec::new();
-    for name in ["TimeZone", "DateStyle", "bytea_output", "extra_float_digits"] {
+    for name in [
+        "TimeZone",
+        "DateStyle",
+        "bytea_output",
+        "extra_float_digits",
+    ] {
         let v: String = reader
             .query_one(&format!("SHOW {name}"), &[])
             .await
@@ -872,7 +932,7 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
     read.finish().await.unwrap();
     drop(reader);
     drop(session);
-    teardown(&pg, &slot, &publication).await;
+    teardown(&db.dsn, &slot, &publication).await;
     assert_eq!(
         got,
         vec![
