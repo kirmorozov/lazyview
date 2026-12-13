@@ -24,6 +24,12 @@ pub(crate) struct Builder<'a> {
     pub schema: &'a str,
     pub tables: &'a HashMap<TableRef, Arc<TableInfo>>,
     pub text: &'a Text<'a>,
+    /// The family the plan is built for: every block this builder builds carries it, and the
+    /// scoping questions of normalization ([`crate::dialect::Scoping`]) are asked of it. The
+    /// analyzer's own entry points build with [`crate::analyze::PLAN_FAMILY`] (the MySQL family,
+    /// until the S5d-2 lift hands a plan its own family); [`crate::analyzer::plan_for`] is how the
+    /// lib tests build one for the PostgreSQL family today.
+    pub family: crate::dialect::Family,
     /// Numbers semi-join markers uniquely across the statement.
     pub next_semi: Cell<usize>,
     /// Nesting depth of the relation being built (0: the view's own query).
@@ -121,6 +127,7 @@ impl<'a> Builder<'a> {
             select.distinct = None;
         }
         let mut b = Block {
+            family: self.family,
             rewritten: select.distinct != s.distinct,
             select,
             items,
@@ -204,7 +211,10 @@ impl<'a> Builder<'a> {
                     .map(|a| ident_name(&a.name))
                     .ok_or_else(|| anyhow!("every derived table must have its own alias"))?;
                 if *lateral {
-                    return Ok(Err(format!("LATERAL derived table `{name}`")));
+                    if let Some(why) = lateral_refusal(crate::dialect::scoping(self.family), &name)
+                    {
+                        return Ok(Err(why));
+                    }
                 }
                 let what = format!("derived table `{name}`");
                 let cols: Vec<String> = alias
@@ -234,6 +244,19 @@ impl<'a> Builder<'a> {
             _ => Ok(Err("unsupported FROM item".into())),
         }
     }
+}
+
+/// Why a `LATERAL` derived table is not planned, with the construct named: the family's
+/// [`Scoping::lateral`](crate::dialect::Scoping::lateral) answers it, so the refusal is the flag's
+/// and not a rule of this file (PR S4d). Both families answer `false` today — MySQL has had
+/// `LATERAL` since 8.0.14 and PostgreSQL since 9.3, and lazyview accepts neither in v1 — so a
+/// `LATERAL` view is refused here on every family and the reason names the construct; the server's
+/// own support is what the live legs of `crate::pgsrc::group_scope` prove. The lib test of
+/// `crate::analyzer::tests` passes a bundle with the flag on, which is the other direction: the
+/// same FROM item is then built, and nothing else about it changes. `pub(crate)`: the analyzer's own
+/// refusals are tested at their own seam, the way `normalize`'s helpers are.
+pub(crate) fn lateral_refusal(scoping: crate::dialect::Scoping, name: &str) -> Option<String> {
+    (!scoping.lateral).then(|| format!("LATERAL derived table `{name}`"))
 }
 
 /// `*` together with USING / NATURAL joins (their columns are coalesced in `*`).

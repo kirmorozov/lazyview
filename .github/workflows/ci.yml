@@ -564,7 +564,11 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           # Strict on the named tests: a SKIP here fails the step instead of hiding a lost lane
           # (the read endpoint must not be able to go unproven quietly).
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          # Plus the runtime MissingBinlog::Rebuild case (#577/#578), which purges the writer's
+          # binlogs: the shared opt-in every case that purges obeys, safe on this leg because the
+          # run is `--test-threads=1` on the family's own pair (no other binlog reader on it).
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence,read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
         shell: bash
         run: |
           # Re-pair the mysql84 family first (round 6, run 48660030850). The promote step above
@@ -614,7 +618,7 @@ jobs:
           # one. The same list is the anti-vacuity check below, so a case that stops being
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
-          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mysql84a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
@@ -643,7 +647,11 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           # The §6 refusal is demanded here too: its condition is the flavor's own unfenceable
           # state (MASTER_GTID_WAIT refused with gtid_strict_mode off), created on the reader.
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          # Plus the runtime MissingBinlog::Rebuild case (#577/#578), which purges the writer's
+          # binlogs: the shared opt-in every case that purges obeys, safe on this leg because the
+          # run is `--test-threads=1` on the family's own pair (no other binlog reader on it).
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence,read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
         run: |
           # Only the cases this family can run, named: a case that needs a shape the family
           # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
@@ -651,7 +659,7 @@ jobs:
           # one. The same list is the anti-vacuity check below, so a case that stops being
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
-          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mariadb114a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
@@ -4353,6 +4361,47 @@ jobs:
           fnvocab pg17 35433
           fnvocab pg18 35434
           fnvocab pg19 35437
+      - name: GROUP BY scoping live SQL leg (pg17 + pg18 + pg19, blocking)
+        # PR S4d (#57): the live legs of `src/pgsrc/group_scope.rs`, in-crate and run by name per
+        # source major like the two steps above (same grid, REQUIRE_PG=1 so a missing server fails,
+        # STRICT=pgsrc_ so a SKIP fails, the same grep-by-name belt). They run the statements whose
+        # answers `dialect::Scoping::POSTGRES` carries: `GROUP BY <alias>` resolving to the expression
+        # it names while `HAVING <alias>` on the same statement is 42703 (so the PostgreSQL family
+        # splits the two clauses MySQL joins); a grouped PRIMARY KEY — single or composite — letting
+        # the select list name that table's other columns while a UNIQUE NOT NULL key, a nullable
+        # UNIQUE, half a composite key, a non-key column and a joined table's column are all 42803
+        # (so the analyzer's merge trusts the primary key and nothing beside it); and `LATERAL` plus
+        # `SELECT DISTINCT ON` running on the server, which is what makes refusing them the analyzer's
+        # own v1 choice rather than the server's limit. A claim the flags mis-state reads red here.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          gscope() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pgsrc-group-scope-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+              --color never --test-threads=1 --exact --nocapture \
+              pgsrc::group_scope::output_aliases_resolve_in_group_by_and_not_in_having \
+              pgsrc::group_scope::a_grouped_primary_key_determines_the_row_and_a_key_beside_it_does_not \
+              pgsrc::group_scope::lateral_and_distinct_on_run_on_the_server 2>&1 | tee "$log"
+            for t in output_aliases_resolve_in_group_by_and_not_in_having \
+                     a_grouped_primary_key_determines_the_row_and_a_key_beside_it_does_not \
+                     lateral_and_distinct_on_run_on_the_server; do
+              grep -qF "SKIP pgsrc::group_scope::$t:" "$log" \
+                && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
+              grep -q "^test pgsrc::group_scope::$t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+            # And the count, not only the names: --exact on a name the binary does not have prints
+            # "running 0 tests / 0 passed" and exits 0, which is how a by-name gate goes falsely
+            # green. All three legs run in this one invocation, so the line must say three.
+            grep -q "^test result: ok. 3 passed; 0 failed" "$log" \
+              || { echo "::error::$name: expected 3 passed, the log does not say so (see $log)"; exit 1; }
+          }
+          gscope pg17 35433
+          gscope pg18 35434
+          gscope pg19 35437
       - name: logical replication smoke (pg17 + pg18 + pg19, blocking)
         run: |
           smoke() {

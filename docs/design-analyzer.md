@@ -84,6 +84,42 @@ ParsedDef ─build─► IR ─normalize─► IR' ─classify─► Strategy tr
   to its hand-inlined form. Full plans are always built from the user's statement as written
   (`full_select`, watched tables from the scoped resolution, subquery tables included).
 
+**Per-family scoping** (`src/dialect/mod.rs`'s `Scoping`, read once per plan through
+`dialect::scoping(family)`). What a server allows where a name may be resolved is the family's
+answer, not MySQL's: the bundle carries `group_by_output_alias`, `having_output_alias`,
+`functional_dependency_on_pk`, `lateral`, `distinct_on` (`string_agg` and `jsonb_units` sit off on
+both families until their own PRs). Every flag follows the rule
+`dialect::postgres::NONDETERMINISTIC` states for the vocabularies: it says what is *safe* to
+assume, so an off flag is conservative in one direction only — it refuses a construct the server
+would run, or leaves a name exactly as the server reads it; it never plans a view the server would
+answer differently. Accepting a refused construct later is the flip of its flag there and nothing
+else, which is why each refusal is keyed on its own flag instead of written at the call site.
+Four rules ask the bundle (#57 S4d):
+
+* the two output-alias clauses, which `normalize.rs`'s `resolve_aliases` / `output_alias` ask one
+  flag each: MySQL resolves a select-list alias in `GROUP BY` *and* in `HAVING`, PostgreSQL in
+  `GROUP BY` only, so one flag for both clauses would be wrong on one of the two families; off
+  leaves the name exactly as written and treats it as the plain FROM-column reference the server
+  sees there, which for `HAVING <alias>` on PostgreSQL is the server's `42703 undefined_column`.
+* the `GROUP BY` functional-dependency merge (`normalize.rs`'s `determined_outputs`, behind
+  `functional_dependency_on_pk`; the boundary of what it trusts is §9's key row).
+* `LATERAL`, refused by `build.rs`'s `lateral_refusal` on both families even though the servers run
+  it (MySQL from 8.0.14, as §3's row says; PostgreSQL as always), so the refusal is lazyview's v1
+  choice and waits for phase D's per-outer-row units (§3, §8).
+* `SELECT DISTINCT ON (…)`, refused by the PostgreSQL parse profile
+  `dialect::postgres::tokenize_view` — a construct that server runs too, so as with `LATERAL` the
+  refusal is lazyview's own and not the server's limit (the live legs named below run both of them,
+  which is how that is known).
+
+The analyzer still plans for `analyze::vocab::PLAN_FAMILY` — the MySQL family, since a
+`postgres://` source DSN is refused at config until #57 lands the rest of the source path — so the
+PostgreSQL answers reach a plan only through `analyzer::plan_for`: the lib tests of
+`src/analyzer/tests/group_scope.rs` prove both directions of each rule by asking with the other
+family's bundle and pin `Scoping::MYSQL` byte for byte (a MySQL-family plan is what those answers
+have always produced, so a change to that bundle is a MySQL plan change with its own guard), and
+the live legs of `src/pgsrc/group_scope.rs` measure the PostgreSQL answers on pg17, pg18 and pg19
+(CI's `integration-pgsrc` step "GROUP BY scoping live SQL leg").
+
 Contract: `analyzer::analyze(def, schema, tables, opts) -> Outcome` with `Outcome::Plan`,
 `Outcome::NeedsInternal(Vec<InternalView>)` or `Outcome::Branches`; `analyzer::plan()` (what
 `analyze::plan` calls) runs it with internal views and branch plans disabled and turns those
@@ -308,7 +344,7 @@ should take. Risk: **W** = wrong results possible, **M** = missed incremental op
 | cascading FKs, SQL-view sources | `REFERENTIAL_CONSTRAINTS`; `VIEWS.VIEW_DEFINITION` (SQL-view sources stay Full) | — | keep; inline SQL views later (phase D) |
 | stored / loadable functions | `src/engine/plan.rs:180-185` reads `ROUTINES`, `mysql.func` and rejects the view | — | keep (their reads are invisible) |
 | output names and types | `mv::probe` creates a temporary VIEW of the planned SELECT and reads its `COLUMNS` | M | probe names come from the *rewritten* SELECT (our `names.rs` prediction); see canonical form |
-| UNIQUE keys other than the PK | **loaded** (`TableInfo.unique_keys`: `STATISTICS NON_UNIQUE = 0`, whole columns only, every column NOT NULL; `TableInfo::keys()` / `row_key()`) and used as row keys: unit of a PK-less anchor, lineage of a PK-less lookup alias, FD closure in `reduce_unit` (DISTINCT / GROUP BY reduction), the parent key a cascading FK may reference | — | done: the block planner, and in `normalize.rs` semi→join, pull-up, scalar subquery→LEFT JOIN and the NULL-side merge guard take any whole key (the PK or a UNIQUE NOT NULL key) |
+| UNIQUE keys other than the PK | **loaded** (`TableInfo.unique_keys`: `STATISTICS NON_UNIQUE = 0`, whole columns only, every column NOT NULL; `TableInfo::keys()` / `row_key()`) and used as row keys: unit of a PK-less anchor, lineage of a PK-less lookup alias, FD closure in `reduce_unit` (DISTINCT / GROUP BY reduction), the parent key a cascading FK may reference | — | done: the block planner, and in `normalize.rs` semi→join, pull-up, scalar subquery→LEFT JOIN and the NULL-side merge guard take any whole key (the PK or a UNIQUE NOT NULL key). The one place that deliberately does **not** is the `GROUP BY` functional-dependency merge (`normalize.rs`'s `determined_outputs`, behind `Scoping::functional_dependency_on_pk`, §2): it reads `TableInfo::pk` and nothing else, because that is as far as the PostgreSQL server's own `GROUP BY` rule reaches — measured on pg17–pg19, a `UNIQUE NOT NULL` key beside the PK, a nullable `UNIQUE`, half a composite key, a plain non-key column and another table's key in a join all answer `42803` there — so trusting `unique_keys` at that seam would plan a `GROUP BY` the server refuses (an item without a primary key, and an internal view's synthesized key, determine nothing). The MySQL family answers the flag off: its `ONLY_FULL_GROUP_BY` does know the rule, but no MySQL plan has ever assumed it and turning it on there shifts MySQL plans, so that is a plan-shift-guarded decision of its own |
 | NOT NULL | **loaded** (`Column.nullable`), used for the UNIQUE-key rule above | — | done: `x NOT IN (SELECT k …)` with x a NOT NULL column of a table not on the NULL side of a LEFT JOIN and k a NOT NULL column of the subquery is `NOT EXISTS (… AND k = x)` (no all-units trace for NULL keys, direct units where k = x is the unit) |
 | generated columns | **loaded** (`Column.generated { expr, stored, deps }`, base columns parsed from `GENERATION_EXPRESSION`; unparsable → all columns). The block planner **inlines every reference to a VIRTUAL column as its expression** over the alias-qualified base columns (`analyze::virtual_expansion`; a bare projection item keeps the column's name), so no plan ever reads a VIRTUAL value from a row image: measured on MariaDB 13.0 / 13.2, a unit lookup over `GROUP BY g` with `g` VIRTUAL took the image's value and missed the group (MySQL 8.4 / 26.7, Percona and MariaDB 10.11 happened to pass). The expression is **converted to the declared type as the server reads the column** (B1; `virtual_conversion`, measured on all eight servers): integers clipped *before* the CAST (F1, F2): `CAST(LEAST(GREATEST(CAST(e AS DECIMAL(65,0)), min), max) AS SIGNED)` for an exact number or a string (half away from zero like the column; `CAST(… AS SIGNED)` alone would wrap an unsigned value >= 2^63), `CAST(LEAST(GREATEST(e, min), max) AS SIGNED)` for a DOUBLE (half to even like the column; MySQL raises ERROR 1690 for an out-of-range function result inside a CAST), `CAST(e AS DECIMAL(p,s))`, `CAST(e AS DOUBLE)`, DATE from a DATETIME `CAST(CAST(e AS DATETIME) AS DATE)` (MySQL rounds, MariaDB truncates, both like the column), `CAST(e AS DATETIME(n))` / `TIME(n)`, strings `LEFT(CONVERT(e USING cs), n) COLLATE co` (CHAR trims trailing spaces); the kind of `e` is inferred from its columns, literals and operators. Nested VIRTUAL columns expand through their own conversion, everywhere identically (MySQL's ONLY_FULL_GROUP_BY compares the texts), before window partitions and units are derived, and inside semi-join subqueries (B2). Each column's inlined form is measured before it is built (memoized per column) and refused past 256 base-column references (nested columns are copied per reference: fan-out^depth, F4): ``VIRTUAL generated column `vg`.`h6` expands to 262144 base-column references (budget 256): …``. No exact form (FLOAT, BIGINT UNSIGNED from a DOUBLE, a number into a string, DATE from a string, TEXT / TINYTEXT, ENUM, SET, BIT, YEAR, TIMESTAMP, JSON, binary types, an expression of unknown kind, or a string column next to an explicit `COLLATE`) is Full naming the column and its type. MySQL / Percona print `GENERATION_EXPRESSION` string-escaped (`_utf8mb4\'$.a\'`): unescaped before parsing (B3). An unreadable expression is Full with ``VIRTUAL generated column `t`.`g` with an expression the parser cannot read: …``. A referenced STORED column also marks its base columns referenced | — | done |
 | canonical definition (probe `VIEW_DEFINITION`) | analyzer side done: `analyzer::validate(def, canonical, schema, tables)` checks the base tables and the column count against the server's canonical text (unreadable printing: not checked); engine A calls it after `mv::probe` (wiring after PR #1) | **W** (resolution bugs undetected) | **validator, not input**: read it after the probe of the statement as written, parse it, and compare base tables, referenced columns per table and output names with the analyzer's resolution; a mismatch fails the definition with an error naming the difference. Not the input: its printing differs per flavor and version (`count(0)`, charset introducers, `(not(exists(…)))`, comments kept by 8.4), and Full plans, names and errors must stay the user's text |

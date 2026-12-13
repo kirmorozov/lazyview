@@ -685,11 +685,15 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, CREATE VIEW, S
 ## PostgreSQL as a target
 
 A view's table can live in PostgreSQL while the binlog is still read from a MySQL-family source.
-The supported majors are 14–19, the ones CI runs as targets — every major against the baseline
-source and every MySQL-family source against the baseline target (`integration-pg`,
-`integration-pg-multi`), every one of them blocking; 14 is an AWS-only line (community-EOL since
-2026-11-12, still run by Amazon RDS, like MySQL 8.0 in the table above) and 19 is the latest GA:
-19.0 shipped on 2026-11-19, which moved the old advisory `pg19rc2` leg into the blocking set
+The supported majors are **17–19**: the owner's floor of 2026-12-06 ("we dont need to support
+<17 target"), stated once at `MIN_TARGET_MAJOR` in `src/target/postgres/connect.rs` and enforced
+at connect, so a 16 or older server is refused before a byte is written to it, the message naming
+the version the server reported and the floor (`PostgreSQL 16 as a target is not supported yet;
+supported: 17 and newer`). Nothing below the floor has a code path: no branch on the major, no
+degraded mode, no fallback. CI runs every one of them — each major against the baseline source and
+every MySQL-family source against the baseline target (`integration-pg`, `integration-pg-multi`),
+all blocking; 19 is the latest GA: 19.0 shipped on 2026-11-19, which moved the old advisory
+`pg19rc2` leg into the blocking set
 ([19.0 release notes](https://www.postgresql.org/docs/release/19.0/)). A PostgreSQL
 target is configured with its own `_DSN` (the `LAZYVIEW_TARGET_<NAME>_HOST` / `_PORT` / `_DATABASE`
 set assembles a MySQL URL):

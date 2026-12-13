@@ -637,6 +637,20 @@ src/lib.rs                               base lts
 # suite, and the nightly table (nightly.yml) stays the advisory report it is. The suite's own rule
 # gained `pg` (the shape of tests/indexes.rs and tests/xa.rs above) so rule 2 routes a change to
 # this suite to the job that runs its PostgreSQL leg.
+# The GROUP BY scoping legs (S4d, #57) are the same shape a third time: the three legs of
+# `pgsrc::group_scope` (the in-crate src/pgsrc/group_scope.rs, gated like fn_vocab's) run the
+# statements whose answers Scoping::POSTGRES carries — `GROUP BY <alias>` resolving and `HAVING
+# <alias>` answering 42703, a grouped PRIMARY KEY determining the row while a UNIQUE NOT NULL key,
+# half a composite key, an expression on a key and another table's key in a join all answer 42803,
+# and LATERAL plus DISTINCT ON running on the server while lazyview refuses both by name — on the
+# three majors the source floor keeps. They are legs of pgsrc alone (the step "GROUP BY scoping
+# live SQL leg" of integration-pgsrc runs them by name, per major, with REQUIRE_PG=1 and
+# STRICT=pgsrc_): a group cell has no PostgreSQL source to ask, so each would only print a SKIP and
+# the #285 guard would turn the cells red. The filter is the whole module, so rule 5 asks every new
+# leg to be named in that step too. The analyzer's half of the same claims — the plans the flags
+# produce, both directions of each — is the lib tests in src/analyzer/tests/group_scope.rs, which
+# every lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP
+# rows both route base).
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -688,6 +702,7 @@ lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::fn_vocab::                                 pgsrc
+lib                 pgsrc::group_scope::                              pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc
