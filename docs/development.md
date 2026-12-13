@@ -466,7 +466,10 @@ connections), `LAZYVIEW_TEST_BENCH_SHAPES` (comma list filter), `LAZYVIEW_TEST_B
 engine's `LAZYVIEW_FULL_REFRESH_MS`, to measure the cadence-bound rate),
 `LAZYVIEW_TEST_BENCH_MIN_WINDOW_S` (5: the shortest window that counts), `LAZYVIEW_TEST_BENCH_PIN`
 (a `taskset` cpu list the run pins), `LAZYVIEW_TEST_BENCH_JSON=<file>` (write the measured windows
-as JSON). The PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a note without it.
+as JSON). The PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a visible `SKIP`
+without it (`tests/common/pg.rs` `servers_or_skip`), which is a failure wherever the leg has its
+subject — the `integration-pg` step `throughput (postgres target)` runs it with
+`LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=bench_` exactly for that.
 The nightly runs the suite in release and publishes its table —
 [the nightly throughput report](#the-nightly-throughput-report).
 
@@ -651,10 +654,21 @@ nightly toolchain to `ci.yml`'s. The two report scripts and `nightly.yml` itself
 (the path map of [`scripts/ci-cells.sh`](../scripts/ci-cells.sh)): the base jobs are the whole cost a change to a report can cause a
 pull request — widened to the comprehensive matrix a typo in a table would cost it, and narrowed to
 nothing the reporter's own `--self-test` would stop running. The suite's **correctness** gate is
-separate and stays a pull request's: the `c` shard of the integration cells runs
-`tests/bench_throughput.rs` for real (the `c` row of the `SHARDS` table of
-[`scripts/ci-cells.sh`](../scripts/ci-cells.sh)), so a nightly that goes quiet
-cannot hide a broken throughput suite and a red nightly blocks nothing.
+separate and stays a pull request's, and it has two legs: the `c` shard of the integration cells
+runs `tests/bench_throughput.rs` for real (the source table, `bench_throughput_shapes`; the `c` row
+of the `SHARDS` table of [`scripts/ci-cells.sh`](../scripts/ci-cells.sh)), and `integration-pg`
+runs the PostgreSQL-target leg (`bench_throughput_pg_target`) in its own
+`throughput (postgres target)` step on the `mysql84` plus `pg17` (full tier) / `pg19` (fast tier)
+pair the XA step uses. The cells never run that name: the `LEGS` table of
+[`scripts/ci-cells.sh`](../scripts/ci-cells.sh) hands it to `integration-pg` and `--skips` filters
+it out there, the shape `tests/xa.rs`'s target test uses — a cell has no PostgreSQL server, and
+before #737 the leg ran in shard `c` anyway and went green on zero PG numbers after one `MEASURED`
+note saying it measured nothing. It cannot go green quietly now: `LAZYVIEW_TEST_REQUIRE_PG=1` plus
+`LAZYVIEW_TEST_STRICT=bench_` turn a run with no target into a failure (`tests/common/pg.rs`
+`servers_or_skip`), the step requires the test by name, counts the `PG-LEG` lines
+(`tests/common/pg.rs` `leg_ran`; zero is an error) and refuses a JSON without windows of
+`leg: "pg"`. So a nightly that goes quiet cannot hide a broken throughput suite, a red nightly
+blocks nothing, and neither leg goes green without reaching a server.
 
 What one leg does: boot its servers (`mysql97` on :33097, `mariadb123` on :33123, or `mysql97`
 plus `pg19` on :35437 for the target leg), prove they are up before any measurement
@@ -1050,7 +1064,8 @@ Workflows in `.github/workflows/`:
     `LAZYVIEW_TEST_PG_DSNS`) does not belong in the catch-all shard of the integration cells: no
     cell has a PostgreSQL server, so there it can only print `SKIP`, and the job-ending skip guard
     of #285 reads a `SKIP` in a job that holds the test as a failure, with no allowlist. Placement
-    is three coordinated pieces — the shape `tests/indexes.rs` and `tests/xa.rs` use: a **legs**
+    is three coordinated pieces — the shape `tests/indexes.rs`, `tests/xa.rs` and
+    `tests/bench_throughput.rs`'s target leg use: a **legs**
     line in `scripts/ci-cells.sh` naming the test and the `pg` unit (that is what adds its `--skip`
     to `scripts/ci-cells.sh --skips`, which every cell passes to its shard, so a test is filtered
     out of the cells only because another job runs it); a **path rule** for the suite that selects
