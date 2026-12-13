@@ -3542,6 +3542,76 @@ jobs:
           grep -q "^test $t \.\.\. ok\$" "$log" \
             || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
           exit "$rc"
+      # pg-parity inventory row 1 (P2, 2026-12-13): the throughput table's PostgreSQL-target leg,
+      # for real. bench_throughput_pg_target used to run in shard C of the integration job, where
+      # LAZYVIEW_TEST_PG_DSNS is never set (it appears only in this job and its two PostgreSQL
+      # siblings): the test printed one MEASURED note saying it measured nothing and the cell went
+      # green on zero PG numbers -- the leg that claims to exist and does not run. LEGS now gives
+      # the name to this job (scripts/ci-cells.sh: bench_throughput bench_throughput_pg_target pg),
+      # so the cells --skip it and it runs HERE, on the mysql84 + pg17/pg19 pair the XA leg above
+      # uses. The same discipline as that leg and the indexes step: REQUIRE_PG=1 plus
+      # STRICT=bench_ turn a lost server or a lost opt-in into a FAILED test (tests/common/pg.rs
+      # servers_or_skip), the test is required BY NAME, the PG-LEG count pin of the indexes step
+      # above counts the shapes that reached a real server (tests/common/pg.rs leg_ran), and the
+      # JSON the run emits must hold windows of leg "pg" -- the acceptance of the row. The nightly
+      # table (nightly.yml) stays the advisory report it is; this is the run-side proof that the
+      # leg runs.
+      - name: throughput (postgres target)
+        # five shapes, each one engine: the warm-up window plus the measured windows, written and
+        # drained against the PostgreSQL target and compared with the oracle at convergence; a
+        # bound above the indexes and XA legs, under the job's own.
+        timeout-minutes: 25
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          # The full tier has the floor's oldest major, the fast tier boots only the newest GA:
+          # the leg follows the choice the two steps above make.
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg17=postgres://lv:lv@127.0.0.1:35433/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          # The target must be there: a lost service or a lost opt-in fails, it does not skip (the
+          # rule of every PostgreSQL step in this job, and the whole point of this one).
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          # And so must the measurement: a SKIP of a bench_ test here is a FAILED test, never a
+          # green step that quietly ran nothing (tests/common/mod.rs skip_scenario).
+          LAZYVIEW_TEST_STRICT: "bench_"
+          # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+        # --color never: the greps below read this log as plain text. --exact: only this test of
+        # the binary runs, so no other test can put a line into the file the guard reads; a SKIP
+        # of the test itself lands in the log even without --nocapture (skip_scenario writes to
+        # the process stderr, past libtest's capture). The log joins $LV_TEST_LOGS, so this job's
+        # skip guard judges it too; the JSON lives beside it but is not a *.log, so the guard's
+        # find never reads it as a test log.
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          export LAZYVIEW_TEST_BENCH_JSON="$LV_TEST_LOGS/bench-throughput-pg-target.json"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv bench_throughput -- \
+            --test-threads=1 --color never --exact bench_throughput_pg_target 2>&1 \
+            | tee "$LV_TEST_LOGS/bench-throughput-pg-target.log"
+          rc=${PIPESTATUS[0]}
+          log="$LV_TEST_LOGS/bench-throughput-pg-target.log"
+          t=bench_throughput_pg_target
+          # Required by name, the gate of the XA leg above: strict must have turned a missing
+          # server or a missing opt-in into a failure, so a printed SKIP here means the leg did
+          # not run for real.
+          grep -qF "SKIP $t:" "$log" \
+            && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=bench_ must fail, not skip (see $log)"; exit 1; }
+          grep -q "^test $t \.\.\. ok\$" "$log" \
+            || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
+          # The pin of the indexes step above: one PG-LEG line per shape that reached a real
+          # PostgreSQL server; zero means the target was never there (LAZYVIEW_TEST_PG_DSNS lost).
+          legs=$(grep -oE 'PG-LEG [A-Za-z0-9_]+ [^:]+: ran on [a-z0-9]+' "$log" | sort -u) || true
+          n=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### throughput (postgres target): ${n} PostgreSQL leg(s) executed"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "throughput (postgres target): ${n} PostgreSQL leg(s) executed"
+          [ "$n" -gt 0 ] || { echo "::error::throughput (postgres target): no PostgreSQL leg ran (LAZYVIEW_TEST_PG_DSNS lost?)"; exit 1; }
+          # The row's acceptance clause: the emitted artifact holds the rates of this leg -- a
+          # table with no pg windows is the P2 finding back, in the artifact instead of the log.
+          grep -q '"leg": "pg"' "$LAZYVIEW_TEST_BENCH_JSON" \
+            || { echo "::error::throughput (postgres target): $LAZYVIEW_TEST_BENCH_JSON holds no window of leg \"pg\": the leg measured nothing (see $log)"; exit 1; }
+          exit "$rc"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
