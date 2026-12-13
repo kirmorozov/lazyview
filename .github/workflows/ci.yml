@@ -3895,6 +3895,18 @@ jobs:
     # writable session is accepted for, so the refusal is the session and not the table; the primary
     # renders synced false even beside a real physical slot (docs 17 §52.19) and the test pins that
     # this never gates the verdict.
+    # Part (11), the S4f copy-set flag verdict (tests/pgsrc_flags.rs), runs on that same grid and
+    # gate: the SourceCaps the copy set answers for this flavor (src/source/postgres/mod.rs) are
+    # checked against what the SERVER says, both sides of it. The catalog side asks pg_catalog —
+    # is GTID a property of a PostgreSQL source, is two-phase off because the slot was created
+    # without the option, can the cursor be purged away — and the three MySQL-quirk flags a
+    # PostgreSQL server cannot have are pinned false by the server's own answers. The stream side
+    # decodes the pgoutput records pgsrc::stream delivered and asserts each flag as what the server
+    # did: a generated column arrives in the image or it does not, the old image comes as a full
+    # image or it does not, a cascade arrives as rows of its own, a DDL arrives as no record at all.
+    # Each flag is an equality between the copy set's answer and the server's, so the vacuous-flag
+    # class of bug the #57 audit exists to catch — a flag quietly flipped, the stream then
+    # trusting it — fails here on the first pin instead of shipping green.
     name: integration (postgres source, pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -4692,6 +4704,37 @@ jobs:
           ready pg17 35433
           ready pg18 35434
           ready pg19 35437
+      # (11) The S4f copy-set flag verdict (tests/pgsrc_flags.rs), same three pins and same
+      # require-by-name gate: the SourceCaps the copy set answers for this flavor
+      # (src/source/postgres/mod.rs) are checked against what the server says, both sides of it.
+      # The catalog test asks pg_catalog (is GTID a property of this source, is two-phase off
+      # because the slot was created without the option, can the cursor be purged away) and pins
+      # the three MySQL-quirk flags false from the server's own answers; the stream test decodes
+      # the pgoutput records pgsrc::stream delivered and asserts each flag as what the server did
+      # (a generated column arrives in the image or it does not, the old image comes as a full
+      # image or it does not, a cascade arrives as rows of its own, a DDL arrives as no record).
+      # Every flag is an equality between the copy set's answer and the server's, so a flag
+      # quietly flipped fails this step on the first pin rather than shipping green — the
+      # vacuous-flag class of bug the #57 audit exists to catch. Objects are named per run and
+      # dropped before the asserts, so a failure leaves nothing on the shared servers.
+      - name: copy-set flag verdict (pg17 + pg18 + pg19, blocking)
+        run: |
+          flags() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/flags-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_flags -- --color never --exact \
+                pgsrc_flags_the_catalog_answers_for_the_copy_set_flags \
+                pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags 2>&1 | tee "$log"
+            for t in pgsrc_flags_the_catalog_answers_for_the_copy_set_flags \
+                     pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          flags pg17 35433
+          flags pg18 35434
+          flags pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

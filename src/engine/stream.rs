@@ -622,19 +622,22 @@ impl Engine {
                 held_back = Some("an XA commit arrived without its prepared transaction");
                 gtid = None;
             }
-            // A fourth condition, MariaDB's own ([`crate::source::maria::dump_state_covers`]): the
-            // server can only *locate* a dump on a state that names every `domain-server` pair it
-            // has written, so a set that never saw such a pair — a writer with its own
+            // A fourth condition, one flavor's own ([`crate::source::maria::dump_state_covers`]):
+            // that server can only *locate* a dump on a state that names every `domain-server` pair
+            // it has written, so a set that never saw such a pair — a writer with its own
             // `gtid_domain_id`, a restored or multi-source history — cannot anchor a dump at all,
             // whatever its intervals look like. Asking anyway is not a
             // slower path but a dead connect (`Could not find GTID state requested by slave in any
             // binlog files`), which the run reports as a lost position; the file/pos dump asks for
-            // nothing the server has to recognize, so that is the resume that stands. (Cost note:
+            // nothing the server has to recognize, so that is the resume that stands. Which flavor
+            // has that rule, and what it says about this state, is the flavor's answer
+            // ([`Flavor::dump_anchor_needs_state`], [`Flavor::dump_anchor_gap`], S4f): the engine
+            // asks the two questions and holds no product test of its own. (Cost note:
             // the same one status read per connect attempt as the purged check above, on the
-            // connect path only.)
-            if gtid.is_some() && self.flavor == Flavor::MariaDb {
+            // connect path only, and only for the flavor whose answer needs it.)
+            if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
                 let unnamed = match self.on_stream(async |c| binlog::gtid_state(c).await).await {
-                    Ok(st) => source::maria::dump_state_unnamed(
+                    Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
                     ),
