@@ -4,8 +4,10 @@
 //! the server's case rule has been applied — the answers the analyzer's case rule and its name
 //! resolution ask — and the renderings of a source build read (the SELECT that reads a plan's
 //! rows as text, the counterpart of the MySQL family's epoch `SELECT`). The function
-//! vocabularies, the type kinds and the JSON renderings come with `pgsrc-fn-vocab`, the scoping
-//! and the remaining refusal rules with `pgsrc-group-scope`.
+//! vocabularies, the type kinds and the JSON renderings came with `pgsrc-fn-vocab`; the scoping
+//! answers and the two construct refusals that depend on them are the parent's
+//! [`Scoping::POSTGRES`](super::Scoping::POSTGRES), which [`unsupported_construct`] reads
+//! (`pgsrc-group-scope`).
 //! `std`, `sqlparser` and `anyhow` only — no host code.
 //!
 //! Copy set: lazy-wire-fire copies this file together with `src/dialect/mod.rs` (its parent, the
@@ -28,13 +30,14 @@ static PROFILE: PostgreSqlDialect = PostgreSqlDialect {};
 /// comments: what lazyview plans is what the server runs, so there is nothing to refuse. A
 /// double-quoted name is an identifier here, where the MySQL profile reads the same text as a
 /// string; the constructs this family alone has and lazyview does not accept yet are refused
-/// here, so no definition of them can reach the plan.
+/// here, so no definition of them can reach the plan. Which ones those are is [`super::Scoping`]
+/// ([`unsupported_construct`]), not a list of this file's own.
 pub(crate) fn tokenize_view(sql: &str) -> anyhow::Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(&PROFILE, sql)
         .with_unescape(false)
         .tokenize_with_location()
         .map_err(|_| anyhow!("tokenize: the text does not tokenize"))?;
-    if let Some(what) = unsupported_construct(&tokens) {
+    if let Some(what) = unsupported_construct(&tokens, super::scoping(super::Family::Postgres)) {
         return Err(anyhow!(
             "the definition uses `{what}`, which only a PostgreSQL server has and lazyview does not accept yet: write the view without it"
         ));
@@ -52,8 +55,17 @@ pub(crate) fn new_parser(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
 /// named by the token that shows it so the refusal can name it. A quoted identifier is never the
 /// construct (`"lateral"` is an ordinary column name; the bare word is this family's reserved
 /// word, so the scan refuses nothing a server would take); the analyzer's own refusals cover the
-/// constructs both families have, and `pgsrc-group-scope` brings the rest of this family's rules.
-fn unsupported_construct(tokens: &[TokenWithSpan]) -> Option<&'static str> {
+/// constructs both families have.
+///
+/// Which constructs are refused is [`super::Scoping`], never this file's own list: `lateral` and
+/// `distinct_on` off is what makes the scan refuse them, so the PR that accepts one flips the flag
+/// in `crate::dialect::Scoping::POSTGRES` and no new seam appears here (PR S4d). `tokenize_view`
+/// passes the family's own answers; the lib tests beside this function pass a bundle with a flag
+/// on, which is how both directions of each refusal are proven without waiting for the lift.
+fn unsupported_construct(
+    tokens: &[TokenWithSpan],
+    scoping: super::Scoping,
+) -> Option<&'static str> {
     let word = |t: &TokenWithSpan, k: &str| {
         matches!(&t.token, Token::Word(w)
             if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
@@ -64,9 +76,12 @@ fn unsupported_construct(tokens: &[TokenWithSpan]) -> Option<&'static str> {
         .filter(|t| !matches!(t.token, Token::Whitespace(_)))
         .collect();
     words.iter().enumerate().find_map(|(i, t)| {
-        if word(t, "LATERAL") {
+        if !scoping.lateral && word(t, "LATERAL") {
             Some("LATERAL")
-        } else if word(t, "DISTINCT") && words.get(i + 1).is_some_and(|n| word(n, "ON")) {
+        } else if !scoping.distinct_on
+            && word(t, "DISTINCT")
+            && words.get(i + 1).is_some_and(|n| word(n, "ON"))
+        {
             Some("DISTINCT ON")
         } else {
             None
@@ -902,6 +917,42 @@ mod tests {
             "SELECT id FROM items NATURAL JOIN LATERAL (SELECT 1) AS links"
         )
         .is_ok());
+        // And it is the flags that refuse them, not this file's own list: with the construct's flag
+        // on, the same tokens are what the server reads and the scan finds nothing. That is the whole
+        // change the PR that accepts one of them makes, in `crate::dialect::Scoping::POSTGRES`
+        // (`crate::analyzer::tests::group_scope` proves the same for `LATERAL` at the analyzer's seam).
+        let scan = |sql: &str, s: crate::dialect::Scoping| {
+            let tokens = Tokenizer::new(&PROFILE, sql)
+                .with_unescape(false)
+                .tokenize_with_location()
+                .unwrap();
+            unsupported_construct(&tokens, s)
+        };
+        let distinct = "SELECT DISTINCT ON (id) id FROM items";
+        let lateral = "SELECT id FROM items NATURAL JOIN LATERAL (SELECT 1) AS links";
+        let pg = crate::dialect::Scoping::POSTGRES;
+        assert_eq!(scan(distinct, pg), Some("DISTINCT ON"));
+        assert_eq!(
+            scan(
+                distinct,
+                crate::dialect::Scoping {
+                    distinct_on: true,
+                    ..pg
+                }
+            ),
+            None
+        );
+        assert_eq!(scan(lateral, pg), Some("LATERAL"));
+        assert_eq!(
+            scan(
+                lateral,
+                crate::dialect::Scoping {
+                    lateral: true,
+                    ..pg
+                }
+            ),
+            None
+        );
     }
 
     /// The nondeterministic list names exactly the constructs #57's S4c calls out — the times,

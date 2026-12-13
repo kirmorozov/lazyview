@@ -9,8 +9,10 @@
 //! session renderings (the statements a session is set up with and the `sql_mode` they carry), the
 //! row-value normalizations (the BIT and TIME canonical forms, the JSON canonical text) and the
 //! identifier case rule. The MySQL family has all of them; [`postgres`] has its parse profile,
-//! its case rule and its source-read rendering (the build read's text `SELECT`, [`source_select`]),
-//! and its other answers arrive with `pgsrc-fn-vocab` and `pgsrc-group-scope`. A new family adds
+//! its case rule, its source-read rendering (the build read's text `SELECT`, [`source_select`]),
+//! its function vocabularies and type kinds (`pgsrc-fn-vocab`) and its [`Scoping`] answers
+//! (`pgsrc-group-scope`); the copy-set files that decide a `GROUP BY`/`HAVING` scope or a
+//! construct refusal ask [`scoping`] instead of assuming MySQL's. A new family adds
 //! its own answers next to these rather than branching on a server name at the call site.
 //!
 //! Copy set: lazy-wire-fire copies `src/dialect/mod.rs`, `src/dialect/mysql.rs` and
@@ -243,12 +245,34 @@ pub fn source_select(
 
 /// Which statement and scoping extensions a family's server accepts, as one bundle the analyzer
 /// asks the family about instead of assuming MySQL's. Read once per plan, never per row.
+///
+/// The rule for every flag is the one [`postgres::NONDETERMINISTIC`] states for the vocabularies:
+/// a flag says what is SAFE to assume, so an off flag is always conservative — it refuses a view the
+/// server would run, it never plans one the server would answer differently. Turning one on is a
+/// separate PR with its own live proof, never an edit at a call site: the refusals below read these
+/// flags precisely so that flipping the flag is the whole change ("the flags exist so a later PR
+/// turns them on without a new seam", #57 S4d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scoping {
-    /// `GROUP BY` may name a select-list alias: the MySQL family allows it (its own extension over
-    /// standard SQL) and the analyzer follows the server today (`src/analyze/build.rs` resolves such
-    /// a name, `src/analyzer/normalize.rs` rewrites it), so the MySQL family answers `true`.
+    /// `GROUP BY` may name a select-list alias (an output column's name): the MySQL family allows it
+    /// (its own extension over standard SQL) and the analyzer follows the server today
+    /// (`src/analyze/build.rs` resolves such a name, `src/analyzer/normalize.rs` rewrites it), so the
+    /// MySQL family answers `true`. PostgreSQL resolves an output alias in `GROUP BY` as well — its own
+    /// extension, proven live in `crate::pgsrc::group_scope` — so it answers `true` too: a view the
+    /// MySQL family accepts must never be refused here. `HAVING` is its own question,
+    /// [`Scoping::having_output_alias`].
     pub group_by_output_alias: bool,
+    /// `HAVING` may name a select-list alias. The two families' servers differ here, which is why this
+    /// is not one flag with `group_by_output_alias`: MySQL (and MariaDB) resolve an output alias in
+    /// `HAVING`, so the MySQL family answers `true` and the analyzer has always rewritten such a name;
+    /// PostgreSQL does not — the server answers `42703 undefined_column` for `HAVING <alias>` while the
+    /// same alias in `GROUP BY` of the same statement resolves (measured on pg17/pg18/pg19 by
+    /// `crate::pgsrc::group_scope`), so the PostgreSQL family answers `false`. Off means the name is
+    /// left exactly as written and treated as what the server treats it as: a reference to a column of
+    /// the FROM items. A definition whose `HAVING` names only an alias cannot reach a plan on that
+    /// family at all — its `CREATE VIEW` is the statement the server refuses — so the off answer is
+    /// the conservative one: lazyview never invents a name resolution the server does not perform.
+    pub having_output_alias: bool,
     /// A non-aggregated select list is legal when its columns depend on the grouped table's primary key.
     pub functional_dependency_on_pk: bool,
     /// `LATERAL` derived tables exist.
@@ -262,10 +286,54 @@ pub struct Scoping {
 }
 
 impl Scoping {
-    /// The MySQL family's answers: only the output-alias rule above is on.
+    /// The MySQL family's answers: the two output-alias rules are on, everything else stays refused —
+    /// the answers the analyzer has always taken (`functional_dependency_on_pk` is the analyzer's
+    /// own conservatism, not the server's: MySQL's `ONLY_FULL_GROUP_BY` does know the primary-key
+    /// rule, and no MySQL plan here has ever assumed it. Turning it on for this family would shift
+    /// MySQL plans, so it is a plan-shift-guarded decision of its own, not part of #57).
     pub const MYSQL: Scoping = Scoping {
         group_by_output_alias: true,
+        having_output_alias: true,
         functional_dependency_on_pk: false,
+        lateral: false,
+        distinct_on: false,
+        string_agg: false,
+        jsonb_units: false,
+    };
+
+    /// The PostgreSQL family's answers (PR S4d), each one proven against a real server by the live
+    /// legs of `crate::pgsrc::group_scope`:
+    ///
+    /// * `group_by_output_alias`: `GROUP BY <alias>` resolves to the select-list expression, so this is
+    ///   on — a view the MySQL family accepts must never be refused here.
+    /// * `having_output_alias`: off. The same statement with `HAVING <alias>` is refused by the server
+    ///   (`42703`) while its `GROUP BY <alias>` half is accepted, which the legs run side by side; the
+    ///   name is therefore left as written, and no PostgreSQL plan invents a resolution the server does
+    ///   not perform.
+    /// * `functional_dependency_on_pk`: grouping by the whole **primary key** of the grouped table
+    ///   lets the server take any other column of that table in the select list, in `HAVING` and in
+    ///   `ORDER BY`, so the analyzer may merge an aggregate subquery whose other columns it reads
+    ///   (`crate::analyzer::normalize::determined_outputs`). The primary key only: PostgreSQL's
+    ///   recognition stops at the primary key (its documented limitation, which the legs measure), so
+    ///   a `UNIQUE NOT NULL` key beside it, half a composite key or another table's key in a join
+    ///   answers `42803` on the server and may not be planned here either. The MySQL family answers
+    ///   `false` — its servers know this rule under `ONLY_FULL_GROUP_BY`, but no MySQL plan has ever
+    ///   assumed it, and turning it on there shifts MySQL plans (a decision of its own, not #57's).
+    /// * `lateral`, `distinct_on`: both constructs exist on the server — the live legs of
+    ///   `crate::pgsrc::group_scope` run them — and lazyview does not accept either in v1. They stay
+    ///   off, each refused by the construct's own name: `LATERAL` by
+    ///   `crate::analyzer::build::lateral_refusal` (which refuses it for the MySQL family too) and
+    ///   both by the parse profile ([`postgres::tokenize_view`], which reads these flags, not its own
+    ///   copy of the rule). The PR that accepts one flips it here; no new seam appears at either site.
+    /// * `string_agg`, `jsonb_units`: off, as they are today. The server does have the ordered string
+    ///   aggregate, and a `jsonb` column can carry a unit key, but neither is S4d's claim: the first
+    ///   is read by the row that makes aggregate recognition per family (the vocabulary work of S4c
+    ///   gave the tables, not the reading) and the second is a plan-time decision of PR S4e. Each
+    ///   turns on with its own proof, in this file, at this one seam.
+    pub const POSTGRES: Scoping = Scoping {
+        group_by_output_alias: true,
+        having_output_alias: false,
+        functional_dependency_on_pk: true,
         lateral: false,
         distinct_on: false,
         string_agg: false,
@@ -273,12 +341,15 @@ impl Scoping {
     };
 }
 
-/// The scoping answers of one family, read once per plan. PostgreSQL's own answers arrive with the
-/// analyzer's PostgreSQL PRs (#57 S4c/S4d), which is where these flags become live; until then
-/// nothing but a MySQL-family plan reads them.
+/// The scoping answers of one family, read once per plan (PR S4d wired them: `GROUP BY`/`HAVING`
+/// alias resolution, the functional-dependency merge and the two construct refusals ask this
+/// question instead of assuming MySQL's). The analyzer still asks for [`Family::Mysql`] only — the
+/// plan family arrives with the S5d-2 lift, exactly like the vocabularies of S4c — so the
+/// PostgreSQL arm is proven by `crate::analyzer`'s lib tests (which call the seam with the family)
+/// and by the live legs of `crate::pgsrc::group_scope`.
 pub fn scoping(family: Family) -> Scoping {
     match family {
-        // Shared until S4c/S4d give PostgreSQL its own answers: no PostgreSQL plan reads these yet.
-        Family::Mysql | Family::Postgres => Scoping::MYSQL,
+        Family::Mysql => Scoping::MYSQL,
+        Family::Postgres => Scoping::POSTGRES,
     }
 }

@@ -48,7 +48,8 @@
 #           graph nightly.yml calls (self_test rule 6 keeps it off every pull request and keeps the
 #           names coming from that file)
 #   pg      the PostgreSQL target on its newest GA major (pg19)
-#   pgall   the PostgreSQL target on every major + its chaos scenarios + every MySQL-family source x pg16
+#   pgall   the PostgreSQL target on every major the target floor keeps (pg17-pg19) + its chaos
+#           scenarios + every MySQL-family source x pg17
 #   pgsrc   the PostgreSQL source: pg17 + pg18 + pg19, the majors the owner's source floor keeps
 #   multi   the multi-server job (mysql84 + percona97 + mariadb130)
 #   e2e     the image smoke + end-to-end + the image scan
@@ -228,10 +229,11 @@ tests/pgsrc_preflight.rs                 base lts pgsrc
 tests/pgsrc_cursor.rs                    base lts pgsrc
 # the metadata DDL of src/meta/postgres.rs (PR #667 r2): its one test applies the full DDL, every
 # migration and the saved position against a real PostgreSQL server, so it is a `pg` leg of the
-# step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg16 to
+# step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg17 to
 # pg19), with the same require-by-name gate the targets_pg_ legs use. The tables are ordinary
-# tables, not a replication slot, so the source floor does not apply and pg16 is a leg like any
-# other. A group cell has no PostgreSQL target of its own to name, so there the test would only
+# tables, not a replication slot, so it is not the source floor that bounds that list but the target
+# floor (MIN_TARGET_MAJOR, the owner ruling of 2026-12-06), and that one is 17 too. A group cell has
+# no PostgreSQL target of its own to name, so there the test would only
 # print a SKIP for the guard of #285 to turn red: as a leg of `pg` alone it lands in the --skip
 # list of the cells instead. Rule 2 fails when the legs run where this rule does not route, and
 # rule 7 pins both sides from the map. (No apostrophe: this block sits inside a single-quoted
@@ -258,6 +260,18 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
 # does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
+# the S2i slot metrics (#57): its two tests read a real slot through PgReader and compare the two
+# numbers /metrics publishes for it against the server that owns the slot -- the acked position
+# against confirmed_flush_lsn of that slot, the gap against pg_current_wal_flush_lsn, and the bound
+# the warning names against what pg_settings prints for max_slot_wal_keep_size -- so both need a
+# PostgreSQL SOURCE twice over, a walsender session and a catalog session, exactly as the suite above
+# does. They are the two `pgsrc` legs of the step "slot gauges + the keep_size warning (pg17 + pg18 +
+# pg19, blocking)" of integration-pgsrc, with the same require-by-name gate. A group cell has no
+# PostgreSQL source to hold a slot, so there both tests would only print a SKIP for the guard of #285
+# to turn red; as legs of `pgsrc` they land in the --skip list of the cells instead. Rule 2 fails when
+# a leg runs where this rule does not route, and rule 7 pins both sides from the map. (No apostrophe:
+# this block sits inside the single-quoted MAP assignment.)
+tests/pgsrc_metrics.rs                   base lts pgsrc
 # the S3d catalog re-check (#57): its test holds a live slot open through ALTER TABLE and DROP
 # TABLE, so it needs a PostgreSQL SOURCE twice over like the suite above — the walsender session for
 # the changes and the ordinary session for the one pg_catalog statement of the flush. It is a
@@ -284,7 +298,7 @@ tests/pgsrc_fence.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
-# docker-compose.test.yml (pg16-tls and the TLS-requiring mysql84-tls), which only the comprehensive pg
+# docker-compose.test.yml (pg17-tls and the TLS-requiring mysql84-tls), which only the comprehensive pg
 # tier boots, so the route is the one tests/indexes.rs uses -- the cheap tier cells plus the pgall job
 # that runs them. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/tls_harness.rs                     base lts slow pgall
@@ -409,7 +423,8 @@ src/lib.rs                               base lts
 # only print a SKIP, which #285's skip guard turns red. As legs of `chaos` and `pgall` they fall into
 # the cells' --skip args by the rule above, and run for real where ci.yml runs them: m3 in the chaos
 # cells' step "recovery kills", m1 in integration-pg's "recovery kill on a PostgreSQL target" (that
-# step needs the comprehensive set's pg16, so the leg is `pgall`, tests/chaos.rs's shape).
+# step needs the comprehensive set's PostgreSQL target, so the leg is `pgall`, tests/chaos.rs's
+# shape).
 # The S2a walsender transport (#482) is the same shape: its tests open a real walsender session and
 # assert the SERVER's confirmed_flush_lsn, so they need a PostgreSQL SOURCE; a group cell has none, so
 # tests/common/pg.rs's servers_or_skip would only print a SKIP, which #285's guard turns red. As legs
@@ -432,9 +447,9 @@ src/lib.rs                               base lts
 # a beat a full queue drops, the byte charge of the new events — is the new lib tests under
 # `pgsrc::walsender::tests::`, which the same "walsender loop" step names one by one.
 # The #521 TLS legs of `lib` are that shape on the target side: the two verify_full_* tests of
-# src/target/postgres/connect.rs open a real TLS connection to the pg16-tls target, and only the
+# src/target/postgres/connect.rs open a real TLS connection to the pg17-tls target, and only the
 # comprehensive set starts that service, so in a group cell they would only print a SKIP. As a leg
-# of `pgall` (the unit of the pg=full tier, the one that puts pg16-tls in SERVICES) they run for real
+# of `pgall` (the unit of the pg=full tier, the one that puts pg17-tls in SERVICES) they run for real
 # in integration-pg's step "PostgreSQL target TLS leg", which greps each name and refuses a SKIP.
 #
 # S2c (#57) is the same shape again: both tests of tests/pgsrc_slot.rs need a PostgreSQL SOURCE (a
@@ -466,6 +481,22 @@ src/lib.rs                               base lts
 # drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
 # in "postgres source code", beside the six that pin the mapping below it.
 #
+# S2i (#57) is the same shape again, on what the engine publishes for a slot. The two tests of
+# tests/pgsrc_metrics.rs read a real slot through PgReader and compare the two gauges' numbers with
+# the server that owns the slot: lazyview_pg_flush_lsn against that slot's confirmed_flush_lsn after
+# the ack (the position a restart really resumes from), lazyview_pg_slot_lag_bytes against the server's
+# own pg_current_wal_flush_lsn and against what the burst it just wrote costs, and the bound of the
+# warning against what pg_settings prints for max_slot_wal_keep_size on a session that was opened with
+# that setting (the parse of both of the setting's shapes is proven live, not only in the unit test).
+# Like the two suites above, they need a source twice over — the walsender session and the catalog
+# session — so the cells skip them and the step "slot gauges + the keep_size warning
+# (pg17 + pg18 + pg19, blocking)" of integration-pgsrc runs each by name with the same gate. Their
+# scripted half needs no server and is named in the two steps that already own those modules:
+# pgsrc::walsender::tests::the_two_positions_the_slot_gauges_are_measured_from (the two positions the
+# walsender shares, in the "walsender loop" step beside the backpressure test whose queue it also
+# reads now) and pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked
+# with the two slot rules — the parse and the one-line-per-crossing latch — in "postgres source code"
+# beside the six stream tests and the slot rules of S2c.
 # H1 (#57, the failover plan) is the same shape a fourth time: the three tests of
 # tests/pgsrc_cursor.rs ask the server for the LSN text and order (pg_lsn output and operators)
 # and for the cluster identity (pg_control_system, current_database) that the copy-set Cursor
@@ -527,7 +558,7 @@ src/lib.rs                               base lts
 # they are into every suite (28 of its 34 tests), and the cells run them in the other binaries. All six
 # cases are
 # `pgall` legs of the one step that has both servers, integration-pg's "harness TLS leg" -- the tier
-# that puts pg16-tls AND the TLS-requiring mysql84-tls in that job's SERVICES. Four of them are the
+# that puts pg17-tls AND the TLS-requiring mysql84-tls in that job's SERVICES. Four of them are the
 # PostgreSQL half (pg_stat_ssl says TLS for a DSN that asks and plaintext for one that does not, and the
 # host-name and `verify-ca` refusals), two the MySQL-family half (`Ssl_cipher` for `require_ssl=true`,
 # and the refusal of the same DSN with every TLS parameter stripped).
@@ -547,7 +578,7 @@ src/lib.rs                               base lts
 # (supervisor-off group, shard D, supervisor off)" exactly that way, while every local run had the test
 # for real. So it is a leg of `pg`: the cells lose it to --skips by the rule above (neither shard-D leg is
 # given it any more) and integration-pg runs it for real in its step "XA rows shed on a PostgreSQL target"
-# -- mysql84 next to pg16 on the full tier, next to pg19 on the fast tier, the pair its precedent uses
+# -- mysql84 next to pg17 on the full tier, next to pg19 on the fast tier, the pair its precedent uses
 # (the indexes PostgreSQL leg, ci.yml step "indexes (postgres target)", with the require-by-name gate of
 # the #521 TLS leg). `pg` and not `pgall`: the step runs in BOTH tiers of that one job, and integration-
 # pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
@@ -558,6 +589,15 @@ src/lib.rs                               base lts
 # majors the source floor keeps -- they are legs of pgsrc alone (the step "build read of a PostgreSQL
 # source" of integration-pgsrc runs them by this filter), so the cells skip them: a cell has no
 # PostgreSQL source to run a plan read against and each would only print a SKIP.
+# The target floor (owner ruling 2026-12-06, "we dont need to support <17 target") adds one lib leg
+# of its own: `target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17` names
+# the number MIN_TARGET_MAJOR refuses, the way the two `pgsrc::transport::tests::` legs above name
+# the source's floor. It needs no server — the answer it checks is the number, not a socket — so it
+# is a `base` leg like every other lib test, and a `pg` leg on top: ci.yml's step
+# "target floor (a pre-17 PostgreSQL target is refused at connect)" of integration-pg names it with
+# the require-by-name gate, so the job that owns the target proves the floor too. `pg` and not
+# `pgall`: the step runs in BOTH tiers of that job, exactly like the
+# `target::postgres::live::` leg below.
 # The SQL audit (task_e8ea84d243ab, 2026-12-10) adds two lib legs rows below:
 # `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
 # setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
@@ -573,6 +613,20 @@ src/lib.rs                               base lts
 # "catalog live SQL leg" of integration-pgsrc with LAZYVIEW_TEST_REQUIRE_PG=1, the slot legs'
 # shape above. Both filters are the whole module, so rule 5 requires every new leg by name in its
 # step — a leg that stops running turns that step red instead of vanishing quietly.
+# The GROUP BY scoping legs (S4d, #57) are the same shape a third time: the three legs of
+# `pgsrc::group_scope` (the in-crate src/pgsrc/group_scope.rs, gated like fn_vocab's) run the
+# statements whose answers Scoping::POSTGRES carries — `GROUP BY <alias>` resolving and `HAVING
+# <alias>` answering 42703, a grouped PRIMARY KEY determining the row while a UNIQUE NOT NULL key,
+# half a composite key, an expression on a key and another table's key in a join all answer 42803,
+# and LATERAL plus DISTINCT ON running on the server while lazyview refuses both by name — on the
+# three majors the source floor keeps. They are legs of pgsrc alone (the step "GROUP BY scoping
+# live SQL leg" of integration-pgsrc runs them by name, per major, with REQUIRE_PG=1 and
+# STRICT=pgsrc_): a group cell has no PostgreSQL source to ask, so each would only print a SKIP and
+# the #285 guard would turn the cells red. The filter is the whole module, so rule 5 asks every new
+# leg to be named in that step too. The analyzer's half of the same claims — the plans the flags
+# produce, both directions of each — is the lib tests in src/analyzer/tests/group_scope.rs, which
+# every lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP
+# rows both route base).
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -580,6 +634,7 @@ lib                 pgsrc::tests::                                  base pgsrc
 lib                 pgsrc::walsender::tests::                                   base pgsrc
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
+lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
 lib                 target::postgres::connect::tests::verify_full_  pgall
 lib                 target::postgres::live::                        pg
 lib                 scale_check::                               none the nightly report of the dedup core: the scale job of .github/workflows/nightly.yml measures it in release, advisory and never on a pull request, and the debug lib steps of ci.yml filter it out
@@ -612,6 +667,8 @@ pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 pgsrc_items         pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it  pgsrc
 pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
+pgsrc_metrics       pgsrc_metrics_publishes_the_slots_positions_for_the_gauges  pgsrc
+pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size  pgsrc
 pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
@@ -621,6 +678,7 @@ lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::fn_vocab::                                 pgsrc
+lib                 pgsrc::group_scope::                              pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc
@@ -979,8 +1037,8 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) and the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) on the same pair"
-  echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) and the target floor's own lib test on the same pair"
+  echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
   echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
@@ -1412,6 +1470,14 @@ self_test() {
   #    attributes -- and src/pgsrc/preflight.rs is the module that suite proves, so neither may ever
   #    stop selecting the job that has a PostgreSQL source: narrowed to `base` alone, a probe reading
   #    the wrong catalog row would ship while integration-pgsrc stayed green.
+  #    S2i's two pins are the slot gauges (#57): tests/pgsrc_metrics.rs is the only place the two
+  #    numbers /metrics carries for a slot are compared with the server that owns the slot -- the acked
+  #    position with that slot's confirmed_flush_lsn, the published gap with the server's own WAL end,
+  #    and the bound the warning names with what pg_settings prints for max_slot_wal_keep_size on a
+  #    session that carries it -- and src/pgsrc/stream.rs is the module that publishes them. Neither
+  #    may ever stop selecting the job with a PostgreSQL source: narrowed to `base` alone, a gauge
+  #    measuring the wrong session, or a warning firing per measurement instead of per crossing, would
+  #    ship while integration-pgsrc stayed green.
   #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
   #    scripts/ci-compose-require-up.sh stand in front of the first test step of the jobs that boot
   #    servers -- in this workflow 14 jobs pull their images through the first and 11 gate their
@@ -1447,6 +1513,8 @@ tests/pgsrc_fence.rs     pgsrc/full
 src/pgsrc/fence.rs       pgsrc/full
 tests/pgsrc_preflight.rs pgsrc/full
 src/pgsrc/preflight.rs   pgsrc/full
+tests/pgsrc_metrics.rs   pgsrc/full
+src/pgsrc/stream.rs      pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
 src/source/postgres/cursor.rs pgsrc/full
 scripts/ci-compose-pull.sh       full

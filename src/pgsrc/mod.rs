@@ -72,5 +72,13 @@ pub(crate) mod walsender;
 #[cfg(all(test, feature = "service"))]
 mod fn_vocab;
 
+/// The live proof of the PostgreSQL `GROUP BY` scoping rules and of the two construct refusals
+/// (PR S4d): the legs that run the statements `crate::dialect::Scoping::POSTGRES` claims about — the
+/// output alias in `GROUP BY`/`HAVING`, the key that determines the row and the non-key that does not,
+/// `LATERAL` and `DISTINCT ON` — against the servers the CI `integration-pgsrc` job starts. Same gate
+/// and same reason as [`fn_vocab`]: `crate::dialect` may not reach `crate::livetest`.
+#[cfg(all(test, feature = "service"))]
+mod group_scope;
+
 #[cfg(test)]
 mod tests;

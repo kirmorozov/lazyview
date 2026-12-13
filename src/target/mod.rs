@@ -69,6 +69,13 @@ impl Kind {
     /// session settings (`mysql::init_session` / `postgres::session_setup`, which the
     /// PostgreSQL connect applies itself). One dispatch per connection.
     ///
+    /// The PostgreSQL arm is the TARGET's connect (`connect_target`), so it carries the target's
+    /// version floor too: a server older than that floor (`MIN_TARGET_MAJOR`,
+    /// `src/target/postgres/connect.rs`) is refused here, at the one connect every target path
+    /// shares, rather than halfway through a write. The source's catalog session and the control
+    /// store's lock session connect through `postgres::PgConn::connect` — the bare session — and
+    /// keep their own rules.
+    ///
     /// One owner of the connect timeout: both families use
     /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), the constant the write pool's
     /// `Endpoint::conn` bounds a pooled connection with, so a target connect is not timed by a
@@ -106,7 +113,7 @@ impl Kind {
                 Ok(Conn::Mysql(c))
             }
             (Kind::Postgres, Opts::Postgres(d)) => {
-                postgres::PgConn::connect(d, lock_wait_s, CONNECT_TIMEOUT)
+                postgres::PgConn::connect_target(d, lock_wait_s, CONNECT_TIMEOUT)
                     .await
                     .map(Conn::Postgres)
             }
