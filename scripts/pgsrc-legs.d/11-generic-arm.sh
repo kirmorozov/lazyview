@@ -7,8 +7,9 @@
 # the PostgreSQL one, the item survives the SourceItem::Postgres wrap (boundaries, the row's own
 # record, the commit's cursor), and the position a flush persists is the same LSN the commit's
 # cursor carries -- the two forms of the resume point cannot tell two stories, which is the
-# property PR S3c's resume builds on. The arm's other half -- that a change whose values do not
-# exist yet (PR S2h) is refused with a message naming what is missing, and that the config keeps a
+# property PR S3c's resume builds on. The arm's other half -- that a change is still refused, because
+# nothing hands a decoded image to the core's feeds until PR S2j's feed (the refusal names S2h's
+# decode, S2j's feed and the S5d-2 config gate), and that the config keeps a
 # postgres:// source out of the engine entirely -- is the four names under engine::stream::tests::
 # that the "postgres source code" leg runs and greps by name.
 #

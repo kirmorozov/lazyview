@@ -552,5 +552,100 @@ fn read_relation<'a>(r: &mut Reader<'a>) -> Result<Relation<'a>, Error> {
     })
 }
 
+/// The **writers** of the row messages [`parse`] reads, for the tests of this crate.
+///
+/// They exist so that a test of anything downstream of the decoder — the row image of
+/// [`crate::datum::RowImage`] (PR S2h), the relation cache, the stream reader — asks its question
+/// of bytes a real publisher would have put on the wire rather than of a struct it built itself. A
+/// test that hand-builds a `Tuple` would test the reader against its own assumption of the layout;
+/// a test that writes bytes and reads them back through [`parse`] tests both against
+/// PostgreSQL's `logicalrep_write_tuple` (`src/backend/replication/logical/proto.c`), which is what
+/// [`crate::pgoutput`] is documented to match. `mod tests` writes its own bytes where a captured
+/// publisher sample exists; these writers are for the shapes a capture cannot produce.
+#[cfg(test)]
+pub(crate) mod build {
+    use super::{parse, Message, Tuple};
+
+    /// One cell of a tuple, in the three shapes a test of this family needs: an SQL NULL, an
+    /// unchanged-TOAST value, and text (every value pgoutput sends in text format, which is all the
+    /// source's publication produces, arrives as a `'t'` cell).
+    #[derive(Clone, Copy)]
+    pub(crate) enum Cell<'a> {
+        Null,
+        Unchanged,
+        Text(&'a str),
+    }
+
+    fn put_tuple(out: &mut Vec<u8>, cells: &[Cell<'_>]) {
+        out.extend_from_slice(&(cells.len() as u16).to_be_bytes());
+        for c in cells {
+            match c {
+                Cell::Null => out.push(b'n'),
+                Cell::Unchanged => out.push(b'u'),
+                Cell::Text(s) => {
+                    out.push(b't');
+                    out.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// A `'I'` record of relation `rel`: the rel id, the `'N'` that marks the tuple as the new one,
+    /// and the tuple (the shape `parse`'s `'I'` arm insists on).
+    pub(crate) fn insert(rel: u32, new: &[Cell<'_>]) -> Vec<u8> {
+        let mut v = vec![b'I'];
+        v.extend_from_slice(&rel.to_be_bytes());
+        v.push(b'N');
+        put_tuple(&mut v, new);
+        v
+    }
+
+    /// A `'U'` record whose old tuple is a full `'O'` tuple — `REPLICA IDENTITY FULL`, which the
+    /// source's preflight requires of every watched table
+    /// ([`crate::pgsrc::relation`](crate::pgsrc::relation)).
+    pub(crate) fn update(rel: u32, old: &[Cell<'_>], new: &[Cell<'_>]) -> Vec<u8> {
+        let mut v = vec![b'U'];
+        v.extend_from_slice(&rel.to_be_bytes());
+        v.push(b'O');
+        put_tuple(&mut v, old);
+        v.push(b'N');
+        put_tuple(&mut v, new);
+        v
+    }
+
+    fn tuple_of(record: &[u8], want_old: bool) -> Tuple<'_> {
+        match parse(record).unwrap() {
+            Message::Insert { new, .. } if !want_old => new,
+            Message::Update { new, .. } if !want_old => new,
+            Message::Update {
+                old: Some((_, old)),
+                ..
+            } if want_old => old,
+            Message::Delete { old, .. } if want_old => old.1,
+            m => panic!(
+                "{} tuple of {}",
+                if want_old { "old" } else { "new" },
+                match m {
+                    Message::Insert { .. } => "an insert (which has no old tuple)",
+                    Message::Update { old: None, .. } => "an update with no old tuple",
+                    Message::Delete { .. } => "a delete (which has no new tuple)",
+                    _ => "a record that is not one",
+                }
+            ),
+        }
+    }
+
+    /// The new tuple of a record built above, through the real parser.
+    pub(crate) fn new_tuple(record: &[u8]) -> Tuple<'_> {
+        tuple_of(record, false)
+    }
+
+    /// The old tuple of a record built above, through the real parser.
+    pub(crate) fn old_tuple(record: &[u8]) -> Tuple<'_> {
+        tuple_of(record, true)
+    }
+}
+
 #[cfg(test)]
 mod tests;

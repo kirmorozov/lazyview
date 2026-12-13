@@ -564,7 +564,11 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           # Strict on the named tests: a SKIP here fails the step instead of hiding a lost lane
           # (the read endpoint must not be able to go unproven quietly).
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          # Plus the runtime MissingBinlog::Rebuild case (#577/#578), which purges the writer's
+          # binlogs: the shared opt-in every case that purges obeys, safe on this leg because the
+          # run is `--test-threads=1` on the family's own pair (no other binlog reader on it).
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence,read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
         shell: bash
         run: |
           # Re-pair the mysql84 family first (round 6, run 48660030850). The promote step above
@@ -614,7 +618,7 @@ jobs:
           # one. The same list is the anti-vacuity check below, so a case that stops being
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
-          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mysql84a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
@@ -643,7 +647,11 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           # The §6 refusal is demanded here too: its condition is the flavor's own unfenceable
           # state (MASTER_GTID_WAIT refused with gtid_strict_mode off), created on the reader.
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          # Plus the runtime MissingBinlog::Rebuild case (#577/#578), which purges the writer's
+          # binlogs: the shared opt-in every case that purges obeys, safe on this leg because the
+          # run is `--test-threads=1` on the family's own pair (no other binlog reader on it).
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence,read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
         run: |
           # Only the cases this family can run, named: a case that needs a shape the family
           # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
@@ -651,7 +659,7 @@ jobs:
           # one. The same list is the anti-vacuity check below, so a case that stops being
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
-          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mariadb114a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
@@ -2442,7 +2450,7 @@ jobs:
         # one GitHub expression, capped at 21000 characters.)
         # (The C3 + D1 paragraph below moved out of the run: script, the way #482 moved the filter
         #  prose: a run: block that contains ${{ }} is parsed as ONE GitHub expression and has a
-        #  length cap, and this file's shard-d script had reached it -- the two pgsrc_items legs of
+        #  length cap, and this file's shard-d script had reached it -- the pgsrc_items legs of
         #  tests/pgsrc_items.rs needed the room their table entries take. Comments only moved.)
         # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
         # Both are tests of this shard whose own source skips a leg the server cannot serve, so
@@ -4034,7 +4042,7 @@ jobs:
       # exact command of its row (the header of scripts/ci-pgsrc-legs.sh is the format). A new
       # PostgreSQL-source PR adds a file there and touches no shared list: neither this job's steps
       # nor the tables of scripts/ci-cells.sh (#707's `# ci-run-block:` convention, extended to
-      # this job). The prose of the seventeen steps this one replaces lives in the files, above
+      # this job). The prose of the twenty-two steps this one replaces lives in the files, above
       # each row's fields; the readers scripts/ci-cells.sh and scripts/named-flakes-check.sh parse
       # those files the same way they parsed the step bodies here, so what runs, what the map
       # routes and which names must be green are still read from CI's own text.

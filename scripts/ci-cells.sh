@@ -257,6 +257,17 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # cell has no source, so there each would only print a SKIP for the guard of #285 to turn red; as a leg
 # of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
 # does not route, and rule 7 pins both sides.
+# Counted with the S2h row decode (the step "row decode, one column per type family", which reads a
+# real slot the same twice over and is the leg that reads the CELLS of the record - one column of
+# every type family a PostgreSQL column has, Datum by Datum, against the rendering the server itself
+# prints for each type: the trailing zero of a numeric(10,2), the normalised spacing of jsonb, the hex
+# prefix of bytea), which no lib test holding hand-built bytes can pin, the file carries FIVE legs and
+# this rule routes all five: the steps "items + descriptions + ack", "generic arm + position",
+# "truncate record + publish list", "the publication decides a TRUNCATE" and that row decode, each
+# with the same require-by-name gate. So the reasoning above holds for it unchanged: never in a group
+# cell, always in the --skip list. The rule is not written here either: it is PGSRC_PATHS of those leg
+# files, which pgsrc_rules_table() splices above (the header of scripts/ci-pgsrc-legs.sh is the
+# format, and this self-test pins that every such path still routes what its file says).
 # the S2i slot metrics (#57): its two tests read a real slot through PgReader and compare the two
 # numbers /metrics publishes for it against the server that owns the slot -- the acked position
 # against confirmed_flush_lsn of that slot, the gap against pg_current_wal_flush_lsn, and the bound
@@ -471,8 +482,9 @@ src/lib.rs                               base lts
 # as Reader::next answers, which is what the engine's on_item sits on, and it needs a source for the
 # same two reasons plus a slot to compare the persisted position against. The step is "generic arm +
 # position (pg17 + pg18 + pg19, blocking)"; the four names under `engine::stream::tests::` that pin
-# the arm's answers (a change refused with a message naming S2h, the no-change items accepted, the
-# drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
+# the arm's answers (a change refused with a message naming S2h's decode and S2j's feed, the
+# no-change items accepted, the drain queue's charges, and the config refusal that keeps the arm
+# unreachable) are named one by one
 # in "postgres source code", beside the six that pin the mapping below it.
 #
 # S2i (#57) is the same shape again, on what the engine publishes for a slot. The two tests of
@@ -1294,7 +1306,7 @@ self_test() {
   #     ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN scripts/pgsrc-legs.d/ -- scripts/ci-pgsrc-legs.sh
   #     holds the same names as its PGSRC_LEGS_PINNED so the CI step refuses a shortened directory and
   #     not only the gate, and the two cases after this one fail when the lists drift from each other or
-  #     from the directory. Nothing here is a formality: the rule the seventeen step bodies this job
+  #     from the directory. Nothing here is a formality: the rule the twenty-two step bodies this job
   #     moved out of .github/workflows/ci.yml used to state in their own comments was "a leg that stops
   #     running turns that step red instead of vanishing quietly", and the two false greens of
   #     2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the same
@@ -1302,9 +1314,10 @@ self_test() {
   local leg_pin='
     build-read                boundaries                  cursor                    ddl-check
     fence                     generic                     items                     metrics
-    pg-source-tests           pgsrc-catalog               pgsrc-fn-vocab            pgsrc-walsender-tests
-    preflight                 publication-truncate        ready                     slot
-    smoke                     transport                   transport-tls-pg17-tls    truncation
+    pg-source-tests           pgsrc-catalog               pgsrc-fn-vocab            pgsrc-group-scope
+    pgsrc-walsender-tests     preflight                   publication-truncate      ready
+    row-decode                slot                        smoke                     transport
+    transport-tls-pg17-tls    truncation
   '
   local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
   # the names as the directory declares them: the same lines the readers parse, with any quoting the

@@ -387,3 +387,122 @@ fn a_row_image_reads_a_binlog_row_at_the_same_cost() {
          nothing"
     );
 }
+
+// ------------------------------------- S2h: a PostgreSQL row costs nothing to read into an image --
+
+/// The eight columns of the measured row, in the shape the catalog loader answers them for the
+/// integers of the map (`data_type` and `column_type` as
+/// [`crate::pgsrc::catalog::catalog_types`] gives them; the caps are the flavor's defaults and
+/// enter no decode). Text columns are deliberately not in this row: their [`Datum`] allocates the
+/// bytes it holds, which would measure the value rather than the read.
+fn pg_columns() -> Vec<crate::catalog::Column> {
+    (0..PG_COLS)
+        .map(|c| {
+            crate::catalog::Column::new(
+                &format!("c{c}"),
+                "integer",
+                "integer",
+                None,
+                None,
+                None,
+                false,
+            )
+        })
+        .collect()
+}
+
+const PG_COLS: usize = 8;
+
+/// The record builders beside the decoder, so this measures the bytes a publisher writes.
+use crate::pgoutput::build::new_tuple;
+
+/// One pgoutput `'I'` record of eight integer cells, the last one `last`: the same row shape as
+/// [`a_row_image_reads_a_binlog_row_at_the_same_cost`]'s, in the text a publisher prints.
+fn pg_record(last: i64) -> Vec<u8> {
+    let texts: Vec<String> = (0..PG_COLS)
+        .map(|c| (if c + 1 == PG_COLS { last } else { c as i64 }).to_string())
+        .collect();
+    crate::pgoutput::build::insert(
+        1,
+        &texts
+            .iter()
+            .map(|t| crate::pgoutput::build::Cell::Text(t.as_str()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The shape the MySQL family decodes a row into, and the shape this family's row read refuses to
+/// take: every cell converted to a [`Datum`] up front and kept in a vector per image, so the core
+/// can index it. That vector is the cost the lazy [`crate::datum::PgRowImage`] replaces, asked of
+/// the image's own public reader: one call is one image, which is what a row pays per side.
+fn pg_value_row(tuple: crate::pgoutput::Tuple<'_>, cols: &[crate::catalog::Column]) -> Vec<Datum> {
+    let img = crate::datum::PgRowImage::new(tuple);
+    (0..img.len())
+        .map(|slot| img.datum(slot, &cols[slot]))
+        .collect()
+}
+
+/// The row read of a PostgreSQL row costs **nothing**: the image borrows the record's bytes, the
+/// cells are parsed by the core's own asks, and the relation's layout is held by reference rather
+/// than cloned per row (the hot-path rule of PR S2h's addendum, which the type enforces — see
+/// [`crate::pgsrc::relation::RowRead`]). The baseline is the vector-per-image shape above, the one
+/// this design refuses, so the pair says what the row read costs *and* what it does not.
+const BASELINE_PG_ROW: usize = 2;
+const AFTER_PG_ROW: usize = 0;
+
+/// The PostgreSQL arm of the row boundary, measured the way the MySQL decode of #609/#611 was:
+/// the same eight-column UPDATE read once through the lazy image and once through the eager value
+/// vectors the design replaced, allocation for allocation.
+#[test]
+fn a_pg_row_image_reads_an_eight_column_row_at_no_cost() {
+    let (old, new) = (pg_record(1), pg_record(2));
+    let cols = pg_columns();
+    let mask = [true; PG_COLS];
+    let (b, a) = (
+        RowImage::Pg(&crate::datum::PgRowImage::new(
+            crate::pgoutput::build::new_tuple(&old),
+        )),
+        RowImage::Pg(&crate::datum::PgRowImage::new(
+            crate::pgoutput::build::new_tuple(&new),
+        )),
+    );
+    // Warm-up outside the counted window: the first call through a code path can pay a one-off.
+    black_box(changed(black_box(b), black_box(a), black_box(&mask)));
+    black_box(pg_value_row(black_box(new_tuple(&old)), black_box(&cols)));
+    black_box(pg_value_row(black_box(new_tuple(&new)), black_box(&cols)));
+
+    let (same_now, n_now) =
+        count(|| black_box(changed(black_box(b), black_box(a), black_box(&mask))));
+    // One UPDATE is both of its images read: the two vectors are the per-row cost of the shape the
+    // lazy image replaced.
+    let (eager, n_then) = count(|| {
+        let before = black_box(pg_value_row(black_box(new_tuple(&old)), black_box(&cols)));
+        let after = black_box(pg_value_row(black_box(new_tuple(&new)), black_box(&cols)));
+        black_box((before.len(), after.len()))
+    });
+    assert!(same_now, "a row that changed is a row");
+    assert_eq!(
+        eager,
+        (PG_COLS, PG_COLS),
+        "the baseline really did build a row of values on each side"
+    );
+    assert_eq!(
+        n_now, AFTER_PG_ROW,
+        "reading both images of an 8-column PostgreSQL row costs {n_now} allocations, expected \
+         {AFTER_PG_ROW} (the image holds the record's bytes and the layout by reference)"
+    );
+    assert_eq!(
+        n_then, BASELINE_PG_ROW,
+        "the eager shape must measure {BASELINE_PG_ROW} (the two value vectors), or the \
+         comparison above proves nothing"
+    );
+    assert!(
+        n_now < n_then,
+        "the lazy image costs {n_now} where the value vectors cost {BASELINE_PG_ROW}"
+    );
+    report(
+        "changed() over one full 8-column pgoutput image",
+        n_now,
+        "2 (the value vectors of the eager shape)",
+    );
+}
