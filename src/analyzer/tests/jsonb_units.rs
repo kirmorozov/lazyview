@@ -14,7 +14,7 @@
 
 use super::super::plan_for;
 use super::*;
-use crate::analyze::plan_block as block_plan;
+use crate::analyze::{plan_block as block_plan, plan_block_for};
 use crate::dialect::{scoping, Family, Scoping};
 
 /// The catalog: `docs` carries the jsonb column. The `pgsrc` loader maps PostgreSQL's `jsonb` to
@@ -68,7 +68,7 @@ fn a_jsonb_unit_computed_by_a_function_refuses_on_mysql_and_plans_on_postgresql(
         "SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
         "SELECT DISTINCT doc -> '$.a' AS k FROM docs",
         "SELECT grp, JSON_EXTRACT(doc, '$.a') AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT grp, JSON_OBJECT('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        "SELECT grp, JSON_OBJECT('k', doc) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
         "SELECT grp, CAST(JSON_UNQUOTE(doc) AS JSON) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
         "SELECT doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY k",
     ] {
@@ -91,6 +91,25 @@ fn a_jsonb_unit_computed_by_a_function_refuses_on_mysql_and_plans_on_postgresql(
     for sql in [
         "SELECT grp, jsonb_build_object('g', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
         "SELECT grp, to_jsonb(grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+    ] {
+        for family in [Family::Mysql, Family::Postgres] {
+            assert!(
+                !matches!(planned(sql, family).mode, Mode::Full(_)),
+                "{sql} ({family:?}): {:#?}",
+                planned(sql, family).mode
+            );
+        }
+    }
+    // And the one shape that is not a refusal even with a JSON-producing function in the list: a key
+    // another key of the unit determines is taken **out of the unit** before these rules are read
+    // (`crate::analyze::expr::reduce_unit` closes over the columns each key reads), so the filter
+    // binds `grp` alone and no JSON value ever crosses the wire. The line above — the same function
+    // with `doc` inside it — is the refused one, which is what makes the difference the columns the
+    // key reads and not the function name: `JSON_OBJECT` is in the MySQL family's JSON-producing list
+    // (`crate::dialect::mysql::JSON_PRODUCING`) in both views. This is the "a unit the keys reduce"
+    // row of the docs table, seen from the JSON side.
+    for sql in [
+        "SELECT grp, JSON_OBJECT('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
     ] {
         for family in [Family::Mysql, Family::Postgres] {
             assert!(
@@ -205,8 +224,19 @@ fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinne
             ..Scoping::MYSQL
         }
     );
-    // Every one of these views is planned by the MySQL family today, with the answer the analyzer
-    // has always given: three paths must agree byte for byte.
+    // Every one of these views is planned by the MySQL family today with the answer the analyzer has
+    // always given. Two pairs must agree byte for byte: the analyzer's default path against the same
+    // call with the family spelled out (the whole claim of the threading), and the public block
+    // planner against `plan_block_for` with the family spelled out (the claim of the wrapper, which is
+    // what `engine/slots`, `access/tests`, `analyze/tests` and `differential` keep calling).
+    //
+    // The analyzer and the block planner are not the same layer on a DISTINCT view and never were:
+    // `plan_block_for` refuses a `SELECT DISTINCT` at the top of the block (`full("DISTINCT")`, before
+    // any unit rule), while the analyzer turns such a view into a grouping of the selected expressions
+    // (`Block::distinct_was`, `crate::analyzer::normalize`) and plans *that*, where the JSON unit rules
+    // live. Both answers are `full` either way — the invariant a DISTINCT view has to keep — so the
+    // cross-layer comparison below runs on the forms the analyzer does not rewrite, and the DISTINCT
+    // layering itself is pinned by name under the loop rather than skipped.
     for sql in [
         "SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
         "SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc",
@@ -221,12 +251,45 @@ fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinne
         let default = analyzer_plan(&d, "db", &cat).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
         let by_family = planned(sql, Family::Mysql);
         let block = block_plan(&d, "db", &cat).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let block_by_family = plan_block_for(&d, "db", &cat, Family::Mysql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
         assert_eq!(default.mode, by_family.mode, "{sql}: mode shifted");
-        assert_eq!(default.mode, block.mode, "{sql}: the block planner shifted");
         assert_eq!(
             default.select_sql(&[], None),
             by_family.select_sql(&[], None),
             "{sql}: the refresh SELECT shifted"
         );
+        assert_eq!(
+            block.mode, block_by_family.mode,
+            "{sql}: the family changed the block planner"
+        );
+        assert_eq!(
+            block.select_sql(&[], None),
+            block_by_family.select_sql(&[], None),
+            "{sql}: the family changed the block planner's SELECT"
+        );
+        if !sql.contains("DISTINCT") {
+            assert_eq!(default.mode, block.mode, "{sql}: the block planner shifted");
+        }
     }
+    // The DISTINCT layering, in the test as the fact it is: the block planner's own answer for a
+    // DISTINCT view is its early refusal (no unit rule is reached), and the analyzer's is the JSON
+    // refusal of the grouping it planned instead — which is the refusal this PR opens on the PostgreSQL
+    // family, so the form is worth having in both layers.
+    let distinct = "SELECT DISTINCT grp, doc FROM docs";
+    let d = parse_definition(&format!("CREATE VIEW v AS {distinct}")).unwrap();
+    let cat = catalog();
+    assert_eq!(
+        block_plan(&d, "db", &cat).unwrap().mode,
+        Mode::Full("DISTINCT".to_string()),
+        "the block planner refuses a DISTINCT view above its unit rules"
+    );
+    assert!(
+        reason(distinct, Family::Mysql).starts_with("JSON value `doc` in a composite group key"),
+        "the analyzer, having converted the DISTINCT to a grouping, refuses it as the jsonb unit it is"
+    );
+    assert!(
+        !matches!(planned(distinct, Family::Postgres).mode, Mode::Full(_)),
+        "{distinct}: and on the family whose filter compares a jsonb key by value it is a plan"
+    );
 }

@@ -1304,15 +1304,10 @@ struct Engine {
     /// build wrote them apart.
     persisted_at: Position,
     last_persist: Instant,
-    /// When the last **cursor** write — the one that also writes `binlog_cursor`, and so the one
-    /// [`meta::save_position`] reads back byte for byte — finished, how long it took on the meta
-    /// link, and how many bytes it put on it: one of the two samples the price reads (see
-    /// [`Self::set_write_cost`]).
-    last_set_write: Option<(Instant, Duration, usize)>,
-    /// The same three for the fixed-size `binlog_file`/`binlog_pos` save
-    /// ([`meta::save_position_pair`]), the half that goes whenever the position moves and the run's
-    /// only sample of what a statement costs on this link *now* — a cursor write is rare next to it,
-    /// and it is what notices the link slowing down between two cursor writes.
+    /// When the last fixed-size `binlog_file`/`binlog_pos` statement ([`meta::save_position_pair`])
+    /// finished, how long it took on the meta link, and how many bytes it put on it: the probe
+    /// [`Self::price_set_write`] sends right before it prices a cursor rewrite, and the one sample
+    /// that price reads ([`Self::set_write_cost`] says why the rewrite's own timing is not one).
     last_cheap_write: Option<(Instant, Duration, usize)>,
     /// The cursor this run would write is not the one the row holds: nothing has moved the position
     /// to make the next save notice, so this is what tells the flush loop a save is still owed.
@@ -1393,6 +1388,17 @@ struct Engine {
     /// where that file is either missing ("no longer available", and with
     /// `LAZYVIEW_ON_MISSING_BINLOG=fail` the views marked unusable) or holds other contents.
     identity_owed: Option<String>,
+    /// The server this run streams from: its identity as the start read it (`server_identity`).
+    /// Every position the run holds — the boundary, the floor's pins, the saved pair, the applied
+    /// position `/metrics` reports, the #393 mark — names a place in that server's binlog (the one
+    /// exception is an adopted cursor the start could not move, [`Self::foreign_start`]), so every
+    /// binlog connection of the run, the first one included, must reach that server
+    /// ([`source::ServerChanged`], #684). A connection that reaches another one (a VIP or DNS
+    /// failover under a running stream) ends the run instead of mixing two servers' positions; the
+    /// next start attributes the saved cursor to the new server by the adoption rules, as at any
+    /// start (#576). Empty when the start could not read it (a fresh start, nothing to check
+    /// against): the first connection's answer is then taken as the run's.
+    stream_server: String,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
     /// end, read once at the start. The run before this one saved its position only after a
     /// flush had written every target, so it may have left the targets of one view at different

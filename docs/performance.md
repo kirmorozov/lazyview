@@ -240,10 +240,15 @@ by `--self-test` in `lint` (the `throughput-check.sh self-test` step of [`.githu
 and rule 11 of the path map pins the job to the script, the legs, the release build and
 the rounds it promises ([rule 11 of `ci-cells.sh`](../scripts/ci-cells.sh)).
 
-The pull-request tier of the same suite is unchanged and stays a correctness gate: the
-integration cells run `tests/bench_throughput.rs` for real (its `c` shard —
-the `c` row of the `SHARDS` table in [`scripts/ci-cells.sh`](../scripts/ci-cells.sh)) and the shapes must converge —
-a quiet nightly cannot hide a broken throughput suite, and a red nightly blocks nothing.
+The pull-request tier of the same suite stays a correctness gate, and it runs both families: the
+integration cells run the source table of `tests/bench_throughput.rs` for real (its `c` shard —
+the `c` row of the `SHARDS` table in [`scripts/ci-cells.sh`](../scripts/ci-cells.sh)), and
+`integration-pg` runs the PostgreSQL-target leg (`bench_throughput_pg_target`) in its
+`throughput (postgres target)` step, where the target is required (`LAZYVIEW_TEST_REQUIRE_PG=1`
+with `LAZYVIEW_TEST_STRICT=bench_`), the test is required by name, the step pins the `PG-LEG`
+count and the emitted JSON must hold windows of `leg: "pg"`. The shapes must converge — a quiet
+nightly cannot hide a broken throughput suite, a red nightly blocks nothing, and a leg that
+reaches no server fails instead of noting that it measured nothing.
 
 **Cite a rate the way the scale table cites its run**: the nightly's run id, the leg, the
 flavor with the image version the run printed, the shape, the round count, and the runner
@@ -258,7 +263,9 @@ The rest of the machinery, for measuring rather than publishing:
 
 * `tests/bench_throughput.rs` has the two legs by name (`bench_throughput_shapes`,
   `bench_throughput_pg_target`, [`tests/bench_throughput.rs`](../tests/bench_throughput.rs)); the
-  PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a note without it.
+  PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a visible `SKIP` without it
+  (`tests/common/pg.rs` `servers_or_skip`) — a failure, not a quiet pass, wherever the leg has its
+  subject.
 * `examples/throughput.rs` is the single-scenario tool: rate, freshness (p50/p95
   probe lag), catch-up capacity and RSS, with `--report` for a machine-readable
   line. It publishes nothing.

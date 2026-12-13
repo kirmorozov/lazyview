@@ -563,6 +563,9 @@ impl Engine {
         // report, where both are named and only the boundary is the key.
         let mut stuck_at: Option<Position> = None;
         let mut stuck_streak: u32 = 0;
+        // #684: a binlog connection that reached another server than this run's (`stream_server`)
+        // ends the run with this error, after the shutdown path below.
+        let mut switched: Option<anyhow::Error> = None;
         'reconnect: loop {
             // The core's boundary is where reading starts: on the first connect the resume
             // position, on a reconnect the last boundary. Buffered ids then pin real positions,
@@ -686,6 +689,7 @@ impl Engine {
                             &pos,
                             gtid.as_deref(),
                             self.cfg.heartbeat,
+                            Some(&self.stream_server),
                         ),
                     )
                     .await
@@ -695,8 +699,30 @@ impl Engine {
             .await;
             self.metrics.beat();
             let mut reader = match connected {
-                Ok(r) => r,
+                Ok(r) => {
+                    // The start could not read the identity (a fresh start, nothing to check
+                    // against): this connection's answer is the run's from here on.
+                    if self.stream_server.is_empty() {
+                        if let Some(id) = r.server_identity() {
+                            self.stream_server = id.to_string();
+                        }
+                    }
+                    r
+                }
                 Err(e) => {
+                    // #684: the endpoint reaches another server now (a VIP or DNS failover under a
+                    // running stream). Every position this run holds names a place in the binlog
+                    // of the server it started on, and none of them means anything on this one, so
+                    // the run ends here, before this server was asked for anything: the boundary,
+                    // the pins and the saved pair stay one server's. The next start attributes the
+                    // saved cursor to the new server by the adoption rules (#576): it moves into
+                    // that server's coordinates by the GTID set, or refuses when the set cannot
+                    // prove the new server holds what the views consumed. The connect path only:
+                    // the check is the one identity read `Reader::connect` makes.
+                    if source::server_changed(&e).is_some() {
+                        switched = Some(e);
+                        break 'reconnect;
+                    }
                     if Self::binlog_unusable(&e) {
                         self.on_missing_binlog(&e).await?;
                         pos = self.boundary.to_position();
@@ -1088,7 +1114,13 @@ impl Engine {
                 _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
             }
         }
-        if !self.in_txn {
+        // A run that ended on a server change (#684) writes nothing more, neither the final flush
+        // nor the final save below: the endpoint now resolves to another server, and with lazyview's
+        // tables on the source (the simple setup) the save would put this server's position and set
+        // into the other server's row, next to view tables that hold that server's rows. Nothing is
+        // lost: what the flush would apply is pinned by the floor, the row keeps the last save, and
+        // the next start re-reads from there.
+        if !self.in_txn && switched.is_none() {
             if let Err(e) = self.flush().await {
                 debug!("final flush at shutdown: {e:#}");
             }
@@ -1111,8 +1143,10 @@ impl Engine {
         // its other end. `persist_position` keeps its own leadership gate, so a fenced instance
         // still writes nothing, and it saves at `save_floor_of`, so nothing ahead of pending work
         // is published.
-        if let Err(e) = self.persist_position(true).await {
-            warn!("the cursor save at shutdown failed: {e:#}");
+        if switched.is_none() {
+            if let Err(e) = self.persist_position(true).await {
+                warn!("the cursor save at shutdown failed: {e:#}");
+            }
         }
         if let Some(sup) = &self.sup {
             sup.disconnect().await;
@@ -1126,7 +1160,10 @@ impl Engine {
         // and now rather than making whoever starts the next instance wait for our lease.
         self.lock_task.stop();
         info!("stopped");
-        Ok(())
+        match switched {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// ER 1236 from the dump thread (except a duplicate server id): the position cannot be
@@ -4227,6 +4264,7 @@ pub(super) mod tests {
             },
             None,
             std::time::Duration::from_secs(1),
+            None,
         )
         .await
         {
