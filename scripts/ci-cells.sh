@@ -671,19 +671,27 @@ src/lib.rs                               base lts
 # produce, both directions of each — is the lib tests in src/analyzer/tests/group_scope.rs, which
 # every lib cell runs as part of the `lib *` base leg (the `src/analyze*` and `src/pgsrc/*` MAP
 # rows both route base).
-# The jsonb and text unit keys (S4e, #57) are the same shape a fourth time: the three legs of
+# The jsonb and text unit keys (S4e, #57) are the same shape a fourth time: the four legs of
 # `pgsrc::jsonb_units` (the in-crate src/pgsrc/jsonb_units.rs, gated like fn_vocab's) bind a unit
-# filter's keys the way `target::postgres`'s `unit_filter` does — raw `Value::Bytes`, untyped — and
-# measure that a `jsonb` column equals such a parameter by jsonb value in the single `(c) = $n` and
-# in the multi-row `(g, c) IN (($1,$2),($3,$4))` the engine's filter for several units is, that
-# `->` is `jsonb` while `->>` is unquoted `text` (the byte equality a plain unit rests on), and that
-# a `jsonb_*` result compares by value like the column — the arm the MariaDB asymmetry refuses on
-# the MySQL family. pg17/pg18/pg19, by name, REQUIRE_PG=1 and STRICT=pgsrc_, in the step "jsonb and
-# text unit keys live SQL leg" of integration-pgsrc: legs of pgsrc alone, for the same reason as
-# the three above. The filter is the whole module, so rule 5 asks every new leg to be named in that
-# step too. The analyzer's half — the two refusals the flag turns into plans, asked of both
-# families — is the lib tests in src/analyzer/tests/jsonb_units.rs, which every lib cell runs as a
-# base leg.
+# filter's keys the way `target::postgres`'s `filter_bind` does — untyped text parameters, the
+# target's own `Param` shape — and measure that a `jsonb` column equals such a parameter by jsonb
+# value in the single `(c) = $n` and in the multi-row `(g, c) IN (($1,$2),($3,$4))` the engine's
+# filter for several units is, that `->` is `jsonb` while `->>` is unquoted `text` (the byte
+# equality a plain unit rests on), and that a `jsonb_*` result compares by value like the column —
+# the arm the MariaDB asymmetry refuses on the MySQL family. The fourth leg measures the limit of
+# that claim, because a unit key is where it bites: `jsonb` equality compares numbers numerically,
+# so `{"a": 1}`, `{"a": 1.0}` and `{"a": 1.00}` are one value with three printed texts, and the MV's
+# key is the printed text (the target's read asks every column `<col>::text`) — the non-faithful
+# type of the determinism classifier's R12. It asserts the group structure and the counts under
+# `jsonb` equality, that the MV's own `jsonb` key refuses a second spelling (`23505`), that the
+# refresh's DELETE asked with the other spelling of a unit is exactly its one row, and that a
+# spelling-only UPDATE moves the stored text while the matched rows do not move: a jsonb unit key
+# converges but is not printed-canonical. pg17/pg18/pg19, by name, REQUIRE_PG=1 and STRICT=pgsrc_,
+# in the step "jsonb and text unit keys live SQL leg" of integration-pgsrc: legs of pgsrc alone, for
+# the same reason as the three above. The filter is the whole module, so rule 5 asks every new leg to
+# be named in that step too. The analyzer's half — the two refusals the flag turns into plans, asked
+# of both families — is the lib tests in src/analyzer/tests/jsonb_units.rs, which every lib cell runs
+# as a base leg.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc

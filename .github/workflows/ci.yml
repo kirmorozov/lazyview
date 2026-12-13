@@ -4458,10 +4458,12 @@ jobs:
               --color never --test-threads=1 --exact --nocapture \
               pgsrc::jsonb_units::a_jsonb_column_equals_an_untyped_parameter_by_value \
               pgsrc::jsonb_units::the_arrows_split_jsonb_from_unquoted_text \
-              pgsrc::jsonb_units::a_jsonb_function_result_compares_by_value 2>&1 | tee "$log"
+              pgsrc::jsonb_units::a_jsonb_function_result_compares_by_value \
+              pgsrc::jsonb_units::a_spelling_only_change_keeps_one_jsonb_unit 2>&1 | tee "$log"
             for t in a_jsonb_column_equals_an_untyped_parameter_by_value \
                      the_arrows_split_jsonb_from_unquoted_text \
-                     a_jsonb_function_result_compares_by_value; do
+                     a_jsonb_function_result_compares_by_value \
+                     a_spelling_only_change_keeps_one_jsonb_unit; do
               grep -qF "SKIP pgsrc::jsonb_units::$t:" "$log" \
                 && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
               grep -q "^test pgsrc::jsonb_units::$t \.\.\. ok$" "$log" \
@@ -4469,9 +4471,9 @@ jobs:
             done
             # And the count, not only the names: --exact on a name the binary does not have prints
             # "running 0 tests / 0 passed" and exits 0, which is how a by-name gate goes falsely
-            # green. All three legs run in this one invocation, so the line must say three.
-            grep -q "^test result: ok. 3 passed; 0 failed" "$log" \
-              || { echo "::error::$name: expected 3 passed, the log does not say so (see $log)"; exit 1; }
+            # green. All four legs run in this one invocation, so the line must say four.
+            grep -q "^test result: ok. 4 passed; 0 failed" "$log" \
+              || { echo "::error::$name: expected 4 passed, the log does not say so (see $log)"; exit 1; }
           }
           jbu pg17 35433
           jbu pg18 35434
