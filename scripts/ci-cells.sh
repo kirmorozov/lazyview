@@ -259,6 +259,14 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # cell has no source, so there each would only print a SKIP for the guard of #285 to turn red; as a leg
 # of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
 # does not route, and rule 7 pins both sides.
+# Counted with the S2h row decode this PR adds, the file carries FOUR legs and this rule routes all
+# four: the fourth is the step "row decode, one column per type family", which reads a real slot the
+# same twice over and is the leg that reads the CELLS of the record - one column of every type family
+# a PostgreSQL column has, Datum by Datum, against the rendering the server itself prints for each
+# type (the trailing zero of a numeric(10,2), the normalised spacing of jsonb, the hex prefix of
+# bytea), which no lib test holding hand-built bytes can pin. It is a `pgsrc` leg of its own step
+# with the same require-by-name gate, so the reasoning above holds for it unchanged: never in a group
+# cell, always in the --skip list.
 tests/pgsrc_items.rs                     base lts pgsrc
 # the S2i slot metrics (#57): its two tests read a real slot through PgReader and compare the two
 # numbers /metrics publishes for it against the server that owns the slot -- the acked position
@@ -484,8 +492,9 @@ src/lib.rs                               base lts
 # as Reader::next answers, which is what the engine's on_item sits on, and it needs a source for the
 # same two reasons plus a slot to compare the persisted position against. The step is "generic arm +
 # position (pg17 + pg18 + pg19, blocking)"; the four names under `engine::stream::tests::` that pin
-# the arm's answers (a change refused with a message naming S2h, the no-change items accepted, the
-# drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
+# the arm's answers (a change refused with a message naming S2h's decode and S2j's feed, the
+# no-change items accepted, the drain queue's charges, and the config refusal that keeps the arm
+# unreachable) are named one by one
 # in "postgres source code", beside the six that pin the mapping below it.
 #
 # S2i (#57) is the same shape again, on what the engine publishes for a slot. The two tests of
@@ -689,6 +698,7 @@ pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
+pgsrc_items         pgsrc_decoded_row_reads_every_type_family_the_server_prints        pgsrc
 pgsrc_items         pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it  pgsrc
 pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
 pgsrc_metrics       pgsrc_metrics_publishes_the_slots_positions_for_the_gauges  pgsrc

@@ -11,7 +11,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use common::workload::{ecommerce_views, names, run_batches, setup_ecommerce, Sizes, Workload};
 use common::*;
 
@@ -143,14 +143,16 @@ fn xa_transactions() {
         exec(&mut xc, "XA ROLLBACK 'x4'").await?;
         verify(&ctx, &mut eng, &db, &specs, "XA ROLLBACK before PREPARE").await?;
 
-        // 6. Prepared in one session, which disconnects; resolved from another session.
+        // 6. Prepared in one session, which disconnects; resolved from another session once the
+        // server has ended the preparing one (`close_session`: MariaDB holds the branch for its
+        // session until then, #733).
         exec_all(&mut xc, &xa_dml("x5", 800_005, 8_000_041, 8_000_041, 1)).await?;
         exec(&mut xc, "XA PREPARE 'x5'").await?;
-        xc.disconnect().await.ok();
+        close_session(xc, &mut c).await?;
         let mut xc2 = db.conn().await?;
         exec_all(&mut xc2, &xa_dml("x6", 800_006, 8_000_051, 8_000_051, 4)).await?;
         exec(&mut xc2, "XA PREPARE 'x6'").await?;
-        xc2.disconnect().await.ok();
+        close_session(xc2, &mut c).await?;
         // Normal writes that do not touch rows locked by the prepared branches.
         exec(&mut c, "INSERT INTO orders (id, customer_id, status, created_at) VALUES (800200, 3, 'paid', '2024-03-03 00:00:00')").await?;
         exec(
@@ -182,6 +184,111 @@ fn xa_transactions() {
         verify(&ctx, &mut eng, &db, &specs, "normal writes after XA").await?;
         assert_ready(&mut c, &names(&specs)).await?;
         eng.stop().await?;
+        Ok(())
+    });
+}
+
+/// #733: the order every resolution of a branch from another session in this file relies on
+/// ([`close_session`]), made certain with a gate instead of raced. Until the server has ENDED the
+/// session that prepared a branch, MariaDB holds the branch for that session: another session's
+/// `XA COMMIT` is answered with `XAER_NOTA` (1397), although `XA RECOVER` already lists the
+/// branch and [`session_ended`] still says no. Once the session is ended, the commit goes through.
+/// MySQL detaches a branch at its `XA PREPARE` (`xa_detach_on_prepare`, on by default since
+/// 8.0.33), so there the commit goes through at once — the server's own setting decides which
+/// answer this test expects. The gate: the preparing session waits in `GET_LOCK` on a lock the
+/// test holds, which keeps its thread alive on the server — the state a disconnect leaves for as
+/// long as the server has not yet ended the session, which is where CI job 150955011894
+/// committed `aged` (`xa_hold_aged_shed` on mariadb106). No engine runs here, so the test
+/// neither charges nor reads the process's XA pot (no [`POT`] lock).
+#[test]
+fn xa_branch_resolves_elsewhere_once_its_session_ends() {
+    scenario("xa_session_end", |ctx| async move {
+        let db = ctx.new_db("xa_session_end").await?;
+        let mut o = db.conn().await?;
+        exec(&mut o, "CREATE TABLE t (id INT PRIMARY KEY)").await?;
+        let detached_at_prepare = match scalar(&mut o, "SELECT @@xa_detach_on_prepare").await {
+            Ok(v) => v.as_deref() == Some("1"),
+            // ER_UNKNOWN_SYSTEM_VARIABLE: MariaDB, which detaches only when the session ends.
+            Err(e) if server_code(&e) == Some(1193) => false,
+            Err(e) => return Err(e),
+        };
+        let gate = format!("lv_gate_{}", db.name);
+        let mut g = db.conn().await?;
+        ensure!(
+            scalar_i64(&mut g, &format!("SELECT GET_LOCK('{gate}', 0)")).await? == 1,
+            "the test could not take its own gate lock {gate}"
+        );
+        let mut p = db.conn().await?;
+        let pid = p.id();
+        exec_all(
+            &mut p,
+            &[
+                "XA START 'gated'",
+                "INSERT INTO t VALUES (1)",
+                "XA END 'gated'",
+                "XA PREPARE 'gated'",
+            ],
+        )
+        .await?;
+        let wait_sql = format!("DO GET_LOCK('{gate}', 600)");
+        let in_gate = tokio::spawn(async move { exec(&mut p, &wait_sql).await.map(|()| p) });
+        {
+            let w = tokio::sync::Mutex::new(&mut o);
+            let held = format!("ID = {pid} AND INFO LIKE '%GET_LOCK%'");
+            wait_until(
+                "the preparing session to wait in the gate",
+                std::time::Duration::from_secs(30),
+                || {
+                    let (w, held) = (&w, &held);
+                    async move { Ok(!session_ids(&mut **w.lock().await, held).await?.is_empty()) }
+                },
+            )
+            .await?;
+        }
+        ensure!(
+            !session_ended(&mut o, pid).await?,
+            "session {pid} counts as ended while it waits in the gate"
+        );
+        let listed = rows(&mut o, "XA RECOVER").await?;
+        ensure!(
+            listed
+                .iter()
+                .any(|r| r.last().and_then(|d| d.as_deref()) == Some("gated")),
+            "XA RECOVER does not list the prepared branch 'gated': {listed:?}"
+        );
+        let early = exec(&mut o, "XA COMMIT 'gated'").await;
+        if detached_at_prepare {
+            early.context(
+                "a branch detached at its XA PREPARE did not commit from another session",
+            )?;
+        } else {
+            match early {
+                Err(e) if server_code(&e) == Some(1397) => {}
+                other => bail!(
+                    "XA COMMIT of a branch whose preparing session the server has not ended: \
+                     expected XAER_NOTA (1397), got {other:?}"
+                ),
+            }
+        }
+        exec(&mut g, &format!("DO RELEASE_LOCK('{gate}')")).await?;
+        let p = in_gate.await.context("the gated session's task")??;
+        close_session(p, &mut o).await?;
+        if !detached_at_prepare {
+            exec(&mut o, "XA COMMIT 'gated'").await?;
+        }
+        ensure!(
+            scalar_i64(&mut o, "SELECT COUNT(*) FROM t").await? == 1,
+            "the committed branch's row is not in t"
+        );
+        ctx.log(format!(
+            "branch held by its live session: XA COMMIT elsewhere {}; resolved once the server \
+             ended the session",
+            if detached_at_prepare {
+                "accepted (detached at XA PREPARE)"
+            } else {
+                "refused with XAER_NOTA"
+            }
+        ));
         Ok(())
     });
 }
@@ -224,8 +331,8 @@ fn xa_commit_prepared_before_start() {
         exec(&mut xc, "XA PREPARE 'xl'").await?;
         // The preparing session goes away (as in `xa_transactions` case 6): the branch stays
         // prepared (it is in the binlog), and MariaDB only lets another session resolve it
-        // once its own session is gone.
-        xc.disconnect().await.ok();
+        // once the server has ended its own session (`close_session`, #733).
+        close_session(xc, &mut c).await?;
         exec(&mut c, "INSERT INTO orders (id, customer_id, status, created_at) VALUES (800700, 2, 'paid', '2024-03-04 00:00:00')").await?;
         verify(
             &ctx,
@@ -592,11 +699,13 @@ fn xa_prepared_rows_outliving_the_hold_are_shed() {
         verify(&ctx, &mut eng, &db, &specs, "three prepared XAs, one shed").await?;
         // The preparing sessions go away first, and the commits come from another session: that is
         // the shape a two-phase coordinator leaves behind (a prepared branch whose session is gone),
-        // and the one both servers resolve.
-        c.disconnect().await.ok();
-        c2.disconnect().await.ok();
-        c3.disconnect().await.ok();
+        // and the one both servers resolve — once the server has ENDED each preparing session, not
+        // merely once its client disconnected (`close_session`; #733: `XA COMMIT 'aged'` answered
+        // XAER_NOTA on mariadb106 while the server was still ending `c2`).
         let mut c4 = db.conn().await?;
+        for session in [c, c2, c3] {
+            close_session(session, &mut c4).await?;
+        }
         for xid in ["aged", "fill", "fresh"] {
             exec_all(&mut c4, &[&format!("XA COMMIT '{xid}'")]).await?;
         }
@@ -811,8 +920,8 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
                 // target, the single whole read for the PostgreSQL one.
                 // `LAZYVIEW_XA_HOLD_WAIT_MS` is raised for this test so the aged release (the other
                 // test's subject) cannot empty the hold mid-phase; each preparing session goes away
-                // first, the shape a two-phase coordinator leaves behind and the one both servers
-                // resolve.
+                // first (ended by the server, `close_session`, #733), the shape a two-phase
+                // coordinator leaves behind and the one both servers resolve.
                 let mut xf = src.conn().await?;
                 let mut fill_body = vec![String::from("XA START 'pghold'")];
                 for k in 0..(FILL / 100) {
@@ -822,7 +931,7 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
                 fill_body.push(String::from("XA PREPARE 'pghold'"));
                 let stmts: Vec<&str> = fill_body.iter().map(String::as_str).collect();
                 exec_all(&mut xf, &stmts).await?;
-                xf.disconnect().await.ok();
+                close_session(xf, &mut c).await?;
                 wait_until(
                     "the unrouted prepared transaction to fill the XA hold",
                     std::time::Duration::from_secs(120),
@@ -846,7 +955,7 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
                 body.push(String::from("XA PREPARE 'pgbranch'"));
                 let stmts: Vec<&str> = body.iter().map(String::as_str).collect();
                 exec_all(&mut xc, &stmts).await?;
-                xc.disconnect().await.ok();
+                close_session(xc, &mut c).await?;
                 // The bound acted on this target family too, and on the WHOLE branch: every one of
                 // its rows events was refused, so `xa_rows_dropped` moved by the branch's rows.
                 wait_until(
@@ -1199,7 +1308,7 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         fill_body.push(String::from("XA PREPARE 'fanfill'"));
         let stmts: Vec<&str> = fill_body.iter().map(String::as_str).collect();
         exec_all(&mut xf, &stmts).await?;
-        xf.disconnect().await.ok();
+        close_session(xf, &mut c).await?;
         wait_until(
             "the unrouted prepared transaction to leave the pot no share to give",
             std::time::Duration::from_secs(120),
@@ -1220,7 +1329,7 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         body.push(String::from("XA PREPARE 'fanbranch'"));
         let stmts: Vec<&str> = body.iter().map(String::as_str).collect();
         exec_all(&mut xc, &stmts).await?;
-        xc.disconnect().await.ok();
+        close_session(xc, &mut c).await?;
         wait_until(
             "the XA byte bound to refuse every rows event of the branch",
             std::time::Duration::from_secs(120),
