@@ -557,7 +557,10 @@ async fn a_spelling_only_change_keeps_one_jsonb_unit() {
         )])
         .await
         .unwrap();
-        let mv_units = db.rows(&format!("SELECT count(*)::text FROM {m}")).await.unwrap();
+        let mv_units = db
+            .rows(&format!("SELECT count(*)::text FROM {m}"))
+            .await
+            .unwrap();
         let mv_total = db
             .rows(&format!("SELECT sum(n)::text FROM {m}"))
             .await
@@ -578,7 +581,10 @@ async fn a_spelling_only_change_keeps_one_jsonb_unit() {
             &[bind("{\"a\": 1.5}")],
         )
         .await;
-        let mv_three = db.rows(&format!("SELECT count(*)::text FROM {m}")).await.unwrap();
+        let mv_three = db
+            .rows(&format!("SELECT count(*)::text FROM {m}"))
+            .await
+            .unwrap();
         let gone = write(
             &db,
             &format!("DELETE FROM {m} WHERE (grp, doc) IN (($1,$2))"),
@@ -602,7 +608,10 @@ async fn a_spelling_only_change_keeps_one_jsonb_unit() {
             &[bind("{\"a\": 1.000}")],
         )
         .await;
-        let mv_after_cycle = db.rows(&format!("SELECT count(*)::text FROM {m}")).await.unwrap();
+        let mv_after_cycle = db
+            .rows(&format!("SELECT count(*)::text FROM {m}"))
+            .await
+            .unwrap();
         let total_after_cycle = db
             .rows(&format!("SELECT sum(n)::text FROM {m}"))
             .await
@@ -653,7 +662,11 @@ async fn a_spelling_only_change_keeps_one_jsonb_unit() {
         // `json`, the type the catalog loader also calls "json", cannot even be grouped: no equality
         // operator. The plan's "json" data_type cannot see this difference (see the module doc).
         let json_group_by = {
-            match db.client.query(&format!("SELECT j FROM {js} GROUP BY j"), &[]).await {
+            match db
+                .client
+                .query(&format!("SELECT j FROM {js} GROUP BY j"), &[])
+                .await
+            {
                 Ok(_) => None,
                 Err(e) => e.code().map(|c| c.code().to_string()),
             }
@@ -729,7 +742,12 @@ async fn a_spelling_only_change_keeps_one_jsonb_unit() {
              loudly rather than duplicating",
             server.flavor
         );
-        assert_eq!(fresh, Ok(1), "{}: a different value is a second unit", server.flavor);
+        assert_eq!(
+            fresh,
+            Ok(1),
+            "{}: a different value is a second unit",
+            server.flavor
+        );
         assert_eq!(
             mv_three,
             vec![vec![Some("3".into())]],

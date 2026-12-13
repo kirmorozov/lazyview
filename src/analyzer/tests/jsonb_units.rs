@@ -192,8 +192,10 @@ fn text_over_jsonb_is_a_plain_unit_on_both_families() {
 /// one).
 #[test]
 fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinned() {
-    assert!(!Scoping::MYSQL.jsonb_units);
-    assert!(Scoping::POSTGRES.jsonb_units);
+    // Through the accessor, not the constant: the answer the analyzer takes is what is pinned, and a
+    // `const`-item assert would be a compile-time check the day someone moves `scoping` to a table.
+    assert!(!scoping(Family::Mysql).jsonb_units);
+    assert!(scoping(Family::Postgres).jsonb_units);
     assert_eq!(
         scoping(Family::Postgres),
         Scoping {
