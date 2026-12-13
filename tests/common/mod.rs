@@ -547,6 +547,47 @@ pub async fn session_ids(conn: &mut Conn, filter: &str) -> Result<Vec<u64>> {
     }
 }
 
+/// Whether the server has ended session `id`: its process list, as `watcher` (another connection
+/// to the same server) reads it, no longer holds that id. See [`close_session`].
+pub async fn session_ended(watcher: &mut Conn, id: u32) -> Result<bool> {
+    Ok(session_ids(watcher, &format!("ID = {id}"))
+        .await?
+        .is_empty())
+}
+
+/// A bounded wait for [`session_ended`].
+pub async fn wait_session_ended(watcher: &mut Conn, id: u32) -> Result<()> {
+    let watcher = tokio::sync::Mutex::new(watcher);
+    wait_until(
+        &format!("the server to end session {id}"),
+        Duration::from_secs(30),
+        || {
+            let w = &watcher;
+            async move { session_ended(&mut **w.lock().await, id).await }
+        },
+    )
+    .await
+}
+
+/// Disconnects `session` and waits until the server has ended it ([`wait_session_ended`], read
+/// through `watcher`, another connection to the same server).
+///
+/// `Conn::disconnect` returns once `COM_QUIT` is written and the socket is closed on this side;
+/// the server ends the session afterwards, on the session's own thread. A step that depends on
+/// that end has to wait for it, and an XA branch is such a step: MariaDB keeps a branch prepared
+/// by a session attached to that session until the server ends the session (its clean-up
+/// detaches the branch), and until then another session's `XA COMMIT` / `XA ROLLBACK` of it
+/// fails with `XAER_NOTA` (1397, "Unknown XID") — #733, `xa_hold_aged_shed` on mariadb106 in CI
+/// job 150955011894. The server takes a session out of its process list only after that
+/// clean-up, so the session's absence there is the condition to wait for. `XA RECOVER` is not
+/// one: it lists the prepared branch while the session still holds it.
+/// `xa_branch_resolves_elsewhere_once_its_session_ends` (tests/xa.rs) pins both with a gate.
+pub async fn close_session(session: Conn, watcher: &mut Conn) -> Result<()> {
+    let id = session.id();
+    session.disconnect().await.ok();
+    wait_session_ended(watcher, id).await
+}
+
 pub async fn scalar_i64(conn: &mut Conn, sql: &str) -> Result<i64> {
     let v = scalar(conn, sql)
         .await?
