@@ -1382,10 +1382,11 @@ impl Engine {
     ///   `crate::pgsrc::stream`), the layout answer ([`crate::pgsrc::stream::RowImages::image`], a
     ///   tag read), and the feeds: [`Engine::mark_any`]'s filter over the route list and
     ///   [`Engine::feed_rows`]' per-route match. `mark_any` is per row because **a pgoutput event is
-    ///   one row**: the MySQL arm calls it once per rows event, which may hold a thousand rows, so
-    ///   one walk of this table's route list per event is the same cost per event — and it must be
-    ///   per event, because a version whose slot went live mid-transaction has to see the rows
-    ///   before it too.
+    ///   one row**: the MySQL arm calls it once per rows event, which may hold a thousand rows, so one
+    ///   walk of this table's route list per event is the same call at the same granularity for both
+    ///   families — a filter over the plan-time route list with one `version_of` read per element,
+    ///   bounded by the plans of one table, allocating nothing. Hoisting it to once per transaction
+    ///   would be a rule the binlog family does not have, so it stays where the events are.
     /// - Once per **transaction**, at its first row of a relation (the cache miss): one
     ///   `Reader::relation` lookup — a `HashMap` probe in the reader's relation cache — and the two
     ///   `String`s of the plan key, then [`Engine::check_shapes`], one `Dedup::core.source` and one
