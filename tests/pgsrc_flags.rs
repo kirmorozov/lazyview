@@ -79,13 +79,15 @@ const QUIET_WINDOW: Duration = Duration::from_secs(3);
 const SERVER_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The copy set's answer for this family — the value the legs below put to the server. Read once,
-/// through the public seam (`Flavor::caps`), the way the engine reads it after connect.
+/// through the public seam (`Flavor::detect`), the way the engine reads it after connect.
 fn copy_set() -> SourceCaps {
-    Flavor::Postgres.caps()
+    Flavor::Postgres.detect()
 }
 
 /// What the server said, in its own words (`tokio_postgres::Error`'s `Display` is a kind label, and
-/// in a leg whose asserts ARE the evidence "db error" is not evidence).
+/// in a leg whose asserts ARE the evidence "db error" is not evidence): the SQLSTATE is the
+/// server's contract and the message is its prose, so both go, plus detail and hint when it
+/// bothers to send them (the shape `tests/pgsrc_ha.rs` uses for the same reason).
 fn said(e: &tokio_postgres::Error) -> String {
     match e.as_db_error() {
         Some(d) => {
@@ -94,19 +96,25 @@ fn said(e: &tokio_postgres::Error) -> String {
                 .flatten()
                 .map(|s| format!(" — {s}"))
                 .collect::<String>();
-            format!("{}: {}{extra}", d.code(), d.message())
+            format!("{} {}: {}{extra}", e, d.code().code(), d.message())
         }
-        None => format!("{e:?}"),
+        None => match std::error::Error::source(e) {
+            Some(src) => format!("{e}: {src}"),
+            None => e.to_string(),
+        },
     }
 }
 
 /// One `count(*)`-shaped answer, read as the type the server gives it (`int8`) and never through a
 /// `Row::get` that would panic on a surprise.
 async fn count(c: &Client, sql: &str) -> i64 {
-    let row = c
-        .query_opt(sql, &[] as &[&dyn tokio_postgres::ToSql])
-        .await
-        .unwrap_or_else(|e| panic!("`{sql}` answered an error: {}", said(&e)));
+    let row = tokio::time::timeout(
+        SERVER_DEADLINE,
+        c.query_opt(sql, &[] as &[&(dyn tokio_postgres::types::ToSql + Sync)]),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("`{sql}` did not answer within {SERVER_DEADLINE:?}"))
+    .unwrap_or_else(|e| panic!("`{sql}` answered an error: {}", said(&e)));
     let n: i64 = row
         .expect("a count always answers one row")
         .try_get(0)
@@ -116,9 +124,11 @@ async fn count(c: &Client, sql: &str) -> i64 {
 
 /// The same, with one `text` argument (a relation or setting name).
 async fn count_1(c: &Client, sql: &str, arg: &str) -> i64 {
-    let row = c
-        .query_opt(sql, &[&arg.to_string()])
+    let row = tokio::time::timeout(SERVER_DEADLINE, c.query_opt(sql, &[&arg.to_string()]))
         .await
+        .unwrap_or_else(|_| {
+            panic!("`{sql}` with `{arg}` did not answer within {SERVER_DEADLINE:?}")
+        })
         .unwrap_or_else(|e| panic!("`{sql}` with `{arg}` answered an error: {}", said(&e)));
     let n: i64 = row
         .expect("a count always answers one row")
@@ -164,6 +174,7 @@ async fn name_of(c: &Client, oid: u32) -> String {
             )
         });
     row.and_then(|r| r.try_get::<_, Option<String>>(0).ok())
+        .flatten()
         .unwrap_or_else(|| {
             panic!("the stream named OID {oid}, which pg_catalog.pg_class does not know")
         })
@@ -250,15 +261,16 @@ async fn quiet(reader: &mut PgReader, window: Duration) -> Vec<String> {
     while Instant::now() < deadline {
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left.min(RECV_WAIT), reader.next_item()).await {
-            Ok(Ok(Ok(item))) => {
+            Ok(Ok(Some(item))) => {
                 if item != PgItem::Heartbeat {
                     seen.push(kind(&item));
                 }
             }
-            Ok(Ok(Err(e))) => panic!("the stream ended while it should have been idle: {e:#}"),
+            Ok(Ok(None)) => panic!("the stream ended while it should have been idle"),
             Ok(Err(e)) => {
-                panic!("the session stopped answering while it should have been idle: {e}")
+                panic!("the session stopped answering while it should have been idle: {e:#}")
             }
+            // The window's slice expired with nothing to report: the loop's deadline decides.
             Err(_) => {}
         }
     }
@@ -288,7 +300,7 @@ fn decode(record: &[u8]) -> Message<'_> {
         .unwrap_or_else(|e| panic!("the server's own record does not decode: {e:?}"))
 }
 
-/// ---------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------
 
 /// The flags whose claim is a catalog fact, answered by `pg_catalog` on each major of the source
 /// floor: no GTID to read, a slot that is not a two-phase slot, and a server that bounds a slot's
@@ -440,7 +452,7 @@ async fn pgsrc_flags_the_catalog_answers_for_the_copy_set_flags() {
     );
 }
 
-/// ---------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------
 
 /// The flags whose claim is about ROWS, answered by the stream the engine reads: an image that
 /// carries no generated column, a whole old row only where the table logs one, a cascade that
@@ -490,7 +502,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
     let par_oid = oid_of(&admin, &par).await;
     let chd_oid = oid_of(&admin, &chd).await;
 
-    let reader = PgReader::connect(&Config {
+    let mut reader = PgReader::connect(&Config {
         dsn: &dsn,
         instance_id: &instance,
         publication: &publication,
