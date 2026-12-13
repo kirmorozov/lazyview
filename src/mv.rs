@@ -232,6 +232,47 @@ impl Layout {
         crate::dialect::mysql::source_select(&sql, &self.epoch)
     }
 
+    /// The SELECT a build read runs on a source of `family` — the family branch this layout's
+    /// MySQL-only [`Layout::source_sql`] predates (PR S3b). The MySQL arm is that answer exactly;
+    /// the PostgreSQL one is the plan's text requoted and every item cast to `text` and named by
+    /// **this layout's own column names** ([`crate::dialect::source_select_labeled`]: an item
+    /// written without `AS` is named from the layout, every label is quoted so a mixed-case name
+    /// survives the server's fold, and the read maps cells by position). A PostgreSQL layout
+    /// carries no epochs (D1), so none is read; `self.epoch` is passed for the shared call and
+    /// the PostgreSQL answer ignores it.
+    ///
+    /// A `Result` because the PostgreSQL answer refuses a plan it cannot render as text rather
+    /// than handing back the plan's own (the other family's quoting on its way to this family's
+    /// server); the caller names the view in its context. One call per build read, never per
+    /// chunk or event — see [`crate::pgsrc::build`] for the once-per-build rule that keeps the
+    /// requote off every hot path.
+    pub fn source_sql_family(
+        &self,
+        family: crate::dialect::Family,
+        plan: &ViewPlan,
+        filter: Option<&str>,
+    ) -> Result<String> {
+        let sql = plan.select_sql(&self.hidden, filter);
+        match family {
+            crate::dialect::Family::Mysql => {
+                Ok(crate::dialect::mysql::source_select(&sql, &self.epoch))
+            }
+            crate::dialect::Family::Postgres => crate::dialect::source_select_labeled(
+                family,
+                &sql,
+                &self.epoch,
+                &self.column_labels(),
+            ),
+        }
+    }
+
+    /// Every column's own name, in column order: the labels [`Layout::source_sql_family`] puts
+    /// on the PostgreSQL read, and the order the read's cells are mapped by (position — the
+    /// read never reads by name, so two items may share a label).
+    pub fn column_labels(&self) -> Vec<String> {
+        self.cols.iter().map(|c| c.name.clone()).collect()
+    }
+
     /// Column list that reads a materialized table (TIMESTAMP columns as epochs,
     /// [`crate::dialect::mysql::read_list`]).
     fn read_list(&self) -> String {
@@ -411,8 +452,12 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
 }
 
 /// The pure layout computation of [`probe`]: derive the [`Layout`] from the columns
-/// [`probe_columns`] read back, unit-testable without a server.
-fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
+/// [`probe_columns`] read back, unit-testable without a server. A PostgreSQL source reaches the
+/// same function from its own catalog read — its columns come from `pg_catalog`, not from the
+/// MySQL probe view, and its epoch list is empty (D1) — which is what makes the first PostgreSQL
+/// build (PR S3b, [`crate::pgsrc::build`]) share every layout rule with the MySQL family rather
+/// than carry a second copy of them.
+pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
     let hidden: Vec<usize> = (0..plan.unit_exprs.len())
         .filter(|&u| plan.unit_in_projection[u].is_none())
         .collect();
@@ -2947,6 +2992,62 @@ mod tests {
             col("_lv_a1_pk0", "timestamp", "timestamp", None),
         ];
         assert!(epoch_exprs(&p, &cols, 2, &[]).is_empty());
+    }
+
+    /// The family branch of the first build read (PR S3b): the MySQL arm is `source_sql`
+    /// byte for byte — epochs and quoting and all — and the PostgreSQL arm is the plan's text
+    /// requoted with every item cast to `text` and named by **this layout's own column names**:
+    /// the labels are quoted (the server folds an unquoted alias, the layout keeps the case),
+    /// and an item written without `AS` — which the unlabeled read refuses — takes its name from
+    /// the layout. Epochs belong to the MySQL arm alone: a PostgreSQL source has no counterpart
+    /// to read them through (D1).
+    #[test]
+    fn source_sql_family_labels_the_postgres_read_and_keeps_the_mysql_one() {
+        // The MySQL arm: byte-identical to `source_sql`, epochs included.
+        let p =
+            ev_plan("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) AS n FROM ev GROUP BY g");
+        let cols = vec![
+            col("g", "int", "int", None),
+            col("mx", "timestamp", "timestamp(6)", None),
+            col("n", "bigint", "bigint", None),
+        ];
+        let mut l = layout(cols, 3, vec![0], true);
+        l.epoch = epoch_exprs(&p, &l.cols, 3, &[]);
+        assert!(!l.epoch.is_empty(), "the fixture carries epochs");
+        assert_eq!(
+            l.source_sql_family(crate::dialect::Family::Mysql, &p, Some("(g) IN (1)"))
+                .unwrap(),
+            l.source_sql(&p, Some("(g) IN (1)"))
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
+            .unwrap();
+        assert!(!pg.contains("UNIX_TIMESTAMP"), "no epochs on the PostgreSQL read: {pg}");
+        for name in ["\"g\"", "\"mx\"", "\"n\""] {
+            assert!(pg.contains(&format!("AS {name}")), "{pg}");
+        }
+        // The layout labels: a view whose second item is written without `AS` (its probe names
+        // it from the source server). The unlabeled read refuses that item — the shape has no
+        // name in the text — and the build read names it with the layout's column, quoted.
+        let p = ev_plan("CREATE VIEW v AS SELECT id, g+1 FROM ev");
+        let cols = vec![col("id", "int", "int", None), col("expr", "int", "int", None)];
+        let l = layout(cols, 2, vec![0], true);
+        assert!(
+            crate::dialect::source_select(
+                crate::dialect::Family::Postgres,
+                &p.select_sql(&[], None),
+                &[]
+            )
+            .is_err(),
+            "the plan's text carries an item with no name of its own"
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        assert!(
+            pg.contains(&format!("({})::text AS \"expr\"", p.projection[1])),
+            "the layout names the item the plan left nameless: {pg}"
+        );
     }
 
     #[test]

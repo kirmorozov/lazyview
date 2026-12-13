@@ -430,11 +430,61 @@ const SET_OPS: [&str; 3] = ["UNION", "EXCEPT", "INTERSECT"];
 /// its spacing, its comments, a string literal's escapes, the parentheses around a `(a + b) * c` —
 /// is copied, not re-rendered: sqlparser's `Display` of a binary operation drops the parentheses
 /// the plan kept, which would silently change what the read computes.
-// Reached today only through `super::source_select`, from the read's live proof: the engine's own
-// caller is S3b, the pgsrc build read, which is what this rendering exists for
-// (`crate::mv::Layout::source_sql` names the MySQL answer until that branch grows the family one).
+/// The unlabeled answer: every item names itself from its own text or the read refuses. Reached
+/// today through `super::source_select`, from the read's live proof; the build read itself goes
+/// through [`source_select_labeled`] — the family branch of `crate::mv::Layout::source_sql`
+/// (PR S3b's `Layout::source_sql_family`) calls that one, because the columns a build reads are
+/// the layout's, not the plan text's. This stays as the shape the refusals are pinned on, which
+/// is why the allow below stays too: the live proof names the dispatcher, and the dispatcher
+/// keeps both answers for the two questions they answer.
 #[allow(dead_code)]
 pub(crate) fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Result<String> {
+    source_select_inner(sql, epoch, None)
+}
+
+/// The same rewrite as [`source_select`], with the label of every column taken from the layout
+/// that will read the rows instead of from the item's own text: `(<expression>)::text AS
+/// "<layout column name>"`, quoted and exact.
+///
+/// Three decisions this carries, each one lv-super's ruling of 2026-12-11:
+/// - **An item written without `AS` gets the layout's own name** (ruling (4)): `SELECT id, id*2`
+///   has a name for the first item and none for the second, and the layout already has a name
+///   for every column of the view — from the probe that named them on the source — so the read
+///   borrows it rather than refusing a shape the view really has. Truly nameless shapes stay
+///   refused: a wildcard never reaches a label at all (the wildcard refusal above is unchanged),
+///   and an item with no expression has nothing to name.
+/// - **Every output label is quoted to equal the layout's column name** (ruling (5)): this
+///   server folds an unquoted alias to lower case, so an unquoted `AS MyCol` would hand back
+///   `mycol` while the layout's column is `MyCol`. The read maps its cells by position (the
+///   S3b1 rule — two items may share a label), so a fold could not corrupt a value, but a
+///   quoted label means what the operator sees in the result is what the layout and the target
+///   table name, on every major. The plan's own alias is kept behind the label exactly as
+///   written: only the name is the layout's, never the expression.
+/// - **A layout that does not name every item is a refusal**: the labels position the columns,
+///   so a count disagreement would put every name after it on the wrong column; the read says
+///   so instead of rendering a shifted statement.
+///
+/// The cost is one render per build read, never per row or event: `crate::pgsrc::build` renders
+/// this text once, DECLAREs its cursor with it, and every chunk afterwards is the same `FETCH`
+/// (see there). The byte-offset scan the item copy does is O(text) per token, which is what
+/// makes that once-a-build rule the thing that keeps the requote off any hot path.
+pub(crate) fn source_select_labeled(
+    sql: &str,
+    epoch: &[(usize, String)],
+    labels: &[String],
+) -> anyhow::Result<String> {
+    source_select_inner(sql, epoch, Some(labels))
+}
+
+/// The shared rewrite: scan the plan's text once, copy it item by item, and name each item
+/// either from its own text (`labels` `None`, [`source_select`]) or from the layout's column at
+/// that position (`Some`, [`source_select_labeled`]). Every refusal is this function's, in both
+/// flavors; only the naming differs.
+fn source_select_inner(
+    sql: &str,
+    epoch: &[(usize, String)],
+    labels: Option<&[String]>,
+) -> anyhow::Result<String> {
     // A PostgreSQL build read has no epoch columns: see the item's doc for what the text form
     // replaces them with, and for why the parameter stays in the signature all the same.
     let _ = epoch;
@@ -587,16 +637,46 @@ pub(crate) fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Res
             _ => {}
         }
     }
+    // The layout labels every column when it has one for every item: the count has to agree
+    // before the first item is read, because a layout and a plan that disagree would put every
+    // name behind the disagreement on the wrong column (the read maps its cells by position).
+    if let Some(labels) = labels {
+        if labels.len() != commas.len() + 1 {
+            bail!(
+                "the layout names {} columns and the plan's projection has {} items: the read \
+                 labels its columns with the layout's names, so the two must agree: {}",
+                labels.len(),
+                commas.len() + 1,
+                shown(sql)
+            );
+        }
+    }
     let mut items = Vec::with_capacity(commas.len() + 1);
     let mut a = from;
-    for &c in commas.iter().chain(std::iter::once(&end)) {
-        let Some(item) = read_item(sql, &line_starts, words, a, c) else {
-            let text = rendered(sql, &line_starts, words, a, c);
-            bail!(
-                "the plan's projection item {} has no name to give its column: write it with an \
-                 explicit AS",
-                shown(text.trim())
-            );
+    for (k, &c) in commas.iter().chain(std::iter::once(&end)).enumerate() {
+        let item = match labels {
+            Some(labels) => match labeled_item(sql, &line_starts, words, a, c, &labels[k]) {
+                Some(item) => item,
+                None => {
+                    let text = rendered(sql, &line_starts, words, a, c);
+                    bail!(
+                        "the plan's projection item {} has no expression to read: {}",
+                        shown(text.trim()),
+                        shown(sql)
+                    );
+                }
+            },
+            None => match read_item(sql, &line_starts, words, a, c) {
+                Some(item) => item,
+                None => {
+                    let text = rendered(sql, &line_starts, words, a, c);
+                    bail!(
+                        "the plan's projection item {} has no name to give its column: write it \
+                         with an explicit AS",
+                        shown(text.trim())
+                    );
+                }
+            },
         };
         items.push(item);
         a = c + 1;
@@ -830,6 +910,55 @@ fn read_item(
         qident(&fold_name(value, false))
     };
     Some(format!("({expr})::text AS {name}"))
+}
+
+/// One projection item as the layout-labelled build read asks for it: `(<expression>)::text AS
+/// "<layout column name>"`. The expression is the plan's own text, copied and requoted exactly
+/// as [`read_item`] copies it; the label is the layout's, never the plan's alias — this server
+/// folds an unquoted alias to lower case, and the layout's names are the ones the columns are
+/// mapped by (position) and the ones the operator should see (quoted, exact). An item the plan
+/// wrote with an explicit `AS` loses that alias to the layout's name for that reason, and keeps
+/// its expression whole; an item written without `AS` — the shape [`read_item`] refuses, the
+/// shape a probe names from the source's own answer for the column — is named here. An item with
+/// no expression is no column, and stays a refusal.
+fn labeled_item(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    a: usize,
+    b: usize,
+    label: &str,
+) -> Option<String> {
+    // The alias, if the plan wrote one: the last `AS` at this item's depth 0, found exactly as
+    // [`read_item`] finds it — an `AS` inside a call belongs to the expression.
+    let mut depth = 0i32;
+    let mut alias_at: Option<usize> = None;
+    for (i, t) in words.iter().enumerate().take(b).skip(a) {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(ref w)
+                if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("AS") =>
+            {
+                alias_at = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let expr = match alias_at {
+        Some(j) => {
+            // One name after the `AS`, and nothing else: `a AS x AS y` is not an item to rewrite.
+            if j + 1 != b - 1 {
+                return None;
+            }
+            rendered(sql, line_starts, words, a, j).trim().to_string()
+        }
+        None => rendered(sql, line_starts, words, a, b).trim().to_string(),
+    };
+    if expr.is_empty() || label.is_empty() {
+        return None;
+    }
+    Some(format!("({expr})::text AS {}", qident(label)))
 }
 
 /// A double-quoted identifier: the name `a"b` renders as `"a""b"`, which is how this family's
@@ -1300,6 +1429,79 @@ mod tests {
                 r#"FROM (SELECT id, count(*) AS n FROM items GROUP BY id) AS s WHERE s.n > 1"#
             )
         );
+    }
+
+    /// The build read the layout labels (PR S3b's wiring, through
+    /// `crate::mv::Layout::source_sql_family`): every output name is the layout's own column
+    /// name — quoted, exact — and an item written without `AS`, which the unlabeled read above
+    /// refuses, is named from the layout (lv-super ruling of 2026-12-11). The plan's own alias
+    /// loses to the layout's name because this server folds an unquoted alias to lower case and
+    /// the layout's case is the one the operator and the target table agree on; the expression
+    /// behind it is kept exactly as the plan wrote it.
+    #[test]
+    fn the_labeled_build_read_names_every_item_with_the_layout_name() {
+        let labels = ["id".to_string(), "x2".to_string()];
+        // The unaliased expression — the shape [`source_select`] refuses for having no name —
+        // takes the layout's name; the bare column keeps the one the layout agrees is its own.
+        assert_eq!(
+            source_select_labeled("SELECT id, id*2 FROM t", &[], &labels).unwrap(),
+            r#"SELECT (id)::text AS "id", (id*2)::text AS "x2" FROM t"#
+        );
+        // An explicit alias is replaced, not kept: the layout names the column, mixed case and
+        // a space included, quoted so the server does not fold it.
+        let labels = ["id".to_string(), "Double X2".to_string()];
+        assert_eq!(
+            source_select_labeled("SELECT id, id*2 AS x2 FROM t", &[], &labels).unwrap(),
+            r#"SELECT (id)::text AS "id", (id*2)::text AS "Double X2" FROM t"#
+        );
+        // A name that needs quotes — a quote of its own, a space, a non-ASCII character — is
+        // written the way this family's server reads it (the same `qident` the labels above use).
+        let labels = ["a\"b".to_string(), "c ä".to_string()];
+        assert_eq!(
+            source_select_labeled("SELECT a, b FROM t", &[], &labels).unwrap(),
+            "SELECT (a)::text AS \"a\"\"b\", (b)::text AS \"c ä\" FROM t"
+        );
+        // The requote of the plan's backtick names is the unlabeled read's, unchanged: labels
+        // change the columns' names, never the family the statement arrives in.
+        let labels = ["My Col".to_string()];
+        assert_eq!(
+            source_select_labeled("SELECT `t`.`x` FROM `t`", &[], &labels).unwrap(),
+            r#"SELECT ("t"."x")::text AS "My Col" FROM "t""#
+        );
+        // The clauses behind the projection are copied untouched, exactly as in the unlabeled
+        // read: only the projection's names are the layout's.
+        assert_eq!(
+            source_select_labeled("SELECT x FROM t WHERE k = 1", &[], &["My Col".to_string()])
+                .unwrap(),
+            r#"SELECT (x)::text AS "My Col" FROM t WHERE k = 1"#
+        );
+    }
+
+    /// A layout that does not name every item is refused before one character is rendered: the
+    /// labels position the columns, so a count disagreement would shift every name behind it
+    /// onto the wrong column — the one mistake a by-position read can never notice. And the
+    /// truly nameless shapes stay refused: a wildcard has no span for a label to sit on.
+    #[test]
+    fn the_labeled_build_read_refuses_a_layout_that_does_not_name_every_item() {
+        let two = ["a".to_string(), "b".to_string()];
+        let e = source_select_labeled("SELECT a, b, c FROM t", &[], &two)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("2 columns") && e.contains("3 items"), "{e}");
+        let e = source_select_labeled("SELECT a FROM t", &[], &two)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("2 columns") && e.contains("1 items"), "{e}");
+        let one = ["a".to_string()];
+        let e = source_select_labeled("SELECT * FROM t", &[], &one)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("wildcard"), "{e}");
+        // `AS` with trailing junk is no item to rewrite in either flavor.
+        let e = source_select_labeled("SELECT a AS x AS y FROM t", &[], &one)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no expression"), "{e}");
     }
 
     /// A plan this read cannot render as text is **refused**, with the reason: never the plan's
