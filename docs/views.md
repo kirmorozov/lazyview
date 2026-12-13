@@ -32,13 +32,11 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
 * `name` is unique (enforced by the table). In a `CREATE VIEW` statement the view name of the
   statement counts, so changing the name in the statement renames the view online. A bare SELECT
   takes its name from `name`, which is why a bare SELECT needs one. `name` is yours: the service derives the view's name from the definition on every read and never
-  writes the column (the only statement it runs against the table is the read, `load_definitions`,
-  `src/meta.rs:771`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
-  and the other goes into error (the owner of a name is its smallest `id` — `index_definitions`,
-  `src/engine/indexes.rs:161`):
+  writes the column (the only statement it runs against the table is the read, [`load_definitions`](../src/meta.rs)), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
+  and the other goes into error (the owner of a name is its smallest `id` — [`index_definitions`](../src/engine/indexes.rs)):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
-  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine/indexes.rs:145-150`; the qualified table name is
-  `defs_table`, `src/meta.rs:211-213`, so it names the definitions schema).
+  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`check_name`, [`src/engine/indexes.rs`](../src/engine/indexes.rs); the qualified table name is
+  [`defs_table`](../src/meta.rs), so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
   ``name `lz_case` is already used by row #N as `Lz_Case`: … remove this row with DELETE FROM
@@ -99,11 +97,11 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * lazyview notices the new value on the binlog, rebuilds that one view — its other views are
   untouched — and swaps the table in, online, like any changed definition
   ([changes while running](#changes-while-running)): a pending request is a build, not a resume
-  (`src/engine/startup.rs:1195-1200`), so the new table is filled from the source and the changes that arrive
+  (`start`, [`src/engine/startup.rs`](../src/engine/startup.rs)), so the new table is filled from the source and the changes that arrive
   while it fills are applied before the swap. The swap rebuilds the chained views that read it.
 * It is a counter, so a request is served exactly once: lazyview records the value it built from
-  in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:744-769`), and a request
-  is pending while `rebuild <> rebuild_served` (`src/engine/startup.rs:1291-1293`, `src/engine/slots.rs:144-146`, `:163-165`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine/startup.rs:282-297`) — a difference, not
+  in its own `_lazyview_state.rebuild_served` ([`serve_rebuild`](../src/meta.rs)), and a request
+  is pending while `rebuild <> rebuild_served` (`reload_definitions`, [`src/engine/slots.rs`](../src/engine/slots.rs); the compared value is the minimum `rebuild_served` over the view's current name and targets, [`served_sofar`](../src/engine/startup.rs)) — a difference, not
   a greater-than, so the counter never has to come back down. Lazyview never writes `rebuild`
   itself, so a request cannot be answered away or reset under you. A request made while lazyview is
   stopped is served by the next start.
@@ -111,16 +109,14 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   for nothing, so a `SET rebuild = 1` on a view whose request was already served is a silent
   no-op. (The release before this one held a flag in place of the counter, `rebuild` as
   `TINYINT(1)`, and cleared it when the new table was live: see the widening migration
-  (`MIGRATIONS`, `src/meta.rs:125-132`, and `ensure`, `src/meta.rs:562-582`).)
+  [`MIGRATIONS` and `ensure`](../src/meta.rs)).)
 * A rebuild that fails never takes the live table away: it keeps serving while the view goes into
   `error` with the reason in `last_error`, retried with exponential backoff of up to 5 minutes.
   Nothing resets the request, so the retry keeps working at the same counter value.
 * `rebuild_served` is a column of lazyview's own `_lazyview_state`, and `rebuild` is a
   `BIGINT UNSIGNED` counter. Both arrive with `lazyview setup`, the run that holds the DDL rights
-  ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries (`src/meta.rs:109`,
-  `:125-132`, `:162-166`) and the widening in `ensure` (`src/meta.rs:562-582`). The operations run
-  issues no DDL there: it checks the two through `information_schema` (`verify`,
-  `src/meta.rs:450-466`) and refuses to start with exit `2` (`src/main.rs:169-174`) until the setup
+  ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries and the widening in `ensure` ([`src/meta.rs`](../src/meta.rs)). The operations run
+  issues no DDL there: it checks the two through `information_schema` [`verify`](../src/meta.rs)) and refuses to start with exit `2` (`main`, [`src/main.rs`](../src/main.rs)) until the setup
   run has run.
 * **Upgrading from the release before this one:** the old single-shot request is served once. A `rebuild = 1` the previous
   version left unserved becomes pending, because a new `rebuild_served` row starts at `0`. After
@@ -316,7 +312,7 @@ cascade of any kind — a traced one, which the core cannot follow its parent's 
 any cascade at all while the core lacks #167's replay-window fixes — and a plan whose occurrence
 resolves its units through a hop, whose answers the core keeps in a cache a same-window partner
 change cannot invalidate. Each refused definition is reported once while it stays refused, at
-INFO, naming the view and the core's reason (`rebuild_routes`, `src/engine/routes.rs:120`). `route` and
+INFO, naming the view and the core's reason [`rebuild_routes`](../src/engine/routes.rs)). `route` and
 `access` are also columns of [`_lazyview_overview`](#metadata-tables); the plan comparison of the
 setup run is in [configuration](configuration.md#behaviour).
 
@@ -676,20 +672,19 @@ created. And lazyview never replays your `ALTER TABLE`: each accepted declaratio
 ### The three kinds of index on the view's table
 
 A view's table ends up carrying three kinds of index, and only the first two are lazyview's
-business (`src/target/decls.rs:4-17`):
+business ([`src/target/decls.rs`](../src/target/decls.rs), module docs):
 
 1. **Engine indexes** — the keys that keep the view up to date: `PRIMARY` (or `{table}_pkey` on
    PostgreSQL), `_lv_row`, `_lv_unit`, `_lv_a<k>`, `_lv_p<k>`. They are created with the table and
    kept on every path; the reconcile never drops, renames or reports one: they are not a
    declaration, so there is nothing to reconcile and nothing to say about them. The test is
-   `is_engine_key` (`src/target/decls.rs:147`), and on PostgreSQL it matches the exact computed
+   [`is_engine_key`](../src/target/decls.rs), and on PostgreSQL it matches the exact computed
    `{table}_pkey`, never a suffix — an index you named `orders_pkey_hist` stays yours.
 2. **Declared indexes** — the follow-up lines of the definition, in either spelling above. They
    are a *desired state*, never a command: lazyview creates them, changes them and drops them so
    the table matches the definition. What it built from a declaration is its own record, per view
-   and target: `_lazyview_state.built_indexes`, a JSON list of names (`render_built_indexes`,
-   `src/meta.rs:1084-1097`), also
-   shown as `built_indexes` and `built_index_count` by `GET /stats` (`src/stats.rs:685`).
+   and target: `_lazyview_state.built_indexes`, a JSON list of names ([`render_built_indexes`](../src/meta.rs)), also
+   shown as `built_indexes` and `built_index_count` by `GET /stats` (`snapshot`, [`src/stats.rs`](../src/stats.rs)).
 3. **Hand-made indexes** — anything else on the table: put there by a person or a tool, not
    declared by the view. **Normal.** lazyview leaves them exactly as they are: it never drops one,
    never logs one, and none is ever an error. Its only service to them is to carry one across a
@@ -698,100 +693,108 @@ business (`src/target/decls.rs:4-17`):
    runs](#when-the-reconciler-runs)). A name the view declares is never one of them, whatever the
    table carries under it: the declaration owns its name, so the rebuild's read of the table it
    replaces leaves out every index the definition declares and every index `built_indexes` says
-   lazyview built (`owned_names` at `src/target/decls.rs:1702`, read at `src/engine/build.rs:2341`);
+   lazyview built ([`owned_names`](../src/target/decls.rs), read at [`build_task`](../src/engine/build.rs));
    and a `carry_indexes` entry an older version could leave behind under such a name is not created
    a second time — the declaration's own index is built once and the carry record is cleared behind
-   it (`with_carry` at `src/target/decls.rs:1682`, spent at `src/engine/indexes.rs:519-533`, #624).
+   it ([`with_carry`](../src/target/decls.rs), spent at [`fold_converged`](../src/engine/indexes.rs), #624).
 
 The line between what the reconcile drops and what it leaves is its **own record, never a
 shape**: an index the table carries that lazyview built from a declaration the definition no
 longer declares is kind 2 (the declaration is gone, so the index it built goes with it); anything
-else that is not one of the engine's keys is kind 3 — leave it alone (`src/target/decls.rs:20-25`).
+else that is not one of the engine's keys is kind 3 — leave it alone ([`src/target/decls.rs`](../src/target/decls.rs), module docs).
 A `built_indexes` value that is not its shape — a hand edit — records nothing: with no record the
 pass treats every non-engine index as the operator's, so it drops none of them
-(`parse_built_indexes`, `src/meta.rs:1099-1107`).
+([`parse_built_indexes`](../src/meta.rs)).
 
 **A view that declares no indexes at all is not a case.** An empty declared set is a state like
 any other: the pass comes, finds the table where the definition says it should be, and says
 nothing. Silence is what an empty declared set produces, not a skipped pass — the same pass that
 stays silent for such a view is what brings back a declared index someone dropped by hand and what
 drops an index the definition stopped declaring. `built_index_count` reading `0` is that state,
-not a problem (`src/stats.rs:687`).
+not a problem (`snapshot`, [`src/stats.rs`](../src/stats.rs)).
 
 ### When the reconciler runs
 
-It runs by itself, on four triggers; none of them is a command (`src/engine/reconcile.rs:5-9`):
+It runs by itself, on four triggers; none of them is a command ([`src/engine/reconcile.rs`](../src/engine/reconcile.rs), module docs):
 
 1. **The declarations change.** Editing the definition arms the pass, which converges the table
-   online (`src/engine/slots.rs:116-140`) — each statement carries the product's own copy-free
+   online (`reload_definitions`, [`src/engine/slots.rs`](../src/engine/slots.rs)) — each statement carries the product's own copy-free
    clause explicitly: `ALGORITHM=INPLACE, LOCK=NONE` on MySQL and Percona; `ALGORITHM=NOCOPY,
    LOCK=NONE` on MariaDB, or `ALGORITHM=NOCOPY` alone where the table already carries a
    `FULLTEXT` (which forbids `LOCK=NONE` outright), with the documented plain-`INPLACE` fallback
    for when the server refuses `NOCOPY`; and `CREATE INDEX CONCURRENTLY` on PostgreSQL
-   (`src/target/decls.rs:33-42`, `src/target/decls.rs:348-350` and `src/target/decls.rs:386`).
+   ([`src/target/decls.rs`](../src/target/decls.rs) module docs, `MYSQL_RULES` and the `Algorithm` enum).
    The clause is an assertion that the server refused to copy the table, not an optimization. The
    two things the family cannot serve online — a `FULLTEXT` missing from a live MySQL-family
    table, and a change of the [declared `PRIMARY KEY`](#the-declared-primary-key) — the pass
    answers itself with the one online rebuild that applies it, said as
    `… cannot be served online; planning the one rebuild that applies it`
-   (`src/engine/reconcile.rs:864-877`).
+   (`idx_finish`,
+   [`src/engine/reconcile.rs`](../src/engine/reconcile.rs)).
 2. **A rebuild.** Declared indexes and the carried hand-made ones are built on the filled shadow
-   table before it is swapped (`apply_shadow`, `src/target/decls.rs:1847`), which is the only
+   table before it is swapped ([`apply_shadow`](../src/target/decls.rs)), which is the only
    place a MySQL-family `FULLTEXT` index may be created. On a PostgreSQL target index names are
    schema-wide while the live table is still there holding them, so a rebuild leaves both kinds to
-   the pass that runs immediately after the swap (`src/engine/build.rs:1144-1159`); a first
+   the pass that runs immediately after the swap (`finish_serving`, [`src/engine/build.rs`](../src/engine/build.rs)); a first
    build, with no live table to collide with, creates them on the shadow like every other family
-   (`src/target/decls.rs:1840-1846`).
+   (`Owed`, [`src/target/decls.rs`](../src/target/decls.rs)).
 
    The hand-made indexes of the table a rebuild replaces are read off it before the swap and
    re-created on the new table. One that cannot be re-created — its column is not in the new
    definition, an index kind lazyview does not render, or a key with an expression in it
    (`((a+b), c)` is refused whole rather than re-created as `(c)` under the operator's name,
-   `src/target/decls.rs:1182`) — costs ONE `ERROR` line naming the index and the reason
-   (`rebuild cannot carry the index …`; `src/engine/build.rs:2174`): the swap goes on, the view
+   `fold_hand_made`,
+   [`src/target/decls.rs`](../src/target/decls.rs)) — costs ONE `ERROR` line naming the index and the reason
+   (`rebuild cannot carry the index …`; `prepare_target`,
+   [`src/engine/build.rs`](../src/engine/build.rs)): the swap goes on, the view
    goes live, and every other index is carried. On a PostgreSQL target the create is deferred to
    the pass just after the swap (the names are schema-wide there), so the set to carry waits in
-   `_lazyview_state.carry_indexes` until that pass has created them (`set_carry_indexes`,
-   `src/meta.rs:1200-1215`): an
+   `_lazyview_state.carry_indexes` until that pass has created them
+   ([`set_carry_indexes`](../src/meta.rs)): an
    engine that stops between the swap and the pass says one line at the next start about what the
    last run owed (`the last run left … index(es) … to create after a rebuild …`;
-   `src/engine/indexes.rs:768-788`) and the pass puts them on. The record is cleared behind them,
+   `load_idx_records`,
+   [`src/engine/indexes.rs`](../src/engine/indexes.rs)) and the pass puts them on. The record is cleared behind them,
    which is what lets you drop one of those indexes for good: a carried index is the operator's
    from the moment it is on the table, and lazyview never records it as one it built
-   (`src/engine/indexes.rs:508-527`).
+   (`fold_converged`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)).
 3. **Every start.** The resume takes the same turn the live pass takes, on the pass's own
-   connection (`src/engine/startup.rs:1739-1754`): an index the definition declares and the table
+   connection (`try_resume`, [`src/engine/startup.rs`](../src/engine/startup.rs)): an index the definition declares and the table
    does not carry is built; one lazyview built and the definition no longer declares is dropped;
    and the hand-made indexes a rebuild of the previous run read off the table it replaced and had
    not created yet are created from `_lazyview_state.carry_indexes`, with the one line above
    naming them. A declaration the target refused is not tried again — its `failed_indexes` record
    says so — but it is said again: one `ERROR` line per broken declaration per target, in the same
    words the pass used when the declaration first appeared, so grepping one phrase finds both
-   (`src/engine/indexes.rs:799-809`).
-4. **While it runs, on a period.** The recheck period (8 s, `src/engine/indexes.rs:29`) is what
+   (`load_idx_records`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)).
+4. **While it runs, on a period.** The recheck period (8 s, `RECHECK`,
+   [`src/engine/indexes.rs`](../src/engine/indexes.rs)) is what
    brings back a declared index someone drops by hand and drops one the definition stopped
    declaring; a hand-dropped declared index is no error, the next pass simply puts it back. The
    period's read is ONE query per target — the whole index set of the tables lazyview owns there,
    covering every view routed at it — so a view added to a target adds work to that one read and
-   no read of its own (`src/target/decls.rs:1094-1099`, `src/engine/indexes.rs:274-297`). Every
+   no read of its own (`mysql_index_set`, [`src/target/decls.rs`](../src/target/decls.rs), and
+    `target_index_sets` with `idx_next_due`,
+   [`src/engine/indexes.rs`](../src/engine/indexes.rs)). Every
    live view is asked, an empty declared set included, even while the source is idle: the view's
    own deadline wakes the loop for its index round, because on an idle source nothing else would
-   bring the recheck round (`src/engine/flush.rs:377-382`).
+   bring the recheck round (`flush_deadline`, [`src/engine/flush.rs`](../src/engine/flush.rs)).
 
 All four make one decision about what a table must lose and gain, with the family's own
-statements to do it (`converge`, `src/target/decls.rs:1763`): there is no second code path for
+statements to do it ([`converge`](../src/target/decls.rs)): there is no second code path for
 "the view declares nothing", for "the index came from a rebuild", or for "someone touched the
 table".
 
 While the engine runs, each target's index work — its connect, its read and its statements — runs
 on a task of its own and never in the binlog loop, and every round trip to the target runs only
-while the target answers (`src/engine/reconcile.rs:12-20`, `idx_turn` at
-`src/engine/reconcile.rs:180`). A target that stops answering costs its own index work and nothing
+while the target answers ([`src/engine/reconcile.rs`](../src/engine/reconcile.rs) module docs,
+[`idx_turn`](../src/engine/reconcile.rs)). A target that stops answering costs its own index work and nothing
 else: the rows keep reaching every other target, those targets' indexes keep converging, and the
 silent target's views are retried on a backoff — one `WARN` per attempt for a view that declares
 something (`declared index reconcile got no answer, retrying in …`;
-`src/engine/reconcile.rs:815-826`), nothing at all for a view that declares nothing
-(`src/engine/reconcile.rs:792-795`).
+`idx_finish`,
+   [`src/engine/reconcile.rs`](../src/engine/reconcile.rs)), nothing at all for a view that declares nothing
+(`idx_finish`, [`src/engine/reconcile.rs`](../src/engine/reconcile.rs)).
 
 ### What lazyview reads and ignores
 
@@ -880,10 +883,10 @@ gives it one new attempt. Fix the data or the statement, then edit the declarati
 Index names are schema-wide there, so a declaration whose name the target's schema already carries
 — an operator's index on another table, say — is refused with `42P07 … already exists` like any
 other refusal: one `ERROR` line, a `failed_indexes` record, the view runs without it
-(`src/target/postgres.rs:1154`, #624). A refusal cleanup drops only what the refused statement
+([`hand_made`](../src/target/postgres.rs), #624). A refusal cleanup drops only what the refused statement
 itself left: an INVALID index of this very table under that name, and only when the catalog says
 there is one — a refusal raised before the build created nothing, and the relation the name then
-points at is somebody else's (`invalid_index_on` at `src/target/postgres.rs:1214`).
+points at is somebody else's ([`invalid_index_on`](../src/target/postgres.rs)).
 
 **What counts as text the grammar cannot read.** A follow-up statement that is neither spelling
 (`DROP TABLE items;` after the view), a `CREATE` with no `INDEX`, an `ON` missing before the table,
@@ -962,7 +965,7 @@ Three readouts say the same thing:
 
 A record whose write did not land (the target was not writable, the instance lost the lock) stays
 owed in memory and is written again by the next pass. **A declaration is never in both records at
-once: failed wins** (#469's `idx_failed_named`, `src/engine/mod.rs:1397`). A declaration the target
+once: failed wins** (#469's [`idx_failed_named`](../src/engine/mod.rs)). A declaration the target
 refused is not something the pass still owes, so it never joins the pending list — neither when it
 is written (the names already recorded failed are filtered out) nor afterwards (the pass that
 records a new failure takes that index out of the target's pending record on the spot).
