@@ -802,7 +802,6 @@ impl Engine {
                 pos: 0,
             },
             last_persist: Instant::now(),
-            last_set_write: None,
             last_cheap_write: None,
             set_pending: false,
             set_held_logged: false,

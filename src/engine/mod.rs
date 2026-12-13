@@ -1304,15 +1304,10 @@ struct Engine {
     /// build wrote them apart.
     persisted_at: Position,
     last_persist: Instant,
-    /// When the last **cursor** write — the one that also writes `binlog_cursor`, and so the one
-    /// [`meta::save_position`] reads back byte for byte — finished, how long it took on the meta
-    /// link, and how many bytes it put on it: one of the two samples the price reads (see
-    /// [`Self::set_write_cost`]).
-    last_set_write: Option<(Instant, Duration, usize)>,
-    /// The same three for the fixed-size `binlog_file`/`binlog_pos` save
-    /// ([`meta::save_position_pair`]), the half that goes whenever the position moves and the run's
-    /// only sample of what a statement costs on this link *now* — a cursor write is rare next to it,
-    /// and it is what notices the link slowing down between two cursor writes.
+    /// When the last fixed-size `binlog_file`/`binlog_pos` statement ([`meta::save_position_pair`])
+    /// finished, how long it took on the meta link, and how many bytes it put on it: the probe
+    /// [`Self::price_set_write`] sends right before it prices a cursor rewrite, and the one sample
+    /// that price reads ([`Self::set_write_cost`] says why the rewrite's own timing is not one).
     last_cheap_write: Option<(Instant, Duration, usize)>,
     /// The cursor this run would write is not the one the row holds: nothing has moved the position
     /// to make the next save notice, so this is what tells the flush loop a save is still owed.
