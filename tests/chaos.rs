@@ -1344,13 +1344,18 @@ fn log_count(f: &Fix, needle: &str) -> Result<usize> {
         .map_or(0, |l| l.iter().filter(|l| l.contains(needle)).count()))
 }
 
-/// The largest event the server wrote in `start.file` after `start`: its type and its length
-/// (`End_log_pos - Pos`), read back from `SHOW BINLOG EVENTS`, so the scenario proves the event it
-/// meant to write is really one event of that size before it waits on the engine.
+/// The largest event the server wrote in `start.file` after `start`: its type and its length,
+/// read back from `SHOW BINLOG EVENTS`, so the scenario proves the event it meant to write is
+/// really one event of that size before it waits on the engine. The length is the distance to the
+/// next listed event's `Pos`: MariaDB lists `End_log_pos` 0 for the events inside a transaction
+/// (`Annotate_rows@145900..0 Table_map@1194527..0 Write_rows_v1@1194596..0`), so only the last
+/// listed event is measured by its own `End_log_pos`. The third value is what the server listed
+/// (`type@pos..end`, at most 40 entries), for the message of a scenario whose event is not what it
+/// meant to write.
 async fn largest_event_after(
     c: &mut mysql_async::Conn,
     start: &lazyview::binlog::Position,
-) -> Result<(String, u64)> {
+) -> Result<(String, u64, String)> {
     let all = rows(
         c,
         &format!(
@@ -1360,14 +1365,28 @@ async fn largest_event_after(
         ),
     )
     .await?;
-    all.iter()
-        .filter_map(|r| {
-            let at: u64 = r.get(1)?.as_deref()?.parse().ok()?;
-            let end: u64 = r.get(4)?.as_deref()?.parse().ok()?;
-            Some((r.get(2)?.clone()?, end.saturating_sub(at)))
+    let cell = |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+    let listed = all
+        .iter()
+        .take(40)
+        .map(|r| format!("{}@{}..{}", cell(r, 2), cell(r, 1), cell(r, 4)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let at = |r: &Vec<Option<String>>, i: usize| cell(r, i).parse::<u64>().ok();
+    let (kind, len) = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let pos = at(r, 1)?;
+            let end = match all.get(i + 1) {
+                Some(next) => at(next, 1)?,
+                None => at(r, 4).filter(|e| *e > pos)?,
+            };
+            Some((cell(r, 2), end.saturating_sub(pos)))
         })
         .max_by_key(|(_, len)| *len)
-        .with_context(|| format!("no binlog event after {start}"))
+        .with_context(|| format!("no measurable binlog event after {start} (listed: {listed})"))?;
+    Ok((kind, len, format!("{} event(s): {listed}", all.len())))
 }
 
 /// Issue #669: ONE binlog event whose transfer outlasts the stream's silence bound
@@ -1403,7 +1422,6 @@ fn chaos_src_binlog_large_event_over_a_slow_link() {
             const RATE_KBPS: u64 = 32;
             let rate = RATE_KBPS * 1_000; // bytes per second
             let size = (rate as u128 * silence.as_millis() * 3 / 2 / 1_000) as usize;
-            let crossing = Duration::from_millis((size as u64) * 1_000 / rate);
             let mut c = f.db.conn().await?;
             exec(
                 &mut c,
@@ -1446,13 +1464,23 @@ fn chaos_src_binlog_large_event_over_a_slow_link() {
                     exec(&mut c, "SET SESSION binlog_transaction_compression = OFF").await?;
                 }
                 let head = server_position(&mut c).await?;
+                // The most the dump link can be asked to carry for this transaction is its whole
+                // span in the binlog: MariaDB also writes the statement as an `Annotate_rows` event
+                // (here the INSERT with its blob inlined), which reaches a replica only if its dump
+                // asked for it. Measured, never guessed: the wait below is three such crossings.
+                ensure!(
+                    head.file == start.file,
+                    "{case}: the binlog rotated inside the transaction ({start} -> {head})"
+                );
+                let crossing = Duration::from_millis((head.pos - start.pos) * 1_000 / rate);
                 // The fault is what it claims to be: one event of at least `size` bytes, of the
                 // kind the case names, so at `rate` it cannot cross in under 1.5 × silence.
-                let (got, len) = largest_event_after(&mut c, &start).await?;
+                let (got, len, listed) = largest_event_after(&mut c, &start).await?;
                 ensure!(
                     got.starts_with(kind) && len >= size as u64,
                     "{case}: the largest event after {start} is a {len}-byte {got}, not one {kind} \
-                     of at least {size} bytes: the scenario would not outlast the {silence:?} bound"
+                     of at least {size} bytes: the scenario would not outlast the {silence:?} bound \
+                     (head {head}; the server listed {listed})"
                 );
                 if let Err(e) = f.eng.wait_applied(&head, crossing * 3).await {
                     let m = f.eng.metrics.snapshot();
