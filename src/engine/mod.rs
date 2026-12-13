@@ -1392,6 +1392,17 @@ struct Engine {
     /// where that file is either missing ("no longer available", and with
     /// `LAZYVIEW_ON_MISSING_BINLOG=fail` the views marked unusable) or holds other contents.
     identity_owed: Option<String>,
+    /// The server this run streams from: its identity as the start read it (`server_identity`).
+    /// Every position the run holds — the boundary, the floor's pins, the saved pair, the applied
+    /// position `/metrics` reports, the #393 mark — names a place in that server's binlog (the one
+    /// exception is an adopted cursor the start could not move, [`Self::foreign_start`]), so every
+    /// binlog connection of the run, the first one included, must reach that server
+    /// ([`source::ServerChanged`], #684). A connection that reaches another one (a VIP or DNS
+    /// failover under a running stream) ends the run instead of mixing two servers' positions; the
+    /// next start attributes the saved cursor to the new server by the adoption rules, as at any
+    /// start (#576). Empty when the start could not read it (a fresh start, nothing to check
+    /// against): the first connection's answer is then taken as the run's.
+    stream_server: String,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
     /// end, read once at the start. The run before this one saved its position only after a
     /// flush had written every target, so it may have left the targets of one view at different

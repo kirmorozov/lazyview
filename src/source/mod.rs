@@ -273,6 +273,31 @@ pub async fn can_resume(conn: &mut mysql_async::Conn, cursor: &Cursor) -> anyhow
     }
 }
 
+/// Identity of the server `conn` reached: a binlog position, and every position a run holds, means
+/// something only on the server whose binlog it names. MySQL/Percona: `@@server_uuid`; MariaDB:
+/// server id and GTID domain. Asked once per connection, never on the event path: by the start (the
+/// identity a saved cursor is attributed to) and by a binlog connection before its dump is requested
+/// ([`crate::binlog::BinlogReader::connect_on`], #684).
+pub(crate) async fn server_identity(
+    conn: &mut mysql_async::Conn,
+    flavor: Flavor,
+) -> anyhow::Result<String> {
+    use mysql_async::prelude::Queryable;
+    let sql = match flavor {
+        Flavor::MySql | Flavor::Percona => "SELECT CAST(@@server_uuid AS CHAR)",
+        Flavor::MariaDb => "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)",
+        // The identity of this flavor is not a session variable: it is the cluster identity of
+        // the slot row's server (`pg_control_system`'s `system_identifier` with the database
+        // name, ha plan §3.2), carried on the cursor and compared by `pgsrc::resume::verdict`.
+        // Asking a PostgreSQL server for `@@server_uuid` would be the MySQL-shaped lie the
+        // explicit arm exists to refuse; nothing reaches it anyway (the config refuses a
+        // `postgres://` source and `Reader::arm_of` refuses the family until the S-series).
+        Flavor::Postgres => anyhow::bail!("PostgreSQL sources are not supported yet"),
+    };
+    let v: Option<Option<String>> = conn.query_first(sql).await?;
+    Ok(v.flatten().unwrap_or_default())
+}
+
 /// Whether the source on `conn` has executed **every** transaction named by `saved`'s GTID set —
 /// the subset question a resume on another server asks before it trusts a cursor whose `file:pos`
 /// is meaningless there (`saved ⊆ source.gtid_executed`, the safety bar of the resume-by-GTID
@@ -1159,9 +1184,14 @@ impl Reader {
     }
 
     /// Opens a stream from `from` as replica `server_id`, on the reader of `family`: the same
-    /// call the arm's own reader makes ([`crate::binlog::BinlogReader::connect_gtid`] for the
-    /// MySQL family, with its GTID start and its heartbeat), so this adds no request, no
-    /// allocation and no cost — only the choice, made here and nowhere else.
+    /// call the arm's own reader makes ([`crate::binlog::BinlogReader::connect_on`] for the
+    /// MySQL family, with its GTID start, its heartbeat and its server check), so this adds no
+    /// request, no allocation and no cost — only the choice, made here and nowhere else.
+    ///
+    /// `server` is the identity of the server whose binlog `from` and `gtid` belong to (#684):
+    /// the connection asks the server it reached who it is before it requests anything, and
+    /// another server is refused with [`ServerChanged`]. `None` asks nothing.
+    #[allow(clippy::too_many_arguments)] // the arm's own connect, plus the server it must reach
     pub async fn connect(
         family: crate::dialect::Family,
         opts: mysql_async::Opts,
@@ -1170,11 +1200,12 @@ impl Reader {
         from: &Position,
         gtid: Option<&str>,
         heartbeat: std::time::Duration,
+        server: Option<&str>,
     ) -> anyhow::Result<Reader> {
         match Self::arm_of(family)? {
             ReaderArm::Mysql => Ok(Reader::Mysql(
-                crate::binlog::BinlogReader::connect_gtid(
-                    opts, server_id, flavor, from, gtid, heartbeat,
+                crate::binlog::BinlogReader::connect_on(
+                    opts, server_id, flavor, from, gtid, heartbeat, server,
                 )
                 .await?,
             )),
@@ -1299,6 +1330,17 @@ impl Reader {
             Self::Mysql(r) => r.position(),
             #[cfg(feature = "service")]
             Self::Postgres(r) => r.position(),
+        }
+    }
+
+    /// The identity of the server this stream reads, as its connection read it before the dump
+    /// (#684); `None` when the connect was not asked to check one. A PostgreSQL stream carries its
+    /// cluster identity on the cursor instead (`pgsrc::resume::verdict`).
+    pub fn server_identity(&self) -> Option<&str> {
+        match self {
+            Self::Mysql(r) => r.server_identity(),
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => None,
         }
     }
 
@@ -1512,6 +1554,27 @@ impl Reader {
 pub struct MissingBinlog {
     pub from: Position,
     pub message: String,
+}
+
+/// A binlog connection reached a server other than the one whose binlog the stream's positions
+/// name (#684): the server behind the source endpoint changed under a running stream (a VIP or DNS
+/// failover, a proxy that moved its backend). The connection asked this server for nothing: no
+/// dump was requested, so no position or set of the other server reached it.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the source endpoint now reaches server {found}, but the stream's positions belong to server \
+     {expected}"
+)]
+pub struct ServerChanged {
+    /// The server the positions belong to.
+    pub expected: String,
+    /// The server the connection reached.
+    pub found: String,
+}
+
+/// The [`ServerChanged`] in `err`'s chain, if there is one.
+pub fn server_changed(err: &anyhow::Error) -> Option<&ServerChanged> {
+    err.chain().find_map(|e| e.downcast_ref::<ServerChanged>())
 }
 
 /// ER_MASTER_FATAL_ERROR_READING_BINLOG; also used for unrelated fatal dump errors, hence the
