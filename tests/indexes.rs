@@ -344,7 +344,8 @@ async fn pg_idx(client: &Client, schema: &str, table: &str) -> Result<Vec<Idx>> 
 /// REBUILD is over. A rebuild swaps by renaming the shadow table into the live name
 /// (`src/target/postgres.rs:400-404`), so the name comes to point at a different relation, and
 /// waiting for the oid to move is waiting for the swap itself — which is what a case must wait for,
-/// since `Metrics::full_rebuilds` counts a build when it STARTS (`src/engine/build.rs:209`) and
+/// since `Metrics::full_rebuilds` counts a build when it STARTS (`Engine::start_next`,
+/// src/engine/build.rs) and
 /// therefore moves while the old table is still the one being served.
 async fn pg_table_oid(client: &Client, schema: &str, table: &str) -> Result<i64> {
     let oid: Option<i64> = client
@@ -507,12 +508,14 @@ async fn pg_exec(client: &Client, what: &str, stmt: &str) -> Result<()> {
 
 /// How a PostgreSQL leg recognizes the index a declaration owes. The PHYSICAL name of a declared
 /// index depends on the other declarations of its schema (`Engine::decl_naming`,
-/// src/engine/indexes.rs:692: the `{view}_` prefix appears whenever more than one DECLARATION in the
-/// schema carries the name — another view's, or the same view's own declaration written twice, which
+/// src/engine/indexes.rs: the `{view}_` prefix appears whenever more than one DECLARATION in the
+/// schema carries the name — another view's, or the same view's own declaration written twice,
+/// which
 /// is what `idx_declared_twice_is_idempotent`'s leg found), so a leg never guesses a name — it asks
 /// for the key. The engine's own keys never answer, `unique` is part of the shape (a
 /// UNIQUE converged as a plain key is a different index wearing the name, the rule of
-/// `idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower`), and because [`pg_idx`] folds
+/// `idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower`), and because [`pg_idx`]
+/// folds
 /// `pg_index.indisvalid` into the kind, matching `BTREE` is also the assertion that the build
 /// FINISHED: an INVALID aftermath of a failed `CREATE INDEX CONCURRENTLY` is not a converged index.
 fn pg_has<'a>(got: &'a [Idx], cols: &[&str], unique: bool) -> Option<&'a Idx> {
@@ -581,9 +584,11 @@ async fn pg_rows(c: &Client, schema: &str, table: &str, cols: &[&str]) -> Result
         .collect())
 }
 
-/// Waits until the target's table holds exactly `want` — the convergence of a table being fed, which
+/// Waits until the target's table holds exactly `want` — the convergence of a table being fed,
+/// which
 /// is what a leg reads to show an index pass never stalled the flush. Bounded by `budget`, and by
-/// `eng.check_alive()`, never by a pause: the claim is always "the row arrived", so a leg that would
+/// `eng.check_alive()`, never by a pause: the claim is always "the row arrived", so a leg that
+/// would
 /// pass because time passed is not this leg.
 async fn pg_wait_rows(
     eng: &mut Engine,
@@ -1182,13 +1187,18 @@ async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) ->
 
 /// The target of a PostgreSQL leg, and the rule that keeps such a leg from being a green that
 /// measured nothing: `Some` when `LAZYVIEW_TEST_PG_DSNS` publishes one; otherwise the skip note
-/// `with_pg` has always printed, so a cell with no PostgreSQL target (the integration matrix's shard
-/// D) stays green with a note naming the step that runs the leg for real. `LAZYVIEW_TEST_REQUIRE_PG=1`
-/// — the env of the CI step that DOES run these legs (`indexes (postgres target)`, ci.yml) — turns a
-/// missing target into a FAILED test instead of a note: a leg that cannot reach its server must never
+/// `with_pg` has always printed, so a cell with no PostgreSQL target (the integration matrix's
+/// shard
+/// D) stays green with a note naming the step that runs the leg for real.
+/// `LAZYVIEW_TEST_REQUIRE_PG=1`
+/// — the env of the CI step that DOES run these legs (`indexes (postgres target)`, ci.yml) —
+/// turns a
+/// missing target into a FAILED test instead of a note: a leg that cannot reach its server must
+/// never
 /// be the run that ships the feature (the owner's rule of pg-parity row 2, 2026-12-13; the same
 /// discipline `pg::servers_or_skip` holds for the suites that use it, with the harness `SKIP` line
-/// kept out because the job that has no target runs these tests too and its skip guard reads `SKIP`).
+/// kept out because the job that has no target runs these tests too and its skip guard reads
+/// `SKIP`).
 fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
     match pg::pg_servers().and_then(|v| v.into_iter().next()) {
         Some(server) => Some(server),
@@ -1383,11 +1393,14 @@ fn idx_unique_at_create() {
 
 /// H3 — FULLTEXT index, on the flavors that have it.
 /// `happy · MYF (mysql, percona, mariadb ≥ 10.6 — the suite's floor) · PG: see E9, an error there`
-/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** the index this case declares does
+/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** the index this case declares
+/// does
 /// not exist on that server — PostgreSQL has no FULLTEXT access method, so there is no `IDX = E ∪
-/// { ft_name FULLTEXT }` for a leg to converge to. What the case's own (c) asks (`SHOW CREATE TABLE`
+/// { ft_name FULLTEXT }` for a leg to converge to. What the case's own (c) asks (`SHOW CREATE
+/// TABLE`
 /// renders `FULLTEXT KEY`, InnoDB) is MySQL-family's rendering; the (flavors) gate above already
-/// refuses a non-MySQL source. What a PostgreSQL target owes this declaration is the *named, decided
+/// refuses a non-MySQL source. What a PostgreSQL target owes this declaration is the *named,
+/// decided
 /// refusal*, and that is E9's `idx_fulltext_refused_on_pg`: one taxonomy line naming FULLTEXT, in
 /// `failed_indexes`, with the view `ready` and the target's index set untouched.
 /// (a) `CREATE VIEW entity_names AS SELECT id, name FROM entities;` + `CREATE FULLTEXT INDEX
@@ -1465,12 +1478,17 @@ const CASE_H3: Case = Case {
 /// the key is asserted, and this one stays what it was written for: the online add of a table that
 /// carries a `FULLTEXT`.
 ///
-/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** the precondition this case exists
-/// for — a live table that already CARRIES a `FULLTEXT` index, which is what changes the statement the
+/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** the precondition this case
+/// exists
+/// for — a live table that already CARRIES a `FULLTEXT` index, which is what changes the
+/// statement the
 /// server accepts (`ALGORITHM=NOCOPY` without `LOCK=NONE`, and the reason the same ALTER cannot be
-/// written one way for the whole family) — cannot be built on PostgreSQL, which has no FULLTEXT access
-/// method to carry. The two halves that could be split off and run there are proven where they belong:
-/// the refused declaration itself by `idx_fulltext_refused_on_pg` (E9), and "a declaration that arrives
+/// written one way for the whole family) — cannot be built on PostgreSQL, which has no FULLTEXT
+/// access
+/// method to carry. The two halves that could be split off and run there are proven where they
+/// belong:
+/// the refused declaration itself by `idx_fulltext_refused_on_pg` (E9), and "a declaration that
+/// arrives
 /// later on a live, fed view converges on the same table, online" by H5 (c) PG
 /// (`idx_declared_later_online`, whose leg waits on the live relation's OID for exactly that).
 #[test]
@@ -1988,7 +2006,7 @@ fn idx_declared_later_online() {
         // (c) the same expectation on a PostgreSQL target. The leg holds to what (c) owes the target
         // family and leaves the binlog to the leg above: PostgreSQL answers no `ALGORITHM=`/`LOCK=`
         // clause at all — its online statement is `CREATE INDEX CONCURRENTLY`, which
-        // `src/target/postgres.rs:1190` renders and whose failure shape (the `INVALID` index a killed
+        // `converge_declarations` (src/target/postgres.rs) renders and whose failure shape (the `INVALID` index a killed
         // or refused concurrent build leaves) `idx_pg_concurrently_invalid_swept` pins. What is
         // proved here is the other half of (c) — **the same table, never a replacement**: the live
         // relation's OID is the witness, because a swap renames a new relation under the live name
@@ -2119,7 +2137,8 @@ fn idx_declared_later_online() {
 }
 
 /// H5's (a) script as the PostgreSQL leg runs it: the view is created WITHOUT the declaration and
-/// the statement is appended to the live row, which is the case's whole subject. Its own tag, so the
+/// the statement is appended to the live row, which is the case's whole subject. Its own tag, so
+/// the
 /// leg's source schema and PG schema cannot meet the MySQL leg's.
 const CASE_H5_LIVE: Case = Case {
     id: "H5",
@@ -2749,7 +2768,7 @@ fn idx_declared_twice_is_idempotent() {
                 )
                 .await?;
                 // The key, not the spelling: a declaration given TWICE to one view makes
-                // `Engine::decl_naming` (src/engine/indexes.rs:692) count the name twice among the
+                // `Engine::decl_naming` (src/engine/indexes.rs) counts the name twice among the
                 // schema's owners, so the physical relation comes out `{view}_{name}` while the
                 // duplicate still creates exactly ONE index. The leg therefore asks for the key and
                 // for the count of what the table carries, never for a name it would have to guess.
@@ -2833,12 +2852,16 @@ const CASE_E3: Case = Case {
 };
 
 /// E3 — an index over a column the view does not project. `edge · MYF · PG`
-/// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` + `CREATE INDEX i_sig ON
-/// entity_status (sig);`; (b) corpus `A`; (c) no index appears, the refusal is recorded with a named
+/// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` + `CREATE INDEX i_sig
+/// ON
+/// entity_status (sig);`; (b) corpus `A`; (c) no index appears, the refusal is recorded with a
+/// named
 /// error naming the column and the missing declaration, and the view is `ready` and keeps serving
-/// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not invent
+/// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not
+/// invent
 /// the column: the generated column of the old H8 case is phase 4 (#470, owner's ruling of
-/// 2026-12-03), the clause that would ask for it is read and ignored (owner 2026-12-03), so an index
+/// 2026-12-03), the clause that would ask for it is read and ignored (owner 2026-12-03), so an
+/// index
 /// over a column only such a clause spoke of stays refused by name.
 #[test]
 fn idx_over_undeclared_column_errors() {
@@ -3130,7 +3153,8 @@ fn idx_declared_during_inflight_build() {
 /// E5 — restart / resume in the middle of a reconcile. `edge · MYF`
 /// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13).** Both of this case's devices are
 /// MySQL-family's, and neither has a PostgreSQL shape: the interruption is `kill -9` at a fixed
-/// 1.5 s after the process is ready — a window around a statement whose duration no gate can bound —
+/// 1.5 s after the process is ready — a window around a statement whose duration no gate can
+/// bound —
 /// and what the (c) then measures is that the engine "resumes from the **binlog position** (not a
 /// rebuild)", which is MySQL's replication stream (`engineproc::scrape`'s `full_rebuilds` against
 /// it). What this case is *about* — an index pass interrupted midway still converges on the next
@@ -5346,10 +5370,14 @@ const ACI: &[&str] = &[
 /// and nothing is rebuilt. Then (b') ONE transaction changes the case of 'xyz' and adds a truly
 /// new key that duplicates `('new',1)`: (c') the duplicate is still the declared index failing,
 /// not an overwrite (#463): view == source, the index dropped and recorded once, no rebuild.
-/// No PostgreSQL leg (pg-parity row 2, 2026-12-13, note kept and cited): a PostgreSQL target compares
-/// keys by their bytes, so a case change is a real change of key there — the re-key of 4h 7(b), not the
-/// no-op a `_ci` collation makes of it on MySQL — and its writes are unchanged by #469. Nothing is left
-/// unproven by the exclusion: the byte-exact re-key of a declared UNIQUE on a PostgreSQL target, kept
+/// No PostgreSQL leg (pg-parity row 2, 2026-12-13, note kept and cited): a PostgreSQL target
+/// compares
+/// keys by their bytes, so a case change is a real change of key there — the re-key of 4h 7(b),
+/// not the
+/// no-op a `_ci` collation makes of it on MySQL — and its writes are unchanged by #469. Nothing
+/// is left
+/// unproven by the exclusion: the byte-exact re-key of a declared UNIQUE on a PostgreSQL target,
+/// kept
 /// rather than dropped, is `idx_unique_rekey_within_flush_keeps_the_index` (c) PG, and a UNIQUE the
 /// data refuses on that target — recorded once, the index gone, the view `ready` — is
 /// `idx_unique_violated_reports_and_survives` (c) PG.
@@ -6842,16 +6870,25 @@ fn idx_pg_concurrently_invalid_swept() {
 /// itself. This case parks an idle transaction on the view table while the declaration arrives and
 /// asserts the ingestion keeps flowing, the engine stays alive, and the set still converges.
 ///
-/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** every observable here is MySQL's.
-/// The hazard is a queued **exclusive metadata lock** blocking later DML on the table, and the guard is
-/// the pass's session `lock_wait_timeout` (`MDL_WAIT_S`, `src/target/decls.rs`); `src/target/decls.rs:79`
-/// says the PostgreSQL side has no such variable to lower, because `CREATE INDEX CONCURRENTLY` never
-/// asks for the ACCESS EXCLUSIVE lock that queues writers behind it — the statement this case parks is a
-/// MySQL `ALTER … ALGORITHM=INPLACE, LOCK=NONE`, which PostgreSQL does not have. A leg could only park a
-/// target transaction and time a wait that has no bound to measure. The two things a PostgreSQL pass can
-/// be hurt by instead are each pinned where they are observable: the `INVALID` aftermath of a concurrent
-/// build that could not finish (`idx_pg_concurrently_invalid_swept`), and a pass that cannot finish while
-/// the view keeps serving (H5 (c) PG and `idx_fulltext_declared_later_never_blocks_writes` (c) PG, both
+/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** every observable here is
+/// MySQL's.
+/// The hazard is a queued **exclusive metadata lock** blocking later DML on the table, and the
+/// guard is
+/// the pass's session `lock_wait_timeout` (`MDL_WAIT_S`); `prepare_session`'s `Conn::Postgres` arm
+/// (src/target/decls.rs) says the PostgreSQL side has no such variable to lower, because `CREATE
+/// INDEX CONCURRENTLY` never
+/// asks for the ACCESS EXCLUSIVE lock that queues writers behind it — the statement this case
+/// parks is a
+/// MySQL `ALTER … ALGORITHM=INPLACE, LOCK=NONE`, which PostgreSQL does not have. A leg could only
+/// park a
+/// target transaction and time a wait that has no bound to measure. The two things a PostgreSQL
+/// pass can
+/// be hurt by instead are each pinned where they are observable: the `INVALID` aftermath of a
+/// concurrent
+/// build that could not finish (`idx_pg_concurrently_invalid_swept`), and a pass that cannot
+/// finish while
+/// the view keeps serving (H5 (c) PG and `idx_fulltext_declared_later_never_blocks_writes` (c)
+/// PG, both
 /// of which keep writing rows to the target while the index pass runs).
 #[test]
 fn idx_mdl_wait_does_not_stall_writes() {
@@ -7076,18 +7113,29 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 /// reads. Nothing in this case waits on a fixed pause: the window is bounded by the config's own
 /// numbers, and each wait ends on an observable.
 ///
-/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13), for the MDL case's reason:** the whole
-/// case is that device — an idle MySQL transaction holding the view table's metadata lock, a resume pass
-/// whose `ALTER` is provably stuck behind it (`alter_in_flight`, from MySQL's own process list), and the
+/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13), for the MDL case's reason:**
+/// the whole
+/// case is that device — an idle MySQL transaction holding the view table's metadata lock, a
+/// resume pass
+/// whose `ALTER` is provably stuck behind it (`alter_in_flight`, from MySQL's own process list),
+/// and the
 /// config's `MDL_WAIT_S` / `LAZYVIEW_TEST_LOCK_WAIT_S` numbers that make the wait bounded.
-/// `src/target/decls.rs:79` records that PostgreSQL has no `lock_wait_timeout` to lower, precisely
-/// because `CREATE INDEX CONCURRENTLY` neither takes the lock that queues writers nor waits a bounded time
-/// for one; on that family there is nothing to park, no in-flight `ALTER` to count, and no second number
-/// to hold the service's resume against. What the case *concludes* is proven on PostgreSQL where it is
-/// observable: a start with an index it owes and cannot build keeps the view out of `error` and the owed
-/// index in the record (`idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start`, whose (c) PG
-/// reads the record a dead engine left), and a build the server refuses is a recorded refusal and not a
-/// state (`idx_pg_concurrently_invalid_swept`, and `idx_unique_violated_reports_and_survives` (c) PG).
+/// `prepare_session`'s `Conn::Postgres` arm (src/target/decls.rs) records that PostgreSQL has no
+/// `lock_wait_timeout` to lower, precisely because `CREATE INDEX CONCURRENTLY` neither takes the
+/// lock
+/// that queues writers nor waits a bounded time
+/// for one; on that family there is nothing to park, no in-flight `ALTER` to count, and no second
+/// number
+/// to hold the service's resume against. What the case *concludes* is proven on PostgreSQL where
+/// it is
+/// observable: a start with an index it owes and cannot build keeps the view out of `error` and
+/// the owed
+/// index in the record (`idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start`, whose
+/// (c) PG
+/// reads the record a dead engine left), and a build the server refuses is a recorded refusal and
+/// not a
+/// state (`idx_pg_concurrently_invalid_swept`, and `idx_unique_violated_reports_and_survives` (c)
+/// PG).
 #[test]
 fn idx_resume_pending_record_keeps_ready() {
     scenario("idx_resume_pending_record_keeps_ready", |ctx| async move {
@@ -7548,13 +7596,17 @@ async fn lpr_read(
 ///
 /// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** the case's subject is what the
 /// ENGINE publishes about a parked pass — `_lazyview_state.pending_indexes` (`set_pending_indexes`,
-/// src/engine/indexes.rs:94), the `/stats` document and the per-view series are all the engine's own
-/// bookkeeping in the one pass that asks the target (`src/engine/mod.rs:500`), and the same path
+/// `set_pending_indexes`, src/engine/indexes.rs), the `/stats` document and the per-view series
+/// are all the engine's own
+/// bookkeeping in the one pass that asks the target (`Slot::decl_owed`, src/engine/mod.rs), and
+/// the same path
 /// serves both drivers — while its device is the MySQL-family's: an idle
 /// transaction holding a metadata lock until `lock_wait_timeout` (MySQL/Percona/MariaDB), which
-/// PostgreSQL has no equivalent of (`src/target/decls.rs:79`), so the park that makes all three
-/// readouts non-empty cannot be built there. It is the same hazard `idx_mdl_wait_does_not_stall_writes`
-/// documents for the same reason. What a PostgreSQL target DOES change about a parked pass — that the
+/// PostgreSQL has no equivalent of it (`prepare_session`'s `Conn::Postgres` arm,
+/// src/target/decls.rs), so the park that makes all three readouts non-empty cannot be built
+/// there. It is the same hazard `idx_mdl_wait_does_not_stall_writes`
+/// documents for the same reason. What a PostgreSQL target DOES change about a parked pass — that
+/// the
 /// live pass converges on the relation's real OID after an autovacuum rewrite, and that a build is
 /// still tracked while the target answers slowly — is this row's (c) PG of
 /// `idx_drift_reconverges_without_report_only` and of `idx_declared_during_inflight_build`.
@@ -8608,7 +8660,8 @@ fn said_lines(log: &std::path::Path, needle: &str) -> Result<Vec<String>> {
 /// How many tables the engine has swapped under `view`'s name so far — its own statement of the
 /// fact (`info!(view, targets, "live")`, `src/engine/build.rs` at the end of `finish_next`, which
 /// the rename precedes). A rebuild test waits on THIS, not on a counter or a clock:
-/// `Metrics::full_rebuilds` counts a build when it **starts** (`src/engine/build.rs:209`), so it is
+/// `Metrics::full_rebuilds` counts a build when it **starts** (`Engine::start_next`,
+/// src/engine/build.rs), so it is
 /// true while the OLD table is still the one being served, and
 /// `information_schema.TABLES.CREATE_TIME` resolves only to a second, so a swap that lands in the
 /// same second as the table it replaced reads as "no rebuild happened" (a rebuild of this fixture
@@ -8682,16 +8735,22 @@ fn im_case(tag: &'static str, decls: &'static [&'static str]) -> &'static Case {
 /// The index model, kind 3: an index the operator made by hand survives everything the engine does
 /// — the live recheck, a start, and a rebuild that swaps in a new table — and is never mentioned in
 /// the log. `edge · MYF`
-/// **No second PostgreSQL leg here (pg-parity row 2, 2026-12-13): this script is already run on that
-/// target, by the two cases that own its halves.** The survival of an operator's index across the live
-/// pass and across a rebuild — with the catalog's own name for the declaration dropped by hand, since a
+/// **No second PostgreSQL leg here (pg-parity row 2, 2026-12-13): this script is already run on
+/// that
+/// target, by the two cases that own its halves.** The survival of an operator's index across the
+/// live
+/// pass and across a rebuild — with the catalog's own name for the declaration dropped by hand,
+/// since a
 /// PG name depends on the other views of the schema — is
-/// `idx_hand_made_survives_recheck_start_and_rebuild_pg_target`, which waits on the swap by the live
-/// relation's OID and then reads the carried index back. The survival across **a start** — the half this
+/// `idx_hand_made_survives_recheck_start_and_rebuild_pg_target`, which waits on the swap by the
+/// live
+/// relation's OID and then reads the carried index back. The survival across **a start** — the
+/// half this
 /// case adds over that one — is now the (c) PG of
 /// `idx_dropped_declared_index_returns_during_the_recheck_and_at_a_start`, which holds a hand-made
 /// `hm_n` on the target through the live pass, the hand drop of the declared index, and a restarted
-/// engine, and asserts the log never names it. Writing a third copy of the same script here would add
+/// engine, and asserts the log never names it. Writing a third copy of the same script here would
+/// add
 /// lines to the `PG-LEG` count and nothing to what is proven.
 /// (a) H1's script; then by hand on the view table `CREATE INDEX hm_n ON item_totals (n)`, and (to
 /// pin that the pass really ran and completed) `DROP INDEX i_total` by hand too; (b) corpus `B`;
@@ -8756,7 +8815,7 @@ fn idx_hand_made_survives_recheck_start_and_rebuild() {
             //
             // What is waited for is the SWAP, not a build: the witness is the line the engine writes
             // after it renamed the new table under the view's name ([`myf_swaps`]).
-            // `Metrics::full_rebuilds` counts a build when it STARTS (src/engine/build.rs:209) and
+            // `Metrics::full_rebuilds` counts a build when it STARTS (`Engine::start_next`, src/engine/build.rs) and
             // would let this loop break on a rebuild whose old table is still the one being served
             // (measured: the rows were then read from the table before the carried indexes and the new
             // columns were on it), and `CREATE_TIME` resolves to a second, so a swap that lands in the
@@ -8884,7 +8943,7 @@ fn idx_hand_made_survives_recheck_start_and_rebuild_pg_target() {
                 // The wait is on the swap itself (`pg_table_oid`: the rename at
                 // src/target/postgres.rs:400-404 gives the live name a new relation), not on
                 // `Metrics::full_rebuilds`, which counts a build when it STARTS
-                // (src/engine/build.rs:209) and so moves while the old table is still served.
+                // (`Engine::start_next`, src/engine/build.rs) and so moves while the old table is still served.
                 let swapped = pg_table_oid(&client, &schema, IM_VIEW).await?;
                 exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
                 exec(&mut sc, "INSERT INTO items VALUES (9, 4, 3.25)").await?;
@@ -9480,7 +9539,8 @@ fn idx_a_refused_taken_name_never_drops_another_tables_index_pg_target() {
 
 /// The other half of kind 3's contract: what the ENGINE owns comes back on its own. An index the
 /// operator drops by hand is not a failure, not an error and not a state — it is the pass's job, on
-/// the period, while the engine runs; and a start is the same routine, not a second one. `edge · MYF · PG`
+/// the period, while the engine runs; and a start is the same routine, not a second one. `edge ·
+/// MYF · PG`
 /// (a) H1's script; by hand `CREATE INDEX hm_n ON item_totals (n)` (the witness that nothing else
 /// moved) and `DROP INDEX i_total ON item_totals`; (b) corpus `B`; (c) the declared index returns
 /// while the engine runs, with no definition change and no restart, and again after a start; the
@@ -9681,8 +9741,10 @@ fn idx_dropped_declared_index_returns_during_the_recheck_and_at_a_start() {
 
 /// Kind 2 is the engine's own kind: what it built from a declaration is its business, and a
 /// definition that stops declaring it owes its table the DROP — live, and again after a start. The
-/// line between what it drops and what it leaves is its OWN record (`_lazyview_state.built_indexes`),
-/// never a shape: an index over the same columns under another name is kind 3 and stays. `edge · MYF · PG`
+/// line between what it drops and what it leaves is its OWN record
+/// (`_lazyview_state.built_indexes`),
+/// never a shape: an index over the same columns under another name is kind 3 and stays. `edge ·
+/// MYF · PG`
 /// (a) H1's script; by hand `CREATE INDEX hm_total ON item_totals (total)` — the same column the
 /// declaration covers, a different name; then the definition's index line is removed; (b) corpus
 /// `B`; (c) `i_total` disappears and `hm_total` does not, in the live pass and again after a start,
@@ -10029,7 +10091,7 @@ fn idx_a_view_that_declares_nothing_is_silent_and_keeps_everything() {
             );
             // (c) and the operator's index rides a rebuild, still unsaid. The wait is the swap the
             // engine itself announced ([`myf_swaps`]), not `full_rebuilds` and not `CREATE_TIME`:
-            // that counter moves when a build starts (src/engine/build.rs:209), so a loop gated on it
+            // that counter moves when a build starts (`Engine::start_next`, src/engine/build.rs), so a loop gated on it
             // breaks on a rebuild whose old table — which already carried `hm_n` — is still served,
             // and the carry would never be judged; and `CREATE_TIME` resolves to a second, which a
             // ~0.3 s rebuild can land inside. The time the live table was made is reported on a
@@ -10148,7 +10210,7 @@ fn idx_a_view_that_declares_nothing_is_silent_and_keeps_everything() {
                     // source column the view reads changing type, which leaves the definition alone; the
                     // wait is the swap itself (the live name coming to point at a new relation,
                     // `pg_table_oid`) and the index on it — never `full_rebuilds`, which moves when a
-                    // build STARTS (src/engine/build.rs:209) while the old table is still served.
+                    // build STARTS (`Engine::start_next`, src/engine/build.rs) while the old table is still served.
                     let swapped = pg_table_oid(&client, &schema, IM_VIEW).await?;
                     exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
                     let deadline = std::time::Instant::now() + t_ready();
@@ -10220,7 +10282,7 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
             // `ready` alone is not the witness — it was ready before the edit too — so the loop
             // waits for the swap the engine announced after it renamed the new table under the live
             // name ([`myf_swaps`]) and for what has to be on it. `Metrics::full_rebuilds` cannot be
-            // the witness: it counts a build when it STARTS (src/engine/build.rs:209), so it moves
+            // the witness: it counts a build when it STARTS (`Engine::start_next`, src/engine/build.rs), so it moves
             // before anything is swapped; and `CREATE_TIME` of the live name resolves to a second.
             settle(
                 &mut eng,
@@ -10414,7 +10476,8 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
 /// `(total)` — its name kept, its key narrowed, nothing said. `fold_hand_made` refuses a mixed index
 /// as it refuses a pure expression one (which is also what PostgreSQL's `indkey` read already did, so
 /// the families agree), and the rebuild's whole report is then one ERROR line.
-/// `edge · MYF (mysql, percona) · PG · MariaDB: n/a, no functional key parts (its server answers 1064)`
+/// `edge · MYF (mysql, percona) · PG · MariaDB: n/a, no functional key parts (its server answers
+/// 1064)`
 /// (a) H1's script, then by hand `CREATE INDEX hm_mix ON item_totals ((n * 2), total)`; (b) corpus
 /// `B`; (c) a rebuild — a source column's type changes, so the definition and the operator's index
 /// are untouched — swaps in a table that carries `i_total` and NOT `hm_mix`, under any key.
@@ -10447,7 +10510,7 @@ fn idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower() {
             }
             // The witness is the swap the engine announced after it renamed the new table under the
             // live name ([`myf_swaps`]), never `Metrics::full_rebuilds`, which moves when a build
-            // STARTS (src/engine/build.rs:209) while the old table is still the one being served.
+            // STARTS (`Engine::start_next`, src/engine/build.rs) while the old table is still the one being served.
             let swapped = myf_swaps(&eng.log_path, IM_VIEW)?;
             let created = myf_create_time(&mut sc, IM_VIEW).await?;
             exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
@@ -10524,7 +10587,7 @@ fn idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower() {
                     // (b) a rebuild that touches neither the definition nor the operator's index.
                     exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
                     // (c) the swap goes on and brings the declared index; the witness is the live name
-                    // pointing at a new relation, never `full_rebuilds` (src/engine/build.rs:209).
+                    // pointing at a new relation, never `full_rebuilds` (`Engine::start_next`, src/engine/build.rs).
                     let deadline = std::time::Instant::now() + t_ready();
                     let got = loop {
                         eng.check_alive()?;
@@ -10728,7 +10791,7 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             eng.stop().await?;
             // (c) the same cadence on a PostgreSQL target, where the line is written by neither the
             // parser nor twice: the reconciler asks the target, the target answers 42703 for a column the
-            // view never projected, and the engine's ONE line — `src/engine/indexes.rs:807`, shared by the
+            // view never projected, and the engine's ONE line — `Engine::load_idx_records` (src/engine/indexes.rs), shared by the
             // two families — is what carries it. The cadence IS the case, and the family must not change
             // it: once when the declaration appears, once again at every start, never on the periodic
             // pass. So every count here is taken after a pass witnessed as having run (the target's own
