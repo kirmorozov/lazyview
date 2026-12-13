@@ -6,7 +6,7 @@ use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::catalog::TableRef;
 use crate::config::MissingBinlog;
-use crate::datum::{Datum, Key, RowImage};
+use crate::datum::{Datum, Key};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
@@ -1879,10 +1879,20 @@ impl Engine {
                     None
                 };
                 if let Some(route) = &route {
-                    self.feed_rows(route, &rows, image.as_ref(), &since);
+                    self.feed_rows(
+                        route,
+                        rows.iter().map(|(b, a)| (b.as_ref(), a.as_ref())),
+                        image.as_ref(),
+                        &since,
+                    );
                 }
                 if let Some(s) = &src {
-                    self.feed_core(s, &rows, None, route.is_none());
+                    self.feed_core(
+                        s,
+                        rows.iter().map(|(b, a)| (b.as_ref(), a.as_ref())),
+                        None,
+                        route.is_none(),
+                    );
                 }
                 if self.xa_current.is_some() {
                     // The bound that was missing (the review's table: "XA rows on tables that
@@ -2080,35 +2090,7 @@ impl Engine {
                 self.after_boundary();
             }
             Item::Heartbeat => {
-                // The server sends heartbeats only while it has nothing else to send. Between
-                // transactions, one moves the boundary to the reader's position: on an idle
-                // source the applied and saved position would stay in the previous file after a
-                // binlog rotation (also a server restart). Pending changes still hold the saved
-                // position back (`pending_floor`). Heartbeats are never queued (`Drained::push`),
-                // so the reader has read nothing past this one.
-                let p = reader.position();
-                if !self.in_txn
-                    && self.xa_current.is_none()
-                    && Cursor::from_position(self.flavor, p) > self.boundary
-                {
-                    self.boundary = Cursor::from_position(self.flavor, p);
-                    self.dedup.boundary(p.clone(), Instant::now());
-                    self.persist_needed = true;
-                    self.after_boundary();
-                }
-                // Freshness (#522): the head is proven by position, after the move above. The
-                // server sent this heartbeat after every event it sent before it, and the engine
-                // handles it only once each of those was handed over (see `SourceClock::at_head`),
-                // so outside a transaction a boundary at the reader's position means the views
-                // were handed everything the source had. Asked before the move, a rotation (or any
-                // other event outside a transaction that leaves the boundary behind the reader)
-                // failed the proof for a heartbeat period, and the figure read the age of this
-                // heartbeat instead of 0: 1 s whenever a second boundary fell in between. Either
-                // way this is the last moment the server was known empty: a view with nothing read
-                // yet ages from here, not from the epoch. Cost: one position compare and one clock
-                // read per heartbeat, as before; nothing per event.
-                self.clock.at_head = !self.in_txn && self.boundary.to_position() == *p;
-                self.clock.head_ts = self.clock.now();
+                self.on_heartbeat(reader);
             }
             Item::Incident { pos } => {
                 warn!(at = %pos, "INCIDENT event in the binlog: the source reports possibly lost changes");
@@ -2116,6 +2098,42 @@ impl Engine {
             Item::Other => {}
         }
         Ok(())
+    }
+
+    /// What an idle-source heartbeat does to the engine, in either family.
+    ///
+    /// The server sends heartbeats only while it has nothing else to send. Between transactions,
+    /// one moves the boundary to the reader's position: on an idle source the applied and saved
+    /// position would stay in the previous file after a binlog rotation (also a server restart).
+    /// Pending changes still hold the saved position back (`pending_floor`). Heartbeats are never
+    /// queued (`Drained::push`), so the reader has read nothing past this one — and that is true
+    /// of this family's beats too, which is why [PR S2j] hands them here rather than refusing them:
+    /// the answer to a liveness signal cannot be an error, and the position this one proves is the
+    /// reader's own, whichever stream it came from.
+    ///
+    /// Freshness (#522): the head is proven by position, after the move above. The server sent
+    /// this heartbeat after every event it sent before it, and the engine handles it only once each
+    /// of those was handed over (see `SourceClock::at_head`), so outside a transaction a boundary
+    /// at the reader's position means the views were handed everything the source had. Asked before
+    /// the move, a rotation (or any other event outside a transaction that leaves the boundary
+    /// behind the reader) failed the proof for a heartbeat period, and the figure read the age of
+    /// this heartbeat instead of 0: 1 s whenever a second boundary fell in between. Either way this
+    /// is the last moment the server was known empty: a view with nothing read yet ages from here,
+    /// not from the epoch. Cost: one position compare and one clock read per heartbeat, as before;
+    /// nothing per event.
+    pub(super) fn on_heartbeat(&mut self, reader: &Reader) {
+        let p = reader.position();
+        if !self.in_txn
+            && self.xa_current.is_none()
+            && Cursor::from_position(self.flavor, p) > self.boundary
+        {
+            self.boundary = Cursor::from_position(self.flavor, p);
+            self.dedup.boundary(p.clone(), Instant::now());
+            self.persist_needed = true;
+            self.after_boundary();
+        }
+        self.clock.at_head = !self.in_txn && self.boundary.to_position() == *p;
+        self.clock.head_ts = self.clock.now();
     }
 
     /// Review C-03: with `binlog_format=ROW` a QUERY event carries DDL and administrative
@@ -2570,10 +2588,10 @@ impl Engine {
 
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
-    pub(super) fn feed_rows(
+    pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
-        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+        rows: impl IntoIterator<Item = (Option<R>, Option<R>)>,
         image: Option<&ImageMap>,
         since: &Position,
     ) {
@@ -2591,15 +2609,16 @@ impl Engine {
             })
             .collect();
         for (before, after) in rows {
+            // One wrap per side, at the top of the loop: from here the feeds see the row as the
+            // core's image, whichever family it came from (`crate::accumulate::FeedRow`).
+            let (before, after) = (before.map(|r| r.image()), after.map(|r| r.image()));
             seen += 1;
             for (ri, r) in route.iter().enumerate() {
                 let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
                     continue;
                 };
                 let fed = match r.kind {
-                    RouteKind::Alias(a) => {
-                        feed_with_image(plan, a, dirty, before.as_ref(), after.as_ref(), image)
-                    }
+                    RouteKind::Alias(a) => feed_with_image(plan, a, dirty, before, after, image),
                     RouteKind::Cascade(c) => {
                         if let Some(gap_until) = dirty.cache.gap_until.clone() {
                             let gap = since < &gap_until;
@@ -2609,14 +2628,7 @@ impl Engine {
                             }
                         }
                         if !blind[ri] {
-                            feed_cascade_with_image(
-                                plan,
-                                c,
-                                dirty,
-                                before.as_ref(),
-                                after.as_ref(),
-                                image,
-                            )
+                            feed_cascade_with_image(plan, c, dirty, before, after, image)
                         } else {
                             dirty.rebuild = true;
                             ver_since.get_or_insert_with(|| since.clone());
@@ -2625,14 +2637,7 @@ impl Engine {
                     }
                     RouteKind::MapChild(c) => {
                         if !blind[ri] {
-                            feed_map_with_image(
-                                plan,
-                                c,
-                                dirty,
-                                before.as_ref(),
-                                after.as_ref(),
-                                image,
-                            )
+                            feed_map_with_image(plan, c, dirty, before, after, image)
                         } else {
                             dirty.rebuild = true;
                             ver_since.get_or_insert_with(|| since.clone());
@@ -2968,32 +2973,26 @@ impl Engine {
     /// `RouteT` fan-out of live Dedup-route versions (same per-row work, no image kept). `origin`: the replay
     /// position of rows kept until now (an XA transaction's, at its XA COMMIT); `count`: no `RouteT` counted
     /// them in `rows_seen`.
-    pub(super) fn feed_core(
+    pub(super) fn feed_core<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         s: &crate::dedup::Source,
-        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+        rows: impl IntoIterator<Item = (Option<R>, Option<R>)>,
         origin: Option<&Position>,
         count: bool,
     ) {
+        let mut n = 0usize;
         for (b, a) in rows {
+            let (b, a) = (b.map(|r| r.image()), a.map(|r| r.image()));
             match origin {
-                Some(o) => self.dedup.core.row_at(
-                    o,
-                    s,
-                    b.as_ref().map(RowImage::Binlog),
-                    a.as_ref().map(RowImage::Binlog),
-                ),
-                None => self.dedup.core.row(
-                    s,
-                    b.as_ref().map(RowImage::Binlog),
-                    a.as_ref().map(RowImage::Binlog),
-                ),
+                Some(o) => self.dedup.core.row_at(o, s, b, a),
+                None => self.dedup.core.row(s, b, a),
             }
+            n += 1;
         }
         if count {
-            Metrics::add(&self.metrics.rows_seen, rows.len() as u64);
+            Metrics::add(&self.metrics.rows_seen, n as u64);
         }
-        self.dedup.note_rows(rows.len());
+        self.dedup.note_rows(n);
         self.first_dirty.get_or_insert_with(Instant::now);
         self.core_events();
     }

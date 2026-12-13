@@ -1293,6 +1293,41 @@ impl Reader {
         }
     }
 
+    /// The two images of one [`PgItem::Row`], decoded against the relation's cached description:
+    /// the arm's [`crate::pgsrc::stream::PgReader::decoded_row`], which is this family's counterpart
+    /// of [`Self::decoded_rows`] — one record at a time, because a pgoutput record is one row where a
+    /// binlog rows event is a batch of them.
+    ///
+    /// This is the only place the engine's stream loop turns a row item into the images the feeds
+    /// read (PR S2j), and the reason it is a `Reader` method rather than a call on the arm: the
+    /// loop holds a `Reader` and an item and never the arm's type, exactly as it does for
+    /// [`Self::decoded_rows`] and [`Self::relation`]. A record the cache cannot read comes back as
+    /// [`crate::pgsrc::stream::DecodedRow::Fenced`] with the reason — not an error, not a skip — so
+    /// a caller cannot apply the half of a row it happens to look at.
+    ///
+    /// The binlog arm refuses: its rows are `mysql_async`'s event bytes behind a table id, and
+    /// asking this of it would answer with the wrong family's cells.
+    ///
+    /// `unused_variables` is allowed with `service` off for the same reason [`Self::relation`]'s is;
+    /// the whole method is gated, because unlike [`Self::relation`] its signature names the arm's
+    /// own types (`PgItem`, `DecodedRow`), and those are host code under `service` — which is also
+    /// the only build with a stream loop to ask.
+    #[cfg(feature = "service")]
+    pub fn decoded_row<'a>(
+        &'a self,
+        item: &'a crate::pgsrc::stream::PgItem,
+    ) -> anyhow::Result<crate::pgsrc::stream::DecodedRow<'a>> {
+        match self {
+            Self::Mysql(_) => Err(anyhow::anyhow!(
+                "this is the binlog arm: its rows are the event bytes behind a table id, decoded by \
+                 `decoded_rows`. A PostgreSQL row is the pgoutput record a `SourceItem::Postgres` \
+                 row item carries; this question is the PostgreSQL arm's"
+            )),
+            #[cfg(feature = "service")]
+            Self::Postgres(r) => r.decoded_row(item),
+        }
+    }
+
     /// The event after the last one read: the position a flush persists as its resume point.
     pub fn position(&self) -> &Position {
         match self {

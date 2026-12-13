@@ -28,12 +28,13 @@ use tracing::{debug, info, warn};
 /// entry, so it does not compare such a column through its base columns: on a release measured
 /// to write base-only images, an UPDATE of a table whose read STORED column is in no slot costs
 /// the full view its refresh, as it does on main (where that image is short).
-pub(super) fn columns_changed(
-    before: &BinlogRow,
-    after: &BinlogRow,
+pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
+    before: R,
+    after: R,
     cols: &[bool],
     image: Option<&ImageMap>,
 ) -> bool {
+    let (before, after) = (before.image(), after.image());
     let width = image.map_or(cols.len(), ImageMap::len);
     before.len() != width
         || after.len() != width

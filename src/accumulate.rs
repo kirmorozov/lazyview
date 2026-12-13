@@ -603,6 +603,40 @@ pub enum Fed {
     Recorded,
 }
 
+/// One row of a change event, from either source family, as the buffered feeds see it.
+///
+/// Every feed below takes its rows as `Option<R>` for an `R: FeedRow` and asks each one for its
+/// [`RowImage`] — the two arms the core reads through ([`RowImage::Binlog`] for a MySQL-family
+/// binlog image, [`RowImage::Pg`] for a pgoutput `Tuple` decoded into catalog order). That is the
+/// whole of what a feed knows about where a row came from: no feed has a per-family arm, and the
+/// layout question (catalog order, or a compacted one with a map) is answered once per row by the
+/// route's owner, exactly as it is for the binlog family by the reader's `TABLE_MAP` handler
+/// (issue #7 / C-01). PR S2j routes a `PgItem::Row` through this same surface, so the row type
+/// appears in the engine at the one place that turns a relation's id into its image
+/// ([`crate::pgsrc::relation`]) and nowhere in the feed.
+///
+/// Cost: `Copy`, one register; `image()` is the identity for a [`RowImage`] and one enum wrap for
+/// a `&BinlogRow`, which is what the call sites already built by hand — the source plan's "one
+/// enum wrap + tag read" budget for this pair, and no allocation on either side.
+pub(crate) trait FeedRow<'a>: Copy {
+    /// The image this row is: the shape the core reads a column of it by.
+    fn image(self) -> RowImage<'a>;
+}
+
+impl<'a> FeedRow<'a> for &'a BinlogRow {
+    #[inline]
+    fn image(self) -> RowImage<'a> {
+        RowImage::Binlog(self)
+    }
+}
+
+impl<'a> FeedRow<'a> for RowImage<'a> {
+    #[inline]
+    fn image(self) -> RowImage<'a> {
+        self
+    }
+}
+
 /// The identity entry point of [`feed_with_image`] (issue #7 / C-01): the image carries
 /// every catalog column, so each value is read at its own position.
 pub fn feed(
@@ -612,7 +646,14 @@ pub fn feed(
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
 ) -> Fed {
-    feed_with_image(plan, alias, dirty, before, after, None)
+    feed_with_image(
+        plan,
+        alias,
+        dirty,
+        before.map(RowImage::Binlog),
+        after.map(RowImage::Binlog),
+        None,
+    )
 }
 
 /// The identity entry point of [`feed_cascade_with_image`] (issue #7 / C-01).
@@ -623,7 +664,14 @@ pub fn feed_cascade(
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
 ) -> Fed {
-    feed_cascade_with_image(plan, ci, dirty, before, after, None)
+    feed_cascade_with_image(
+        plan,
+        ci,
+        dirty,
+        before.map(RowImage::Binlog),
+        after.map(RowImage::Binlog),
+        None,
+    )
 }
 
 /// The identity entry point of [`feed_map_with_image`] (issue #7 / C-01).
@@ -634,7 +682,14 @@ pub fn feed_map(
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
 ) -> Fed {
-    feed_map_with_image(plan, ci, dirty, before, after, None)
+    feed_map_with_image(
+        plan,
+        ci,
+        dirty,
+        before.map(RowImage::Binlog),
+        after.map(RowImage::Binlog),
+        None,
+    )
 }
 
 /// The identity entry point of [`replay_with_image`] (issue #7 / C-01): a row re-read from
@@ -647,26 +702,45 @@ pub fn replay(
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
 ) -> Fed {
-    replay_with_image(plan, table, dirty, before, after, None)
+    replay_with_image(
+        plan,
+        table,
+        dirty,
+        before.map(RowImage::Binlog),
+        after.map(RowImage::Binlog),
+        None,
+    )
 }
 
-/// The value of catalog column `c` of a row image. `row.as_ref()` returns `None`
-/// for both "missing" and "NULL", so the two are deliberately not distinguished.
+/// The image slot that holds catalog column `c` of an image laid out by `image` (C-01, #7).
 ///
-/// C-01 (#7): a server that logs generated columns out of the image shifts every
-/// column after the first generated one — the map, built once per (table, image
-/// layout) in the binlog reader, turns the catalog ordinal into the slot that
-/// actually holds the value. One array index per value, no allocation; `None`
-/// keeps the plain positional read (an unmapped table, or the identity layout).
-fn value_at<'a>(
-    row: &'a BinlogRow,
+/// A server that logs generated columns out of the image shifts every column after the first
+/// generated one — the map, built once per (table, image layout) in the reader, turns the catalog
+/// ordinal into the slot that actually holds the value. One array index per value, no allocation;
+/// `None` keeps the plain positional read (an unmapped table, the identity layout, or a pgoutput
+/// tuple in catalog order — [`crate::pgsrc::relation`] answers which of the two a relation is,
+/// and hands out this same [`ImageMap`] for a published list that leaves columns out).
+/// `None` here means this layout leaves the column out; the caller reads that as "no value",
+/// never as its neighbour's.
+#[inline]
+fn slot_of(image: Option<&ImageMap>, c: usize) -> Option<usize> {
+    image.map_or(Some(c), |m| m.slot_of(c))
+}
+
+/// Catalog column `c` of image `r` as the [`Datum`] the feed keys and binds it by. The value at
+/// its slot, or `Datum::Null` when the layout has no slot for the column — the same answer
+/// [`RowImage::datum`] gives for a cell past the image's end, which is the shape
+/// [`Datum::from_binlog`] answers `None` for: "missing" and "NULL" stay deliberately
+/// undistinguished, for both families (PR S2j: this is the one place a fed row's value is read,
+/// and neither family's row type appears in it).
+#[inline]
+fn datum_at(
+    r: RowImage<'_>,
     image: Option<&ImageMap>,
     c: usize,
-) -> Option<&'a BinlogValue<'a>> {
-    match image {
-        None => row.as_ref(c),
-        Some(m) => m.slot_of(c).and_then(|s| row.as_ref(s)),
-    }
+    col: &crate::catalog::Column,
+) -> Datum {
+    slot_of(image, c).map_or(Datum::Null, |s| r.datum(s, col))
 }
 
 /// [`crate::dedup::consumer::changed`] over image slots (C-01, #7): with no map it *is*
@@ -681,19 +755,16 @@ fn value_at<'a>(
 /// refresh per UPDATE of the table (a full view: its refresh). Mirrored only for the mapped
 /// case, so the consumer keeps its untouched status.
 pub(crate) fn changed_mapped(
-    before: &BinlogRow,
-    after: &BinlogRow,
+    before: RowImage<'_>,
+    after: RowImage<'_>,
     mask: &[bool],
     image: Option<&ImageMap>,
     table: Option<&crate::catalog::TableInfo>,
 ) -> bool {
     let Some(m) = image else {
-        return changed(RowImage::Binlog(before), RowImage::Binlog(after), mask);
+        return changed(before, after, mask);
     };
-    let differs = |s: usize| {
-        before.as_ref(s) != after.as_ref(s)
-            || matches!(after.as_ref(s), Some(BinlogValue::JsonDiff(_)))
-    };
+    let differs = |s: usize| !before.same_at(after, s) || after.partial_at(s);
     mask.iter().enumerate().any(|(c, &on)| {
         on && match m.slot_of(c) {
             Some(s) => differs(s),
@@ -719,23 +790,21 @@ pub(crate) fn changed_mapped(
 /// that is not as wide as it passes unread, as a short image does unmapped.
 fn const_passes(
     filters: &[ConstFilter],
-    row: &BinlogRow,
+    row: RowImage<'_>,
     table: &crate::catalog::TableInfo,
     image: Option<&ImageMap>,
 ) -> bool {
     let Some(m) = image else {
-        return ConstFilter::passes(filters, RowImage::Binlog(row), table);
+        return ConstFilter::passes(filters, row, table);
     };
     filters.is_empty()
         || row.len() != m.len()
         || filters.iter().all(|f| match m.slot_of(f.col) {
             None => true,
-            Some(s) => match row.as_ref(s) {
-                None => true,
-                v => f
+            Some(s) => !row.present_at(s)
+                || f
                     .values
-                    .contains(&Datum::from_binlog(v, &table.columns[f.col])),
-            },
+                    .contains(&row.datum(s, &table.columns[f.col])),
         })
 }
 
@@ -743,7 +812,7 @@ fn const_passes(
 /// passes some alias's constant filters, compared at the slots this layout uses.
 fn map_keeps(
     m: &crate::analyze::MapPlan,
-    row: &BinlogRow,
+    row: RowImage<'_>,
     table: &crate::catalog::TableInfo,
     image: Option<&ImageMap>,
 ) -> bool {
@@ -757,20 +826,15 @@ fn map_keeps(
 /// instead of reading its neighbour's value.
 fn kept_mapped(
     c: &CascadeRoute,
-    r: &BinlogRow,
+    r: RowImage<'_>,
     image: Option<&ImageMap>,
 ) -> Option<(Key, KeptRow)> {
     let Some(im) = image else {
-        return cascade::kept(c, RowImage::Binlog(r));
+        return cascade::kept(c, r);
     };
     let m = c.map.as_ref()?;
     let t = &c.child_table;
-    // A nested fn (not a closure): the returned borrow is tied to the row, which a
-    // closure's elided lifetimes cannot express.
-    fn value<'r>(r: &'r BinlogRow, im: &ImageMap, k: usize) -> Option<&'r BinlogValue<'r>> {
-        im.slot_of(k).and_then(|s| r.as_ref(s))
-    }
-    let datum = |r: &BinlogRow, k: usize| Datum::from_binlog(value(r, im, k), &t.columns[k]);
+    let datum = |r: RowImage<'_>, k: usize| datum_at(r, Some(im), k, &t.columns[k]);
     if !map_keeps(m, r, t, Some(im)) {
         return None;
     }
@@ -784,12 +848,12 @@ fn kept_mapped(
     let values = m
         .cols
         .iter()
-        .map(|&k| match value(r, im, k) {
-            None | Some(BinlogValue::JsonDiff(_)) => {
+        .map(|&k| match slot_of(Some(im), k).filter(|&s| r.readable_at(s)) {
+            None => {
                 complete = false;
                 None
             }
-            v => Some(Datum::from_binlog(v, &t.columns[k])),
+            Some(s) => Some(r.datum(s, &t.columns[k])),
         })
         .collect();
     let key = m.key.iter().map(|&k| datum(r, k)).collect();
@@ -827,12 +891,12 @@ enum Readable {
 /// One length compare and one presence test per column read, as `carries` costs.
 fn readable(
     t: &crate::catalog::TableInfo,
-    r: &BinlogRow,
+    r: RowImage<'_>,
     image: Option<&ImageMap>,
     need: impl Iterator<Item = usize>,
 ) -> Readable {
     let Some(im) = image else {
-        return if cascade::carries(t, RowImage::Binlog(r), need) {
+        return if cascade::carries(t, r, need) {
             Readable::Yes
         } else {
             Readable::Short
@@ -845,9 +909,7 @@ fn readable(
     for k in need {
         match im.slot_of(k) {
             None => out = Readable::NoSlot,
-            Some(s) if matches!(r.as_ref(s), None | Some(BinlogValue::JsonDiff(_))) => {
-                return Readable::Short
-            }
+            Some(s) if !r.readable_at(s) => return Readable::Short,
             Some(_) => {}
         }
     }
@@ -1148,13 +1210,13 @@ fn buffer_derived(
     t: &crate::catalog::TableInfo,
     cols: &[usize],
     m: &ImageMap,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     keep_old: impl FnOnce(&Key, Option<&Key>) -> bool,
 ) -> Fed {
-    let row = |r: &BinlogRow| -> Key {
+    let row = |r: RowImage<'_>| -> Key {
         derive_cols(t, cols)
-            .map(|k| Datum::from_binlog(value_at(r, Some(m), k), &t.columns[k]))
+            .map(|k| datum_at(r, Some(m), k, &t.columns[k]))
             .collect()
     };
     let new = after.map(row);
@@ -1186,9 +1248,9 @@ fn underivable(plan: &ViewPlan, table: &str, dirty: &mut ViewDirty) -> Fed {
     Fed::Recorded
 }
 
-fn project(row: &BinlogRow, image: Option<&ImageMap>, a: &AliasPlan, cols: &[usize]) -> Key {
+fn project(row: RowImage<'_>, image: Option<&ImageMap>, a: &AliasPlan, cols: &[usize]) -> Key {
     cols.iter()
-        .map(|&c| Datum::from_binlog(value_at(row, image, c), &a.table.columns[c]))
+        .map(|&c| datum_at(row, image, c, &a.table.columns[c]))
         .collect()
 }
 
@@ -1197,8 +1259,8 @@ pub(crate) fn feed_with_image(
     plan: &ViewPlan,
     alias: usize,
     dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
     let a = &plan.aliases[alias];
@@ -1210,8 +1272,8 @@ pub(crate) fn feed_with_image(
     // A side failing the alias's constant filters is never its row (an alias pinned by constant
     // filters ignores the rows of the others): the change is an insert, a delete, or nothing to it.
     let filters = plan.filters_of(alias);
-    let before = before.filter(|r| const_passes(filters, r, &a.table, image));
-    let after = after.filter(|r| const_passes(filters, r, &a.table, image));
+    let before = before.filter(|r| const_passes(filters, *r, &a.table, image));
+    let after = after.filter(|r| const_passes(filters, *r, &a.table, image));
     if before.is_none() && after.is_none() {
         return Fed::Skipped;
     }
@@ -1240,8 +1302,7 @@ pub(crate) fn feed_with_image(
         }
         if let [c] = cols[..] {
             // One-column unit: compare the Datums, an integer never builds a `Key`.
-            let datum =
-                |row: &BinlogRow| Datum::from_binlog(value_at(row, image, c), &a.table.columns[c]);
+            let datum = |row: RowImage<'_>| datum_at(row, image, c, &a.table.columns[c]);
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
@@ -1276,8 +1337,7 @@ pub(crate) fn feed_with_image(
         }
         if let [c] = cols[..] {
             // One-column partial unit: as above, but into the partial set.
-            let datum =
-                |row: &BinlogRow| Datum::from_binlog(value_at(row, image, c), &a.table.columns[c]);
+            let datum = |row: RowImage<'_>| datum_at(row, image, c, &a.table.columns[c]);
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
@@ -1352,8 +1412,8 @@ pub(crate) fn feed_cascade_with_image(
     plan: &ViewPlan,
     ci: usize,
     dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
     let c = &plan.cascades[ci];
@@ -1375,13 +1435,10 @@ pub(crate) fn feed_cascade_with_image(
     // full image is as wide as its layout (the catalog's width unmapped, the map's under #7).
     if let Some((pc, values)) = &c.reach {
         let width = image.map_or(c.parent.columns.len(), ImageMap::len);
-        let reaches = |r: &BinlogRow| {
+        let reaches = |r: RowImage<'_>| {
             r.len() != width
-                || value_at(r, image, *pc).is_none()
-                || values.contains(&Datum::from_binlog(
-                    value_at(r, image, *pc),
-                    &c.parent.columns[*pc],
-                ))
+                || slot_of(image, *pc).is_none_or(|s| !r.present_at(s))
+                || values.contains(&datum_at(r, image, *pc, &c.parent.columns[*pc]))
         };
         let moved = after.filter(|_| action == FkAction::Cascade);
         if !reaches(b) && !moved.is_some_and(reaches) {
@@ -1428,10 +1485,10 @@ pub(crate) fn feed_cascade_with_image(
         }
         return Fed::Recorded;
     }
-    let unit = |row: &BinlogRow| -> Key {
+    let unit = |row: RowImage<'_>| -> Key {
         pcols
             .iter()
-            .map(|&p| Datum::from_binlog(value_at(row, image, p), &c.parent.columns[p]))
+            .map(|&p| datum_at(row, image, p, &c.parent.columns[p]))
             .collect()
     };
     dirty.mark(unit(b));
@@ -1451,11 +1508,14 @@ pub(crate) fn feed_cascade_with_image(
 fn key_moved(
     t: &crate::catalog::TableInfo,
     cols: &[usize],
-    b: &BinlogRow,
-    a: &BinlogRow,
+    b: RowImage<'_>,
+    a: RowImage<'_>,
     image: Option<&ImageMap>,
 ) -> bool {
-    let moved = |k: usize| value_at(b, image, k) != value_at(a, image, k);
+    let moved = |k: usize| match slot_of(image, k) {
+        Some(s) => !b.same_at(a, s),
+        None => false,
+    };
     cols.iter().any(|&p| match image {
         Some(m) if m.slot_of(p).is_none() => {
             !derivable(t, p, m)
@@ -1482,8 +1542,8 @@ fn feed_derived_cascade(
     c: &CascadeRoute,
     action: FkAction,
     dirty: &mut ViewDirty,
-    b: &BinlogRow,
-    after: Option<&BinlogRow>,
+    b: RowImage<'_>,
+    after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
     // The parent columns the route reads: the key, the pinned ones, and the ones the partial
@@ -1501,7 +1561,7 @@ fn feed_derived_cascade(
                     .flat_map(|(_, ps)| ps.iter().copied()),
             )
     };
-    let read = |r: &BinlogRow| readable(&c.parent, r, image, need());
+    let read = |r: RowImage<'_>| readable(&c.parent, r, image, need());
     // The children's FK after the change: the new key (CASCADE update) or NULL (SET NULL).
     let new_key = after.filter(|_| action == FkAction::Cascade);
     let worst = read(b).max(new_key.map_or(Readable::Yes, read));
@@ -1529,11 +1589,10 @@ fn feed_derived_cascade(
             return underivable(plan, &c.parent.name, dirty);
         }
     }
-    let datum =
-        |r: &BinlogRow, p: usize| Datum::from_binlog(value_at(r, image, p), &c.parent.columns[p]);
+    let datum = |r: RowImage<'_>, p: usize| datum_at(r, image, p, &c.parent.columns[p]);
     let mut fed = Fed::Skipped;
     for pin in &c.pinned {
-        let key = |r: &BinlogRow| {
+        let key = |r: RowImage<'_>| {
             let v = datum(r, pin.parent_col);
             pin.values
                 .iter()
@@ -1562,7 +1621,7 @@ fn feed_derived_cascade(
         dirty.partial.resize_with(max, UnitSet::default);
     }
     for (set, pcols) in &c.partial_from_parent {
-        let key = |r: &BinlogRow| -> Key { pcols.iter().map(|&p| datum(r, p)).collect() };
+        let key = |r: RowImage<'_>| -> Key { pcols.iter().map(|&p| datum(r, p)).collect() };
         let new = match new_key {
             Some(a) => Some(key(a)),
             None if action == FkAction::SetNull => {
@@ -1588,13 +1647,13 @@ fn feed_mapped_cascade(
     ci: usize,
     action: FkAction,
     dirty: &mut ViewDirty,
-    b: &BinlogRow,
-    after: Option<&BinlogRow>,
+    b: RowImage<'_>,
+    after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
     // ([`readable`]): a compacted parent image whose key has a slot is read, not charged.
-    let read = |r: &BinlogRow| readable(&c.parent, r, image, c.parent_cols.iter().copied());
+    let read = |r: RowImage<'_>| readable(&c.parent, r, image, c.parent_cols.iter().copied());
     let worst = read(b).max(after.map_or(Readable::Yes, read));
     if worst != Readable::Yes {
         // The change is not recorded, so the rows the map keeps under the parent's old key are
@@ -1615,10 +1674,10 @@ fn feed_mapped_cascade(
         // without #321's count.
         return underivable(plan, &c.parent.name, dirty);
     }
-    let key = |r: &BinlogRow| -> Key {
+    let key = |r: RowImage<'_>| -> Key {
         c.parent_cols
             .iter()
-            .map(|&p| Datum::from_binlog(value_at(r, image, p), &c.parent.columns[p]))
+            .map(|&p| datum_at(r, image, p, &c.parent.columns[p]))
             .collect()
     };
     let new = match (after, action) {
@@ -2382,8 +2441,14 @@ fn expand(
         let after = new.map(|fk| kept_image(c, row, Some(fk)));
         // The kept rows are re-laid out at catalog positions by `kept_image`,
         // so they replay unmapped (identity) whatever layout the live images use.
-        if replay_with_image(plan, &c.child, dirty, Some(&before), after.as_ref(), None)
-            == Fed::Recorded
+        if replay_with_image(
+            plan,
+            &c.child,
+            dirty,
+            Some(RowImage::Binlog(&before)),
+            after.as_ref().map(RowImage::Binlog),
+            None,
+        ) == Fed::Recorded
         {
             fed = Fed::Recorded;
         }
@@ -2405,8 +2470,8 @@ pub(crate) fn feed_map_with_image(
     plan: &ViewPlan,
     ci: usize,
     dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
     let c = &plan.cascades[ci];
@@ -2422,7 +2487,7 @@ pub(crate) fn feed_map_with_image(
     // row filed with a value it does not have: with no charge and no distrust, a map whose
     // parent changes the server logs itself (no `expand` ever reads `complete`) would vouch
     // for it for good.
-    let short = |r: &BinlogRow| {
+    let short = |r: RowImage<'_>| {
         let need = m
             .key
             .iter()
@@ -2478,9 +2543,9 @@ pub(crate) fn feed_map_with_image(
         // that carries the whole catalog, and never skip on a partial one.
         let invisible = image.is_some_and(|im| im.len() != c.child_table.columns.len());
         if !invisible
-            && !m.cols.iter().any(|&k| {
-                value_at(b, image, k) != value_at(a, image, k)
-                    || matches!(value_at(a, image, k), Some(BinlogValue::JsonDiff(_)))
+            && !m.cols.iter().any(|&k| match slot_of(image, k) {
+                Some(s) => !b.same_at(a, s) || a.partial_at(s),
+                None => false,
             })
         {
             return Fed::Skipped;
@@ -2516,8 +2581,8 @@ pub(crate) fn replay_with_image(
     plan: &ViewPlan,
     table: &(String, String),
     dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
+    before: Option<RowImage<'_>>,
+    after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
     let is = |schema: &str, name: &str| (schema, name) == (table.0.as_str(), table.1.as_str());
@@ -6421,10 +6486,14 @@ mod tests {
         image: Option<&ImageMap>,
         c: usize,
     ) -> Option<mysql_async::Value> {
-        value_at(row, image, c).and_then(|v| match v {
-            BinlogValue::Value(v) => Some(v.clone()),
-            _ => None,
-        })
+        // The same read the feeds make ([`slot_of`], the one place a layout is consulted): the
+        // value of the slot this layout holds column `c` in, or nothing when it has no slot.
+        slot_of(image, c)
+            .and_then(|s| row.as_ref(s))
+            .and_then(|v| match v {
+                BinlogValue::Value(v) => Some(v.clone()),
+                _ => None,
+            })
     }
 
     /// C-01 (#7), the acceptance case: a real column after a VIRTUAL one reads its own
