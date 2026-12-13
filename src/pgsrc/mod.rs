@@ -8,6 +8,14 @@
 //! the copy-set files may never make, so no embedder copies it. It lives here rather than under
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
+/// The first build of a PostgreSQL source (PR S3b): the slot created `SNAPSHOT 'export'`, the
+/// plain `REPEATABLE READ` transaction that reads by that exported snapshot, and the read itself
+/// — the plan rendered once and fetched in chunks over a server-side cursor, its cells decoded
+/// by the target's own codec. Public, not `pub(crate)`: the gated integration test
+/// (`tests/pgsrc_build.rs`) drives the whole flow as a caller would, against the live servers of
+/// the CI source grid, which is the only place the snapshot-before-the-position promise can be
+/// kept to.
+pub mod build;
 pub(crate) mod catalog;
 /// The catalog re-check per flush (PR S3d): the one `pg_catalog.pg_attribute` query that notices a
 /// DDL the stream never carried, what its answer means per table, and what the caller has to drop

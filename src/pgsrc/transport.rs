@@ -542,7 +542,7 @@ fn server_version_num(rows: &[QueryRow]) -> Result<u32> {
 /// [`crate::tls`] and named in the returned [`TlsSetup`]. The crate's own `TlsConfig` is never set
 /// (`the_dsn_fills_the_crate_config` keeps asserting that), because this transport does not use the
 /// crate's TLS code at all.
-fn replication_config(
+pub(crate) fn replication_config(
     dsn: &str,
     slot: &str,
     publication: &str,

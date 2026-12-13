@@ -4821,6 +4821,49 @@ jobs:
           build_read pg17 35433
           build_read pg18 35434
           build_read pg19 35437
+      # (9b) The first build on an exported snapshot (tests/pgsrc_build.rs, PR S3b, #57): the same
+      # three pins, the same require-by-name gate. Where (9) proves the read's SQL, this proves the
+      # whole moment the first build stands on: a slot created SNAPSHOT 'export' on the crate's own
+      # walsender session (the command is a walsender command — an ordinary session answers it 42601),
+      # its snapshot read by plain sessions while the export session sits idle (the protocol retires
+      # the snapshot at that session's next command), the write committed behind the snapshot invisible
+      # to both reads and then delivered by the stream that starts at the slot with its commit at or
+      # above the slot's point, the resume cursor equal to the slot's position and refused below it,
+      # the slot failover-ready and persistent the moment the export answered (read on a session that
+      # never touched the exporter), every identifier shape the requote must carry — quote, backtick,
+      # space, reserved word, mixed case, non-ASCII — with the result labels equal to the layout's
+      # names exactly (the folded-alias trap), the unaliased expression item labelled by the layout and
+      # computed by the plan, every nullable column arriving as NULL through try_get and the target's
+      # own cell_value, and the read's session answering SHOW with exactly the four forms the codec
+      # decodes.
+      - name: first build on an exported snapshot (pg17 + pg18 + pg19, blocking)
+        run: |
+          set -euo pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          first_build() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/first-build-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_build -- --color never --exact \
+                pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_covers_the_rest \
+                pgsrc_build_resume_cursor_equals_the_slot_position \
+                pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds \
+                pgsrc_build_unaliased_expression_item_takes_the_layout_name \
+                pgsrc_build_nullable_columns_arrive_as_nulls \
+                pgsrc_build_read_runs_the_session_forms_the_codec_decodes 2>&1 | tee "$log"
+            for t in pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_covers_the_rest \
+                     pgsrc_build_resume_cursor_equals_the_slot_position \
+                     pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds \
+                     pgsrc_build_unaliased_expression_item_takes_the_layout_name \
+                     pgsrc_build_nullable_columns_arrive_as_nulls \
+                     pgsrc_build_read_runs_the_session_forms_the_codec_decodes; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          first_build pg17 35433
+          first_build pg18 35434
+          first_build pg19 35437
       # (10) The H2 failover readiness verdict (tests/pgsrc_ha.rs), same three pins and same
       # require-by-name gate. The slot leg above proves a lazyview-made slot carries the flag; this
       # one proves the VERDICT — what lazyview tells an operator about a slot it does not own. On a

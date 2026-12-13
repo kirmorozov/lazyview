@@ -248,6 +248,23 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # of the job makes every one of them a failure rather than a skip. (No apostrophe: this block sits
 # inside a single-quoted assignment.)
 tests/pgsrc_source_select.rs             base lts pgsrc
+# the first build on an exported snapshot (PR S3b, #57): its six legs drive the whole moment the
+# first build stands on -- a slot created SNAPSHOT export on the crate own walsender session (the
+# command is a walsender command), its snapshot read by plain sessions while the export session
+# sits idle (the protocol retires the snapshot at that next command), the write committed behind
+# it invisible to the read and then delivered by the stream that starts at the slot, the resume
+# cursor equal to the slot position, the slot failover ready and persistent on a session that
+# never touched the exporter, every identifier shape the requote must carry run through the live
+# server with the result labels equal to the layout names, the unaliased expression item named by
+# the layout, every nullable column arriving as NULL through the target own codec, and the read
+# session carrying exactly the text forms cell_value decodes. All six need a PostgreSQL SOURCE, so
+# all six are legs of pgsrc alone -- the step "first build on an exported snapshot" of
+# integration-pgsrc runs them by name, per major, with the same require-by-name gate. A group cell
+# has no source, so there each would only print a SKIP for the guard of #285 to turn red; as legs
+# of pgsrc alone they land in the --skip list of the cells instead. Rule 2 fails when a leg runs
+# where this rule does not route, and rule 7 pins both sides from the map. (No apostrophe: this
+# block sits inside a single-quoted assignment.)
+tests/pgsrc_build.rs                     base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
 # the S2g item stream (#57) and the publication gate of #668-s follow-up: three tests, each needing a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
@@ -598,6 +615,14 @@ src/lib.rs                               base lts
 # majors the source floor keeps -- they are legs of pgsrc alone (the step "build read of a PostgreSQL
 # source" of integration-pgsrc runs them by this filter), so the cells skip them: a cell has no
 # PostgreSQL source to run a plan read against and each would only print a SKIP.
+# pgsrc_build (S3b, #57): the six legs of the exported-snapshot first build (tests/pgsrc_build.rs)
+# each drive the slot, the snapshot, the read and the stream against a PostgreSQL SOURCE, on the same
+# three majors — the slot is created SNAPSHOT 'export' on the crate's own walsender session, read by
+# plain sessions while that session sits idle (the protocol retires the snapshot at its next command),
+# and the stream from the slot then delivers exactly what the read did not see. They are legs of pgsrc
+# alone (the step "first build on an exported snapshot" of integration-pgsrc runs them by name, per
+# major, with REQUIRE_PG=1 and STRICT=pgsrc_): a group cell has no source to create a slot on, so
+# each would only print a SKIP and the #285 guard would turn the cells red.
 # The target floor (owner ruling 2026-12-06, "we dont need to support <17 target") adds one lib leg
 # of its own: `target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17` names
 # the number MIN_TARGET_MAJOR refuses, the way the two `pgsrc::transport::tests::` legs above name
@@ -671,6 +696,12 @@ pgsrc_cursor        pgsrc_cursor_orders_as_the_server_orders          pgsrc
 pgsrc_cursor        pgsrc_cursor_carried_identity_round_trips_the_servers_own_words  pgsrc
 lib                 source::postgres::cursor::tests::                     base pgsrc
 pgsrc_source_select   pgsrc_source_select_                              pgsrc
+pgsrc_build           pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_covers_the_rest  pgsrc
+pgsrc_build           pgsrc_build_resume_cursor_equals_the_slot_position  pgsrc
+pgsrc_build           pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds  pgsrc
+pgsrc_build           pgsrc_build_unaliased_expression_item_takes_the_layout_name  pgsrc
+pgsrc_build           pgsrc_build_nullable_columns_arrive_as_nulls      pgsrc
+pgsrc_build           pgsrc_build_read_runs_the_session_forms_the_codec_decodes  pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
