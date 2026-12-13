@@ -25,6 +25,7 @@ use lazyview::catalog::Catalog;
 use lazyview::datum::{Datum, Key};
 use lazyview::mv;
 use lazyview::target::Kind;
+use mysql_async::prelude::Queryable;
 
 /// Parent and child: the parent is the view's unit, and a chunk of units is what a refresh reads.
 const DDL: &[&str] = &[
@@ -541,24 +542,19 @@ fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
-/// The text collations of `wanted` the server has, in that order.
+/// The text collations of `wanted` the server has, in that order. Asked by use, not from
+/// `information_schema.COLLATIONS`, whose `COLLATION_NAME` on MariaDB ≥ 10.10 names a UCA 14
+/// collation without its character set (`uca1400_ai_ci`); an unknown one is ERROR 1273.
 async fn collations(c: &mut mysql_async::Conn, wanted: &[&str]) -> Result<Vec<String>> {
-    let have: Vec<String> = rows(
-        c,
-        &format!(
-            "SELECT COLLATION_NAME FROM information_schema.COLLATIONS WHERE COLLATION_NAME IN ({})",
-            wanted.iter().map(|w| lit(w)).collect::<Vec<_>>().join(",")
-        ),
-    )
-    .await?
-    .into_iter()
-    .filter_map(|r| r[0].clone())
-    .collect();
-    Ok(wanted
-        .iter()
-        .filter(|w| have.iter().any(|h| h == *w))
-        .map(|w| w.to_string())
-        .collect())
+    let mut have = Vec::new();
+    for w in wanted {
+        match exec(c, &format!("DO CONVERT('a' USING utf8mb4) COLLATE {w}")).await {
+            Ok(()) => have.push(w.to_string()),
+            Err(e) if server_code(&e) == Some(1273) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(have)
 }
 
 /// The chunk a writer of `table` computes now: the view's rows on the source against the rows the
@@ -571,7 +567,10 @@ async fn diff_now(
     table: &str,
     m: &lazyview::Metrics,
 ) -> Result<mv::Diff> {
-    let new = mv::prepare(layout, mv::read_source(c, plan, layout, None, m, false).await?);
+    let new = mv::prepare(
+        layout,
+        mv::read_source(c, plan, layout, None, m, false).await?,
+    );
     let old = mv::read_old(c, &db.name, table, layout, Kind::Mysql, None, m).await?;
     Ok(mv::diff(layout, old, &new))
 }
@@ -599,8 +598,8 @@ fn chunk_writes_go_out_in_the_order_of_the_target_index() {
             .collect();
         text.extend(
             [
-                "Ab", "aC", "B1", "Za", "Q-", "q_", "x Y", "xy ", "xy!", "10", "1a", "1B", "éa", "eb",
-                "Ña", "nb", "Üz", "va", "ça", "cB",
+                "Ab", "aC", "B1", "Za", "Q-", "q_", "x Y", "xy ", "xy!", "10", "1a", "1B", "éa",
+                "eb", "Ña", "nb", "Üz", "va", "ça", "cB",
             ]
             .map(String::from),
         );
@@ -649,13 +648,13 @@ fn chunk_writes_go_out_in_the_order_of_the_target_index() {
             (
                 "TIME(6)".to_string(),
                 strs(&[
-                    "'-838:59:59.500000'",
+                    "'-838:00:00.500000'",
                     "'-01:00:00'",
                     "'-00:00:00.500000'",
                     "'00:00:00'",
                     "'00:00:01'",
                     "'01:30:00'",
-                    "'838:59:59.500000'",
+                    "'838:00:00.500000'",
                 ]),
             ),
             (
@@ -664,7 +663,9 @@ fn chunk_writes_go_out_in_the_order_of_the_target_index() {
             ),
             (
                 "SET('b','a','c')".to_string(),
-                strs(&["''", "'b'", "'a'", "'b,a'", "'c'", "'b,c'", "'a,c'", "'b,a,c'"]),
+                strs(&[
+                    "''", "'b'", "'a'", "'b,a'", "'c'", "'b,c'", "'a,c'", "'b,a,c'",
+                ]),
             ),
         ]);
         let mut wrong: Vec<String> = Vec::new();
@@ -747,18 +748,35 @@ fn chunk_writes_go_out_in_the_order_of_the_target_index() {
     });
 }
 
-/// Whether session `id` waits for a row lock (InnoDB's own view of its transaction).
+/// Whether session `id` waits for a row lock, by InnoDB's report of its transactions, which the
+/// server writes when asked. Not `information_schema.INNODB_TRX`: that is a cache InnoDB refreshes
+/// only after 0.1 s without a read, so polled every 50 ms it shows its first picture for good.
+/// A transaction's block starts `---TRANSACTION`, says `LOCK WAIT` while it waits and names its
+/// session as `MySQL thread id <id>,` (`MariaDB thread id` on MariaDB).
 async fn lock_wait(watch: &tokio::sync::Mutex<mysql_async::Conn>, id: u32) -> Result<bool> {
     let mut w = watch.lock().await;
-    let n = scalar_i64(
-        &mut w,
-        &format!(
-            "SELECT COUNT(*) FROM information_schema.INNODB_TRX \
-             WHERE trx_mysql_thread_id = {id} AND trx_state = 'LOCK WAIT'"
-        ),
-    )
-    .await?;
-    Ok(n > 0)
+    let (_, _, status): (Vec<u8>, Vec<u8>, Vec<u8>) = w
+        .query_first("SHOW ENGINE INNODB STATUS")
+        .await?
+        .context("SHOW ENGINE INNODB STATUS answered nothing")?;
+    let session = format!(" thread id {id},");
+    Ok(String::from_utf8_lossy(&status)
+        .split("---TRANSACTION")
+        .any(|t| t.contains(&session) && t.contains("LOCK WAIT")))
+}
+
+/// [`lock_wait`] of a writer that must wait before it is `done`: an error once it is.
+async fn waits(
+    watch: &tokio::sync::Mutex<mysql_async::Conn>,
+    id: u32,
+    done: &AtomicBool,
+    who: &str,
+) -> Result<bool> {
+    ensure!(
+        !done.load(Ordering::SeqCst),
+        "{who} finished without waiting for a row lock"
+    );
+    lock_wait(watch, id).await
 }
 
 /// Two writers of one view table, each with its chunk computed (see [`crossing`]): `du` upserts two
@@ -856,11 +874,19 @@ async fn race(db: &Db, x: &Writers) -> Result<Option<String>> {
     let (uid, did) = (cu.id(), cd.id());
     let limit = Duration::from_secs(30);
     let began = [AtomicBool::new(false), AtomicBool::new(false)];
-    let upsert = mv::write_diff(&mut cu, &db.name, table, &x.layout, &x.du, &x.w, &m, &began[0]);
+    let done = [AtomicBool::new(false), AtomicBool::new(false)];
+    let upsert = async {
+        let r = mv::write_diff(
+            &mut cu, &db.name, table, &x.layout, &x.du, &x.w, &m, &began[0],
+        )
+        .await;
+        done[0].store(true, Ordering::SeqCst);
+        r
+    };
     let rest = async {
         // 1. The upsert holds its first row and waits at the gate before its second.
         let held = wait_until("the upsert held before its second row", limit, || {
-            lock_wait(&watch, uid)
+            waits(&watch, uid, &done[0], "the upsert")
         })
         .await;
         let go = held.is_ok();
@@ -870,16 +896,20 @@ async fn race(db: &Db, x: &Writers) -> Result<Option<String>> {
             if !go {
                 return None;
             }
-            Some(
-                mv::write_diff(&mut cd, &db.name, table, &x.layout, &x.dd, &x.w, &m, &began[1])
-                    .await,
+            let r = mv::write_diff(
+                &mut cd, &db.name, table, &x.layout, &x.dd, &x.w, &m, &began[1],
             )
+            .await;
+            done[1].store(true, Ordering::SeqCst);
+            Some(r)
         };
         let open = async {
             let r = if go {
-                wait_until("the delete waiting for a row the upsert holds", limit, || {
-                    lock_wait(&watch, did)
-                })
+                wait_until(
+                    "the delete waiting for a row the upsert holds",
+                    limit,
+                    || waits(&watch, did, &done[1], "the delete"),
+                )
                 .await
             } else {
                 Ok(())
@@ -891,8 +921,15 @@ async fn race(db: &Db, x: &Writers) -> Result<Option<String>> {
         (held, d, o)
     };
     let (u, (held, d, open)) = tokio::join!(upsert, rest);
-    held?;
-    open?;
+    let shown = |r: &Result<mv::Applied>| match r {
+        Ok(_) => "succeeded".to_string(),
+        Err(e) => format!("failed: {e:#}"),
+    };
+    held.with_context(|| format!("the upsert {}", shown(&u)))?;
+    if let Err(e) = open {
+        let delete = d.as_ref().map_or("never ran".to_string(), shown);
+        return Err(e.context(format!("the upsert {}, the delete {delete}", shown(&u))));
+    }
     let mut failed: Vec<String> = Vec::new();
     if let Err(e) = u {
         failed.push(format!("the upsert failed: {e:#}"));
@@ -906,7 +943,9 @@ async fn race(db: &Db, x: &Writers) -> Result<Option<String>> {
     let got = rows(&mut c, &x.view).await?;
     let want = rows(&mut c, &x.oracle).await?;
     if got != want {
-        failed.push(format!("the view holds {got:?}, the source's view {want:?}"));
+        failed.push(format!(
+            "the view holds {got:?}, the source's view {want:?}"
+        ));
     }
     Ok((!failed.is_empty()).then(|| failed.join("; ")))
 }

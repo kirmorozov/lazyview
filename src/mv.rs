@@ -4642,7 +4642,12 @@ mod tests {
         let row = |k: &str, v: i64| vec![Value::Bytes(k.as_bytes().to_vec()), Value::Int(v)];
         let key = |k: &str| -> Key { Box::new([Datum::Bytes(k.as_bytes().to_vec())]) };
         let keyed = {
-            let mut l = layout(vec![k.clone(), col("v", "int", "int", None)], 2, vec![0], true);
+            let mut l = layout(
+                vec![k.clone(), col("v", "int", "int", None)],
+                2,
+                vec![0],
+                true,
+            );
             l.identity = vec![0];
             l
         };
@@ -4673,14 +4678,22 @@ mod tests {
         );
         assert_eq!(
             d.inserts.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
-            vec![row("a", 0)[0].clone(), row("B", 0)[0].clone(), row("z", 0)[0].clone()]
+            vec![
+                row("a", 0)[0].clone(),
+                row("B", 0)[0].clone(),
+                row("z", 0)[0].clone()
+            ]
         );
         assert_eq!(
             d.delete_rows
                 .iter()
                 .map(|s| s.row[0].clone())
                 .collect::<Vec<_>>(),
-            vec![key("a")[0].clone(), key("B")[0].clone(), key("z")[0].clone()]
+            vec![
+                key("a")[0].clone(),
+                key("B")[0].clone(),
+                key("z")[0].clone()
+            ]
         );
     }
 
@@ -4695,12 +4708,21 @@ mod tests {
                 state: "40001".into(),
             }))
         };
-        let sql = format!("DELETE FROM `s`.`t` WHERE `k` IN ({})", vec!["?"; 400].join(","));
+        let sql = format!(
+            "DELETE FROM `s`.`t` WHERE `k` IN ({})",
+            vec!["?"; 400].join(",")
+        );
         let e = LockConflict::attach(&sql, server(1213))
             .context("target t1")
             .context("writing");
-        let note = e.downcast_ref::<LockConflict>().expect("the statement is attached");
-        assert!(note.0.starts_with("DELETE FROM `s`.`t` WHERE `k` IN (?,?"), "{}", note.0);
+        let note = e
+            .downcast_ref::<LockConflict>()
+            .expect("the statement is attached");
+        assert!(
+            note.0.starts_with("DELETE FROM `s`.`t` WHERE `k` IN (?,?"),
+            "{}",
+            note.0
+        );
         assert!(
             note.0.ends_with(&format!("… ({} bytes)", sql.len())) && note.0.chars().count() < 330,
             "cut: {}",

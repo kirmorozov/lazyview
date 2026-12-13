@@ -12,9 +12,10 @@
 //! and indexes a position or a bit mask.
 //!
 //! [`cmp`] compares two values of one column the way the MySQL family's index does. Text by the
-//! collation's weights: the UCA collations (`_0900_`, `uca1400`, `_unicode_`, `_520_`) with the
-//! DUCET order of the ASCII characters (whitespace, punctuation, digits, then letters, case folded;
-//! control characters ignored), the other case-insensitive ones (`general`, the 8-bit `_ci` ones)
+//! collation's weights: the UCA collations with the DUCET order of the ASCII characters
+//! (whitespace, punctuation, digits, then letters, case folded; control characters ignored) of
+//! their UCA version (`_0900_` and `uca1400`; `_unicode_` and `_520_`, whose older tables put the
+//! grave accent and the circumflex before the other punctuation), the other case-insensitive ones (`general`, the 8-bit `_ci` ones)
 //! by their upper-case fold, a `_bin` one by code point; a Latin-1 letter with an accent as its base
 //! letter (`é` as `e`); PAD SPACE (every collation but the `_0900_` and `_nopad_` ones) pads the
 //! shorter value with spaces. Numbers by their value, a TIME by its signed duration, an ENUM by its
@@ -97,8 +98,9 @@ fn index_cmp(col: &MvCol, a: &Datum, b: &Datum) -> Ordering {
 /// How a collation weighs a character (see the module docs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Weights {
-    /// The UCA collations: the DUCET order of ASCII, letters case folded.
-    Uca,
+    /// The UCA collations: the DUCET order of ASCII of their UCA version (a weight per ASCII
+    /// code), letters case folded.
+    Uca(&'static [u8; 128]),
     /// The other case-insensitive collations: the upper-case fold.
     Upper,
     /// `_bin`, and the case-sensitive collations outside the UCA.
@@ -113,13 +115,13 @@ fn rule(col: &MvCol) -> Option<(Weights, bool)> {
     }
     // No collation probed: the table default's, which is `utf8mb4_0900_ai_ci` on every MySQL ≥ 8.
     let c = col.collation.as_deref().unwrap_or("utf8mb4_0900_ai_ci");
-    let uca = ["_0900_", "uca1400", "_unicode_", "_520_"]
-        .iter()
-        .any(|u| c.contains(u));
+    let has = |names: &[&str]| names.iter().any(|u| c.contains(u));
     let weights = if c.ends_with("_bin") {
         Weights::CodePoint
-    } else if uca {
-        Weights::Uca
+    } else if has(&["_0900_", "uca1400"]) {
+        Weights::Uca(&UCA_ASCII)
+    } else if has(&["_unicode_", "_520_"]) {
+        Weights::Uca(&UCA_4_ASCII)
     } else if c.contains("_cs") {
         Weights::CodePoint
     } else {
@@ -128,16 +130,26 @@ fn rule(col: &MvCol) -> Option<(Weights, bool)> {
     Some((weights, !c.contains("_0900_") && !c.contains("_nopad_")))
 }
 
-/// The ASCII characters in their DUCET order (non-ignorable): whitespace, punctuation and symbols,
-/// digits, letters. A control character not listed is ignorable.
-const UCA_ORDER: &[u8] = b"\t\n\x0b\x0c\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+/// The ASCII characters in their DUCET order (non-ignorable) since UCA 9.0.0 (`_0900_`,
+/// `uca1400`): whitespace, punctuation and symbols, digits, letters. A control character not
+/// listed is ignorable.
+const UCA_ORDER: &[u8] =
+    b"\t\n\x0b\x0c\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// [`UCA_ORDER`] as a weight per ASCII code, upper-case letters as their lower case; 0 ignorable.
-const UCA_ASCII: [u8; 128] = {
+/// [`UCA_ORDER`] in UCA 4.0.0 and 5.2.0 (`_unicode_`, `_520_`): the grave accent and the circumflex
+/// weigh as the accents they are, before the other punctuation.
+const UCA_4_ORDER: &[u8] =
+    b"\t\n\x0b\x0c\r `^_-,;:!?.'\"()[]{}@*/\\&#%+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+
+const UCA_ASCII: [u8; 128] = ascii_weights(UCA_ORDER);
+const UCA_4_ASCII: [u8; 128] = ascii_weights(UCA_4_ORDER);
+
+/// `order` as a weight per ASCII code, upper-case letters as their lower case; 0 ignorable.
+const fn ascii_weights(order: &[u8]) -> [u8; 128] {
     let mut t = [0u8; 128];
     let mut i = 0;
-    while i < UCA_ORDER.len() {
-        let c = UCA_ORDER[i];
+    while i < order.len() {
+        let c = order[i];
         t[c as usize] = i as u8 + 1;
         if c.is_ascii_lowercase() {
             t[c.to_ascii_uppercase() as usize] = i as u8 + 1;
@@ -145,7 +157,7 @@ const UCA_ASCII: [u8; 128] = {
         i += 1;
     }
     t
-};
+}
 
 /// A Latin-1 letter with an accent as its base letter (`é` as `e`), as the case- and
 /// accent-insensitive collations of the family compare it; `None` for any other character.
@@ -172,9 +184,9 @@ fn weight(c: char, w: Weights) -> u32 {
     }
     let c = base(c).unwrap_or(c);
     match w {
-        Weights::Uca if c.is_ascii() => u32::from(UCA_ASCII[c as usize]),
+        Weights::Uca(t) if c.is_ascii() => u32::from(t[c as usize]),
         // After every ASCII weight.
-        Weights::Uca => 0x1_0000 + c.to_lowercase().next().unwrap_or(c) as u32,
+        Weights::Uca(_) => 0x1_0000 + c.to_lowercase().next().unwrap_or(c) as u32,
         _ if c.is_ascii() => c.to_ascii_uppercase() as u32,
         _ => c.to_uppercase().next().unwrap_or(c) as u32,
     }
@@ -209,7 +221,7 @@ fn text_cmp(col: &MvCol, a: &[u8], b: &[u8]) -> Ordering {
 fn weights(s: &str, w: Weights) -> impl Iterator<Item = u32> + '_ {
     s.chars()
         .map(move |c| weight(c, w))
-        .filter(move |&x| x != 0 || w != Weights::Uca)
+        .filter(move |&x| x != 0 || !matches!(w, Weights::Uca(_)))
 }
 
 /// A value padded with spaces against the rest (`first`, then `rest`) of a longer one.
@@ -268,9 +280,8 @@ fn decimal(s: &[u8]) -> Option<(bool, &[u8], &[u8])> {
 fn time_us(d: &Datum) -> Option<i64> {
     let (neg, us) = match d {
         Datum::Time(neg, days, h, i, s, us) => {
-            let secs = (i64::from(*days) * 24 + i64::from(*h)) * 3600
-                + i64::from(*i) * 60
-                + i64::from(*s);
+            let secs =
+                (i64::from(*days) * 24 + i64::from(*h)) * 3600 + i64::from(*i) * 60 + i64::from(*s);
             (*neg, secs * 1_000_000 + i64::from(*us))
         }
         Datum::Bytes(b) => {
@@ -303,7 +314,10 @@ fn number(b: &[u8]) -> Option<i64> {
     if b.is_empty() || b.len() > 9 || !b.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    Some(b.iter().fold(0i64, |acc, &c| acc * 10 + i64::from(c - b'0')))
+    Some(
+        b.iter()
+            .fold(0i64, |acc, &c| acc * 10 + i64::from(c - b'0')),
+    )
 }
 
 /// The 1-based position of `v` among the labels of `column_type` (`enum('a','b''c')`, or a
@@ -401,10 +415,41 @@ mod tests {
             sorted(&general, &[text("a_"), text("aB")]),
             [text("aB"), text("a_")]
         );
-        assert_eq!(sorted(&ci, &[text("aB"), text("a_")]), [text("a_"), text("aB")]);
         assert_eq!(
-            sorted(&ci, &[text("a.b"), text("a-b"), text("a_b"), text("a1"), text("a~")]),
-            [text("a_b"), text("a-b"), text("a.b"), text("a~"), text("a1")],
+            sorted(&ci, &[text("aB"), text("a_")]),
+            [text("a_"), text("aB")]
+        );
+        // The grave accent after `_` since UCA 9.0.0, before it in 4.0.0 and 5.2.0.
+        assert_eq!(
+            sorted(&ci, &[text("a`"), text("a_")]),
+            [text("a_"), text("a`")]
+        );
+        for older in ["utf8mb4_unicode_ci", "utf8mb4_unicode_520_ci"] {
+            let c = col("varchar", "varchar(10)", Some(older));
+            assert_eq!(
+                sorted(&c, &[text("a_"), text("a^"), text("a`"), text("a-")]),
+                [text("a`"), text("a^"), text("a_"), text("a-")],
+                "{older}"
+            );
+        }
+        assert_eq!(
+            sorted(
+                &ci,
+                &[
+                    text("a.b"),
+                    text("a-b"),
+                    text("a_b"),
+                    text("a1"),
+                    text("a~")
+                ]
+            ),
+            [
+                text("a_b"),
+                text("a-b"),
+                text("a.b"),
+                text("a~"),
+                text("a1")
+            ],
             "DUCET punctuation, then digits"
         );
         assert_eq!(
@@ -413,7 +458,10 @@ mod tests {
             "an accent on a Latin-1 letter weighs as its base letter"
         );
         let bin = col("varchar", "varchar(10)", Some("utf8mb4_bin"));
-        assert_eq!(sorted(&bin, &[text("a"), text("B")]), [text("B"), text("a")]);
+        assert_eq!(
+            sorted(&bin, &[text("a"), text("B")]),
+            [text("B"), text("a")]
+        );
 
         let float = col("double", "double", None);
         let f = |x: f64| Datum::Float(x.to_bits());
@@ -423,8 +471,23 @@ mod tests {
         );
         let dec = col("decimal", "decimal(10,2)", None);
         assert_eq!(
-            sorted(&dec, &[text("10.50"), text("9.50"), text("-2.00"), text("-10.00"), text("0.00")]),
-            [text("-10.00"), text("-2.00"), text("0.00"), text("9.50"), text("10.50")]
+            sorted(
+                &dec,
+                &[
+                    text("10.50"),
+                    text("9.50"),
+                    text("-2.00"),
+                    text("-10.00"),
+                    text("0.00")
+                ]
+            ),
+            [
+                text("-10.00"),
+                text("-2.00"),
+                text("0.00"),
+                text("9.50"),
+                text("10.50")
+            ]
         );
         let time = col("time", "time", None);
         let t = |neg: bool, h: u8| Datum::Time(neg, 0, h, 0, 0, 0);
@@ -434,8 +497,19 @@ mod tests {
         );
         // The text form of the range's last hour (`time_param`) sorts by its duration too.
         assert_eq!(
-            sorted(&time, &[text("838:00:00.500000"), t(false, 2), text("-838:00:00.500000")]),
-            [text("-838:00:00.500000"), t(false, 2), text("838:00:00.500000")]
+            sorted(
+                &time,
+                &[
+                    text("838:00:00.500000"),
+                    t(false, 2),
+                    text("-838:00:00.500000")
+                ]
+            ),
+            [
+                text("-838:00:00.500000"),
+                t(false, 2),
+                text("838:00:00.500000")
+            ]
         );
         let e = col("enum", "enum('small','it''s','large')", None);
         assert_eq!(
@@ -444,7 +518,10 @@ mod tests {
         );
         let s = col("set", "set('b','a','c')", None);
         assert_eq!(
-            sorted(&s, &[text("a,c"), text("a"), text("b,a"), text("b"), text("")]),
+            sorted(
+                &s,
+                &[text("a,c"), text("a"), text("b,a"), text("b"), text("")]
+            ),
             [text(""), text("b"), text("a"), text("b,a"), text("a,c")]
         );
     }
@@ -459,11 +536,19 @@ mod tests {
         assert_eq!(index_cmp(&pad, &text("a\t"), &text("a")), Ordering::Less);
         assert_eq!(index_cmp(&nopad, &text("a"), &text("a ")), Ordering::Less);
         assert_eq!(index_cmp(&nopad, &text("a"), &text("A")), Ordering::Equal);
-        assert_eq!(cmp(&nopad, &text("A"), &text("a")), Ordering::Less, "then by bytes");
+        assert_eq!(
+            cmp(&nopad, &text("A"), &text("a")),
+            Ordering::Less,
+            "then by bytes"
+        );
         assert_eq!(cmp(&nopad, &text("a"), &text("a")), Ordering::Equal);
         let f = col("double", "double", None);
         assert_ne!(
-            cmp(&f, &Datum::Float((-0.0f64).to_bits()), &Datum::Float(0.0f64.to_bits())),
+            cmp(
+                &f,
+                &Datum::Float((-0.0f64).to_bits()),
+                &Datum::Float(0.0f64.to_bits())
+            ),
             Ordering::Equal
         );
     }
