@@ -163,7 +163,7 @@ async fn oid_of(c: &Client, name: &str) -> u32 {
 async fn name_of(c: &Client, oid: u32) -> String {
     let row = c
         .query_opt(
-            "SELECT relname::text FROM pg_catalog.pg_class WHERE oid = $1::oid",
+            "SELECT relname::text FROM pg_catalog.pg_class WHERE oid::bigint = $1",
             &[&(oid as i64)],
         )
         .await
@@ -476,6 +476,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
     let sfx: u32 = rand::random();
     let instance = format!("flagss{sfx}");
     let gen = format!("lvsrc_flags_gen_{sfx}");
+    let full = format!("lvsrc_flags_full_{sfx}");
     let par = format!("lvsrc_flags_par_{sfx}");
     let chd = format!("lvsrc_flags_chd_{sfx}");
     let ddl = format!("lvsrc_flags_ddl_{sfx}");
@@ -486,18 +487,22 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
         .batch_execute(&format!(
             "CREATE TABLE {gen}(id int primary key, v text, \
                      g text GENERATED ALWAYS AS (upper(v)) STORED); \
-             ALTER TABLE {gen} REPLICA IDENTITY FULL; \
+             CREATE TABLE {full}(id int primary key, v text); \
+             ALTER TABLE {full} REPLICA IDENTITY FULL; \
              CREATE TABLE {par}(id int primary key); \
              CREATE TABLE {chd}(id int primary key, par int REFERENCES {par}(id) ON DELETE CASCADE, \
                                 v text); \
-             CREATE PUBLICATION {publication} FOR TABLE {gen}, {par}, {chd} \
+             CREATE PUBLICATION {publication} FOR TABLE {gen}, {full}, {par}, {chd} \
                WITH (publish = 'insert,update,delete');"
         ))
         .await
-        .expect("a table with a stored generated column (FULL identity), a parent, a cascade child, \
-                 and the publication that publishes all three");
+        .expect("a table with a stored generated column, a table logging the whole old row \
+                 (FULL identity) and no generated column of its own — PG18 refuses to DELETE from \
+                 a FULL table whose old image would carry an unpublished generated column —, a \
+                 parent, a cascade child, and the publication that publishes all four");
 
     let gen_oid = oid_of(&admin, &gen).await;
+    let full_oid = oid_of(&admin, &full).await;
     let par_oid = oid_of(&admin, &par).await;
     let chd_oid = oid_of(&admin, &chd).await;
 
@@ -531,8 +536,20 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
     .await;
 
     // --- the old row: the whole of it for a FULL table ---------------------------------------
+    // The FULL table carries no generated column on purpose: from PG18 a DELETE whose FULL old
+    // image would include an unpublished STORED generated column is refused at the statement
+    // itself (`CheckCmdReplicaIdentity`, E42P10 — found by this leg on pg18 and pg19), so the
+    // generated column and the whole old row are two tables' claims, not one table's.
     admin
-        .execute(&format!("DELETE FROM {gen} WHERE id = 1"), &[])
+        .execute(
+            &format!("INSERT INTO {full}(id, v) VALUES (1, $1)"),
+            &[&"abc".to_string()],
+        )
+        .await
+        .expect("the committed INSERT into the FULL-identity table");
+    read_transaction(&mut reader).await;
+    admin
+        .execute(&format!("DELETE FROM {full} WHERE id = 1"), &[])
         .await
         .expect("the committed DELETE from the FULL-identity table");
     let deleted_full = read_transaction(&mut reader).await;
@@ -592,7 +609,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; \
-             DROP TABLE IF EXISTS {gen}; DROP TABLE IF EXISTS {chd}; \
+             DROP TABLE IF EXISTS {gen}; DROP TABLE IF EXISTS {full}; DROP TABLE IF EXISTS {chd}; \
              DROP TABLE IF EXISTS {par}; DROP TABLE IF EXISTS {ddl};"
         ))
         .await;
@@ -649,7 +666,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
 
     // (2) `old_image`: the whole old row arrives for the table whose `REPLICA IDENTITY` logs it, and
     // only the key for one that does not. The flag's `true` is the preflight's refusal, not a hope.
-    let deleted_rows = deleted_full.rows_of(gen_oid);
+    let deleted_rows = deleted_full.rows_of(full_oid);
     assert_eq!(
         deleted_rows.len(),
         1,
