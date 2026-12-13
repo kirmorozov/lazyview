@@ -4,6 +4,7 @@ use crate::analyze::Mode;
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
+use crate::engine::liveness::Liveness;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
@@ -139,7 +140,7 @@ impl Engine {
         &mut self,
         reader: &mut Reader,
         drained: &mut Drained,
-        last_event: &mut Instant,
+        live: &mut Liveness,
     ) -> Result<()> {
         // The file the oldest queued events came from, else the reader's current one.
         let file = drained
@@ -205,8 +206,8 @@ impl Engine {
                         }
                         break r;
                     }
-                    read = reader.next(), if open => {
-                        *last_event = Instant::now();
+                    read = live.read(reader.next()), if open => {
+                        live.proved();
                         // A table map always precedes the rows events it describes, so the ids of
                         // our own tables are known by the time their rows are weighed; an id the
                         // server reused for another table is not ours (it drops out of the list).
@@ -493,7 +494,7 @@ impl Engine {
         &mut self,
         reader: &mut Reader,
         drained: &mut Drained,
-        last_event: &mut Instant,
+        live: &mut Liveness,
         build_rx: &mut mpsc::UnboundedReceiver<BuildDone>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<bool> {
@@ -516,7 +517,7 @@ impl Engine {
             }
             self.metrics.beat();
             if self.flush_due() {
-                self.flush_draining(reader, drained, last_event).await?;
+                self.flush_draining(reader, drained, live).await?;
             }
             // The flush path above claims lag retries, so a catch-up can join the set of builds
             // even here: past their budget they are dropped on the spot rather than left to add a
@@ -530,7 +531,7 @@ impl Engine {
         self.clock.reading = true;
         info!(paused = ?since.elapsed(), "binlog reading resumed");
         // Not read meanwhile: the silence check starts afresh.
-        *last_event = Instant::now();
+        live.proved();
         Ok(true)
     }
 

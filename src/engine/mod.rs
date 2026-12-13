@@ -40,6 +40,7 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
+mod liveness;
 mod plan;
 mod read;
 mod reconcile;
