@@ -224,6 +224,16 @@ fi
 #                                            no source to open a second walsender on and
 #                                            nothing to compare a persisted position
 #                                            against (S2g, #57)
+#   pgsrc_ddl_check_finds_a_changed_defini..-> runs for real: integration-pgsrc, the step
+#   tion_and_a_lost_one_on_a_live_server         "catalog re-check (pg17 + pg18 + pg19,
+#                                            blocking)": that binary, this one by name, the
+#                                            same gate; a cell has no PostgreSQL SOURCE to
+#                                            hold a slot open through an ALTER TABLE and a
+#                                            DROP TABLE and answer right from its real
+#                                            pg_attribute (the flush's statement COUNT is
+#                                            proved by a statement-log seam in the lib
+#                                            tests, never by counting commits in a
+#                                            statistics view — S3d, #57)
 #   pgsrc_fence_committed_transactions_are..-> runs for real: integration-pgsrc, the step
 #   _exact_and_a_held_open_one_is_not_yet        "the xid fence (pg17 + pg18 + pg19,
 #   pgsrc_fence_a_session_that_cannot_be_ask..   blocking)": that binary, --exact on these
