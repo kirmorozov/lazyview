@@ -1,9 +1,24 @@
-//! The PostgreSQL connection (PR T1): the driver task, the rustls connector and the session.
+//! The PostgreSQL connection (PR T1): the driver task, the rustls connector, the session and the
+//! TARGET's version floor.
 //! rustls with the `ring` provider built explicitly — the crate's `with_webpki_roots()` would
 //! use the process-default provider, which belongs to `mysql_async`; building it explicitly keeps
 //! one crypto provider (the one in Cargo.lock) and no OpenSSL (D11). The `ClientConfig` itself
 //! comes from `crate::tls`, the builder the walsender source shares, and this file is where a
 //! target DSN's `sslmode` becomes a [`TlsPolicy`] (#521).
+//!
+//! Two connects, because two roles meet this module:
+//! - [`PgConn::connect_target`] is the one lazyview uses for a server it WRITES to as a target. It
+//!   is [`PgConn::connect`] plus the owner's floor for a TARGET (2026-12-06: "we dont need to
+//!   support <17 target"), stated once at [`MIN_TARGET_MAJOR`] and enforced by
+//!   [`check_target_version`]: a server below it is refused with the version it reported and the
+//!   floor, and nothing below the floor has a code path — no branch on the major, no degraded
+//!   mode, no fallback.
+//! - [`PgConn::connect`] is the bare session, for the two roles that are not a target: the
+//!   PostgreSQL source's catalog read (`src/pgsrc/stream.rs`, whose own floor is
+//!   `pgsrc::transport::MIN_SOURCE_MAJOR`) and the control store's advisory-lock session
+//!   (`src/coord.rs`, whose PG 14 floor is its `MIN_PG_SERVER_VERSION`, a capability question about
+//!   `idle_session_timeout` and not a support rule). Neither is a target, so neither inherits the
+//!   target's floor, and none of the three rules is written in the other's words.
 
 use std::time::Duration;
 
@@ -59,8 +74,78 @@ impl PgConn {
                 .await
                 .with_context(|| format!("applying the session setting `{stmt}`"))?;
         }
-        Ok(PgConn { client, pid, dsn })
+        // The server's own version, read once here instead of per write (`write_opts` used to ask
+        // on every batch): the same statement the source reads on its walsender session
+        // (`pgsrc::transport::read_server_version`) because it is the same question, and the one
+        // number both the target floor below and the write path's `WriteOpts` decide on.
+        let version: i64 = client
+            .query_one("SELECT current_setting('server_version_num')::int8", &[])
+            .await
+            .context("reading server_version_num on the new connection")?
+            .get(0);
+        let server_version_num = u32::try_from(version)
+            .with_context(|| format!("server_version_num `{version}` is not a version number"))?;
+        Ok(PgConn {
+            client,
+            pid,
+            dsn,
+            server_version_num,
+        })
     }
+
+    /// [`PgConn::connect`] plus the owner's floor for a TARGET: a server below
+    /// [`MIN_TARGET_MAJOR`] is refused with the version it reported, before the caller writes a
+    /// byte to it. This is the connect every target path uses — [`crate::target::Kind::connect`]
+    /// and the write pool's [`PgPool::conn`](super::PgPool::conn) — while the source's catalog
+    /// session and the control store's lock session keep the bare [`PgConn::connect`] and their own
+    /// rules (see this module's header).
+    pub(crate) async fn connect_target(
+        dsn: &str,
+        lock_wait_s: u64,
+        connect_timeout: Duration,
+    ) -> Result<PgConn> {
+        let conn = Self::connect(dsn, lock_wait_s, connect_timeout).await?;
+        check_target_version(conn.server_version_num)?;
+        tracing::debug!(
+            dsn = %conn.dsn,
+            server_version_num = conn.server_version_num,
+            "connected to a PostgreSQL target"
+        );
+        Ok(conn)
+    }
+}
+
+/// The lowest PostgreSQL major lazyview will act as a **TARGET** against (owner, 2026-12-06:
+/// "we dont need to support <17 target"). A separate rule from the source's
+/// [`crate::pgsrc::transport::MIN_SOURCE_MAJOR`], which the same owner set on the same day for its
+/// own reasons: the source reads logical WAL and needs the catalog and slot behaviour 17 introduced,
+/// while the target only writes SQL the older majors answer — so the target's floor is a support
+/// decision, not a capability one, and it is stated here rather than folded into a shared constant.
+/// The two rules agree on 17 today and may move apart on their own.
+///
+/// below the floor there is no code path at all: nothing branches on the major, nothing degrades,
+/// nothing falls back. The refusal in [`check_target_version`] is the whole behaviour, which is why
+/// the grid runs 17 and up only (`integration-pg`, `scripts/ci-cells.sh`).
+///
+/// `pub(crate)` and not `pub` like the source's floor: `MIN_SOURCE_MAJOR` is public because the
+/// readiness verdict ([`crate::pgsrc::ha::judge`]) must *name* it to an operator, and nothing on
+/// the target side has that need — a target below the floor is refused at connect, here.
+pub(crate) const MIN_TARGET_MAJOR: u32 = 17;
+
+/// The floor as a decision on the one number the server reports. `server_version_num` is
+/// `major * 10000 + minor` from 10 on (`170000` is 17.0, `160016` is 16.16) and
+/// `major * 10000 + minor * 100` before it (`90624` is 9.6), so one integer division names the
+/// major the operator has to hear about. A major newer than the grid is accepted, the way the
+/// source accepts one: refusing the future would be a second, undocumented floor.
+fn check_target_version(server_version_num: u32) -> Result<()> {
+    let major = server_version_num / 10000;
+    if major < MIN_TARGET_MAJOR {
+        let supported = MIN_TARGET_MAJOR;
+        bail!(
+            "PostgreSQL {major} as a target is not supported yet; supported: {supported} and newer"
+        );
+    }
+    Ok(())
 }
 
 /// The TLS policy a PostgreSQL target DSN's `sslmode` asks for, applied on the rustls connector
@@ -272,13 +357,49 @@ mod tests {
         assert_eq!(d, "postgres://lv@h/d");
     }
 
+    /// The floor as the owner stated it (2026-12-06: "we dont need to support <17 target"), on the
+    /// number a real server answers: pg16.16 is `160016` and is refused with the text the operator
+    /// reads, and every major from the floor up — the grid's 17/18/19 and the majors after them — is
+    /// accepted by the same call. The refusal is the whole behaviour below the floor: there is no
+    /// fallback to test, because there is no fallback to run, and no pg16 server to hand the
+    /// question to — `integration-pg` runs 17 and up.
+    #[test]
+    fn the_target_floor_refuses_16_and_accepts_17() {
+        let e = check_target_version(160016).unwrap_err().to_string();
+        assert_eq!(
+            e, "PostgreSQL 16 as a target is not supported yet; supported: 17 and newer",
+            "the refusal, word for word"
+        );
+        // Each major names itself, in both spellings PostgreSQL has ever used for the number
+        // (`140018` is 14.18, `90624` is 9.6), so the operator is never told about a major the
+        // server did not report.
+        for (num, major) in [(90624, "9"), (140018, "14"), (150013, "15"), (160000, "16")] {
+            let e = check_target_version(num).unwrap_err().to_string();
+            assert!(
+                e.starts_with(&format!(
+                    "PostgreSQL {major} as a target is not supported yet"
+                )),
+                "server_version_num {num}: {e}"
+            );
+            assert!(
+                e.ends_with("; supported: 17 and newer"),
+                "server_version_num {num}: {e}"
+            );
+        }
+        for num in [170000, 170004, 180002, 190000, 200000] {
+            check_target_version(num)
+                .unwrap_or_else(|e| panic!("server_version_num {num} is a supported target: {e}"));
+        }
+    }
+
     // -------------------------------------------------------------------------------------------
     // The integration leg (issue #521): against a TLS-enabled PostgreSQL server. `verify-full`
     // connects (it did not before: `finish_pg_dsn` wrote `sslmode=verify-full`, which
     // `tokio-postgres` rejected at parse time), and a wrong host name is refused — which also
     // proves the connect is really verified (an unverified or plaintext path would accept both).
     //
-    // Gated on the server the CI `integration-pg` job starts (`pg16-tls`):
+    // Gated on the server the CI `integration-pg` job starts (`pg17-tls`, the one TLS service of
+    // `docker-compose.test.yml`):
     //   LAZYVIEW_TEST_PG_TLS_DSN  postgres://lv:lv@localhost:<port>/lvtest  (the cert names localhost)
     //   LAZYVIEW_TEST_PG_TLS_CA   the server's self-signed certificate (it is its own CA)
     // Unset (a local `cargo test --lib`, the fmt/clippy/lib gate) the two legs print SKIP and pass:
@@ -354,7 +475,7 @@ mod tests {
             "{base}?sslmode=verify-full&sslrootcert={}",
             encode_simple(&ca)
         );
-        let conn = PgConn::connect(&dsn, 0, Duration::from_secs(10))
+        let conn = PgConn::connect_target(&dsn, 0, Duration::from_secs(10))
             .await
             .expect(
                 "LAZYVIEW_TLS=verify-full must connect to a TLS server whose CA is trusted and \

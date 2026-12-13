@@ -26,8 +26,10 @@
 //!
 //! Gated like every other PostgreSQL leg: the servers come from `LAZYVIEW_TEST_PG_DSNS`, and
 //! `LAZYVIEW_TEST_REQUIRE_PG=1` (which CI's PostgreSQL jobs always set) turns a missing one into
-//! a failure instead of a printed SKIP. These are ordinary tables, not a replication slot, so
-//! the source floor does not apply: the suite runs on every major CI boots, pg16 through pg19.
+//! a failure instead of a printed SKIP. These are ordinary tables, not a replication slot, so it
+//! is not the source floor that bounds the list: the suite runs on every major CI boots as a
+//! target, pg17 through pg19, and the target's own floor (`MIN_TARGET_MAJOR`, the owner's
+//! 2026-12-06 ruling) is the same 17.
 
 mod common;
 
@@ -232,7 +234,9 @@ SELECT 'vw|' || n.nspname || '|' || c.relname || '|' || pg_catalog.pg_get_viewde
 /// a clean run look like a migrating one). The comment branch picks the table's own comment by
 /// `objsubid = 0`, not by the catalog the row describes: that column answers to `classid` up to
 /// pg16 and to `classoid` from pg17 (the servers found the first name), so naming either would
-/// pin this suite to a major — and the pg16 leg here is CI's, not a local one.
+/// pin this suite to a major. The grid has not booted a 16 server since the target floor of
+/// 2026-12-06, but the statement keeps the spelling that answers on both sides of it: a suite
+/// that only works on the majors CI happens to run is a suite that cannot be run anywhere else.
 const WATERMARK_SQL: &str = "
 SELECT 'cls|' || n.nspname || '|' || c.relname || '|' || c.relkind::text || '|' || c.oid::text || '|'
        || COALESCE(c.relfilenode::text, '0') || '|' || c.relnatts::text || '|' || COALESCE(c.relam::text, '-')

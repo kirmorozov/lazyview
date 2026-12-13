@@ -22,7 +22,7 @@ use super::{dsn_with_db, oracle};
 /// One PostgreSQL server from `LAZYVIEW_TEST_PG_DSNS` (a target, never a source).
 #[derive(Debug, Clone)]
 pub struct Server {
-    /// Flavor label from `LAZYVIEW_TEST_PG_DSNS`, e.g. `pg16`.
+    /// Flavor label from `LAZYVIEW_TEST_PG_DSNS`, e.g. `pg17`.
     pub flavor: String,
     /// DSN as given; its database is the admin database, test schemas live next to it.
     pub base_dsn: String,
