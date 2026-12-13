@@ -1,5 +1,5 @@
 //! One lane per target: at most one job in flight, the flush schedule, retry holds, pause, and the
-//! caller's own (executor) jobs. Copy set: std only. Time comes in as `now`: tests use a fake clock.
+//! caller's own (executor) jobs. Host-neutral (H2): std only. Time comes in as `now`: tests use a fake clock.
 //! A target's chunks run one after the other, and one chunk never holds an id twice, so the last
 //! read of an id is the last one sent (keymap §4).
 

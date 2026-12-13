@@ -20,7 +20,7 @@
 //! (the owner's RDS-standard list, 2026-12-04: no superuser, the DBA's role owns the
 //! tables); the control-store setting moves the endpoint, not the dialect.
 //!
-//! Host code, not copy-set (D5): it reaches PostgreSQL through `tokio_postgres`, quotes
+//! Host code (D5): it reaches PostgreSQL through `tokio_postgres`, quotes
 //! through the target's **one** PostgreSQL identifier quoter
 //! ([`crate::target::postgres::quote_ident`] — a second quoter or text codec is a guard
 //! finding, source plan §0.2) and reads and writes the LSN text through

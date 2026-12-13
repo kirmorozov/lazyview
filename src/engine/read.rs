@@ -12,7 +12,7 @@ use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout};
-use crate::source::{self, mysql};
+use crate::source;
 use crate::target;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::{Conn, Value};
@@ -27,9 +27,9 @@ impl ReadRole {
 }
 
 /// The operator's setting that turns the read endpoint on, as every refusal text names it. The
-/// copied flavor files (`src/source/{mysql,maria}.rs`, lazy-wire-fire's copy set) never name a
-/// setting of their own: the host hands this name to `source::read_preflight` — one setter, so a
-/// copy of those files names its own setting instead of lazyview's.
+/// flavor files (`src/source/{mysql,maria}.rs`) name no setting of their own: the host hands this
+/// name to `source::read_preflight` — one setter, so another host of those files names its own
+/// setting instead of lazyview's.
 pub(super) const READ_SETTING: &str = "LAZYVIEW_READ_DSN";
 
 /// The allowance, in ms, added to the operator's batch bound ([`READ_SETTING`] /
@@ -128,23 +128,11 @@ pub(super) async fn wait_for_read_position(
             Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
         };
     }
-    let r =
-        match flavor {
-            Flavor::MySql => mysql::gtid_wait_timeout(conn, target, ceil_s).await,
-            Flavor::Percona => source::percona::gtid_wait(conn, target, ceil_s).await,
-            Flavor::MariaDb => source::maria::gtid_wait(conn, target, ceil_s).await,
-            // A PostgreSQL read endpoint has no GTID set to wait on: its fence is the fail-closed
-            // `pg_last_wal_replay_lsn() >= needed_lsn` on the read connection (read-endpoint plan
-            // PR G, ha plan §4), which no MySQL wait can stand in for. Nothing reaches this arm —
-            // `Reader::arm_of` refuses the family and the read-endpoint wiring is the same PR that
-            // would give it this fence — so the honest answer is the refusal, never an `Ok` that
-            // lets the batch read stale.
-            Flavor::Postgres => return Err(lag_error(endpoint, target, bound_ms).context(
-                "PostgreSQL read endpoints are not supported yet (read-endpoint plan PR G): the \
-                 fence for this flavor is pg_last_wal_replay_lsn() >= needed_lsn, never a MySQL \
-                 GTID wait",
-            )),
-        };
+    // One question, asked of the flavor: `WAIT_FOR_EXECUTED_GTID_SET` with this operator cap on the
+    // MySQL family (Percona's is MySQL's, reached through `percona.rs`), MariaDB's own wait on
+    // MariaDB, and a refusal on the family that has no set to wait on (S4f: the statements are the
+    // flavor modules', the engine holds no per-product table of them).
+    let r = source::gtid_wait(conn, flavor, target, ceil_s).await;
     match r {
         Ok(Some(Some(0))) => Ok(()),
         Ok(Some(Some(n))) => Err(lag_error(endpoint, target, bound_ms).context(format!(

@@ -105,6 +105,20 @@ pub fn servers_or_skip(test: &str) -> Option<Vec<Server>> {
     }
 }
 
+/// One line per PostgreSQL leg that ran for real, written past libtest's capture (like `SKIP`),
+/// so a CI step counts from its own output the legs it executed instead of trusting a skip note.
+/// The one writer of the `PG-LEG` line the grid counts (`integration-pg`, steps
+/// `indexes (postgres target)` and `throughput (postgres target)`): `tests/indexes.rs` passes the
+/// case id as `leg`, `tests/bench_throughput.rs` passes the shape name.
+pub fn leg_ran(test: &str, leg: &str, server: &Server) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "PG-LEG {test} {leg}: ran on {}",
+        server.flavor
+    );
+}
+
 fn qid(id: &str) -> String {
     format!("\"{}\"", id.replace('"', "\"\""))
 }

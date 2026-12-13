@@ -6,9 +6,6 @@
 //! is what makes "call into `mysql.rs`, never copy it" checkable from the layout alone. The
 //! generic side reaches this file from [`crate::binlog::connect`]'s preflight and from
 //! [`crate::source::Flavor`]'s product detection; `Flavor::Percona` shares every other MySQL arm.
-//!
-//! Copy set: `std` + `anyhow` + `mysql_async` only, no `crate::` beyond the copy set, no
-//! environment variables (a knob is a parameter the caller passes), no logging.
 
 /// The MySQL family's preflight check on `binlog_row_value_options`: PARTIAL_JSON row images
 /// carry a diff instead of the values, so they are rejected. The probe is the network edge and
@@ -49,3 +46,8 @@ pub(crate) use crate::source::mysql::caps;
 /// wait on it: Percona's fence is the GTID wait, then the commit-order row it reaches through
 /// [`crate::source::mysql`].
 pub(crate) use crate::source::mysql::snapshot_position_is_watermark;
+
+/// Which server wrote this binlog, and whether a saved set can anchor a dump: both are MySQL-family
+/// answers, so Percona reaches them through this file like every other answer here (the forwarding
+/// rule of the header). A Percona-only difference is a body in this file that stops forwarding.
+pub(crate) use crate::source::mysql::{dump_anchor_gap, DUMP_ANCHOR_NEEDS_STATE, IDENTITY_SQL};

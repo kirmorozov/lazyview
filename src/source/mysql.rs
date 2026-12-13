@@ -7,9 +7,6 @@
 //!
 //! The commit-order fence lives in [`crate::fence`], reached through these lines; per issue #57
 //! it must never be ported to PostgreSQL.
-//!
-//! Copy set: `std` + `anyhow` + `mysql_async` only, no `crate::` beyond the copy set, no
-//! environment variables (a knob is a parameter the caller passes), no logging.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -75,6 +72,27 @@ pub(crate) fn caps() -> SourceCaps {
         gtid: false,
     }
 }
+
+/// The MySQL family's statement of *which server* it is: the uuid every event of its binlog
+/// carries. A saved position means something only on the server that wrote it, so the engine asks
+/// one question of the flavor ([`crate::source::Flavor::identity_sql`]) and this file answers with
+/// the variable that holds the answer on these servers (S4f: the statement is the flavor's, the
+/// engine holds no table of per-product SQL).
+pub(crate) const IDENTITY_SQL: &str = "SELECT CAST(@@server_uuid AS CHAR)";
+
+/// The MySQL family's answer to `Flavor::dump_anchor_gap`: the family has no such rule. Its server
+/// locates a dump from the set alone — there is no second state (`@@GLOBAL.gtid_binlog_state`) whose
+/// unrecognised `domain-server` pair can make the requested dump a dead connect, so nothing holds a
+/// resume back to the file/pos anchor here. The flavor that has the rule answers it itself
+/// ([`crate::source::maria::dump_state_unnamed`]).
+pub(crate) fn dump_anchor_gap() -> Option<String> {
+    None
+}
+
+/// The MySQL family's answer to `Flavor::dump_anchor_needs_state`: `false` — with no rule to apply,
+/// there is no state read to pay for (the check above is the same `None` for every server of this
+/// family, and it costs the caller no statement).
+pub(crate) const DUMP_ANCHOR_NEEDS_STATE: bool = false;
 
 /// The MySQL family's answer to `Flavor::snapshot_position_is_watermark`: `false`. What its
 /// `binlog_snapshot_%` status variables report is the raw binlog write position, and events are

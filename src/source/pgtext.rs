@@ -1,4 +1,4 @@
-//! The PostgreSQL **text** codec, in the copy set: the parsers that turn one cell of a value
+//! The PostgreSQL **text** codec: the parsers that turn one cell of a value
 //! PostgreSQL *printed* into the `Value` shape the `mv` layout's `normalize` keeps.
 //!
 //! # Why this file exists (and why the parsers are not in `src/target/postgres.rs`)
@@ -13,11 +13,11 @@
 //!   through the type's output function, so a `date` arrives as `2024-02-29` and a `bytea` as
 //!   `\x0102ff`.
 //!
-//! The second of those lives in `src/datum.rs`, which is copy set: it must compile under
+//! The second of those lives in `src/datum.rs`, a shared library module: it must compile under
 //! `--no-default-features`, where the target is not built at all (`mysql_async::Value` and these
-//! parsing rules are the whole of what it needs, and both are copy-set dependencies). So the
+//! parsing rules are the whole of what it needs). So the
 //! parsers live here, in the source seam: they name `std` and `mysql_async` only, which keeps
-//! this file inside the copy set and inside D5 (nothing under `src/source/` reaches a host
+//! this file inside D5 (nothing under `src/source/` reaches a host
 //! module), and the target calls them from here — one codec, one home (issue #57 §0.2,
 //! *a second parser is a guard finding*). That the two readers still agree is not a convention:
 //! the target's own tests assert, per type family, that `Datum::from_pg_text` answers what
