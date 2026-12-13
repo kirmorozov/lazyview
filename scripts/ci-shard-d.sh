@@ -262,6 +262,13 @@ fi
 #                                            on these seven, the same gate; a cell has no
 #                                            PostgreSQL SOURCE to run a plan read against,
 #                                            so each would only print a SKIP (S3b, #57)
+#   pgsrc_decoded_row_reads_every_type_fam..-> runs for real: integration-pgsrc, the step
+#   ily_the_server_prints                        "row decode, one column per type family
+#                                            (pg17 + pg18 + pg19, blocking)": that binary, --exact on
+#                                            this test, the same gate; a cell has no PostgreSQL source
+#                                            to print the text this leg decodes — pgoutput sends
+#                                            every value through the type's output function, so the
+#                                            ground truth is the server's own rendering (S2h, #57)
 #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
 #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
 # (the list above is now scripts/ci-cells.sh --skips, printed here for the log: both

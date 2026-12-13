@@ -26,6 +26,25 @@ fn parsed(bytes: &[u8]) -> Message<'_> {
     pgoutput::parse(bytes).expect("a captured message parses")
 }
 
+/// The layout of a `width`-cell image, **copied** out of the cache for the compares below.
+///
+/// `RelationMaps::image` answers by reference — that is S2h's hot-path rule, no reference-count
+/// bump per row (`RowRead::read` is a `&ImageRead` for the same reason) — and a test comparing a
+/// layout is a test's convenience, not a cost the stream pays.
+fn image_of(maps: &RelationMaps, rel_id: u32, width: usize) -> ImageRead {
+    maps.image(rel_id, width).unwrap().clone()
+}
+
+/// The old-image answer of the standalone rule, unwrapped for the compares (the rule itself is
+/// `row`'s too, so a test of the per-row question below needs no second spelling of it).
+fn old_image_of<'a>(
+    maps: &'a RelationMaps,
+    rel_id: u32,
+    old: Option<(OldTuple, Tuple<'_>)>,
+) -> OldImage<'a> {
+    maps.old_image(rel_id, old).unwrap()
+}
+
 /// The catalog answer for a table: `rows` are its `pg_attribute` rows in `attnum` order, and its
 /// primary key is its first column, which is what every captured fixture table has.
 fn table(schema: &str, name: &str, rows: Vec<AttributeRow>) -> Arc<TableInfo> {
@@ -143,10 +162,7 @@ fn the_relation_message_maps_every_row_image_that_follows_it() {
     };
     assert_eq!(rel_id, FULL);
     assert_eq!(new.len(), 3);
-    assert_eq!(
-        maps.image(rel_id, new.len()).unwrap(),
-        ImageRead::Positional
-    );
+    assert_eq!(image_of(&maps, rel_id, new.len()), ImageRead::Positional);
     assert_eq!(maps.table(rel_id).unwrap().name, "lv_s2f_full");
 
     // The `U`: its old tuple is the whole old row, and it reads by the same positions.
@@ -158,13 +174,10 @@ fn the_relation_message_maps_every_row_image_that_follows_it() {
     assert_eq!(kind, OldTuple::Full);
     assert_eq!(old_tuple.len(), 3, "(1, 'hello', 10.5)");
     assert_eq!(
-        maps.old_image(rel_id, Some((kind, old_tuple))).unwrap(),
-        OldImage::Full(ImageRead::Positional)
+        old_image_of(&maps, rel_id, Some((kind, old_tuple))),
+        OldImage::Full(&ImageRead::Positional)
     );
-    assert_eq!(
-        maps.image(rel_id, new.len()).unwrap(),
-        ImageRead::Positional
-    );
+    assert_eq!(image_of(&maps, rel_id, new.len()), ImageRead::Positional);
 
     // The `D` is the same question, and the same answer.
     let bytes = unhex(DELETE_FULL);
@@ -172,9 +185,94 @@ fn the_relation_message_maps_every_row_image_that_follows_it() {
         panic!("the fixture is a DELETE")
     };
     assert_eq!(
-        maps.old_image(rel_id, Some(old)).unwrap(),
-        OldImage::Full(ImageRead::Positional)
+        old_image_of(&maps, rel_id, Some(old)),
+        OldImage::Full(&ImageRead::Positional)
     );
+}
+
+/// 1b — The per-row question, in one probe of the cache. [`RelationMaps::row`] is what
+/// `PgReader::decoded_row` asks of every record: the width check and the old-image rule of one
+/// record, from one entry, answered either as a whole row to read (both sides, and the layout
+/// **by reference** — the row path clones nothing) or as a fence with the reason. A caller can never
+/// see half of that: there is no answer that says "the new image is fine", because applying the new
+/// image of a record whose old image is unreadable is the wrong view the fence exists to prevent.
+#[test]
+fn one_probe_answers_both_images_of_a_record_or_fences_the_record() {
+    let mut maps = RelationMaps::default();
+    install(
+        &mut maps,
+        REL_FULL,
+        table("public", "lv_s2f_full", items_rows()),
+    )
+    .unwrap();
+
+    let update = unhex(UPDATE_FULL);
+    let Message::Update { rel_id, old, new } = parsed(&update) else {
+        panic!("the fixture is an UPDATE")
+    };
+
+    // The whole old row of a FULL table: one answer, both sides, read by positions over the three
+    // catalog columns.
+    let answer = maps.row(rel_id, true, Some(new), old).unwrap();
+    let RowAnswer::Readable(r) = &answer else {
+        panic!("a record with the whole old row is a row to read, not {answer:?}")
+    };
+    assert_eq!(r.columns.len(), 3, "the columns the slots decode by");
+    assert_eq!(*r.read, ImageRead::Positional);
+    assert_eq!(
+        r.old,
+        Some(OldImage::Full(&ImageRead::Positional)),
+        "the old side is answered against the same entry as the new one"
+    );
+
+    // An insert carries no old tuple by design, and that is not a fence.
+    let insert = unhex(INSERT_FULL);
+    let Message::Insert { new, .. } = parsed(&insert) else {
+        panic!("the fixture is an INSERT")
+    };
+    let answer = maps.row(rel_id, false, Some(new), None).unwrap();
+    let RowAnswer::Readable(r) = &answer else {
+        panic!("an insert is a row to read, not {answer:?}")
+    };
+    assert_eq!(r.old, None, "and nothing to read on its old side");
+
+    // The same record with the old row missing is a different record: fenced, and the caller applies
+    // none of it (`a_u_with_a_short_old_image_never_reaches_a_partial_row` is the captured shape).
+    assert_eq!(
+        maps.row(rel_id, true, Some(new), None).unwrap(),
+        RowAnswer::Fenced(why::NO_OLD_IMAGE)
+    );
+
+    // A tuple whose width no layout of the relation has — the mid-ALTER case test 4 captures — is
+    // fenced the same way, rather than read positionally over a column list it does not match.
+    install(
+        &mut maps,
+        REL_FULL_ADDED,
+        table(
+            "public",
+            "lv_s2f_full",
+            vec![
+                plain("id", "integer"),
+                plain("v", "text"),
+                plain("n", "numeric(10,2)"),
+                plain("c", "integer"),
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        maps.row(rel_id, false, Some(new), None).unwrap(),
+        RowAnswer::Fenced(why::UNREADABLE_IMAGE),
+        "three cells are no image of a relation the stream just described with four"
+    );
+
+    // And a relation no `Relation` message described is the loud answer it has always been: an
+    // error naming what probably happened, never a row skipped.
+    assert!(maps
+        .row(FULL + 1, false, Some(new), None)
+        .unwrap_err()
+        .to_string()
+        .contains("no `Relation` message described"));
 }
 
 /// 2 — A `U` with a short old image never reaches a partial row. Both shapes of a table whose
@@ -199,12 +297,9 @@ fn a_u_with_a_short_old_image_never_reaches_a_partial_row() {
     };
     assert!(old.is_none(), "pg17 sends no old tuple here");
     // The new row is still a row of this relation, and is read by positions.
+    assert_eq!(image_of(&maps, rel_id, new.len()), ImageRead::Positional);
     assert_eq!(
-        maps.image(rel_id, new.len()).unwrap(),
-        ImageRead::Positional
-    );
-    assert_eq!(
-        maps.old_image(rel_id, old).unwrap(),
+        old_image_of(&maps, rel_id, old),
         OldImage::Unknown(why::NO_OLD_IMAGE)
     );
 
@@ -223,7 +318,7 @@ fn a_u_with_a_short_old_image_never_reaches_a_partial_row() {
          with NULL, so a width check alone would read it as a full old row"
     );
     assert_eq!(
-        maps.old_image(rel_id, Some((kind, old_tuple))).unwrap(),
+        old_image_of(&maps, rel_id, Some((kind, old_tuple))),
         OldImage::Unknown(why::KEY_ONLY_OLD_IMAGE)
     );
 }
@@ -255,7 +350,7 @@ fn a_row_of_a_relation_no_message_described_is_a_loud_error() {
         assert!(maps.table(rel_id).is_err());
     }
     // And the described relation is still answerable afterwards: the error asked for nothing.
-    assert_eq!(maps.image(FULL, 3).unwrap(), ImageRead::Positional);
+    assert_eq!(image_of(&maps, FULL, 3), ImageRead::Positional);
 }
 
 /// 4 — A `Relation` message that describes a changed definition invalidates the cached entry: the
@@ -307,7 +402,7 @@ fn a_changed_relation_invalidates_the_cached_entry() {
     let (kind, old_tuple) = old.expect("the identity is FULL in both definitions");
     assert_eq!(old_tuple.len(), 4, "four cells, three columns in the cache");
     assert_eq!(
-        maps.old_image(rel_id, Some((kind, old_tuple))).unwrap(),
+        old_image_of(&maps, rel_id, Some((kind, old_tuple))),
         OldImage::Unknown(why::SHORT_OLD_IMAGE)
     );
 
@@ -329,11 +424,8 @@ fn a_changed_relation_invalidates_the_cached_entry() {
     let Message::Insert { rel_id, new } = parsed(&bytes) else {
         panic!("the fixture is an INSERT")
     };
-    assert_eq!(
-        maps.image(rel_id, new.len()).unwrap(),
-        ImageRead::Positional
-    );
-    assert_eq!(maps.image(rel_id, 3).unwrap(), ImageRead::Refused);
+    assert_eq!(image_of(&maps, rel_id, new.len()), ImageRead::Positional);
+    assert_eq!(image_of(&maps, rel_id, 3), ImageRead::Refused);
 
     // The new UPDATE's old image is the four-column row, and the catalog answer is the new one.
     let bytes = unhex(UPDATE_FULL_ADDED);
@@ -342,8 +434,8 @@ fn a_changed_relation_invalidates_the_cached_entry() {
     };
     let (kind, old_tuple) = old.expect("the identity is still FULL");
     assert_eq!(
-        maps.old_image(rel_id, Some((kind, old_tuple))).unwrap(),
-        OldImage::Full(ImageRead::Positional)
+        old_image_of(&maps, rel_id, Some((kind, old_tuple))),
+        OldImage::Full(&ImageRead::Positional)
     );
     assert_eq!(maps.table(rel_id).unwrap().columns.len(), 4);
     // The new definition matches itself, so the next re-send asks the catalog nothing either.
@@ -383,7 +475,7 @@ fn pg17_publishes_no_generated_column_and_the_image_lands_on_the_right_columns()
         3,
         "id, a, b — the STORED column is not on the wire"
     );
-    let ImageRead::Mapped(map) = maps.image(rel_id, new.len()).unwrap() else {
+    let ImageRead::Mapped(map) = image_of(&maps, rel_id, new.len()) else {
         panic!("an image with a column left out is read through a map")
     };
     // Slot 2 is `b`, the catalog's fourth column; the generated column has no slot at all.
@@ -405,16 +497,16 @@ fn pg17_publishes_no_generated_column_and_the_image_lands_on_the_right_columns()
     };
     let (kind, old_tuple) = old.expect("REPLICA IDENTITY FULL");
     assert_eq!(
-        maps.old_image(rel_id, Some((kind, old_tuple))).unwrap(),
-        OldImage::Full(ImageRead::Mapped(map.clone()))
+        old_image_of(&maps, rel_id, Some((kind, old_tuple))),
+        OldImage::Full(&ImageRead::Mapped(map.clone()))
     );
     let bytes = unhex(DELETE_GEN17);
     let Message::Delete { rel_id, old } = parsed(&bytes) else {
         panic!("the fixture is a DELETE")
     };
     assert_eq!(
-        maps.old_image(rel_id, Some(old)).unwrap(),
-        OldImage::Full(ImageRead::Mapped(map))
+        old_image_of(&maps, rel_id, Some(old)),
+        OldImage::Full(&ImageRead::Mapped(map))
     );
 }
 
@@ -447,7 +539,7 @@ fn pg18_publishes_the_stored_generated_column_and_never_the_virtual_one() {
     };
     assert_eq!(rel_id, PUBGEN18);
     assert_eq!(new.len(), 4, "id, a, g_stored, b");
-    let ImageRead::Mapped(map) = maps.image(rel_id, new.len()).unwrap() else {
+    let ImageRead::Mapped(map) = image_of(&maps, rel_id, new.len()) else {
         panic!("the VIRTUAL column is left out, so the image is mapped")
     };
     assert_eq!(
@@ -469,7 +561,7 @@ fn pg18_publishes_the_stored_generated_column_and_never_the_virtual_one() {
     };
     assert_eq!(old.1.len(), 4);
     assert_eq!(
-        maps.old_image(rel_id, Some(old)).unwrap(),
+        old_image_of(&maps, rel_id, Some(old)),
         OldImage::Unknown(why::KEY_ONLY_OLD_IMAGE)
     );
 }
@@ -503,7 +595,7 @@ fn pg19_leaves_the_virtual_generated_column_the_default_makes_out_of_every_image
     };
     assert_eq!(rel_id, VIRT19);
     assert_eq!(new.len(), 3);
-    let ImageRead::Mapped(map) = maps.image(rel_id, new.len()).unwrap() else {
+    let ImageRead::Mapped(map) = image_of(&maps, rel_id, new.len()) else {
         panic!("an image with a column left out is read through a map")
     };
     assert_eq!(map.column_of(0), Some(0));
@@ -533,7 +625,7 @@ fn pg19_leaves_the_virtual_generated_column_the_default_makes_out_of_every_image
         panic!("the fixture is an INSERT")
     };
     assert_eq!(rel_id, NOGEN18);
-    let ImageRead::Mapped(map) = maps18.image(rel_id, new.len()).unwrap() else {
+    let ImageRead::Mapped(map) = image_of(&maps18, rel_id, new.len()) else {
         panic!("both generated columns are left out")
     };
     assert_eq!(map.column_of(2), Some(3));
@@ -575,13 +667,13 @@ fn a_publication_that_hides_a_plain_column_is_refused_not_guessed() {
     );
 
     // The rows of that relation are refused, and an old image of it is fenced rather than applied.
-    assert_eq!(maps.image(FULL, 3).unwrap(), ImageRead::Refused);
+    assert_eq!(image_of(&maps, FULL, 3), ImageRead::Refused);
     let bytes = unhex(DELETE_FULL);
     let Message::Delete { rel_id, old } = parsed(&bytes) else {
         panic!("the fixture is a DELETE")
     };
     assert_eq!(
-        maps.old_image(rel_id, Some(old)).unwrap(),
+        old_image_of(&maps, rel_id, Some(old)),
         OldImage::Unknown(why::UNRECONCILED_RELATION)
     );
 }
@@ -632,8 +724,8 @@ fn a_full_old_image_answers_an_unchanged_toast_cell() {
     };
     let (kind, old_tuple) = old.expect("the identity is FULL");
     assert_eq!(
-        maps.old_image(rel_id, Some((kind, old_tuple))).unwrap(),
-        OldImage::Full(ImageRead::Positional),
+        old_image_of(&maps, rel_id, Some((kind, old_tuple))),
+        OldImage::Full(&ImageRead::Positional),
         "the old image is the whole row, unchanged-toasted cells in the new tuple included"
     );
     // The value the 'u' stands for is in the old image, so whoever reads that column reads the old
