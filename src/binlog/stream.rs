@@ -9,8 +9,8 @@ use crate::source::mysql::{
     xa_prepare_event, DecodeTwin, Payload, QueryKind,
 };
 use crate::source::{
-    is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, Skip, Step,
-    Undecodable, ACCESS_DENIED_CODES,
+    is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, server_identity,
+    ServerChanged, Skip, Step, Undecodable, ACCESS_DENIED_CODES,
 };
 use mysql_async::binlog::events::OptionalMetadataField;
 
@@ -943,6 +943,9 @@ pub struct BinlogReader {
     /// The parent the consumer supplied for the batch spans ([`BinlogReader::set_parent`]): the
     /// embedder's own read-loop span, so a copied reader hangs its spans under it.
     parent: Option<otel::TraceParent>,
+    /// The identity of the server this connection reached, read before the dump was requested
+    /// ([`BinlogReader::connect_on`], #684); `None` when the connect was not asked to check one.
+    server: Option<String>,
 }
 
 impl BinlogReader {
@@ -990,10 +993,53 @@ impl BinlogReader {
         gtid: Option<&str>,
         heartbeat: Duration,
     ) -> Result<Self> {
+        Self::connect_on(opts, server_id, flavor, from, gtid, heartbeat, None).await
+    }
+
+    /// [`BinlogReader::connect_gtid`] on a named server (#684). `from` and `gtid` belong to one
+    /// server: a binlog position means something only in the binlog it names, and a set is
+    /// continuous only on a server whose history holds it. An endpoint name does not pin that
+    /// server — a VIP or DNS failover, or a proxy, moves it under a running stream, and the next
+    /// connect lands on another server with the same name. So with `server` given, the connection
+    /// reads the identity of the server it reached ([`server_identity`]) first, and when `server`
+    /// is not empty and names another server it is refused with [`ServerChanged`]: no dump is
+    /// requested, so the other server's file and position never reach this one. An empty
+    /// `server` reads the identity without refusing (a caller that has none yet learns it from
+    /// [`BinlogReader::server_identity`]); `None` reads nothing and is `connect_gtid` exactly.
+    ///
+    /// An identity that cannot be read fails the connect, like any other failed step of it: an
+    /// unanswered question never opens the stream.
+    ///
+    /// Cost: one `SELECT` per connection, on the connect path; nothing per event.
+    pub async fn connect_on(
+        opts: Opts,
+        server_id: u32,
+        flavor: Flavor,
+        from: &Position,
+        gtid: Option<&str>,
+        heartbeat: Duration,
+        server: Option<&str>,
+    ) -> Result<Self> {
         let gtid = gtid.map(str::trim).filter(|g| !g.is_empty());
         let mut conn = Conn::new(opts)
             .await
             .context("opening the binlog connection")?;
+        let server = match server {
+            None => None,
+            Some(expected) => {
+                let found = server_identity(&mut conn, flavor)
+                    .await
+                    .context("reading the identity of the server the binlog connection reached")?;
+                if !expected.is_empty() && found != expected {
+                    let _ = conn.disconnect().await;
+                    return Err(anyhow::Error::new(ServerChanged {
+                        expected: expected.to_string(),
+                        found,
+                    }));
+                }
+                Some(found)
+            }
+        };
         if flavor == Flavor::MariaDb {
             maria::prepare_connection(&mut conn).await?;
         }
@@ -1060,6 +1106,7 @@ impl BinlogReader {
             tx_events: 0,
             tx_rows: 0,
             parent: None,
+            server,
         };
         // Validate the request: the server answers with a fake ROTATE or an error (e.g. 1236).
         let first = tokio::time::timeout(Duration::from_secs(30), reader.stream.next())
@@ -1080,6 +1127,12 @@ impl BinlogReader {
 
     pub fn flavor(&self) -> Flavor {
         self.t.flavor
+    }
+
+    /// The identity of the server this connection reached, read before the dump was requested
+    /// ([`BinlogReader::connect_on`]); `None` when the connect was not asked to check one.
+    pub fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
     }
 
     /// Position after the last event read. Only `Commit` / `Statement` positions are safe resume
