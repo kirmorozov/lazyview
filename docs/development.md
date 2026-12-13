@@ -1028,11 +1028,12 @@ Workflows in `.github/workflows/`:
     `soak-smoke` of `soak.yml` is NEVER a pull request's check, not `ci:full` and not a diff of the
     soak's own files, and that is held in three places, none of them the wording of a job's `if:`:
     `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails the map if
-    it ever stops doing that; `soak.yml` has no `pull_request` trigger at all (`workflow_call` and
-    `workflow_dispatch` only, `.github/workflows/soak.yml:46-60`) and the self-test fails if it grows
-    one, or if `ci.yml` ever calls `soak.yml`; and `soak-proved` turns any run of that graph red whose
-    smoke did not actually run and pass, so an excluded leg cannot pass as a nightly that ran. It is
-    the nightly's on `main` and a manual run of the nightly's on a branch.
+    it ever stops doing that; `soak.yml` has no `pull_request` trigger at all — grep `^on:` of
+    `.github/workflows/soak.yml` for it (`workflow_call` and `workflow_dispatch` only, main
+    ~:46-60) — and the self-test fails if it grows one, or if `ci.yml` ever calls `soak.yml`; and
+    `soak-proved` turns any run of that graph red whose smoke did not actually run and pass, so an
+    excluded leg cannot pass as a nightly that ran. It is the nightly's on `main` and a manual run
+    of the nightly's on a branch.
   * a test whose subject is a **PostgreSQL target** (`pg::servers_or_skip`,
     `LAZYVIEW_TEST_PG_DSNS`) does not belong in the catch-all shard of the integration cells: no
     cell has a PostgreSQL server, so there it can only print `SKIP`, and the job-ending skip guard
@@ -1222,13 +1223,14 @@ Workflows in `.github/workflows/`:
   `workflow_dispatch` of the nightly takes `scale_only` or `throughput_only` (default off) to run
   one of the two alone: how a branch proves a check without running the soak graph. Its third box,
   `long_soak`, asks the called graph for the two advisory cluster legs, and the `soak` job forwards it
-  COERCED — `long_soak: ${{ inputs.long_soak == true }}` (`.github/workflows/nightly.yml:335`). The
-  `== true` is the fix, not decoration (#717): `inputs` exists only for `workflow_dispatch`, so the
-  bare `${{ inputs.long_soak }}` hands the call a null on the schedule and GitHub refuses the whole
-  call before the called graph is built — #717's nightly went red with `nightly.yml`'s own jobs green,
-  no `soak.yml` job at all, and no failed step in the log. Rule 11 of `scripts/ci-cells.sh --self-test`
-  pins the coercion, so tidying it back to the bare input fails the map instead of reopening the
-  issue.
+  COERCED — the line `long_soak: ${{ inputs.long_soak == true }}` in the `soak` job's `with:`
+  (`.github/workflows/nightly.yml`, main ~:335 — grep for that exact string, the needle rule 11
+  greps for). The `== true` is the fix, not decoration (#717): `inputs` exists only for
+  `workflow_dispatch`, so the bare `${{ inputs.long_soak }}` hands the call a null on the schedule
+  and GitHub refuses the whole call before the called graph is built — #717's nightly went red with
+  `nightly.yml`'s own jobs green, no `soak.yml` job at all, and no failed step in the log. Rule 11
+  of `scripts/ci-cells.sh --self-test` pins the coercion, so tidying it back to the bare input
+  fails the map instead of reopening the issue.
 * `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
   offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
   end-to-end run.
