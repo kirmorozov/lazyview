@@ -324,6 +324,13 @@ tests/tls_harness.rs                     base lts slow pgall
 # rule narrowed back to `base lts slow`: a change to this suite would then stop running the leg, while
 # the cells stay green (the #588 shard-D class, run 47557707367, seen from the other side).
 tests/xa.rs                              base lts slow pg
+# the throughput bench (pg-parity row 1, P2): the source leg stays in shard C (rule 11 pins that
+# cell), and the PostgreSQL-target leg runs in integration-pg -- the step throughput (postgres
+# target), the route tests/indexes.rs and tests/xa.rs above use. The LEGS line below hands the
+# pg-target name to that job and the cells --skip it; rule 2 fails a rule narrowed back to
+# base lts slow, because a change to this suite would then stop running the leg while the cells
+# stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
+tests/bench_throughput.rs                base lts slow pg
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -623,8 +630,34 @@ src/lib.rs                               base lts
 # job) are NOT written here: each leg is a file of scripts/pgsrc-legs.d/ and legs() splices
 # pgsrc_legs_table() below for them -- a row's filter, its units and the names that prove it live in
 # the file that carries the step's command, so a new PG source PR adds one file and never touches
-# this table (the `# ci-run-block:` convention of #707, extended to this job). What stays here is
-# what no leg file owns: the target-side rows and every cell leg.
+# this table (the `# ci-run-block:` convention of #707, extended to this job). The prose of those
+# rows lives above the fields of their file, including the catalog legs of src/pgsrc/catalog.rs
+# (COLUMNS_SQL, the relkind probe with its view/matview/sequence refusals, KEYS_SQL — broken when
+# the audit found it and fixed by S2g part 2 (#689) — and FK_SQL, scripts/pgsrc-legs.d/02-...) and
+# the GROUP BY scoping legs of src/pgsrc/group_scope.rs (Scoping::POSTGRES: GROUP BY <alias>
+# resolving while HAVING <alias> answers 42703, a grouped PRIMARY KEY determining the row while a
+# UNIQUE NOT NULL key, half a composite key, an expression on a key and another table's key in a
+# join all answer 42803, and LATERAL plus DISTINCT ON running on the server while lazyview refuses
+# both by name, scripts/pgsrc-legs.d/20-...): each filter is the whole module, so rule 5 requires
+# every new leg of it by name in its leg file. What stays here is what no leg file owns: the
+# target-side rows, the throughput legs of integration-pg below, and every cell leg.
+# bench_throughput_pg_target (pg-parity inventory row 1, P2, 2026-12-13): the throughput table of
+# tests/bench_throughput.rs with the views on a PostgreSQL TARGET. The name used to live in shard C
+# of the integration job, where no PostgreSQL server exists at all (LAZYVIEW_TEST_PG_DSNS is set
+# only in the three PostgreSQL jobs): the test printed one MEASURED note saying it measured nothing
+# and the cell went green on zero PG numbers — the leg that claims to exist and does not run, which
+# is exactly what the LEGS self-test below exists to catch (its comment tells how the pgsrc line
+# once named pgsrc_replication by hand). The name is a leg of `pg` now: the ci.yml step
+# "throughput (postgres target)" of integration-pg runs it for real — mysql84 next to pg17 on the
+# full tier and pg19 on the fast one, the pair the XA leg uses — with LAZYVIEW_TEST_STRICT=bench_
+# plus REQUIRE_PG=1 (a lost server or a lost opt-in is a FAILED test, tests/common/pg.rs
+# servers_or_skip), the test required BY NAME in the step, a PG-LEG count pin (the indexes step's,
+# tests/common/pg.rs leg_ran) and a refusal of a JSON without windows of leg "pg". The cells lose
+# it to --skips by the rule above, and the SOURCE leg (bench_throughput_shapes) stays in shard C
+# exactly where it is: rule 11 pins that cell as the pull request's correctness gate for this
+# suite, and the nightly table (nightly.yml) stays the advisory report it is. The suite's own rule
+# gained `pg` (the shape of tests/indexes.rs and tests/xa.rs above) so rule 2 routes a change to
+# this suite to the job that runs its PostgreSQL leg.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -661,6 +694,7 @@ tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
 tls_harness         *                                               -
 xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
+bench_throughput    bench_throughput_pg_target                                          pg
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
