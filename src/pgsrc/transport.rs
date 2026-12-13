@@ -75,8 +75,9 @@
 //!   stated once at [`MIN_SOURCE_MAJOR`] and enforced by [`check_server_version`] inside
 //!   [`ReplicationStream::open`]: the session is refused before a slot or a publication exists,
 //!   and nothing below the floor has a code path — no branch on the major, no degraded mode, no
-//!   fallback. PostgreSQL as a TARGET is not this rule and keeps every supported major
-//!   (`src/target/postgres.rs`, pg14-pg19).
+//!   fallback. PostgreSQL as a TARGET is not this rule: it has its own floor, stated once at
+//!   `MIN_TARGET_MAJOR` in `src/target/postgres/connect.rs` (pg17-pg19, the owner's ruling of
+//!   2026-12-06, "we dont need to support <17 target").
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -420,9 +421,11 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
 /// fail over and survive `pg_upgrade`, whose `pg_replication_slots` says why a slot was
 /// invalidated, and whose `CREATE_REPLICATION_SLOT` takes the option syntax the source needs, so
 /// every capability the S-series reads is in the floor's own spelling — no branch on the major,
-/// no fallback. PostgreSQL as a TARGET is a different rule and keeps every supported major, 14-19
-/// (`src/target/postgres.rs`), which is why this sits on the source's connect and not in the
-/// family's code.
+/// no fallback. PostgreSQL as a TARGET is a different rule with its own floor, 17
+/// (`MIN_TARGET_MAJOR` in `src/target/postgres/connect.rs`), which is why this sits on the
+/// source's connect and not in the family's code: the source's floor is a capability question
+/// (logical WAL and the catalog behaviour 17 introduced), the target's is a support decision about
+/// what lazyview will write to. They agree on 17 today and each moves on its own.
 ///
 /// `pub` because one more consumer must *name* the floor without streaming through it: the
 /// readiness verdict ([`crate::pgsrc::ha::judge`]) answers an operator of a below-floor server
