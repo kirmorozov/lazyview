@@ -1291,9 +1291,11 @@ async fn status_said(c: &mut mysql_async::Conn, maria: bool) -> Option<String> {
 ///   `@@gtid_slave_pos`, and `RESET MASTER` moves only the flavor's own binlog state, not that
 ///   position — so restarting that applier resumes where the cutover left it instead of replaying the
 ///   writer's history: the landmine is the MySQL family's, and this arm claims nothing it has not
-///   seen. `@@gtid_binlog_state`, which the leg *does* empty, has no runtime lever on a running
-///   server, and it is #568's subject anyway; what a restart of that applier reads is
-///   `gtid_slave_pos`, and that is what stays intact and proven here. The lane proves the premise and
+///   seen. `@@gtid_binlog_state`, which the leg *does* empty, is the one thing this arm deliberately
+///   does not touch, and the lane measured that this is a choice and not a limitation (phase C:
+///   `SET GLOBAL gtid_binlog_state` on the running reader returns rc=0, so the variable is reachable);
+///   what a restart of that applier reads is `gtid_slave_pos`, and that is what stays intact and
+///   proven here. The lane proves the premise and
 ///   the outcome together (`tmp/lv-worker-promote-cleanup-pair.sh`, phase C): it runs the leg's
 ///   `RESET MASTER` on the pair's reader, reads both GTID variables across it (`@@gtid_slave_pos`
 ///   `0-33414-12` -> `0-33414-12`, so the applier's position survives it; `@@gtid_binlog_state`
@@ -1417,8 +1419,12 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
     }
 
     // The channel carried both canaries, so on the MySQL family the reader now covers the writer's
-    // state — the question the lane's wiring step asks its own pair. MariaDB cannot answer it: the
-    // leg emptied the flavor's `@@gtid_binlog_state` and nothing at runtime rewrites it, so the
+    // state — the question the lane's wiring step asks its own pair. MariaDB cannot be asked it in
+    // those terms: the flavor has no MySQL-style uuid set to compare with. Its applier positions from
+    // `@@gtid_slave_pos`, a `domain-server_id-seq` series of the reader's own (the lane read
+    // `0-33414-12` there), which is neither a superset of the writer's state nor comparable to it.
+    // What the leg does empty on that flavor is `@@gtid_binlog_state`; the lane measured that writing
+    // it is reachable at runtime (`SET GLOBAL` returned rc=0) and this arm still leaves it, so the two
     // canaries above are that flavor's whole proof.
     if !maria {
         let now = executed_state(writer_dsn, maria).await?;
