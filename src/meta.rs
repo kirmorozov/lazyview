@@ -96,6 +96,79 @@ const CURSOR_HEADROOM_BYTES: usize = 512 * 1024;
 /// round-trip check of [`save_position`] is the one that says the server stored what we wrote.
 pub const MAX_CURSOR_BYTES: usize = MEDIUMTEXT_BYTES - CURSOR_HEADROOM_BYTES;
 
+/// The longest text `last_error` holds whole, and so the longest one [`set_last_error`],
+/// [`set_state`] and [`mark_all_error`] hand the server. The same wall as [`MAX_CURSOR_BYTES`], for
+/// the same reason: the value travels inside a statement, so it stays under a server's
+/// `max_allowed_packet` rather than arriving as the server's own packet error. The column has to
+/// hold the widest honest message — a stopped view quotes one whole saved cursor, and that cursor
+/// is bounded by [`MAX_CURSOR_BYTES`] — so the bound here is the column's own, not a smaller one
+/// picked for convenience. Longer than this is a writer that lost its way, and it is refused
+/// ([`state_text`]) rather than cut.
+pub const MAX_ERROR_BYTES: usize = MEDIUMTEXT_BYTES - CURSOR_HEADROOM_BYTES;
+
+/// The longest JSON record `failed_indexes` and `pending_indexes` hold whole, and so the longest
+/// [`set_failed_indexes`] and [`set_pending_indexes`] hand the server. These two columns are written
+/// by the engine alone ([`render_failed_indexes`], [`render_pending_indexes`]): a view declares
+/// dozens of indexes at a hundred-odd bytes each, so four MiB is orders of magnitude above any
+/// record a real view produces, and it stays far under the 16 MiB a MariaDB server caps a statement
+/// at. A record above it means the text grew — a `reason` carrying a server dump, not a view with
+/// ten thousand indexes — and it is refused loudly ([`state_text`]) instead of arriving as half a
+/// record, which the next start would read back as an index list missing entries and try again what
+/// it was told not to try.
+pub const MAX_INDEX_LIST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Columns whose width is a rule rather than a nicety, as `(table, column)`. Each holds a value the
+/// engine reads back and acts on, and the MySQL family — `sql_mode` without `STRICT_TRANS_TABLES`,
+/// which is the servers' default — stores the **first bytes** of an over-long value and answers
+/// success: the row keeps half a message, half a cursor, half an index record, and nobody is told.
+/// That is issue #347's shape, and #600's for the state row's error.
+///
+/// One table, three promises: the `CREATE_*` constants make the column `MEDIUMTEXT`, [`ensure`]
+/// (the setup run) widens one that an older install left narrower, and [`verify`] (the operations
+/// run) refuses to start on a narrow one — naming `lazyview setup` instead of dying later on the
+/// half value. Kept in sync with `CREATE_*` by the unit tests below.
+const MEDIUMTEXT_RULES: &[(&str, &str)] = &[
+    (STATUS, "binlog_cursor"),
+    (STATE, "last_error"),
+    (STATE, "failed_indexes"),
+    (STATE, "pending_indexes"),
+    // The two siblings of the same family, in for the same reason as their neighbours: a cut
+    // `built_indexes` makes the engine mistake its own index for the operator's (the line
+    // [`set_built_indexes`] exists to draw), and a cut `carry_indexes` loses the shape of an
+    // operator's index with no trace at all — both silent, both from the one server behaviour.
+    (STATE, "built_indexes"),
+    (STATE, "carry_indexes"),
+];
+
+/// What to store in one of the [`MEDIUMTEXT_RULES`] columns for `value`.
+///
+/// A value over `bound` is never handed to the server: the width is a rule the server does not
+/// enforce for us (it keeps the first bytes of an over-long value and says nothing), so writing one
+/// would be #347 again — the row holding half a message and nobody knowing. So the whole value is
+/// dropped, the column gets a short marker that states how many bytes were dropped, and one ERROR
+/// names the column and the counts. The caller is not left guessing either: what the row holds is
+/// not what it wrote.
+///
+/// [`save_position`] is the stricter sibling of the same rule: a cut cursor is worse than no cursor
+/// (it is what a resume on another server is checked against), so there the save itself fails
+/// instead of storing a marker.
+fn state_text(column: &str, bound: usize, value: Option<&str>) -> Option<String> {
+    let v = value?;
+    if v.len() <= bound {
+        return Some(v.to_string());
+    }
+    let (dropped, over) = (v.len(), v.len() - bound);
+    tracing::error!(
+        "_lazyview_state.{column} refuses {dropped} bytes: the MEDIUMTEXT column holds at most \
+         {bound}, so it is over by {over} — the whole value is dropped, not cut, and the row keeps \
+         a marker naming the byte count; the writer must report less"
+    );
+    Some(format!(
+        "[lazyview] {column} not stored: {dropped} bytes, {over} over the {bound}-byte bound \
+         (dropped whole, never cut)"
+    ))
+}
+
 const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `name` VARCHAR(64) NULL DEFAULT NULL,
@@ -112,6 +185,17 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// The per-view, per-target state, upserted by the service. `rebuild_served` holds the
 /// `_lazyview.rebuild` value this view and target were last built from: any value above it is a
 /// rebuild request, and this table is the only one the service writes (see `serve_rebuild`).
+///
+/// Every text column here is `MEDIUMTEXT` and bounded ([`MEDIUMTEXT_RULES`], [`MAX_ERROR_BYTES`],
+/// [`MAX_INDEX_LIST_BYTES`]), on #347's precedent — `last_error` first among them, because the
+/// message of a stopped view quotes the saved cursor: `file:pos[g=…]`, and that set is the server's
+/// whole history once the consumed set seeds from the server's own GTID state
+/// ([`crate::source::consumed_state`]). The `TEXT` column of the day kept the first 65,535 bytes and
+/// said nothing, so on a source whose history is large the sentence lost its end: the operator read
+/// `stale: lazyview stopped: saved binlog position mariadb-bin.000011:…` with no verdict after it,
+/// which is the half-sentence that tells them what to do (issue #600). Nothing here can overflow the
+/// width either: a cursor above [`MAX_CURSOR_BYTES`] is refused by [`save_position`] rather than
+/// stored, and a longer message or index record is refused by [`state_text`] — never cut.
 const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   `target` VARCHAR(64) NOT NULL,
@@ -122,11 +206,11 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `state` VARCHAR(16) NOT NULL,
   `managed` TINYINT(1) NOT NULL DEFAULT 0,
   `rebuild_served` BIGINT UNSIGNED NOT NULL DEFAULT 0,
-  `last_error` TEXT NULL,
-  `failed_indexes` TEXT NULL,
-  `pending_indexes` TEXT NULL,
-  `built_indexes` TEXT NULL,
-  `carry_indexes` TEXT NULL,
+  `last_error` MEDIUMTEXT NULL,
+  `failed_indexes` MEDIUMTEXT NULL,
+  `pending_indexes` MEDIUMTEXT NULL,
+  `built_indexes` MEDIUMTEXT NULL,
+  `carry_indexes` MEDIUMTEXT NULL,
   `refreshed_at` TIMESTAMP(3) NULL,
   `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`name`, `target`)
@@ -205,9 +289,12 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         // #278 (owner 2026-12-02): the declared indexes this view and target operate without —
         // refused or broken, recorded once so a restart does not try them again
         // ([`set_failed_indexes`]). The view stays `ready`; this column is its degraded mark.
+        // `MEDIUMTEXT` (#600): an install that gets the column from this entry must not be the one
+        // `verify` then refuses to start on, and an install that already has the old `TEXT` is
+        // widened by [`ensure`] from [`MEDIUMTEXT_RULES`].
         STATE,
         "failed_indexes",
-        "TEXT NULL AFTER `last_error`",
+        "MEDIUMTEXT NULL AFTER `last_error`",
     ),
     (
         // #278 (PR-4, lv-super ruling 2026-12-02): the declared indexes the online pass owes this
@@ -217,7 +304,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         // `CREATE_STATE` gives a fresh one.
         STATE,
         "pending_indexes",
-        "TEXT NULL AFTER `failed_indexes`",
+        "MEDIUMTEXT NULL AFTER `failed_indexes`",
     ),
     (
         // The index model of 2026-12-04: the indexes lazyview BUILT on this view's table FROM a
@@ -227,7 +314,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         // the definition no longer declares" would be the same impossible question.
         STATE,
         "built_indexes",
-        "TEXT NULL AFTER `pending_indexes`",
+        "MEDIUMTEXT NULL AFTER `pending_indexes`",
     ),
     (
         // The index model of 2026-12-04, its second half: the hand-made indexes a REBUILD read off
@@ -237,7 +324,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         // and then died before that pass lost those indexes with no trace at all.
         STATE,
         "carry_indexes",
-        "TEXT NULL AFTER `built_indexes`",
+        "MEDIUMTEXT NULL AFTER `built_indexes`",
     ),
 ];
 
@@ -551,22 +638,27 @@ async fn verify_mysql(conn: &mut Conn, schema: &str, defs_schema: &str) -> Resul
             missing.push(format!("`{STATE}`.name is not utf8mb4_bin"));
         }
     }
-    // The width of the cursor column is a rule, not a nicety: a `TEXT` (or older) column is the
-    // #347 truncation, and only the setup run's `ensure` widens it. Asking here names the fix at
-    // startup (`SetupRequired`), instead of the operations run dying at its first oversized save.
-    if table_present(conn, schema, STATUS).await? {
-        let cursor_type: Option<Option<String>> = conn
+    // Every width of [`MEDIUMTEXT_RULES`] is a rule, not a nicety, for the one reason those columns
+    // share: a value longer than the column is stored as its **first bytes** and the server says
+    // nothing, so the row ends up holding half a cursor (#347), half a stop message (#600), or half
+    // an index record — and only the setup run's [`ensure`] widens it. Asking here turns that into a
+    // startup error that names `lazyview setup`, instead of an operations run that later reads a
+    // half value back and acts on it: a resume that cannot be checked, a stopped view whose row
+    // carries no reason, a list of indexes missing entries the online pass then re-creates.
+    for (table, col) in MEDIUMTEXT_RULES {
+        if !table_present(conn, schema, table).await? {
+            continue; // the column loop above already reported the table itself
+        }
+        let ty: Option<Option<String>> = conn
             .exec_first(
                 "SELECT CAST(DATA_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE \
-                 TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = 'binlog_cursor'",
-                (schema, STATUS),
+                 TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+                (schema, *table, *col),
             )
             .await?;
-        let cursor_type = cursor_type.flatten();
-        if cursor_type.as_deref() != Some("mediumtext") {
-            missing.push(format!(
-                "`{STATUS}`.binlog_cursor is {cursor_type:?}, not mediumtext"
-            ));
+        let ty = ty.flatten();
+        if ty.as_deref() != Some("mediumtext") {
+            missing.push(format!("`{table}`.{col} is {ty:?}, not mediumtext"));
         }
     }
     if !missing.is_empty() {
@@ -667,29 +759,40 @@ async fn ensure_mysql(conn: &mut Conn, schema: &str, defs_schema: &str) -> Resul
         )
         .await?;
     }
-    // `binlog_cursor` widened to MEDIUMTEXT for the resume-by-GTID plan: the cursor text can carry
-    // a whole GTID set (`file:pos[g=…]`), which a few thousand writers could push past VARCHAR(255)
-    // and truncate into a wrong resume, and a long-lived cluster pushes past the 65,535 bytes of the
-    // `TEXT` this column had until #356 (issue #347: 1,332 intervals of `gtid_executed`, the server
-    // kept the first 64 KiB and said nothing). It stays NULL-able because a TEXT/MEDIUMTEXT column
-    // takes no DEFAULT (the status row is first inserted without it, in `coord::claim`, and read
-    // back as "no cursor yet"). The row is still written once per flush on the same cadence — the
-    // payload only grows, from ~30 B to typically <1 KB — so this adds no new writes to the source,
-    // and the cursor is metadata that belongs in the control store (`_lazyview_status`), not the
-    // source. Idempotent: the ALTER runs only while the column is not already MEDIUMTEXT, so an
-    // install that `ensure` created (or widened on an earlier run) does no DDL per start, and an old
-    // install that stopped at VARCHAR(255) or `TEXT` is brought to the same shape by this one path —
-    // the same `MIGRATIONS`/`ensure` path every earlier column change uses, on the metadata server
-    // the status row lives on (`Config::test_meta_dsn`, `dsn` when there is no separate one).
-    let cursor_type: Option<Option<String>> = conn
-        .exec_first(
-            "SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = '_lazyview_status' AND COLUMN_NAME = 'binlog_cursor'",
-            (schema,),
-        )
-        .await?;
-    if cursor_type.flatten().as_deref() != Some("mediumtext") {
-        conn.query_drop("ALTER TABLE `_lazyview_status` MODIFY `binlog_cursor` MEDIUMTEXT NULL")
+    // Every column of [`MEDIUMTEXT_RULES`], widened if an older install left it narrower: the one
+    // path that fixes #347's `binlog_cursor` and #600's state texts, so a rule about a width lives
+    // in one place. Each of these columns holds a value the engine reads back, and the servers'
+    // default `sql_mode` (no `STRICT_TRANS_TABLES`) keeps the first bytes of an over-long value and
+    // answers success — a cut cursor came back as "no cursor this source speaks" at the next start,
+    // a cut `last_error` came back as a stopped view with no reason after the colon, a cut index
+    // record comes back as a list missing entries. All three are the same server behaviour, so they
+    // get the same widening, the same refusal in [`verify`], and the same bound at the writers
+    // ([`state_text`]).
+    //
+    // Idempotent, like every widening here: the ALTER runs only while the column is not already
+    // `MEDIUMTEXT`, so an install this function created does no DDL per start, and an old one —
+    // `VARCHAR(255)`, `TEXT`, whatever it stopped at — is brought to this shape by this one setup
+    // path. The payloads only grow (a cursor from ~30 B to typically <1 KB, an error message to the
+    // kilobytes its quoted cursor needs), on columns written per state change, never per binlog
+    // event, so no new write reaches the source.
+    for (table, col) in MEDIUMTEXT_RULES {
+        let ty: Option<Option<String>> = conn
+            .exec_first(
+                "SELECT LOWER(CAST(DATA_TYPE AS CHAR)) FROM information_schema.COLUMNS WHERE \
+                 TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+                (schema, *table, *col),
+            )
             .await?;
+        // A column this run's own `CREATE_*` or `MIGRATIONS` loop just made is `MEDIUMTEXT` already;
+        // `None` means the column is not there at all, which the loops above have just fixed and
+        // `verify` refuses on, so it is not this loop's business.
+        if ty.flatten().as_deref() == Some("mediumtext") {
+            continue;
+        }
+        conn.query_drop(format!(
+            "ALTER TABLE `{table}` MODIFY `{col}` MEDIUMTEXT NULL"
+        ))
+        .await?;
     }
     // State rows are keyed by the view's table name, which the server compares case-sensitively
     // (lower_case_table_names=0): `Lz_Case` and `lz_case` must not share a row.
@@ -1099,9 +1202,14 @@ pub async fn set_failed_indexes(
     target: &str,
     list: &[FailedIndex],
 ) -> Result<()> {
+    let rendered = render_failed_indexes(list);
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `failed_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (render_failed_indexes(list), name, target),
+        (
+            state_text("failed_indexes", MAX_INDEX_LIST_BYTES, rendered.as_deref()),
+            name,
+            target,
+        ),
     )
     .await?;
     Ok(())
@@ -1150,7 +1258,10 @@ pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
             u.access.into(),
             u.state.into(),
             u.managed.into(),
-            u.error.into(),
+            // Bounded like the two other writers of this column: the message of a stopped view
+            // quotes a saved cursor, and a message the column cannot hold is refused rather than
+            // stored as its first bytes ([`state_text`], #600).
+            state_text("last_error", MAX_ERROR_BYTES, u.error).into(),
             refreshed.into(),
             u.rebuild_served.into(),
             refreshed.into(),
@@ -1165,7 +1276,7 @@ pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
 pub async fn mark_all_error(conn: &mut Conn, reason: &str) -> Result<()> {
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `state` = 'error', `last_error` = ?",
-        (reason,),
+        (state_text("last_error", MAX_ERROR_BYTES, Some(reason)),),
     )
     .await?;
     Ok(())
@@ -1173,6 +1284,10 @@ pub async fn mark_all_error(conn: &mut Conn, reason: &str) -> Result<()> {
 
 /// Sets (`Some`) or clears (`None`) `last_error` of a `ready` state row without touching its state
 /// or `refreshed_at` (a live view whose refreshes fail stays `ready` and keeps being retried).
+///
+/// A message the column cannot hold whole is refused, never cut: [`state_text`] drops it, logs the
+/// ERROR, and writes the marker that says how many bytes were dropped, so the row tells the operator
+/// that what is missing was dropped on purpose (#600).
 pub async fn set_last_error(
     conn: &mut Conn,
     name: &str,
@@ -1181,7 +1296,7 @@ pub async fn set_last_error(
 ) -> Result<()> {
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `last_error` = ? WHERE `name` = ? AND `target` = ? AND `state` = 'ready'",
-        (error, name, target),
+        (state_text("last_error", MAX_ERROR_BYTES, error), name, target),
     )
     .await?;
     Ok(())
@@ -1241,7 +1356,15 @@ pub async fn set_pending_indexes(
 ) -> Result<()> {
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (render_pending_indexes(list), name, target),
+        (
+            state_text(
+                "pending_indexes",
+                MAX_INDEX_LIST_BYTES,
+                render_pending_indexes(list).as_deref(),
+            ),
+            name,
+            target,
+        ),
     )
     .await?;
     Ok(())
@@ -1293,7 +1416,15 @@ pub async fn set_built_indexes(
 ) -> Result<()> {
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (render_built_indexes(list), name, target),
+        (
+            state_text(
+                "built_indexes",
+                MAX_INDEX_LIST_BYTES,
+                render_built_indexes(list).as_deref(),
+            ),
+            name,
+            target,
+        ),
     )
     .await?;
     Ok(())
@@ -1375,7 +1506,15 @@ pub async fn set_carry_indexes(
 ) -> Result<()> {
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `carry_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (render_carry_indexes(list), name, target),
+        (
+            state_text(
+                "carry_indexes",
+                MAX_INDEX_LIST_BYTES,
+                render_carry_indexes(list).as_deref(),
+            ),
+            name,
+            target,
+        ),
     )
     .await?;
     Ok(())
@@ -2236,6 +2375,85 @@ mod tests {
                 unique: false,
                 fulltext: false,
             }]
+        );
+    }
+
+    /// Every column [`MEDIUMTEXT_RULES`] names is created `MEDIUMTEXT` and migrated to `MEDIUMTEXT`,
+    /// and every bound that guards one sits inside the width it guards and past the 65,535 the
+    /// `TEXT` columns stopped at (#600, the promise #347's cursor has:
+    /// `cursor_column_is_the_mediumtext_the_bound_measures`). A rule that outlives the column it
+    /// describes is the bug this catches: `ensure` and `verify` read this table, so a name that
+    /// drifts silently stops widening or stops refusing.
+    #[test]
+    fn state_rules_match_the_columns_they_widen() {
+        for (table, col) in MEDIUMTEXT_RULES {
+            let create = match *table {
+                STATUS => CREATE_STATUS,
+                STATE => CREATE_STATE,
+                other => panic!("{other} is in MEDIUMTEXT_RULES but has no CREATE_* here"),
+            };
+            assert!(
+                create.contains(&format!("`{col}` MEDIUMTEXT NULL")),
+                "{table}.{col} is a width rule but {table} is not created MEDIUMTEXT"
+            );
+            if let Some((_, _, def)) = MIGRATIONS.iter().find(|(t, c, _)| t == table && c == col) {
+                assert!(
+                    def.starts_with("MEDIUMTEXT"),
+                    "{table}.{col} is added by MIGRATIONS as {def:?}, so an install that predates \
+                     the column gets the width verify then refuses"
+                );
+            }
+        }
+        // Past the old `TEXT`'s wall (that is the point) and inside the column's own (or the
+        // refusal would refuse values the column could hold). Constants, so the build checks them.
+        const {
+            assert!(MAX_ERROR_BYTES > 65_535 && MAX_ERROR_BYTES <= MEDIUMTEXT_BYTES);
+            assert!(MAX_INDEX_LIST_BYTES > 65_535 && MAX_INDEX_LIST_BYTES <= MEDIUMTEXT_BYTES);
+            // A message that quotes one whole saved cursor is never the value refused: the column
+            // behind `last_error` has to hold the widest cursor `save_position` can store.
+            assert!(MAX_ERROR_BYTES >= MAX_CURSOR_BYTES);
+        }
+    }
+
+    /// The refusal of a value the column cannot hold whole (#600): the whole value is dropped, not
+    /// cut, and the row gets a short marker naming the size and the dropped count; a value up to
+    /// the bound goes through unchanged, byte for byte. The bound itself is the boundary — the last
+    /// byte the column holds is not refused.
+    #[test]
+    fn state_text_refuses_the_over_bound_value_with_a_marker() {
+        assert_eq!(state_text("last_error", 100, None), None);
+        assert_eq!(
+            state_text("last_error", 100, Some("short")).as_deref(),
+            Some("short"),
+            "a value the column holds is handed to the server unchanged"
+        );
+        let at = "x".repeat(100);
+        assert_eq!(
+            state_text("last_error", 100, Some(&at)).as_deref(),
+            Some(at.as_str()),
+            "the bound is inclusive: the last byte the column holds must not be refused"
+        );
+        let over = "y".repeat(150);
+        let stored = state_text("last_error", 100, Some(&over)).unwrap();
+        assert!(
+            stored.starts_with("[lazyview] last_error not stored:"),
+            "the marker has to name the column it refused: {stored}"
+        );
+        assert!(
+            stored.contains("150 bytes") && stored.contains("50 over the 100-byte bound"),
+            "the marker has to state the value's size and the dropped count: {stored}"
+        );
+        assert!(
+            !stored.contains("yyyy") && stored.len() < 200,
+            "the marker is short and carries nothing of the value it refused ({} bytes)",
+            stored.len()
+        );
+        // The real bounds: the message that quotes a whole cursor, and a record at the bound, are
+        // stored whole.
+        let quoted = "z".repeat(70_000);
+        assert_eq!(
+            state_text("last_error", MAX_ERROR_BYTES, Some(&quoted)).unwrap(),
+            quoted
         );
     }
 }
