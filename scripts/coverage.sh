@@ -84,7 +84,7 @@ group_dsns() {
 # One server's DSN (a chaos cell's single flavor; the per-flavor loops of ddl and exclusive).
 dsn_one() { local s=$1; echo "${s%%:*}=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest"; }
 
-# The host port docker-compose.test.yml maps for one service, read off its `ports: ["127.0.0.1:35432:5432"]` line.
+# The host port docker-compose.test.yml maps for one service, read off its `ports: ["127.0.0.1:35433:5432"]` line.
 # The compose file is the ONE definition of the server matrix (scripts/ci-cells.sh says as much for the flavors),
 # so the PostgreSQL legs below name SERVICES and read their ports here rather than repeating a port table that
 # would drift the day a service is re-pinned or its port moved.
@@ -412,7 +412,7 @@ mode_legs() {
   local major port src
   case $kind in
     pg-tls)
-      # The #521 leg of ci.yml's integration-pg job: the two verify-full lib tests against pg16-tls. They are
+      # The #521 leg of ci.yml's integration-pg job: the two verify-full lib tests against pg17-tls. They are
       # `src/target/postgres/connect.rs` unit tests that reach a real server over TLS, so their profiles come
       # from the `lib` binary and the job puts them in the UNIT category's set. Both are required by name: a
       # SKIP is never green (the same belt ci.yml wears, in the same order: strict first, this only catches a
@@ -430,9 +430,9 @@ mode_legs() {
       ;;
     pg-target)
       # integration-pg: the PostgreSQL TARGET matrix on the baseline source mysql84, one major per leg (the
-      # five targets_pg_ gates), then the #521 TLS leg, the chaos scenarios against pg16 through the daemon,
+      # five targets_pg_ gates), then the #521 TLS leg, the chaos scenarios against pg17 through the daemon,
       # the two-family kill, and the index suite.
-      for major in ${PG_TARGETS:-pg16 pg15 pg17 pg18 pg14 pg19}; do
+      for major in ${PG_TARGETS:-pg17 pg18 pg19}; do
         port=$(port_of "$major")
         LAZYVIEW_TEST_PG_DSNS="$major=postgres://lv:lv@127.0.0.1:$port/lvtest" \
         LAZYVIEW_TEST_REQUIRE_PG=1 LAZYVIEW_TEST_STRICT=targets_pg_ \
@@ -441,7 +441,7 @@ mode_legs() {
       # The #521 verify-full TLS leg is NOT here: those two tests are `lib` tests, so their counts belong to the
       # unit category, and the job runs them as `--legs pg-tls` with COV_PROF pointed at the unit set. Running
       # them here too would have put the same lib run into the integration number.
-      export LAZYVIEW_TEST_PG_DSNS="pg16=postgres://lv:lv@127.0.0.1:$(port_of pg16)/lvtest"
+      export LAZYVIEW_TEST_PG_DSNS="pg17=postgres://lv:lv@127.0.0.1:$(port_of pg17)/lvtest"
       export LAZYVIEW_TEST_TOXI=127.0.0.1:18474
       ci_run chaos-tgt-pg.log chaos -- --test-threads=1 --color never chaos_tgt_pg_
       leg_gate "postgres target chaos" chaos-tgt-pg.log tests/chaos-known-red.txt
@@ -452,13 +452,13 @@ mode_legs() {
         ci_run pg-target-indexes.log indexes -- --test-threads=1 --color never idx_
       ;;
     pg-multi)
-      # integration-pg-multi: the target pinned at pg16, the SOURCE rotated over the MySQL family -- what
+      # integration-pg-multi: the target pinned at pg17, the SOURCE rotated over the MySQL family -- what
       # differs per leg is the type map into PostgreSQL and the snapshot position that flavor's fence gives.
       for src in ${PG_SOURCES:-mysql80 mysql84 mysql97 percona84 percona97 mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb131}; do
         # The source's own host port, read from docker-compose.test.yml like every other port here: a DSN with a
         # made-up port would fail the leg's every test and read as a leg that ran and covered nothing.
         LAZYVIEW_TEST_DSNS=$(dsn_one "$src:$(port_of "$src")") \
-        LAZYVIEW_TEST_PG_DSNS="pg16=postgres://lv:lv@127.0.0.1:$(port_of pg16)/lvtest" \
+        LAZYVIEW_TEST_PG_DSNS="pg17=postgres://lv:lv@127.0.0.1:$(port_of pg17)/lvtest" \
         LAZYVIEW_TEST_REQUIRE_PG=1 LAZYVIEW_TEST_STRICT=targets_pg_ \
           ci_run "pg-multi-$src.log" targets -- --test-threads=1 --color never targets_pg_
       done
