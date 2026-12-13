@@ -79,8 +79,8 @@ pub fn upstream(flavor: &str) -> String {
         .unwrap_or_else(|| format!("{flavor}:3306"))
 }
 
-/// The upstream a PostgreSQL target proxy dials (T8, plan §6): the `pg16` service of
-/// `docker-compose.test.yml` (`pg16:5432`) — the same server the PG target harness of C1 reads
+/// The upstream a PostgreSQL target proxy dials (T8, plan §6): the `pg17` service of
+/// `docker-compose.test.yml` (`pg17:5432`) — the same server the PG target harness of C1 reads
 /// from `LAZYVIEW_TEST_PG_DSNS` (`tests/common/pg.rs`), never a second one.
 /// `LAZYVIEW_TEST_TOXI_PG_UPSTREAM=<host:port>` overrides it for a PG server outside the
 /// compose network, in the shape of `LAZYVIEW_TEST_TOXI_UPSTREAM` above.
@@ -89,7 +89,7 @@ pub fn pg_upstream() -> String {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "pg16:5432".to_string())
+        .unwrap_or_else(|| "pg17:5432".to_string())
 }
 
 /// One chaos test at a time in this process. They share the host's single daemon: the port band,
