@@ -1354,14 +1354,30 @@ impl Engine {
     /// The cache hit of [`Engine::postgres_row_feed`], split out so its allocation count is pinned
     /// (the seam `crate::alloc_measure` exists for, and the style its pins use): a row of a relation
     /// this transaction already resolved reads its two shared handles and its width out of the entry
-    /// and **allocates nothing** — no copy of the table's name, no catalog question, no clock. `None`
-    /// is the miss, and the miss is the caller's because it asks [`Engine::check_shapes`], which is
-    /// `async` (the same reason the record is decoded after it: #492 keeps no borrow of the reader
-    /// across a suspension). Pinned by `a_row_of_a_relation_the_transaction_resolved_allocates_nothing`.
+    /// and **allocates nothing** — no copy of the table's name, no catalog question, no clock, and no
+    /// copy of the core's [`crate::dedup::Source`] (whose three mismatch lists would be up to three
+    /// `Vec` allocations; the entry holds it behind an `Arc` for exactly that reason). `None` is the
+    /// miss, and the miss is the caller's because it asks [`Engine::check_shapes`], which is `async`
+    /// (the same reason the record is decoded after it: #492 keeps no borrow of the reader across a
+    /// suspension). Pinned by `a_row_of_a_relation_the_transaction_resolved_allocates_nothing`.
+    ///
+    /// The two handles come back owned because that is the minimum that is legal, not because a copy
+    /// was cheap: the feeds take the engine by `&mut self`, so no borrow of `self.table_ids` can
+    /// outlive this read (the borrow checker's answer, not a style choice), and the two alternatives
+    /// are both worse — raw pointers into the entry would dangle the moment a re-plan or a boundary
+    /// clears the map under the feed ([`Engine::end_txn`] does, and `check_shapes` re-plans), while
+    /// `mem::take`ing the entry for the row's lifetime costs two hash lookups and a move of the whole
+    /// entry per row to save two refcount bumps. So: two `Arc` increments per row, both on data this
+    /// transaction's rows reuse, which is what the binlog rows arm already paid before this PR — it
+    /// cloned the entire entry, its two `String`s and its `Source`'s vectors included.
     pub(crate) fn cached_row_entry(
         table_ids: &HashMap<u64, TableEntry>,
         id: u64,
-    ) -> Option<(u64, Option<Arc<Vec<RouteT>>>, Option<crate::dedup::Source>)> {
+    ) -> Option<(
+        u64,
+        Option<Arc<Vec<RouteT>>>,
+        Option<Arc<crate::dedup::Source>>,
+    )> {
         let (_, width, routes, src, _) = table_ids.get(&id)?;
         Some((*width, routes.clone(), src.clone()))
     }
@@ -1372,12 +1388,22 @@ impl Engine {
     ///
     /// **Cost** (the hot-path rule: nothing per row that a binlog row does not also pay). The row
     /// branch below is measured by the allocation pin
-    /// `a_fed_postgresql_row_of_a_cached_relation_allocates_nothing`.
+    /// `a_row_of_a_relation_the_transaction_resolved_allocates_nothing`, which counts the arm's cache
+    /// read ([`Engine::cached_row_entry`]) at **zero allocations** with a `Source` that really carries
+    /// mismatch lists (an empty one would clone for free and prove nothing).
     /// - Per **row**, on the cache hit every row after a relation's first takes: one `table_ids`
-    ///   probe (a `HashMap::get` on the oid), two `Arc` refcount bumps (routes, `Source`) and one
-    ///   `u64` read. No clone of the table's name, no catalog question, no `format!`, no allocation:
-    ///   the name lives in the cached entry, and only the branches that must name the table to the
-    ///   operator take it from there. Then the record's decode into the two images
+    ///   probe (a `HashMap::get` on the oid), one `u64` read, and **two `Arc` increments** — the
+    ///   route list and the core's `Source`. Those two increments are two atomic read-modify-writes,
+    ///   the only atomics on this path, and they are the minimum that is legal rather than a shortcut:
+    ///   the feeds take the engine by `&mut self`, so a borrow of the entry cannot span them, and the
+    ///   alternatives are worse (raw pointers dangle when a re-plan or [`Engine::end_txn`] clears the
+    ///   map; `mem::take`ing the entry costs two hash lookups and a whole-entry move per row). Owning
+    ///   them is also what keeps the row's path free of *allocations*: the `Source` is in the entry
+    ///   behind an `Arc` because copying it is up to three `Vec<usize>`s, and the binlog rows arm
+    ///   cloned that entry, vectors and the key's two `String`s included, per event before this PR.
+    ///   No clone of the table's name, no catalog question, no `format!`, no clock read: the name
+    ///   lives in the cached entry, and only the branches that must name the table to the operator
+    ///   take it from there. Then the record's decode into the two images
     ///   (`Reader::decoded_row`, whose one allocation is the record's own cell vector, pinned in
     ///   `crate::pgsrc::stream`), the layout answer ([`crate::pgsrc::stream::RowImages::image`], a
     ///   tag read), and the feeds: [`Engine::mark_any`]'s filter over the route list and
@@ -1389,8 +1415,9 @@ impl Engine {
     ///   would be a rule the binlog family does not have, so it stays where the events are.
     /// - Once per **transaction**, at its first row of a relation (the cache miss): one
     ///   `Reader::relation` lookup — a `HashMap` probe in the reader's relation cache — and the two
-    ///   `String`s of the plan key, then [`Engine::check_shapes`], one `Dedup::core.source` and one
-    ///   [`TableNeed`] clone, then the insert. This is the binlog family's TABLE_MAP cost, paid per
+    ///   `String`s of the plan key, then [`Engine::check_shapes`], one `Dedup::core.source` (its
+    ///   `Vec`s are built here and only here, then shared), one `Arc` for it and one [`TableNeed`]
+    ///   clone, then the insert. This is the binlog family's TABLE_MAP cost, paid per
     ///   transaction rather than per event because a `Relation` message is rarer than a row and the
     ///   cache is what bridges the two.
     /// - Once per **transaction** at `Begin`: two bools and one clock read, whose answer every row of
@@ -1459,8 +1486,14 @@ impl Engine {
                     None => None,
                 };
                 // `Some(width)`: an occurrence planned for another column count re-plans its view, as
-                // `check_shapes` does for a route's plan. The catalog count, per the note above.
-                let src = self.dedup.core.source(&key, Some(width as usize));
+                // `check_shapes` does for a route's plan. The catalog count, per the note above. The
+                // `Arc` is the row's guarantee, not the core's: a `Source` copy is up to three
+                // `Vec<usize>`s, and this is the one place per transaction that pays for it.
+                let src = self
+                    .dedup
+                    .core
+                    .source(&key, Some(width as usize))
+                    .map(Arc::new);
                 let need = self.route_need.get(&key).cloned();
                 self.table_ids
                     .insert(id, (key, width, routes.clone(), src.clone(), need));
@@ -1915,7 +1948,7 @@ impl Engine {
                     }
                 }
                 self.table_ids
-                    .insert(table_id, (key, columns, route, src, need));
+                    .insert(table_id, (key, columns, route, src.map(Arc::new), need));
             }
             Item::Rows {
                 table_id,
@@ -4189,34 +4222,51 @@ pub(super) mod tests {
     }
 
     /// The allocation pin for [`Engine::postgres_row_feed`]'s row branch, in the style of
-    /// [`crate::alloc_measure`]: a row of a relation this transaction already resolved reads the two
-    /// shared handles and the catalog width out of `table_ids` and allocates **nothing** — no copy of
-    /// the table's name (the first draft of this arm cloned it per row, which is two `String`s the
-    /// entry carries now) and no catalog question (the miss path alone asks).
+    /// [`crate::alloc_measure`] (its `count` and `report`): a row of a relation this transaction
+    /// already resolved reads the catalog's width and the two shared handles out of `table_ids` and
+    /// allocates **nothing** — no copy of the table's name (the first draft of this arm cloned it per
+    /// row, which is two `String`s the entry carries now), no catalog question (the miss path alone
+    /// asks), and no copy of the core's `Source` (why the entry holds it behind an `Arc`: its three
+    /// mismatch lists would be three heap allocations on a row's path).
     ///
-    /// `Source` is `None` in the entry because building one needs a compiled plan (its fields are the
-    /// consumer's): its clone is three `Vec<usize>`s, empty for a table every occurrence of which was
-    /// planned at the width the entry carries, and an empty `Vec` does not allocate on clone. The
-    /// `Some` variants that are counted here are `Arc`s — refcount bumps, which is what the pin is
-    /// about: the row branch adds two of them and one integer read, and nothing else.
+    /// The `Source` here really carries skips — that is what
+    /// [`crate::dedup::Source::with_skips`] exists for. `Consumer::source` hands back three empty
+    /// lists for a table every occurrence of which was compiled at the entry's width, and an empty
+    /// `Vec` clones without allocating, so a pin built on that shape would pass while measuring
+    /// nothing. The baseline is the entry as this arm's first draft took it, whole, per row: the two
+    /// numbers must be the ones they are, or the zero above proves nothing.
     #[test]
     fn a_row_of_a_relation_the_transaction_resolved_allocates_nothing() {
         use std::collections::HashMap;
         use std::hint::black_box;
+
+        /// What copying the core's view of a table costs: its three mismatch lists.
+        const SOURCE_VECS: usize = 3;
+        /// What a row paid when the entry held the `Source` by value and the whole entry was cloned
+        /// for it — the plan key's two `String`s and those vectors.
+        const BASELINE_ROW: usize = SOURCE_VECS + 2;
+        /// What a row pays now. The two `Arc` increments are refcount bumps, not allocations.
+        const AFTER_ROW: usize = 0;
+
+        let key: TableRef = ("public".to_string(), "lvsrc_orders".to_string());
+        // Non-empty lists: `[0, 4]` occurrences, one cascade and one map planned for another width.
+        let core_src = crate::dedup::Source::with_skips(3, &[0, 4], &[1], &[2]);
+        let routes = Some(Arc::new(Vec::new()));
+        let need = Arc::new(TableNeed {
+            reads: None,
+            units: Box::new([]),
+            omittable: None,
+            refused: None,
+        });
         let mut table_ids: HashMap<u64, TableEntry> = HashMap::new();
         table_ids.insert(
             4_271,
             (
-                ("public".to_string(), "lvsrc_orders".to_string()),
+                key.clone(),
                 8u64,
-                Some(Arc::new(Vec::new())),
-                None,
-                Some(Arc::new(TableNeed {
-                    reads: None,
-                    units: Box::new([]),
-                    omittable: None,
-                    refused: None,
-                })),
+                routes.clone(),
+                Some(Arc::new(core_src.clone())),
+                Some(need.clone()),
             ),
         );
         // Warm-up outside the counted window: a first call through a path can pay a one-off.
@@ -4231,20 +4281,39 @@ pub(super) mod tests {
                 black_box(4_271),
             ))
         });
-        let (width, routes, src) = hit.expect("the entry the scenario built");
+        let (width, got_routes, got_src) = hit.expect("the entry the scenario built");
         assert_eq!(
             width, 8,
-            "the catalog's column count, read out of the entry"
+            "the catalog's column count, read out of the entry — no `Reader::relation` call"
         );
         assert!(
-            routes.is_some() && src.is_none(),
-            "the two handles are the ones the arm was given: routes for the feeds, the core's view \
-             of the table for `feed_core`"
+            got_routes.is_some() && got_src.is_some(),
+            "the two handles are the ones the arm feeds with: the route list, and the core's view of \
+             the table for `feed_core`"
         );
         assert_eq!(
-            n, 0,
+            got_src.as_deref(),
+            Some(&core_src),
+            "the shared `Source` is the one with the mismatch lists, taken by reference"
+        );
+        assert_eq!(
+            n, AFTER_ROW,
             "a row of a cached relation allocates nothing: no name clone, no catalog lookup, no \
-             clock — the two `Arc` bumps and the integer read above are the whole of it"
+             clock, and no copy of the `Source`'s vectors — one integer read and two refcount \
+             bumps are the whole of it"
+        );
+
+        // The baseline, measured the same way: the entry as the first draft read it, whole, per row.
+        let (_entry, n_then) = crate::alloc_measure::count(|| {
+            (
+                black_box(black_box(&key).clone()),
+                black_box(black_box(&core_src).clone()),
+            )
+        });
+        assert_eq!(
+            n_then, BASELINE_ROW,
+            "the baseline must really build the key's two `String`s and the `Source`'s {SOURCE_VECS} \
+             lists ({BASELINE_ROW} allocations), or the zero above proves nothing"
         );
 
         // The other half of the claim: the miss is what the arm treats as "resolve this relation",
@@ -4269,8 +4338,10 @@ pub(super) mod tests {
         crate::alloc_measure::report(
             "one PostgreSQL row of a relation the transaction resolved",
             n,
-            "2 (the plan key's two `String`s, which this arm's first draft cloned per row \
-             alongside the catalog probe the guard caught)",
+            &format!(
+                "{BASELINE_ROW} (the plan key's two `String`s and the `Source`'s three lists, which \
+                 a row cloned per event before the entry carried the `Source` behind an `Arc`)"
+            ),
         );
     }
 

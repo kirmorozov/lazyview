@@ -141,6 +141,11 @@ struct Watched {
 }
 
 /// A source table as one TABLE_MAP of it shows it.
+///
+/// A row's arm shares it rather than copying it (the engine's per-transaction table cache,
+/// `table_ids`, holds an `Arc` of it), because copying is not free here: the three lists below are
+/// built per table by [`Consumer::source`] and are non-empty whenever a plan of this table was
+/// compiled for another column count, so a clone of a `Source` is up to three heap allocations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
     idx: usize,
@@ -150,6 +155,30 @@ pub struct Source {
     skip_cas: Vec<usize>,
     /// Maps (indexes into the table's list) whose child has another column count.
     skip_maps: Vec<usize>,
+}
+
+impl Source {
+    /// The shape [`Consumer::source`] would have produced for `idx`'s table, with these mismatch
+    /// lists. Test-only seam for the engine's per-row allocation pin
+    /// (`Engine::cached_row_entry`'s pin in `src/engine/stream.rs`), which has to count the copy of
+    /// a `Source` that **really carries skips**: a plan whose occurrences were all compiled at the
+    /// width the caller asked about gets three empty lists, and an empty `Vec` clones without
+    /// allocating — a pin measured on that shape would prove nothing about what copying a `Source`
+    /// costs.
+    #[cfg(test)]
+    pub(crate) fn with_skips(
+        idx: usize,
+        skip: &[usize],
+        skip_cas: &[usize],
+        skip_maps: &[usize],
+    ) -> Self {
+        Self {
+            idx,
+            skip: skip.to_vec(),
+            skip_cas: skip_cas.to_vec(),
+            skip_maps: skip_maps.to_vec(),
+        }
+    }
 }
 
 /// The per-table occurrence lists of every target.

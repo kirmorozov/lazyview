@@ -640,11 +640,17 @@ type XaRow = (
 /// its own, and a pgoutput record brings none (its published width is the image's, not the
 /// catalog's), so the row's arm reads this entry instead of asking the catalog per row. Named
 /// because the row feed's cache seam ([`Engine::cached_row_entry`]) and the field agree on it.
+///
+/// The two shared handles are `Arc`s and the row's arm takes one refcount bump each rather than a
+/// copy: the route list is a `Vec<RouteT>` every transaction of the table would otherwise rebuild
+/// its read of, and a [`crate::dedup::Source`] copy is up to three `Vec<usize>`s (its mismatch
+/// lists), which is an allocation on a row's path. An `Arc` bump is the minimum that keeps the
+/// entry alive across the feeds, which take the engine by `&mut self` and so cannot borrow it.
 type TableEntry = (
     TableRef,
     u64,
     Option<Arc<Vec<RouteT>>>,
-    Option<crate::dedup::Source>,
+    Option<Arc<crate::dedup::Source>>,
     Option<Arc<TableNeed>>,
 );
 
