@@ -1,4 +1,4 @@
-//! The copy-set half of the PostgreSQL flavor: the text and order rules of the flavor's cursor
+//! The pure-text half of the PostgreSQL flavor: the text and order rules of the flavor's cursor
 //! and the capability answers of the family — the twin of what [`crate::source::mysql`] holds for
 //! the MySQL family.
 //!
@@ -6,12 +6,8 @@
 //! travels with [`crate::source::Cursor`]: everything that reaches the server —
 //! `pg_replication_slots`, `pg_create_logical_replication_slot`, the walsender session, the
 //! catalog load — is host code and lives in [`crate::pgsrc`], declared from `src/lib.rs`. What
-//! lives here is pure text and order, which is what lets an embedder copy
-//! [`crate::source`] verbatim and still get a complete `Cursor`: every arm of its flavor matches
-//! reaches a file of this copy set, never into the host.
-//!
-//! Copy set: `std` + `anyhow` (the one refusal of [`cursor::resume_bails`]), no `crate::` beyond
-//! the copy set, no environment variables (a knob is a parameter the caller passes), no logging.
+//! lives here is pure text and order: every arm of `Cursor`'s flavor matches reaches a file of
+//! this module, never into the host.
 
 pub(crate) mod cursor;
 
@@ -26,7 +22,7 @@ use crate::source::SourceCaps;
 /// its own caps. The PROBED copy of these eleven flags is the host's: the connect preflight of S2e
 /// (#668) fills the one the server answers and is what
 /// [`crate::pgsrc::catalog`]'s `Column` construction builds from, through
-/// [`crate::pgsrc::preflight::pg_caps`]. The copy set may not read the host (D5: `std` + `anyhow`,
+/// [`crate::pgsrc::preflight::pg_caps`]. This module may not read the host (D5: `std` + `anyhow`,
 /// no `crate::` beyond itself), so the same answer is stated in both places and
 /// `pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps` is what keeps them
 /// one answer — a flag that moves in one home and not the other is red there, not a drift.

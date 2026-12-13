@@ -1,4 +1,4 @@
-//! Per-thread allocation counting, for the tests of the copy set's hot path (`src/dedup/`,
+//! Per-thread allocation counting, for the tests of the dedup core's hot path (`src/dedup/`,
 //! `src/intset.rs`). Declared `#[cfg(test)] mod alloc_measure;` from `lib.rs`, so the
 //! `#[global_allocator]` below is compiled only into the lib's own test binary: the library and
 //! the shipping binary keep the system allocator, and no non-test build sees this file.

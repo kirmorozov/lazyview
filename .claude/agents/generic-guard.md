@@ -39,6 +39,9 @@ The caller gives you either
   the reader's stamping of it) imports nothing outside the module, reads no `LAZYVIEW_*` variable,
   and takes the host's own settings as parameters of `otel::init`. Each is a module rule in its own
   right, not a sharing contract: S3 checks their layering, and no other file carries such a rule.
+  CI's mechanical H2 (`scripts/guard-mechanical.sh`) grades exactly these paths — the four module
+  rules are one file list, in the definition and in that script together — and its `--self-test`
+  pins the list, so a line CI fails is a line this check fails and the other way round.
 
 ## What the author must provide
 

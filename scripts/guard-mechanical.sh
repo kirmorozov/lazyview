@@ -35,12 +35,14 @@
 #            only matched terms are the `product` family is therefore a NOTE when the line names a
 #            database product; every other hit fails. "Magic literals that select behaviour" needs
 #            reading the code around the literal and stays with the LLM guard.
-#  H2  FAIL  copyable layering: S3's grep verbatim, over the COPY SET files the change touches (the
-#            definition's list). Added lines only: main carries one pre-existing doc-comment hit
-#            (src/catalog.rs names `crate::engine::without_collate` in prose), and a step that fails a
-#            PR for a line it did not add is a step people will mute. Also fails a copy-set file that
-#            starts reading a LAZYVIEW_* variable (S3's second sentence; the copy set reads none on
-#            main). Comment hits are notes.
+#  H2  FAIL  host-neutral layering: S3's grep verbatim, over the four host-neutral modules the
+#            definition names (the list in HOST_NEUTRAL below) that the change touches. Added lines
+#            only: main carried its one pre-existing doc-comment hit in src/catalog.rs (it named
+#            `crate::engine::without_collate` in prose, before the definition narrowed S3 to the
+#            four modules), and a step that fails a PR for a line it did not add is a step people
+#            will mute. Also fails the telemetry module that starts reading a LAZYVIEW_* variable
+#            (S3's second sentence, which names the telemetry module only; it reads none on main).
+#            Comment hits are notes.
 #  H3  FAIL  names are opaque: S3b's grep verbatim, over added non-test `src/` lines (the definition's
 #            own exclusion of `#[cfg(test)]` modules and `#[test]` functions, which is also what keeps
 #            a fixture from being read as behaviour). Its exceptions (a)-(e) are the VOCAB below:
@@ -113,7 +115,8 @@ die() { echo "guard-mechanical: $*" >&2; exit 2; }
 H1_PAT='magento|lvm2|m2cdc|catalog_product|catalog_category|cataloginventory|inventory_(source|stock|reservation)|sales_order|customer_(entity|grid_flat|address_entity)|\beav_|attribute_id|store_id|super_link|product_[a-z]|\bproducts\b|category_[a-z]|\bcategories\b'
 H1_STRICT='magento|lvm2|m2cdc|catalog_product|catalog_category|cataloginventory|inventory_(source|stock|reservation)|sales_order|customer_(entity|grid_flat|address_entity)|\beav_|attribute_id|store_id|super_link|category_[a-z]|\bcategories\b'
 H1_PRODUCT_OK='Product|product_name|product_of_dsn|product_from|product_of|mysql|mariadb|percona|\.product\(\)|Iterator'
-# H2: S3 verbatim, plus the environment clause of S3's second sentence.
+# H2: S3 verbatim — the host-module grep over the four host-neutral modules (HOST_NEUTRAL below),
+# and the environment clause of S3's second sentence over the telemetry module (TELEMETRY below).
 H2_PAT='crate::(engine|mv|meta|config|health|coord|supervisor|metrics|accumulate|lookback|ddl|stats|plan_swap|lib)\b'
 H2_ENV='env::var(_os)?\([[:space:]]*"LAZYVIEW_'
 # H3: S3b verbatim.
@@ -135,8 +138,13 @@ R2_ONEROW='\([[:space:]]*SELECT[[:space:]]+\?[[:space:]]+AS'
 R2_ROWIN='IN[[:space:]]*\([[:space:]]*\('
 R2_JSON='json|->>|->'
 RENDERER='(^src/(accumulate|mv|exec|analyze)\.rs$)|(^src/(analyze|analyzer|dialect|target/postgres|target/mysql|pgoutput)/)|(^src/engine/read\.rs$)|(^src/target/(mysql|postgres)\.rs$)|(^src/pgsrc/(catalog|relation|transport|walsender|slot)\.rs$)|(^src/pgsrc/(catalog|relation)\.rs$)'
-# The COPY SET of the definition ("Another tool copies these files VERBATIM"), dedup core included.
-COPY_SET='(^src/(binlog|datum|catalog|analyze|access|fence|intset|cascade|otel|dedup)\.rs$)|(^src/(analyzer|otel|dedup|source)/)|(^src/source/mod\.rs$)'
+# The four HOST-NEUTRAL modules of the definition (generic-guard.md, the architecture bullet and
+# S3): the flavor-neutral source types, the AccessPlan, the dedup core and the telemetry module.
+# This list and the definition's are ONE file list — CI's mechanical H2 and the guard must grade
+# the same line the same way, so the two move together (guard 2026-12-13, the #739 FAIL round).
+# S3's second sentence (the LAZYVIEW_* read) names one module: the telemetry one.
+HOST_NEUTRAL='(^src/source/mod\.rs$)|(^src/access\.rs$)|(^src/dedup/)|(^src/otel\.rs$)|(^src/otel/)'
+TELEMETRY='(^src/otel\.rs$)|(^src/otel/)'
 # The PostgreSQL paths of the #667 rule (the brief's list, kept as the brief writes it).
 PG_PATHS='(^src/(pgsrc|meta)/)|(^src/(pgsrc|meta|pgoutput|pgwalsender)\.rs$)|(^src/target/postgres/)|(^src/target/postgres\.rs$)'
 # A row read: `.get(` / `.get::<` on a bare identifier that IS a row name. `rows.get(i)` is Vec::get
@@ -306,21 +314,22 @@ check_h1() {                                 # check_h1  (added src lines)
   done < <(records_add src/ | grep -iE -- "$H1_PAT" || true)
 }
 
-check_h2() {                                 # check_h2  (added lines of COPY SET files)
+check_h2() {                                 # check_h2  (added lines of the four host-neutral modules)
   local rec kind file line content
+  # S3's first sentence: the host-module grep, over every file of the four host-neutral modules.
   while IFS="$US" read -r kind file line content; do
     [ -n "${file:-}" ] || continue
-    if grep -qE -- "$H2_PAT" <<<"$content"; then
-      if is_comment "$content"; then
-        note H2 "$file" "$line" "a service module named in a copy-set comment: ${content:0:150}"
-      else
-        finding H2 "$file" "$line" "a COPY SET file reaching a service module (S3): ${content:0:150} -> the copy set may use only copy-set modules, std and external crates: take the value as a parameter or a setter"
-      fi
+    if is_comment "$content"; then
+      note H2 "$file" "$line" "a host module named in a host-neutral comment: ${content:0:150}"
+    else
+      finding H2 "$file" "$line" "a host-neutral module reaching a host module (S3): ${content:0:150} -> these modules reference no host module: take the value as a parameter or a setter"
     fi
-    if grep -qE -- "$H2_ENV" <<<"$content"; then
-      finding H2 "$file" "$line" "a COPY SET file reading a LAZYVIEW_* variable (S3): ${content:0:150} -> the copy set reads no lazyview variable: take it as a parameter of the setter"
-    fi
-  done < <(records_add | COPY_SET="$COPY_SET" awk -F"$US" '$2 ~ ENVIRON["COPY_SET"]' | grep -E -- "$H2_PAT|$H2_ENV" || true)
+  done < <(records_add | HN="$HOST_NEUTRAL" awk -F"$US" '$2 ~ ENVIRON["HN"]' | grep -E -- "$H2_PAT" || true)
+  # S3's second sentence: the environment clause, over the telemetry module alone.
+  while IFS="$US" read -r kind file line content; do
+    [ -n "${file:-}" ] || continue
+    finding H2 "$file" "$line" "the telemetry module reading a LAZYVIEW_* variable (S3): ${content:0:150} -> otel takes the host's own settings only as parameters of otel::init: pass the value instead"
+  done < <(records_add | TEL="$TELEMETRY" awk -F"$US" '$2 ~ ENVIRON["TEL"]' | grep -E -- "$H2_ENV" || true)
 }
 
 check_h3() {                                 # check_h3  (added non-test src lines)
@@ -525,20 +534,27 @@ if [ "${1:-}" = --self-test ]; then
 
   # ---- the clean tree every case branches from ----------------------------------------------------
   FIX=$work/repo
-  mkdir -p "$FIX/src/pgsrc" "$FIX/src/target" "$FIX/src/dialect" "$FIX/tests"
+  mkdir -p "$FIX/src/pgsrc" "$FIX/src/target" "$FIX/src/dialect" "$FIX/src/source" \
+         "$FIX/src/dedup" "$FIX/src/otel" "$FIX/src/analyzer" "$FIX/tests"
   (
     cd "$FIX" || exit 1
     git init -q && git checkout -q -b base
-    # the copy set, the PostgreSQL paths, the renderer and a non-renderer. Nothing under .github/ or
+    # the four host-neutral modules, the PostgreSQL paths, the renderer and a non-renderer. Nothing
+    # under .github/ or
     # scripts/: the names CI asserts on are this gate's successor's subject, class 2 of
     # scripts/named-flakes-check.sh, which self-tests them with its own fixture.
     cat >src/lib.rs <<'EOF'
+pub mod access;
 pub mod accumulate;
+pub mod analyzer;
 pub mod binlog;
+pub mod dedup;
 pub mod dialect;
 pub mod engine;
+pub mod otel;
 pub mod pgsrc;
 pub mod render;
+pub mod source;
 pub mod store;
 EOF
     cat >src/engine.rs <<'EOF'
@@ -552,6 +568,26 @@ pub fn guarded(n: u64) -> u64 {
 EOF
     cat >src/binlog.rs <<'EOF'
 pub fn decode(bytes: &[u8]) -> usize { bytes.len() }
+EOF
+    # the four host-neutral modules of the definition (the H2 set), one plain file each; the
+    # otel/ subtree and an analyzer/ file (outside the set since the #739 narrowing) too
+    cat >src/access.rs <<'EOF'
+pub struct AccessPlan { pub id: u64 }
+EOF
+    cat >src/source/mod.rs <<'EOF'
+pub struct Position(pub u64);
+EOF
+    cat >src/dedup/mod.rs <<'EOF'
+pub struct Core { pub n: u64 }
+EOF
+    cat >src/otel.rs <<'EOF'
+pub fn span(name: &str) -> &str { name }
+EOF
+    cat >src/otel/config.rs <<'EOF'
+pub struct Config { pub off: bool }
+EOF
+    cat >src/analyzer/x.rs <<'EOF'
+pub fn parse(bytes: &[u8]) -> usize { bytes.len() }
 EOF
     cat >src/store.rs <<'EOF'
 use std::collections::HashMap;
@@ -674,14 +710,25 @@ EOF
   s_h1_product_note() {
     printf '%s\n' 'pub fn product_name(p: u8) -> &'"'"'static str { if p == 0 { "mysql" } else { "mariadb" } }' >>src/engine.rs
   }
+  # H2 grades the four host-neutral modules: the host-module grep over all four, and S3's
+  # environment clause over the telemetry module. binlog.rs is NOT one of them (2026-12-13:
+  # the #739 FAIL round narrowed the set to the definition's four; see HOST_NEUTRAL above).
   s_h2_import() {
-    printf '%s\n' 'use crate::engine::apply;' 'pub fn x(v: u64) -> u64 { apply(v) }' >>src/binlog.rs
+    printf '%s\n' 'use crate::engine::apply;' 'pub fn x(v: u64) -> u64 { apply(v) }' >>src/otel/config.rs
   }
   s_h2_env() {
-    printf '%s\n' 'pub fn flag() -> bool { std::env::var("LAZYVIEW_FENCE").is_ok() }' >>src/binlog.rs
+    printf '%s\n' 'pub fn flag() -> bool { std::env::var("LAZYVIEW_FENCE").is_ok() }' >>src/otel.rs
   }
   s_h2_comment() {
-    printf '%s\n' '/// (crate::engine::without_collate) recognizes a bound string by this prefix.' >>src/binlog.rs
+    printf '%s\n' '/// (crate::engine::without_collate) recognizes a bound string by this prefix.' >>src/access.rs
+  }
+  # the set only: a host-module name in a file that LEFT it (the old list carried src/analyzer/)
+  # is not a finding, and the environment clause is the telemetry module's alone
+  s_h2_left_set() {
+    printf '%s\n' 'use crate::engine::apply;' 'pub fn plan(v: u64) -> u64 { apply(v) }' >>src/analyzer/x.rs
+  }
+  s_h2_env_outside_telemetry() {
+    printf '%s\n' 'pub fn flag() -> bool { std::env::var("LAZYVIEW_FENCE").is_ok() }' >>src/access.rs
   }
   s_h3_suffix() {
     printf '%s\n' 'pub fn is_sku(name: &str) -> bool { name.ends_with("_sku") }' >>src/engine.rs
@@ -800,10 +847,14 @@ EOF
   expect "H1 red: an application table name in added code" 1 'guard H1:' 'cataloginventory' -- s_h1_table_name
   expect "H1 red: a store_id that selects behaviour" 1 'guard H1:' 'store_id' -- s_h1_store_id
   expect "H1 note: the definition's database-product exception" 0 'guard-mechanical: ok' '!guard H1' -- s_h1_product_note
-  # ---- RED / GREEN: H2
-  expect "H2 red: a copy-set file importing a service module" 1 'guard H2:' 'crate::engine' -- s_h2_import
-  expect "H2 red: a copy-set file reading a LAZYVIEW_* variable" 1 'guard H2:' 'LAZYVIEW_' -- s_h2_env
-  expect "H2 note: a service module named in a copy-set comment" 0 'guard-mechanical: ok' '!guard H2' -- s_h2_comment
+  # ---- RED / GREEN: H2 (the four host-neutral modules, S3's two sentences)
+  expect "H2 red: a host-neutral module importing a host module (the telemetry subtree)" 1 'guard H2:' 'crate::engine' -- s_h2_import
+  expect "H2 red: the telemetry module reading a LAZYVIEW_* variable" 1 'guard H2:' 'LAZYVIEW_' -- s_h2_env
+  expect "H2 note: a host module named in a host-neutral comment" 0 'guard-mechanical: ok' '!guard H2' -- s_h2_comment
+  expect "H2 green: a host-module name in a file that left the set (src/analyzer/x.rs)" 0 \
+    'guard-mechanical: ok' '!guard H2' -- s_h2_left_set
+  expect "H2 green: a LAZYVIEW_* read outside the telemetry module" 0 \
+    'guard-mechanical: ok' '!guard H2' -- s_h2_env_outside_telemetry
   # ---- RED / GREEN: H3
   expect "H3 red: behaviour from a name suffix" 1 'guard H3:' 'ends_with' -- s_h3_suffix
   expect "H3 red: a substring of a name choosing behaviour" 1 'guard H3:' '_link' -- s_h3_regex

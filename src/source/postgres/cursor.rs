@@ -9,8 +9,8 @@
 //! both against the server itself is the `pgsrc_cursor` suite (it reads the server's own words
 //! and its own `pg_lsn` operators and compares).
 //!
-//! Why copy set: `Cursor` is a copy-set type, and the arms of its `Ord`, `Display` and parse run
-//! through this module, so the rules must be copyable verbatim with it (D5). What reaches the
+//! Why this module: `Cursor` is a shared type, and the arms of its `Ord`, `Display` and parse run
+//! through these rules (D5). What reaches the
 //! server — reading `confirmed_flush_lsn` out of `pg_replication_slots`, creating the slot — is
 //! host code in [`crate::pgsrc::slot`]; the drift test there (`the_copy_set_and_the_slot_agree_on
 //! _one_lsn`) pins that the two grammars never split, because one parses the text the metadata
@@ -199,7 +199,7 @@ mod tests {
 
     /// The carried field survives a promote: a failover advances the timeline, and the plan
     /// (ha §3.2) keeps the timeline out of the identity precisely because an identity that
-    /// changes on switchover turns every switchover into a false stop. This pins the copy-set
+    /// changes on switchover turns every switchover into a false stop. This pins the host-neutral
     /// half of that guarantee: whatever the carried text says — even a different text after a
     /// promote — `Ord`, `Eq` and `Hash` never look at it, so a cursor still compares Equal to
     /// itself at the same LSN, while `Display` keeps the two identities byte-distinct for the

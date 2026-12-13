@@ -7,9 +7,6 @@
 //!
 //! The commit-order fence lives in [`crate::fence`], reached through these lines; per issue #57
 //! it must never be ported to PostgreSQL.
-//!
-//! Copy set: `std` + `anyhow` + `mysql_async` only, no `crate::` beyond the copy set, no
-//! environment variables (a knob is a parameter the caller passes), no logging.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;

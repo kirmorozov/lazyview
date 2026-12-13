@@ -1244,8 +1244,8 @@ impl BinlogReader {
     }
 
     /// The parent for the batch spans this reader opens: the embedder's own read-loop span, so a
-    /// verbatim copy of this reader hangs its spans under whatever the host is doing. `None` (the
-    /// default) makes them roots.
+    /// host that runs this reader on its own loop hangs the spans under whatever it is doing.
+    /// `None` (the default) makes them roots.
     pub fn set_parent(&mut self, parent: Option<otel::TraceParent>) {
         self.parent = parent;
     }

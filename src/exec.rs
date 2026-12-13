@@ -1,4 +1,4 @@
-//! Executor (a), the host side of the dedup core in lazyview (not copy set; keymap §3): one core target per
+//! Executor (a), the host side of the dedup core in lazyview (keymap §3): one core target per
 //! live version of a view on the Dedup route. A core chunk becomes the input of the engine's own refresh
 //! path (`ViewDirty`: units, partial keys, presence marks and holds); hop items become hop queries on the
 //! source after the flush's fence (`Hop.select` plus the key filter on the partner columns). Routes are
@@ -456,7 +456,7 @@ impl Dedup {
     /// C-01 (#7): why `plan` must keep the viewplan executor on a server whose row images are
     /// not the catalog positions the core indexes. The core's consumer reads a column where the
     /// catalog puts it (`dedup::consumer::changed` through
-    /// [`crate::datum::RowImage`], a copy-set file), which is right only while every layout this
+    /// [`crate::datum::RowImage`], a host-neutral module), which is right only while every layout this
     /// server logs carries every column before
     /// the first one it leaves out. Where [`crate::source::image_layouts`] offers a layout
     /// that omits generated columns, a plan reading a generated column, or any column

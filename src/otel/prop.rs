@@ -1,4 +1,4 @@
-//! W3C `traceparent` across the shared-core seam (agreement §3): what the copy-set reader stamps
+//! W3C `traceparent` across the shared-core seam (agreement §3): what the binlog reader stamps
 //! at read time, and what the embedder's delivery spans link to.
 //!
 //! `traceparent` is the only propagation format either side uses. The value is deliberately a

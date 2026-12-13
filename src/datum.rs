@@ -160,7 +160,9 @@ impl Datum {
     ///
     /// PostgreSQL has one text rendering per type — the output function's — and both of this
     /// crate's readers of it call the same parsers, which live in `src/source/pgtext.rs` because
-    /// this file is copy set and the target's diff read is not (issue #57 §0.2: a second parser is
+    /// this module must compile under `--no-default-features` and the target's diff read is not
+    /// (issue #57 §0.2: a
+    /// second parser is
     /// a guard finding). `None` is a SQL NULL: a `&str` cannot tell an empty `text` value from
     /// NULL, so the caller says which it holds.
     ///
