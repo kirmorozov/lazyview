@@ -225,6 +225,15 @@ pub(super) fn note_target_write_err(
 /// wall-clock guess.
 pub const BINLOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long the binlog stream may receive nothing before the engine calls its connection dead
+/// (half-open) and reconnects: three heartbeat periods, never under 15 s.
+///
+/// Public for the same reason as [`BINLOG_CONNECT_TIMEOUT`]: the harness sizes its waits and its
+/// faults from the engine's own bound (issue #669's scenario derives the event that outlasts it).
+pub fn stream_silence(heartbeat: Duration) -> Duration {
+    (heartbeat * 3).max(Duration::from_secs(15))
+}
+
 /// Opens a connection with the service's session settings of the target family `kind` (at most
 /// `lock_wait_s` for a table lock, see [`target::init_session`]).
 pub(super) async fn connect_target(
@@ -555,7 +564,10 @@ pub(super) async fn session_sql_mode(conn: &mut Conn) -> Result<String> {
 }
 
 /// Identity of the server that writes the binlog: a saved position only means something on
-/// that server ([`crate::source::server_identity`], the one read a binlog connection makes too).
+/// that server. The *statement* is the flavor's (`Flavor::identity_sql`: the MySQL family names the
+/// uuid its events carry, MariaDB its `server_id` with the GTID domain, S4f), so this function holds
+/// no table of per-product SQL — it asks, reads the one row, and owns the test hook. The same read
+/// from a binlog connection, which has no hook to own, is [`crate::source::server_identity`] (#684).
 /// `fail_first` (test hook `LAZYVIEW_TEST_FAIL_IDENTITY`) fails the first such `try_no` reads
 /// of one start: a stand-in for a connection blip on this read.
 pub(crate) async fn server_identity(
@@ -567,7 +579,9 @@ pub(crate) async fn server_identity(
     if fail_first.is_some_and(|n| try_no <= n) {
         bail!("injected identity failure");
     }
-    crate::source::server_identity(conn, flavor).await
+    let sql = flavor.identity_sql()?;
+    let v: Option<Option<String>> = conn.query_first(sql).await?;
+    Ok(v.flatten().unwrap_or_default())
 }
 
 impl Engine {

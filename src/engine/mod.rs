@@ -40,6 +40,7 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
+mod liveness;
 mod plan;
 mod read;
 mod reconcile;
@@ -54,7 +55,7 @@ mod stream;
 pub(crate) mod sweep;
 
 use self::connect::SourceConn;
-pub use self::connect::BINLOG_CONNECT_TIMEOUT;
+pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;

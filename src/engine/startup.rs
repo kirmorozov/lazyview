@@ -1217,8 +1217,10 @@ impl Engine {
     /// them) and never skips one.
     ///
     /// `None` keeps the cursor as it was. That happens when the set cannot anchor a dump on this
-    /// server, which the adoption rules leave open only on MariaDB (a `domain-server` pair the set
-    /// never saw, the stream's fourth condition), or when no dump could be opened. The stream then
+    /// server, which the adoption rules leave open only for the flavor whose server *locates* a dump
+    /// in its own written state ([`crate::source::Flavor::dump_anchor_needs_state`]: a
+    /// `domain-server` pair the set never saw, the stream's fourth condition), or when no dump could
+    /// be opened. The stream then
     /// meets the same refusal and answers it as before.
     ///
     /// The dump must reach the server the adoption was decided on (`stream_server`, #684): one that
@@ -1231,12 +1233,11 @@ impl Engine {
         let Some(set) = start.gtid().map(str::to_string) else {
             return Ok(None);
         };
-        if self.flavor == source::Flavor::MariaDb {
+        if self.flavor.dump_anchor_needs_state() {
             let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
-                Ok(st) => source::maria::dump_state_unnamed(
-                    st.binlog_state.as_deref().unwrap_or(""),
-                    &set,
-                ),
+                Ok(st) => self
+                    .flavor
+                    .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), &set),
                 Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
             };
             if unnamed.is_some() {

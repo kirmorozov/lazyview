@@ -83,3 +83,23 @@ pub(crate) fn caps() -> SourceCaps {
         generated_in_image: false,
     }
 }
+
+/// The family's answer to `Flavor::dump_anchor_gap`: there is nothing on this side to anchor a dump
+/// on. The rule the question is about belongs to another family's server (a dump a node can only
+/// *locate* in its own written state); what this family's cursor carries in its `[g=…]` field is the
+/// cluster identity — `pg_control_system`'s `system_identifier` with the database name (H1, ha plan
+/// §3.2) — which names no position at all. So the answer is the gap: a resume asks for its LSN, and
+/// the identity is carried to be *compared* (`pgsrc::resume::verdict`), never to be located in.
+pub(crate) fn dump_anchor_gap() -> Option<String> {
+    Some(
+        "pg_control_system system_identifier with the database name: this family's [g=…] carries \
+         the cluster identity, never a written position"
+            .to_string(),
+    )
+}
+
+/// The family's answer to `Flavor::dump_anchor_needs_state`: `false` — the gap above is stated by
+/// the family alone (the cursor's `[g=…]` field carries the cluster identity whatever the server's
+/// current state is, and this family's stream never anchors a dump by a set at all), so a caller
+/// on this flavor is never asked to pay the `gtid_binlog_state` read.
+pub(crate) const DUMP_ANCHOR_NEEDS_STATE: bool = false;

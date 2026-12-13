@@ -36,7 +36,7 @@
   may read — an alias's referenced and membership columns, its literal image, its unit and partial
   keys; a whole-view route's skip mask; and, for a cascade parent or a mapped child, every stored
   column of the shape, since which columns the derivation reads is cascade code's business
-  (`src/engine/mod.rs:480`, `TableNeed`). Every rows event of that table is compared with the prefix once,
+  (`TableNeed`, [`src/engine/mod.rs`](../src/engine/mod.rs)). Every rows event of that table is compared with the prefix once,
   not per row: the two bitmaps are fields of the event header, so a full image costs a pass over the
   bitmap's own bytes (one word for a table of up to 64 columns) and no row decode beyond what the
   event needed anyway. A short one applies nothing: it is counted (`lazyview_short_row_images_total`),
@@ -156,8 +156,8 @@
   session and its own session per pending target, each of them dialled by the first statement that
   needs it: the first materialized read of a lookup that asks that target — the lineage, presence and
   cascade-name reads, the ones that resolve units from the view's own rows (`presence_lookups`,
-  `name_lookups` and `lineage_lookup`, `src/engine/read.rs:612-700`) — or the job's own dial, when no
-  read asked it (`dial`, `src/engine/catchup.rs:612`). Its source session is a `SourceConn`, the
+  `name_lookups` and `lineage_lookup`, [`src/engine/read.rs`](../src/engine/read.rs)) — or the job's own dial, when no
+  read asked it (`dial`, [`src/engine/catchup.rs`](../src/engine/catchup.rs)). Its source session is a `SourceConn`, the
   type of the engine's own query and metadata connections (`src/engine/connect.rs`), so each of its
   round trips — the lookups' statements and the position read (`BufferedCtx::sq`,
   `BufferedCtx::current_position`, `src/engine/catchup.rs`) — runs under the one liveness rule:
@@ -166,11 +166,11 @@
   (`finish_next`, `src/engine/build.rs`): a timeout is not `is_transient`, so it heals none of the
   engine's own connections, the buffer is merged back and the version rebuilds on the replan
   backoff — no second retry policy (#639). The engine's own read dials on demand the same way
-  (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
+  (`Engine::read_materialized`, [`src/engine/read.rs`](../src/engine/read.rs)). A target that does not answer one of
   the run's reads is not asked again by that run's lookups — the next target holds the same rows of
   the shadow — but the job dials it too, and a target that does not answer there either is one the
   run failed on: the round that reads the report takes that target down, its state row carries the
-  reason and arms the retry, and the other targets keep their changes (`src/engine/build.rs:832`).
+  reason and arms the retry, and the other targets keep their changes (`finish_next`, [`src/engine/build.rs`](../src/engine/build.rs)).
   Two rules hold because the apply is a task and not the loop, and both are written where the two
   paths of a lookup meet — the `Reads` trait, whose two implementations are the loop's `Engine` and
   the run's `BufferedCtx`: a run never calls `Metrics::beat`, which is the binlog loop's liveness and
@@ -181,24 +181,24 @@
 * **What a catch-up holds, and what it gives back.** A version whose catch-up is in flight holds two
   buffers, each with the replay position of its oldest change: the one handed to the run, whose
   position travels with it and comes back only with the part the run did not apply (`Catch::since`,
-  `src/engine/mod.rs:370`), and what arrives for the version while the run lasts, whose position is
-  the version's own (`Next::since`, `src/engine/mod.rs:323`). The two are only ever lowered into one
-  another (`lower_since`, `src/engine/lag.rs:119`), never replaced: the live version the swap makes
+  [`src/engine/mod.rs`](../src/engine/mod.rs)), and what arrives for the version while the run lasts, whose position is
+  the version's own (`Next::since`, [`src/engine/mod.rs`](../src/engine/mod.rs)). The two are only ever lowered into one
+  another (`lower_since`, [`src/engine/lag.rs`](../src/engine/lag.rs)), never replaced: the live version the swap makes
   holds the changes that arrived during the run at *their* position, so its first refresh pins a
   target that fails them there, and `applied()` and the saved position never pass a change some
   target has not written. A run that fails gives back everything it did not apply — the buffer and
   the images remembered for its lookups are put back in place before its lookup phase's result is
-  even read, so the report's rest is never empty by accident (`src/engine/catchup.rs:470`) — and the
+  even read, so the report's rest is never empty by accident (`prepare`, [`src/engine/catchup.rs`](../src/engine/catchup.rs)) — and the
   version merges them back before it rebuilds. A version abandoned while its run is in flight (the
   run's report never came, or a definition change replaced the version) has its task aborted, the
-  supervisor's chunk operations going with it (`start_next`, `src/engine/build.rs:77`; `next_failed`,
-  `src/engine/refresh.rs:143`); the rebuild that replaces it reads the view from the source, and a
+  supervisor's chunk operations going with it (`start_next`, [`src/engine/build.rs`](../src/engine/build.rs); `next_failed`,
+  [`src/engine/refresh.rs`](../src/engine/refresh.rs)); the rebuild that replaces it reads the view from the source, and a
   build drops and re-creates the shadow table before it writes (`create_shadow_marked`,
-  `src/target/mysql.rs:415`), so nothing an aborted run had sent lands in the new version.
+  [`src/target/mysql.rs`](../src/target/mysql.rs)), so nothing an aborted run had sent lands in the new version.
 * **Targets.** A view can also be materialized on other servers (`_lazyview.targets`). A refresh
   reads each chunk's sources once and writes the targets independently, so one that fails is
   skipped from then on and reported while the others keep their changes (`refresh`,
-  `src/engine/refresh.rs:835`).
+  [`src/engine/refresh.rs`](../src/engine/refresh.rs)).
 * **Crash, restart, resume.** The binlog position is saved in `_lazyview_status`. On a fatal error
   lazyview exits non-zero. After a restart it resumes from the saved position and re-applies the
   changes since then, which is safe to do twice. Each `_lazyview_state` row also carries `route`

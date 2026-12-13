@@ -603,6 +603,27 @@ pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
     missing.into_iter().next()
 }
 
+/// MariaDB's answer to `Flavor::dump_anchor_gap`: the pair its server would refuse a dump over, or
+/// `None` when the state can anchor one. This is the flavor's rule and nobody else's — the engine
+/// asks [`crate::source::Flavor::dump_anchor_gap`] and reaches it here (S4f), which is why
+/// [`dump_state_unnamed`] stays the one definition of the check.
+pub(crate) fn dump_anchor_gap(node_state: &str, saved: &str) -> Option<String> {
+    dump_state_unnamed(node_state, saved)
+}
+
+/// MariaDB's answer to `Flavor::dump_anchor_needs_state`: `true` — the rule compares the saved set
+/// against what this node has written, so the question is about the server and its state has to be
+/// read (one status read per connect attempt, on the connect path; the event path gains nothing).
+pub(crate) const DUMP_ANCHOR_NEEDS_STATE: bool = true;
+
+/// MariaDB's statement of *which server* it is: its `server_id` with the GTID domain its events are
+/// numbered in, the pair a saved position is only meaningful beside. The engine asks one question of
+/// the flavor ([`crate::source::Flavor::identity_sql`]) and this file answers with the variables
+/// that hold the answer on these servers, where the MySQL family names a uuid
+/// (`mysql::IDENTITY_SQL`): a MariaDB server of the same uuid is a different writer.
+pub(crate) const IDENTITY_SQL: &str =
+    "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)";
+
 /// The two session statements that make MariaDB answer the ordinary `COM_BINLOG_DUMP` of
 /// [`crate::binlog::stream`] (no file name, the minimum position) from a GTID position:
 /// `@slave_connect_state` is the list to resume after, and `@slave_gtid_strict_mode = 1` makes the
