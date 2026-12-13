@@ -761,48 +761,64 @@ async fn lock_wait(watch: &tokio::sync::Mutex<mysql_async::Conn>, id: u32) -> Re
     Ok(n > 0)
 }
 
-/// One crossing of [`two_writers_on_the_same_keys_do_not_deadlock`]: `k[0]` and `k[1]` are two
-/// keys of a `ty` column whose `Datum` order is the reverse of the index's, `k[2]` a key neither
-/// writer touches. `None` when both writers succeed and the view table equals the source's view;
-/// otherwise what went wrong.
-async fn crossing(db: &Db, i: usize, ty: &str, k: [&str; 3]) -> Result<Option<String>> {
+/// Two writers of one view table, each with its chunk computed (see [`crossing`]): `du` upserts two
+/// keys, `dd` deletes the same two as vanished. `view` reads the view table, `oracle` the source's
+/// view, in one order.
+struct Writers {
+    table: String,
+    layout: mv::Layout,
+    w: mv::WriteOpts,
+    du: mv::Diff,
+    dd: mv::Diff,
+    view: String,
+    oracle: String,
+}
+
+/// The chunks of two writers of `table` (the view `plan` of `src`): one computed after `change`
+/// updated both keys on the source, the other after `gone` deleted them.
+#[allow(clippy::too_many_arguments)]
+async fn writers(
+    c: &mut mysql_async::Conn,
+    db: &Db,
+    plan: &ViewPlan,
+    layout: mv::Layout,
+    w: mv::WriteOpts,
+    table: &str,
+    change: &str,
+    gone: &str,
+    view: String,
+    oracle: String,
+) -> Result<Writers> {
     let m = lazyview::Metrics::default();
-    let mut c = db.conn().await?;
-    let src = format!("gx_src_{i}");
-    let table = format!("gx_target_{i}");
-    exec_all(
-        &mut c,
-        &[
-            format!("CREATE TABLE {src} (k {ty} NOT NULL PRIMARY KEY, v INT NOT NULL)"),
-            format!(
-                "INSERT INTO {src} VALUES ({}, 1), ({}, 1), ({}, 1)",
-                k[0], k[1], k[2]
-            ),
-        ],
-    )
-    .await?;
-    let plan = plan_of(
-        db,
-        &format!("gx_view_{i}"),
-        &format!("SELECT k, v FROM {src}"),
-    )
-    .await?;
-    let layout = mv::probe(&mut c, &db.name, &plan).await?;
-    let w = build_target(db, &plan, &layout, &table, &m).await?;
-    // Two writers of the view table: one read the source after both keys changed (its chunk
-    // upserts them), the other after both were deleted (its chunk deletes them as vanished).
-    let pair = format!("k IN ({}, {})", k[0], k[1]);
-    exec(&mut c, &format!("UPDATE {src} SET v = 2 WHERE {pair}")).await?;
-    let du = diff_now(&mut c, db, &plan, &layout, &table, &m).await?;
-    exec(&mut c, &format!("DELETE FROM {src} WHERE {pair}")).await?;
-    let dd = diff_now(&mut c, db, &plan, &layout, &table, &m).await?;
+    exec(c, change).await?;
+    let du = diff_now(c, db, plan, &layout, table, &m).await?;
+    exec(c, gone).await?;
+    let dd = diff_now(c, db, plan, &layout, table, &m).await?;
     ensure!(
         du.inserts.len() == 2
             && du.delete_vanished.is_empty()
             && dd.inserts.is_empty()
             && dd.delete_vanished.len() == 2,
-        "{ty}: an upsert of both keys and a delete of both: {du:?} / {dd:?}"
+        "{table}: an upsert of both keys and a delete of both: {du:?} / {dd:?}"
     );
+    Ok(Writers {
+        table: table.to_string(),
+        layout,
+        w,
+        du,
+        dd,
+        view,
+        oracle,
+    })
+}
+
+/// The race of [`two_writers_on_the_same_keys_do_not_deadlock`]: the upsert holds its first row at
+/// a trigger gate (its second row waits for the test's lock), the delete runs until it waits for a
+/// row the upsert holds, then the gate opens. `None` when both writers succeed and the view table
+/// equals the source's view; otherwise what went wrong.
+async fn race(db: &Db, x: &Writers) -> Result<Option<String>> {
+    let (table, m) = (&x.table, lazyview::Metrics::default());
+    let mut c = db.conn().await?;
     // The gate: the upsert's SECOND row waits until the test lets it go, its first row locked.
     // `@lv_rows` counts the rows of the upsert's session only (NULL in every other session).
     exec_all(
@@ -840,7 +856,7 @@ async fn crossing(db: &Db, i: usize, ty: &str, k: [&str; 3]) -> Result<Option<St
     let (uid, did) = (cu.id(), cd.id());
     let limit = Duration::from_secs(30);
     let began = [AtomicBool::new(false), AtomicBool::new(false)];
-    let upsert = mv::write_diff(&mut cu, &db.name, &table, &layout, &du, &w, &m, &began[0]);
+    let upsert = mv::write_diff(&mut cu, &db.name, table, &x.layout, &x.du, &x.w, &m, &began[0]);
     let rest = async {
         // 1. The upsert holds its first row and waits at the gate before its second.
         let held = wait_until("the upsert held before its second row", limit, || {
@@ -854,7 +870,10 @@ async fn crossing(db: &Db, i: usize, ty: &str, k: [&str; 3]) -> Result<Option<St
             if !go {
                 return None;
             }
-            Some(mv::write_diff(&mut cd, &db.name, &table, &layout, &dd, &w, &m, &began[1]).await)
+            Some(
+                mv::write_diff(&mut cd, &db.name, table, &x.layout, &x.dd, &x.w, &m, &began[1])
+                    .await,
+            )
         };
         let open = async {
             let r = if go {
@@ -884,14 +903,59 @@ async fn crossing(db: &Db, i: usize, ty: &str, k: [&str; 3]) -> Result<Option<St
         Some(Ok(_)) => {}
     }
     // Both writers done: the view table is the source's view, exactly.
-    let view = |t: &str| format!("SELECT CAST(k AS CHAR), v FROM `{t}` ORDER BY k");
-    let got = rows(&mut c, &view(&table)).await?;
-    let want = rows(&mut c, &view(&src)).await?;
+    let got = rows(&mut c, &x.view).await?;
+    let want = rows(&mut c, &x.oracle).await?;
     if got != want {
-        failed.push(format!("the view holds {got:?}, the source {want:?}"));
+        failed.push(format!("the view holds {got:?}, the source's view {want:?}"));
     }
-    Ok((!failed.is_empty())
-        .then(|| format!("{ty} ({} / {}): {}", k[0], k[1], failed.join("; "))))
+    Ok((!failed.is_empty()).then(|| failed.join("; ")))
+}
+
+/// One crossing of [`two_writers_on_the_same_keys_do_not_deadlock`] on a view table keyed by its
+/// PRIMARY KEY: `k[0]` and `k[1]` are two keys of a `ty` column whose `Datum` order is the reverse
+/// of the index's, `k[2]` a key neither writer touches.
+async fn crossing(db: &Db, i: usize, ty: &str, k: [&str; 3]) -> Result<Option<String>> {
+    let m = lazyview::Metrics::default();
+    let mut c = db.conn().await?;
+    let src = format!("gx_src_{i}");
+    let table = format!("gx_target_{i}");
+    exec_all(
+        &mut c,
+        &[
+            format!("CREATE TABLE {src} (k {ty} NOT NULL PRIMARY KEY, v INT NOT NULL)"),
+            format!(
+                "INSERT INTO {src} VALUES ({}, 1), ({}, 1), ({}, 1)",
+                k[0], k[1], k[2]
+            ),
+        ],
+    )
+    .await?;
+    let plan = plan_of(
+        db,
+        &format!("gx_view_{i}"),
+        &format!("SELECT k, v FROM {src}"),
+    )
+    .await?;
+    let layout = mv::probe(&mut c, &db.name, &plan).await?;
+    let w = build_target(db, &plan, &layout, &table, &m).await?;
+    let pair = format!("k IN ({}, {})", k[0], k[1]);
+    let read = |t: &str| format!("SELECT CAST(k AS CHAR), v FROM `{t}` ORDER BY k");
+    let x = writers(
+        &mut c,
+        db,
+        &plan,
+        layout,
+        w,
+        &table,
+        &format!("UPDATE {src} SET v = 2 WHERE {pair}"),
+        &format!("DELETE FROM {src} WHERE {pair}"),
+        read(&table),
+        read(&src),
+    )
+    .await?;
+    Ok(race(db, &x)
+        .await?
+        .map(|f| format!("{ty} ({} / {}): {f}", k[0], k[1])))
 }
 
 /// #331, C1: two writers of one view table on the same two keys, forced into the order that
@@ -955,6 +1019,83 @@ fn two_writers_on_the_same_keys_do_not_deadlock() {
             cases.len(),
             failed.join("\n")
         );
+        Ok(())
+    });
+}
+
+/// #331, C2: the race of [`two_writers_on_the_same_keys_do_not_deadlock`] on a view table with no
+/// PRIMARY KEY. Its unit is nullable, so its row key is the unique `_lv_row` and InnoDB clusters its
+/// rows by the hidden row id, in the order they were inserted. 'B' and 'z' went in before 'a', so
+/// the table's physical order is not `_lv_row`'s: a delete the server runs as a scan of the cluster
+/// meets 'B' first, while the upsert, in `_lv_row`'s order, holds 'a'.
+#[test]
+fn two_writers_of_a_table_without_a_primary_key() {
+    scenario("mv_crossing_nopk_331", |ctx| async move {
+        let db = ctx.new_db("mv_cn_331").await?;
+        let mut c = db.conn().await?;
+        let m = lazyview::Metrics::default();
+        let co = collations(
+            &mut c,
+            &[
+                "utf8mb4_0900_ai_ci",
+                "utf8mb4_uca1400_ai_ci",
+                "utf8mb4_general_ci",
+            ],
+        )
+        .await?
+        .into_iter()
+        .next()
+        .context("no case-insensitive collation of the list")?;
+        let (src, table) = ("nx_src", "nx_target");
+        exec_all(
+            &mut c,
+            &[
+                format!(
+                    "CREATE TABLE {src} (id INT PRIMARY KEY, \
+                     k VARCHAR(10) CHARACTER SET utf8mb4 COLLATE {co} NULL, v INT NOT NULL)"
+                ),
+                format!("INSERT INTO {src} VALUES (1, 'B', 1), (3, 'z', 1)"),
+            ],
+        )
+        .await?;
+        let plan = plan_of(
+            &db,
+            "nx_view",
+            &format!("SELECT k, MAX(v) AS n FROM {src} GROUP BY k"),
+        )
+        .await?;
+        let layout = mv::probe(&mut c, &db.name, &plan).await?;
+        let w = build_target(&db, &plan, &layout, table, &m).await?;
+        // 'a' arrives after 'B' and 'z': physically last, first in `_lv_row`.
+        exec(&mut c, &format!("INSERT INTO {src} VALUES (2, 'a', 1)")).await?;
+        let d = diff_now(&mut c, &db, &plan, &layout, table, &m).await?;
+        let began = AtomicBool::new(false);
+        mv::write_diff(&mut c, &db.name, table, &layout, &d, &w, &m, &began).await?;
+        let pk = scalar_i64(
+            &mut c,
+            &format!(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = \
+                 DATABASE() AND TABLE_NAME = '{table}' AND INDEX_NAME = 'PRIMARY'"
+            ),
+        )
+        .await?;
+        ensure!(pk == 0, "the view table has a primary key");
+        let x = writers(
+            &mut c,
+            &db,
+            &plan,
+            layout,
+            w,
+            table,
+            &format!("UPDATE {src} SET v = 2 WHERE k IN ('a', 'B')"),
+            &format!("DELETE FROM {src} WHERE k IN ('a', 'B')"),
+            format!("SELECT CAST(k AS CHAR), n FROM `{table}` ORDER BY k"),
+            format!("SELECT CAST(k AS CHAR), MAX(v) FROM {src} GROUP BY k ORDER BY k"),
+        )
+        .await?;
+        if let Some(f) = race(&db, &x).await? {
+            anyhow::bail!("{co}, no primary key: {f}");
+        }
         Ok(())
     });
 }
