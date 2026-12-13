@@ -146,12 +146,12 @@ line naming what was ignored (`src/config.rs`).
 * Every scenario runs against every listed server in parallel, in fresh schemas
   (`lvt_<tag>_<random>`). These are dropped on success and kept on failure for debugging.
 * The harness creates `_lazyview` the way the release before the `rebuild` counter left it
-  (`ensure_lazyview_table`, `tests/common/meta.rs:7-14`), deliberately: every scenario that pre-loads
+  ([`ensure_lazyview_table`](../tests/common/meta.rs)), deliberately: every scenario that pre-loads
   definitions gets a table the harness's own setup step has to migrate, because `EngineProc::start`
-  runs `setup_run` (`tests/common/mod.rs:1078`, called at `tests/common/engineproc.rs:1034-1036`)
-  exactly as an upgrade of an installed deployment does. Syncing the fixture with `CREATE_DEFS`
-  (`src/meta.rs:62-73`) would look like a tidy-up and would silently leave the `ADD COLUMN`
-  migrations of `MIGRATIONS` (`src/meta.rs:109-205`), and the way two setup runs converge on a
+  runs [`setup_run`](../tests/common/mod.rs), called at
+  [`start_with`](../tests/common/engineproc.rs))
+  exactly as an upgrade of an installed deployment does. Syncing the fixture with [`CREATE_DEFS`](../src/meta.rs) would look like a tidy-up and would silently leave the `ADD COLUMN`
+  migrations of [`MIGRATIONS`](../src/meta.rs), and the way two setup runs converge on a
   column the other added first (#602), with nothing covering them.
 * Engine logs go to `tmp/out/test-logs/<schema>/engine-<n>.log` (kept on failure).
 * `LAZYVIEW_TEST_SEED` reproduces a randomized run (the seed is printed on failure).
@@ -185,11 +185,10 @@ line naming what was ignored (`src/config.rs`).
 * `LAZYVIEW_TEST_CATCHUP_PARK=<marker>` (an engine setting, for tests only): the catch-up of a view
   whose name contains `marker` stands still inside its lookup phase — after it took the baseline of
   its own statement tally, before it asks a statement of its own — until the test lets it go
-  (`Engine::release_catchup_park`, `tests/common/engine.rs:131`). A GATE, not a delay: while the run
+  ([`Engine::release_catchup_park`](../tests/common/engine.rs)). A GATE, not a delay: while the run
   stands there the test commits the change that has to arrive mid-run, or drives the statements the
   run must not count, so nothing in that proof waits on a clock. Each of the `LAZYVIEW_TEST_CATCHUP_*`
-  hooks fires once, on the first catch-up of the view its marker names (`CatchupHooks`,
-  `src/engine/catchup.rs:168`): they stand for the shapes of one run, and a hook that fired again on
+  hooks fires once, on the first catch-up of the view its marker names ([`CatchupHooks`](../src/engine/catchup.rs)): they stand for the shapes of one run, and a hook that fired again on
   the rebuild a failed catch-up earns would leave the view in a loop that never serves.
 * `LAZYVIEW_TEST_GLOBAL_SQL_MODE=1` enables the regression test that changes the servers' GLOBAL
   `sql_mode` (`tests/regressions.rs`, ANSI quotes); same rule: no other suite on the same servers
@@ -416,7 +415,7 @@ The catch-up cases of `tests/regressions/catchup.rs` (the `regressions` binary) 
 apply that runs off the binlog loop (`src/engine/catchup.rs`; see
 [internals](internals.md), "The catch-up after a build"). Each of them pins `LAZYVIEW_SUPERVISOR` to
 `adaptive`: that apply is the supervisor's chunked run, and under `off` the engine keeps the inline
-one, where no run exists to observe (the `SUPERVISED` constant, `tests/regressions/catchup.rs:1692`).
+one, where no run exists to observe (the [`SUPERVISED`](../tests/regressions/catchup.rs) constant).
 `reg_catchup_and_the_inline_apply_agree` changes a joined table once and compares the two paths of the
 same lookups — a live version's table read on the loop's session, a new version's shadow read on the
 run's own sessions — against the oracle on every target, and holds the run to having applied the
@@ -631,50 +630,57 @@ scripts/scale-check.sh --summary tmp/out/scale-report.md tmp/out/scale-core.log 
 second does a view of a given shape keep current, on this server family, while its rows stay
 exactly right?** It is the owner's request of 2026-12-09 — a document may publish only a throughput
 number a run produced — and the answer comes out of the nightly's advisory `throughput` job
-(`.github/workflows/nightly.yml:119-289`, PR #676), which runs that suite in **release** on three
+(the [`throughput`](../.github/workflows/nightly.yml) job, PR #676), which runs that suite in **release** on three
 legs. The rates themselves, what each column of its table is and the rule for citing one live in
 [performance](performance.md#throughput-the-nightly-report) — the single home for throughput
 numbers; this section keeps only how the job works and how to run it.
 
 The job has **no pull-request tier at all**: not a fast tier, not `ci:full`, not a path a diff can
 select. Its gate is the workflow's own `on:` — `schedule` (02:17 UTC) and `workflow_dispatch`, no
-`pull_request` (`.github/workflows/nightly.yml:31-43`) — so no pull request can run it, which is
+`pull_request` (the `on:` block of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) — so no pull request can run it, which is
 also why the job lives in `nightly.yml` and not in `ci.yml`: a job of `ci.yml` is a job some run of
 some pull request can reach, and every one of those needs a `scope` output, a check name in
 `scripts/ci-cells.sh --jobs` and a slot in `ci ok`'s allowlist to keep honest about a job that must
 never block anything.
-`scripts/ci-cells.sh --self-test` **rule 11** (`scripts/ci-cells.sh:1179-1255`) is what keeps that
+`scripts/ci-cells.sh --self-test` **rule 11** ([rule 11 of `scripts/ci-cells.sh`](../scripts/ci-cells.sh)) is what keeps that
 shape: it fails when the job grows a `pull_request` trigger or a `needs`, loses
 `continue-on-error`, stops running `scripts/throughput-check.sh` with its args, builds in debug,
 changes its three legs, stops naming the engine it spawns, promises rounds it does not measure,
 drops the artifact, lets the `*_only` dispatch inputs stop gating each other, or stops pinning the
 nightly toolchain to `ci.yml`'s. The two report scripts and `nightly.yml` itself route to `base`
-(`scripts/ci-cells.sh:101-104`): the base jobs are the whole cost a change to a report can cause a
+(the path map of [`scripts/ci-cells.sh`](../scripts/ci-cells.sh)): the base jobs are the whole cost a change to a report can cause a
 pull request — widened to the comprehensive matrix a typo in a table would cost it, and narrowed to
 nothing the reporter's own `--self-test` would stop running. The suite's **correctness** gate is
 separate and stays a pull request's: the `c` shard of the integration cells runs
-`tests/bench_throughput.rs` for real (`scripts/ci-cells.sh:418-430`), so a nightly that goes quiet
+`tests/bench_throughput.rs` for real (the `c` row of the `SHARDS` table of
+[`scripts/ci-cells.sh`](../scripts/ci-cells.sh)), so a nightly that goes quiet
 cannot hide a broken throughput suite and a red nightly blocks nothing.
 
 What one leg does: boot its servers (`mysql97` on :33097, `mariadb123` on :33123, or `mysql97`
 plus `pg19` on :35437 for the target leg), prove they are up before any measurement
-(`.github/workflows/nightly.yml:222-227`), print their exact versions so the rates belong to a
-named build and not to a flavor name (`.github/workflows/nightly.yml:228-236`), then build the
-release binary and the suite from the same commit (`.github/workflows/nightly.yml:237-241`) and run
+(the "prove the servers are up before any measurement"
+step of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)), print their exact versions so the rates belong to a
+named build and not to a flavor name (the "server versions" step of
+[`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)), then build the
+release binary and the suite from the same commit (the "build the release binary and the throughput suite"
+step of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) and run
 one test by name — `bench_throughput_shapes` on the two source legs, `bench_throughput_pg_target`
 on the target leg — under
 `LAZYVIEW_TEST_ENGINE_BIN=target/release/lazyview` (a harness that quietly ran a stale binary
 would publish numbers for a build that does not exist), `LAZYVIEW_TEST_BENCH_REPS=3`,
 `LAZYVIEW_TEST_STRICT=bench_throughput` (a skip is not a measurement in a job that owns its
 subject), `LAZYVIEW_TEST_REQUIRE_PG=1` on the target leg, and `LAZYVIEW_TEST_BENCH_JSON` for the
-machine-readable copy (`.github/workflows/nightly.yml:176-192`, env of the run step at
-`.github/workflows/nightly.yml:244-251`). The three legs share a cargo cache keyed
-`throughput-release` that only `main` writes (`.github/workflows/nightly.yml:201-208`), and every
+machine-readable copy (the env of the "measure … (3 rounds per shape)" step of
+[`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)). The three legs share a cargo cache keyed
+`throughput-release` that only `main` writes (the `save-if: github.ref == 'refs/heads/main'` on the
+[`throughput`](../.github/workflows/nightly.yml) job's cache step), and every
 run uploads its logs and its JSON as the artifact `throughput-<leg>` — 30 days, `if: always()`,
 because the numbers are the artifact of an advisory job and a red one included holds the rounds
-that did measure (`.github/workflows/nightly.yml:274-286`).
+that did measure (the "upload the run (the JSON windows, the log, the
+engine logs)" step of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)).
 The servers always come down with `docker compose down -v`
-(`.github/workflows/nightly.yml:287-289`).
+(the "stop the servers" step of
+[`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)).
 
 `scripts/throughput-check.sh` then writes the job-summary table and is the only thing that decides
 what is publishable. It holds **no rate threshold** — a slower number is never red, because the
@@ -684,17 +690,18 @@ table, no libtest `test result:` line, a suite that failed or was counted ignore
 no `bench start` header for the leg, an empty `engine_bin`, fewer rounds than `--rounds` promised,
 a median that is not a positive rate, a `TABLE` line of another flavor or leg than the command
 names, or a JSON artifact without a shape's windows or without its build sha
-(`scripts/throughput-check.sh:28-48`). A noisy night earns `::warning::`s instead of an error:
+([the header comment of `scripts/throughput-check.sh`](../scripts/throughput-check.sh)). A noisy night earns `::warning::`s instead of an error:
 rounds disagreeing by over `--spread-warn` (default 25 %) on `events/s` or `rows/s`, or a runner
 whose PSI `some avg10` for cpu or io crosses `--psi-warn` (default 25 %), or a loadavg above the
-runner's cpu count (`scripts/throughput-check.sh:17-18`, warning sites at
-`scripts/throughput-check.sh:361-385`). Every summary opens with what
+runner's cpu count (`scripts/throughput-check.sh`'s option comment,
+warning sites in [`report()`](../scripts/throughput-check.sh)). Every summary opens with what
 the numbers were taken on — runner, arch, image, VM, cpu model, cores, memory, loadavg, PSI and the
-build sha (`scripts/throughput-check.sh:140-157`) — because a rate without its machine is an
+build sha ([`runner_context`](../scripts/throughput-check.sh)) — because a rate without its machine is an
 anecdote. Two self-tests keep the reporter honest, and `lint` runs both: `--self-test`, whose
 fixtures are made of the real line shapes and which reads the required shapes and the four test and
 header names back out of `tests/` so a renamed test breaks the self-test rather than publishing an
-empty table (`scripts/throughput-check.sh:51-60`, `.github/workflows/ci.yml:1443-1452`), and rule
+empty table (`scripts/throughput-check.sh`'s shape list, and the
+"throughput-check.sh self-test" step of [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)), and rule
 11 above, which keeps the nightly running *this* script with *these* legs and rounds.
 
 Run one leg by hand — the release binary is what makes a rate mean anything, and these are the
@@ -718,7 +725,8 @@ competing for the engine's cpus during its window. The suite's own knobs (`LAZYV
 `_REPS`, `_WRITERS`, `_SHAPES`, `_FULL_MS`, `_MIN_WINDOW_S`, `_PIN`, `_JSON`, with their defaults)
 are listed above with the suite. A `workflow_dispatch` of the nightly takes `throughput_only` (and
 `scale_only`, default off) to run one advisory check without the soak graph
-(`.github/workflows/nightly.yml:36-43`) — how a branch proves a change to a report before merge,
+(the `workflow_dispatch` inputs of the `on:` block
+of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) — how a branch proves a change to a report before merge,
 which is what the workflow's manual trigger is for.
 
 ## Coverage
@@ -1099,8 +1107,8 @@ Workflows in `.github/workflows/`:
   (#689, the way #482's wall was found). So a step body big enough to approach the cap is a script the
   step calls: the `integration` job's shard-D step is `run: scripts/ci-shard-d.sh` — 21 characters, no
   interpolation — with the four matrix values its body reads arriving as that step's `env:` entries
-  (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`,
-  `.github/workflows/ci.yml:2381-2384`). Its block had reached 18,406 of those characters with 10
+  (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`
+of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)). Its block had reached 18,406 of those characters with 10
   interpolations, so the next row of its filter list was the cliff. Such a script says which step it
   is with a marker line in its header, within its first eight lines:
 
@@ -1112,19 +1120,19 @@ Workflows in `.github/workflows/`:
   the reader's eye; the eight-line window is the `head -n 8` of the two readers, which discover these
   files the same way. They are the gates that read a step's scope out of `ci.yml`, and both run in
   `lint`: `scripts/ci-cells.sh`'s `invocations()` attributes the script's
-  `scripts/ci-run-binaries.sh` runs to the named job (its `step_scripts()` discovery and the reader:
-  `scripts/ci-cells.sh:1085-1128`), so the rule "the workflow runs exactly the binaries the legs say"
+  `scripts/ci-run-binaries.sh` runs to the named job (its [`step_scripts`](../scripts/ci-cells.sh) discovery and the reader), so the rule "the workflow runs exactly the binaries the legs say"
   still sees shard D's per-flavor `ddl` run — a binary no leg names, which is why case 3a of its
-  `--self-test` (`scripts/ci-cells.sh:1251-1261`) pins exactly that — and
+  `--self-test` ([case 3a of `ci-cells.sh --self-test`](../scripts/ci-cells.sh)) pins exactly that — and
   `scripts/named-flakes-check.sh` runs its workflow extractor over the same marked scripts
-  (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
-  its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
+  ([`nf_step_scripts`](../scripts/named-flakes-check.sh), appended to the workflow file set in
+  the same script), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
   `--exact`/`--skip` filters that now live in the script stay checked, in the scope they were read in
   before the move. The two self-tests cover the marker from different sides: `ci-cells.sh --self-test`
   proves the marked side, since the case 3a pin above is what fails when the marker line is dropped,
   and `named-flakes-check.sh --self-test` proves both sides — its `phantom_script_case` name blocks
   inside a marked step script, while the same name in an unmarked one is ordinary shell its extractor
-  never reads (`scripts/named-flakes-check.sh:1295-1306`). So a new step body under `scripts/` needs
+  never reads (the `phantom_script_case` fixture of
+  [`named-flakes-check.sh --self-test`](../scripts/named-flakes-check.sh)). So a new step body under `scripts/` needs
   that one line and nothing else — and losing it is the trap: the step's scope vanishes from both gates
   **silently**, and only a self-test says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
   with no pull request (`gh workflow run ci.yml --ref <branch>`): GitHub answers the dispatch itself at

@@ -108,15 +108,15 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * Ask with `rebuild = rebuild + 1`, never with `rebuild = 1`. Setting the same value twice asks
   for nothing, so a `SET rebuild = 1` on a view whose request was already served is a silent
   no-op. (The release before this one held a flag in place of the counter, `rebuild` as
-  `TINYINT(1)`, and cleared it when the new table was live: see the widening migration
-  [`MIGRATIONS` and `ensure`](../src/meta.rs)).)
+  `TINYINT(1)`, and cleared it when the new table was live; the widening migration is
+  in [`MIGRATIONS` and `ensure`](../src/meta.rs)).
 * A rebuild that fails never takes the live table away: it keeps serving while the view goes into
   `error` with the reason in `last_error`, retried with exponential backoff of up to 5 minutes.
   Nothing resets the request, so the retry keeps working at the same counter value.
 * `rebuild_served` is a column of lazyview's own `_lazyview_state`, and `rebuild` is a
   `BIGINT UNSIGNED` counter. Both arrive with `lazyview setup`, the run that holds the DDL rights
   ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries and the widening in `ensure` ([`src/meta.rs`](../src/meta.rs)). The operations run
-  issues no DDL there: it checks the two through `information_schema` [`verify`](../src/meta.rs)) and refuses to start with exit `2` (`main`, [`src/main.rs`](../src/main.rs)) until the setup
+  issues no DDL there: it checks the two through `information_schema` ([`verify`](../src/meta.rs)) and refuses to start with exit `2` (`main`, [`src/main.rs`](../src/main.rs)) until the setup
   run has run.
 * **Upgrading from the release before this one:** the old single-shot request is served once. A `rebuild = 1` the previous
   version left unserved becomes pending, because a new `rebuild_served` row starts at `0`. After
@@ -312,7 +312,7 @@ cascade of any kind — a traced one, which the core cannot follow its parent's 
 any cascade at all while the core lacks #167's replay-window fixes — and a plan whose occurrence
 resolves its units through a hop, whose answers the core keeps in a cache a same-window partner
 change cannot invalidate. Each refused definition is reported once while it stays refused, at
-INFO, naming the view and the core's reason [`rebuild_routes`](../src/engine/routes.rs)). `route` and
+INFO, naming the view and the core's reason ([`rebuild_routes`](../src/engine/routes.rs)). `route` and
 `access` are also columns of [`_lazyview_overview`](#metadata-tables); the plan comparison of the
 setup run is in [configuration](configuration.md#behaviour).
 
