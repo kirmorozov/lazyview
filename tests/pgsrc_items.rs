@@ -106,6 +106,38 @@ struct Described {
     pk: usize,
 }
 
+/// Drops the run's slot through its handle, retrying while the server still calls it `active`.
+///
+/// [`Slot::drop`]'s own note is the reason this exists: "a slot a walsender still holds answers
+/// `replication slot "…" is active`" — `Reader::close` returns when the stop was *sent*, not when the
+/// backend exited, so a run that closes its stream and drops its slot at once can be refused. The
+/// refusal is a teardown race and not a behaviour under test, and a test that fails on it leaves the
+/// slot behind retaining WAL on the shared server (the pg18 red of 2026-12-13: `replication slot
+/// "lv_items…" is active for PID 135`). It retries the drop itself, so the loop ends on the server's
+/// own answer rather than on a second state that has to agree with the first — the shape
+/// `tests/pgsrc_transport.rs`'s `drop_slot` uses — and it is bounded by the suite's own server bound.
+/// The caller still checks the result after its asserts, so a failure below cleans up first.
+async fn drop_slot<C: tokio_postgres::GenericClient>(handle: &Slot<C>) -> Result<(), String> {
+    let deadline = Instant::now() + SERVER_DEADLINE;
+    loop {
+        match handle.r#drop().await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let why = format!("{e:#}");
+                if !why.contains("is active") {
+                    return Err(why);
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "the server still called the slot active within {SERVER_DEADLINE:?}: {why}"
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
 /// Asks the reader what the catalog says about `rel_id`, and fails the leg (after this run's
 /// teardown, like every other assert here) when no `Relation` message described it.
 fn describe(reader: &PgReader, rel_id: u32) -> Described {
@@ -329,7 +361,7 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
 
     // --- teardown first, so a failure below leaves nothing behind ---
     let closed = reader.close().await;
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; \
@@ -549,7 +581,7 @@ async fn pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it(
         .await
         .expect("a second admin connection, for the slot's own handle");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
@@ -714,7 +746,7 @@ async fn pgsrc_reader_streams_postgres_items_through_the_generic_arm() {
         .await
         .expect("a second admin connection, for the slot's own handle");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
@@ -1187,7 +1219,7 @@ async fn pgsrc_decoded_row_reads_every_type_family_the_server_prints() {
         .await
         .expect("a second admin connection, for the slot's own handle");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; \
@@ -1507,8 +1539,8 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         .expect("a third admin connection, for the second slot's own handle");
     let off = Slot::named(slot_admin_off, &slot_off).expect("the name this module sent is usable");
     let on = Slot::named(slot_admin_on, &slot_on).expect("the name this module sent is usable");
-    let dropped_off = off.r#drop().await;
-    let dropped_on = on.r#drop().await;
+    let dropped_off = drop_slot(&off).await;
+    let dropped_on = drop_slot(&on).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {pub_off}; DROP PUBLICATION IF EXISTS {pub_on}; \
@@ -1744,16 +1776,24 @@ async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped()
          be built from"
     );
 
-    // --- teardown: the slot, the publications and the tables ---------------------------------
+    // --- teardown: the slot, the publication and the tables ---------------------------------
+    // The slot through its handle and first (`drop_slot` retries while the server still calls it
+    // `active`, which a closed-but-not-yet-exited walsender causes), the publication and the tables
+    // after it, and both results checked last: the order and the shape the other legs of this suite
+    // use, so a failure anywhere above still leaves no slot retaining WAL on the shared server.
     drop(reader);
-    admin
-        .batch_execute(&format!(
-            "SELECT pg_drop_replication_slot('{slot}'); \
-             DROP PUBLICATION {publication}; \
-             DROP TABLE {plain}, {gen};"
-        ))
+    let slot_admin = pg::connect(&dsn)
         .await
-        .expect("the slot, the publication and both tables are dropped");
+        .expect("a second admin connection, for the slot's own handle");
+    let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
+    let dropped = drop_slot(&handle).await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {plain}, {gen};"
+        ))
+        .await;
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and both tables are dropped");
 }
 
 /// Reads forward (bounded) until a transaction carries a row of `table`, and hands back that

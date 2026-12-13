@@ -533,7 +533,7 @@ impl Engine {
                 let read = self
                     .table_ids
                     .get(table_id)
-                    .is_some_and(|(_, route, src, _)| route.is_some() || src.is_some());
+                    .is_some_and(|(_, _, route, src, _)| route.is_some() || src.is_some());
                 read && Metrics::get(&self.metrics.events_undecodable) < u64::from(n)
             }
             // S2g: the hook counts rows the reader *decodes*, and the PostgreSQL arm has no
@@ -1351,31 +1351,59 @@ impl Engine {
         )
     }
 
+    /// The cache hit of [`Engine::postgres_row_feed`], split out so its allocation count is pinned
+    /// (the seam `crate::alloc_measure` exists for, and the style its pins use): a row of a relation
+    /// this transaction already resolved reads its two shared handles and its width out of the entry
+    /// and **allocates nothing** — no copy of the table's name, no catalog question, no clock. `None`
+    /// is the miss, and the miss is the caller's because it asks [`Engine::check_shapes`], which is
+    /// `async` (the same reason the record is decoded after it: #492 keeps no borrow of the reader
+    /// across a suspension). Pinned by `a_row_of_a_relation_the_transaction_resolved_allocates_nothing`.
+    pub(crate) fn cached_row_entry(
+        table_ids: &HashMap<u64, TableEntry>,
+        id: u64,
+    ) -> Option<(u64, Option<Arc<Vec<RouteT>>>, Option<crate::dedup::Source>)> {
+        let (_, width, routes, src, _) = table_ids.get(&id)?;
+        Some((*width, routes.clone(), src.clone()))
+    }
+
     /// What [`Engine::on_item`] does with one PostgreSQL row: the relation's oid becomes a route, the
     /// record becomes two row images, and the pair goes to [`Engine::feed_rows`] — the feed a binlog
     /// row goes to, with the same short-image ladder behind it.
     ///
-    /// **Cost** (the hot-path rule: nothing per row that a binlog row does not also pay):
-    /// - Once per **transaction**, at its first row: one `table_ids` lookup, one `Reader::relation`
-    ///   lookup (a `HashMap` probe in the reader's relation cache) plus [`Engine::check_shapes`], then
-    ///   one `Dedup::source` lookup and one [`Engine::mark_any`] pass over the slots. Every later row
-    ///   of the transaction reads the cached tuple, so the per-row cost is the binlog family's: two
-    ///   `Arc` clones (routes, `Source`) and the feed. This is the binlog family's TABLE_MAP cost, paid
-    ///   per transaction rather than per event because a `Relation` message is rarer than a row and the
+    /// **Cost** (the hot-path rule: nothing per row that a binlog row does not also pay). The row
+    /// branch below is measured by the allocation pin
+    /// `a_fed_postgresql_row_of_a_cached_relation_allocates_nothing`.
+    /// - Per **row**, on the cache hit every row after a relation's first takes: one `table_ids`
+    ///   probe (a `HashMap::get` on the oid), two `Arc` refcount bumps (routes, `Source`) and one
+    ///   `u64` read. No clone of the table's name, no catalog question, no `format!`, no allocation:
+    ///   the name lives in the cached entry, and only the branches that must name the table to the
+    ///   operator take it from there. Then the record's decode into the two images
+    ///   (`Reader::decoded_row`, whose one allocation is the record's own cell vector, pinned in
+    ///   `crate::pgsrc::stream`), the layout answer ([`crate::pgsrc::stream::RowImages::image`], a
+    ///   tag read), and the feeds: [`Engine::mark_any`]'s filter over the route list and
+    ///   [`Engine::feed_rows`]' per-route match. `mark_any` is per row because **a pgoutput event is
+    ///   one row**: the MySQL arm calls it once per rows event, which may hold a thousand rows, so
+    ///   one walk of this table's route list per event is the same cost per event — and it must be
+    ///   per event, because a version whose slot went live mid-transaction has to see the rows
+    ///   before it too.
+    /// - Once per **transaction**, at its first row of a relation (the cache miss): one
+    ///   `Reader::relation` lookup — a `HashMap` probe in the reader's relation cache — and the two
+    ///   `String`s of the plan key, then [`Engine::check_shapes`], one `Dedup::core.source` and one
+    ///   [`TableNeed`] clone, then the insert. This is the binlog family's TABLE_MAP cost, paid per
+    ///   transaction rather than per event because a `Relation` message is rarer than a row and the
     ///   cache is what bridges the two.
-    /// - Per row: the decode into the two images (`Reader::decoded_row`, whose only allocation is the
-    ///   record's own cell vector), the width check, the per-route match, and one clock read at the
-    ///   transaction's first row.
-    /// - No `format!` and no allocation on any branch that handles a row: what a refusal is keyed on is
-    ///   the two numbers of its shape, and the only string this path builds is the terminal one that
-    ///   stops the stream.
+    /// - Once per **transaction** at `Begin`: two bools and one clock read, whose answer every row of
+    ///   the transaction stamps `clock.fed_ts` with — so the row branch reads no clock.
+    /// - The only strings this path builds are the terminal one that stops the stream (a row of a
+    ///   relation no `Relation` message ever described) and a refusal's: a fenced record is one
+    ///   decision per `(oid, catalog width)`, and its key clone happens there, not per row.
     ///
     /// **Layout invalidation**: [`Engine::end_txn`] clears `table_ids` at every boundary, so a cached
     /// route, `Source` and [`TableNeed`] live at most one transaction. The binlog family has the same
     /// property because its TABLE_MAPs are re-sent after a gap; here the re-read is this function's
-    /// `Reader::relation` call, and the layout a row is read by comes from the same cache a mid-stream
-    /// `Relation` message replaces ([`crate::pgsrc::relation::RelationMaps`]). A route, a `Source`
-    /// width or a `TableNeed` cannot therefore survive a column change.
+    /// cache-miss `Reader::relation` call, and the layout a row is read by comes from the same cache
+    /// a mid-stream `Relation` message replaces ([`crate::pgsrc::relation::RelationMaps`]). A route,
+    /// a `Source` width or a `TableNeed` cannot therefore survive a column change.
     ///
     /// **The one place the two families are not the same code, and it is a capability rather than a
     /// branch**: the de-duplication core's consumer indexes an image by **catalog position** (its
@@ -1392,33 +1420,39 @@ impl Engine {
         let PgItem::Row { rel_id, op, .. } = &item else {
             return Ok(());
         };
-        // The relation's name as the plans know it, and the column count the reader's catalog holds
-        // for it — **not** the width the `Relation` message published, which is the image's width and
-        // can be smaller. Every plan for this table was built against the catalog (the build read it
-        // from `crate::catalog`), and a MySQL rows event's count is the TABLE_MAP's full column count
-        // for the same reason: a compacted image is reconciled by the layout map, never by the shape.
-        // So a table with a generated column is not mistaken for a layout change (it runs on the
-        // executor, which maps), and a table that really did gain a column is one, on the rebuild path.
-        let (key, width) = match reader.relation(*rel_id) {
-            Ok(t) => (
-                (t.schema.clone(), t.name.clone()),
-                t.columns.len() as u64,
-            ),
-            Err(e) => bail!(
-                "a {op:?} of relation {rel_id} is unreadable: {e:#}. The relation's description is \
-                 what names the view to feed, so a row of a relation this stream never saw a \
-                 `Relation` message for cannot be applied to anything; the stream stops rather than \
-                 drop a change",
-            ),
-        };
-        // What a refusal of this relation's rows is keyed on: the pair a binlog rows event keys on,
-        // `(the id the stream names the table by, the column count the reader has for it)`.
-        let shape = (u64::from(*rel_id), width);
-        // The route and the core's view of the table, resolved once per transaction — the reader is
-        // not borrowed across the `await` below (#492), which is why the record is decoded after it.
-        let (routes, src) = match self.table_ids.get(&shape.0) {
-            Some((_, routes, src, _)) => (routes.clone(), src.clone()),
+        // What a refusal of this relation's rows is keyed on, and what the cached entry is keyed by:
+        // the pair a binlog rows event keys on, `(the id the stream names the table by, the column
+        // count the reader's catalog has for it)`. The count comes from the entry on a hit, so a row
+        // that the cache knows asks nothing of the catalog — see the cost note above.
+        let id = u64::from(*rel_id);
+        // The route and the core's view of the table. **The hit path allocates nothing**: two refcount
+        // bumps and one integer read, because the table's name lives in the entry and a row has no
+        // need of it — the feeds are keyed by the route and the `Source`, not by the name. Only the
+        // branch that must name the table to the operator (the fenced record below) takes it out.
+        let (width, routes, src) = match Self::cached_row_entry(&self.table_ids, id) {
+            Some((width, routes, src)) => (width, routes, src),
             None => {
+                // Once per transaction, at its first row of this relation — the binlog family pays
+                // this at its TABLE_MAP, which a `Relation` message is rarer than. The relation's name
+                // as the plans know it, and the column count the reader's catalog holds for it —
+                // **not** the width the `Relation` message published, which is the image's width and
+                // can be smaller. Every plan for this table was built against the catalog (the build
+                // read it from `crate::catalog`), and a MySQL rows event's count is the TABLE_MAP's
+                // full column count for the same reason: a compacted image is reconciled by the layout
+                // map, never by the shape. So a table with a generated column is not mistaken for a
+                // layout change (it runs on the executor, which maps), and a table that really did
+                // gain a column is one, on the rebuild path.
+                let (key, width) = match reader.relation(*rel_id) {
+                    Ok(t) => ((t.schema.clone(), t.name.clone()), t.columns.len() as u64),
+                    Err(e) => bail!(
+                        "a {op:?} of relation {rel_id} is unreadable: {e:#}. The relation's \
+                         description is what names the view to feed, so a row of a relation this \
+                         stream never saw a `Relation` message for cannot be applied to anything; \
+                         the stream stops rather than drop a change",
+                    ),
+                };
+                // The borrow of the reader above ended with its answer, owned; nothing spans the
+                // `await` below (#492), which is why the record is decoded after it.
                 let routes = match self.routes.get(&key).cloned() {
                     Some(r) => Some(self.check_shapes(&key, r, width).await),
                     None => None,
@@ -1428,8 +1462,8 @@ impl Engine {
                 let src = self.dedup.core.source(&key, Some(width as usize));
                 let need = self.route_need.get(&key).cloned();
                 self.table_ids
-                    .insert(shape.0, (key.clone(), routes.clone(), src.clone(), need));
-                (routes, src)
+                    .insert(id, (key, width, routes.clone(), src.clone(), need));
+                (width, routes, src)
             }
         };
         if routes.as_ref().is_none_or(|r| r.is_empty()) && src.is_none() {
@@ -1443,11 +1477,17 @@ impl Engine {
                 // The same answer a binlog image outside every layout gets: this row is dropped, never
                 // read by guessed positions, and the views that read the table are marked for the one
                 // re-read that can answer it — one decision per (table, shape), counted on
-                // `image_refusals`, warned throttled. Never a value read from the wrong column.
+                // `image_refusals`, warned throttled. Never a value read from the wrong column. The
+                // name is taken from the entry here and only here: a refusal is one decision per
+                // shape, so its key clone is not a per-row cost.
+                let Some((key, _, _, _, _)) = self.table_ids.get(&id) else {
+                    return Ok(());
+                };
+                let key = key.clone();
                 let since = self.boundary.to_position();
                 self.answer_unreadable(
                     &key,
-                    shape,
+                    (id, width),
                     &format!("a {op:?} record of this relation is not readable: {why}"),
                     tracing::Level::WARN,
                     &since,
@@ -1661,7 +1701,8 @@ impl Engine {
                 // The definitions table and the commit fence's table are ours: no view reads
                 // them, both are remembered without a route.
                 if own_defs || (on_schema && key.1 == mysql::table()) {
-                    self.table_ids.insert(table_id, (key, None, None, None));
+                    self.table_ids
+                        .insert(table_id, (key, columns, None, None, None));
                     return Ok(());
                 }
                 let route = match self.routes.get(&key).cloned() {
@@ -1872,7 +1913,8 @@ impl Engine {
                         }
                     }
                 }
-                self.table_ids.insert(table_id, (key, route, src, need));
+                self.table_ids
+                    .insert(table_id, (key, columns, route, src, need));
             }
             Item::Rows {
                 table_id,
@@ -1880,7 +1922,8 @@ impl Engine {
                 event,
             } => {
                 self.in_txn = true;
-                let Some((key, route, src, need)) = self.table_ids.get(&table_id).cloned() else {
+                let Some((key, _, route, src, need)) = self.table_ids.get(&table_id).cloned()
+                else {
                     return Ok(());
                 };
                 // The table id was resolved once by its TABLE_MAP (which decided ours-ness
@@ -4141,6 +4184,92 @@ pub(super) mod tests {
             shape.1, 3,
             "the record's published width (three cells: the generated column is absent) is not the \
              shape a refusal is latched under — that number reconciles through the image map"
+        );
+    }
+
+    /// The allocation pin for [`Engine::postgres_row_feed`]'s row branch, in the style of
+    /// [`crate::alloc_measure`]: a row of a relation this transaction already resolved reads the two
+    /// shared handles and the catalog width out of `table_ids` and allocates **nothing** — no copy of
+    /// the table's name (the first draft of this arm cloned it per row, which is two `String`s the
+    /// entry carries now) and no catalog question (the miss path alone asks).
+    ///
+    /// `Source` is `None` in the entry because building one needs a compiled plan (its fields are the
+    /// consumer's): its clone is three `Vec<usize>`s, empty for a table every occurrence of which was
+    /// planned at the width the entry carries, and an empty `Vec` does not allocate on clone. The
+    /// `Some` variants that are counted here are `Arc`s — refcount bumps, which is what the pin is
+    /// about: the row branch adds two of them and one integer read, and nothing else.
+    #[test]
+    fn a_row_of_a_relation_the_transaction_resolved_allocates_nothing() {
+        use std::collections::HashMap;
+        use std::hint::black_box;
+        let mut table_ids: HashMap<u64, TableEntry> = HashMap::new();
+        table_ids.insert(
+            4_271,
+            (
+                ("public".to_string(), "lvsrc_orders".to_string()),
+                8u64,
+                Some(Arc::new(Vec::new())),
+                None,
+                Some(Arc::new(TableNeed {
+                    reads: None,
+                    units: Box::new([]),
+                    omittable: None,
+                    refused: None,
+                })),
+            ),
+        );
+        // Warm-up outside the counted window: a first call through a path can pay a one-off.
+        black_box(Engine::cached_row_entry(
+            black_box(&table_ids),
+            black_box(4_271),
+        ));
+
+        let (hit, n) = crate::alloc_measure::count(|| {
+            black_box(Engine::cached_row_entry(
+                black_box(&table_ids),
+                black_box(4_271),
+            ))
+        });
+        let (width, routes, src) = hit.expect("the entry the scenario built");
+        assert_eq!(
+            width, 8,
+            "the catalog's column count, read out of the entry"
+        );
+        assert!(
+            routes.is_some() && src.is_none(),
+            "the two handles are the ones the arm was given: routes for the feeds, the core's view \
+             of the table for `feed_core`"
+        );
+        assert_eq!(
+            n, 0,
+            "a row of a cached relation allocates nothing: no name clone, no catalog lookup, no \
+             clock — the two `Arc` bumps and the integer read above are the whole of it"
+        );
+
+        // The other half of the claim: the miss is what the arm treats as "resolve this relation",
+        // and deciding that is itself free (the work that follows it is the TABLE_MAP's cost, once
+        // per transaction, and is what `Reader::relation` and `check_shapes` are for).
+        let (miss, n_miss) = crate::alloc_measure::count(|| {
+            black_box(Engine::cached_row_entry(
+                black_box(&table_ids),
+                black_box(9_999),
+            ))
+        });
+        assert!(
+            miss.is_none(),
+            "an oid the transaction has not resolved yet is the miss, so the arm takes its \
+             catalog-and-plan path for it — once per transaction, because `end_txn` clears the \
+             cache at every boundary"
+        );
+        assert_eq!(
+            n_miss, 0,
+            "deciding that a relation must be resolved allocates nothing either"
+        );
+        crate::alloc_measure::report(
+            "one PostgreSQL row of a relation the transaction resolved",
+            n,
+            "2 (the plan key's two `String`s, which this arm's first draft cloned per row \
+             alongside the catalog probe the guard caught)",
         );
     }
 

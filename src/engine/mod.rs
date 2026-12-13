@@ -634,6 +634,20 @@ type XaRow = (
     Option<BinlogRow>,
 );
 
+/// One table of the current transaction as [`Engine::table_ids`] remembers it: the plan key, the
+/// column count the resolver used, its routes, the core's view of it, and what its row images must
+/// carry. The count is in the entry because a row must not re-derive it: a binlog rows event brings
+/// its own, and a pgoutput record brings none (its published width is the image's, not the
+/// catalog's), so the row's arm reads this entry instead of asking the catalog per row. Named
+/// because the row feed's cache seam ([`Engine::cached_row_entry`]) and the field agree on it.
+type TableEntry = (
+    TableRef,
+    u64,
+    Option<Arc<Vec<RouteT>>>,
+    Option<crate::dedup::Source>,
+    Option<Arc<TableNeed>>,
+);
+
 /// An XA transaction read from the binlog; its rows are applied at XA COMMIT.
 struct XaTxn {
     /// The cursor before it (replaying from there re-reads its rows); `Cursor::is_some`
@@ -1214,15 +1228,15 @@ struct Engine {
     core_reads: HashMap<TableRef, Vec<(usize, bool)>>,
     /// TABLE_MAP ids of the current transaction (re-sent for every transaction; cleared at
     /// each boundary so table id churn cannot grow it).
-    table_ids: HashMap<
-        u64,
-        (
-            TableRef,
-            Option<Arc<Vec<RouteT>>>,
-            Option<crate::dedup::Source>,
-            Option<Arc<TableNeed>>,
-        ),
-    >,
+    ///
+    /// The column count the resolver used is part of the entry, not something a row re-derives:
+    /// a binlog rows event compares it against the event's own count, and a pgoutput record has
+    /// no count to compare (its published width is the image's, not the catalog's — a STORED
+    /// generated column is in the catalog and in no tuple), so the row's arm reads it from here
+    /// instead of asking the reader's catalog again per row. The name and the two numbers a
+    /// refusal is keyed on live in the entry for the same reason: a row that hits this cache
+    /// allocates nothing, and asks the catalog only when the entry is missing.
+    table_ids: HashMap<u64, TableEntry>,
     /// (table, binlog column count) → column count of the table's current definition.
     shapes: HashMap<(TableRef, u64), Option<usize>>,
     /// Tables an in-place plan swap read the definition of from a catalog ahead of the DDL's
