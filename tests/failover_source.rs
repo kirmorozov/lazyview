@@ -1165,7 +1165,9 @@ async fn applier_said(base: &str, maria: bool) -> String {
     };
     let threads = scalar(
         &mut c,
-        "SELECT IFNULL(GROUP_CONCAT(CONCAT(IFNULL(NAME,''),'/',IFNULL(STATE,'')) \
+        // The columns both families keep in their processlist: NAME is performance_schema's, and
+        // asking for it here is how a diagnostic ends up saying nothing at all.
+        "SELECT IFNULL(GROUP_CONCAT(CONCAT(ID,':',IFNULL(COMMAND,''),'/',IFNULL(STATE,'')) \
          SEPARATOR ' | '), 'no applier threads') \
          FROM information_schema.processlist WHERE USER='system user'",
     )
