@@ -1344,17 +1344,21 @@ fn log_count(f: &Fix, needle: &str) -> Result<usize> {
         .map_or(0, |l| l.iter().filter(|l| l.contains(needle)).count()))
 }
 
-/// The largest event the server wrote in `start.file` after `start`: its type and its length,
-/// read back from `SHOW BINLOG EVENTS`, so the scenario proves the event it meant to write is
-/// really one event of that size before it waits on the engine. The length is the distance to the
-/// next listed event's `Pos`: MariaDB lists `End_log_pos` 0 for the events inside a transaction
-/// (`Annotate_rows@145900..0 Table_map@1194527..0 Write_rows_v1@1194596..0`), so only the last
-/// listed event is measured by its own `End_log_pos`. The third value is what the server listed
+/// The largest event of type `kind` (a prefix: MariaDB says `Write_rows_v1`) the server wrote in
+/// `start.file` after `start`: its type and its length, read back from `SHOW BINLOG EVENTS`, so the
+/// scenario proves the event it meant to write is really one event of that size before it waits on
+/// the engine. Only that kind is measured: MariaDB also logs the statement as an `Annotate_rows`
+/// event, here the INSERT with its blob inlined (1,048,382 bytes beside a 720,042-byte
+/// `Write_rows_v1`). The length is the distance to the next listed event's `Pos`: MariaDB lists
+/// `End_log_pos` 0 for the events inside a transaction (`Annotate_rows@145900..0
+/// Table_map@1194527..0 Write_rows_v1@1194596..0`), so only the last listed event is measured by
+/// its own `End_log_pos`. The third value is what the server listed
 /// (`type@pos..end`, at most 40 entries), for the message of a scenario whose event is not what it
 /// meant to write.
 async fn largest_event_after(
     c: &mut mysql_async::Conn,
     start: &lazyview::binlog::Position,
+    kind: &str,
 ) -> Result<(String, u64, String)> {
     let all = rows(
         c,
@@ -1373,9 +1377,10 @@ async fn largest_event_after(
         .collect::<Vec<_>>()
         .join(" ");
     let at = |r: &Vec<Option<String>>, i: usize| cell(r, i).parse::<u64>().ok();
-    let (kind, len) = all
+    let (got, len) = all
         .iter()
         .enumerate()
+        .filter(|(_, r)| cell(r, 2).starts_with(kind))
         .filter_map(|(i, r)| {
             let pos = at(r, 1)?;
             let end = match all.get(i + 1) {
@@ -1385,8 +1390,8 @@ async fn largest_event_after(
             Some((cell(r, 2), end.saturating_sub(pos)))
         })
         .max_by_key(|(_, len)| *len)
-        .with_context(|| format!("no measurable binlog event after {start} (listed: {listed})"))?;
-    Ok((kind, len, format!("{} event(s): {listed}", all.len())))
+        .with_context(|| format!("no measurable {kind} event after {start} (listed: {listed})"))?;
+    Ok((got, len, format!("{} event(s): {listed}", all.len())))
 }
 
 /// Issue #669: ONE binlog event whose transfer outlasts the stream's silence bound
@@ -1475,10 +1480,10 @@ fn chaos_src_binlog_large_event_over_a_slow_link() {
                 let crossing = Duration::from_millis((head.pos - start.pos) * 1_000 / rate);
                 // The fault is what it claims to be: one event of at least `size` bytes, of the
                 // kind the case names, so at `rate` it cannot cross in under 1.5 × silence.
-                let (got, len, listed) = largest_event_after(&mut c, &start).await?;
+                let (got, len, listed) = largest_event_after(&mut c, &start, kind).await?;
                 ensure!(
-                    got.starts_with(kind) && len >= size as u64,
-                    "{case}: the largest event after {start} is a {len}-byte {got}, not one {kind} \
+                    len >= size as u64,
+                    "{case}: the largest {kind} event after {start} is a {len}-byte {got}, not one \
                      of at least {size} bytes: the scenario would not outlast the {silence:?} bound \
                      (head {head}; the server listed {listed})"
                 );
