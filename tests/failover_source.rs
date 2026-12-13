@@ -1245,17 +1245,28 @@ async fn status_said(c: &mut mysql_async::Conn, maria: bool) -> Option<String> {
     }
 }
 
-/// Puts the writer→reader pair back the way the lane found it, which the older-restore leg of
-/// [`failover_async_promote_and_resume`] does not: its `RESET BINARY LOGS AND GTIDS` (MySQL) /
-/// `RESET MASTER` (MariaDB) leaves the reader's own binlog series gone and, on the MySQL family,
-/// `@@GLOBAL.gtid_executed` empty — with the a→b channel still configured and merely stopped. Under
-/// `SOURCE_AUTO_POSITION=1` that executed set *is* the IO thread's request position, so the next
-/// `START REPLICA` anybody issues re-requests the writer's WHOLE history and the coordinator dies on
-/// the writer's first non-idempotent write: 1062 "Duplicate entry" on the wiring step's
-/// `INSERT INTO lvcl.entities VALUES (1,1),(2,2),(777,777)` (the shape that made #556's read step red,
-/// run 48660030850: the applier died, every pair case then SKIPped and `LAZYVIEW_TEST_STRICT` refused
-/// them). The read step defends itself against it; a step that tests on the pair owns the pair it
-/// tests on, so the leg that cut it puts it back.
+/// Puts the writer→reader pair back the way the older-restore leg of
+/// [`failover_async_promote_and_resume`] left it, which is not the way the lane found it. Measured
+/// on the pre-change bytes, from the server itself (`tmp/lv-worker-promote-cleanup-pair.sh`): the
+/// leg's `RESET BINARY LOGS AND GTIDS` (MySQL) / `RESET MASTER` (MariaDB) leaves the a→b channel up
+/// but stopped (`IO=No SQL=No`, `Auto_Position=1`), `read_only` off, and the reader's
+/// `@@GLOBAL.gtid_executed` and `@@GLOBAL.gtid_purged` holding ONLY the reader's own uuid —
+/// `GTID_SUBSET(<the writer's set>, @@GLOBAL.gtid_executed)` is 0, so as far as the reader now
+/// records, it has never seen one transaction of the writer's. The pair keeps looking healthy for one
+/// reason only: the relay logs still remember where the IO thread stopped, and a bare
+/// `STOP REPLICA; START REPLICA` on those bytes does resume and apply (also measured). That memory is
+/// what the next step on the pair throws away — CI's re-pair recipe is
+/// `RESET REPLICA ALL; CHANGE REPLICATION SOURCE TO ... SOURCE_AUTO_POSITION=1; START REPLICA` — and
+/// once it is gone the request position is recomputed from those two sets, so the writer is asked for
+/// its WHOLE history and the coordinator dies on its first non-idempotent write: 1062 "Duplicate
+/// entry" on the wiring step's `INSERT INTO lvcl.entities VALUES (1,1),(2,2),(777,777)` — the shape
+/// that made #556's read step red (run 48660030850: the applier died, every pair case then SKIPped
+/// and `LAZYVIEW_TEST_STRICT` refused them). The mutant in this PR's evidence record pins the
+/// mechanism to this file: `repair_pair` with the one `SET GLOBAL gtid_purged` below made a no-op and
+/// everything else kept, and the canary is never carried — same 1062, on the same row — because
+/// `RESET REPLICA` is what clears that memory, which is why the fix has to be a declared position and
+/// not a start. The read step defends itself against this; a step that tests on the pair owns the
+/// pair it tests on, so the leg that cut the pair puts it back.
 ///
 /// The reader's data is declared to be the writer's executed state (`gtid_purged`), and that is the
 /// truth here: the reader applied every one of those transactions before the cutover and the writer
