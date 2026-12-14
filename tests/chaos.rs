@@ -4771,6 +4771,26 @@ fn chaos_tgt_pg_bandwidth_starvation() {
     });
 }
 
+/// The row poll of the #768 arming gate: does the engine's cursor carry `marker` — the GTID of
+/// the last transaction the injector committed? It owns its connection for the same reason the
+/// row polls of `lifecycle`'s whole-cursor leg do: `wait_until` polls an `FnMut() -> Fut`, and
+/// a future cannot borrow out of the closure call that produced it, so a poll reconnects on a
+/// DSN it owns and reads the row once more per 50 ms turn.
+async fn cursor_carries(
+    dsn: String,
+    instance: String,
+    marker: String,
+    flavor: lazyview::source::Flavor,
+) -> Result<bool> {
+    let mut c = connect(&dsn).await?;
+    let back = lazyview::meta::load_position(&mut c, &instance, flavor).await?;
+    c.disconnect().await.ok();
+    Ok(back
+        .as_ref()
+        .and_then(|cur| cur.gtid())
+        .is_some_and(|g| g.contains(marker.as_str())))
+}
+
 /// CI run 45446296665's `chaos_both_sides` red, made deliberate: the fragmentation that matters
 /// there is not only the link's, it is the **set's**. `chaos_both_sides_fragmented` below puts a
 /// one-byte-per-2 ms link in front of an engine whose consumed set is a fresh server's — a few
@@ -4840,6 +4860,7 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
         .await?;
         let mut c = db.conn().await?;
         let maria = db.flavor.starts_with("mariadb");
+        let _mysql = !maria;
         let flavor = if maria {
             lazyview::source::Flavor::MariaDb
         } else {
@@ -4902,6 +4923,84 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
                 "the saved cursor reached only {saved} bytes after {groups} transactions: below the \
                  size the CI leg was carrying, so this leg would be pricing a save anyone could afford"
             );
+            // #768, and the owner's convergence rule for reliability tests (2026-11-26): a toxic
+            // does not go in mid-catch-up. `fragment_gtid_stream` stops on the row's size, checked
+            // every 200 injected transactions, while the engine saves every
+            // `LAZYVIEW_POSITION_PERSIST_MS` = 200 ms — so when it returns, the run has usually
+            // consumed the last of the fragmentation into memory but not yet written it, and its
+            // next flush owes a whole-cursor rewrite of the now 75–92 KB set. That rewrite is
+            // priced by the probe [`Engine::price_set_write`] takes for it on the link as it is
+            // *before* the statement, and `Engine::persist_position` waits for the statement at
+            // the end of the flush (`src/engine/flush.rs`). Arming the slicer in the few
+            // milliseconds between the probe's answer and the statement's bytes reaching the link
+            // leaves a rewrite priced at ~0.6 s to pay 2 ms a byte (~167 s) with the apply loop
+            // waiting on it: `flushes` frozen, `applied` never reaching the soak — CI run
+            // 49215128465's red, forced 3/3 red by the widened-gap diagnosis. So the writers are
+            // stopped here (the injector is done, the soak has not started) and the leg waits for
+            // the run to converge before arming — bounded, on the shared poll helpers, no sleep:
+            // the engine applies through the server's position, and the row carries the last
+            // transaction the injector committed. The row carrying it is the engine's own word
+            // that the rewrite is over: the whole row goes in one statement (ruling:
+            // `pair_publishes_the_rows_set`), so the row can name that GTID only once the
+            // whole-cursor statement has committed — its bytes are already across the honest
+            // link. And nothing arms a rewrite after that: only a foreign commit does (#587 — the
+            // run's own saves and fence heartbeats do not), and no foreign commit follows before
+            // the soak. From here the engine is silent until the slicer is in, and every rewrite
+            // the soak then owes is priced by a probe taken on the sliced link — exactly the
+            // question ruling (A) of #356 asks. Neither wait is a courtesy: a run that never
+            // catches up fails this leg here, with the numbers it waited on.
+            let pos = server_position(&mut c).await?;
+            let pos_txt = pos.to_string();
+            eng.wait_applied(&pos, t_catchup()).await.with_context(|| {
+                format!(
+                    "chaos_frag_cursor: after the fragmentation stopped ({groups} transactions, a \
+                     {saved}-byte cursor) the engine never applied through the server's position \
+                     {pos_txt} within {:?} — the slicer may only be armed at convergence (#768), \
+                     and the floor this wait tracks is the one the save takes: a run parked behind \
+                     a rewrite it cannot afford, or one holding a rewrite in flight, fails here \
+                     with the numbers it waited on",
+                    t_catchup()
+                )
+            })?;
+            // The marker the row has to name: the MySQL family's injector committed the odd gnos
+            // `1, 3, …` of one uuid, so the last transaction is `{FRAG_INJECT_UUID}:{gno}`; the
+            // MariaDB half takes one fresh domain per transaction, so the last is the interval
+            // the row renders as `{base}-<server>-1-1` — the domain alone is the word to look
+            // for. Each appears in the row's `[g=…]` only once a save has rendered the set the
+            // reader holds after consuming it (rendering happens at the save, in order).
+            let marker = if maria {
+                format!("{}-", FRAG_DOMAIN_BASE + groups as u64 - 1)
+            } else {
+                format!("{FRAG_INJECT_UUID}:{}", groups * 2 - 1)
+            };
+            let (dsn, inst) = (db.dsn.clone(), instance.clone());
+            let (marker_in, marker_what, marker_after) =
+                (marker.clone(), marker.clone(), marker.clone());
+            wait_until(
+                &format!("the row's cursor to carry the last injected transaction ({marker_what})"),
+                t_catchup(),
+                move || {
+                    let (dsn, inst, marker) = (dsn.clone(), inst.clone(), marker_in.clone());
+                    async move { cursor_carries(dsn, inst, marker, flavor).await }
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "chaos_frag_cursor: the engine applied through {pos_txt} but the row never \
+                     carried the whole consumed set (no save naming the last injected transaction \
+                     {marker_after} arrived within {:?}): the run still owed its whole-cursor \
+                     rewrite, and arming the slicer now is the race of #768 — the rewrite would be \
+                     priced on the honest link and paid at 2 ms a byte on the sliced one",
+                    t_catchup()
+                )
+            })?;
+            ctx.log(format!(
+                "chaos_frag_cursor: at convergence before the arm — applied through {pos_txt}, \
+                 the row's {saved}-byte cursor carries the last injected transaction ({marker}): \
+                 no rewrite is owed, so every rewrite the run now owes is priced by a probe on \
+                 the sliced link"
+            ));
         } else {
             ctx.log(format!(
                 "no GTIDs on this server, so there is no set to grow: this leg prices the {}-byte \
@@ -4909,6 +5008,19 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
                 saved,
                 row_cursor.map_or_else(|| "no cursor yet".to_string(), |c| c.to_string())
             ));
+            // The same convergence rule, as far as it reaches with no set: nothing multi-kilobyte
+            // can be owed (the only save here is the ~60-byte file/pos pair the leg below proves
+            // moved), but the toxic still goes in only with the writers stopped and the run
+            // applied through the server's position — the owner's rule, not a courtesy.
+            let pos = server_position(&mut c).await?;
+            eng.wait_applied(&pos, t_catchup())
+                .await
+                .with_context(|| format!(
+                    "chaos_frag_cursor: with no GTIDs on this server the engine still never applied \
+                     through the server's position {pos} within {:?} before the slicer was armed \
+                     (#768's convergence rule: no toxic mid-catch-up)",
+                    t_catchup()
+                ))?;
         }
         let before = eng.snapshot();
         // One byte every 2 ms, both ways, on the link the saves ride.
