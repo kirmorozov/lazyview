@@ -568,9 +568,14 @@ pub(crate) const UTC_SESSION: &str = "SESSION time_zone = '+00:00'";
 /// dialect's ([`crate::dialect::mysql::session_setup`] and
 /// [`crate::dialect::mysql::permissive_sql_mode`]); what stays here is the wire: read the current
 /// mode, apply only what differs.
+///
+/// `row_lock_wait`: the #416 bound on one row-lock wait, run on the sessions that CARRY TARGET
+/// WRITES (`Engine::target_conn`, the supervisor's write pools) and `None` on every other session
+/// — a source read waits no bound of ours on a lock a foreign writer holds.
 pub(crate) async fn init_session(
     conn: &mut Conn,
     lock_wait_s: u64,
+    row_lock_wait: Option<Duration>,
     metrics: &crate::metrics::Metrics,
 ) -> Result<()> {
     // One idempotent block through the shared policy (R4.2): every read and SET here is a
@@ -594,6 +599,10 @@ pub(crate) async fn init_session(
                     conn.query_drop(set_mode).await?;
                 }
                 conn.query_drop(lock_wait).await?;
+                if let Some(bound) = row_lock_wait {
+                    conn.query_drop(crate::dialect::mysql::innodb_lock_wait_setup(bound))
+                        .await?;
+                }
                 Ok(())
             })
         },

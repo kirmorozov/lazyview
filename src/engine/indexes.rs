@@ -1048,7 +1048,10 @@ pub(super) async fn decl_connect(
     metrics: &crate::metrics::Metrics,
 ) -> Result<(target::Conn, target::ServerInfo)> {
     match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
-        let mut c = connect_target(opts, kind, lock_wait_s, metrics).await?;
+        // The index DDL session: its waits are table/metadata-lock waits bounded by
+        // `lock_wait_s` and the caller's `target_timeout` (docs/views.md, the declared-index
+        // rule), not by the #416 row-lock bound — `None`.
+        let mut c = connect_target(opts, kind, lock_wait_s, None, metrics).await?;
         target::decls::prepare_session(&mut c, metrics).await?;
         let srv = match &mut c {
             target::Conn::Mysql(c) => {

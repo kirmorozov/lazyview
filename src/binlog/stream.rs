@@ -920,6 +920,74 @@ fn flavor_name(f: Flavor) -> &'static str {
     }
 }
 
+/// One session variable the reader sets on its **replication connection** at connect time, before
+/// the dump is requested ([`BinlogReader::connect_session`]).
+///
+/// Why the caller names the variable instead of the reader carrying a knob per variable: what a
+/// paused consumer needs the server's dump thread to survive is the caller's question. A consumer
+/// that stops polling [`BinlogReader::next`] for minutes while a slow target drains needs a longer
+/// `net_write_timeout` than one that never pauses, and the server kills the dump thread at the
+/// *session* value of the connection the dump was requested on (the dump thread writes over that
+/// connection's net, whose write timeout is taken from it). So the reader's job is the one thing
+/// that has to happen inside it — put the setting on the connection the dump runs on, in effect
+/// *before* the server's dump thread starts writing — and the setting itself is data. A new
+/// connect-time session variable therefore costs no new connect method and no line of reader code.
+///
+/// Values are whole numbers: the variables worth setting before a dump take one (`net_write_timeout`
+/// in seconds), and a number leaves no quoting for the reader to get wrong. The name is validated
+/// as a server identifier, so a setting can never smuggle a statement of the caller's choosing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionVar {
+    /// The server's own name of the variable.
+    var: String,
+    /// The value, as SQL text (a number).
+    value: String,
+}
+
+impl SessionVar {
+    /// `SET SESSION <var> = <value>`. A negative value is refused here rather than left to the
+    /// server: no session variable of a dump connection means anything below zero, and a caller
+    /// that meant the server default passes no setting at all.
+    pub fn new(var: &str, value: i64) -> Result<Self> {
+        let is_name =
+            !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !is_name {
+            bail!("invalid session variable name `{var}` (letters, digits and `_` only)");
+        }
+        if value < 0 {
+            bail!("session variable {var} cannot be set to {value} (negative)");
+        }
+        Ok(Self {
+            var: var.to_string(),
+            value: value.to_string(),
+        })
+    }
+
+    /// The arm this setting contributes to the one `SET SESSION` of the connect
+    /// ([`apply_session_vars`]).
+    fn assignment(&self) -> String {
+        format!("{} = {}", self.var, self.value)
+    }
+}
+
+/// The single statement that applies `settings` to a fresh connection, or `None` when there is
+/// nothing to apply. `None` is the unset case and it means no statement at all: a reader built
+/// without session settings issues exactly what it issued before this seam existed.
+///
+/// Every setting goes in one statement, so the connect costs one round-trip however many there
+/// are. Cost note (owner rule): the connect path only — no event path gains a byte or a branch.
+pub(super) fn apply_session_vars(settings: &[SessionVar]) -> Option<String> {
+    if settings.is_empty() {
+        return None;
+    }
+    let arms = settings
+        .iter()
+        .map(SessionVar::assignment)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("SET SESSION {arms}"))
+}
+
 pub struct BinlogReader {
     stream: BinlogStream,
     t: Tracker,
@@ -1020,6 +1088,39 @@ impl BinlogReader {
         heartbeat: Duration,
         server: Option<&str>,
     ) -> Result<Self> {
+        Self::connect_session(opts, server_id, flavor, from, gtid, heartbeat, server, &[]).await
+    }
+
+    /// [`BinlogReader::connect_on`] with the session variables `settings` put on the replication
+    /// connection **before** the dump is requested (#567).
+    ///
+    /// Why before, and why here: the server's dump thread writes the stream over this connection's
+    /// net, whose write timeout the server takes from this session, so a setting that arrives after
+    /// the request can miss the very stall it exists for. A consumer that stops polling
+    /// [`BinlogReader::next`] for a long while (lazy-wire-fire's backpressure pause: it stops
+    /// reading while a slow target drains, and resumes from the saved position) fills the socket
+    /// buffers and then leaves the dump thread blocked in its write; at the server's global
+    /// `net_write_timeout` the server ends the dump thread there, and the consumer pays for its own
+    /// pause with a reconnect. The setting is the caller's (see [`SessionVar`]); the connect-time
+    /// ordering is the reader's.
+    ///
+    /// Empty `settings` is every other connect exactly: the reader issues no `SET` at all
+    /// ([`apply_session_vars`]). One failed setting fails the connect — a session that did not take
+    /// it is not the session the caller asked to stream on.
+    ///
+    /// Cost: one extra statement per connection, whatever the number of settings; nothing per
+    /// event.
+    #[allow(clippy::too_many_arguments)] // the arm's own connect, plus the settings it must carry
+    pub async fn connect_session(
+        opts: Opts,
+        server_id: u32,
+        flavor: Flavor,
+        from: &Position,
+        gtid: Option<&str>,
+        heartbeat: Duration,
+        server: Option<&str>,
+        settings: &[SessionVar],
+    ) -> Result<Self> {
         let gtid = gtid.map(str::trim).filter(|g| !g.is_empty());
         let mut conn = Conn::new(opts)
             .await
@@ -1051,6 +1152,15 @@ impl BinlogReader {
             ))
             .await
             .context("setting the replication heartbeat period")?;
+        }
+        // The caller's session variables, last before the request: the dump thread the server is
+        // about to start writes over this connection's net, and takes its write timeout from this
+        // session, so a setting that arrived after the request could miss the stall it exists for
+        // (#567). `None` — no settings — issues nothing at all.
+        if let Some(set) = apply_session_vars(settings) {
+            conn.query_drop(set.clone()).await.with_context(|| {
+                format!("setting the session variables of the binlog connection: {set}")
+            })?;
         }
         // The GTID path carries no file name and position 4: the set decides the start, and 4 is
         // the smallest position the dump thread accepts (`ER_MASTER_INVALID_READ_POSITION`,

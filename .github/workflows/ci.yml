@@ -3321,8 +3321,11 @@ jobs:
         # printed SKIP instead of running is red here, never green as a skip (the #521 TLS leg's
         # shape). These legs prove the statements no engine suite reaches (the CONCURRENTLY
         # reconcile's refusal sweep, `hand_made`, the ownership marker, both materialized filters,
-        # the keyless surplus delete, the fence) and pin the engine-driven ones directly.
-        # The seventh leg is #661 on a PostgreSQL target (`write_tx_defers_a_23505_and_keeps_the_chunk`):
+        # the keyless surplus delete, the fence) and pin the engine-driven ones directly. Since #416 the
+        # first two of them are the write session's row-lock bound: the session carries it
+        # (`pool_backends_…`, read back from `pg_settings`) and a row a foreign transaction holds
+        # answers at it (`a_held_row_answers_…`, SQLSTATE 55P03, the contention the engine retries).
+        # The eighth leg is #661 on a PostgreSQL target (`write_tx_defers_a_23505_and_keeps_the_chunk`):
         # a hand-made table whose `code` column carries a NONDETERMINISTIC ICU collation and a declared
         # UNIQUE, and one chunk that moves a value the TARGET deems equal from one row to another — the
         # refusal no client comparison can see coming, which the write layer waits out instead of
@@ -3341,13 +3344,16 @@ jobs:
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
               --color never --test-threads=1 --exact --nocapture \
               target::postgres::live::pool_backends_carry_the_session_and_their_pid \
+              target::postgres::live::a_held_row_answers_the_write_at_the_bound \
               target::postgres::live::catalog_probes_read_a_built_table \
               target::postgres::live::hand_made_indexes_are_classified \
               target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
               target::postgres::live::write_statements_update_and_read_a_live_table \
               target::postgres::live::fence_terminates_the_fenced_backend \
               target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk 2>&1 | tee "$log"
-            for t in pool_backends_carry_the_session_and_their_pid catalog_probes_read_a_built_table \
+            for t in pool_backends_carry_the_session_and_their_pid \
+                     a_held_row_answers_the_write_at_the_bound \
+                     catalog_probes_read_a_built_table \
                      hand_made_indexes_are_classified declared_indexes_converge_and_invalid_ones_are_swept \
                      write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend \
                      write_tx_defers_a_23505_and_keeps_the_chunk; do
@@ -3437,8 +3443,11 @@ jobs:
         # needs.scope.outputs.full == 'true' here meant "the comprehensive set", which the map now
         # decides per path instead of per label.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
-        # 3 scenarios x ~120 s worst case + the tee.
-        timeout-minutes: 15
+        # 7 scenarios x ~120 s worst case + the tee. Measured on main's run 49211511287 (2026-12-14),
+        # when this step ran 4 scenarios: the step took 122 s end to end. The three lag twins of
+        # pg-parity row 4 each add a second faulted seat and its waits, so the bound is raised from
+        # the step's own 3 x 120 s figure rather than from a guess.
+        timeout-minutes: 25
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
