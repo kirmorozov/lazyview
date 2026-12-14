@@ -6903,120 +6903,193 @@ fn idx_pg_concurrently_invalid_swept() {
 //   (`idx_pg_index_ddl_lock_wait_does_not_stall_writes`).
 // ---------------------------------------------------------------------------------------------
 
-/// The oid of one index of `schema`.`table` — how the two cases below tell "the `INVALID` index a
-/// killed build left" from "the valid index the next engine built": a swept and re-built index is a
-/// NEW relation, so its oid changes, while an index the pass left alone keeps its oid through
-/// every recheck. Read from the catalogs under the query's own snapshot the way [`pg_idx`] is
-/// (never `pg_indexes`, whose `pg_get_indexdef` opens each index by oid outside the snapshot and
-/// dies with `could not open relation with OID …` while the engine is dropping one).
-async fn pg_index_oid(client: &Client, schema: &str, table: &str, index: &str) -> Result<Option<i64>> {
+// ---------------------------------------------------------------------------------------------
+// TEMPORARY COPY of the shared PostgreSQL witnesses lv-super assigned to `lv-worker-pgt-ra`
+// (pg-parity row 2, row R-A) in `tests/common/pg.rs` (its msg_feff20089c22, 2026-12-14): this
+// branch needs them today, so they are carried here verbatim under the blessed names and
+// signatures. Delete this block and take them from the shared module when that row lands in main.
+//
+// They are the family's equivalents of what the MySQL cases read off `information_schema.PROCESSLIST`
+// and `scalar_i64`: what the engine's own DDL is doing on the server right now, the parked idle
+// transaction both lock cases gate on, and one count off the target's own table.
+// ---------------------------------------------------------------------------------------------
+
+/// The engine's own index DDL for `table`, as the target's process list shows it: one row per
+/// session running a `CREATE INDEX CONCURRENTLY` against this table right now, with how long that
+/// ONE statement has been running and what its backend is waiting for. The PostgreSQL twin of the
+/// MySQL cases' `information_schema.PROCESSLIST` poll (`DECL_DDL_LIKE`), and the observable the
+/// lock-wait case measures: a pass that bounds its DDL with a small `lock_timeout` shows short-lived
+/// rows that come back again (the retry), while a pass that inherits the session's general
+/// `lock_timeout` (the config's `lock_wait_s`, 60 s by default — `target::postgres::session_setup`)
+/// shows ONE row aging to that ceiling while the target waits on it.
+///
+/// Only the `CREATE` is matched by the table name: `DROP INDEX CONCURRENTLY`
+/// (`target::postgres::converge_declarations`) names the INDEX, not its table, so a parked drop is
+/// not attributable to a table from the statement text alone — and the pass that drops always owes
+/// the `CREATE` of the same name right after it, which is the statement whose wait matters.
+async fn pg_ddl_in_flight(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<(i32, String, f64, String, String)>> {
+    let rows = client
+        .query(
+            "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
+                    EXTRACT(EPOCH FROM (now() - query_start))::float8, \
+                    coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
+             FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' \
+               AND query ~* '^[[:space:]]*CREATE[[:space:]]+INDEX[[:space:]]+CONCURRENTLY' \
+               AND query LIKE $1 \
+             ORDER BY pid",
+            &[&format!("%\"{schema}\".\"{table}\"%")],
+        )
+        .await
+        .with_context(|| format!("the in-flight index DDL of {schema}.{table} (pg_stat_activity)"))?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect())
+}
+
+/// `(oid, relfilenode)` of the index `name` of `schema`.`table`, or `None` when the table does not
+/// carry it. Reading the PAIR and not the name is what pins "the sweep built it ONCE": a pass that
+/// drops and re-creates the index on every period leaves the same name on the table while the
+/// physical build underneath it changes, which is the loop-shaped failure these cases rule out.
+/// A catalog read (like `pg_idx`, and for the same reason: never `pg_indexes`, whose
+/// `pg_get_indexdef(oid)` opens each index outside the snapshot).
+async fn pg_index_ident(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<Option<(i64, i64)>> {
     let row = client
         .query_opt(
-            "SELECT ic.oid::int8 FROM pg_index i \
-             JOIN pg_class ic ON ic.oid = i.indexrelid \
+            "SELECT c.oid::int8, c.relfilenode::int8 \
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
              JOIN pg_class t ON t.oid = i.indrelid \
              JOIN pg_namespace n ON n.oid = t.relnamespace \
-             WHERE n.nspname = $1 AND t.relname = $2 AND ic.relname = $3",
-            &[&schema, &table, &index],
+             WHERE n.nspname = $1 AND t.relname = $2 AND c.relname = $3",
+            &[&schema.to_string(), &table.to_string(), &name.to_string()],
         )
         .await
-        .with_context(|| format!("the oid of the index `{index}` of {schema}.{table} (pg_class)"))?;
-    Ok(row.map(|r| r.get::<_, i64>(0)))
+        .with_context(|| format!("the physical identity of index `{name}` of {schema}.{table}"))?;
+    Ok(row.map(|r| (r.get(0), r.get(1))))
 }
 
-/// Is some backend of this database **waiting** for a lock right now, as the lock manager itself
-/// records it (`pg_locks.granted = false`)? This is the hazard of the two cases below observed
-/// where it lives instead of inferred from a timer.
+/// The `application_name` the gate of these cases sets on its own session, so the case can ask
+/// whether its gate is still parked without naming a pid (which the gate never reports).
+const PG_GATE_APP: &str = "lazyview-pg-park-gate";
+
+/// The parked idle transaction both PostgreSQL lock cases gate on. It writes its OWN scratch table
+/// rather than a row of the view table on purpose: an idle `UPDATE` of a view row would put the
+/// engine's own flush behind a row lock, which is a stall the case did not set out to measure (and
+/// an `ACCESS EXCLUSIVE` gate would block the writes the case has to keep flowing). What the
+/// concurrent build waits for is the parked session's snapshot and its assigned XID
+/// (`CREATE INDEX CONCURRENTLY`'s "waiting for writers" phase), and an idle-in-transaction writer
+/// holds both — measured on pg17: the build parks there indefinitely, bounded only by the session's
+/// `lock_timeout`.
 ///
-/// `statement` is a `LIKE` fragment of the waiting session's own statement text — the engine's
-/// `CREATE INDEX CONCURRENTLY …` for the index the case names (`src/target/postgres.rs:1197`
-/// renders it) — so the answer is about the pass's DDL and not about an unrelated session. The
-/// gate a case plants cannot answer for itself: its `LOCK TABLE` was *granted*. `relation IS NULL`
-/// is in the predicate because the second kind of wait a concurrent build has — `pg_stat_activity`
-/// `WaitForOlderSnapshots`, the older-snapshot hold of
-/// `idx_pg_interrupted_index_build_converges_after_restart` — is a virtual-transaction lock, which
-/// carries no relation.
-///
-/// Presence, not accounting: the no-`pg_stat_*`-counts rule of these cases forbids a reliability
-/// claim from a counter, and this is the live lock manager's own state, the class of thing MySQL's
-/// `SHOW PROCESSLIST` is for `idx_mdl_wait_does_not_stall_writes`' `alter_in_flight`.
-async fn pg_is_waiting(client: &Client, rel: &str, statement: &str) -> Result<bool> {
-    let n: i64 = client
-        .query_one(
-            "SELECT count(*) FROM pg_locks l \
-             JOIN pg_stat_activity a ON a.pid = l.pid \
-             WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() \
-               AND NOT l.granted AND (l.relation IS NULL OR l.relation = $1::regclass) \
-               AND a.query LIKE $2",
-            &[&rel, &format!("%{statement}%")],
-        )
+/// No `pg_sleep` and no timer: the session simply stays `idle in transaction` until the caller
+/// rolls it back ([`pg_release_gate`]).
+async fn pg_park_gate(client: &Client) -> Result<()> {
+    client
+        .batch_execute(&format!("SET application_name = '{PG_GATE_APP}'"))
         .await
-        .with_context(|| format!("asking pg_locks whether a backend waits for a lock on {rel}"))?
-        .get::<_, i64>(0);
-    Ok(n > 0)
+        .context("pg gate: naming the session")?;
+    for set in [
+        "SET statement_timeout = 0",
+        "SET idle_in_transaction_session_timeout = 0",
+        "SET lock_timeout = 0",
+    ] {
+        client
+            .batch_execute(set)
+            .await
+            .with_context(|| format!("pg gate: its own session setting ({set})"))?;
+    }
+    client
+        .batch_execute("CREATE TABLE IF NOT EXISTS gate_lock (id int PRIMARY KEY, v int)")
+        .await
+        .context("pg gate: the scratch table")?;
+    client
+        .batch_execute("BEGIN")
+        .await
+        .context("pg gate: BEGIN")?;
+    client
+        .batch_execute("INSERT INTO gate_lock VALUES (1, 1)")
+        .await
+        .context("pg gate: the parked write")?;
+    Ok(())
 }
 
-/// Whether the gate of a case is still doing its job: a session holds `SHARE UPDATE EXCLUSIVE` on
-/// `rel` (the lock mode `CREATE INDEX CONCURRENTLY` itself asks for, and the one that queues
-/// another such build behind it). Read off `pg_locks`, the lock manager, not off a timer.
-async fn pg_gate_held(client: &Client, rel: &str) -> Result<bool> {
-    let n: i64 = client
-        .query_one(
-            "SELECT count(*) FROM pg_locks WHERE granted AND mode = 'ShareUpdateExclusive' \
-             AND relation = $1::regclass",
-            &[&rel],
-        )
+/// Releases the gate (the parked row is the test's own, so nothing else has to wait for it).
+async fn pg_release_gate(client: &Client) -> Result<()> {
+    client
+        .batch_execute("ROLLBACK")
         .await
-        .with_context(|| format!("asking pg_locks whether the gate still holds {rel}"))?
-        .get::<_, i64>(0);
-    Ok(n > 0)
+        .context("pg gate: ROLLBACK")?;
+    client
+        .batch_execute("DROP TABLE IF EXISTS gate_lock")
+        .await
+        .context("pg gate: cleanup")?;
+    Ok(())
 }
 
-/// Is a backend of this database still *running* a statement whose text matches `statement`? One
-/// answer to one question — "has the backend the killed engine left behind gone yet?" — and
-/// presence only, never a count of statements or commits (the no-`pg_stat_*`-counts rule).
-async fn pg_backend_running(client: &Client, statement: &str) -> Result<bool> {
+/// Whether the gate a case planted is still doing its job: the session that ran [`pg_park_gate`] is
+/// still `idle in transaction`, which is the whole of its job — it holds the snapshot and the
+/// assigned XID a concurrent build's second phase waits for. State and presence, never a counter:
+/// the no-`pg_stat_*`-counts rule of these cases forbids a reliability claim out of a statistic,
+/// and this is the live server's own account of one session, the class of thing MySQL's
+/// `SHOW PROCESSLIST` is for `idx_mdl_wait_does_not_stall_writes`.
+async fn pg_gate_parked(client: &Client) -> Result<bool> {
     let n: i64 = client
         .query_one(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-             AND pid <> pg_backend_pid() AND query LIKE $1",
-            &[&format!("%{statement}%")],
+             AND pid <> pg_backend_pid() AND application_name = $1 \
+             AND state = 'idle in transaction'",
+            &[&PG_GATE_APP.to_string()],
         )
         .await
-        .with_context(|| format!("asking pg_stat_activity for a backend running {statement:?}"))?
-        .get::<_, i64>(0);
-    Ok(n > 0)
+        .context("is the parked gate still parked? (pg_stat_activity)")?
+        .get(0);
+    Ok(n >= 1)
 }
 
-/// Ends the sessions of this database that are running a statement matching `statement`, the way
-/// an operator ends a runaway session (`pg_terminate_backend`), and answers how many were signalled.
-/// Used where a case needs an orphaned backend out of the way *without* waiting for it to decide
-/// what to do next: a `CREATE INDEX CONCURRENTLY` whose client was killed is still parked on the
-/// lock it waits for, and releasing that lock would let it finish — which is the one outcome the
-/// case must not be measured against.
-async fn pg_terminate_running(client: &Client, statement: &str) -> Result<usize> {
-    let rows = client
-        .query(
-            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
-             AND pid <> pg_backend_pid() AND query LIKE $1 ORDER BY pid",
-            &[&format!("%{statement}%")],
-        )
+/// One count on the target's own table — the PostgreSQL twin of the MySQL cases' `scalar_i64`
+/// probe, and the way a PG leg asks "did the write I took on the source reach the view?".
+async fn pg_count(client: &Client, sql: &str) -> Result<i64> {
+    let v: i64 = client
+        .query_one(sql, &[])
         .await
-        .with_context(|| format!("listing the backends running {statement:?}"))?;
+        .with_context(|| format!("the target probe: {sql}"))?
+        .get(0);
+    Ok(v)
+}
+
+/// Ends the sessions running this table's `CREATE INDEX CONCURRENTLY`, the way an operator ends a
+/// runaway session (`pg_terminate_backend`), and answers how many were signalled. A case needs this
+/// where it must get an orphaned backend out of the way *without* waiting for it to decide what to
+/// do next: a build whose client was `SIGKILL`ed is still parked on the lock it waits for, and a
+/// backend parked in a lock wait does not notice the socket closing. Releasing the lock instead
+/// would let it finish the build — the one outcome the interrupted-build case must not be measured
+/// against.
+async fn pg_end_builds(client: &Client, schema: &str, table: &str) -> Result<usize> {
+    let stuck = pg_ddl_in_flight(client, schema, table).await?;
     let mut ended = 0;
-    for r in rows {
-        let pid: i64 = r.get(0);
+    for (pid, ..) in &stuck {
         let ok: bool = client
-            .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+            .query_one("SELECT pg_terminate_backend($1)", &[pid])
             .await
             .with_context(|| format!("pg_terminate_backend({pid})"))?
-            .get::<_, bool>(0);
+            .get(0);
         if ok {
             ended += 1;
         }
     }
     Ok(ended)
 }
+
 
 /// Waits for a scalar the case reads off **its own** target table to satisfy `have`: 50 ms polls, a
 /// bound, and a timeout that names the question. The probe is the case's own hands on the table —
@@ -7052,11 +7125,12 @@ where
     }
 }
 
-/// `settle`'s twin for a case that has to run the engine as a real process because it has to kill
-/// it ([`engineproc::EngineProc`]): the same state-row wait, the same 50 ms polls, and the engine's
-/// liveness asked of its own health endpoint instead of of an in-process handle — an endpoint a
-/// dead process stopped serving.
-async fn settle_proc(
+/// [`settle`]'s twin for a case that has to run the engine as a real process because it has to
+/// kill it ([`engineproc::EngineProc`]). Not [`settle_proc`], which is the E5 helper without a
+/// target to tell the rows apart and without any way to notice a dead engine: this one filters the
+/// state rows by the target the case wrote to, and asks the process's own health endpoint, which a
+/// dead process stopped serving. Same 50 ms polls, same bound, nothing waits on a fixed pause.
+async fn settle_proc_target(
     eng: &engineproc::EngineProc,
     c: &mut Conn,
     case: &str,
@@ -7143,6 +7217,15 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
     const KEEP: &str = "i_keep";
     const KILL: &str = "i_kill";
     const BUILD: &str = "CREATE INDEX CONCURRENTLY";
+    /// The general session lock wait the killed build was sitting in when the engine died
+    /// (`LAZYVIEW_TEST_LOCK_WAIT_S` → `session_setup`'s `lock_timeout`, src/config.rs:379,
+    /// src/target/postgres.rs:485). Long enough that the case's staging can never beat the guard,
+    /// and written down so the measured restart time below means something against it.
+    const LOCK_WAIT_S: &str = "30";
+    /// The engine's own period for re-checking a target's index set (src/engine/indexes.rs:26):
+    /// three of them is the window in which a pass that churned the index it had just built would
+    /// have to show it.
+    const RECHECK: Duration = Duration::from_secs(8);
     scenario(FN, |ctx| async move {
         let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
             skip_scenario(
@@ -7159,7 +7242,10 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
         // position is persisted often so the restart resumes where the killed run left it instead of
         // replaying the whole corpus.
         let mut env = target_env(&[("pg", &pgdb.dsn)]);
-        env.push(("LAZYVIEW_TEST_LOCK_WAIT_S".to_string(), "30".to_string()));
+        env.push((
+            "LAZYVIEW_TEST_LOCK_WAIT_S".to_string(),
+            LOCK_WAIT_S.to_string(),
+        ));
         env.push(("LAZYVIEW_POSITION_PERSIST_MS".to_string(), "200".to_string()));
         let ov = ov_refs(&env);
 
@@ -7216,15 +7302,16 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
         eng.stop().await?;
 
         // (b) the operator drops one declared index, so the next start owes a `CONCURRENTLY` build
-        // of it on the live table; and a session opens a transaction that writes one row of the
-        // table and then goes idle. That session is the gate: it holds a snapshot older than
-        // anything the build will read, plus a `ROW EXCLUSIVE` lock — neither of which a
-        // `SHARE UPDATE EXCLUSIVE` request queues behind, so the build gets as far as its committed
-        // catalog entry — and both of which the build's second phase must wait for. (Measured on a
-        // pg17 of this host on 2026-12-14, `tmp/out/lv-worker-pgt-ra/exp-lock2.sh`: a build parked
-        // this way answers `ERROR: canceling statement due to lock timeout` under a session
-        // `lock_timeout`, so the park is the engine's to bound, and neither a later `INSERT` nor a
-        // `SELECT` queues behind it.)
+        // of it on the live table; and the gate goes up: an idle-in-transaction writer, which holds
+        // a snapshot older than anything the build will read plus an assigned XID — what the build's
+        // SECOND phase waits for, and what it does not queue in front of (its `SHARE UPDATE
+        // EXCLUSIVE` is granted while that session sits idle), so the build gets as far as its
+        // committed catalog entry and is observable there. Measured on a pg17 of this host on
+        // 2026-12-14 (`tmp/out/lv-worker-pgt-ra/exp-lock2.sh`, `exp-lock3.sh`, and the same gate
+        // shape the twin case `idx_pg_index_ddl_lock_wait_does_not_stall_writes` uses): a build
+        // parked this way sits on `Lock:virtualxid`, answers `ERROR: canceling statement due to lock
+        // timeout` under a session `lock_timeout`, and neither a later `INSERT` nor a `SELECT`
+        // queues behind it.
         pg_exec(
             &cl,
             &format!("{CASE} (b): the operator's drop of {KILL}, so the next start has to build it concurrently"),
@@ -7240,63 +7327,65 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             "{CASE} (b): {KILL} is still on the table, so (c) would measure a build that never starts"
         );
         let gate = pg::connect(&pgdb.dsn).await?;
-        for set in [
-            "SET statement_timeout = 0",
-            "SET idle_in_transaction_session_timeout = 0",
-            "SET lock_timeout = 0",
-        ] {
-            gate.batch_execute(set)
-                .await
-                .with_context(|| format!("{CASE} (b): the gate's own session setting ({set})"))?;
-        }
-        gate.batch_execute("BEGIN")
+        pg_park_gate(&gate)
             .await
-            .context("PG-kill-build (b): BEGIN of the snapshot gate")?;
-        gate.execute(&format!("UPDATE {rel} SET amount = amount WHERE id >= 0"), &[])
-            .await
-            .with_context(|| format!("{CASE} (b): the gate's write on {rel}, which opens and keeps its snapshot"))?;
+            .with_context(|| format!("{CASE} (b): parking the gate's idle transaction"))?;
+        ensure!(
+            pg_gate_parked(&cl).await?,
+            "{CASE} (b): the gate session is not `idle in transaction`, so nothing downstream of \
+             it can park and the case would kill a build that was never waiting",
+        );
 
         // (c) an engine that has to build the dropped index now parks behind that snapshot — and is
         // `SIGKILL`ed there, which is the whole case: nothing rolls the committed catalog entry
         // back, and nothing is left alive to finish the build.
         let mut proc = engineproc::EngineProc::start(&ctx, &db, &ov).await?;
-        let parked = {
+        let mut parked: Vec<(i32, String, f64, String, String)> = Vec::new();
+        {
             let deadline = std::time::Instant::now() + Duration::from_secs(25);
-            let mut seen = false;
-            while !seen {
-                seen = pg_is_waiting(&cl, &rel, &format!("{BUILD}%{KILL}")).await?;
-                if seen || std::time::Instant::now() > deadline {
+            loop {
+                parked = pg_ddl_in_flight(&cl, &pgdb.schema, VIEW).await?;
+                if !parked.is_empty() || std::time::Instant::now() > deadline {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            seen
-        };
+        }
         proc.kill_now()
             .with_context(|| format!("{CASE} (c): killing the engine while its build waits"))?;
         let st = proc
             .wait_exit(Duration::from_secs(20))
             .with_context(|| format!("{CASE} (c): reaping the killed engine"))?;
         ensure!(
-            parked,
-            "{CASE} (c): the engine's {BUILD} for {KILL} was never seen waiting behind the gate's \
-             snapshot, so there was no build to interrupt (the engine was killed after it said \
-             {st:?}); indexes now {:?}, invalid {:?}. The case cannot measure an interrupted build \
-             if the build does not wait: check that the gate really holds a snapshot on {rel} and \
-             that the build is the concurrent one (src/target/postgres.rs:1197).",
+            !parked.is_empty(),
+            "{CASE} (c): the engine's {BUILD} for {KILL} was never seen waiting behind the gate, \
+             so there was no build to interrupt (the engine was killed after it said {st:?}); \
+             indexes now {:?}, invalid {:?}. The case cannot measure an interrupted build if the \
+             build does not wait: check that the gate really holds a snapshot and an XID on this \
+             database and that the build is the concurrent one (src/target/postgres.rs:1197).",
             pg_idx(&cl, &pgdb.schema, VIEW).await?,
             pg_invalid(&cl, &pgdb.schema, VIEW).await?,
+        );
+        println!(
+            "MEASURED {CASE} (c) [{}]: {} killed while waiting: {}",
+            server.flavor,
+            KILL,
+            parked
+                .iter()
+                .map(|(pid, started, secs, wet, we)| format!("pid {pid} since {started} ({secs:.2} s) {wet}:{we}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         // The aftermath, read while the session the build waits for is still holding its snapshot:
         // phase 1 is committed, so the orphaned build leaves its `INVALID` index on the table.
         let invalid = pg_invalid(&cl, &pgdb.schema, VIEW).await?;
-        let oid_dead = pg_index_oid(&cl, &pgdb.schema, VIEW, KILL).await?;
+        let dead = pg_index_ident(&cl, &pgdb.schema, VIEW, KILL).await?;
         ensure!(
-            invalid.iter().any(|n| n == KILL) && oid_dead.is_some(),
-            "{CASE} (c): the killed build left no INVALID {KILL} (invalid {invalid:?}, oid \
-             {oid_dead:?}): the concurrent build's catalog entry is supposed to be committed \
-             before the build waits for older snapshots, and the sweep below can only prove \
-             anything about an index that is really there",
+            invalid.iter().any(|n| n == KILL) && dead.is_some(),
+            "{CASE} (c): the killed build left no INVALID {KILL} (invalid {invalid:?}, identity \
+             {dead:?}): the concurrent build's catalog entry is supposed to be committed before the \
+             build waits for older snapshots, and the sweep below can only prove anything about an \
+             index that is really there",
         );
 
         // (d) the backend the kill orphaned is still sitting on the gate's snapshot, and the
@@ -7304,11 +7393,11 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
         // that never came would look exactly like this. The orphan is ended the way an operator
         // ends a runaway session — `pg_terminate_backend`, asked while it is still parked, so it
         // can neither finish the build it was killed in nor be confused with the restart's work.
-        let killed = pg_terminate_running(&cl, &format!("{BUILD}%{KILL}"))
+        let ended = pg_end_builds(&cl, &pgdb.schema, VIEW)
             .await
             .with_context(|| format!("{CASE} (d): ending the backend the kill orphaned"))?;
         ensure!(
-            killed >= 1,
+            ended >= 1,
             "{CASE} (d): no backend was running the killed engine's {BUILD} for {KILL} to end: the \
              build left the table before the kill, so there was no interrupted build to sweep",
         );
@@ -7316,7 +7405,7 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             let mut gone = false;
             while !gone {
-                gone = !pg_backend_running(&cl, &format!("{BUILD}%{KILL}")).await?;
+                gone = pg_ddl_in_flight(&cl, &pgdb.schema, VIEW).await?.is_empty();
                 if gone || std::time::Instant::now() > deadline {
                     break;
                 }
@@ -7331,15 +7420,21 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
              session and not the restart",
         );
         let invalid = pg_invalid(&cl, &pgdb.schema, VIEW).await?;
+        let still_dead = pg_index_ident(&cl, &pgdb.schema, VIEW, KILL).await?;
         ensure!(
-            invalid.iter().any(|n| n == KILL)
-                && pg_index_oid(&cl, &pgdb.schema, VIEW, KILL).await? == oid_dead,
+            invalid.iter().any(|n| n == KILL) && still_dead == dead,
             "{CASE} (d): {KILL} is no longer the INVALID index the killed build made (invalid \
-             {invalid:?}, oid {:?} where the killed build left {oid_dead:?})",
-            pg_index_oid(&cl, &pgdb.schema, VIEW, KILL).await?,
+             {invalid:?}, identity {still_dead:?} where the killed build left {dead:?})",
         );
         // The gate goes before the restart: the swept rebuild has to be a build that can finish.
-        drop(gate);
+        pg_release_gate(&gate)
+            .await
+            .with_context(|| format!("{CASE} (d): releasing the gate"))?;
+        ensure!(
+            !pg_gate_parked(&cl).await?,
+            "{CASE} (d): the gate is still `idle in transaction` after its release, so the rebuild \
+             the restart owes would park again and (e) would measure the wait, not the sweep",
+        );
 
         // (e) the restart. `/readyz` answers only after the resume converged the declarations and
         // installed the version (src/engine/startup.rs:1924), so this wait is the sweep-and-rebuild
@@ -7347,35 +7442,61 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
         let mut proc2 = engineproc::EngineProc::start(&ctx, &db, &ov)
             .await
             .with_context(|| format!("{CASE} (e): restarting the engine"))?;
-        proc2
+        let served = proc2
             .wait_ready(Duration::from_secs(120))
             .await
             .with_context(|| format!("{CASE} (e): the restarted engine never became ready"))?;
+        println!(
+            "MEASURED {CASE} (e) [{}]: the restart served /readyz {} ms after its spawn, its resume \
+             pass having just rebuilt {KILL} (the session's general lock wait is \
+             {LOCK_WAIT_S} s: src/target/postgres.rs:485)",
+            server.flavor,
+            served.as_millis()
+        );
         let got = pg_idx(&cl, &pgdb.schema, VIEW).await?;
+        let leftover = pg_invalid(&cl, &pgdb.schema, VIEW).await?;
         expect_idx_exact(
             CASE,
             VIEW,
             &got,
             &[decl(KEEP, &["amount"]), decl(KILL, &["id"])],
         )
-        .with_context(|| format!("{CASE} (e): the restarted engine never served the declared set \
-                                 (indexes {got:?}, invalid {:?})", pg_invalid(&cl, &pgdb.schema, VIEW).await?))?;
-        let oid_new = pg_index_oid(&cl, &pgdb.schema, VIEW, KILL)
+        .with_context(|| {
+            format!(
+                "{CASE} (e): the restarted engine never served the declared set (indexes {got:?}, \
+                 still INVALID {leftover:?})"
+            )
+        })?;
+        let fresh = pg_index_ident(&cl, &pgdb.schema, VIEW, KILL)
             .await?
             .with_context(|| format!("{CASE} (e): {KILL} is gone, though (e) just converged it"))?;
         ensure!(
-            oid_dead.is_some_and(|o| oid_new != o),
-            "{CASE} (e): the swept {KILL} is the same relation the killed build made (oid \
-             {oid_new}): the pass kept the INVALID index instead of dropping it and building a \
-             valid one",
+            Some(fresh) != dead,
+            "{CASE} (e): the swept {KILL} is the same relation the killed build made ({fresh:?}): \
+             the pass kept the INVALID index instead of dropping it and building a valid one",
+        );
+        let scraped = proc2
+            .scrape()
+            .await
+            .with_context(|| format!("{CASE} (e): the restarted engine serves no metrics"))?;
+        ensure!(
+            scraped.counter("full_rebuilds") == 0,
+            "{CASE} (e): the restart rebuilt the view instead of resuming from the position the \
+             killed run persisted (full_rebuilds {}): an interrupted index build is not a reason \
+             to re-read the source; log tail:\n{}",
+            scraped.counter("full_rebuilds"),
+            proc2.log_tail(20),
         );
 
-        // (f) one rebuild, not a loop, and the view keeps serving while it settles: over more than
-        // three `RECHECK` periods (src/engine/indexes.rs:26) the index must stay the same relation,
-        // no `INVALID` index may come back, and a write made now must reach the table.
+        // (f) one rebuild, not a loop, and the view keeps serving while it settles: the engine's own
+        // `RECHECK` period (src/engine/indexes.rs:26) is what would re-drive a pass, so the window
+        // is three of them — enough passes that a sweep which re-drops what it built would have to
+        // show it — during which the index must stay the SAME relation (oid and relfilenode), no
+        // `INVALID` index may come back, and the rows written now must reach the table.
         exec(&mut sc, "INSERT INTO items VALUES (301,1,1.25),(302,2,2.50),(303,3,3.75)").await?;
-        let hold = Duration::from_secs(30);
+        let hold = 3 * RECHECK + Duration::from_secs(2);
         let t0 = std::time::Instant::now();
+        let mut polls = 0usize;
         loop {
             let (code, _) = proc2
                 .get("/healthz", false)
@@ -7388,18 +7509,25 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             );
             let got = pg_idx(&cl, &pgdb.schema, VIEW).await?;
             let invalid = pg_invalid(&cl, &pgdb.schema, VIEW).await?;
-            let oid = pg_index_oid(&cl, &pgdb.schema, VIEW, KILL).await?;
+            let ident = pg_index_ident(&cl, &pgdb.schema, VIEW, KILL).await?;
             ensure!(
-                invalid.is_empty() && oid == Some(oid_new),
+                invalid.is_empty() && ident == Some(fresh),
                 "{CASE} (f): the reconciler churned the declared set after the rebuild: indexes \
-                 {got:?}, invalid {invalid:?}, {KILL} is oid {oid:?} where the rebuild made \
-                 {oid_new} — a sweep that re-drops what it built never settles",
+                 {got:?}, invalid {invalid:?}, {KILL} is {ident:?} where the rebuild made \
+                 {fresh:?} — a sweep that re-drops what it built never settles",
             );
+            polls += 1;
             if t0.elapsed() >= hold {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        println!(
+            "MEASURED {CASE} (f) [{}]: {KILL} {fresh:?} unchanged over {polls} polls in {:?} \
+             (>3 RECHECK periods) while rows kept landing",
+            server.flavor,
+            t0.elapsed()
+        );
         let rows = pg_wait_scalar(
             &cl,
             CASE,
@@ -7414,7 +7542,7 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             "{CASE} (f): `{VIEW}` carries {rows} rows after the rebuild instead of 11: the \
              restarted engine swept the interrupted build and stopped serving the view"
         );
-        settle_proc(&mut proc2, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
+        settle_proc_target(&mut proc2, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
         drop(cl);
         proc2
             .stop()
@@ -7455,10 +7583,22 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
 ///   forgotten, and `is_mdl_wait` (src/target/decls.rs:1634) routes it to `MDL_PARK`, the prompt
 ///   retry (src/engine/reconcile.rs:745,837).
 ///
-/// So the case parks view `parked`'s build behind a `LOCK TABLE … IN SHARE UPDATE EXCLUSIVE MODE`
-/// held by an idle transaction — the exact lock the build asks for — and asks the only two
+/// So the case parks view `parked`'s build behind the same gate the interrupted-build case uses —
+/// an idle-in-transaction writer, whose snapshot and assigned XID are what a concurrent build's
+/// second phase waits for (`pg_ddl_in_flight` shows it sitting there) — and asks the only two
 /// questions that matter: does the park end by itself, on the engine's own bound, and does the rest
 /// of the target keep working while it waits?
+///
+/// What it does **not** claim: that a parked `CREATE INDEX CONCURRENTLY` queues the target's later
+/// DML behind it the way MySQL's pending exclusive metadata lock does. It does not — measured twice
+/// on pg17 of this host (3 M and 8 M row tables, `tmp/out/lv-worker-pgt-ra/exp-lock3.sh`): an
+/// `INSERT` landed in ~0.1 s beside a build parked on `Lock:virtualxid`, and a `SELECT` never
+/// waited. That is why this case is its own and not a leg of the MySQL one, and why its assertions
+/// are about the statement's own wait (`pg_ddl_in_flight`'s seconds and the number of distinct
+/// sends of it) rather than about a queue that PostgreSQL does not form here. Note also #763, which
+/// bounds the target's **write** sessions: the DDL session's bound is still the family default this
+/// case pins by name, and whether the index pass should carry a short bound of its own (MySQL's
+/// `MDL_WAIT_S`) instead is an open engine question, recorded in the PR body.
 #[test]
 fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
     const FN: &str = "idx_pg_index_ddl_lock_wait_does_not_stall_writes";
@@ -7509,31 +7649,18 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         }
         let cl = pg::connect(&pgdb.dsn).await?;
 
-        // (b) the gate: an idle transaction holding `SHARE UPDATE EXCLUSIVE` on the first view's
-        // table — the mode a concurrent build asks for, so the build queues behind it; a mode that
-        // neither `INSERT` (which asks for `ROW EXCLUSIVE`) nor a read (`ACCESS SHARE`) queues
-        // behind, so the gate by itself cannot be what stops the writes.
+        // (b) the gate: the parked idle transaction of the family's two lock cases. Its snapshot and
+        // its assigned XID are what a concurrent build's second phase waits for, and it is not a
+        // lock on the view's table, so by itself it cannot be what stops the writes — which is what
+        // makes it the gate that leaves the case's other half (`the target keeps taking writes`) a
+        // question and not a tautology.
         let gate = pg::connect(&pgdb.dsn).await?;
-        for set in [
-            "SET statement_timeout = 0",
-            "SET idle_in_transaction_session_timeout = 0",
-            "SET lock_timeout = 0",
-        ] {
-            gate.batch_execute(set)
-                .await
-                .with_context(|| format!("{CASE} (b): the gate's own session setting ({set})"))?;
-        }
-        gate.batch_execute("BEGIN")
+        pg_park_gate(&gate)
             .await
-            .context("PG-parked-ddl (b): BEGIN of the lock gate")?;
-        gate.batch_execute(&format!(
-            "LOCK TABLE {rel_a} IN SHARE UPDATE EXCLUSIVE MODE"
-        ))
-        .await
-        .with_context(|| format!("{CASE} (b): the gate's LOCK TABLE on {rel_a}"))?;
+            .with_context(|| format!("{CASE} (b): parking the gate's idle transaction"))?;
         ensure!(
-            pg_gate_held(&cl, &rel_a).await?,
-            "{CASE} (b): the gate never came to hold SHARE UPDATE EXCLUSIVE on {rel_a}, so nothing \
+            pg_gate_parked(&cl).await?,
+            "{CASE} (b): the gate session never came to sit `idle in transaction`, so nothing \
              downstream of it can park and the case would measure nothing",
         );
 
@@ -7542,10 +7669,10 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         append_statement(&mut sc, VA, "CREATE INDEX i_parked ON parked (amount)").await?;
         let parked = {
             let deadline = std::time::Instant::now() + Duration::from_secs(25);
-            let mut seen = false;
-            while !seen {
-                seen = pg_is_waiting(&cl, &rel_a, &format!("{BUILD}%i_parked")).await?;
-                if seen || std::time::Instant::now() > deadline {
+            let mut seen: Vec<(i32, String, f64, String, String)> = Vec::new();
+            loop {
+                seen = pg_ddl_in_flight(&cl, &pgdb.schema, VA).await?;
+                if !seen.is_empty() || std::time::Instant::now() > deadline {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -7553,11 +7680,11 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             seen
         };
         ensure!(
-            parked,
-            "{CASE} (c): the engine's {BUILD} for `i_parked` was never seen waiting behind the \
-             gate (gate held {:?}, the gated table carries {:?}): the hazard this case is about \
-             never became real, so its bounds would prove nothing",
-            pg_gate_held(&cl, &rel_a).await?,
+            !parked.is_empty(),
+            "{CASE} (c): the engine's {BUILD} for `i_parked` was never seen on the server waiting \
+             behind the gate (gate parked: {:?}, the gated table carries {:?}): the hazard this \
+             case is about never became real, so its bounds would prove nothing",
+            pg_gate_parked(&cl).await?,
             pg_idx(&cl, &pgdb.schema, VA).await?,
         );
 
@@ -7588,31 +7715,81 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             "{CASE} (d): {rel_a} carries {flowed} of the three rows written while the index pass \
              was parked — writes must keep reaching the view its pass cannot finish"
         );
-        // And the other view's declared index arrives, while the gate is STILL up: the park ended
-        // on the engine's own `lock_timeout` ({LOCK_WAIT_S} s), not on anyone letting it go. Its
-        // turn can only come round when the parked statement leaves the target's connection, so
-        // this is the bound being measured.
-        let got_b = pg_wait_idx_where(
-            &mut eng,
-            &cl,
-            CASE,
-            &pgdb.schema,
-            VB,
-            Duration::from_secs(60),
-            |got| {
-                got.iter().any(|(n, cols, uniq, kind)| {
+        // And the other view's declared index arrives, while the gate is STILL up: the park ended on
+        // the engine's own `lock_timeout` ({LOCK_WAIT_S} s), not on anyone letting it go. Its turn
+        // can only come round when the parked statement leaves the target's connection, so this is
+        // the bound being measured — and the same poll counts how many TIMES the pass sent the
+        // parked statement in the meantime, which is the "give the wait up and retry it" half.
+        let mut sends: Vec<(i32, String)> = parked.iter().map(|(pid, started, ..)| (*pid, started.clone())).collect();
+        let mut longest = parked.iter().map(|(_, _, secs, ..)| *secs).fold(0f64, f64::max);
+        let mut waits: Vec<String> = parked
+            .iter()
+            .map(|(_, _, secs, wet, we)| format!("{secs:.2}s {wet}:{we}"))
+            .collect();
+        let mut got_b = Vec::new();
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                eng.check_alive()
+                    .with_context(|| format!("{CASE} (d): the engine died on the parked index DDL"))?;
+                for s in pg_ddl_in_flight(&cl, &pgdb.schema, VA).await? {
+                    let key = (s.0, s.1.clone());
+                    if !sends.contains(&key) {
+                        sends.push(key);
+                    }
+                    if s.2 > longest {
+                        longest = s.2;
+                    }
+                    waits.push(format!("{}: {:.2}s {}:{}", s.0, s.2, s.3, s.4));
+                }
+                got_b = pg_idx(&cl, &pgdb.schema, VB).await?;
+                let have = got_b.iter().any(|(n, cols, uniq, kind)| {
                     n == "i_flowing" && kind == "BTREE" && !uniq && eq_strs(cols, &["amount"])
-                })
-            },
-        )
-        .await?;
+                });
+                if have {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{CASE} (d): `i_flowing` never arrived on the OTHER view of the same target \
+                     while the gate held, although the pass sent `i_parked` {} time(s) in the \
+                     window: the parked statement kept the target's one `ddl_conn` (a slow target \
+                     is waited for, src/target/mod.rs:369), so the only thing that was supposed to \
+                     end that wait is `session_setup`'s `lock_timeout` = {LOCK_WAIT_S} s \
+                     (src/target/postgres.rs:485). Samples: {waits:?}",
+                    sends.len(),
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         expect_idx(CASE, VB, &got_b, &[decl("i_flowing", &["amount"])])?;
         ensure!(
-            pg_gate_held(&cl, &rel_a).await?,
-            "{CASE} (d): `i_flowing` converged while the gate on {rel_a} had already gone — the \
-             pass was freed by the gate leaving, not by its own `lock_timeout` ({LOCK_WAIT_S} s), \
-             which is the guard this case exists to pin: the gated table carries {:?}",
+            pg_gate_parked(&cl).await?,
+            "{CASE} (d): `i_flowing` converged while the gate had already gone — the pass was \
+             freed by the gate leaving, not by its own `lock_timeout` ({LOCK_WAIT_S} s), which is \
+             the guard this case exists to pin: the gated table carries {:?}",
             pg_idx(&cl, &pgdb.schema, VA).await?,
+        );
+        ensure!(
+            sends.len() >= 2,
+            "{CASE} (d): while the gate stayed parked the pass sent `i_parked` exactly once, so it \
+             sat on ONE wait rather than giving it up and coming back as a new statement — and a \
+             view whose declaration is never re-sent is a view that never converges its index; \
+             samples: {waits:?}",
+        );
+        ensure!(
+            Duration::from_secs_f64(longest) <= Duration::from_secs(LOCK_WAIT_S.parse::<u64>().unwrap_or(60) + 4),
+            "{CASE} (d): ONE `CREATE INDEX CONCURRENTLY` waited {longest:.2} s for a lock while an \
+             idle transaction held it, against the {LOCK_WAIT_S} s the case set in \
+             `LAZYVIEW_TEST_LOCK_WAIT_S`: the DDL session is not carrying the bound its connection \
+             is supposed to have (src/target/postgres.rs:485); samples: {waits:?}",
+        );
+        println!(
+            "MEASURED {CASE} (d) [{}]: {} distinct send(s) of `i_parked` while the gate stayed \
+             parked, longest single wait {longest:.2} s (session lock_timeout {LOCK_WAIT_S} s), the \
+             other view's `i_flowing` converged meanwhile",
+            server.flavor,
+            sends.len()
         );
         eng.check_alive()
             .with_context(|| format!("{CASE} (d): the engine died on the parked index DDL"))?;
@@ -7626,7 +7803,9 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // (e) and when the lock is finally free, the parked declaration converges too — the wait
         // was retried, not forgotten (`is_refusal` keeps 55P03 out of the verdicts,
         // src/target/decls.rs:1656, so the declaration is still owed).
-        drop(gate);
+        pg_release_gate(&gate)
+            .await
+            .with_context(|| format!("{CASE} (e): releasing the gate"))?;
         let got_a = pg_wait_idx_where(
             &mut eng,
             &cl,
