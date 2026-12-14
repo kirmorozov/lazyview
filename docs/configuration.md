@@ -193,14 +193,17 @@ Refreshes read the dirty units of a view in chunks from the source and write eac
 target, several chunks and targets at once, on persistent connection pools: one read pool on the
 source and one write pool per target (the source included). Each unit is in exactly one chunk
 of a refresh, and a refresh finishes every write before the next one of the view starts, so no
-older write lands after a newer one. Each chunk is written to a target as one transaction: the
-rows that vanished are deleted by key and the changed and new rows upserted, or, for a view
-without a row key, the changed units are deleted and inserted again (see
+older write lands after a newer one. Each chunk is written to a target as autocommit statements in
+one key order shared by every writer, so concurrent chunks queue instead of deadlocking (a
+transaction held every row lock of the chunk to its `COMMIT`, #331): the rows that vanished are
+deleted by key and the changed and new rows upserted, or, for a view without a row key, the new
+copies of each row value go in first and the surplus old copies are deleted one per copy by their
+exact values (see
 [internals](internals.md)), in statements of `LAZYVIEW_WRITE_BATCH_ROWS` rows and
 `LAZYVIEW_WRITE_BATCH_BYTES` bytes. Tables without an index on the unit get one write at a time
 per target. Errors of an overloaded or unreachable server (too many connections, lock wait
 timeout, deadlock, lost connection, `LAZYVIEW_TARGET_TIMEOUT_MS`) are retried up to 3 times with
-backoff and never lead to a rebuild. A write that times out after its transaction began is
+backoff and never lead to a rebuild. A write that times out after its first statement began is
 killed (`KILL CONNECTION`) and the target takes no further writes until the server no longer
 lists it. See [design: refresh supervisor](design-supervisor.md).
 

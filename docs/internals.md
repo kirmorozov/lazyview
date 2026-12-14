@@ -76,9 +76,29 @@
   rows of each unit, and only the units that changed are written, per chunk of units and target:
   the chunk's statements each commit on their own (a transaction held every row lock of the chunk
   to its `COMMIT`, so two chunks locking the same rows in different orders deadlocked, #331), and
-  they run in one sorted key order every writer uses, so concurrent chunks queue instead of
-  deadlocking. The resume position is saved only after a whole chunk succeeded, so a chunk cut in
-  half by a crash is safe: the replay re-reads the table and writes exactly what is still missing.
+  every writer runs them in one key order: the order of the target's own index. An upsert takes
+  its row locks in the order of its `VALUES`, a delete or an update by key in the order its index
+  scan meets the rows, and two writers that disagree on that order cross — ERROR 1213. So a
+  chunk's keys go out sorted as the index compares them, not by their bytes
+  ([`src/mv/collate.rs`](../src/mv/collate.rs)): text by the column's collation — the UCA
+  collations by the DUCET order of the ASCII characters of their UCA version (`_0900_` and
+  `uca1400` share one table; the older `unicode_ci` and `unicode_520_ci` weigh the grave accent
+  and the circumflex as the accents they are, so those two come before the rest of the
+  punctuation), `general` and the other case-insensitive collations by their upper-case fold,
+  `_bin` and any case-sensitive collation outside the UCA by code point, a Latin-1 letter with an
+  accent as its base letter, and the PAD SPACE collations (every one but the `_0900_` and
+  `_nopad_` ones) padding the shorter value with spaces — and floats, DECIMALs and TIMEs by
+  value, an ENUM by its position in the column's type and a SET by its bit mask. What is left to
+  `Datum`'s own order (NULLs first, integers, dates, binary strings) is already the index's, and
+  two values the index holds as one entry (collation-equal text, `-0.0` and `0.0`) are split by
+  it too, so the order stays total. Concurrent chunks then queue instead of deadlocking. Where
+  lazyview does not have the index's order — text beyond Latin-1, which it weighs by its folded
+  code point after all ASCII; a case-sensitive collation outside the UCA, which it weighs by code
+  point; a PostgreSQL target's text, whose collation is the database's and unknown to lazyview —
+  two keys can still cross there; the statement retry absorbs that 1213, so the write converges
+  one retry later (the lock-conflict `WARN` of [operations](operations.md)). The resume position
+  is saved only after a whole chunk succeeded, so a chunk cut in half by a crash is safe: the
+  replay re-reads the table and writes exactly what is still missing.
 * **Upserts by row key.** Most view tables have a unique row key: the unit (the PRIMARY KEY, or
   the unique index `_lv_row` when the unit can be NULL or is hidden) for grouped and single-table
   views, the unit plus the lineage columns (`_lv_row`) for select/join views whose other tables
