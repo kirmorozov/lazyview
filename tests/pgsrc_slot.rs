@@ -320,6 +320,24 @@ async fn drop_raw(dsn: &str, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `name` is a row of `pg_replication_slots` right now, asked of the server **raw** —
+/// deliberately **not** through [`Slot::current`], which refuses a foreign row and so could never
+/// report that such a row is still there. This is the "the product left the foreign slot alone"
+/// half of the drop test: the only way to prove `Slot::drop` did not remove what it must not touch
+/// is to look past the product, straight at the catalog.
+async fn foreign_exists(dsn: &str, name: &str) -> bool {
+    let c = pg::connect(dsn)
+        .await
+        .expect("a session to check the foreign slot survived the drop attempt");
+    c.query_opt(
+        "SELECT 1 FROM pg_catalog.pg_replication_slots WHERE slot_name::text = $1",
+        &[&name],
+    )
+    .await
+    .expect("pg_replication_slots is readable")
+    .is_some()
+}
+
 /// What every refusal must carry in its ONE message: the slot's name, and what lazyview
 /// needs (LOGICAL, `pgoutput`, this database), plus the promise that we touch nothing. What
 /// the row IS is case-specific and asserted by each leg beside this.
@@ -549,4 +567,140 @@ async fn pgsrc_slot_refuses_slot_of_another_database() {
         "…and says the database the row belongs to: {words}"
     );
     assert_ours_unchanged(&name, ours_made, ours_state, ours_dropped).await;
+}
+
+/// The most safety-relevant line of this module, live: `Slot::drop` of a **foreign** row wearing
+/// our name is a refusal, not a removal. `drop` reads the slot through [`Slot::current`] first, so
+/// the same kind check that refuses the read runs *before* the server's `pg_drop_replication_slot`
+/// — the product must never destroy another tool's replication slot (dropping it stops that tool's
+/// stream and loses the position it had reached). Two legs, one per foreign shape (a PHYSICAL slot,
+/// then a LOGICAL `test_decoding` slot): make the foreign row under our name, call our `drop`,
+/// assert it returned the refusal, then read `pg_replication_slots` RAW — past the product, which
+/// would refuse the row — and assert the foreign slot is STILL there, before clearing it with a raw
+/// drop. On main `current` folded such a row into a usable state and `drop` ran
+/// `pg_drop_replication_slot`, so each leg is its own red: the drop removed it. The physical shape
+/// is #689's fold (a physical slot's NULL `failover` used to read as ours); the other-plugin shape
+/// is the colleague's pipeline or a `pg_recvlogical`-style tool.
+#[tokio::test]
+async fn pgsrc_slot_drop_refuses_a_foreign_slot_and_leaves_it() {
+    const TEST: &str = "pgsrc_slot_drop_refuses_a_foreign_slot_and_leaves_it";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = servers[0].base_dsn.clone();
+
+    // Every server round trip first, teardown before the asserts: the server is shared, so a failed
+    // leg leaves no foreign slot behind. Each shape captures what our `drop` answered and whether
+    // the foreign row survived it — both read *before* the raw clear, so the "still there" reading
+    // sees the product's own effect, not the cleanup's. The bound is slack for the extra legs.
+    let out = tokio::time::timeout(8 * SERVER_DEADLINE, async {
+        let here = this_database(&dsn).await;
+
+        // --- shape 1: a PHYSICAL slot of our name (#689's fold) ---
+        let phys_name = slot_of("slotdphys");
+        let phys_made = {
+            let c = pg::connect(&dsn)
+                .await
+                .expect("a session for the physical drop fixture");
+            c.execute(
+                "SELECT pg_create_physical_replication_slot($1)",
+                &[&phys_name],
+            )
+            .await
+        };
+        let phys_drop = {
+            let c = pg::connect(&dsn)
+                .await
+                .expect("a session to attempt dropping the physical row");
+            Slot::named(c, &phys_name)
+                .expect("the name this module sent is usable")
+                .drop()
+                .await
+        };
+        let phys_still = foreign_exists(&dsn, &phys_name).await;
+        let phys_cleared = drop_raw(&dsn, &phys_name).await;
+
+        // --- shape 2: a LOGICAL slot of another plugin (test_decoding) ---
+        let dec_name = slot_of("slotddec");
+        let dec_made = {
+            let c = pg::connect(&dsn)
+                .await
+                .expect("a session for the test_decoding drop fixture");
+            c.execute(
+                "SELECT pg_create_logical_replication_slot($1, 'test_decoding', \
+                 temporary => false)",
+                &[&dec_name],
+            )
+            .await
+        };
+        let dec_drop = {
+            let c = pg::connect(&dsn)
+                .await
+                .expect("a session to attempt dropping the test_decoding row");
+            Slot::named(c, &dec_name)
+                .expect("the name this module sent is usable")
+                .drop()
+                .await
+        };
+        let dec_still = foreign_exists(&dsn, &dec_name).await;
+        let dec_cleared = drop_raw(&dsn, &dec_name).await;
+
+        (
+            here,
+            phys_made,
+            phys_drop,
+            phys_still,
+            phys_cleared,
+            dec_made,
+            dec_drop,
+            dec_still,
+            dec_cleared,
+        )
+    })
+    .await
+    .expect("both drop-refusal legs finish within the bound");
+    let (
+        here,
+        phys_made,
+        phys_drop,
+        phys_still,
+        phys_cleared,
+        dec_made,
+        dec_drop,
+        dec_still,
+        dec_cleared,
+    ) = out;
+
+    // --- asserts: the semantic half first (what the drop did), then the raw cleanup result, so a
+    // red reads as "the drop removed it" rather than as a teardown error. ---
+    phys_made.expect("the fixture: a PHYSICAL slot of our name exists");
+    let e = phys_drop.expect_err("Slot::drop of a PHYSICAL row of our name is refused, not run");
+    let words = format!("{e:#}");
+    assert_refusal(&words, &phys_name, &here);
+    assert!(
+        words.contains("PHYSICAL"),
+        "…and says what the row is: {words}"
+    );
+    assert!(
+        phys_still,
+        "the refused drop left the PHYSICAL slot in place — the product must not destroy another \
+         tool's replication slot (this is the line #689's fold exists to protect)"
+    );
+    phys_cleared.expect("the foreign PHYSICAL row this leg made is dropped (raw)");
+
+    dec_made.expect("the fixture: a LOGICAL test_decoding slot of our name exists");
+    let e = dec_drop
+        .expect_err("Slot::drop of a LOGICAL test_decoding row of our name is refused, not run");
+    let words = format!("{e:#}");
+    assert_refusal(&words, &dec_name, &here);
+    assert!(
+        words.contains("test_decoding"),
+        "…and says the plugin the row has: {words}"
+    );
+    assert!(
+        dec_still,
+        "the refused drop left the test_decoding slot in place — the product must not destroy \
+         another tool's replication slot"
+    );
+    dec_cleared.expect("the foreign test_decoding row this leg made is dropped (raw)");
 }
