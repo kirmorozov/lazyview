@@ -3039,9 +3039,10 @@ jobs:
     if: needs.scope.outputs.pg == 'fast' || needs.scope.outputs.pg == 'full'
     needs: [scope, build-tests]
     runs-on: ubuntu-24.04
-    # 3 blocking target legs + the chaos_tgt_pg_ scenarios (8 x ~120 s worst
-    # case: the four pre-existing legs and pg-parity row 3's four `chaos_tgt_blackhole_mid_*`
-    # twins) + the servers' wait (no compile: the binaries are the build-tests artifact).
+    # 3 blocking target legs + the chaos_tgt_pg_ scenarios (11 x ~120 s worst
+    # case: the four pre-existing legs, pg-parity row 4's three `chaos_tgt_pg_lag_*` twins and
+    # pg-parity row 3's four `chaos_tgt_pg_blackhole_mid_*` twins) + the servers' wait (no compile:
+    # the binaries are the build-tests artifact).
     timeout-minutes: 90
     env:
       COMPOSE_FILE: docker-compose.test.yml
@@ -3427,11 +3428,16 @@ jobs:
         # needs.scope.outputs.full == 'true' here meant "the comprehensive set", which the map now
         # decides per path instead of per label.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
-        # 8 scenarios x ~120 s worst case + the tee: the four pre-existing chaos_tgt_pg_ legs and
-        # the four `chaos_tgt_pg_blackhole_mid_*` twins of pg-parity row 3, each of which parks one
-        # of the engine's statements on the target and then black-holes the link under it (a bounded
-        # `FAULT_BUDGET` wait per stage, so the worst case is minutes, not unbounded).
-        timeout-minutes: 30
+        # 11 scenarios x ~120 s worst case + the tee, in the three groups the filter now names:
+        # the four pre-existing chaos_tgt_pg_ legs, the three `chaos_tgt_pg_lag_*` twins of
+        # pg-parity row 4, and the four `chaos_tgt_pg_blackhole_mid_*` twins of pg-parity row 3.
+        # Each blackhole twin parks one of the engine's statements on the target and then
+        # black-holes the link under it; each lag twin adds a second faulted seat and its waits.
+        # Both bound themselves with a `FAULT_BUDGET` wait per stage, so the worst case is minutes,
+        # not unbounded. The per-unit figure stays the step's own convention, and main's run
+        # 49211511287 (2026-12-14) backs it: 122 s end to end for the 4 scenarios this step ran
+        # then, so 11 x 120 s is ~22 min of scenarios plus the tee and the runner's slack.
+        timeout-minutes: 35
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
