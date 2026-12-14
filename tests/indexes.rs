@@ -8488,6 +8488,405 @@ fn idx_a_carry_naming_a_declared_index_never_costs_the_view_it_pg_target() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// #627 — the hand-made index a rebuild carried onto the new table, which that table REFUSES
+//
+// The owner's rule (2026-12-04): an index of the operator's that the new table cannot take is
+// logged ONCE as an ERROR and forgotten. It is never retried, never repaired, and it never stalls
+// the view or anything else on the target. Before #627 the engine did the opposite in silence: a
+// carried index has no statement of lazyview's, so the failure record of #469 had no fingerprint
+// to key it by (no ERROR, nothing in `failed_indexes`), while `fold_converged` kept the whole carry
+// armed — so every recheck of the target sent the statement the server had already refused again,
+// for as long as the view lived.
+//
+// The shape is one the OLD table took and the NEW one cannot: a UNIQUE index over a column whose
+// values stop being distinct. The rebuild is a type change of another column the view reads, so
+// neither the definition nor the index line moves — only the table the carry is applied to.
+// ---------------------------------------------------------------------------------------------
+
+/// Corpus `BT`: `A`'s shape with the text column whose type the case changes (the rebuild trigger)
+/// and with `n`, the column the operator's UNIQUE index is made over — distinct in the seed, and
+/// duplicated by the row the case inserts before the rebuild.
+const BT: &[&str] = &[
+    "CREATE TABLE items (id INT PRIMARY KEY, owner_id INT NOT NULL, n INT NOT NULL, \
+     body VARCHAR(64) NOT NULL DEFAULT '')",
+    "INSERT INTO items VALUES (1,1,7,'alpha'),(2,1,8,'beta'),(3,2,9,'gamma')",
+];
+
+/// A plain projection, so every view column keeps the source column's own declared type: the type
+/// the rebuild renders the new table from is the one the source column carries (an aggregate of
+/// `body` would not be the VARCHAR the operator's key was made over).
+const SEL_BODY: &str = "SELECT id, owner_id, n, body FROM items";
+
+/// The view of #627's case, on its own so its schema and its engine log name it.
+const BODY_VIEW: &str = "item_body";
+
+/// The two indexes the operator makes by hand on the MySQL-family table, both of them one the
+/// table takes today: the UNIQUE over `n` the rebuild will refuse, and a plain one that must
+/// survive it untouched. (The PostgreSQL leg writes the same two in its own dialect, on the target's
+/// own schema.)
+const HM_UNIQUE: &str = "CREATE UNIQUE INDEX hm_n ON item_body (n)";
+const HM_PLAIN: &str = "CREATE INDEX hm_ok ON item_body (owner_id)";
+
+/// #627 on the MySQL family, where the carried index is attempted twice per rebuild — on the
+/// shadow table before the swap, and online after it — and the online refusal used to be the silent
+/// endless one.
+/// `edge · MYF`
+/// (a) `CREATE VIEW item_body AS SELECT id, owner_id, n, body FROM items;` + `CREATE INDEX i_owner
+/// ON item_body (owner_id)`; by hand `CREATE UNIQUE INDEX hm_n ON item_body (n)` and `CREATE INDEX
+/// hm_ok ON item_body (owner_id)`; (b) corpus `BT`; (c) after the rebuild: the view is `ready` and
+/// its data is right, `i_owner` and `hm_ok` are on the table and `hm_n` is not, the refusal is ONE
+/// ERROR line naming the index, the view, the target and the server's own reason, the persisted
+/// carry is cleared, and neither two more rechecks nor a restart sends the refused statement again
+/// (the binlog counts the statements, `carry_indexes` is the record of the forgetting).
+#[test]
+fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten() {
+    scenario(
+        "idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten",
+        |ctx| async move {
+            let id = "idx_627_carried";
+            let case = Case {
+                id,
+                tag: "idx_627",
+                ddl: BT,
+                view: BODY_VIEW,
+                select: SEL_BODY,
+                decls: &["CREATE INDEX i_owner ON item_body (owner_id)"],
+                declared: &[decl("i_owner", &["owner_id"])],
+                err: &[],
+                pg: false,
+            };
+            let spec = spec_of(&case, None);
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
+            settle(&mut eng, &mut sc, id, BODY_VIEW, "source", "ready", t_ready()).await?;
+            myf_wait_idx(&mut eng, &mut sc, id, BODY_VIEW, &["i_owner"], t_ready()).await?;
+            // (a) the operator's own indexes, made while the table takes both.
+            exec(&mut sc, HM_UNIQUE).await?;
+            exec(&mut sc, HM_PLAIN).await?;
+            let schema = scalar(&mut sc, "SELECT DATABASE()")
+                .await?
+                .unwrap_or_default();
+            // The binlog marker: everything after it that names `hm_n` on the LIVE table is a
+            // statement of the engine's, which is what counts the re-sends #627 is about.
+            let since = myf_binlog_pos(&mut sc).await?;
+            let swaps = myf_swaps(&eng.log_path, BODY_VIEW)?;
+            // (a) the rebuild: a column the view reads changes type, and the row that makes the
+            // operator's UNIQUE impossible comes in with it.
+            exec(&mut sc, "INSERT INTO items VALUES (4,1,7,'delta')").await?;
+            exec(&mut sc, "ALTER TABLE items MODIFY body TEXT NOT NULL").await?;
+            // (c) the whole of what the engine owes after the swap, waited for as one state: the
+            // table swapped, the refusal SAID, and the carry FORGOTTEN on disk.
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let said = reported_lines(&eng.log_path, "hm_n")?;
+                let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
+                if myf_swaps(&eng.log_path, BODY_VIEW)? > swaps
+                    && said.iter().any(|l| l.contains("hm_n"))
+                    && carry.as_deref() == Some("")
+                {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): a rebuild whose carried hand-made index the target refused must say \
+                     it once and forget it — the table never swapped, or the refusal was never \
+                     said, or `_lazyview_state.carry_indexes` kept it armed (an armed entry is the \
+                     statement the server refused being sent again at every recheck, which is \
+                     #627): swaps so far {}, the lines naming `hm_n` are {said:?}, the record is \
+                     {carry:?}",
+                    myf_swaps(&eng.log_path, BODY_VIEW)? - swaps,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // (c) ONE line, and it is an ERROR that names everything an operator needs.
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.len() == 1,
+                "{id} (c): a carried index the target refuses is ONE error: {said:?}",
+            );
+            let line = said[0].to_ascii_lowercase();
+            ensure!(
+                line.contains("error")
+                    && line.contains("hm_n")
+                    && line.contains(BODY_VIEW)
+                    && line.contains("source")
+                    && line.contains("duplicate"),
+                "{id} (c): the one line must be the ERROR that names the index, the view, the \
+                 target and the server's own reason: {}",
+                said[0]
+            );
+            // (c) the table: what the operator kept, kept; what the target refused, not there; the
+            // declaration intact.
+            let got = myf_idx(&mut sc, BODY_VIEW).await?;
+            ensure!(
+                got.iter().any(|(n, c, _, _)| n == "hm_ok"
+                    && c.iter().map(String::as_str).eq(["owner_id"]))
+                    && got.iter().any(|(n, ..)| n == "i_owner")
+                    && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): the refused index must be the only one of them missing (the view keeps \
+                 its declaration and the operator keeps the index the table takes): {got:?}",
+            );
+            // (c) a carried index is not a declaration: nothing of it goes into the failed record,
+            // which is keyed by a statement lazyview never had.
+            let rec = failed_record(&mut sc, BODY_VIEW, "source").await?;
+            ensure!(
+                rec.is_empty(),
+                "{id} (c): a hand-made index is not a declared one, so nothing of it is recorded \
+                 failed: {rec:?}",
+            );
+            // (c) and the view itself went on working through all of it.
+            verify(&ctx, &mut eng, &db, &[spec.clone()], "after #627's rebuild").await?;
+            // (c) two more rechecks of the target: the refused statement is not sent again, and no
+            // line is said again.
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 2 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): the periodic pass did not run twice more to be measured against"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
+            let sent = myf_binlog_statements(&mut sc, &since, &schema)
+                .await?
+                .into_iter()
+                .filter(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.contains("hm_n") && !s.contains("__lv_new")
+                })
+                .collect::<Vec<_>>();
+            ensure!(
+                said.len() == 1 && carry.as_deref() == Some("") && sent.len() <= 1,
+                "{id} (c): two rechecks later the refused statement was sent {} time(s) on the \
+                 live table ({sent:?}), the record is {carry:?} and the lines naming `hm_n` are \
+                 {said:?} — the carry must be spent, not armed",
+                sent.len(),
+            );
+            // (c) a restart: the carry is a record, and the record says nothing.
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            settle(&mut eng, &mut sc, id, BODY_VIEW, "source", "ready", t_ready()).await?;
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 1 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): the start did not ask this target for its index set"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let got = myf_idx(&mut sc, BODY_VIEW).await?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
+            ensure!(
+                said.is_empty() && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): a start re-created (or re-refused) an index the target had refused: \
+                 the new engine says {said:?} and the table carries {got:?}",
+            );
+            ensure!(
+                carry.as_deref() == Some(""),
+                "{id} (c): a start re-armed the carry the last pass forgot: {carry:?}"
+            );
+            let sent = myf_binlog_statements(&mut sc, &since, &schema)
+                .await?
+                .into_iter()
+                .filter(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.contains("hm_n") && !s.contains("__lv_new")
+                })
+                .count();
+            ensure!(
+                sent <= 1,
+                "{id} (c): across the rechecks and a restart the engine sent `hm_n` to the live \
+                 table {sent} time(s), where one is the most it can have owed",
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// #627 with PostgreSQL as the target, which is where the deferred carry was made for: a PG rebuild
+/// cannot name the operator's index while the live table still owns the name (names are
+/// schema-wide), so every carried index is created by the online pass AFTER the swap — the pass
+/// that refused it in silence and stayed armed. The same case, the same rule, PostgreSQL's own
+/// duplicate-key answer, and `CREATE INDEX CONCURRENTLY`'s aftermath: the INVALID leftover goes
+/// with the refusal (#626's cleanup is the one that may drop it, and only it).
+/// `edge · PG target`
+/// (a) #627's script materialized on `pg`; by hand the operator's two indexes on the target's own
+/// schema; (b) corpus `BT`; (c) as the MySQL-family case: one ERROR, the carry cleared, the view
+/// and the other indexes unaffected, nothing re-sent after two rechecks or a restart.
+#[test]
+fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_pg_target() {
+    scenario(
+        "idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_pg_target",
+        |ctx| async move {
+            let id = "idx_627_carried_pg";
+            let case = Case {
+                id,
+                tag: "idx_627pg",
+                ddl: BT,
+                view: BODY_VIEW,
+                select: SEL_BODY,
+                decls: &["CREATE INDEX i_owner ON item_body (owner_id)"],
+                declared: &[decl("i_owner", &["owner_id"])],
+                err: &[],
+                pg: true,
+            };
+            let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+                ctx.log(format!(
+                    "{id}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                     integration-pg job, step `indexes (postgres target)`)"
+                ));
+                return Ok(());
+            };
+            pg::leg_ran(&ctx.test, id, &server);
+            let pgdb = pg::new_pg_db(&server, case.tag).await?;
+            let spec = spec_of(&case, Some("pg"));
+            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, b)).collect();
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &ov).await?;
+            let client = pg::connect(&pgdb.dsn).await?;
+            let schema = pgdb.schema.clone();
+            settle(&mut eng, &mut sc, id, BODY_VIEW, "pg", "ready", t_ready()).await?;
+            // The declaration, under whichever physical name this schema gives it (E7).
+            let over = |n: &str, cols: &[String], want: &[&str]| -> bool {
+                cols.iter().map(|c| c.as_str()).eq(want.iter().copied()) && !engine_key(n)
+            };
+            pg_wait_idx_where(&mut eng, &client, id, &schema, BODY_VIEW, t_ready(), |got| {
+                got.iter().any(|(n, c, ..)| over(n, c, &["owner_id"]))
+            })
+            .await?;
+            // (a) the operator's own indexes, on the target, while the table takes both.
+            client
+                .batch_execute(&format!(
+                    "CREATE UNIQUE INDEX hm_n ON \"{schema}\".\"{BODY_VIEW}\" (n); \
+                     CREATE INDEX hm_ok ON \"{schema}\".\"{BODY_VIEW}\" (owner_id)"
+                ))
+                .await
+                .context("the operator's hand-made indexes on the PostgreSQL target")?;
+            // (a) the rebuild.
+            let swapped = pg_table_oid(&client, &schema, BODY_VIEW).await?;
+            exec(&mut sc, "INSERT INTO items VALUES (4,1,7,'delta')").await?;
+            exec(&mut sc, "ALTER TABLE items MODIFY body TEXT NOT NULL").await?;
+            // (c) swapped, said once, forgotten on disk.
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let said = reported_lines(&eng.log_path, "hm_n")?;
+                let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
+                if pg_table_oid(&client, &schema, BODY_VIEW).await? != swapped
+                    && said.iter().any(|l| l.contains("hm_n"))
+                    && carry.as_deref() == Some("")
+                {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): a PostgreSQL rebuild whose carried hand-made index the target \
+                     refused must say it once and forget it (the carry is the only place its shape \
+                     is kept, so an armed record is the refused statement being sent at every \
+                     recheck, which is #627): the live name still points at {swapped} or the \
+                     refusal was never said or the record is still armed — the lines naming `hm_n` \
+                     are {said:?}, the record is {carry:?}",
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.len() == 1,
+                "{id} (c): the refusal of a carried index is ONE error: {said:?}",
+            );
+            let line = said[0].to_ascii_lowercase();
+            ensure!(
+                line.contains("error")
+                    && line.contains("hm_n")
+                    && line.contains(BODY_VIEW)
+                    && line.contains("pg")
+                    && line.contains("duplicate"),
+                "{id} (c): the one line must name the index, the view, the target and the \
+                 server's own reason: {}",
+                said[0]
+            );
+            let got = pg_idx(&client, &schema, BODY_VIEW).await?;
+            // The declaration and the operator's plain index are both over `owner_id`: two indexes
+            // the engine does not own must still be there (the physical name of the declared one
+            // depends on the other views of the schema, E7, so the count is what this leg can ask).
+            let over_owner = got
+                .iter()
+                .filter(|(n, c, ..)| over(n, c, &["owner_id"]))
+                .count();
+            ensure!(
+                got.iter().any(|(n, c, ..)| n == "hm_ok" && over(n, c, &["owner_id"]))
+                    && over_owner >= 2
+                    && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): the operator's refused index must be gone (with the INVALID leftover of \
+                 the refused CONCURRENTLY build), the declaration and the operator's other index \
+                 untouched: {got:?}",
+            );
+            let rec = failed_record(&mut sc, BODY_VIEW, "pg").await?;
+            ensure!(
+                rec.is_empty(),
+                "{id} (c): nothing of a hand-made index belongs in the failed record of \
+                 declarations: {rec:?}",
+            );
+            // (c) two more rechecks, and no second sending of the refused statement.
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 2 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): the periodic pass did not run twice more to be measured against"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
+            let got = pg_idx(&client, &schema, BODY_VIEW).await?;
+            ensure!(
+                said.len() == 1
+                    && carry.as_deref() == Some("")
+                    && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): two rechecks later the record is {carry:?}, the table carries {got:?} \
+                 and the lines naming `hm_n` are {said:?}",
+            );
+            // (c) a start cannot undo a record that says nothing.
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            settle(&mut eng, &mut sc, id, BODY_VIEW, "pg", "ready", t_ready()).await?;
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let got = pg_idx(&client, &schema, BODY_VIEW).await?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
+            ensure!(
+                said.is_empty() && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): the start brought back (or re-refused) the index the target refused: \
+                 {said:?} / {got:?}",
+            );
+            ensure!(
+                carry.as_deref() == Some(""),
+                "{id} (c): the start re-armed the forgotten carry: {carry:?}"
+            );
+            eng.stop().await?;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            Ok(())
+        },
+    );
+}
+
 /// A refused `CREATE INDEX CONCURRENTLY` leaves an INVALID index behind only when the build got as
 /// far as the catalog, and the cleanup that drops it may drop only THAT index. A refusal raised
 /// before (the name is taken, 42P07) created nothing, and on PostgreSQL index names are schema-wide:
