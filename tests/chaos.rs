@@ -5263,7 +5263,14 @@ async fn tgt_lag_bound_keeps_the_reader(
     // pays for it, and with a PostgreSQL target beside `t1` that claim covers the family whose write
     // path is not `mysql_async`.
     let pgdb = match pg_server {
-        Some(s) => Some(pg::new_pg_db(s, "cx_tplb").await?),
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tplb").await?;
+            // The line the grid counts as a PostgreSQL leg that ran for real (tests/common/pg.rs):
+            // this scenario's whole point is the seat of the other family, so its absence would mean
+            // the case ran as the MySQL scenario under a PostgreSQL name.
+            pg::leg_ran(tag, PG_TARGET, s);
+            Some(pgdb)
+        }
         None => None,
     };
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
@@ -5324,8 +5331,9 @@ async fn tgt_lag_bound_keeps_the_reader(
     };
     // The witness of the bystander: which seats the engine was told to maintain at all. A PG leg
     // whose PostgreSQL seat was lost to a bad name would run this whole scenario on two MySQL
-    // targets and still be green, so the fan is printed, not assumed.
-    ctx.log(format!(
+    // targets and still be green, so the fan is printed, not assumed — past the capture, so a CI
+    // PASS of this case carries it too.
+    measured(format!(
         "{tag}: fan — LAZYVIEW_TARGETS={}, oracle seats: mysql [{}]{}",
         targets
             .iter()
@@ -5554,6 +5562,13 @@ async fn tgt_lag_bound_keeps_the_reader(
             lag_shed_report(&log, PG_TARGET).0,
             lag_releases_for(&log, PG_TARGET),
         );
+        measured(format!(
+            "{tag}: the bystander end to end — {PG_TARGET} shed {pg_sets} key set(s) and released \
+             {pg_released} whole-view debt(s) while t1 was behind and then caught up; shed for t1 \
+             {}; held at the end by: {}",
+            lag_shed_report(&log, "t1").0,
+            lag_holders(&eng),
+        ));
         ensure!(
             pg_sets == 0 && pg_released == 0,
             "{tag}: the bound acted on the PostgreSQL target of a fan in which only t1's link was \
@@ -5646,7 +5661,13 @@ async fn tgt_lag_never_returns(
     // take FOR a PostgreSQL target and say by name — while `t2`, still answering, is the bystander
     // none of those lines may name.
     let pgdb = match pg_server {
-        Some(s) => Some(pg::new_pg_db(s, "cx_tpln").await?),
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tpln").await?;
+            // Here the PostgreSQL seat is the target that never comes back, so the line says whose
+            // keys the bound is required to shed and release by name.
+            pg::leg_ran(tag, PG_TARGET, s);
+            Some(pgdb)
+        }
         None => None,
     };
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
@@ -5696,7 +5717,7 @@ async fn tgt_lag_never_returns(
         Some(pgdb) => [(PG_TARGET.to_string(), pgdb.clone())].into(),
         None => HashMap::new(),
     };
-    ctx.log(format!(
+    measured(format!(
         "{tag}: fan — LAZYVIEW_TARGETS={}, cut seats [t1{}]{}; oracle seat that must keep working: \
          t2",
         targets
@@ -5806,7 +5827,7 @@ async fn tgt_lag_never_returns(
         let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
         let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
         measured(format!(
-            "{tag}: MEASURED the second gone seat — {PG_TARGET}: {pg_sets} key set(s) shed for it, \
+            "{tag}: the second gone seat — {PG_TARGET}: {pg_sets} key set(s) shed for it, \
              {pg_bytes} B freed on the lines that name it, released for it {}; for t1 released {}; \
              held now by: {}",
             lag_releases_for(&log, PG_TARGET),
@@ -6053,7 +6074,13 @@ async fn tgt_lag_drop_refresh_sheds(
     // healthy PostgreSQL target for the behind one would show up first — as a refresh lost and a
     // view sitting at stale rows on the seat that never faulted.
     let pgdb = match pg_server {
-        Some(s) => Some(pg::new_pg_db(s, "cx_tpld").await?),
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tpld").await?;
+            // The seat that must never be blamed by the arm that acts on the instant (pg-parity
+            // row 4, C21): the line says it was really in the fan for this run.
+            pg::leg_ran(tag, PG_TARGET, s);
+            Some(pgdb)
+        }
         None => None,
     };
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
@@ -6121,7 +6148,7 @@ async fn tgt_lag_drop_refresh_sheds(
         Some(pgdb) => [(PG_TARGET.to_string(), pgdb.clone())].into(),
         None => HashMap::new(),
     };
-    ctx.log(format!(
+    measured(format!(
         "{tag}: fan — LAZYVIEW_TARGETS={}, cut seat [t1], oracle seats that must never be blamed: \
          t2{}",
         targets
@@ -6273,8 +6300,8 @@ async fn tgt_lag_drop_refresh_sheds(
         let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
         let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
         measured(format!(
-            "{tag}: MEASURED the drop at the bystander — t1 shed {sets} key set(s) / {freed} B at \
-             the cut; {PG_TARGET} shed {pg_sets} key set(s) / {pg_bytes} B, and the held bytes are \
+            "{tag}: the drop at the bystander — t1 shed {sets} key set(s) / {freed} B at the cut; \
+             {PG_TARGET} shed {pg_sets} key set(s) / {pg_bytes} B, and the held bytes are \
              attributed to: {}",
             lag_holders(&eng),
         ));
