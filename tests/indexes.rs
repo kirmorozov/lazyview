@@ -3531,18 +3531,7 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                     err: own_strs(vec![name]),
                     pg: false,
                 }));
-                // `open` with its one step taken apart, so the binlog marker can be taken BEFORE the
-                // engine starts: the whole of this view's life is then inside the window.
-                let db = ctx.new_db(tag).await?;
-                let mut sc = db.conn().await?;
-                exec_all(&mut sc, c.ddl).await?;
-                ensure_lazyview_table(&mut sc).await?;
-                add_views(&mut sc, std::slice::from_ref(&spec_of(c, None))).await?;
-                let schema = scalar(&mut sc, "SELECT DATABASE()")
-                    .await?
-                    .unwrap_or_default();
-                let since = myf_binlog_pos(&mut sc).await?;
-                let mut eng = ctx.start_engine(&db, &[])?;
+                let (_db, mut eng, mut sc) = open(&ctx, tag, c.ddl, &spec_of(c, None), &[]).await?;
                 // The index-failure rule, end to end: recorded in `failed_indexes`, ONE ERROR line,
                 // listed by /stats, and the view `ready` with no `last_error` of its own.
                 let rec =
@@ -3567,21 +3556,18 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                     got.iter().all(|(n, ..)| n != name),
                     "FT-648 (e): the refused FULLTEXT `{name}` was created anyway: {got:?}",
                 );
-                // …and it never reached the SERVER either: a refusal of the FULLTEXT's own rules is
-                // lazyview answering for the product (#332), so no statement naming that index was
-                // ever put on this target — which is the difference between the named ERROR the
-                // index-failure rule asks for and a raw server error quoted into the record.
-                let sent = myf_binlog_statements(&mut sc, &since, &schema)
-                    .await?
-                    .into_iter()
-                    .filter(|s| s.to_ascii_lowercase().contains(&name.to_ascii_lowercase()))
-                    .collect::<Vec<_>>();
+                // …and the SERVER never answered it either: the reason is lazyview speaking for the
+                // product (#332), not a server error quoted back. That is the witness here, and not
+                // the binlog: a `CREATE INDEX` the server refuses is an atomic DDL that failed, and a
+                // failed DDL leaves no event at all, so the binlog reads the same whether the
+                // statement was asked and refused or never asked. The record says which.
                 ensure!(
-                    sent.is_empty(),
-                    "FT-648 (e): {name}: a declaration lazyview's own FULLTEXT rule refuses is \
-                     refused before anything is sent; the target was asked anyway: {sent:?}",
+                    !msg.contains("Server error") && !msg.contains("ERROR 1"),
+                    "FT-648 (e): {name}: a FULLTEXT the product's own rule refuses is refused \
+                     before anything is sent, so the record must be lazyview's own words and not a \
+                     server error quoted back: {msg:?}"
                 );
-                drop(db);
+                drop(_db);
                 eng.stop().await?;
             }
             Ok(())
@@ -8664,9 +8650,9 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             exec(&mut sc, "ALTER TABLE items MODIFY body TEXT NOT NULL").await?;
             // (c) the whole of what the engine owes after the swap, waited for as one state: the
             // table swapped, the refusal SAID, and the carry FORGOTTEN on disk. Bounded, 50 ms polls.
-            // The timeout path is where this case reads the binlog ONCE: a run that does not forget
-            // the carry then says how many times the refused statement went out for the live table,
-            // which is #627 as the operator saw it.
+            // The timeout path is where this case says what #627 looks like from the outside: the
+            // record still holding the entry (every pass from here owes the statement the server
+            // refused) and the log saying nothing about it.
             let deadline = std::time::Instant::now() + t_ready();
             let mut said = carried_error_lines(&eng.log_path, "hm_n")?;
             let mut carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
@@ -8764,19 +8750,37 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             }
             let said = carried_error_lines(&eng.log_path, "hm_n")?;
             let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
-            let sent = myf_binlog_statements(&mut sc, &since, &schema)
-                .await?
-                .into_iter()
+            let evs = myf_binlog_statements(&mut sc, &since, &schema).await?;
+            // What the binlog can say here, and what it cannot. The engine's own carried creates of
+            // this rebuild went to the shadow the swap then renamed, so they are in the window under
+            // `<view>__lv_new` — `hm_ok` among them is the witness that the reader and the window
+            // work. For the LIVE table a `CREATE INDEX` the server REFUSES is an atomic DDL that
+            // failed, and a failed DDL leaves no event at all: so the count of an accepted `hm_n` is
+            // what this says (zero: the refused key never became part of the table), and whether the
+            // statement can go out again is what the RECORD answers — an entry still in
+            // `carry_indexes` is a statement the next pass owes.
+            ensure!(
+                evs.iter().any(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.contains("hm_ok") && s.contains("__lv_new")
+                }),
+                "{id} (c): the binlog window holds no create of the carried `hm_ok` on the shadow \
+                 either, so it cannot witness anything about `hm_n` (the reader or the window is \
+                 wrong): {evs:?}"
+            );
+            let sent = evs
+                .iter()
                 .filter(|s| {
                     let s = s.to_ascii_lowercase();
                     s.contains("hm_n") && !s.contains("__lv_new")
                 })
+                .cloned()
                 .collect::<Vec<_>>();
             ensure!(
                 said.len() == 1 && carry.as_deref() == Some("") && sent.len() <= 1,
-                "{id} (c): two rechecks later the refused statement was sent {} time(s) on the \
-                 live table ({sent:?}), the record is {carry:?} and the lines naming `hm_n` are \
-                 {said:?} — the carry must be spent, not armed",
+                "{id} (c): two rechecks later the record is {carry:?} (an entry still in it is a \
+                 statement the next pass owes), the lines naming `hm_n` are {said:?} (one is the \
+                 most the rule allows), and the live table accepted `hm_n` {} time(s): {sent:?}",
                 sent.len(),
             );
             // (c) a restart: the carry is a record, and the record says nothing.
@@ -8827,8 +8831,9 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
                 .count();
             ensure!(
                 sent <= 1,
-                "{id} (c): across the rechecks and a restart the engine sent `hm_n` to the live \
-                 table {sent} time(s), where one is the most it can have owed",
+                "{id} (c): across the rechecks and a restart the live table ACCEPTED `hm_n` \
+                 {sent} time(s), where one is the most a rebuild can owe; the record above is \
+                 empty, so the engine has nothing left to send at all",
             );
             eng.stop().await
         },
