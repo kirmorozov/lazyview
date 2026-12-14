@@ -510,6 +510,28 @@ struct Truncated {
     unnamed: usize,
 }
 
+/// The session settings this run puts on its replication connection before it asks for the dump
+/// (#567): empty unless the operator asked for a value with
+/// [`Config::net_write_timeout`](crate::config::Config::net_write_timeout), which is the case where
+/// the connect is exactly what it always was. One place builds them because two readers of the same
+/// run — the binlog loop and the read that locates an adopted cursor — must not differ in what the
+/// server holds their dump open for.
+pub(super) fn binlog_session(cfg: &crate::config::Config) -> Vec<binlog::SessionVar> {
+    let Some(d) = cfg.net_write_timeout else {
+        return Vec::new();
+    };
+    // The name is this crate's own constant and the value is whole seconds from a Duration, so the
+    // only way the check can fail is a future edit to the name: the test that pins the name is
+    // `binlog::tests::the_engines_own_setting_name_is_a_setting`. Seconds are rounded **up**: the
+    // server's unit is the second, and the direction that can hurt is the short one.
+    let secs = d.as_millis().saturating_add(999) / 1_000;
+    vec![binlog::SessionVar::new(
+        "net_write_timeout",
+        i64::try_from(secs.max(1)).unwrap_or(i64::MAX),
+    )
+    .expect("net_write_timeout is a session variable name the reader accepts")]
+}
+
 impl Engine {
     // ---------------------------------------------------------------- streaming
 
@@ -674,6 +696,12 @@ impl Engine {
             // insert tolerates re-applied events): the one helper with Policy::CONNECT, and no
             // nested retry inside `Reader::connect` — which is also where this run's reader is
             // chosen, once, from the source's family (`Config::source_family`).
+            //
+            // The session settings of the replication connection (#567): what the server has to
+            // keep a blocked dump write open for belongs to the caller, and the connect is where
+            // the server still reads it. Nothing when the operator set no value, so the connect
+            // stays byte for byte what it was. Cost: one statement per connect, at most.
+            let session = binlog_session(&self.cfg);
             let connected = supervisor::retrying(
                 &self.metrics,
                 "connecting the binlog stream",
@@ -690,6 +718,7 @@ impl Engine {
                             gtid.as_deref(),
                             self.cfg.heartbeat,
                             Some(&self.stream_server),
+                            &session,
                         ),
                     )
                     .await
@@ -4623,6 +4652,7 @@ pub(super) mod tests {
             None,
             std::time::Duration::from_secs(1),
             None,
+            &[],
         )
         .await
         {
@@ -4636,5 +4666,53 @@ pub(super) mod tests {
             e.to_string().contains("connect_postgres"),
             "the refusal does not name the call that opens this family: {e}"
         );
+    }
+
+    /// #567: what the operator set becomes the session of the replication connection, and what they
+    /// did not set sends no statement at all. The variable's **name** is pinned here, where this file
+    /// writes it: a typo is a variable the server has never heard of, which every connect pays for
+    /// and no lib test would notice before a real server refused it.
+    #[test]
+    fn the_session_settings_of_the_replication_connection() {
+        use crate::binlog::SessionVar;
+        let cfg = |v: Option<&str>| {
+            crate::config::Config::from_lookup(|k| match k {
+                "LAZYVIEW_DSN" => Some("mysql://lv:lv@127.0.0.1:3306/app".to_string()),
+                "LAZYVIEW_NET_WRITE_TIMEOUT_MS" => v.map(str::to_string),
+                _ => None,
+            })
+            .expect("a DSN is a whole config")
+        };
+
+        let c = cfg(None);
+        assert_eq!(c.net_write_timeout, None, "unset is unset");
+        assert!(
+            binlog_session(&c).is_empty(),
+            "an operator who set nothing sends no statement on the replication connection"
+        );
+        assert!(
+            binlog_session(&cfg(Some("0"))).is_empty(),
+            "0 says the same thing as unset, so it says nothing to the server either"
+        );
+
+        // The server counts whole seconds, so the value is rounded **up**: the direction that can
+        // hurt this setting is the short one (a dump killed before the operator's pause ended).
+        for (ms, secs, why) in [
+            ("4200", 5, "rounded up to the second the server counts in"),
+            ("1500", 2, "the same, at the low end"),
+            ("60000", 60, "an exact second stays itself"),
+            (
+                "500",
+                1,
+                "the floor of the setting is the server's smallest usable timeout",
+            ),
+        ] {
+            let s = binlog_session(&cfg(Some(ms)));
+            assert_eq!(
+                s,
+                vec![SessionVar::new("net_write_timeout", secs).expect("the engine's own name")],
+                "LAZYVIEW_NET_WRITE_TIMEOUT_MS={ms}: {why}",
+            );
+        }
     }
 }
