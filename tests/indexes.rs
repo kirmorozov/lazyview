@@ -8572,6 +8572,11 @@ const BT: &[&str] = &[
 /// `body` would not be the VARCHAR the operator's key was made over).
 const SEL_BODY: &str = "SELECT id, owner_id, n, body FROM items";
 
+/// What #627's view declares: one plain index, which the rebuild and the refused carry must both
+/// leave alone. (`&'static`, because a `Case` is read by name long after the case opened.)
+const BODY_DECLS: &[&str] = &["CREATE INDEX i_owner ON item_body (owner_id)"];
+const BODY_DECLARED: &[Decl] = &[decl("i_owner", &["owner_id"])];
+
 /// The view of #627's case, on its own so its schema and its engine log name it.
 const BODY_VIEW: &str = "item_body";
 
@@ -8605,8 +8610,8 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
                 ddl: BT,
                 view: BODY_VIEW,
                 select: SEL_BODY,
-                decls: &["CREATE INDEX i_owner ON item_body (owner_id)"],
-                declared: &[decl("i_owner", &["owner_id"])],
+                decls: BODY_DECLS,
+                declared: BODY_DECLARED,
                 err: &[],
                 pg: false,
             };
@@ -8638,29 +8643,44 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             exec(&mut sc, "INSERT INTO items VALUES (4,1,7,'delta')").await?;
             exec(&mut sc, "ALTER TABLE items MODIFY body TEXT NOT NULL").await?;
             // (c) the whole of what the engine owes after the swap, waited for as one state: the
-            // table swapped, the refusal SAID, and the carry FORGOTTEN on disk.
+            // table swapped, the refusal SAID, and the carry FORGOTTEN on disk. Bounded, 50 ms polls.
+            // The timeout path is where this case reads the binlog ONCE: a run that does not forget
+            // the carry then says how many times the refused statement went out for the live table,
+            // which is #627 as the operator saw it.
             let deadline = std::time::Instant::now() + t_ready();
+            let mut said = reported_lines(&eng.log_path, "hm_n")?;
+            let mut carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
             loop {
                 eng.check_alive()?;
-                let said = reported_lines(&eng.log_path, "hm_n")?;
-                let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
                 if myf_swaps(&eng.log_path, BODY_VIEW)? > swaps
                     && said.iter().any(|l| l.contains("hm_n"))
                     && carry.as_deref() == Some("")
                 {
                     break;
                 }
-                ensure!(
-                    std::time::Instant::now() <= deadline,
-                    "{id} (c): a rebuild whose carried hand-made index the target refused must say \
-                     it once and forget it — the table never swapped, or the refusal was never \
-                     said, or `_lazyview_state.carry_indexes` kept it armed (an armed entry is the \
-                     statement the server refused being sent again at every recheck, which is \
-                     #627): swaps so far {}, the lines naming `hm_n` are {said:?}, the record is \
-                     {carry:?}",
-                    myf_swaps(&eng.log_path, BODY_VIEW)? - swaps,
-                );
+                if std::time::Instant::now() > deadline {
+                    let sent = myf_binlog_statements(&mut sc, &since, &schema)
+                        .await?
+                        .into_iter()
+                        .filter(|s| {
+                            let s = s.to_ascii_lowercase();
+                            s.contains("hm_n") && !s.contains("__lv_new")
+                        })
+                        .collect::<Vec<_>>();
+                    bail!(
+                        "{id} (c): a rebuild whose carried hand-made index the target refused must \
+                         say it ONCE and forget it. It did not: the table swapped {} time(s), the \
+                         lines naming `hm_n` are {said:?}, `_lazyview_state.carry_indexes` is \
+                         {carry:?} (an armed entry is the refused statement going out again at \
+                         every recheck), and the LIVE table was asked for `hm_n` {} time(s): \
+                         {sent:?}",
+                        myf_swaps(&eng.log_path, BODY_VIEW)? - swaps,
+                        sent.len(),
+                    );
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
+                said = reported_lines(&eng.log_path, "hm_n")?;
+                carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
             }
             // (c) ONE line, and it is an ERROR that names everything an operator needs.
             let said = reported_lines(&eng.log_path, "hm_n")?;
@@ -8700,7 +8720,14 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
                  failed: {rec:?}",
             );
             // (c) and the view itself went on working through all of it.
-            verify(&ctx, &mut eng, &db, &[spec.clone()], "after #627's rebuild").await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "after #627's rebuild",
+            )
+            .await?;
             // (c) two more rechecks of the target: the refused statement is not sent again, and no
             // line is said again.
             let base = eng.snapshot().index_catalog_reads;
@@ -8750,7 +8777,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
-                if eng.snapshot().index_catalog_reads >= base + 1 {
+                if eng.snapshot().index_catalog_reads > base {
                     break;
                 }
                 ensure!(
@@ -8811,8 +8838,8 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
                 ddl: BT,
                 view: BODY_VIEW,
                 select: SEL_BODY,
-                decls: &["CREATE INDEX i_owner ON item_body (owner_id)"],
-                declared: &[decl("i_owner", &["owner_id"])],
+                decls: BODY_DECLS,
+                declared: BODY_DECLARED,
                 err: &[],
                 pg: true,
             };
@@ -8827,7 +8854,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
             let pgdb = pg::new_pg_db(&server, case.tag).await?;
             let spec = spec_of(&case, Some("pg"));
             let env = target_env(&[("pg", &pgdb.dsn)]);
-            let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, b)).collect();
+            let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
             let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &ov).await?;
             let client = pg::connect(&pgdb.dsn).await?;
             let schema = pgdb.schema.clone();
@@ -8858,27 +8885,33 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
             let swapped = pg_table_oid(&client, &schema, BODY_VIEW).await?;
             exec(&mut sc, "INSERT INTO items VALUES (4,1,7,'delta')").await?;
             exec(&mut sc, "ALTER TABLE items MODIFY body TEXT NOT NULL").await?;
-            // (c) swapped, said once, forgotten on disk.
+            // (c) swapped, said once, forgotten on disk. Bounded, 50 ms polls; the timeout path says
+            // how many target passes ran with the carry still armed, which on main is the re-send of
+            // #627 counted in the only place a PostgreSQL re-send leaves a trace.
+            let passes = eng.snapshot().index_catalog_reads;
             let deadline = std::time::Instant::now() + t_ready();
+            let mut said = reported_lines(&eng.log_path, "hm_n")?;
+            let mut carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
             loop {
                 eng.check_alive()?;
-                let said = reported_lines(&eng.log_path, "hm_n")?;
-                let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
                 if pg_table_oid(&client, &schema, BODY_VIEW).await? != swapped
                     && said.iter().any(|l| l.contains("hm_n"))
                     && carry.as_deref() == Some("")
                 {
                     break;
                 }
-                ensure!(
-                    std::time::Instant::now() <= deadline,
-                    "{id} (c): a PostgreSQL rebuild whose carried hand-made index the target \
-                     refused must say it once and forget it (the carry is the only place its shape \
-                     is kept, so an armed record is the refused statement being sent at every \
-                     recheck, which is #627): the live name still points at {swapped} or the \
-                     refusal was never said or the record is still armed — the lines naming `hm_n` \
-                     are {said:?}, the record is {carry:?}",
-                );
+                if std::time::Instant::now() > deadline {
+                    bail!(
+                        "{id} (c): a PostgreSQL rebuild whose carried hand-made index the target \
+                         refused must say it ONCE and forget it — the carry is the only place its \
+                         shape is kept, so an armed record is the refused statement going out at \
+                         every recheck, which is #627. The live name still points at {swapped} or \
+                         the refusal was never said or the record is still armed: {} target pass(es) \
+                         ran since the rebuild, the lines naming `hm_n` are {said:?}, the record is \
+                         {carry:?}",
+                        eng.snapshot().index_catalog_reads - passes,
+                    );
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let said = reported_lines(&eng.log_path, "hm_n")?;
