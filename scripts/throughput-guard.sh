@@ -62,8 +62,11 @@
 # --validate-baseline checks both halves of that: it names every night the file excludes, and it asks
 # reject() - with no K line in scope, the way --make-baseline asks it - whether the file's marks are still
 # its answer, because a night the file keeps while reject() calls it a stranger drags the floor down to
-# itself. A cell is never silently un-gated by the exclusion either: if fewer than two green nights would
-# be left, they are all kept, the band stays as wide as its data, and the guard says so.
+# itself. A disagreement there is an ERROR (exit 4), never a warning that exits 0: the nightly gates on
+# this committed file and not on this script, so a reject() change committed without --make-baseline
+# would otherwise keep gating on the dragged floor its stale marks carry - the bug class above, back
+# quietly. A cell is never silently un-gated by the exclusion either: if fewer than two green nights
+# would be left, they are all kept, the band stays as wide as its data, and the guard says so.
 #
 # NOISE (a red is two independent draws, never one). A value below F is a CANDIDATE: the guard exits 3
 # and names the shapes, and the same command run again with a second, independent draw of those shapes
@@ -83,8 +86,9 @@
 # "nothing moved" from "half the cells were never looked at".
 #
 # Exit codes: 0 nothing confirmed; 1 at least one cell RED; 2 usage; 3 a candidate needs the second
-# draw; 4 it could not judge at all (no cells file, no baseline) — said as `::error::`, because a guard
-# that cannot judge must never look like a guard that found nothing.
+# draw; 4 it could not judge at all (no cells file, no baseline), or --validate-baseline refused the
+# committed band (a bad number, too thin a history, or K marks that are no longer reject()'s answer) —
+# said as `::error::`, because a guard that cannot judge must never look like a guard that found nothing.
 set -uo pipefail
 
 BASELINE=${LV_GUARD_BASELINE:-scripts/throughput-baseline.tsv}
@@ -300,8 +304,10 @@ END {
   }
 
   # --validate-baseline: the committed file is the one thing that can stop gating anything without a
-  # single test failing, so every way it could do that is an error here, and a night that sits outside
-  # the band its own cell-mates derive is a warning with a name.
+  # single test failing, so every way it could do that is an error here - the K marks included, because
+  # marks that are no longer what reject() decides gate on the floor the OLD reject() measured. What stays
+  # a warning with a name is a night the file EXCLUDES the way reject() excludes it: outside the band its
+  # own cell-mates derive, which is the file honestly saying what it keeps out and why.
   # --make-baseline: the exclusions are decided here, in the same code that gates on them, and recorded in
   # the file as K lines, so the band a nightly is judged by is exactly the band a person reviewed.
   if (making) {
@@ -335,22 +341,28 @@ END {
       if (bj < 2) { verr(nm, "fewer than two of its " bn " night(s) are a green reference: every floor is measured against the others, and if the others are all strangers there is no band here, only noise"); continue }
       # The committed K lines ARE the band the nightly gates on, so they have to say exactly what reject()
       # decides. It is asked the way --make-baseline asks it - with no K line in scope, because the file
-      # cannot be allowed to vouch for its own exclusions - and any night whose mark disagrees is named.
-      # The dangerous direction is the file keeping a night reject() calls a stranger: that night is then
-      # the floor of the cell, so a contended host decides for itself what a red is (measured on a55ae2b4: the
+      # cannot be allowed to vouch for its own exclusions - and every disagreement is an ERROR naming the
+      # cell and the night, never a warn that exits 0: the nightly gates on this file, so a band whose
+      # marks are stale keeps gating on the band the OLD reject() wrote, and the only fix (regenerate) is
+      # not optional. A cell with no K line at all is that failure in full: its band would be every night
+      # it holds, the strangers of it included - the pre-K file, the dragged-floor bug class itself. The
+      # dangerous direction is the file keeping a night reject() calls a stranger: that night is then the
+      # floor of the cell, so a contended host decides for itself what a red is (measured on a55ae2b4: the
       # nights 1000/1100/900 plus a stranger at 420 all marked green, and a run at half the centre printed
-      # "no confirmed regression" against a floor of 420).
+      # "no confirmed regression" against a floor of 420). The other direction (an exclusion reject() no
+      # longer makes) cannot drag a floor down, but it is still not the band the generator writes, so the
+      # file is refused for it too.
       ignoreK = 1; reject(kk); ignoreK = 0
       cstale = 0
       if (!hasK[kk]) {
-        vwarn(nm, "the committed file holds no K line for it, so its band is every night it holds, the strangers of it included: regenerate it with --make-baseline")
+        verr(nm, "the committed file holds no K line for it, so its band is every night it holds, the strangers of it included: regenerate the file with --make-baseline")
         cstale = 1
       } else for (j = 1; j <= nN; j++) {
         if (!((kk SUBSEP NL[j]) in bmed)) continue
         want = ((kk SUBSEP NL[j]) in excl) ? "excluded" : "kept"
         got = ((kk SUBSEP NL[j]) in keptn) ? "kept" : "excluded"
         if (want == got) continue
-        vwarn(nm, NL[j] " is marked " got " by the committed file while reject() decides it is " want ": the band of this cell is what its K lines say, so regenerate the file with --make-baseline")
+        verr(nm, NL[j] " is marked " got " by the committed file while reject() decides it is " want ": the band of this cell is what its K lines say, so regenerate the file with --make-baseline")
         cstale = 1
       }
       if (cstale) stalecells++
@@ -373,8 +385,10 @@ END {
         }
       }
     }
-    if (verrs) { printf "throughput guard: %d error(s) in the baseline - it would gate nothing, or gate the wrong thing\n", verrs; exit 4 }
+    # The stale-marks summary BEFORE the error exit: a band whose marks are stale is an error now, and
+    # whoever reads it still has to be told, in one line, which file to regenerate and with what.
     if (stalecells) printf "throughput guard: %d cell-metric(s) of this file do not mark their nights the way reject() decides them: the band they gate on is not the band the generator would write - run --make-baseline\n", stalecells
+    if (verrs) { printf "throughput guard: %d error(s) in the baseline - it would gate nothing, or gate the wrong thing\n", verrs; exit 4 }
     printf "throughput guard: the baseline holds %d cell-metric(s) over %d night(s): %d able to go red, %d reported blind because their own nights are too far apart\n", bk, nN, usable, unusable
     exit 0
   }
@@ -857,9 +871,14 @@ self_test() {
     || err "the band gates on $(awk -F'\t' '$1 == "K"' "$dir/b5.tsv" | wc -l) night-marks where the three nights 1000/1100/900 x 2 shapes x 2 rates = 12 are the green reference: reject() has to keep the cell-mates and leave out only the stranger"
   [ "$(awk -F'\t' '$1 == "C"' "$dir/b5.tsv" | wc -l)" = 16 ] \
     || err "the band holds $(awk -F'\t' '$1 == "C"' "$dir/b5.tsv" | wc -l) cell readings where 4 nights x 2 shapes x 2 rates = 16 were measured: the excluded night has to keep its C line"
-  # And --validate-baseline has to refuse the file that would have let that halving through: hand it the
-  # same band with the contended night marked green, and the committed file no longer says what reject()
-  # decides - which is the one way the committed band can stop guarding without a single test failing.
+  # And --validate-baseline has to REFUSE, with a non-zero exit, the file that would have let that halving
+  # through: hand it the same band with the contended night marked green, and the committed file no longer
+  # says what reject() decides - which is the one way the committed band can stop guarding without a single
+  # test failing. warn-plus-exit-0 was the round-2 hole this closes: the nightly gates on the committed
+  # file, so a reject() change committed without --make-baseline would keep gating on the dragged floor
+  # the stale marks carry, with nothing but a log line to say so. ci.yml's lint step
+  # ("committed throughput baseline is self-consistent") runs exactly this command on the committed band,
+  # so a stale committed band reds the PR from here.
   awk -F'\t' '$1 == "M" || $1 == "C" || $1 == "K" { print }
               $1 == "C" && $2 == "run-8" { printf "K\t%s\t%s\t%s\t%s\t%s\n", $2, tolower($3), $4, $5, $6 }' \
     "$dir/b5.tsv" > "$dir/b6.tsv"
@@ -868,6 +887,10 @@ self_test() {
     || err "--validate-baseline passed a band that keeps a night reject() calls a stranger: that file is exactly the one that turns a halving into a green, and it is the committed file, not the script, that says what a cell gates on ($out)"
   grep -q 'run --make-baseline' <<< "$out" \
     || err "--validate-baseline named the disagreement without telling anyone how to fix it: $out"
+  [ $rc2 = 4 ] \
+    || err "--validate-baseline exited $rc2 on a band with a stale K mark (run-8 is marked a green reference while reject() calls it a stranger) where it has to exit 4: a stale committed band has to red the lint step that gates on it - warn-and-exit-0 lets the dragged floor keep gating until someone regenerates the file by hand ($out)"
+  grep -q '::error title=Throughput baseline::' <<< "$out" \
+    || err "the stale K mark printed no ::error:: annotation naming the cell and the night: on the run page an owner reads the annotations, not the log tail ($out)"
   [ "$(awk -F'\t' '$1 == "C" && $2 == "run-8"' "$dir/b5.tsv" | wc -l)" = 4 ] \
     || err "the contended night is not in the file at all: its number is what a contended host measures, and whoever reviews the band has to see it"
   night "$dir/half" x-5 ubuntu24.04 500 250
@@ -883,7 +906,7 @@ self_test() {
   for f in simple cascade mysql97 floor centre; do
     grep -q -- "$f" "$dir/issue7.md" || err "the issue body of the halving does not name $f"
   done
-  say "a night the cell excludes moves no part of its band: 420 stays in the file, the floor stays 900, half the centre is red, and a file that marks 420 green is refused"
+  say "a night the cell excludes moves no part of its band: 420 stays in the file, the floor stays 900, half the centre is red, and a file that marks 420 green is refused with exit 4"
 
   [ $rc = 0 ] && echo "throughput-guard self-test: ok (three measured nights of a fixture, a stranger night and the contended fourth night whose floor must not move: the four decisions, like with like, the noise rule with its re-measure, the report, and the committed band)"
   return $rc
