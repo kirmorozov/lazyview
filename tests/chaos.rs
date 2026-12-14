@@ -4747,8 +4747,7 @@ fn pgq(s: &str) -> String {
 /// [`pgq`].
 fn pgqi(s: &str) -> String {
     assert!(
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
         "pgqi is for this file's own relation names, not for arbitrary text: {s:?}"
     );
     format!("\"{s}\"")
