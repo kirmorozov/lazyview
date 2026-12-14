@@ -253,13 +253,19 @@ fn build_read_text(layout: &Layout, plan: &ViewPlan) -> Result<String> {
 /// fresh session every call, which is the point: a snapshot exported on the (idle) export
 /// session is settable by any other session, and a leg may re-run the read while the export
 /// session lives.
+///
+/// The session is `PgDb::client()`, not a bare connect on the DSN: the leg's tables live in the
+/// run's own schema, the plan names them the way its operator wrote them (unqualified), and the
+/// read resolves those names the way any session of this server does — through `search_path`. A
+/// bare connect would resolve them against `public` and answer `relation does not exist`, which
+/// is a fact about the session, not about the build.
 async fn run_build_read(
-    dsn: &str,
+    db: &pg::PgDb,
     layout: &Layout,
     plan: &ViewPlan,
     exported: &ExportedSnapshot,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-    let reader = pg::connect(dsn).await.context("the build read session")?;
+    let reader = db.client().await.context("the build read session")?;
     let mut read = BuildRead::start(&reader, layout, plan, exported)
         .await
         .context("opening the build read")?;
@@ -357,7 +363,7 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
         .expect("the export session");
     assert_eq!(session.name(), slot);
     let exported = session.export().await.expect("the export");
-    let (names, rows) = run_build_read(&db.dsn, &layout, &plan, &exported)
+    let (names, rows) = run_build_read(&db, &layout, &plan, &exported)
         .await
         .expect("the build read by the exported snapshot");
     assert_eq!(
@@ -392,7 +398,7 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
     drop(writer);
 
     // …invisible to a second fresh read session set to the same snapshot…
-    let (names2, rows2) = run_build_read(&db.dsn, &layout, &plan, &exported)
+    let (names2, rows2) = run_build_read(&db, &layout, &plan, &exported)
         .await
         .expect("the second read by the same still-living snapshot");
     assert_eq!(names2, names, "the same read text, the same descriptors");
@@ -561,9 +567,21 @@ async fn pgsrc_build_resume_cursor_equals_the_slot_position() {
         current.restart_lsn.map(cursor_text),
         cursor_text(exported.consistent_point)
     );
-    assert!(
-        current.confirmed_flush_lsn.is_none(),
-        "nobody has acked this slot yet"
+    // A failover-ready slot is created WITH its flush point: the server writes the consistent
+    // point into `confirmed_flush_lsn` at the create, which is the number a standby resumes from
+    // (an ordinary slot leaves it NULL until a client first acks — this instance asks for
+    // FAILOVER true on every slot, including the build's). So the resume cursor the build would
+    // persist is not our invention: it is the position the server itself wrote into the slot, on
+    // a session that never spoke to the exporter.
+    assert_eq!(
+        current.confirmed_flush_lsn,
+        Some(exported.consistent_point),
+        "the slot's own flush point is the export's consistent point: server {}, export {}",
+        current
+            .confirmed_flush_lsn
+            .map(cursor_text)
+            .unwrap_or_else(|| "NULL".to_string()),
+        cursor_text(exported.consistent_point),
     );
 }
 
@@ -630,10 +648,11 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
     // The definition in the flavor the plan's renderer writes: this family's odd names arrive
     // from a MySQL-flavored text between backticks — exactly what the requote exists to carry.
-    // A quote or a backtick inside a name is doubled in that flavor, the same doubling the
-    // requote must unfold.
+    // Only the name's OWN quote character doubles in that flavor: a double quote inside a
+    // backtick name is an ordinary character (`with``tick` is the name with one backtick in it,
+    // as [`unquoted_name`] unfolds it), which is why the two shapes are written differently here.
     let def = format!(
-        "SELECT id, `Case`, `Weird Name`, `has``quote`, `with``tick`, `select`, `Ünïcodé` FROM {tbl}"
+        "SELECT id, `Case`, `Weird Name`, `has\"quote`, `with``tick`, `select`, `Ünïcodé` FROM {tbl}"
     );
     let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &want_cols)
         .await
@@ -653,7 +672,7 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
         .await
         .expect("the export session");
     let exported = session.export().await.expect("the export");
-    let (names, rows) = run_build_read(&db.dsn, &layout, &plan, &exported)
+    let (names, rows) = run_build_read(&db, &layout, &plan, &exported)
         .await
         .expect("the shapes read");
     drop(session);
@@ -759,7 +778,7 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
         .await
         .expect("the export session");
     let exported = session.export().await.expect("the export");
-    let (names, rows) = run_build_read(&db.dsn, &layout, &plan, &exported)
+    let (names, rows) = run_build_read(&db, &layout, &plan, &exported)
         .await
         .expect("the expression read");
     drop(session);
@@ -838,7 +857,7 @@ async fn pgsrc_build_nullable_columns_arrive_as_nulls() {
         .await
         .expect("the export session");
     let exported = session.export().await.expect("the export");
-    let (col_names, rows) = run_build_read(&db.dsn, &layout, &plan, &exported)
+    let (col_names, rows) = run_build_read(&db, &layout, &plan, &exported)
         .await
         .expect("the nullable read");
     drop(session);
@@ -903,7 +922,7 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
         .await
         .expect("the export session");
     let exported = session.export().await.expect("the export");
-    let reader = pg::connect(&db.dsn).await.unwrap();
+    let reader = db.client().await.unwrap();
     let mut read = BuildRead::start(&reader, &layout, &plan, &exported)
         .await
         .expect("the GUC read opens");
