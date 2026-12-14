@@ -324,17 +324,24 @@ fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
 /// integration-pg job, step `view_stats (postgres target)`.
 #[test]
 fn view_stats_balance_follows_a_postgres_target() {
-    scenario("vstats_pg", |ctx| async move {
-        let Some(server) = pg_target_or_note(&ctx, "vstats_pg (postgres target)") else {
-            return Ok(());
-        };
-        let pgdb = pg::new_pg_db(&server, "vstats_pg").await?;
-        pg::leg_ran(&ctx.test, "vstats_pg (postgres target)", &server);
-        let r = vstats_pg_leg(&ctx, &pgdb).await;
-        // Cleanup whatever the assertions said.
-        let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
-        r
-    });
+    // The scenario tag is the test's own name (the sibling tests above keep short tags): the tag is
+    // the name of the harness's SKIP line, of LAZYVIEW_TEST_STRICT and of the first field of the
+    // `PG-LEG` line below, and the `view_stats (postgres target)` step of integration-pg pins all
+    // three under this exact name — one name for the test, as in tests/indexes.rs.
+    scenario(
+        "view_stats_balance_follows_a_postgres_target",
+        |ctx| async move {
+            let Some(server) = pg_target_or_note(&ctx, "vstats_pg (postgres target)") else {
+                return Ok(());
+            };
+            let pgdb = pg::new_pg_db(&server, "vstats_pg").await?;
+            pg::leg_ran(&ctx.test, "vstats_pg (postgres target)", &server);
+            let r = vstats_pg_leg(&ctx, &pgdb).await;
+            // Cleanup whatever the assertions said.
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            r
+        },
+    );
 }
 
 /// The one run of the PostgreSQL balance leg (the burst of

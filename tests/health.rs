@@ -945,7 +945,11 @@ async fn lag_rows_match(c: &mut mysql_async::Conn, view: &str) -> Result<()> {
 #[test]
 fn lag_grows_while_the_reader_is_held() {
     init_env();
-    scenario("lag_reader_held", |ctx| async move {
+    // The scenario tag is the test's own name, as in tests/indexes.rs (whose case ids are what CI
+    // runs them by): the tag is the name of the harness's SKIP line, of LAZYVIEW_TEST_STRICT and
+    // of the first field of the `PG-LEG` line below, and the `health (postgres target)` step of
+    // integration-pg pins all three under this exact name.
+    scenario("lag_grows_while_the_reader_is_held", |ctx| async move {
         lag_reader_held(&ctx, None).await?;
         // The same scenario over a PostgreSQL target (pg-parity inventory row 8, O2/P5): the held
         // reader, the gauge above zero and growing, and the queued changes landing in full — now
@@ -1096,7 +1100,8 @@ async fn lag_reader_held(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
 #[test]
 fn lag_reports_the_gap_after_a_restart() {
     init_env();
-    scenario("lag_gap_restart", |ctx| async move {
+    // The scenario tag is the test's own name, for the reason at `lag_grows_while_the_reader_is_held`.
+    scenario("lag_reports_the_gap_after_a_restart", |ctx| async move {
         lag_gap_restart(&ctx, None).await?;
         // The same scenario over a PostgreSQL target (pg-parity inventory row 8, O2/P5): the gap
         // sits between the reader's position and the VIEW, and the view's rows live on PostgreSQL
@@ -1503,23 +1508,27 @@ fn alert_rule_file_matches_its_overrides() {
 #[test]
 fn alert_rules_behind_source_and_paused_reader() {
     init_env();
-    scenario("alert_behind_source", |ctx| async move {
-        alert_behind_source(&ctx, None).await?;
-        // The same scenario over a PostgreSQL target (pg-parity inventory row 8, O2/P5): the
-        // shipped `LazyviewViewBehindSource` rule reads the per-view lag series, and that series
-        // must cross the shipped threshold — with its guard intact and no view rebuilt — also
-        // when the view's table lives on PostgreSQL. An alert that fires only while the fan is
-        // MySQL is a blind spot of the same family the gauge would be. CI runs this leg for real
-        // in the integration-pg job, step `health (postgres target)`.
-        if let Some(server) = pg_target_or_note(&ctx, "alert_behind_source (postgres target)") {
-            let pgdb = pg::new_pg_db(&server, "alert_behind_pg").await?;
-            pg::leg_ran(&ctx.test, "alert_behind_source (postgres target)", &server);
-            let r = alert_behind_source(&ctx, Some(&pgdb)).await;
-            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
-            r?;
-        }
-        Ok(())
-    });
+    // The scenario tag is the test's own name, for the reason at `lag_grows_while_the_reader_is_held`.
+    scenario(
+        "alert_rules_behind_source_and_paused_reader",
+        |ctx| async move {
+            alert_behind_source(&ctx, None).await?;
+            // The same scenario over a PostgreSQL target (pg-parity inventory row 8, O2/P5): the
+            // shipped `LazyviewViewBehindSource` rule reads the per-view lag series, and that series
+            // must cross the shipped threshold — with its guard intact and no view rebuilt — also
+            // when the view's table lives on PostgreSQL. An alert that fires only while the fan is
+            // MySQL is a blind spot of the same family the gauge would be. CI runs this leg for real
+            // in the integration-pg job, step `health (postgres target)`.
+            if let Some(server) = pg_target_or_note(&ctx, "alert_behind_source (postgres target)") {
+                let pgdb = pg::new_pg_db(&server, "alert_behind_pg").await?;
+                pg::leg_ran(&ctx.test, "alert_behind_source (postgres target)", &server);
+                let r = alert_behind_source(&ctx, Some(&pgdb)).await;
+                let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+                r?;
+            }
+            Ok(())
+        },
+    );
 }
 
 /// One run of the behind-source/paused-reader alert scenario; see [`lag_reader_held`] for what
