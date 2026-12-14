@@ -2471,9 +2471,9 @@ jobs:
         #  prose: a run: block that contains ${{ }} is parsed as ONE GitHub expression and has a
         #  length cap, and this file's shard-d script had reached it -- the pgsrc_items legs of
         #  tests/pgsrc_items.rs needed the room their table entries take. Comments only moved.)
-        # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
-        # Both are tests of this shard whose own source skips a leg the server cannot serve, so
-        # they print SKIP and the guard below would refuse the cell:
+        # ---- shard D's by-design SKIPs that the SERVER decides (C3 + D1) ----
+        # All three are tests of this shard whose own source skips a leg the server cannot serve,
+        # so they print SKIP and the guard below would refuse the cell:
         #   ddl_generated_and_invisible_columns_mid_table (C3, lv-super ack msg_5131fdd5110c)
         #     the STORED part needs generated columns in the row image; MariaDB >= 11.4 leaves them
         #     out of WRITE_ROWS -> issue #7. Its gate: tests/ddl.rs:157-163 images_carry_stored()
@@ -2481,8 +2481,13 @@ jobs:
         #   lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid (D1)
         #     the scenario grows a GTID set and asks the server to resume by it; a server that
         #     assigns no GTIDs answers the injector's SET @@SESSION.GTID_NEXT with ERROR 1781, so
-        #     the leg cannot run (tests/lifecycle.rs:1982-1991, `if !maria { gtid_mode != ON ->
+        #     the leg cannot run (tests/lifecycle.rs:2428-2438, `if !maria { gtid_mode != ON ->
         #     skip }`; CI pins mysql80 and percona84 without --gtid-mode=ON).
+        #   lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row (D1, #743)
+        #     the scenario grows the server's GTID set while a small save is held and checks the
+        #     row is not priced out of owing it; with no GTIDs there is no set to grow and none to
+        #     owe. The SAME predicate (tests/lifecycle.rs:2824-2834), so the same probe, filter and
+        #     proof as the test above.
         # How each is filtered follows the owner rule lv-super quoted in its defect-4 ruling (max
         # coverage: no filter may take a test away from a flavor that can pass it):
         #   ddl: the binary is taken OUT of the group-wide invocation and run ONCE PER FLAVOR below
@@ -2495,11 +2500,12 @@ jobs:
         #     the filter cannot outlive the test and cannot widen by accident.
         #   lifecycle: no per-flavor loop, because the filtered set is already exact -- the only
         #     group where a flavor can be gtid_mode=OFF is the mysql group, and there the OFF
-        #     flavors (mysql80, percona84) are exactly the ones that cannot pass the leg, while the
-        #     group's other four and every MariaDB flavor take the test (its own source exempts
-        #     MariaDB, tests/lifecycle.rs:1982 `if !maria`). A group-wide --skip therefore removes
-        #     it only where it cannot pass; the proof loop after the gate (lv_shard_d_proof) still
-        #     re-runs it --exact against each flavor that can pass, so the read is in this cell.
+        #     flavors (mysql80, percona84) are exactly the ones that cannot pass either D1 test,
+        #     while the group's other four and every MariaDB flavor take both (their own source
+        #     exempts MariaDB, tests/lifecycle.rs:2428 and :2824 `if !maria`). One group-wide
+        #     filter with a --skip per test therefore removes them only where they cannot pass;
+        #     the proof loop after the gate (lv_shard_d_proof, one call per test) still re-runs
+        #     each --exact against every flavor that can pass, so the read is in this cell.
         # Both lists are decided from the server itself -- VERSION() and @@GLOBAL.gtid_mode, the two
         # predicates the tests themselves use -- so a flavor that starts or stops behaving that way
         # moves between the lists by itself, and filter and proof live in one place, so neither goes
