@@ -5039,15 +5039,6 @@ const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 /// not need to prove twice. 200 rows are 200 unit keys = 3200 B at the engine's own estimate.
 const LAG_BULK_ROWS: usize = 200;
 
-/// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
-/// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
-/// (view, target, where) and printed with the total against the gauge. Read back from the log and not
-/// from the maps on purpose: the question a red asks is "who holds these bytes according to the
-/// engine", and run 3 of issue #335 is the case this pins — the gauge said 10 432 B, the named holders
-/// said 8 288 B, and the 2 144 B between them were the group a detached catch-up holds OUTSIDE the
-/// map, which the old per-entry line never printed. A residual in this string is the tick's cadence
-/// (the gauge moved since the last line), which is why the engine's own measure is pinned by the unit
-/// test `every_held_byte_is_attributed_to_its_view_and_target`, where the two are one computation.
 /// The rows of the engine's own attribution, read from the LAST tick's block only: one tick prints
 /// its holders as consecutive lines, and the union of every tick since the process started would
 /// count the same target twice once its group moved from the map to a claim (`at Map` and `at Claim`
@@ -5087,6 +5078,16 @@ fn lag_tick_rows(log: &str) -> Vec<((String, String, String), usize)> {
     rows
 }
 
+/// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
+/// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), as [`lag_tick_rows`] reads
+/// them, printed with the total against the gauge. Read back from the log and not from the maps on
+/// purpose: the question a red asks is "who holds these bytes according to the engine", and run 3 of
+/// issue #335 is the case this pins — the gauge said 10 432 B, the named holders said 8 288 B, and the
+/// 2 144 B between them were the group a detached catch-up holds OUTSIDE the map, which the old
+/// per-entry line never printed. A `RESIDUAL` in this string is the tick's cadence (the two are read
+/// one after the other, so the gauge moved since the last line), which is why the engine's own measure
+/// is pinned by the unit test `every_held_byte_is_attributed_to_its_view_and_target`, where the two
+/// are one computation.
 fn lag_holders(eng: &Engine) -> String {
     let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
     let rows = lag_tick_rows(&log);
