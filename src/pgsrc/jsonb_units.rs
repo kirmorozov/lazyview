@@ -396,7 +396,10 @@ async fn a_jsonb_function_result_compares_by_value() {
         .await;
         let built_by_value = filter(
             &db,
-            "SELECT 1 AS one WHERE (jsonb_build_object('k', 1, 'm', 2)) = $1",
+            // `1::text`, not `1`: `filter` reads every column as text with `try_get`, which is the
+            // shape `Db::rows` gives and what the target's own read does (`<col>::text`), and a bare
+            // `1` is int4 — a column the leg would fail to deserialize rather than fail to compare.
+            "SELECT 1::text AS one WHERE (jsonb_build_object('k', 1, 'm', 2)) = $1",
             &[bind("{ \"m\" : 2 , \"k\" : 1 }")],
         )
         .await;
