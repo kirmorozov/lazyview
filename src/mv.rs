@@ -21,6 +21,7 @@ use crate::target::Kind;
 // rule for the files in flight), `crate::dialect::mysql` is the owner.
 pub use crate::dialect::mysql::json_canonical;
 
+mod collate;
 mod order;
 
 /// Maximum placeholders per statement (server limit is 65535). `Kind::Postgres` has a hard
@@ -595,6 +596,44 @@ pub(crate) fn batches<T>(
     out
 }
 
+/// The statement a lock conflict ended (ERROR 1213, a deadlock; 1205, a lock wait timeout),
+/// attached to that error only, so the retry's WARN can say which of a chunk's statements it was
+/// (#331; `supervisor::note_overload`). Nothing on the success path. The text carries no row
+/// values (they are bound); the literals a unit filter inlines are key values. It is cut to
+/// [`LockConflict::SHOWN`] characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockConflict(pub(crate) String);
+
+impl LockConflict {
+    /// The characters of a statement the note keeps.
+    const SHOWN: usize = 300;
+
+    /// `e` with the statement `sql` attached when `e` is a lock conflict; any other `e` as it is.
+    pub(crate) fn attach(sql: &str, e: anyhow::Error) -> anyhow::Error {
+        if !crate::source::server_errors(&e).any(|se| matches!(se.code, 1205 | 1213)) {
+            return e;
+        }
+        let text = match sql.char_indices().nth(Self::SHOWN) {
+            Some((cut, _)) => format!("{}… ({} bytes)", &sql[..cut], sql.len()),
+            None => sql.to_string(),
+        };
+        e.context(LockConflict(text))
+    }
+}
+
+impl std::fmt::Display for LockConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "lock conflict in the statement `{}`", self.0)
+    }
+}
+
+/// One write statement of a chunk; a lock conflict it ends with names it ([`LockConflict`]).
+async fn exec_write<C: Queryable>(conn: &mut C, sql: String, params: Vec<Value>) -> Result<()> {
+    conn.exec_drop(sql.as_str(), params)
+        .await
+        .map_err(|e| LockConflict::attach(&sql, e.into()))
+}
+
 /// Multi-row parameterized INSERTs (upserts with `upsert`, see [`Layout::row_key`]), at most
 /// `w.batch_rows` rows and about `w.batch_bytes` bytes each.
 pub async fn insert_rows<C: Queryable>(
@@ -647,7 +686,7 @@ async fn insert_batch<C: Queryable>(
         upsert.then(|| layout.row_key_for(w.kind)).flatten(),
     );
     let params: Vec<Value> = chunk.iter().flatten().cloned().collect();
-    conn.exec_drop(sql, params).await?;
+    exec_write(conn, sql, params).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
     if upsert {
@@ -744,7 +783,8 @@ async fn delete_keys<C: Queryable>(
     for piece in batches(keys, per, w.batch_bytes, key_bytes) {
         let chunk = keys_chunk(piece);
         let (f, p) = crate::target::unit_filter(kind, &chunk, &cols, &kinds);
-        conn.exec_drop(
+        exec_write(
+            conn,
             format!("DELETE FROM {}.{} WHERE {f}", q(schema), q(table)),
             p,
         )
@@ -848,7 +888,8 @@ async fn delete_vanished_keys<C: Queryable>(
             exact.push(format!("({e})"));
             p.extend(ep);
         }
-        conn.exec_drop(
+        exec_write(
+            conn,
             format!(
                 "DELETE FROM {}.{} WHERE ({f}) AND ({})",
                 q(schema),
@@ -895,7 +936,8 @@ async fn delete_rows_exact<C: Queryable>(
             .limit
             .map(|c| format!(" LIMIT {c}"))
             .unwrap_or_default();
-        conn.exec_drop(
+        exec_write(
+            conn,
             format!(
                 "DELETE FROM {}.{} WHERE ({assist}) AND ({}){limit}",
                 q(schema),
@@ -2167,27 +2209,29 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
         }
     }
     // One order for every writer: two chunks that touch the same keys take their row locks in
-    // the same order, so their statements queue instead of deadlocking (#331).
+    // the same order, so their statements queue instead of deadlocking (#331). It is the order of
+    // the target's index ([`collate`]): an upsert locks its rows in the order of its VALUES, a
+    // delete or an update by key in the order its index scan meets them, and the two must agree.
     // Unit (or row key) first, then the whole row: a total order, so the same on every writer even
     // when the view's row key is none for its most restrictive target (a keyless diff still goes
     // out in one order; a target that upserts uses the same identity columns, see `row_key_for`).
     let order = row_key.unwrap_or(&layout.unit_pos[..]);
+    let cols = &layout.cols[..];
     if planned {
         order::plan(layout, ops, &mut d, order);
     } else {
-        ins.sort_by(|a, b| row_order(order, a, b));
+        ins.sort_by(|a, b| row_order(cols, order, a, b));
         d.inserts = ins.iter().map(|r| r.1.clone()).collect();
-        d.delete_keys.sort_unstable();
-        d.delete_vanished.sort_unstable();
+        d.delete_keys
+            .sort_unstable_by(|a, b| collate::cmp_keys(cols, order, a, b));
+        d.delete_vanished
+            .sort_unstable_by(|a, b| collate::cmp_keys(cols, order, a, b));
     }
     // The same unit-first order for the surplus deletes, so [`row_deletes`] sees one unit per
     // run and its statements take their locks in that order.
     d.delete_rows.sort_unstable_by(|a, b| {
-        order
-            .iter()
-            .map(|&p| a.row[p].cmp(&b.row[p]))
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| a.row.cmp(&b.row))
+        collate::cmp_rows(cols, order, &a.row, &b.row)
+            .then_with(|| a.row.cmp(&b.row))
             .then(a.copies.cmp(&b.copies))
     });
     d.changed.sort_unstable();
@@ -2195,13 +2239,9 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
 }
 
 /// The order of the rows of one statement (see [`diff`]): by `order`'s positions (the row key, or
-/// the unit), then the whole row.
-fn row_order(order: &[usize], a: &Row2, b: &Row2) -> std::cmp::Ordering {
-    order
-        .iter()
-        .map(|&p| a.0[p].cmp(&b.0[p]))
-        .find(|o| o.is_ne())
-        .unwrap_or_else(|| a.0.cmp(&b.0))
+/// the unit) as the target's index orders them ([`collate`]), then the whole row.
+fn row_order(cols: &[MvCol], order: &[usize], a: &Row2, b: &Row2) -> std::cmp::Ordering {
+    collate::cmp_rows(cols, order, &a.0, &b.0).then_with(|| a.0.cmp(&b.0))
 }
 
 /// Rows grouped by their row key (`key`: its positions).
@@ -2517,7 +2557,8 @@ async fn move_rows_exact(
         let mut params: Vec<Value> = m.row.clone();
         params.extend(fp);
         params.extend(ep);
-        tx.exec_drop(
+        exec_write(
+            tx,
             format!(
                 "UPDATE {}.{} SET {set} WHERE ({assist}) AND ({e}) LIMIT 1",
                 q(schema),
@@ -2627,18 +2668,18 @@ async fn move_rows(
         let mut params: Vec<Value> = m.row.clone();
         params.extend(fp);
         params.extend(ep);
-        let r = tx
-            .exec_drop(
-                format!(
-                    "UPDATE {}.{} SET {set} WHERE ({f}) AND ({e})",
-                    q(schema),
-                    q(table)
-                ),
-                params,
-            )
-            .await;
+        let r = exec_write(
+            tx,
+            format!(
+                "UPDATE {}.{} SET {set} WHERE ({f}) AND ({e})",
+                q(schema),
+                q(table)
+            ),
+            params,
+        )
+        .await;
         Metrics::add(&metrics.mv_queries, 1);
-        match r.map_err(anyhow::Error::from) {
+        match r {
             Ok(()) => Metrics::add(&metrics.mv_rows_inserted, 1),
             Err(e) if crate::target::mysql::row_key_collision(layout, &e) => {
                 insert_rows(
@@ -4588,6 +4629,114 @@ mod tests {
             d.inserts.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
             vec![Value::Int(1), Value::Int(2)]
         );
+    }
+
+    /// #331: a chunk's rows and keys go out in the order of the target's index, not in `Datum`'s
+    /// byte order — under `utf8mb4_0900_ai_ci` 'a' comes before 'B', and an upsert that wrote them
+    /// the other way round crossed a delete of the same keys, whose index scan meets 'a' first.
+    /// Keyed (upserts, vanished keys) and keyless (inserts, surplus deletes by unit) alike.
+    #[test]
+    fn writes_go_out_in_the_index_order() {
+        let mut k = col("k", "varchar", "varchar(10)", Some("utf8mb4"));
+        k.collation = Some("utf8mb4_0900_ai_ci".into());
+        let row = |k: &str, v: i64| vec![Value::Bytes(k.as_bytes().to_vec()), Value::Int(v)];
+        let key = |k: &str| -> Key { Box::new([Datum::Bytes(k.as_bytes().to_vec())]) };
+        let keyed = {
+            let mut l = layout(
+                vec![k.clone(), col("v", "int", "int", None)],
+                2,
+                vec![0],
+                true,
+            );
+            l.identity = vec![0];
+            l
+        };
+        assert!(keyed.row_key().is_some());
+        let old = vec![row("z", 1), row("B", 1), row("a", 1)];
+        let d = diff(
+            &keyed,
+            old.clone(),
+            &prepare(&keyed, vec![row("B", 2), row("a", 2), row("z", 1)]),
+        );
+        assert_eq!(
+            d.inserts.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+            vec![row("a", 0)[0].clone(), row("B", 0)[0].clone()],
+            "upserts in the index order"
+        );
+        let d = diff(&keyed, old.clone(), &prepare(&keyed, Vec::new()));
+        assert_eq!(d.delete_vanished, vec![key("a"), key("B"), key("z")]);
+
+        let keyless = {
+            let mut l = layout(vec![k, col("v", "int", "int", None)], 2, vec![0], false);
+            l.identity = vec![];
+            l
+        };
+        let d = diff(
+            &keyless,
+            old,
+            &prepare(&keyless, vec![row("B", 2), row("a", 2), row("z", 2)]),
+        );
+        assert_eq!(
+            d.inserts.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+            vec![
+                row("a", 0)[0].clone(),
+                row("B", 0)[0].clone(),
+                row("z", 0)[0].clone()
+            ]
+        );
+        assert_eq!(
+            d.delete_rows
+                .iter()
+                .map(|s| s.row[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                key("a")[0].clone(),
+                key("B")[0].clone(),
+                key("z")[0].clone()
+            ]
+        );
+    }
+
+    /// #331: a write that ends in a lock conflict names its statement (cut, for the WARN of the
+    /// retry), and stays the overload error the retry repeats; any other failure is left as it is.
+    #[test]
+    fn a_lock_conflict_names_its_statement() {
+        let server = |code: u16| {
+            anyhow::Error::from(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: "Deadlock found when trying to get lock".into(),
+                state: "40001".into(),
+            }))
+        };
+        let sql = format!(
+            "DELETE FROM `s`.`t` WHERE `k` IN ({})",
+            vec!["?"; 400].join(",")
+        );
+        let e = LockConflict::attach(&sql, server(1213))
+            .context("target t1")
+            .context("writing");
+        let note = e
+            .downcast_ref::<LockConflict>()
+            .expect("the statement is attached");
+        assert!(
+            note.0.starts_with("DELETE FROM `s`.`t` WHERE `k` IN (?,?"),
+            "{}",
+            note.0
+        );
+        assert!(
+            note.0.ends_with(&format!("… ({} bytes)", sql.len())) && note.0.chars().count() < 330,
+            "cut: {}",
+            note.0
+        );
+        assert!(crate::supervisor::is_overload(&e), "still retried: {e:#}");
+        assert!(format!("{e:#}").contains("ERROR 1213"), "{e:#}");
+        let short = LockConflict::attach("UPDATE `t` SET `v` = ?", server(1205));
+        assert_eq!(
+            short.downcast_ref::<LockConflict>().map(|n| n.0.as_str()),
+            Some("UPDATE `t` SET `v` = ?")
+        );
+        let other = LockConflict::attach(&sql, server(1062));
+        assert!(other.downcast_ref::<LockConflict>().is_none());
     }
 
     /// The plan of the keyless surplus deletes (#399): the values no new row carries share one
