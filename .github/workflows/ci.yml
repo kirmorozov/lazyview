@@ -3661,6 +3661,110 @@ jobs:
           grep -q '"leg": "pg"' "$LAZYVIEW_TEST_BENCH_JSON" \
             || { echo "::error::throughput (postgres target): $LAZYVIEW_TEST_BENCH_JSON holds no window of leg \"pg\": the leg measured nothing (see $bench)"; exit 1; }
           exit "$rc"
+      # pg-parity inventory row 9 (V2, 2026-12-14): the supervisor's own suite with the views on a
+      # PostgreSQL target, for real. Before row 9 nothing in tests/supervisor.rs named a PostgreSQL
+      # target, so the component that decides which units to refresh and when had never made that
+      # decision for the family whose write path is PgConn::write_tx and whose zombie fence is
+      # pg_terminate_backend (src/target/mod.rs:930 dispatches it, the arm of write_one at
+      # src/supervisor.rs:1788 reaches it) — only the *unsupervised* arm had a PG leg
+      # (tests/targets.rs' targets_pg_unsupervised_refresh). tests/supervisor.rs now runs the two
+      # cases whose subject is the write path over BOTH target families — the case_both / with_pg
+      # shape of tests/indexes.rs, one case body for both — so this step runs those two names where a
+      # PostgreSQL target sits next to the mysql84 source, the pair the three steps above use (pg17 on
+      # the full tier, pg19 on the fast one). LEGS gives the sup_ filter to BOTH jobs
+      # (scripts/ci-cells.sh: `supervisor sup_ cells pg`): the integration cells keep every sup_* name
+      # for their MySQL-family legs, exactly as before row 9, and the same filter is a leg of this job
+      # for the PostgreSQL one — which is why a cell that lost them would be caught by the LEGS
+      # self-test, and why the cells never print a SKIP for them (tests/supervisor.rs
+      # pg_target_or_note logs a note through Ctx::log, the shape of tests/indexes.rs, and the skip
+      # guard at the end of this job has nothing to read). The discipline is the throughput step's:
+      # REQUIRE_PG=1 plus STRICT=sup_ turn a lost server or a lost opt-in into a FAILED test, the two
+      # names are required BY NAME and both must pass (a step that ran one of them proves one, not the
+      # two the row promises), and the PG-LEG count pin of the indexes step above
+      # (tests/common/pg.rs leg_ran) must hold one line per case, so a case whose PostgreSQL leg
+      # quietly ran nothing cannot read green — the vacuous-green class row 1 found, in the step
+      # instead of the test. The whole-view refresh strategy is deliberately not here:
+      # src/engine/sweep.rs still answers SweepRound::Whole(NonMysqlTarget) for a target that is not
+      # MySQL-family, and this suite's chunked-cursor case asserts the chunked form, so that leg is
+      # row 6's and not a green that measured the refusal.
+      - name: supervisor (postgres target)
+        # two cases, each over both families: the seeded corpus, the build of every view on both
+        # target kinds, the writers, the lock holder on the leg's own target, the monitor that fails
+        # on a reordering, the fenced timeout, and the exact oracle compares at convergence. Above the
+        # indexes, XA and throughput legs in cost, under the job's own bound.
+        timeout-minutes: 30
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          # The full tier has the floor's oldest major, the fast tier boots only the newest GA: the
+          # leg follows the choice the three steps above make.
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg17=postgres://lv:lv@127.0.0.1:35433/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          # The target must be there: a lost service or a lost opt-in fails, it does not skip (the
+          # rule of every PostgreSQL step in this job, and the whole point of this one).
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          # And so must the measurement: a SKIP of a sup_ test here is a FAILED test, never a green
+          # step that quietly ran nothing (tests/common/mod.rs skip_scenario).
+          LAZYVIEW_TEST_STRICT: "sup_"
+          # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+        # --color never: the greps below read these files as plain text. --exact with the two names:
+        # only this suite's both-family cases run, so no other test of the binary can put a line into
+        # the files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
+        # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
+        # "test <name> ... " prefix when a test STARTS and the "ok" when it ENDS, and the harness's
+        # own lines (the PG-LEG pins, written past libtest's capture to the process stderr) merge
+        # into that one line under 2>&1, which reds a PASSING run. stdout is libtest's own stream
+        # ($log: the by-name greps and the summary line read it); stderr is the harness's stream
+        # ($sup: the PG-LEG pins read it, and a SKIP of a case lands there even without --nocapture).
+        # Both files join $LV_TEST_LOGS; only $log is a *.log, so the job's skip guard (which demands
+        # a "test result:" line in every *.log, and libtest writes that to stdout) judges the libtest
+        # stream and never the harness stream beside it.
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/supervisor-pg-target.log"
+          sup="$LV_TEST_LOGS/supervisor-pg-target.legs"
+          rc=0
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv supervisor -- \
+            --test-threads=1 --color never --exact \
+            sup_hot_units_converge_without_reordering sup_timed_out_writes_are_fenced \
+            >"$log" 2>"$sup" || rc=$?
+          cat "$log" "$sup"   # the step's console output: both streams, one after the other
+          # Required by name, the gate of the XA, indexes and throughput steps above. BOTH names: the
+          # row's acceptance is the two legs, and a step that ran one proves one. The two greps ask
+          # BOTH files so no stream can hide a line: the libtest prefix is stdout's, and a SKIP of a
+          # case is the harness's — tests/common/mod.rs skip_scenario writes "SKIP <label>: ..." to the
+          # process stderr, keyed by the scenario LABEL (the name LAZYVIEW_TEST_STRICT matches,
+          # tests/common/mod.rs strict_spec), which is why the two lists below are the labels for one
+          # gate and the libtest names for the other. REQUIRE_PG plus STRICT must have turned a lost
+          # server or a lost opt-in into a failure, so a SKIP at all means a leg did not run for real.
+          for s in sup_hot sup_fence; do
+            grep -qF "SKIP $s:" "$log" "$sup" \
+              && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
+          done
+          for t in sup_hot_units_converge_without_reordering sup_timed_out_writes_are_fenced; do
+            grep -q "^test $t \.\.\. ok\$" "$log" \
+              || { echo "::error::$t did not run and pass on the PostgreSQL target (see $log)"; exit 1; }
+          done
+          # The libtest summary beside the by-name greps: two passed and none failed, so no name
+          # slipped into the step and none was counted as ignored (the shape of the skip guard below).
+          grep -q 'test result: ok\. 2 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the two both-family cases did not all pass (no 'test result: ok. 2 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
+          # server, keyed by the case's own scenario label (tests/common/mod.rs Ctx::test). Zero means
+          # the target was never there; one means a case ran its MySQL leg alone.
+          legs=$(grep -oE 'PG-LEG [A-Za-z0-9_]+ pg: ran on [a-z0-9]+' "$sup" | sort -u) || true
+          n=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### supervisor (postgres target): ${n} PostgreSQL leg(s) executed"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "supervisor (postgres target): ${n} PostgreSQL leg(s) executed"
+          for s in sup_hot sup_fence; do
+            printf '%s\n' "$legs" | grep -qE "^PG-LEG $s pg: ran on [a-z0-9]+$" \
+              || { echo "::error::the $s case left no PG-LEG line: its PostgreSQL leg never reached a server, so the case proved its MySQL leg only (LAZYVIEW_TEST_PG_DSNS lost?) (see $sup)"; exit 1; }
+          done
+          [ "$n" -eq 2 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the two names (see $sup)"; exit 1; }
+          exit "$rc"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
