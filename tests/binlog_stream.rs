@@ -2485,8 +2485,13 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
         |name, dsn| async move {
             let mut w = connect(&dsn).await?;
             let info = server_info(&mut w).await?;
+            // Every binlog family, MariaDB included: its dump thread blocks in the same kind of
+            // write and the server ends it at the session `net_write_timeout` too, so it runs this
+            // case as written. What differs between the families is what the dump thread is caught
+            // *doing* while it blocks, and that is printed per flavor, not assumed and not skipped.
+            // PostgreSQL's reader is a walsender, which no MySQL session variable governs.
             ensure!(
-                info.flavor.is_mysql_family(),
+                info.flavor != Flavor::Postgres,
                 "no binlog dump thread on a {:?} source",
                 info.flavor
             );
@@ -2546,7 +2551,7 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
                     None,
                     Duration::ZERO,
                     None,
-                    &[died.clone()],
+                    std::slice::from_ref(&died),
                 )
                 .await
                 .context("connecting the reader that must be killed")?;
@@ -2565,7 +2570,7 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
                     None,
                     Duration::ZERO,
                     None,
-                    &[lives.clone()],
+                    std::slice::from_ref(&lives),
                 )
                 .await
                 .context("connecting the reader that must survive")?;
@@ -2577,27 +2582,35 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
 
                 // Wait for the server to end A's dump thread, and take B's state in the same read:
                 // that instant is the whole proof, so nothing may run between the two observations.
-                let mut watch = connect(&dsn).await?;
-                let watch = tokio::sync::Mutex::new(&mut watch);
-                let mut last_a: Vec<(u64, String, String)> = Vec::new();
-                let mut with_a_gone: Vec<(u64, String, String)> = Vec::new();
+                // The connection and both observations live behind one mutex: `wait_until` hands the
+                // closure's future out of the closure, so anything the future writes must sit behind
+                // a shared handle — and one lock is also what makes the two readings one moment.
+                struct Watch {
+                    w: Conn,
+                    last_a: Vec<(u64, String, String)>,
+                    with_a_gone: Vec<(u64, String, String)>,
+                }
+                let watch = tokio::sync::Mutex::new(Watch {
+                    w: connect(&dsn).await?,
+                    last_a: Vec::new(),
+                    with_a_gone: Vec::new(),
+                });
                 let after = {
                     let r = common::wait_until(
                         "the server to end A's dump thread",
                         Duration::from_secs(90),
                         || {
-                            let w = &watch;
-                            let last_a = &mut last_a;
-                            let with_a_gone = &mut with_a_gone;
+                            let watch = &watch;
                             let (user_a, user_b) = (&user_a, &user_b);
                             async move {
-                                let all = nwt_dumps(&mut **w.lock().await).await?;
+                                let mut g = watch.lock().await;
+                                let all = nwt_dumps(&mut g.w).await?;
                                 let a = nwt_mine(&all, user_a);
                                 if !a.is_empty() {
-                                    *last_a = a;
+                                    g.last_a = a;
                                     return Ok(false);
                                 }
-                                *with_a_gone = nwt_mine(&all, user_b);
+                                g.with_a_gone = nwt_mine(&all, user_b);
                                 Ok(true)
                             }
                         },
@@ -2606,6 +2619,10 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
                     let after = t0.elapsed();
                     r?;
                     after
+                };
+                let (last_a, with_a_gone) = {
+                    let g = watch.lock().await;
+                    (g.last_a.clone(), g.with_a_gone.clone())
                 };
                 println!(
                     "[{name}] {:?} v{}: global net_write_timeout {global}s, A's session {}s, B's \

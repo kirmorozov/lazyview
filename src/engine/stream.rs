@@ -4343,7 +4343,11 @@ pub(super) mod tests {
             ("4200", 5, "rounded up to the second the server counts in"),
             ("1500", 2, "the same, at the low end"),
             ("60000", 60, "an exact second stays itself"),
-            ("500", 1, "the floor of the setting is the server's smallest usable timeout"),
+            (
+                "500",
+                1,
+                "the floor of the setting is the server's smallest usable timeout",
+            ),
         ] {
             let s = binlog_session(&cfg(Some(ms)));
             assert_eq!(
