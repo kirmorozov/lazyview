@@ -4860,6 +4860,7 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
         .await?;
         let mut c = db.conn().await?;
         let maria = db.flavor.starts_with("mariadb");
+        let _mysql = !maria;
         let flavor = if maria {
             lazyview::source::Flavor::MariaDb
         } else {
@@ -4949,12 +4950,15 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             // question ruling (A) of #356 asks. Neither wait is a courtesy: a run that never
             // catches up fails this leg here, with the numbers it waited on.
             let pos = server_position(&mut c).await?;
+            let pos_txt = pos.to_string();
             eng.wait_applied(&pos, t_catchup()).await.with_context(|| {
                 format!(
                     "chaos_frag_cursor: after the fragmentation stopped ({groups} transactions, a \
                      {saved}-byte cursor) the engine never applied through the server's position \
-                     {pos} within {:?} — the slicer may only be armed at convergence (#768), and \
-                     a run that cannot catch up here could not answer the leg's question anyway",
+                     {pos_txt} within {:?} — the slicer may only be armed at convergence (#768), \
+                     and the floor this wait tracks is the one the save takes: a run parked behind \
+                     a rewrite it cannot afford, or one holding a rewrite in flight, fails here \
+                     with the numbers it waited on",
                     t_catchup()
                 )
             })?;
@@ -4970,9 +4974,10 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
                 format!("{FRAG_INJECT_UUID}:{}", groups * 2 - 1)
             };
             let (dsn, inst) = (db.dsn.clone(), instance.clone());
-            let marker_in = marker.clone();
+            let (marker_in, marker_what, marker_after) =
+                (marker.clone(), marker.clone(), marker.clone());
             wait_until(
-                &format!("the row's cursor to carry the last injected transaction ({marker})"),
+                &format!("the row's cursor to carry the last injected transaction ({marker_what})"),
                 t_catchup(),
                 move || {
                     let (dsn, inst, marker) = (dsn.clone(), inst.clone(), marker_in.clone());
@@ -4982,18 +4987,19 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             .await
             .with_context(|| {
                 format!(
-                    "chaos_frag_cursor: the engine applied through {pos} but the row never carried \
-                     the whole consumed set (no save naming the last injected transaction \
-                     {marker} arrived within {:?}): the run still owed its whole-cursor rewrite, \
-                     and arming the slicer now is the race of #768 — the rewrite would be priced \
-                     on the honest link and paid at 2 ms a byte on the sliced one",
+                    "chaos_frag_cursor: the engine applied through {pos_txt} but the row never \
+                     carried the whole consumed set (no save naming the last injected transaction \
+                     {marker_after} arrived within {:?}): the run still owed its whole-cursor \
+                     rewrite, and arming the slicer now is the race of #768 — the rewrite would be \
+                     priced on the honest link and paid at 2 ms a byte on the sliced one",
                     t_catchup()
                 )
             })?;
             ctx.log(format!(
-                "chaos_frag_cursor: at convergence before the arm — applied through {pos}, the row's \
-                 {saved}-byte cursor carries the last injected transaction ({marker}): no rewrite is \
-                 owed, so every rewrite the run now owes is priced by a probe on the sliced link"
+                "chaos_frag_cursor: at convergence before the arm — applied through {pos_txt}, \
+                 the row's {saved}-byte cursor carries the last injected transaction ({marker}): \
+                 no rewrite is owed, so every rewrite the run now owes is priced by a probe on \
+                 the sliced link"
             ));
         } else {
             ctx.log(format!(
