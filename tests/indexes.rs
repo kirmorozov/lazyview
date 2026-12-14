@@ -7003,7 +7003,7 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         || async {
             let stuck = pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?;
             for (pid, _, _, _, _) in &stuck {
-                cl.query("SELECT pg_terminate_backend($1)", &[&*pid])
+                cl.query("SELECT pg_terminate_backend($1)", &[pid])
                     .await
                     .with_context(|| format!("pg_terminate_backend({pid})"))?;
             }
