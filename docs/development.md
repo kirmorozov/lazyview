@@ -348,10 +348,12 @@ on it), and a physical slot's `plugin`, `database` and `confirmed_flush_lsn` are
 row reader survives with `try_get`. Objects are named per run and torn down before the asserts —
 slots, publications, table, database, and the one `ALTER SYSTEM` setting is RESET. Needs
 `LAZYVIEW_TEST_PG_DSNS`; CI runs the test by name per major `pg17`–`pg19` in `integration-pgsrc`'s
-step "failover readiness verdict (pg17 + pg18 + pg19, blocking)" — the only job that runs it,
+leg "failover readiness verdict (pg17 + pg18 + pg19, blocking)"
+(`scripts/pgsrc-legs.d/17-failover-readiness.sh`) — the only job that runs it,
 since a group cell has no PostgreSQL source to read: `scripts/ci-cells.sh`'s `pgsrc` leg and its
 rule 7 pin on `tests/pgsrc_ha.rs` route that; the seven server-free rule tests of
-`src/pgsrc/ha.rs` are named in the job's `postgres source code` step), `pgsrc_replication` (the
+`src/pgsrc/ha.rs` are named in the job's `postgres source code` leg
+(`scripts/pgsrc-legs.d/01-postgres-source-code.sh`)), `pgsrc_replication` (the
 PostgreSQL-as-source logical-replication smoke), `pgsrc_slot` (the S2c slot lifecycle on an
 ordinary session: the slot of one `LAZYVIEW_INSTANCE_ID` — `slot_name` — is created by
 `pg_create_logical_replication_slot` with `failover => true`, read back from `pg_replication_slots`
@@ -360,7 +362,8 @@ slot the walsender command `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput (SNAPSH
 FAILOVER true)` makes, and checks the text lazyview prints for an operator's slot that lacks the
 flag — `ALTER_REPLICATION_SLOT <slot> (FAILOVER true)`, run on a replication connection, never a
 write to `pg_replication_slots`, which is a view. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs both tests
-by name in `integration-pgsrc`'s step "slot lifecycle (pg17 + pg18 + pg19, blocking)" — the only
+by name in `integration-pgsrc`'s leg "slot lifecycle (pg17 + pg18 + pg19, blocking)"
+(`scripts/pgsrc-legs.d/09-slot-lifecycle.sh`) — the only
 job that runs them, since a group cell has no PostgreSQL source to create a slot on:
 `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin on `tests/pgsrc_slot.rs` and
 `src/pgsrc/slot.rs` route that), `pgsrc_source_select` (the S3b build read of a PostgreSQL source
@@ -384,8 +387,9 @@ outright (the backtick quoting of its hidden unit column), which is why the read
 and not a text that quietly falls back. The session carries the GUCs of
 `target::postgres::session_setup` (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
 `extra_float_digits=1`) and asserts them back, because those are the text forms the read's values
-are. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs all seven by name in `integration-pgsrc`'s step
-"build read of a PostgreSQL source (pg17 + pg18 + pg19, blocking)" — the only job that runs them,
+are. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs all seven by name in `integration-pgsrc`'s leg
+"build read of a PostgreSQL source (pg17 + pg18 + pg19, blocking)"
+(`scripts/pgsrc-legs.d/16-build-read.sh`) — the only job that runs them,
 since a group cell has no PostgreSQL source to run a plan read against: `scripts/ci-cells.sh`'s
 `pgsrc` leg and its rule 7 pin on `tests/pgsrc_source_select.rs` route that), `pgsrc_transport`
 (the S2a walsender transport: one real walsender
@@ -393,8 +397,9 @@ session — startup with `replication=database`, `CREATE_REPLICATION_SLOT ...
 LOGICAL pgoutput`, `START_REPLICATION SLOT ... LOGICAL` — carrying one committed INSERT out of the
 slot, which the test then acks, with the assertion made on the server: the slot's
 `confirmed_flush_lsn` in `pg_replication_slots` must BE the acked position; needs
-`LAZYVIEW_TEST_PG_DSNS`, and CI runs it per major `pg17`–`pg19` in `integration-pgsrc`'s step
-"transport stream + ack" — the only job that runs it, since a group cell has no PostgreSQL source
+`LAZYVIEW_TEST_PG_DSNS`, and CI runs it per major `pg17`–`pg19` in `integration-pgsrc`'s leg
+"transport stream + ack" (`scripts/pgsrc-legs.d/05-transport-ack.sh`) — the only job that runs
+it, since a group cell has no PostgreSQL source
 to read from: `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin that route), `regressions`,
 `rename_invariance`, `soak`,
 `soak_widen` (the soak's `SourceDdl` event in isolation), `source_units` and `target_units` (the
@@ -1166,7 +1171,9 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   boundaries + heartbeat, and a TLS leg against `pg17-tls`), the `pgsrc_slot` slot lifecycle, the
   `pgsrc_ha` failover-readiness verdict, the `pgsrc_items` item streams, the `pgsrc_preflight`
   connect probes, the `pgsrc_cursor` cursor
-  grammar and the `pgsrc_source_select` build read in steps of their own, each per-major leg run
+  grammar and the `pgsrc_source_select` build read as leg files — one per row of its matrix, in
+  `scripts/pgsrc-legs.d/` — so the job has ONE test step, `run: scripts/ci-pgsrc-legs.sh`, the
+  generic runner (the bullet below); each per-major leg run
   on all three pins with the test's own name grepped out of its log so a skip cannot be green.
   The target floor has a step of its own in `integration-pg` — "target floor (a pre-17 PostgreSQL
   target is refused at connect)", a `lib` leg
@@ -1181,6 +1188,50 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   turns a missing TLS pair into a panic, `LAZYVIEW_TEST_STRICT=harness_` turns the suite's skip
   paths into failures — and names every case and greps its own log for each one, so a green step
   there has run all six.
+* **The PostgreSQL-as-source job's legs are files, not workflow steps** (#725): `integration-pgsrc`
+  has ONE test step, `run: scripts/ci-pgsrc-legs.sh`, and every row of its matrix is a file of
+  `scripts/pgsrc-legs.d/` (`01-`…, file order = run order, the runner's glob). A leg file is fields
+  plus one command line, no shell logic: its header carries
+  `# ci-run-block: integration-pgsrc <step name>` within its first 8 lines (the `# ci-run-block:`
+  convention described above, one level deeper), then `PGSRC_LEG=<id>` — the row's name, its log
+  stem and the label in the runner's output, unique in the directory — `PGSRC_MAJORS=( pg17 pg18
+  pg19 )` for one run per major, or `PGSRC_SERVER=<flavor>` for one run with that flavor's DSN
+  (neither: the row boots no server, the offline lib rows), `PGSRC_STRICT` (the leg's
+  `LAZYVIEW_TEST_STRICT`),
+  `PGSRC_SKIP_REFUSE=1` (a printed `SKIP <t>:` fails the leg), `PGSRC_UNITS`,
+  `PGSRC_LEGS=( "bin filter units" … )` (the map rows, when a filter is not a test name),
+  `PGSRC_PATHS`/`PGSRC_PATH_UNITS` (the map rule this row owns), the optional `pgsrc_leg_env()`
+  hook for the env a leg needs beyond the server DSN (the TLS row's DSN and CA), and the one
+  required command line
+  `PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv <bin> -- --color never --exact <test> <test> "`.
+  The runner exports `LAZYVIEW_HEALTH_ADDR=off` for every run and the flavour's
+  `LAZYVIEW_TEST_PG_DSNS` + `LAZYVIEW_TEST_REQUIRE_PG=1` for a server leg (host ports read from
+  `docker-compose.test.yml`, never from the leg), tees each run into
+  `$LV_TEST_LOGS/<leg>[-<major>].log`, and after it greps `^test <t> ... ok$` per named test: a leg
+  whose suite runs nothing is red, never empty-green (#285's shape), and a `SKIP` in a leg that
+  sets `PGSRC_SKIP_REFUSE` is red too. `PGSRC_CMD`'s literal prefix
+  `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ` is **pinned**: the runner executes that
+  line and both readers of that convention parse that same line — `scripts/ci-cells.sh`'s
+  `step_scripts()` feeds `invocations()` and `legs()` from it (the map rows: one per name in the
+  `--exact` list with the leg's units, or the exact `PGSRC_LEGS` rows when the leg states them) and
+  `scripts/named-flakes-check.sh`'s `nf_step_scripts()` asserts every named test, module filter and
+  strict switch it mentions still exists — so a leg cannot run without being mapped and gated.
+  `scripts/ci-pgsrc-legs.sh --check` refuses a file that spells that prefix another way, names no
+  test after `--exact` (a whole-binary leg instead sets `PGSRC_WHOLE=1` and names its gates on the
+  `PGSRC_LEGS` rows), repeats a `PGSRC_LEG`, asks for a server the compose file does not publish,
+  or claims a map row its own tests do not prove; `--list`, `--print`, `--check`, `--legs` and
+  `--self-test` inspect without a server. So **adding a leg is a new file, not a `ci.yml` edit**:
+  write `scripts/pgsrc-legs.d/NN-<row>.sh` with those header lines and fields and add its
+  `PGSRC_LEG` name to `scripts/ci-pgsrc-legs.sh`'s `PGSRC_LEGS_PINNED` and to the same list kept as
+  data inside `scripts/ci-cells.sh --self-test` — the CI step and lint each refuse a directory that
+  has lost a pinned leg (every reader of the directory reads what is there, so an unpinned file
+  could vanish quietly, taking its map row and its by-name gate with it), rule 3a of that self-test
+  reddens lint per file when a marker is dropped or the two lists drift from each other or from the
+  directory, and the self-test itself runs `ci-pgsrc-legs.sh --check` and goes red with it. The
+  runner itself carries no marker: it is not a step body, and reading its header's field examples
+  as commands would invent invocations. The job's skip guard, log upload and `servers-up` gate are
+  unchanged and shared by every leg: the guard globs `$LV_TEST_LOGS/*.log`, so a leg that writes no
+  log has nothing judged.
 * The high-availability lanes prove the resume-by-GTID path on real topologies — the compose
   services behind the `cluster` profile, which `scripts/test-servers.sh` and a plain
   `docker compose up` never start: `failover-async` (an async pair per flavor — `mysql84` and
