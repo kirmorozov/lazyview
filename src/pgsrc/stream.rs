@@ -873,10 +873,28 @@ fn position_at(at: u64) -> crate::source::Position {
     }
 }
 
-/// Whether `e` is the server saying it already has this slot — reuse rather than failure. Matched on
-/// the server's own words, which `Slot::create`'s context keeps whole.
+/// Whether `e` is the server saying it already has this slot — reuse rather than failure.
+///
+/// The **SQLSTATE first, and the whole chain**, because the plain version of this match could not
+/// fire: [`Slot::create`] wraps the server's answer in two sentences of its own, and `Display` on
+/// an `anyhow::Error` — what `to_string()` prints — is the OUTERMOST sentence alone ("creating the
+/// replication slot \`x\`"). So matching the message of the top error matched a sentence of ours
+/// and never the server's answer, and the branch this function guards — "the slot is the one we
+/// want, read its position back" — was unreachable: every connect that met an existing slot died
+/// with `already exists` instead of streaming from it. The first build's restart is exactly that
+/// connect (the exported slot is by definition already there), which is where the live leg of
+/// `tests/pgsrc_build.rs` met it.
+///
+/// 42710 `duplicate_object` is what `CreateInitReplicationSlot` answers for a name this instance
+/// holds, and it is the server's own category rather than its wording. The words stay as the
+/// fallback for a cause the driver did not hand back as a database error.
 fn is_already_there(e: &anyhow::Error) -> bool {
-    e.to_string().contains("already exists")
+    e.chain().any(|c| {
+        c.downcast_ref::<tokio_postgres::Error>()
+            .and_then(|e| e.as_db_error())
+            .is_some_and(|db| *db.code() == tokio_postgres::error::SqlState::DUPLICATE_OBJECT)
+            || c.to_string().contains("already exists")
+    })
 }
 
 #[cfg(test)]

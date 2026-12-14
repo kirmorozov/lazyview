@@ -407,6 +407,14 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
     // …and delivered by the stream that starts at the slot. `PgReader::connect` finds the
     // existing slot (the instance's own name) and starts from its restored position — the
     // position `resume_from` says this build streams from.
+    //
+    // This line is also the live proof of the reuse path, and it is what found that the path could
+    // not run: the exported slot is already there by definition, so `connect` met
+    // `replication slot "…" already exists` and treated it as a failure — the match asked the
+    // TOP sentence of the error for the server's words, and that sentence is `Slot::create`'s own
+    // (`creating the replication slot …`). The reuse decision now reads the SQLSTATE (42710
+    // duplicate_object) from the whole chain, and `is_already_there`'s lib test in
+    // `src/pgsrc/stream.rs` pins the shape this leg meets.
     let mut reader = PgReader::connect(&StreamConfig {
         dsn: &db.dsn,
         instance_id: &instance,
