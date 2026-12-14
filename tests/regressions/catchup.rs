@@ -1411,8 +1411,12 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
         exec_all(&mut c, DDL).await?;
         ensure_lazyview_table(&mut c).await?;
         let specs = vec![
-            ViewSpec::new("r_hold", Kind::Incremental, "SELECT id, name FROM customers")
-                .with_targets("source,theld"),
+            ViewSpec::new(
+                "r_hold",
+                Kind::Incremental,
+                "SELECT id, name FROM customers",
+            )
+            .with_targets("source,theld"),
             // The healthy witness: its rows end the measurement window.
             ViewSpec::new(
                 "r_good",

@@ -1521,7 +1521,11 @@ struct Engine {
     /// attributed holder lines). A block is reprinted when what it names measurably changes (a holder
     /// appeared, vanished, or its bytes moved) or after a second, so `behind_for` keeps aging on screen.
     lag_holders_logged: (usize, usize, Instant),
-    lag_retries: HashMap<(usize, String), (tokio::task::JoinHandle<()>, u64, usize)>,
+    /// Indexed by slot — one map per entry of [`Self::slots`], grown on the first claim of a
+    /// slot — so a read on the scheduler path ([`Self::lag_schedules`]) takes `&str` and
+    /// allocates nothing: the `(slot, String)` key it replaces had to hash an owned copy of the
+    /// target name, and this map is walked per item boundary, not per flush round.
+    lag_retries: Vec<HashMap<String, (tokio::task::JoinHandle<()>, u64, usize)>>,
     /// The next claim id for [`Self::lag_retries`]: every claim of a (view, target) is unique,
     /// which is what lets a fold tell its own retry from a newer one (#391).
     lag_claim_seq: u64,

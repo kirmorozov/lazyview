@@ -583,6 +583,12 @@ impl Engine {
                 // passed pinned the deadline in the past for as long as the target was behind:
                 // this is the ~1 kHz of empty flushes a fast-failing target costs the shared
                 // flush after its fifth failed write (#419, 63 164 per 60 s, 7 events).
+                // Cost (guard R3): per CALL, and the read loop calls this at every item boundary
+                // of the binlog stream — once for its wake and again through `flush_due` /
+                // `flush_due_within` (stream.rs) — so this work is on the per-item path, never a
+                // per-flush-round one. It is one pass over `s.down` per call: two borrowed set
+                // reads per entry (`s.targets`, then the slot's `lag` map), no allocation, over
+                // the slot's target list fixed at plan time — O(the slot's targets) per item.
                 due.extend(
                     s.down
                         .iter()
@@ -622,22 +628,26 @@ impl Engine {
             if let Some(t) = s.retry_at.filter(|_| !l.dirty.is_empty()) {
                 due.push(t);
             }
-            // The two arms below schedule exactly what `lag_service` can act on, which is the set
-            // `lag_wake` already walks: it skips a slot whose rebuild is parked (`lag_due` holds
-            // its targets for the swap) and an entry the bound reported `shed` (nothing claims
-            // it: its `retry_at` would return `now` for the rest of the run). And an entry whose
-            // retry is running — that one keeps the `retry_at` of the backoff that scheduled
-            // it, already in the past for the whole life of the task (only the fold moves it),
-            // while the task's own result message is what must wake the loop. Including it is
-            // what kept the flush loop from sleeping at ~1 400 empty rounds a second while a
-            // black-holed target's retry hung (#405, 20 512 flushes in a 14.7 s run).
-            // Cost (guard R3): one `contains_key` per lag entry per flush round, never per event.
+            // The two arms below schedule exactly what `lag_service` can act on: it skips a slot
+            // whose rebuild is parked (`lag_due` holds its targets for the swap) and, through
+            // [`Engine::lag_schedules`], an entry the bound reported `shed` (nothing claims it:
+            // its `retry_at` would return `now` for the rest of the run) and an entry whose
+            // retry is running — that one keeps the `retry_at` of the backoff that scheduled it,
+            // already in the past for the whole life of the task (only the fold moves it), while
+            // the task's own result message is what must wake the loop. Including it is what kept
+            // the flush loop from sleeping at ~1 400 empty rounds a second while a black-holed
+            // target's retry hung (#405, 20 512 flushes in a 14.7 s run).
+            // Cost (guard R3): per CALL, and the read loop calls this at every item boundary of
+            // the binlog stream (see the down arm above), so it is the per-item path. One pass
+            // over the slot's `lag` map plus one borrowed `&str` read of that slot's claim map
+            // per entry ([`Engine::lag_schedules`]), and a pass over its `behind` map: no
+            // allocation anywhere, and all three hold the slot's targets, the list fixed at plan
+            // time — O(the slot's targets) per item boundary.
             if !s.next.as_ref().is_some_and(|n| n.parked()) {
                 for (t, g) in &l.lag {
-                    if g.shed || self.lag_retries.contains_key(&(i, t.clone())) {
-                        continue;
+                    if self.lag_schedules(i, t, g) {
+                        due.push(g.retry_at);
                     }
-                    due.push(g.retry_at);
                 }
                 due.extend(l.behind.values().copied());
             }

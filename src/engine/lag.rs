@@ -14,7 +14,7 @@ use crate::lookback::Lookback;
 use crate::metrics::Metrics;
 use crate::target;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -926,7 +926,11 @@ impl Engine {
         let claims: Vec<(usize, String, usize)> = self
             .lag_retries
             .iter()
-            .map(|((i, t), (_, _, claimed))| (*i, t.clone(), *claimed))
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.iter()
+                    .map(move |(t, (_, _, claimed))| (i, t.clone(), *claimed))
+            })
             .collect();
         let folded: Vec<(usize, String, usize)> = self
             .lag_held
@@ -1815,8 +1819,12 @@ impl Engine {
         let finished: Vec<(usize, String)> = self
             .lag_retries
             .iter()
-            .filter(|(_, (h, _, _))| h.is_finished())
-            .map(|((i, t), _)| (*i, t.clone()))
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.iter()
+                    .filter(|(_, (h, _, _))| h.is_finished())
+                    .map(move |(t, _)| (i, t.clone()))
+            })
             .collect();
         while let Ok(m) = self.lag_rx.try_recv() {
             self.lag_held.push_back(m);
@@ -1839,23 +1847,23 @@ impl Engine {
             // must never release a newer claim of the same (view, target).
             if self
                 .lag_retries
-                .get(&(i, g.t.clone()))
-                .is_some_and(|(_, id, _)| *id == g.id)
+                .get(i)
+                .is_some_and(|m| m.get(g.t.as_str()).is_some_and(|(_, id, _)| *id == g.id))
             {
-                self.lag_retries.remove(&(i, g.t.clone()));
+                if let Some(m) = self.lag_retries.get_mut(i) {
+                    m.remove(g.t.as_str());
+                }
             }
             self.lag_end(g, r).await;
         }
         // A retry whose task ended without a message (it panicked): free the target so its
         // `retry_at` schedules a new attempt. A finished handle whose result is in `lag_held` is
         // not lost — that result is the proof it delivered, and its fold frees the target.
-        for k in finished {
-            if !self
-                .lag_held
-                .iter()
-                .any(|(i, g, _)| *i == k.0 && g.t == k.1)
-            {
-                self.lag_retries.remove(&k);
+        for (i, t) in finished {
+            if !self.lag_held.iter().any(|(j, g, _)| *j == i && g.t == t) {
+                if let Some(m) = self.lag_retries.get_mut(i) {
+                    m.remove(t.as_str());
+                }
             }
         }
         // Start the retries that are due — at most one per target (one still running is
@@ -1866,8 +1874,11 @@ impl Engine {
         };
         for i in 0..self.slots.len() {
             for mut g in self.lag_due(i, false) {
-                let key = (i, g.t.clone());
-                if self.lag_retries.contains_key(&key) {
+                if self
+                    .lag_retries
+                    .get(i)
+                    .is_some_and(|m| m.contains_key(g.t.as_str()))
+                {
                     continue;
                 }
                 // The whole view is owed to this target: the catch-up is the slot's streamed
@@ -1922,6 +1933,9 @@ impl Engine {
                 // is out of the slot's `lag` map until this task's result folds, and the budget of
                 // kept changes has to keep seeing it ([`Self::lag_over_budget`]).
                 let claimed = units_bytes(&g.claimed_units, &g.claimed_partial);
+                // The claim's key: `g` moves into the task below, and the map is indexed by
+                // slot, so the target name is the only owned part of the key.
+                let t = g.t.clone();
                 let h = tokio::spawn(async move {
                     let i = g.i;
                     let r = match g.p.take() {
@@ -1935,7 +1949,10 @@ impl Engine {
                     };
                     let _ = tx.send((i, g, r));
                 });
-                self.lag_retries.insert(key, (h, id, claimed));
+                if self.lag_retries.len() <= i {
+                    self.lag_retries.resize_with(i + 1, HashMap::new);
+                }
+                self.lag_retries[i].insert(t, (h, id, claimed));
             }
         }
     }
@@ -1945,12 +1962,29 @@ impl Engine {
     /// engine with no lag pays one emptiness check per slot per iteration, nothing per event.
     pub(super) fn lag_any(&self) -> bool {
         !self.lag_held.is_empty()
-            || !self.lag_retries.is_empty()
+            || self.lag_retries.iter().any(|m| !m.is_empty())
             || self.slots.iter().any(|s| {
                 s.live
                     .as_ref()
                     .is_some_and(|l| !l.lag.is_empty() || !l.behind.is_empty())
             })
+    }
+
+    /// Whether one of slot `i`'s `lag` entries schedules anything: `false` for an entry whose
+    /// target the bound reported `shed` (nothing claims it — `lag_due` passes it by — so its
+    /// long-passed `retry_at` would return `now` and spin the loop for the rest of the run), and
+    /// `false` for one whose retry is running: that entry keeps the `retry_at` of the backoff
+    /// that scheduled the task, already in the past for the task's whole life (only the fold
+    /// moves it), while the task's own result message is what must wake the loop. The two
+    /// schedulers that walk these entries — [`Engine::flush_deadline`] and [`Self::lag_wake`] —
+    /// ask this one question instead of each keeping its own copy of the rule.
+    ///
+    /// Cost (guard R3): both callers walk a slot's `lag` map, bounded by the slot's targets
+    /// (fixed at plan time), and this reads the claim map with a borrowed `&str`, so an entry
+    /// costs no allocation. `flush_deadline` runs at every item boundary, not per flush round;
+    /// `lag_wake` once per idle wake.
+    pub(super) fn lag_schedules(&self, i: usize, t: &str, g: &Lag) -> bool {
+        !g.shed && !self.lag_retries.get(i).is_some_and(|m| m.contains_key(t))
     }
 
     /// When [`Self::lag_service`] should run next, for the manager loop's idle wake: the
@@ -1962,7 +1996,7 @@ impl Engine {
     pub(super) fn lag_wake(&self) -> Instant {
         let now = Instant::now();
         let mut w = now + Duration::from_secs(3600);
-        if !self.lag_retries.is_empty() || !self.lag_held.is_empty() {
+        if !self.lag_held.is_empty() || self.lag_retries.iter().any(|m| !m.is_empty()) {
             w = now + Duration::from_millis(250);
         }
         for (si, s) in self.slots.iter().enumerate() {
@@ -1971,16 +2005,9 @@ impl Engine {
             }
             if let Some(l) = s.live.as_ref().filter(|l| !l.frozen) {
                 for (t, g) in &l.lag {
-                    // A target the bound reported shed waits for an operator, not for this loop:
-                    // nothing claims it (`lag_due` passes it by), so its long-passed `retry_at` must
-                    // not schedule a wake — it would return `now` and spin the reader loop for the
-                    // rest of the run.
-                    if g.shed {
-                        continue;
-                    }
-                    // A claimed entry (its detached task runs) schedules nothing: the task's
-                    // result message wakes the loop, and its stale `retry_at` must not.
-                    if self.lag_retries.contains_key(&(si, t.clone())) {
+                    // Shed and claimed entries schedule nothing; [`Self::lag_schedules`] is the
+                    // one place that rule is written (the flush scheduler asks the same).
+                    if !self.lag_schedules(si, t, g) {
                         continue;
                     }
                     w = w.min(g.retry_at.max(now));

@@ -861,7 +861,7 @@ impl Engine {
             stats_tx,
             sup,
             lag_holders_logged: (0, 0, Instant::now()),
-            lag_retries: HashMap::new(),
+            lag_retries: Vec::new(),
             lag_claim_seq: 0,
             lag_tx,
             lag_rx,
