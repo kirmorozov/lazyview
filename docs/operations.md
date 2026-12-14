@@ -361,6 +361,23 @@ expected event, never a fault. `cascade_children_named` and `cascade_gap_mark_al
 parent changes whose vanished children the cascade cache could, respectively could not, name from
 the materialized table — the latter is the fallback that costs a whole-view refresh.
 
+The source can also end the dump thread while the run is only busy. The loop keeps reading the
+stream while a flush runs, but only until the read-ahead queue reaches its event and byte bounds
+([performance](performance.md#memory-what-is-bounded-and-by-what)); past them nothing is read from the
+binlog connection until that flush has written its batch, and the source's dump thread spends the
+whole pause blocked in a write to it. The source gives up on a blocked dump write after
+`net_write_timeout`, which it takes from the **session** of the connection that requested the dump —
+the global of both families is 60 s — so a run whose targets are slower than that loses the stream
+to nothing but its own pause: a reconnect round (`stream_reconnect_transient` or `_closed`) and a
+re-read from the saved boundary, with nothing wrong on the source and nothing lost by it. That is
+what [`LAZYVIEW_NET_WRITE_TIMEOUT_MS`](configuration.md#tuning) is for: it reaches the source as a
+session setting of the replication connection, in effect before the dump is asked for, so the source
+holds the blocked write open for as long as this run's own worst pause needs. It is per connection,
+so it changes nothing about any other session on that server, and unset it sends no statement at all.
+The pattern is recognizable in these counters: `binlog_backpressure` rising while
+`stream_reconnect_transient` or `_closed` rises with it is the stream waiting on a full queue and the
+source ending the write on the far side of it.
+
 Per connection pool of concurrent refreshes, labelled
 `{pool="read|write", endpoint="source|<target>"}`: `lazyview_supervisor_limit`, `_max` (pool
 size), `_inflight`, `_peak_inflight` and `_queued` (ops waiting for a permit).
