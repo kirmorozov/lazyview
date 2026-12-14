@@ -4845,8 +4845,12 @@ impl PgGate {
     }
 
     /// Whether the target's table carries the index, from the target's own catalog, under the name the
-    /// engine gives a declared index on PostgreSQL: the table's name in front of the declared one
-    /// (`target::postgres::index_name`, the same fact `tests/indexes.rs`'s `pg_wait_idx` waits on).
+    /// pass put it there under: a declaration reaches the server under the name it declares, and the
+    /// table's name only goes in front of it when another view of the same schema declares that name
+    /// too (`Naming::shared_for` in `target::decls`, the render of a shared name) — never for the
+    /// engine's own indexes, which is what `index_name` in `target::postgres` names. These legs declare
+    /// one index in a schema of one view, so the name here is the bare declaration, exactly as the
+    /// MySQL arm asks `information_schema` for it.
     /// It asks for a *valid* index, not merely a row in the catalog: an interrupted
     /// `CREATE INDEX CONCURRENTLY` leaves an INVALID one behind and the pass that owes the index is the
     /// one that sweeps it (`converge_declarations`), so an INVALID leftover is the debt still owed,
@@ -4860,7 +4864,7 @@ impl PgGate {
              WHERE n.nspname = {} AND t.relname = {} AND c.relname = {} AND i.indisvalid",
             pgq(&self.schema),
             pgq(&self.view),
-            pgq(&format!("{}_{}", self.view, index)),
+            pgq(index),
         );
         let n: i64 = self.poll.lock().await.query_one(&sql, &[]).await?.get(0);
         Ok(n > 0)
