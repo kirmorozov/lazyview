@@ -624,8 +624,8 @@ impl Engine {
             }
             // The two arms below schedule exactly what `lag_service` can act on, which is the set
             // `lag_wake` already walks: it skips a slot whose rebuild is parked (`lag_due` holds
-            // its targets for the swap), an entry the bound reported `shed` (nothing claims it, its
-            // `retry_at` would return `now` for the rest of the run), and an entry whose detached
+            // its targets for the swap) and an entry the bound reported `shed` (nothing claims
+            // it: its `retry_at` would return `now` for the rest of the run). And an entry whose
             // retry is running — that one keeps the `retry_at` of the backoff that scheduled
             // it, already in the past for the whole life of the task (only the fold moves it),
             // while the task's own result message is what must wake the loop. Including it is
