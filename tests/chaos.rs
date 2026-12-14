@@ -2989,10 +2989,7 @@ async fn refresh_failing_while_ready(
     let ids = setup_soak(&db, ctx.sub_seed(tag), small_sizes()).await?;
     let (t1, pgdb) = match pg_server {
         Some(s) => (None, Some(pg::new_pg_db(s, "cx_tpgrf").await?)),
-        None => (
-            Some(ctx.new_db(&format!("{tag}_t1")).await?),
-            None,
-        ),
+        None => (Some(ctx.new_db(&format!("{tag}_t1")).await?), None),
     };
     // The narrowed neutral set on two direct targets: the fault is only the engine's read link,
     // so a failing refresh must still leave everything else advancing.

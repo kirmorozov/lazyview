@@ -144,11 +144,14 @@ fn exclusive_server_restarts_are_not_fatal() {
     });
 }
 
-/// The Docker container of the run's PostgreSQL TARGET, if `LAZYVIEW_TEST_PG_EXCLUSIVE` names
-/// one for the flavor of the server the scenario will use (`LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=
-/// <container>`, CI: `pg17=lazyview-pg17-1`). The twin of [`container`]'s opt-in for the source
-/// flavor (pg-parity row 5, R9): a flavor without one is skipped with a note — the step that
-/// owns this leg greps for exactly that note, so a lost pair is red there, never silent.
+/// The Docker container of the run's PostgreSQL TARGET, if `LAZYVIEW_TEST_PG_EXCLUSIVE` names one
+/// (`LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container>`, CI: `pg17=lazyview-pg17-1`): the twin of
+/// [`container`]'s opt-in, keyed by the flavor of the server `LAZYVIEW_TEST_PG_DSNS` lists instead
+/// of by the flavor of the source (pg-parity row 5, R9). What its absence means is the caller's
+/// decision, and it is two-sided: a run that claims no PostgreSQL target (`LAZYVIEW_TEST_REQUIRE_PG`
+/// unset — every MySQL cell, every local run) notes and passes like the source-side legs of this
+/// file, while a run that claims one skips VISIBLY, which `LAZYVIEW_TEST_STRICT=exclusive_tgt_pg_`
+/// turns into a failure. A lost pair can therefore never be green where the leg belongs.
 fn pg_target_container() -> Option<(String, String)> {
     let raw = std::env::var("LAZYVIEW_TEST_PG_EXCLUSIVE").ok()?;
     raw.split(',').find_map(|p| {
@@ -233,7 +236,9 @@ fn exclusive_tgt_pg_target_server_restart_is_not_fatal() {
         let Some(pgs) = pg::servers_or_skip("exclusive_tgt_pg_target_restart") else {
             return Ok(());
         };
-        let pg_server = pgs.first();
+        let pg_server = pgs
+            .first()
+            .context("servers_or_skip answered with a server list of none")?;
         if pg_server.flavor != want_flavor {
             // Same rule as above: a pair that names a flavor this run does not have is a skip, so
             // strict makes it red (a renamed service or a lost major cannot hide behind a note).
@@ -248,10 +253,8 @@ fn exclusive_tgt_pg_target_server_restart_is_not_fatal() {
             .into_iter()
             .map(|s| s.with_targets("source,pg"))
             .collect();
-        let mut env: Vec<(String, String)> = vec![(
-            "LAZYVIEW_POSITION_PERSIST_MS".to_string(),
-            "50".to_string(),
-        )];
+        let mut env: Vec<(String, String)> =
+            vec![("LAZYVIEW_POSITION_PERSIST_MS".to_string(), "50".to_string())];
         env.extend(target_env(&[("pg", pgdb.dsn.as_str())]));
         let (db, mut eng) = setup_views(&ctx, "x_pg_restart", DDL, &specs, &ov_refs(&env)).await?;
         let tpg: HashMap<String, pg::PgDb> = [("pg".to_string(), pgdb.clone())].into();
@@ -291,8 +294,9 @@ fn exclusive_tgt_pg_target_server_restart_is_not_fatal() {
             restart_pg(&pgdb, &container).await?;
             let _ = writer.await;
             next += 200;
-            eng.check_alive()
-                .with_context(|| format!("restart {round} of the PostgreSQL target: lazyview exited"))?;
+            eng.check_alive().with_context(|| {
+                format!("restart {round} of the PostgreSQL target: lazyview exited")
+            })?;
             let mut c = db.conn().await?;
             exec(
                 &mut c,
