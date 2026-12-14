@@ -1242,10 +1242,7 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
         )
         .with_targets("source,tbad,tgood")];
         add_views(&mut c, &specs).await?;
-        let mut ov = target_env(&[
-            ("tbad", tbad.dsn.as_str()),
-            ("tgood", tgood.dsn.as_str()),
-        ]);
+        let ov = target_env(&[("tbad", tbad.dsn.as_str()), ("tgood", tgood.dsn.as_str())]);
         let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let mut eng = ctx.start_engine(&db, &ov)?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
@@ -1305,30 +1302,45 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
             async move { Ok(n > 0) }
         })
         .await?;
-        wait_until("tbad reported down (its down entry is armed)", t_catchup(), || {
-            let n = logged("r_spin", "tbad", "retrying in");
-            async move { Ok(n > 0) }
-        })
+        wait_until(
+            "tbad reported down (its down entry is armed)",
+            t_catchup(),
+            || {
+                let n = logged("r_spin", "tbad", "retrying in");
+                async move { Ok(n > 0) }
+            },
+        )
         .await?;
         // Its `lag` retry then runs at the capped backoff: this one waits for the NEXT failed
         // attempt, so the down entry's own (never advanced, see the spin above) backoff is long
         // expired in both the broken and the fixed engine before the window below starts. The
         // attempt lands on its own schedule; the wait is bounded by the retry's backoff cap.
-        wait_until("tbad's next failed attempt after going down", t_catchup(), || {
-            let n = logged("r_spin", "tbad", "lagged target refresh failed");
-            async move { Ok(n >= 6) }
-        })
+        wait_until(
+            "tbad's next failed attempt after going down",
+            t_catchup(),
+            || {
+                let n = logged("r_spin", "tbad", "lagged target refresh failed");
+                async move { Ok(n >= 6) }
+            },
+        )
         .await?;
 
         // 2. The window: `tbad` sits in its backoff, and each step ends on the condition, never
         //    on a clock — `tgood`, the healthy target, applying what was just written. An engine
         //    that spins the flush passes this only by burning ~1 000 flushes a second while it
-        //    waits (the issue's number); a sleeping one spends the batch flushes of these rows.
+        //    waits (the issue's number: a measured 202 to 349 over the first three rows alone);
+        //    a sleeping one spends the batch flushes of these rows. Twelve of them, so the two
+        //    sides of the bound cannot meet: the spin is hundreds of flushes a second for the
+        //    whole window, the healthy cadence is a few flushes per row.
         let before = eng.snapshot();
-        for i in 0..3u32 {
+        for i in 0..12u32 {
             exec(
                 &mut c,
-                &format!("INSERT INTO orders VALUES ({}, {}, 'paid')", 20 + i, 1 + i),
+                &format!(
+                    "INSERT INTO orders VALUES ({}, {}, 'paid')",
+                    20 + i,
+                    1 + (i % 3)
+                ),
             )
             .await?;
             let tgr = &tgood;
@@ -1350,7 +1362,7 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
         let d = eng.snapshot().since(&before);
         ensure!(
             d.flushes < 200,
-            "{} flushes while three rows travelled to the healthy target, with tbad reported \
+            "{} flushes while twelve rows travelled to the healthy target, with tbad reported \
              down and owed: the down entry its lag entry holds back pinned the flush deadline in \
              the past, so every wake flushed empty (#419 measured ~1 kHz: 63 164 flushes per \
              60 s): {}",
@@ -1385,7 +1397,7 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
 /// (measured: `flushes: 20 512` in a 14.7 s run). `lag_wake` — the other reader of the same map —
 /// already follows the rule: a claimed entry schedules nothing, its result message wakes the
 /// loop. The fix lets `flush_deadline` skip exactly what `lag_service` skips; this pins it on the
-/// engine's own counter, over a window bounded by `tgood` applying three rows. The sequential
+/// engine's own counter, over a window bounded by `tgood` applying twelve rows. The sequential
 /// path (`LAZYVIEW_SUPERVISOR=off`) has no detached retry to hold, so it stands down as
 /// `reg_one_lag_retry_per_target_at_a_time` does.
 #[test]
@@ -1410,10 +1422,7 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
             .with_targets("source,tgood"),
         ];
         add_views(&mut c, &specs).await?;
-        let mut ov = target_env(&[
-            ("theld", theld.dsn.as_str()),
-            ("tgood", tgood.dsn.as_str()),
-        ]);
+        let mut ov = target_env(&[("theld", theld.dsn.as_str()), ("tgood", tgood.dsn.as_str())]);
         // A held write waits for the test: it never times out on its own.
         ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "300000".into()));
         let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1449,7 +1458,7 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
             &mut g2,
             "CREATE TRIGGER lv_gate_r_hold BEFORE INSERT ON r_hold FOR EACH ROW BEGIN \
              DECLARE gv TINYINT; \
-             SELECT v INTO gv FROM lv_gate_r_hold WHERE id = 1; \
+             SELECT v INTO gv FROM lv_gate_r_hold WHERE id = 1 FOR UPDATE; \
              IF gv = 0 THEN \
              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview test: the gate is closed'; \
              END IF; \
@@ -1510,8 +1519,11 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
             return Ok(());
         }
 
-        // 1. Hold instead of refusing: the retry's INSERT blocks at the gate row inside the
-        //    trigger, and stays claimed for as long as the test holds it.
+        // 1. Hold instead of refusing: the gate row is locked by the open transaction above, so
+        //    the retry's INSERT blocks inside its trigger at the gate row's `FOR UPDATE` (the hold
+        //    trick of `reg_one_lag_retry_per_target_at_a_time`) and the group stays claimed — with
+        //    the `retry_at` of the backoff that scheduled it, already in the past — for as long as
+        //    the test holds the row.
         exec_all(
             &mut g2,
             &[
@@ -1521,20 +1533,27 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
         )
         .await?;
         let thr = &theld;
-        wait_until("the retry of r_hold held at its gate", t_ready(), || async move {
-            Ok(at_gate(thr, "r_hold").await? >= 1)
-        })
+        wait_until(
+            "the retry of r_hold held at its gate",
+            t_ready(),
+            || async move { Ok(at_gate(thr, "r_hold").await? >= 1) },
+        )
         .await?;
 
-        // 2. The window, ended by a condition and not a clock: three rows travelling to the
+        // 2. The window, ended by a condition and not a clock: twelve rows travelling to the
         //    healthy target. While the retry above hangs, the broken engine's wake deadline sat
         //    in the past for the whole window (~1 400 flush rounds a second, #405's number); a
-        //    sleeping engine spends the batch flushes of these rows and nothing else.
+        //    sleeping engine spends the batch flushes of these rows and nothing else. Twelve of
+        //    them, so the two sides of the bound cannot meet.
         let before = eng.snapshot();
-        for i in 0..3u32 {
+        for i in 0..12u32 {
             exec(
                 &mut c,
-                &format!("INSERT INTO orders VALUES ({}, {}, 'paid')", 20 + i, 1 + i),
+                &format!(
+                    "INSERT INTO orders VALUES ({}, {}, 'paid')",
+                    20 + i,
+                    1 + (i % 3)
+                ),
             )
             .await?;
             let tgr = &tgood;
@@ -1556,7 +1575,7 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
         let d = eng.snapshot().since(&before);
         ensure!(
             d.flushes < 200,
-            "{} flushes while three rows travelled to the healthy target, with a lag retry of \
+            "{} flushes while twelve rows travelled to the healthy target, with a lag retry of \
              r_hold in flight at its gate: the claimed entry's stale retry_at pinned the wake \
              deadline (a claimed retry schedules nothing; its result wakes the loop, as lag_wake \
              already says — #405 measured 20 512 flushes in 14.7 s): {}",
