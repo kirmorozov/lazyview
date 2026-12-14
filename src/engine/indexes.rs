@@ -553,8 +553,7 @@ impl Engine {
                 if let Some(list) = self.slots[idx].carry.get_mut(t) {
                     list.retain(|h| !lost.iter().any(|n| n.eq_ignore_ascii_case(&h.name)));
                 }
-                if self
-                    .slots[idx]
+                if self.slots[idx]
                     .carry
                     .get(t)
                     .is_some_and(|list| list.is_empty())

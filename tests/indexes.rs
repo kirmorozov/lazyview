@@ -3278,8 +3278,11 @@ async fn budget_refusal(ctx: &Ctx, tag: &str, case: &Case, name: &str) -> Result
 /// wide declaration is over — as a B-tree key that is 5 × 255 × 4 = 5100 bytes before the two
 /// columns no B-tree indexes whole, so it is far past `MY_KEY_BYTES` 3072), and `x1`…`x10` are ten
 /// more `VARCHAR(255)` columns so the 17-part case declares over columns the view really has rather
-/// than over the same one twice. The rows are neutral text; `ftsneedle` is the token the
-/// `MATCH … AGAINST` leg searches for — longer than `innodb_ft_min_token_size` (3) and no stopword.
+/// than over the same one twice, and `blb` is one `BLOB` — the type #660's guard is about: InnoDB
+/// builds a FULLTEXT over character and text columns only, so a FULLTEXT over it is refused by
+/// lazyview's own rule and never handed to the server. The rows are neutral text; `ftsneedle` is the
+/// token the `MATCH … AGAINST` leg searches for — longer than `innodb_ft_min_token_size` (3) and no
+/// stopword.
 fn bx() -> &'static [&'static str] {
     let mut create = String::from("CREATE TABLE documents (id INT PRIMARY KEY");
     for i in 1..=5 {
@@ -3289,7 +3292,9 @@ fn bx() -> &'static [&'static str] {
     for i in 1..=10 {
         create.push_str(&format!(", x{i} VARCHAR(255) NOT NULL"));
     }
-    create.push(')');
+    // Last, so the pinned value list below keeps its positions: the BINARY string of the corpus,
+    // the one column no FULLTEXT rule of either product accepts.
+    create.push_str(", blb BLOB NULL)");
     let mut insert = String::from("INSERT INTO documents VALUES ");
     for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
         if i > 0 {
@@ -3306,7 +3311,7 @@ fn bx() -> &'static [&'static str] {
         for _ in 1..=10 {
             insert.push_str(",'x'");
         }
-        insert.push(')');
+        insert.push_str(",'blb')");
     }
     own_strs(vec![
         Box::leak(create.into_boxed_str()),
@@ -3317,11 +3322,12 @@ fn bx() -> &'static [&'static str] {
 /// The (a) script's projection: every column of `BX` keeps its own type in the view, which is what
 /// the FULLTEXT rules are read from.
 const SEL_DOCS: &str = "SELECT id, t1, t2, t3, t4, t5, body, notes, x1, x2, x3, x4, x5, x6, x7, \
-                        x8, x9, x10 FROM documents";
+                        x8, x9, x10, blb FROM documents";
 
-/// (a) the five declarations of the case, over `BX`'s view: the wide FULLTEXT #648 says is refused,
+/// (a) the six declarations of the case, over `BX`'s view: the wide FULLTEXT #648 says is refused,
 /// the same columns twice as a B-tree (the 7-column key, and the 5-column one whose ONLY fault is
-/// its 5100 bytes), a FULLTEXT over 17 columns, and a FULLTEXT over the view's `INT` column.
+/// its 5100 bytes), a FULLTEXT over 17 columns, a FULLTEXT over the view's `INT` column, and a
+/// FULLTEXT over its `BLOB` column (#660's guard).
 const FT_WIDE: &str =
     "CREATE FULLTEXT INDEX ft_wide ON doc_search (t1, t2, t3, t4, t5, body, notes)";
 const BT_WIDE: &str = "CREATE INDEX i_wide ON doc_search (t1, t2, t3, t4, t5, body, notes)";
@@ -3329,6 +3335,9 @@ const BT_BYTES: &str = "CREATE INDEX i_bytes ON doc_search (t1, t2, t3, t4, t5)"
 const FT_MANY: &str = "CREATE FULLTEXT INDEX ft_many ON doc_search (t1, t2, t3, t4, t5, body, \
                        notes, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10)";
 const FT_INT: &str = "CREATE FULLTEXT INDEX ft_id ON doc_search (id)";
+/// #660's guard: `BLOB` is a BINARY string, which neither product builds a FULLTEXT over, so the
+/// refusal is lazyview's own rule and the statement is never sent.
+const FT_BLOB: &str = "CREATE FULLTEXT INDEX ft_blb ON doc_search (blb)";
 
 /// The seven columns of `FT_WIDE`, as `SHOW CREATE TABLE` and `MATCH … AGAINST` must spell them.
 const FT_WIDE_COLS: &[&str] = &["t1", "t2", "t3", "t4", "t5", "body", "notes"];
@@ -3337,17 +3346,18 @@ const FT_WIDE_COLS: &[&str] = &["t1", "t2", "t3", "t4", "t5", "body", "notes"];
 /// built as written, while every B-tree keeps the byte budget.
 /// `happy + edge · MYF (mysql80, mysql84, mariadb1011 — the flavors the issue names) · PG: n/a,
 /// E9 (`idx_fulltext_refused_on_pg`) owns the PostgreSQL refusal`
-/// (a) `CREATE VIEW doc_search AS SELECT id, t1 … x10 FROM documents;` + `CREATE FULLTEXT INDEX
+/// (a) `CREATE VIEW doc_search AS SELECT id, t1 … x10, blb FROM documents;` + `CREATE FULLTEXT INDEX
 /// ft_wide ON doc_search (t1, t2, t3, t4, t5, body, notes);` — five `VARCHAR(255)` (5100 bytes at
 /// utf8mb4) plus two `TEXT`, a key no B-tree of this family can hold; (b) corpus `BX`; (c) the
 /// index is BUILT as `FULLTEXT KEY `ft_wide` (`t1`, `t2`, `t3`, `t4`, `t5`, `body`, `notes`)` —
 /// whole columns, no prefix on any of them — and `MATCH … AGAINST` is answered from it, `EXPLAIN`
 /// naming `ft_wide` as the key it chose. (d) the refusals that ARE the FULLTEXT's own rules, each
 /// one ERROR line naming the index, the view and the rule, with the view `ready` and maintained
-/// without it (owner 2026-12-01): 17 columns over `MAX_KEY_PARTS` 16, and an `INT` column where the
-/// family indexes only character and text. (e) the B-tree legs, which #648 must not touch: the same
-/// columns as a B-tree are still refused by `MY_KEY_BYTES`, both the 7-column key and the
-/// 5-`VARCHAR(255)` one.
+/// without it (owner 2026-12-01): 17 columns over `MAX_KEY_PARTS` 16, an `INT` column and a `BLOB`
+/// column where the family indexes only character and text (#660) — and none of the three is ever a
+/// statement the server was asked to refuse, which the binlog says. (e) the B-tree legs, which #648
+/// must not touch: the same columns as a B-tree are still refused by `MY_KEY_BYTES`, both the
+/// 7-column key and the 5-`VARCHAR(255)` one.
 #[test]
 fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
     scenario(
@@ -3475,7 +3485,8 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                 budget_refusal(&ctx, tag, c, name).await?;
             }
 
-            // (e) the two refusals that ARE the FULLTEXT's own rules.
+            // (e) the three refusals that ARE the FULLTEXT's own rules: each one recorded, each one
+            // ONE ERROR line, none of them ever a statement the server was asked to refuse.
             for (tag, decl, name, words) in [
                 (
                     "idx_ft_parts_cap",
@@ -3490,6 +3501,24 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                     "ft_id",
                     &["fulltext", "int", "ft_id", "doc_search"][..],
                 ),
+                (
+                    // #660's guard (owner, 2026-12-13): a `BLOB` is a BINARY string and InnoDB
+                    // builds a FULLTEXT over `CHAR`/`VARCHAR`/`TEXT` only, so this is lazyview's own
+                    // named refusal — the same line the `INT` column earns — and not whatever raw
+                    // error the server would have answered with.
+                    "idx_ft_blob_column",
+                    FT_BLOB,
+                    "ft_blb",
+                    &[
+                        "fulltext",
+                        "blob",
+                        "char",
+                        "varchar",
+                        "text",
+                        "ft_blb",
+                        "doc_search",
+                    ][..],
+                ),
             ] {
                 let c = Box::leak(Box::new(Case {
                     id: "FT-648",
@@ -3502,7 +3531,18 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                     err: own_strs(vec![name]),
                     pg: false,
                 }));
-                let (_db, mut eng, mut sc) = open(&ctx, tag, c.ddl, &spec_of(c, None), &[]).await?;
+                // `open` with its one step taken apart, so the binlog marker can be taken BEFORE the
+                // engine starts: the whole of this view's life is then inside the window.
+                let db = ctx.new_db(tag).await?;
+                let mut sc = db.conn().await?;
+                exec_all(&mut sc, c.ddl).await?;
+                ensure_lazyview_table(&mut sc).await?;
+                add_views(&mut sc, std::slice::from_ref(&spec_of(c, None))).await?;
+                let schema = scalar(&mut sc, "SELECT DATABASE()")
+                    .await?
+                    .unwrap_or_default();
+                let since = myf_binlog_pos(&mut sc).await?;
+                let mut eng = ctx.start_engine(&db, &[])?;
                 // The index-failure rule, end to end: recorded in `failed_indexes`, ONE ERROR line,
                 // listed by /stats, and the view `ready` with no `last_error` of its own.
                 let rec =
@@ -3527,7 +3567,21 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                     got.iter().all(|(n, ..)| n != name),
                     "FT-648 (e): the refused FULLTEXT `{name}` was created anyway: {got:?}",
                 );
-                drop(_db);
+                // …and it never reached the SERVER either: a refusal of the FULLTEXT's own rules is
+                // lazyview answering for the product (#332), so no statement naming that index was
+                // ever put on this target — which is the difference between the named ERROR the
+                // index-failure rule asks for and a raw server error quoted into the record.
+                let sent = myf_binlog_statements(&mut sc, &since, &schema)
+                    .await?
+                    .into_iter()
+                    .filter(|s| s.to_ascii_lowercase().contains(&name.to_ascii_lowercase()))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    sent.is_empty(),
+                    "FT-648 (e): {name}: a declaration lazyview's own FULLTEXT rule refuses is \
+                     refused before anything is sent; the target was asked anyway: {sent:?}",
+                );
+                drop(db);
                 eng.stop().await?;
             }
             Ok(())
@@ -8558,7 +8612,16 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             };
             let spec = spec_of(&case, None);
             let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
-            settle(&mut eng, &mut sc, id, BODY_VIEW, "source", "ready", t_ready()).await?;
+            settle(
+                &mut eng,
+                &mut sc,
+                id,
+                BODY_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
             myf_wait_idx(&mut eng, &mut sc, id, BODY_VIEW, &["i_owner"], t_ready()).await?;
             // (a) the operator's own indexes, made while the table takes both.
             exec(&mut sc, HM_UNIQUE).await?;
@@ -8620,8 +8683,9 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             // declaration intact.
             let got = myf_idx(&mut sc, BODY_VIEW).await?;
             ensure!(
-                got.iter().any(|(n, c, _, _)| n == "hm_ok"
-                    && c.iter().map(String::as_str).eq(["owner_id"]))
+                got.iter()
+                    .any(|(n, c, _, _)| n == "hm_ok"
+                        && c.iter().map(String::as_str).eq(["owner_id"]))
                     && got.iter().any(|(n, ..)| n == "i_owner")
                     && !got.iter().any(|(n, ..)| n == "hm_n"),
                 "{id} (c): the refused index must be the only one of them missing (the view keeps \
@@ -8672,7 +8736,16 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             // (c) a restart: the carry is a record, and the record says nothing.
             eng.stop().await?;
             let mut eng = ctx.start_engine(&db, &[])?;
-            settle(&mut eng, &mut sc, id, BODY_VIEW, "source", "ready", t_ready()).await?;
+            settle(
+                &mut eng,
+                &mut sc,
+                id,
+                BODY_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
             let base = eng.snapshot().index_catalog_reads;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
@@ -8763,9 +8836,15 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
             let over = |n: &str, cols: &[String], want: &[&str]| -> bool {
                 cols.iter().map(|c| c.as_str()).eq(want.iter().copied()) && !engine_key(n)
             };
-            pg_wait_idx_where(&mut eng, &client, id, &schema, BODY_VIEW, t_ready(), |got| {
-                got.iter().any(|(n, c, ..)| over(n, c, &["owner_id"]))
-            })
+            pg_wait_idx_where(
+                &mut eng,
+                &client,
+                id,
+                &schema,
+                BODY_VIEW,
+                t_ready(),
+                |got| got.iter().any(|(n, c, ..)| over(n, c, &["owner_id"])),
+            )
             .await?;
             // (a) the operator's own indexes, on the target, while the table takes both.
             client

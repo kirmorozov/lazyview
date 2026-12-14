@@ -2593,7 +2593,13 @@ mod tests {
             // over one, so it is refused HERE — the same named ERROR the `INT` column earns — and
             // never handed to the server to answer with a raw error of its own. Every width of the
             // family is pinned, because `fulltext_capable` once listed all four as capable.
-            for ty in ["tinyblob", "blob", "mediumblob", "longblob", "varbinary(64)"] {
+            for ty in [
+                "tinyblob",
+                "blob",
+                "mediumblob",
+                "longblob",
+                "varbinary(64)",
+            ] {
                 let lb = layout(&[col("id", "int"), col("blb", ty)]);
                 let (w, refused) = desired(
                     "orders",
@@ -2634,8 +2640,13 @@ mod tests {
             // name, and `TINYTEXT`/`MEDIUMTEXT`/`LONGTEXT` are what the documentation names.
             for ty in ["tinytext", "text", "mediumtext", "longtext"] {
                 let lt = layout(&[col("id", "int"), col("txt", ty)]);
-                let (w, refused) =
-                    desired("orders", &[ft_decl("ft_t", &["txt"])], &lt, &srv(dsn), &naming());
+                let (w, refused) = desired(
+                    "orders",
+                    &[ft_decl("ft_t", &["txt"])],
+                    &lt,
+                    &srv(dsn),
+                    &naming(),
+                );
                 assert!(
                     refused.is_empty() && w.len() == 1,
                     "{dsn}: a FULLTEXT over `{ty}` is one both products build (MySQL 8.4 §15.1.15): \
