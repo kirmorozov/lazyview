@@ -95,8 +95,10 @@
   lazyview does not have the index's order — text beyond Latin-1, which it weighs by its folded
   code point after all ASCII; a case-sensitive collation outside the UCA, which it weighs by code
   point; a PostgreSQL target's text, whose collation is the database's and unknown to lazyview —
-  two keys can still cross there; the statement retry absorbs that 1213, so the write converges
-  one retry later (the lock-conflict `WARN` of [operations](operations.md)). The resume position
+  two keys can still cross there; the statement retry absorbs that 1213 on a MySQL target, so
+  the write converges one retry later (the lock-conflict `WARN` of [operations](operations.md));
+  on a PostgreSQL target a deadlock (40P01) or serialization failure (40001) is not retried yet
+  — it counts as a failed write and the next flush retries it (#772). The resume position
   is saved only after a whole chunk succeeded, so a chunk cut in half by a crash is safe: the
   replay re-reads the table and writes exactly what is still missing.
 * **Upserts by row key.** Most view tables have a unique row key: the unit (the PRIMARY KEY, or
