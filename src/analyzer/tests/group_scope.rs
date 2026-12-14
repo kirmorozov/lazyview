@@ -54,14 +54,17 @@ fn the_mysql_family_answers_are_the_ones_the_analyzer_has_always_taken() {
         }
     );
     assert_eq!(scoping(Family::Mysql), Scoping::MYSQL);
-    // The PostgreSQL family differs from these on exactly the two rules its server states differently:
-    // it knows the primary-key rule no MySQL-family plan has ever assumed, and it does not resolve an
-    // output alias in `HAVING` where MySQL does (both measured by `crate::pgsrc::group_scope`).
+    // The PostgreSQL family differs from these on exactly the three rules its server states
+    // differently: it knows the primary-key rule no MySQL-family plan has ever assumed, and it does
+    // not resolve an output alias in `HAVING` where MySQL does (both measured by
+    // `crate::pgsrc::group_scope`), and its unit filter compares a jsonb key by value so the JSON
+    // unit-key refusals are not this family's (measured by `crate::pgsrc::jsonb_units`, PR S4e).
     assert_eq!(
         scoping(Family::Postgres),
         Scoping {
             having_output_alias: false,
             functional_dependency_on_pk: true,
+            jsonb_units: true,
             ..Scoping::MYSQL
         }
     );

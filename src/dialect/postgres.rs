@@ -302,7 +302,10 @@ pub(crate) const COMMON_KIND_FUNCTIONS: &[&str] = &["COALESCE", "GREATEST", "LEA
 /// Functions returning a `jsonb` value (the `jsonb_*` family the plan reasons over, the counterpart
 /// of MySQL's `JSON_PRODUCING`). The `->` operator is `jsonb` too — its JSON rule is in
 /// `crate::analyze::expr::json_computed`, which reads it as this family's server does: `->` is
-/// `jsonb`, `->>` is text.
+/// `jsonb`, `->>` is text. What a `jsonb` unit key means for the plan is decided per family at
+/// plan time by [`super::Scoping::jsonb_units`] (on for this family since PR S4e: `crate::pgsrc::jsonb_units`
+/// measured that its unit filter compares such a key by jsonb value), so a `jsonb`-producing call
+/// below the top of a group key is a plan on this family and a refusal on the MySQL family.
 #[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
                     // will ask this table is `crate::analyze::expr::json_computed`; today its only
                     // readers are the PostgreSQL arm of `crate::dialect::json_producing`, this
