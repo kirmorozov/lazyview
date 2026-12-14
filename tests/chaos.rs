@@ -40,6 +40,7 @@ use common::workload::Sizes;
 use common::*;
 use lazyview::Snapshot;
 use mysql_async::prelude::Queryable;
+use mysql_async::Conn;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -3959,10 +3960,8 @@ async fn tgt_blackhole_mid_swap(
         .filter(|s| s.name == view)
         .collect();
     ensure!(specs.len() == 1, "{tag}: no chaos view named {view}");
-    let mut ov = toxi::proxied_target_env(&[
-        (tname, tgt.dsn(), Some(tgt.proxy())),
-        ("t2", &t2.dsn, None),
-    ])?;
+    let mut ov =
+        toxi::proxied_target_env(&[(tname, tgt.dsn(), Some(tgt.proxy())), ("t2", &t2.dsn, None)])?;
     for (k, v) in [
         ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
         // The swap's own lock wait on the server. It only has to outlast the arm and its read-back
@@ -4086,7 +4085,15 @@ fn chaos_tgt_blackhole_mid_swap_full() {
             return Ok(());
         };
         let change = "INSERT INTO sets (id, name) VALUES (900378, 'bh379_gate')";
-        tgt_blackhole_mid_swap(&ctx, &toxi, "chaos_bhsw_f", "w_union_kinds", Some(change), None).await
+        tgt_blackhole_mid_swap(
+            &ctx,
+            &toxi,
+            "chaos_bhsw_f",
+            "w_union_kinds",
+            Some(change),
+            None,
+        )
+        .await
     });
 }
 
@@ -4211,10 +4218,8 @@ async fn tgt_blackhole_mid_index_pass(
         "SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0",
     )
     .with_targets(&format!("source,{tname},t2"))];
-    let mut ov = toxi::proxied_target_env(&[
-        (tname, tgt.dsn(), Some(tgt.proxy())),
-        ("t2", &t2.dsn, None),
-    ])?;
+    let mut ov =
+        toxi::proxied_target_env(&[(tname, tgt.dsn(), Some(tgt.proxy())), ("t2", &t2.dsn, None)])?;
     ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "2000".to_string()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let mut tmysql: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
@@ -4443,10 +4448,8 @@ async fn tgt_blackhole_mid_resume_index_pass(
         "SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0",
     )
     .with_targets(&format!("source,{tname},t2"))];
-    let mut ov = toxi::proxied_target_env(&[
-        (tname, tgt.dsn(), Some(tgt.proxy())),
-        ("t2", &t2.dsn, None),
-    ])?;
+    let mut ov =
+        toxi::proxied_target_env(&[(tname, tgt.dsn(), Some(tgt.proxy())), ("t2", &t2.dsn, None)])?;
     ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "2000".to_string()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let mut tmysql: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
@@ -4510,9 +4513,7 @@ async fn tgt_blackhole_mid_resume_index_pass(
     tgt.release().await?;
     let log = eng.log_path.clone();
     wait_until(
-        &format!(
-            "the resume pass to give up on the silent {tname} (its own `got no answer` line)"
-        ),
+        &format!("the resume pass to give up on the silent {tname} (its own `got no answer` line)"),
         FAULT_BUDGET,
         || {
             let log = &log;
@@ -4706,7 +4707,9 @@ async fn wait_pg_target_exact(
     budget: Duration,
 ) -> Result<()> {
     if let Err(e) = wait_until(what, budget, || async {
-        Ok(oracle::check_views_pg_targets(src, tpg, specs).await.is_ok())
+        Ok(oracle::check_views_pg_targets(src, tpg, specs)
+            .await
+            .is_ok())
     })
     .await
     {
@@ -4784,9 +4787,15 @@ impl PgGate {
         let poll = pg::connect_named(&pgdb.dsn, &format!("{app}_poll"), true)
             .await
             .context("opening the pg_stat_activity probe session")?;
-        let pid = gate
-            .process_id()
-            .context("the gate session reports no backend pid")?;
+        // Which backend the gate is, asked of the server itself: `pg_stat_activity` and
+        // `pg_blocking_pids` speak in pids, and the probe is only as strong as its ability to name
+        // the blocker. A statement of its own inside the gate's transaction, so it costs one round
+        // trip and no lock.
+        let pid: i32 = gate
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .context("asking the gate session which backend it is")?
+            .get(0);
         Ok(Self {
             gate,
             pid,
@@ -4926,9 +4935,7 @@ impl Target {
             }
             Some(s) => {
                 let pgdb = pg::new_pg_db(s, tag).await?;
-                let p1 = toxi
-                    .proxy(&db.name, "pgt1", &toxi::pg_upstream())
-                    .await?;
+                let p1 = toxi.proxy(&db.name, "pgt1", &toxi::pg_upstream()).await?;
                 toxi.wait_listening(&p1).await?;
                 Ok(Self::Pg {
                     pgdb,
@@ -5003,10 +5010,9 @@ impl Target {
             Self::Mysql { t1, poll, .. } => {
                 let (info, like) = match kind {
                     ParkKind::Swap => ("RENAME TABLE%", format!("%{}%{view}%", t1.name)),
-                    ParkKind::Index { name } => (
-                        "CREATE %INDEX%",
-                        format!("%{name}%{}%{view}%", t1.name),
-                    ),
+                    ParkKind::Index { name } => {
+                        ("CREATE %INDEX%", format!("%{name}%{}%{view}%", t1.name))
+                    }
                 };
                 let sql = format!(
                     "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
@@ -5071,10 +5077,12 @@ impl Target {
                 );
                 Ok(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
             }
-            Self::Pg { gate, .. } => gate
-                .as_ref()
-                .map(|g| g.carried(index))
-                .map_or(Ok(false), |f| f.await),
+            Self::Pg { gate, .. } => match gate.as_ref() {
+                // The gate session is also the probe's, and it outlives the release (see
+                // `release`), so a leg that never opened one has nothing to ask.
+                Some(g) => g.carried(index).await,
+                None => Ok(false),
+            },
         }
     }
 
@@ -5088,7 +5096,6 @@ impl Target {
 }
 
 /// #7 against a PostgreSQL target (T8, plan §6): the black hole on `lv_<s>_pgt1`, upstream
-
 /// `pg17:5432`, while the direct MySQL `t2` proves the PG write pool's stall does not spread.
 /// Skips, not fails, with no server in `LAZYVIEW_TEST_PG_DSNS` (C1's shape).
 #[test]
