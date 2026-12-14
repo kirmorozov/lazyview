@@ -2018,6 +2018,25 @@ jobs:
             exit 1
           fi
           echo "no service dependency in the library closure"
+      - name: the default tree carries no second rustls provider (aws-lc-free)
+        # pg-parity row 10 (T3), the CI pin of the 2026-12-02 ruling. rustls 0.23's default feature
+        # set is `aws_lc_rs`, and a second CryptoProvider in the tree broke MySQL-family TLS in CI
+        # run 46887816894 (#482): `mysql_async` picks the process default and rustls refuses to pick
+        # between two, while the PostgreSQL halves build an explicit ring config and stay up. The
+        # feature-resolved view is what answers the question — Cargo.lock cannot, it lists
+        # aws-lc-rs as rustls's optional dependency whatever the features resolve to — so this is
+        # `cargo tree -e normal`, the exact command Cargo.toml's own pgwire-replication comment
+        # names as the row gate. The lib test `the_dependency_shape_keeps_exactly_one_rustls_provider`
+        # (src/tls.rs) pins the manifest shape this resolves from; this step pins the resolution.
+        run: |
+          set -o pipefail
+          hit=$(cargo tree --locked -p lazyview -e normal --prefix none | awk 'NF {print $1}' | grep -E '^aws-lc-(rs|sys)$') || true
+          if [ -n "$hit" ]; then
+            echo "$hit"
+            echo "::error::the default tree carries the aws-lc rustls provider: keep every rustls consumer on default-features = false with ring, and pgwire-replication without tls-rustls (Cargo.toml, the comment on that line)"
+            exit 1
+          fi
+          echo "cargo tree -e normal: no aws-lc provider in the tree (one rustls CryptoProvider)"
 
   build-tests:
     # "Build once, fan out the runs" (owner 2026-11-26: "fan out via docker or with github actions
@@ -3418,6 +3437,20 @@ jobs:
             grep -q "^test $t \.\.\. ok$" "$log" \
               || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
           done
+          # pg-parity row 10 (T3): one process, one provider. The MySQL TLS case is also the case
+          # that dials BOTH PostgreSQL TLS endpoints — the target and the walsender — in its own
+          # process (tests/tls_harness.rs); each half that ran printed one `PG-LEG` line past
+          # libtest's capture (tests/common/pg.rs `leg_ran`, the same pin the indexes step below
+          # counts). Two lines or this step is red: a lost TLS pair can never leave the case a
+          # green that dialled MySQL only, and the by-name gates above already refuse the SKIP the
+          # require switches would otherwise turn into a failure.
+          legs=$(grep -oE 'PG-LEG harness_mysql_tls_dsn_negotiates_tls_on_the_server [A-Za-z0-9_-]+: ran on [a-z0-9-]+' "$log" | sort -u) || true
+          nlegs=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### harness TLS leg: ${nlegs} PostgreSQL TLS endpoint(s) dialled from the MySQL TLS case"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "harness TLS leg: ${nlegs} PostgreSQL TLS endpoint(s) dialled from the MySQL TLS case"
+          [ "${nlegs:-0}" -ge 2 ] || { echo "::error::harness TLS leg: the three-endpoint case dialled ${nlegs} PostgreSQL TLS endpoint(s) — both the target and the walsender are required (LAZYVIEW_TEST_PG_TLS_DSN lost? see $log)"; exit 1; }
       - name: chaos scenarios (postgres target)
         # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran these suites
         # against a server or a proxy that never started (run 46880663529). See the up-check step.
