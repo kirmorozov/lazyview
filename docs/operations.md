@@ -230,12 +230,12 @@ that opens the new connection. The policy is public (`supervisor::Policy`, with
 `config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can compute the same bound instead of
 hard-coding a number.
 
-A lock conflict inside a chunk's writes is one of those overload errors too: 1213 (a deadlock) and
-1205 (a lock wait timeout) are in the transient list (`is_transient`,
-[`src/source/mod.rs`](../src/source/mod.rs)), so the try is repeated under `Policy::STATEMENTS`,
-and since the write had begun its connection is dropped and its backend fenced before the next try
-(`fenced`, [`src/supervisor.rs`](../src/supervisor.rs)). Its WARN names the statement that met the
-conflict — the one question such a line has to answer (`mv::LockConflict`,
+A lock conflict inside a chunk's writes is one of those overload errors on a MySQL target:
+1213 (a deadlock) and 1205 (a lock wait timeout) are in the transient list — the MySQL server's
+codes (`is_transient`, [`src/source/mod.rs`](../src/source/mod.rs)) — so the try is repeated under
+`Policy::STATEMENTS`, and since the write had begun its connection is dropped and its backend
+fenced before the next try (`fenced`, [`src/supervisor.rs`](../src/supervisor.rs)). Its WARN names
+the statement that met the conflict — the one question such a line has to answer (`mv::LockConflict`,
 [`src/mv.rs`](../src/mv.rs)) — as the statement's first 300 characters, the tail of a longer one
 replaced by `… (N bytes)`. Row values never appear in it, since they are bound; the key values an
 integer unit's filter inlines (`42,43`, or a `BETWEEN` range) do. The shape of the line:
@@ -248,9 +248,14 @@ Two of lazyview's own writers are not meant to produce it: every writer of a chu
 locks in the target's own index order ([internals](internals.md), #331). So such a line names
 someone else's transaction on the target table — your own writes to it, a bulk load, a DDL — or
 one of the cases where that order is only an approximation: text beyond Latin-1, a case-sensitive
-collation outside the UCA, a PostgreSQL target's database collation. The retry absorbs it and the
-write converges, so a line on its own is not a failure; one that comes back on every flush, or
-names a statement you did not expect, is worth an issue.
+collation outside the UCA, a PostgreSQL target's database collation. On a MySQL target the retry
+absorbs it and the write converges, so a line on its own is not a failure; one that comes back on
+every flush, or names a statement you did not expect, is worth an issue. On a PostgreSQL target
+the same crossing is the server's own deadlock (SQLSTATE 40P01) or serialization failure (40001),
+and that transient list holds the MySQL codes only: there the statement is neither repeated nor
+named, the write fails where it stands and the next flush re-runs it (#772), so the sign to watch
+is the refresh's own failure line — `refresh failed: …; retrying in …` — coming back on every
+flush.
 
 ## Metrics
 

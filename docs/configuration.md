@@ -203,8 +203,10 @@ exact values (see
 `LAZYVIEW_WRITE_BATCH_BYTES` bytes. Tables without an index on the unit get one write at a time
 per target. Errors of an overloaded or unreachable server (too many connections, lock wait
 timeout, deadlock, lost connection, `LAZYVIEW_TARGET_TIMEOUT_MS`) are retried up to 3 times with
-backoff and never lead to a rebuild. A write that times out after its first statement began is
-killed (`KILL CONNECTION`) and the target takes no further writes until the server no longer
+backoff and never lead to a rebuild; that code list is the MySQL family's, so on a PostgreSQL
+target the statement retry sees only a lost backend or a timeout today (#772). A write that
+times out after its first statement began is killed (`KILL CONNECTION`, `pg_terminate_backend`
+on a PostgreSQL target) and the target takes no further writes until the server no longer
 lists it. See [design: refresh supervisor](design-supervisor.md).
 
 | variable | default | meaning |
