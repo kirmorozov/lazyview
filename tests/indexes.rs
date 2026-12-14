@@ -8913,6 +8913,8 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
+                said = reported_lines(&eng.log_path, "hm_n")?;
+                carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
             }
             let said = reported_lines(&eng.log_path, "hm_n")?;
             ensure!(
