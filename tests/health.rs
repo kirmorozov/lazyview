@@ -995,7 +995,7 @@ async fn lag_reader_held(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
         ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_reader*/:45000"),
     ]);
-    let (mut eng, _) = start_with_views(ctx, &db, &[spec_lag.clone()], &ov).await?;
+    let (mut eng, _) = start_with_views(ctx, &db, std::slice::from_ref(&spec_lag), &ov).await?;
     let addr = eng.wait_health_addr().await?;
     let key = format!("{}.vs_lag", db.name);
     lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
@@ -1005,7 +1005,7 @@ async fn lag_reader_held(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
     // ready view keeps applying what it is handed and reads its honest 0 throughout.
     let hkey = format!("{}.vs_hold", db.name);
     let mut c = db.conn().await?;
-    add_views(&mut c, &[spec_hold.clone()]).await?;
+    add_views(&mut c, std::slice::from_ref(&spec_hold)).await?;
     wait_state(
         &mut c,
         &mut eng,
@@ -1135,7 +1135,7 @@ async fn lag_gap_restart(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
         ("LAZYVIEW_HEARTBEAT_MS", "500"),
     ]);
-    let (mut eng, _) = start_with_views(ctx, &db, &[spec_lag.clone()], &ov).await?;
+    let (mut eng, _) = start_with_views(ctx, &db, std::slice::from_ref(&spec_lag), &ov).await?;
     let addr1 = eng.wait_health_addr().await?;
     let key = format!("{}.vs_lag", db.name);
     lag_wait_zero(&addr1, &key, Duration::from_secs(90)).await?;
@@ -1202,7 +1202,7 @@ async fn lag_gap_restart(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
     lag_wait_zero(&addr2, &key, Duration::from_secs(240)).await?;
     // The replay lost nothing: every row of the gap is summed — in the source's table for the
     // MySQL leg, in the target's for the PostgreSQL one.
-    lag_rows_match_target(&db, pgdb, &mut c, "vs_lag", &[spec_lag]).await?;
+    lag_rows_match_target(&db, pgdb, &mut c, "vs_lag", std::slice::from_ref(&spec_lag)).await?;
     c.disconnect().await.ok();
     eng.stop().await?;
     Ok(())
@@ -1556,7 +1556,7 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         // crossing, or the rule would never see it.
         ("LAZYVIEW_TEST_BUILD_DELAY", "/*alert_hold*/:420000"),
     ]);
-    let (mut eng, _) = start_with_views(ctx, &db, &[spec_lag.clone()], &ov).await?;
+    let (mut eng, _) = start_with_views(ctx, &db, std::slice::from_ref(&spec_lag), &ov).await?;
     let addr = eng.wait_health_addr().await?;
     let key = format!("{}.vs_lag", db.name);
     lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
@@ -1567,7 +1567,7 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
     };
     let hkey = format!("{}.vs_hold", db.name);
     let mut c = db.conn().await?;
-    add_views(&mut c, &[spec_hold.clone()]).await?;
+    add_views(&mut c, std::slice::from_ref(&spec_hold)).await?;
     wait_state(
         &mut c,
         &mut eng,
