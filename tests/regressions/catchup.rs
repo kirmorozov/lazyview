@@ -1328,12 +1328,11 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
         // 2. The window: `tbad` sits in its backoff, and each step ends on the condition, never
         //    on a clock — `tgood`, the healthy target, applying what was just written. An engine
         //    that spins the flush passes this only by burning ~1 000 flushes a second while it
-        //    waits (the issue's number: a measured 202 to 349 over the first three rows alone);
-        //    a sleeping one spends the batch flushes of these rows. Twelve of them, so the two
-        //    sides of the bound cannot meet: the spin is hundreds of flushes a second for the
-        //    whole window, the healthy cadence is a few flushes per row.
+        //    waits (the issue's number: a measured ~1 000 flushes a second). Thirty rows, so the
+        //    two sides of the bound cannot meet: the spin pays ~35 flushes per row of the window
+        //    (measured: 425 over twelve), the healthy cadence pays about one.
         let before = eng.snapshot();
-        for i in 0..12u32 {
+        for i in 0..30u32 {
             exec(
                 &mut c,
                 &format!(
@@ -1362,7 +1361,7 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
         let d = eng.snapshot().since(&before);
         ensure!(
             d.flushes < 200,
-            "{} flushes while twelve rows travelled to the healthy target, with tbad reported \
+            "{} flushes while thirty rows travelled to the healthy target, with tbad reported \
              down and owed: the down entry its lag entry holds back pinned the flush deadline in \
              the past, so every wake flushed empty (#419 measured ~1 kHz: 63 164 flushes per \
              60 s): {}",
@@ -1397,7 +1396,7 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
 /// (measured: `flushes: 20 512` in a 14.7 s run). `lag_wake` — the other reader of the same map —
 /// already follows the rule: a claimed entry schedules nothing, its result message wakes the
 /// loop. The fix lets `flush_deadline` skip exactly what `lag_service` skips; this pins it on the
-/// engine's own counter, over a window bounded by `tgood` applying twelve rows. The sequential
+/// engine's own counter, over a window bounded by `tgood` applying thirty rows. The sequential
 /// path (`LAZYVIEW_SUPERVISOR=off`) has no detached retry to hold, so it stands down as
 /// `reg_one_lag_retry_per_target_at_a_time` does.
 #[test]
@@ -1543,10 +1542,11 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
         // 2. The window, ended by a condition and not a clock: twelve rows travelling to the
         //    healthy target. While the retry above hangs, the broken engine's wake deadline sat
         //    in the past for the whole window (~1 400 flush rounds a second, #405's number); a
-        //    sleeping engine spends the batch flushes of these rows and nothing else. Twelve of
-        //    them, so the two sides of the bound cannot meet.
+        //    sleeping engine spends the batch flushes of these rows and nothing else. Thirty of
+        //    them, so the two sides of the bound cannot meet: the spin pays ~35 flushes per row
+        //    (measured: 582 over twelve), the healthy cadence pays about one.
         let before = eng.snapshot();
-        for i in 0..12u32 {
+        for i in 0..30u32 {
             exec(
                 &mut c,
                 &format!(
@@ -1575,7 +1575,7 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
         let d = eng.snapshot().since(&before);
         ensure!(
             d.flushes < 200,
-            "{} flushes while twelve rows travelled to the healthy target, with a lag retry of \
+            "{} flushes while thirty rows travelled to the healthy target, with a lag retry of \
              r_hold in flight at its gate: the claimed entry's stale retry_at pinned the wake \
              deadline (a claimed retry schedules nothing; its result wakes the loop, as lag_wake \
              already says — #405 measured 20 512 flushes in 14.7 s): {}",
