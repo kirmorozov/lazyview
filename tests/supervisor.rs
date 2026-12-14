@@ -493,27 +493,33 @@ impl Run {
     /// PostgreSQL server for the other, which is exactly the session the engine's zombie fence has
     /// to terminate there (`src/target/mod.rs:930`, `postgres::fence_and_wait`).
     ///
-    /// The locks have to be held BEFORE the case writes — that ordering is the subject, not
-    /// decoration — so the session reports through a oneshot as soon as its locking read has
-    /// returned and this waits for that, never for a fixed moment.
+    /// Two handshakes, and both are the subject of the case rather than decoration. The locks have
+    /// to be held BEFORE the case writes, so the session reports through `held` the moment its
+    /// locking read has returned and this waits for that — never for a fixed moment. And they have
+    /// to STAY held while the engine's write waits behind them, so the holder's own transaction
+    /// waits on `release`, which only [`Guard::release`] fires: a holder that committed as soon as
+    /// it had reported would hand the locks back at once, the write would never time out, and the
+    /// case would sit in its own `wait_until` for the kill that can no longer happen.
     async fn hold(&self, view: &str, upto: i64) -> Result<Guard> {
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let what = format!("{} {view} id <= {upto}", self.leg);
         let held = match (&self.src, &self.pgdb) {
             (src, None) => {
                 let (src, view) = (src.clone(), view.to_string());
-                tokio::spawn(async move { mysql_hold(src, &view, upto, tx).await })
+                tokio::spawn(async move { mysql_hold(src, &view, upto, held_tx, release_rx).await })
             }
             (_, Some(pgdb)) => {
                 let (pgdb, view) = (pgdb.clone(), view.to_string());
-                tokio::spawn(async move { pg_hold(pgdb, &view, upto, tx).await })
+                tokio::spawn(async move { pg_hold(pgdb, &view, upto, held_tx, release_rx).await })
             }
         };
-        rx.await.map_err(|e| {
+        held_rx.await.map_err(|e| {
             anyhow!("the lock holder of {what} died before it held the locks: {e}")
         })??;
         Ok(Guard {
             held: Some(held),
+            release: Some(release_tx),
             what,
         })
     }
@@ -542,12 +548,14 @@ impl Run {
     }
 }
 
-/// The MySQL family's side of [`Run::hold`]: the locking read this suite used inline.
+/// The MySQL family's side of [`Run::hold`]: the locking read this suite used inline, held open
+/// until `release` fires — the COMMIT that used to be the case's next statement is this task's.
 async fn mysql_hold(
     db: Db,
     view: &str,
     upto: i64,
-    tx: tokio::sync::oneshot::Sender<Result<()>>,
+    held: tokio::sync::oneshot::Sender<Result<()>>,
+    release: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let mut c = db.conn().await?;
     let r = async {
@@ -560,8 +568,14 @@ async fn mysql_hold(
         Ok(())
     }
     .await;
-    if tx.send(r).is_err() {
+    if held.send(r).is_err() {
         // nobody is waiting for these locks any more: give them back and leave
+        c.disconnect().await.ok();
+        return Ok(());
+    }
+    // the locks are the case's premise: hold them until the guard releases them
+    if release.await.is_err() {
+        exec(&mut c, "ROLLBACK").await.ok();
         c.disconnect().await.ok();
         return Ok(());
     }
@@ -572,12 +586,14 @@ async fn mysql_hold(
 
 /// The PostgreSQL family's side of [`Run::hold`]: the same locking read on the target's own
 /// server, on a backend of its own (`pg::PgDb::client`), so the engine's op that waits behind it
-/// is fenced by terminating exactly that backend.
+/// is fenced by terminating exactly that backend — and held open until `release` fires, which is
+/// what makes the engine's write time out at all.
 async fn pg_hold(
     pgdb: pg::PgDb,
     view: &str,
     upto: i64,
-    tx: tokio::sync::oneshot::Sender<Result<()>>,
+    held: tokio::sync::oneshot::Sender<Result<()>>,
+    release: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let c = pgdb.client().await?;
     let sql = format!("SELECT id FROM {view} WHERE id <= {upto} FOR UPDATE");
@@ -587,7 +603,11 @@ async fn pg_hold(
         Ok(())
     }
     .await;
-    if tx.send(r).is_err() {
+    if held.send(r).is_err() {
+        c.batch_execute("ROLLBACK").await.ok();
+        return Ok(());
+    }
+    if release.await.is_err() {
         c.batch_execute("ROLLBACK").await.ok();
         return Ok(());
     }
@@ -596,19 +616,23 @@ async fn pg_hold(
     r.map_err(|e| anyhow!("the PostgreSQL lock holder could not commit: {e}"))
 }
 
-/// A held row lock: released by [`Guard::release`], which commits the session that took it. A
-/// failing assertion that drops the guard without releasing it ends that session instead — the
-/// server rolls its locking transaction back with it, so the engine is never left waiting behind
-/// locks nobody holds while the next case runs.
+/// A held row lock: released by [`Guard::release`], which tells the session that took it to commit
+/// and waits for that commit. A failing assertion that drops the guard without releasing it ends
+/// that session instead — the server rolls its locking transaction back with it, so the engine is
+/// never left waiting behind locks nobody holds while the next case runs.
 struct Guard {
     held: Option<tokio::task::JoinHandle<Result<()>>>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
     what: String,
 }
 
 impl Guard {
-    /// Commits the locking transaction and closes the session.
+    /// Fires the release signal and waits for the holder's COMMIT.
     async fn release(mut self) -> Result<()> {
         let held = self.held.take().expect("a guard is released once");
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
         held.await
             .map_err(|e| anyhow!("the lock holder of {} panicked: {e}", self.what))??;
         Ok(())
