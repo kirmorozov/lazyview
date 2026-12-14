@@ -28,7 +28,7 @@ use lazyview::source::{
 use mysql_async::binlog::events::Event;
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Row, Value};
+use mysql_async::{Conn, Opts, OptsBuilder, Row, Value};
 
 // ---------------------------------------------------------------------------------------------
 // harness
@@ -2284,6 +2284,427 @@ async fn stream_update_after_image_of_a_generated_table_skips_them_by_ordinal() 
             reader.close().await?;
             w.query_drop(format!("DROP DATABASE `{s}`")).await?;
             Ok(())
+        },
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The paused consumer and its session net_write_timeout (#567)
+
+/// Seconds of session `net_write_timeout` for the reader the server has to end, and for the one it
+/// must leave alone. Far apart on purpose: `NWT_DIED_S` is the number the server has to obey, and
+/// `NWT_LIVES_S` sits so far above it that the second reader is still blocked in the same write,
+/// on the same source, at the same moment, when the first one is gone.
+const NWT_DIED_S: i64 = 2;
+/// Seconds of session `net_write_timeout` for the reader that must survive the pause of the one
+/// above: far enough above it that it is still blocked in the same write when the first is gone.
+const NWT_LIVES_S: i64 = 600;
+/// How far the server's own global has to sit above [`NWT_DIED_S`] for the case to prove anything:
+/// at a global near the session value, "killed at the session value" and "killed at the global" are
+/// the same observation. Both families ship 60, and the case reads the real number and refuses to
+/// run below this floor rather than report a proof it did not make.
+const NWT_GLOBAL_FLOOR_S: i64 = 30;
+/// The rows both readers deliver before they stop polling for good (their ids are `1..=NWT_SEEN`).
+const NWT_SEEN: i64 = 5;
+/// The backlog that fills a dump connection's socket buffers. It is the only state in which the
+/// server's write blocks and `net_write_timeout` means anything, so it is written **before** either
+/// reader connects: the block then starts at the dump request, and the case's clock for the kill
+/// needs no concurrent writer in it. `NWT_BULK` × [`NWT_PAD`] ≈ 24 MB, which is more than the two
+/// socket buffers, the server's dump queue and the client's read buffer together can hold still.
+const NWT_BULK: i64 = 6_000;
+/// Rows per statement of the backlog: one rows event of about 1 MB, under every server's
+/// `max_allowed_packet` (MariaDB 10.11's default is 16 MB).
+const NWT_BATCH: usize = 250;
+/// Bytes of pad per row of the backlog.
+const NWT_PAD: usize = 4_000;
+/// What the case allows above the timeout it is proving: the process list is read every 50 ms and
+/// the server rounds its own timer. The bound that has to hold tightly is the *lower* one (no kill
+/// precedes the timeout it obeys); this one only has to stay clear of [`NWT_GLOBAL_FLOOR_S`], which
+/// is what keeps the two apart.
+const NWT_SLACK: Duration = Duration::from_secs(15);
+
+/// `INSERT`s `from..=to` into the case's table, [`NWT_BATCH`] rows per statement (one transaction
+/// each), every row carrying a pad of [`NWT_PAD`] bytes.
+async fn nwt_insert(w: &mut Conn, schema: &str, from: i64, to: i64) -> Result<()> {
+    let pad = "x".repeat(NWT_PAD);
+    let mut id = from;
+    while id <= to {
+        let mut sql = format!("INSERT INTO `{schema}`.t (id, pad) VALUES ");
+        let mut n = 0usize;
+        while id <= to {
+            if n > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!("({id}, '{pad}')"));
+            id += 1;
+            n += 1;
+            if n == NWT_BATCH {
+                break;
+            }
+        }
+        w.query_drop(sql)
+            .await
+            .with_context(|| format!("inserting {n} rows of the backlog"))?;
+    }
+    Ok(())
+}
+
+/// The server's dump sessions, as it sees them: `(session id, user, state)` of every `Binlog Dump`
+/// thread. The process list names the **replica user** of a dump session and nothing else of the
+/// connection that asked for the dump, which is why the two readers of this case connect as two
+/// accounts: it is the only thing that tells their dump threads apart.
+async fn nwt_dumps(w: &mut Conn) -> Result<Vec<(u64, String, String)>> {
+    let all = common::rows(
+        w,
+        "SELECT id, IFNULL(user, ''), IFNULL(state, '') FROM information_schema.processlist \
+         WHERE command LIKE 'Binlog Dump%'",
+    )
+    .await?;
+    all.into_iter()
+        .map(|r| {
+            let id = r[0]
+                .clone()
+                .ok_or_else(|| anyhow!("dump session without an id"))?
+                .parse::<u64>()
+                .with_context(|| format!("bad dump session id {:?}", r[0]))?;
+            Ok((
+                id,
+                r[1].clone().unwrap_or_default(),
+                r[2].clone().unwrap_or_default(),
+            ))
+        })
+        .collect()
+}
+
+/// The dump sessions of one of the case's two replication accounts.
+fn nwt_mine(all: &[(u64, String, String)], user: &str) -> Vec<(u64, String, String)> {
+    all.iter().filter(|(_, u, _)| u == user).cloned().collect()
+}
+
+/// Reads the case's rows off `r` until the row `stop` has been delivered, and returns every id this
+/// reader delivered together with the position of the `Commit` that follows `stop` — the position a
+/// consumer would save, and the one it resumes from.
+///
+/// The caller stops polling `r` when it wants the reader paused: that is the whole pause, no thread
+/// parked and no clock held — the server simply finds nobody reading the socket.
+async fn nwt_read(
+    r: &mut BinlogReader,
+    schema: &str,
+    stop: i64,
+    tag: &str,
+) -> Result<(Vec<i64>, Position)> {
+    let mut ours: BTreeSet<u64> = BTreeSet::new();
+    let mut ids: Vec<i64> = Vec::new();
+    let mut at_stop = false;
+    let mut saved: Option<Position> = None;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while saved.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let item = tokio::time::timeout(left, r.next())
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "{tag}: nothing to read for 120s after {} ids (want {stop})",
+                    ids.len()
+                )
+            })?
+            .with_context(|| format!("{tag}: the stream failed after {} ids", ids.len()))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "{tag}: the server closed the stream after {} ids",
+                    ids.len()
+                )
+            })?;
+        match item {
+            Item::TableMap {
+                table_id,
+                schema: s,
+                table,
+                ..
+            } if s == schema && table == "t" => {
+                ours.insert(table_id);
+            }
+            Item::Rows {
+                table_id,
+                kind,
+                event,
+            } if ours.contains(&table_id) => {
+                ensure!(
+                    kind == RowsKind::Insert,
+                    "{tag}: only inserts are written to the case table, got {kind:?}"
+                );
+                for (before, after) in r.rows(table_id, &event)? {
+                    ensure!(
+                        before.is_none(),
+                        "{tag}: an insert event carries a before image"
+                    );
+                    let img = image("t", after)?
+                        .ok_or_else(|| anyhow!("{tag}: an insert with no after image"))?;
+                    let id = match img.first() {
+                        Some(Value::Int(i)) => *i,
+                        other => bail!("{tag}: bad id in the first column: {other:?}"),
+                    };
+                    ids.push(id);
+                    at_stop |= id == stop;
+                }
+            }
+            // The first boundary after our last row is our own group's: binlog groups are atomic,
+            // so no other session's commit can come between our rows event and its XID.
+            Item::Commit { pos } if at_stop => saved = Some(pos),
+            _ => {}
+        }
+    }
+    Ok((ids, saved.expect("the loop ends on a saved position")))
+}
+
+/// #567: a consumer that stops polling `next()` while its target drains must not pay for its own
+/// pause with the server's global `net_write_timeout`.
+///
+/// Two readers pause on the same source, on the same 24 MB of backlog the server has to write to
+/// each of them, so both dump threads sit blocked in their write. One asked for 2 s of session
+/// `net_write_timeout` at connect, the other for 600 s:
+///
+/// * the 2 s reader's dump thread is gone from the process list, and the time it took sits inside
+///   `[2s, 2s + slack]` — a kill that cannot have come from the global, which the case reads and
+///   requires at 30 s at least;
+/// * at that same moment the 600 s reader's dump thread is still there, and its stream still
+///   delivers every id it had not polled: two identically paused readers, one dead and one alive,
+///   is the SESSION-not-GLOBAL half of the proof (a global timeout takes both);
+/// * the dead one reconnects from the position it saved before the pause and reads the backlog
+///   through the sentinel: its ids before the pause and its ids after the resume are one contiguous
+///   run with nothing lost and nothing repeated.
+///
+/// What each family's dump thread is caught doing while it blocks is printed, not assumed — the
+/// states differ (MySQL's `Sending to client` against MariaDB's queue thread) and the measured
+/// difference belongs in the PR body, not in a skip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
+    on_all_servers(
+        "stream_stalled_dump_dies_at_its_session_net_write_timeout",
+        |name, dsn| async move {
+            let mut w = connect(&dsn).await?;
+            let info = server_info(&mut w).await?;
+            ensure!(
+                info.flavor.is_mysql_family(),
+                "no binlog dump thread on a {:?} source",
+                info.flavor
+            );
+            let global = common::scalar_i64(&mut w, "SELECT @@GLOBAL.net_write_timeout").await?;
+            ensure!(
+                global >= NWT_GLOBAL_FLOOR_S,
+                "@@GLOBAL.net_write_timeout is {global}s on {} and the case needs at least \
+                 {NWT_GLOBAL_FLOOR_S}s to tell a session kill from a global one (both families \
+                 default to 60; raise it for this run instead of losing the proof)",
+                info.version
+            );
+
+            // Two accounts, because the process list tells dump threads apart by their replica
+            // user and nothing else. REPLICATION SLAVE only: a dump asks for nothing else, and no
+            // default database is granted because a dump uses none.
+            let schema = unique_schema("nwt");
+            let sfx = format!("{:x}", seed() & 0xff_ffff);
+            let user_a = format!("lvnwta{sfx}");
+            let user_b = format!("lvnwtb{sfx}");
+            w.query_drop(format!("CREATE DATABASE `{schema}`")).await?;
+            w.query_drop(format!(
+                "CREATE TABLE `{schema}`.t (id INT PRIMARY KEY, pad VARCHAR({NWT_PAD}) NOT NULL) \
+                 ENGINE=InnoDB"
+            ))
+            .await?;
+            for u in [&user_a, &user_b] {
+                w.query_drop(format!("CREATE USER '{u}'@'%' IDENTIFIED BY 'pw'"))
+                    .await?;
+                w.query_drop(format!("GRANT REPLICATION SLAVE ON *.* TO '{u}'@'%'"))
+                    .await?;
+            }
+            let opts = |user: &str| -> Result<Opts> {
+                let dsn = dsn.replacen("lv:lv@", &format!("{user}:pw@"), 1);
+                Ok(OptsBuilder::from_opts(replica_opts(&dsn)?)
+                    .db_name(None::<String>)
+                    .into())
+            };
+            let died = SessionVar::new("net_write_timeout", NWT_DIED_S)?;
+            let lives = SessionVar::new("net_write_timeout", NWT_LIVES_S)?;
+            let last_id = NWT_SEEN + NWT_BULK + 1;
+
+            let res = async {
+                // The backlog first, with nobody connected: nothing blocks while it is written.
+                let start = current_position(&mut w).await?;
+                nwt_insert(&mut w, &schema, 1, NWT_SEEN).await?;
+                nwt_insert(&mut w, &schema, NWT_SEEN + 1, NWT_SEEN + NWT_BULK).await?;
+                nwt_insert(&mut w, &schema, last_id, last_id).await?;
+
+                // A pauses here, at 2 s. Its clock starts at the connect, because that is the
+                // request the server's dump thread starts writing on.
+                let t0 = Instant::now();
+                let mut a = BinlogReader::connect_session(
+                    opts(&user_a)?,
+                    server_id(),
+                    info.flavor,
+                    &start,
+                    None,
+                    Duration::ZERO,
+                    None,
+                    &[died.clone()],
+                )
+                .await
+                .context("connecting the reader that must be killed")?;
+                let (seen_a, saved) = nwt_read(&mut a, &schema, NWT_SEEN, "A(paused)").await?;
+                ensure!(
+                    seen_a == (1..=NWT_SEEN).collect::<Vec<_>>(),
+                    "A delivered {seen_a:?} before its pause, want 1..={NWT_SEEN}"
+                );
+
+                // B pauses the same way at 600 s: same source, same backlog, same blocked write.
+                let mut b = BinlogReader::connect_session(
+                    opts(&user_b)?,
+                    server_id(),
+                    info.flavor,
+                    &start,
+                    None,
+                    Duration::ZERO,
+                    None,
+                    &[lives.clone()],
+                )
+                .await
+                .context("connecting the reader that must survive")?;
+                let (seen_b, _) = nwt_read(&mut b, &schema, NWT_SEEN, "B(paused)").await?;
+                ensure!(
+                    seen_b == (1..=NWT_SEEN).collect::<Vec<_>>(),
+                    "B delivered {seen_b:?} before its pause, want 1..={NWT_SEEN}"
+                );
+
+                // Wait for the server to end A's dump thread, and take B's state in the same read:
+                // that instant is the whole proof, so nothing may run between the two observations.
+                let mut watch = connect(&dsn).await?;
+                let watch = tokio::sync::Mutex::new(&mut watch);
+                let mut last_a: Vec<(u64, String, String)> = Vec::new();
+                let mut with_a_gone: Vec<(u64, String, String)> = Vec::new();
+                let after = {
+                    let r = common::wait_until(
+                        "the server to end A's dump thread",
+                        Duration::from_secs(90),
+                        || {
+                            let w = &watch;
+                            let last_a = &mut last_a;
+                            let with_a_gone = &mut with_a_gone;
+                            let (user_a, user_b) = (&user_a, &user_b);
+                            async move {
+                                let all = nwt_dumps(&mut **w.lock().await).await?;
+                                let a = nwt_mine(&all, user_a);
+                                if !a.is_empty() {
+                                    *last_a = a;
+                                    return Ok(false);
+                                }
+                                *with_a_gone = nwt_mine(&all, user_b);
+                                Ok(true)
+                            }
+                        },
+                    )
+                    .await;
+                    let after = t0.elapsed();
+                    r?;
+                    after
+                };
+                println!(
+                    "[{name}] {:?} v{}: global net_write_timeout {global}s, A's session {}s, B's \
+                     session {}s; A's dump thread last seen {last_a:?}, gone after {after:?}; B's \
+                     dump thread at that instant {with_a_gone:?}",
+                    info.flavor, info.version, NWT_DIED_S, NWT_LIVES_S
+                );
+                ensure!(
+                    after >= Duration::from_secs(NWT_DIED_S as u64 - 1),
+                    "A's dump thread was ended after {after:?}, sooner than the {}s its own session \
+                     was set to: something other than net_write_timeout ended it (last state \
+                     {last_a:?})",
+                    NWT_DIED_S
+                );
+                ensure!(
+                    after <= Duration::from_secs(NWT_DIED_S as u64) + NWT_SLACK,
+                    "A's dump thread lived {after:?} on a {}s session timeout while the global is \
+                     {global}s: the session value did not govern the kill (last state {last_a:?})",
+                    NWT_DIED_S
+                );
+                ensure!(
+                    with_a_gone.len() == 1,
+                    "at A's death the server held {} dump thread(s) of B (session {}s, paused \
+                     exactly like A's {}s one): a global timeout takes both, so what was read here \
+                     would not be the session value",
+                    with_a_gone.len(),
+                    NWT_LIVES_S,
+                    NWT_DIED_S
+                );
+
+                // And not only in the process list: B's stream is live at the reader level too,
+                // with the whole backlog it never polled still in order behind it.
+                let (b_ids, _) = nwt_read(&mut b, &schema, NWT_SEEN + NWT_BULK, "B(resumed)").await?;
+                ensure!(
+                    b_ids == ((NWT_SEEN + 1)..=(NWT_SEEN + NWT_BULK)).collect::<Vec<_>>(),
+                    "B read {} ids after its pause, want {}..={}",
+                    b_ids.len(),
+                    NWT_SEEN + 1,
+                    NWT_SEEN + NWT_BULK
+                );
+                b.close().await?;
+
+                // The resume: the dead reader comes back at the position it saved before the pause.
+                // It asks for the long timeout again — this is the connection a consumer keeps, and
+                // it is about to pause again; A's 2 s was the one that had to die.
+                drop(a);
+                let mut a2 = BinlogReader::connect_session(
+                    opts(&user_a)?,
+                    server_id(),
+                    info.flavor,
+                    &saved,
+                    None,
+                    Duration::ZERO,
+                    None,
+                    &[lives],
+                )
+                .await
+                .context("resuming the killed reader from its saved position")?;
+                let (a2_ids, end) = nwt_read(&mut a2, &schema, last_id, "A(resumed)").await?;
+                let mut stitched = seen_a.clone();
+                stitched.extend(a2_ids.iter().copied());
+                let want: Vec<i64> = (1..=last_id).collect();
+                let first_missing = want
+                    .iter()
+                    .zip(stitched.iter())
+                    .find(|(w, g)| w != g)
+                    .map(|(w, g)| format!("expected {w}, got {g}"))
+                    .unwrap_or_else(|| "none".into());
+                ensure!(
+                    stitched == want,
+                    "the pause lost or repeated rows: {} ids before it (1..={}) and {} after the \
+                     resume at {saved} ({}..), want the contiguous run 1..={last_id}; first \
+                     difference: {first_missing} ({} ids read in total)",
+                    seen_a.len(),
+                    NWT_SEEN,
+                    a2_ids.len(),
+                    a2_ids.first().copied().unwrap_or_default(),
+                    stitched.len(),
+                );
+                ensure!(
+                    end != saved,
+                    "the resume from {saved} read {last_id} rows and did not move the position"
+                );
+                println!("[{name}] resumed at {saved}, converged at {end}: {last_id} rows, none \
+                          lost or repeated");
+                a2.close().await?;
+                Ok(())
+            }
+            .await;
+
+            for u in [&user_a, &user_b] {
+                w.query_drop(format!("DROP USER IF EXISTS '{u}'@'%'"))
+                    .await
+                    .ok();
+            }
+            w.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"))
+                .await
+                .ok();
+            res
         },
     )
     .await;
