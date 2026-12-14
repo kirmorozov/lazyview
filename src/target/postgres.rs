@@ -3591,14 +3591,21 @@ mod live {
                 )
                 .await
                 .unwrap();
-            let bound_lock: String = row.get(0);
-            let bound_unit: Option<String> = row.get(1);
+            // Read as the guard's PGR rule asks — `try_get` into an `Option<String>`, so a column
+            // that is not the text this test expects, or a NULL `unit`, is an Err the assertion
+            // prints instead of a panic (#667's two panics were exactly this read).
+            let got = (
+                row.try_get::<_, Option<String>>(0)
+                    .map_err(|e| format!("{f}: pg_settings.setting: {e}")),
+                row.try_get::<_, Option<String>>(1)
+                    .map_err(|e| format!("{f}: pg_settings.unit: {e}")),
+            );
             drop(row);
             bound_pool.disconnect();
             assert_eq!(
-                (bound_lock.as_str(), bound_unit.as_deref()),
-                ("5000", Some("ms")),
-                "{f}: the #416 row-lock bound of the write session"
+                got,
+                (Ok(Some("5000".to_string())), Ok(Some("ms".to_string()))),
+                "{f}: the #416 row-lock bound of the write session, as `pg_settings` answers it"
             );
         }
     }
@@ -3626,9 +3633,11 @@ mod live {
             let f = &server.flavor;
             let db = Db::new(server, "tgt_lwb").await.unwrap();
             let s = db.schema.clone();
+            // Schema-qualified, like every table of this module: `Db::new` creates the schema the
+            // run cleans up, it does not point the session's search_path at it.
             db.exec(&[
-                "CREATE TABLE gated (id integer PRIMARY KEY, v text)",
-                "INSERT INTO gated VALUES (1, 'x')",
+                &format!("CREATE TABLE {s}.gated (id integer PRIMARY KEY, v text)"),
+                &format!("INSERT INTO {s}.gated VALUES (1, 'x')"),
             ])
             .await
             .unwrap();

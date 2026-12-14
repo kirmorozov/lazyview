@@ -3321,7 +3321,10 @@ jobs:
         # printed SKIP instead of running is red here, never green as a skip (the #521 TLS leg's
         # shape). These legs prove the statements no engine suite reaches (the CONCURRENTLY
         # reconcile's refusal sweep, `hand_made`, the ownership marker, both materialized filters,
-        # the keyless surplus delete, the fence) and pin the engine-driven ones directly.
+        # the keyless surplus delete, the fence) and pin the engine-driven ones directly. Since #416 the
+        # first two of them are the write session's row-lock bound: the session carries it
+        # (`pool_backends_…`, read back from `pg_settings`) and a row a foreign transaction holds
+        # answers at it (`a_held_row_answers_…`, SQLSTATE 55P03, the contention the engine retries).
         if: always() && !cancelled() && steps.servers-up.outcome == 'success'
         timeout-minutes: 15
         run: |
@@ -3332,12 +3335,15 @@ jobs:
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
               --color never --test-threads=1 --exact --nocapture \
               target::postgres::live::pool_backends_carry_the_session_and_their_pid \
+              target::postgres::live::a_held_row_answers_the_write_at_the_bound \
               target::postgres::live::catalog_probes_read_a_built_table \
               target::postgres::live::hand_made_indexes_are_classified \
               target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
               target::postgres::live::write_statements_update_and_read_a_live_table \
               target::postgres::live::fence_terminates_the_fenced_backend 2>&1 | tee "$log"
-            for t in pool_backends_carry_the_session_and_their_pid catalog_probes_read_a_built_table \
+            for t in pool_backends_carry_the_session_and_their_pid \
+                     a_held_row_answers_the_write_at_the_bound \
+                     catalog_probes_read_a_built_table \
                      hand_made_indexes_are_classified declared_indexes_converge_and_invalid_ones_are_swept \
                      write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend; do
               grep -qF "SKIP target::postgres::live::$t:" "$log" \
