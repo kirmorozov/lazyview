@@ -998,25 +998,38 @@ fn reg_one_lag_retry_per_target_at_a_time() {
             // ~1 s, so both lines are owed within seconds. 20 s is the margin over the engine's
             // own schedule, and still far below the 50 s the flush used to stand still: that is
             // what makes these two waits the proof rather than a race.
+            // The held write answers as a failed write, and the 1205 on its line says its lock wait
+            // expired — at the engine's bound, not at the server's 50 s. Which line carries it
+            // depends on which path wrote it, and this leg stands on both: a target that is already
+            // behind (which both are here, step 1 having refused their writes) is retried by
+            // `lag_service`, and `lag_end` reports a failed attempt as `lagged target refresh
+            // failed`, while a target the flush still writes itself reports the same failed write as
+            // `write failed: …; retrying`. The two are one event seen from two paths; the 1205 on the
+            // line that names THIS view and THIS target is what the bound produced, and the 20 s is
+            // the bound that says the server's own wait was not paid.
+            let answered = |view: &str, target: &str| {
+                logged(view, target, "Lock wait timeout exceeded", from)
+                    * (logged(view, target, "write failed", from)
+                        + logged(view, target, "lagged target refresh failed", from))
+            };
             wait_until(
                 "t1's held write answered as a failed write",
                 Duration::from_secs(20),
                 || {
-                    let n = logged("r_lag_units", "t1", "write failed", from)
-                        * logged("r_lag_units", "t1", "Lock wait timeout exceeded", from);
+                    let n = answered("r_lag_units", "t1");
                     async move { Ok(n > 0) }
                 },
             )
             .await?;
             // And the flush did not stand behind it: the second view's refresh took its turn while
-            // `t1`'s write was still held at its gate, and that write answered the same bounded way
-            // (before #416 this line came ~50 s after the previous one, as the quote above shows).
+            // `t1`'s write was still held at its gate (both holders are still open here — they are
+            // committed only below), and that write answered the same bounded way. Before #416 this
+            // line came ~50 s after the previous one, as the quote above shows.
             wait_until(
                 "the next view's refresh while t1 was still held",
                 Duration::from_secs(20),
                 || {
-                    let n = logged("r_lag_hold", "t2", "write failed", from)
-                        * logged("r_lag_hold", "t2", "Lock wait timeout exceeded", from);
+                    let n = answered("r_lag_hold", "t2");
                     async move { Ok(n > 0) }
                 },
             )
