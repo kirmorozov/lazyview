@@ -531,7 +531,6 @@ impl Run {
             pgdb,
             ..
         } = self;
-        let eng = eng;
         if let Err(e) = eng.stop().await {
             ctx.log(format!("{leg}: engine stop failed: {e:#}"));
         }
