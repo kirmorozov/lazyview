@@ -57,7 +57,7 @@ use std::fmt::Write as _;
 
 use mysql_async::Value;
 
-use super::{Diff, Layout, Move, MvCol, Row2, Step, Surplus, UniqueCols, UniqueCycle};
+use super::{collate, Diff, Layout, Move, MvCol, Row2, Step, Surplus, UniqueCols, UniqueCycle};
 use crate::datum::{Datum, Key};
 
 /// What one row-level write of a chunk is. The order of the variants is the order the statements
@@ -110,13 +110,14 @@ struct Edge {
 
 /// The plan of a chunk of a table with a declared UNIQUE (see the module docs): fills `d`'s first
 /// group, its later ones and the cycle, rows sorted within every group as [`super::diff`] sorts
-/// them (`order`: the row key's positions, or a keyless chunk's unit positions — the lock order of
-/// #331).
+/// them (`order`: the row key's positions, or a keyless chunk's unit positions, compared as the
+/// target's index compares them — the lock order of #331, see [`collate`]).
 pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &[usize]) {
     let sets = &layout.declared_unique;
     let keys = Keys {
         keyless: d.by_unit,
         order,
+        cols: &layout.cols,
     };
     let live = pair_moves(layout, sets, &mut ops, keys);
     // Nodes: the ops (a paired-away `Insert` is dead and gets none of its own), then two barriers
@@ -177,7 +178,7 @@ pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &
             Ordering::Greater => false,
             Ordering::Equal => match (a.new, b.new) {
                 _ if a.kind == OpKind::Move => keys.cmp(&a.key, &b.key) == Ordering::Less,
-                (Some(x), Some(y)) => super::row_order(order, x, y) == Ordering::Less,
+                (Some(x), Some(y)) => super::row_order(keys.cols, order, x, y) == Ordering::Less,
                 _ => false,
             },
         };
@@ -200,23 +201,21 @@ pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &
 }
 
 /// How the ops' keys order (see [`Op::key`]): a row key by itself; a keyless chunk's whole row by
-/// its unit's positions first, so the statements of a group run in the unit order of #331.
+/// its unit's positions first, so the statements of a group run in the unit order of #331. Both
+/// as the target's index compares them ([`collate`]).
 #[derive(Clone, Copy)]
 struct Keys<'o> {
     keyless: bool,
     order: &'o [usize],
+    cols: &'o [MvCol],
 }
 
 impl Keys<'_> {
     fn cmp(self, a: &[Datum], b: &[Datum]) -> Ordering {
         if !self.keyless {
-            return a.cmp(b);
+            return collate::cmp_keys(self.cols, self.order, a, b);
         }
-        self.order
-            .iter()
-            .map(|&p| a[p].cmp(&b[p]))
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| a.cmp(b))
+        collate::cmp_rows(self.cols, self.order, a, b).then_with(|| a.cmp(b))
     }
 
     /// The row an op names in the ERROR text: its row key, or a keyless row's visible columns.
@@ -531,7 +530,7 @@ fn emit(ops: &[Op<'_>], live: &[bool], level: &[usize], d: &mut Diff, keys: Keys
         .map(|[replace, upsert, insert, moves, delete]| {
             let key_list = |v: &[usize]| -> Vec<Key> {
                 let mut k: Vec<Key> = v.iter().map(|&i| ops[i].key.clone()).collect();
-                k.sort_unstable();
+                k.sort_unstable_by(|a, b| keys.cmp(a, b));
                 k
             };
             let rows = |v: &[usize]| -> Vec<Vec<Value>> {
@@ -539,7 +538,7 @@ fn emit(ops: &[Op<'_>], live: &[bool], level: &[usize], d: &mut Diff, keys: Keys
                     .iter()
                     .map(|&i| ops[i].new.expect("internal: a write without its row"))
                     .collect();
-                r.sort_by(|a, b| super::row_order(order, a, b));
+                r.sort_by(|a, b| super::row_order(keys.cols, order, a, b));
                 r.into_iter().map(|r| r.1.clone()).collect()
             };
             let mut moves: Vec<Move> = moves
