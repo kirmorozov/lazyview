@@ -1242,13 +1242,11 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
         )
         .with_targets("source,tbad,tgood")];
         add_views(&mut c, &specs).await?;
-        let ov: Vec<(&str, &str)> = target_env(&[
+        let mut ov = target_env(&[
             ("tbad", tbad.dsn.as_str()),
             ("tgood", tgood.dsn.as_str()),
-        ])
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+        ]);
+        let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let mut eng = ctx.start_engine(&db, &ov)?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         let targets: HashMap<String, Db> = [
