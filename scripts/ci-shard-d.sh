@@ -80,7 +80,7 @@ read -ra cell_skips <<<"$skip_args"
   || { echo "::error::scripts/ci-cells.sh named no suite for shard $LV_MATRIX_RUN or no --skip list"; exit 1; }
 set +o pipefail
 mkdir -p "$LV_TEST_LOGS"
-# (C3 + D1: why each of shard D's two server-decided SKIPs is filtered this way, and
+# (C3 + D1: why each of shard D's three server-decided SKIPs is filtered this way, and
 #  where each is proved, is the paragraph above the step in .github/workflows/ci.yml.
 #  That paragraph sits in the workflow and not here because #482 moved it out of the run:
 #  block, the step used to be one GitHub expression with a length cap; the commands moved
@@ -114,11 +114,12 @@ if [ "$LV_MATRIX_RUN" = d ]; then
           lv_ddl_run="$lv_ddl_run $s"
           echo "$f $ver: decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table runs for real"
         fi
-        # gtid_mode is the MySQL family's variable, and the GTID leg of
-        # lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid is skipped for
-        # MariaDB by its own source (tests/lifecycle.rs:1982 `if !maria`): MariaDB's GTIDs
-        # are server-local seq_no/domain_id and the scenario does not ask about them, so
-        # every MariaDB flavor takes that test.
+        # gtid_mode is the MySQL family's variable, and both D1 tests
+        # (lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid and
+        # lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row) exempt MariaDB
+        # from their gtid_mode gate in their own source (tests/lifecycle.rs:2428 and :2824,
+        # `if !maria`): MariaDB's GTIDs are server-local seq_no/domain_id and neither
+        # scenario asks about gtid_mode, so every MariaDB flavor takes both tests.
         lv_lc_run="$lv_lc_run $s"
         ;;
       *)
@@ -126,35 +127,44 @@ if [ "$LV_MATRIX_RUN" = d ]; then
         # is a server behaviour this flavor does not have: it runs for real here.
         lv_ddl_run="$lv_ddl_run $s"
         echo "$f: not MariaDB: generated columns are in the row image, ddl_generated_and_invisible_columns_mid_table runs for real"
-        # D1: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid grows a GTID
-        # set and asks the server to resume by it, so on a server that assigns no GTIDs it
-        # can only print SKIP -- its own gate is gtid_mode != ON (tests/lifecycle.rs:1982-
-        # 1991, "ERROR 1781: @@SESSION.GTID_NEXT cannot be set ... when @@GLOBAL.GTID_MODE
-        # = OFF" makes the injector's set impossible, and a fabricated set cannot answer the
-        # resume question). CI's own compose pins mysql80 and percona84 without
-        # --gtid-mode=ON, so this is exactly those two flavors of the mysql group. The
-        # probe is the test's own predicate, read from the server, so a flavor that starts
-        # or stops assigning GTIDs moves between the two lists by itself.
+        # D1: two lifecycle tests have a GTID set as their subject, so on a server that
+        # assigns no GTIDs each can only print SKIP -- both gate on gtid_mode != ON, the
+        # same predicate in the same shape:
+        #   lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid grows a GTID set
+        #     and asks the server to resume by it (tests/lifecycle.rs:2428-2438; "ERROR 1781:
+        #     @@SESSION.GTID_NEXT cannot be set ... when @@GLOBAL.GTID_MODE = OFF" makes the
+        #     injector's set impossible, and a fabricated set cannot answer the resume
+        #     question);
+        #   lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row (#743) grows
+        #     the server's set while a small save is held, then checks the set the row owes
+        #     is not priced out (tests/lifecycle.rs:2824-2834): with no GTIDs there is no set
+        #     to grow and none for the row to owe.
+        # CI's own compose pins mysql80 and percona84 without --gtid-mode=ON, so this is
+        # exactly those two flavors of the mysql group. The probe is the tests' own
+        # predicate, read from the server, so a flavor that starts or stops assigning GTIDs
+        # moves between the two lists by itself, for both tests at once.
         gtid=$(docker compose exec -T "$f" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT @@GLOBAL.gtid_mode"')
         if [ "$gtid" = ON ]; then
           lv_lc_run="$lv_lc_run $s"
-          echo "$f: gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid runs for real"
+          echo "$f: gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid and lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row run for real"
         else
           lv_lc_skip="$lv_lc_skip $s"
-          echo "$f: gtid_mode=$gtid: the server assigns no GTIDs, so the scenario is filtered for this flavor; the resume-by-GTID leg runs for real against this group's gtid_mode=ON flavors (the proof loop after the gate)"
+          echo "$f: gtid_mode=$gtid: the server assigns no GTIDs, so both D1 scenarios (resume by GTID, slow small save) are filtered for this flavor; each runs for real against this group's gtid_mode=ON flavors (the proof loop after the gate)"
         fi
         ;;
     esac
   done
   LV_DDL_SKIP_FILTER="--skip ddl_generated_and_invisible_columns_mid_table"
-  [ -n "$lv_lc_skip" ] && LV_LIFECYCLE_FILTER="--skip lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid"
+  # Both D1 tests in one filter: one probe decides them, and lv_shard_d_proof reads the
+  # filter only for "was anything filtered", so each test's proof call takes the same value.
+  [ -n "$lv_lc_skip" ] && LV_LIFECYCLE_FILTER="--skip lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid --skip lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row"
   # Every cell that filters one of these has a flavor in the group that can pass it, so the
   # proof loops below run it there. A group where NO flavor can pass a filtered test would
   # leave the read to another cell; say so loudly rather than let the filter sit unproven.
   [ -n "$lv_ddl_skip" ] && [ -z "$lv_ddl_run" ] \
     && echo "::warning title=ddl STORED columns filtered with no flavor to prove it::no flavor of $LV_MATRIX_GROUP decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table must be read in a cell that has one (the mysql group's shard D, mariadb106/mariadb1011)"
   [ -n "$LV_LIFECYCLE_FILTER" ] && [ -z "$lv_lc_run" ] \
-    && echo "::warning title=GTID cursor test filtered with no flavor to prove it::no flavor of $LV_MATRIX_GROUP runs with gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid must be read in a cell that has one (the mysql group's gtid_mode=ON flavors, every MariaDB flavor)"
+    && echo "::warning title=GTID tests filtered with no flavor to prove them::no flavor of $LV_MATRIX_GROUP runs with gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid and lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row must be read in a cell that has one (the mysql group's gtid_mode=ON flavors, every MariaDB flavor)"
 fi
 # D2: the supervisor-off cell runs the engine with LAZYVIEW_SUPERVISOR=off, and
 # catchup::reg_one_lag_retry_per_target_at_a_time is the concurrent flush race (#391): with
@@ -351,9 +361,15 @@ if [ "$LV_MATRIX_RUN" = d ]; then
         || { echo "::error::$test did not run and pass against $f alone; this run is the proof the group-wide --skip $test relies on"; exit 1; }
     done
   }
-  # D1's proof, same shape and same reason for existing: a group-wide --skip, so the read
-  # of the filtered leg has to be a single-flavor run (--exact: the one test it proves).
+  # D1's proofs, same shape and same reason for existing: a group-wide --skip, so the read
+  # of each filtered test has to be a single-flavor run (--exact: the one test it proves),
+  # one call per test so each gets its own log and its own `... ok` gate. The slow-save run
+  # costs its own scenario time per gtid_mode=ON flavor (about 8 s for four flavors in the
+  # group-wide run of main 920d01e5); the test asserts the 150 s hold bound never fired, so
+  # that bound is spent only by a run that is about to fail.
   lv_shard_d_proof lifecycle lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid \
+    "$LV_LIFECYCLE_FILTER" "$lv_lc_run"
+  lv_shard_d_proof lifecycle lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row \
     "$LV_LIFECYCLE_FILTER" "$lv_lc_run"
 fi
 # D2's own self-check, same shape: the filter above is only honest while that test runs in
