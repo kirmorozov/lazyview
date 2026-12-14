@@ -4903,7 +4903,11 @@ enum Target {
     Pg {
         pgdb: pg::PgDb,
         p1: Proxy,
-        gate: Option<PgGate>,
+        /// Boxed for size, not for ownership: the gate holds two PostgreSQL clients, which would make
+        /// this variant the large one of the two (clippy's `large_enum_variant`), and a leg holds
+        /// exactly one `Target` and never copies it — the same reason the two readers of
+        /// `src/source/mod.rs` are allowed their size.
+        gate: Option<Box<PgGate>>,
     },
 }
 
@@ -4998,7 +5002,7 @@ impl Target {
                 *gate = Some(c);
             }
             Self::Pg { pgdb, gate, .. } => {
-                *gate = Some(PgGate::open(pgdb, view, app).await?);
+                *gate = Some(Box::new(PgGate::open(pgdb, view, app).await?));
             }
         }
         Ok(())
