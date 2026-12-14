@@ -289,22 +289,24 @@ impl ExportSession {
             self.slot,
             rows.len(),
         );
-        let row = rows.first().expect("checked to be exactly one row above");
+        let cells = rows.first().expect("checked to be exactly one row above");
         anyhow::ensure!(
-            row.len() == EXPORT_COLUMNS.len(),
+            cells.len() == EXPORT_COLUMNS.len(),
             "CREATE_REPLICATION_SLOT {} answered {} columns and not the four documented ones \
              ({})",
             self.slot,
-            row.len(),
+            cells.len(),
             EXPORT_COLUMNS.join(", "),
         );
         // Simple-query cells are raw text bytes, read exactly as documented (only the snapshot
         // name may be NULL) and never pasted onward unexamined: the UTF-8 check keeps even a
         // hostile answer to a named column's error, in the same shape `try_get` gives the
-        // extended-protocol reads elsewhere.
+        // extended-protocol reads elsewhere. This is not a tokio_postgres row read: `cells` is
+        // the walsender's `QueryRow`, a `Vec<Option<Bytes>>` (pgwire-replication 0.5.0), so
+        // `cells.get(i)` is a slice lookup returning an `Option` and cannot panic.
         let mut cols = [None; 4];
         for (i, what) in EXPORT_COLUMNS.iter().enumerate() {
-            cols[i] = match row.get(i).and_then(|c| c.as_deref()) {
+            cols[i] = match cells.get(i).and_then(|c| c.as_deref()) {
                 None => None,
                 Some(bytes) => Some(std::str::from_utf8(bytes).with_context(|| {
                     format!("CREATE_REPLICATION_SLOT column {i} ({what}) is not valid UTF-8")
