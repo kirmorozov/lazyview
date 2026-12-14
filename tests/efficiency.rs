@@ -25,7 +25,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -195,11 +195,25 @@ async fn start_leg(
 
     let specs: Vec<ViewSpec> = match family {
         Family::Mysql => specs.to_vec(),
-        Family::Pg => specs
-            .iter()
-            .cloned()
-            .map(|s| s.with_targets("pg"))
-            .collect(),
+        Family::Pg => {
+            // Every view moves to the PostgreSQL target, except the upstream of a chain: an
+            // upstream MV has to exist where the engine watches it (`src/engine/plan.rs:149`
+            // refuses a chained view whose upstream lives only on other instances), so the chain's
+            // leaf moves and its upstream row set stays on the source. Both still answer to the
+            // oracle; see [`source_only_upstreams`].
+            let ups = source_only_upstreams(specs);
+            specs
+                .iter()
+                .cloned()
+                .map(|s| {
+                    if ups.contains(&s.name) {
+                        s.with_targets("source")
+                    } else {
+                        s.with_targets("pg")
+                    }
+                })
+                .collect()
+        }
     };
     let env: Vec<(String, String)> = match &pgdb {
         Some(p) => target_env(&[("pg", &p.dsn)]),
@@ -228,13 +242,38 @@ async fn start_leg(
     })
 }
 
+/// The views of `specs` a PostgreSQL leg must leave on the `source` target: the upstream of a
+/// chain. `src/engine/plan.rs:149` refuses a view that reads a materialized view living only on
+/// other instances — "chained views need the upstream view on target `source`" — because the
+/// engine reads the upstream rows from the source to know which units to rebuild. So the leg keeps
+/// the upstream where the engine can watch it and still moves the reader, which is the view whose
+/// rows the PostgreSQL write path materializes and therefore the one whose statements these
+/// budgets count. Derived from the specs instead of a name list: an upstream is a view some other
+/// spec of the set reads, which in this suite is `v_customer_stats` under `v_vip_stats` and
+/// `v_tier_revenue` of `common::workload::ecommerce_views()`.
+fn source_only_upstreams(specs: &[ViewSpec]) -> HashSet<String> {
+    let mut ups = HashSet::new();
+    for s in specs {
+        if specs.iter().any(|o| {
+            o.name != s.name
+                && o.select
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .any(|w| w.eq_ignore_ascii_case(&s.name))
+        }) {
+            ups.insert(s.name.clone());
+        }
+    }
+    ups
+}
+
 /// Runs one case over BOTH target families: first the MySQL-family leg exactly as this file has
 /// always run it (same tag prefix, same corpus, same budgets), then the same case with the views
 /// on a PostgreSQL target.
 ///
 /// The PostgreSQL leg is the `with_pg` shape of `tests/indexes.rs:1221`: the MySQL source stays
-/// the source, the views move to the PostgreSQL target, and each leg that reaches a real server
-/// prints one `PG-LEG` line past libtest's capture (`common::pg::leg_ran`). So a run of one of the
+/// the source, the views move to the PostgreSQL target (except a chain's upstream, which the
+/// engine requires on the source — [`source_only_upstreams`]), and each leg that reaches a real
+/// server prints one `PG-LEG` line past libtest's capture (`common::pg::leg_ran`). So a run of one of the
 /// six names takes exactly one of three shapes, and only two of them are green:
 ///
 /// * cells (no `LAZYVIEW_TEST_PG_DSNS`): MySQL leg for real, PostgreSQL leg prints the note of
@@ -272,7 +311,7 @@ where
     pg::leg_ran(&ctx.test, "pg-target", &server);
     let r = match start_leg(
         ctx,
-        &format!("{tag}_src_pg"),
+        &format!("{tag}_tgt"),
         specs,
         sizes,
         pre,
@@ -353,7 +392,7 @@ fn hammer_statements(order: i64, line_base: i64, pay_base: i64) -> Vec<String> {
 
 #[test]
 fn efficiency_dedup_30_writes_one_unit() {
-    scenario("eff_dedup", |ctx| async move {
+    scenario("efficiency_dedup_30_writes_one_unit", |ctx| async move {
         let specs = vec![
             ViewSpec::new(
                 "ev_order_full",
@@ -468,21 +507,24 @@ async fn dedup_30_writes_one_unit(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
 
 #[test]
 fn efficiency_unreferenced_columns_cost_nothing() {
-    scenario("eff_unref", |ctx| async move {
-        both_families(
-            &ctx,
-            "eff_unref",
-            &ecommerce_views(),
-            Sizes::scaled(),
-            &[],
-            &[
-                ("LAZYVIEW_BATCH_WINDOW_MS", "100"),
-                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
-            ],
-            unreferenced_columns_cost_nothing,
-        )
-        .await
-    });
+    scenario(
+        "efficiency_unreferenced_columns_cost_nothing",
+        |ctx| async move {
+            both_families(
+                &ctx,
+                "eff_unref",
+                &ecommerce_views(),
+                Sizes::scaled(),
+                &[],
+                &[
+                    ("LAZYVIEW_BATCH_WINDOW_MS", "100"),
+                    ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+                ],
+                unreferenced_columns_cost_nothing,
+            )
+            .await
+        },
+    );
 }
 
 /// The body of `efficiency_unreferenced_columns_cost_nothing`, on one family: writes to columns no
@@ -538,8 +580,10 @@ async fn unreferenced_columns_cost_nothing(ctx: Arc<Ctx>, mut leg: Leg) -> Resul
 
 #[test]
 fn efficiency_one_row_fans_out_once_per_view() {
-    scenario("eff_fanout", |ctx| async move {
-        let specs = vec![
+    scenario(
+        "efficiency_one_row_fans_out_once_per_view",
+        |ctx| async move {
+            let specs = vec![
             ViewSpec::new("pv_filter", Kind::Incremental, "SELECT id, sku, price FROM products WHERE price > 0"),
             ViewSpec::new("pv_expr", Kind::Incremental, "SELECT id, UPPER(name) AS uname, price * 2 AS dbl FROM products"),
             ViewSpec::new(
@@ -554,20 +598,21 @@ fn efficiency_one_row_fans_out_once_per_view() {
                 "SELECT p.id, MAX(p.price) AS price, SUM(inv.qty) AS qty FROM products p LEFT JOIN inventory inv ON inv.product_id = p.id GROUP BY p.id",
             ),
         ];
-        both_families(
-            &ctx,
-            "eff_fanout",
-            &specs,
-            Sizes::tiny(),
-            &[],
-            &[
-                ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
-                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
-            ],
-            one_row_fans_out_once_per_view,
-        )
-        .await
-    });
+            both_families(
+                &ctx,
+                "eff_fanout",
+                &specs,
+                Sizes::tiny(),
+                &[],
+                &[
+                    ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
+                    ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+                ],
+                one_row_fans_out_once_per_view,
+            )
+            .await
+        },
+    );
 }
 
 /// The body of `efficiency_one_row_fans_out_once_per_view`, on one family: one row feeding N views
@@ -619,41 +664,45 @@ async fn one_row_fans_out_once_per_view(ctx: Arc<Ctx>, mut leg: Leg) -> Result<(
 
 #[test]
 fn efficiency_output_neutral_updates_write_nothing() {
-    scenario("eff_noop", |ctx| async move {
-        let specs = vec![
-            ViewSpec::new(
-                "nv_skus",
-                Kind::Incremental,
-                "SELECT id, sku FROM products WHERE price > 5",
-            ),
-            ViewSpec::new(
-                "nv_cat_counts",
-                Kind::Incremental,
-                "SELECT category, COUNT(*) AS n FROM products GROUP BY category",
-            ),
-            ViewSpec::new(
-                "nv_active",
-                Kind::Incremental,
-                "SELECT active, COUNT(*) AS n FROM products GROUP BY active",
-            ),
-        ];
-        // The row the cases move in and out of the filters, put in the filter once up front.
-        let pre =
-            ["UPDATE products SET price = 10.00, category = 'books', active = 1 WHERE id = 1"];
-        both_families(
-            &ctx,
-            "eff_noop",
-            &specs,
-            Sizes::tiny(),
-            &pre,
-            &[
-                ("LAZYVIEW_BATCH_WINDOW_MS", "2000"),
-                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
-            ],
-            output_neutral_updates_write_nothing,
-        )
-        .await
-    });
+    scenario(
+        "efficiency_output_neutral_updates_write_nothing",
+        |ctx| async move {
+            let specs = vec![
+                ViewSpec::new(
+                    "nv_skus",
+                    Kind::Incremental,
+                    "SELECT id, sku FROM products WHERE price > 5",
+                ),
+                ViewSpec::new(
+                    "nv_cat_counts",
+                    Kind::Incremental,
+                    "SELECT category, COUNT(*) AS n FROM products GROUP BY category",
+                ),
+                ViewSpec::new(
+                    "nv_active",
+                    Kind::Incremental,
+                    "SELECT active, COUNT(*) AS n FROM products GROUP BY active",
+                ),
+            ];
+            // The row the cases move in and out of the filters, put in the filter once up front.
+            let pre = [
+                "UPDATE products SET price = 10.00, category = 'books', active = 1 WHERE id = 1",
+            ];
+            both_families(
+                &ctx,
+                "eff_noop",
+                &specs,
+                Sizes::tiny(),
+                &pre,
+                &[
+                    ("LAZYVIEW_BATCH_WINDOW_MS", "2000"),
+                    ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+                ],
+                output_neutral_updates_write_nothing,
+            )
+            .await
+        },
+    );
 }
 
 /// The body of `efficiency_output_neutral_updates_write_nothing`, on one family: updates that leave
@@ -722,7 +771,7 @@ async fn output_neutral_updates_write_nothing(ctx: Arc<Ctx>, mut leg: Leg) -> Re
 
 #[test]
 fn efficiency_big_transaction() {
-    scenario("eff_bigtxn", |ctx| async move {
+    scenario("efficiency_big_transaction", |ctx| async move {
         let keep = [
             "v_order_lines",
             "v_line_details",
@@ -839,7 +888,7 @@ async fn big_transaction(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
 /// most about one rebuild per view per interval, and the views converge afterwards.
 #[test]
 fn efficiency_full_refresh_cadence() {
-    scenario("eff_cadence", |ctx| async move {
+    scenario("efficiency_full_refresh_cadence", |ctx| async move {
         // Full-refresh copies of the workload's v_distinct_methods / v_events_big: DISTINCT and
         // PK-less sources are maintained incrementally now, so NOW() (non-deterministic) keeps
         // these plans Full while the always-true predicate leaves the rows as in the workload.
