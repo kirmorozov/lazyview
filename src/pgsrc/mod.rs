@@ -80,5 +80,14 @@ mod fn_vocab;
 #[cfg(all(test, feature = "service"))]
 mod group_scope;
 
+/// The live proof of the PostgreSQL jsonb and text unit keys (PR S4e): the legs that run the
+/// shapes `crate::dialect::Scoping::POSTGRES` answers `jsonb_units` for — a `jsonb` column against
+/// an untyped parameter in the unit filter's single `= $n` and in its multi-row `IN` list, the two
+/// arrows splitting `jsonb` from unquoted `text`, and a `jsonb_*` result compared by value — against
+/// the servers the CI `integration-pgsrc` job starts. Same gate and same reason as [`fn_vocab`]:
+/// `crate::dialect` may not reach `crate::livetest`, and it is here that the claim is measured.
+#[cfg(all(test, feature = "service"))]
+mod jsonb_units;
+
 #[cfg(test)]
 mod tests;

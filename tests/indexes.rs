@@ -4057,8 +4057,11 @@ async fn budget_refusal(ctx: &Ctx, tag: &str, case: &Case, name: &str) -> Result
 /// wide declaration is over — as a B-tree key that is 5 × 255 × 4 = 5100 bytes before the two
 /// columns no B-tree indexes whole, so it is far past `MY_KEY_BYTES` 3072), and `x1`…`x10` are ten
 /// more `VARCHAR(255)` columns so the 17-part case declares over columns the view really has rather
-/// than over the same one twice. The rows are neutral text; `ftsneedle` is the token the
-/// `MATCH … AGAINST` leg searches for — longer than `innodb_ft_min_token_size` (3) and no stopword.
+/// than over the same one twice, and `blb` is one `BLOB` — the type #660's guard is about: InnoDB
+/// builds a FULLTEXT over character and text columns only, so a FULLTEXT over it is refused by
+/// lazyview's own rule and never handed to the server. The rows are neutral text; `ftsneedle` is the
+/// token the `MATCH … AGAINST` leg searches for — longer than `innodb_ft_min_token_size` (3) and no
+/// stopword.
 fn bx() -> &'static [&'static str] {
     let mut create = String::from("CREATE TABLE documents (id INT PRIMARY KEY");
     for i in 1..=5 {
@@ -4068,7 +4071,9 @@ fn bx() -> &'static [&'static str] {
     for i in 1..=10 {
         create.push_str(&format!(", x{i} VARCHAR(255) NOT NULL"));
     }
-    create.push(')');
+    // Last, so the pinned value list below keeps its positions: the BINARY string of the corpus,
+    // the one column no FULLTEXT rule of either product accepts.
+    create.push_str(", blb BLOB NULL)");
     let mut insert = String::from("INSERT INTO documents VALUES ");
     for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
         if i > 0 {
@@ -4085,7 +4090,7 @@ fn bx() -> &'static [&'static str] {
         for _ in 1..=10 {
             insert.push_str(",'x'");
         }
-        insert.push(')');
+        insert.push_str(",'blb')");
     }
     own_strs(vec![
         Box::leak(create.into_boxed_str()),
@@ -4096,11 +4101,12 @@ fn bx() -> &'static [&'static str] {
 /// The (a) script's projection: every column of `BX` keeps its own type in the view, which is what
 /// the FULLTEXT rules are read from.
 const SEL_DOCS: &str = "SELECT id, t1, t2, t3, t4, t5, body, notes, x1, x2, x3, x4, x5, x6, x7, \
-                        x8, x9, x10 FROM documents";
+                        x8, x9, x10, blb FROM documents";
 
-/// (a) the five declarations of the case, over `BX`'s view: the wide FULLTEXT #648 says is refused,
+/// (a) the six declarations of the case, over `BX`'s view: the wide FULLTEXT #648 says is refused,
 /// the same columns twice as a B-tree (the 7-column key, and the 5-column one whose ONLY fault is
-/// its 5100 bytes), a FULLTEXT over 17 columns, and a FULLTEXT over the view's `INT` column.
+/// its 5100 bytes), a FULLTEXT over 17 columns, a FULLTEXT over the view's `INT` column, and a
+/// FULLTEXT over its `BLOB` column (#660's guard).
 const FT_WIDE: &str =
     "CREATE FULLTEXT INDEX ft_wide ON doc_search (t1, t2, t3, t4, t5, body, notes)";
 const BT_WIDE: &str = "CREATE INDEX i_wide ON doc_search (t1, t2, t3, t4, t5, body, notes)";
@@ -4108,6 +4114,9 @@ const BT_BYTES: &str = "CREATE INDEX i_bytes ON doc_search (t1, t2, t3, t4, t5)"
 const FT_MANY: &str = "CREATE FULLTEXT INDEX ft_many ON doc_search (t1, t2, t3, t4, t5, body, \
                        notes, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10)";
 const FT_INT: &str = "CREATE FULLTEXT INDEX ft_id ON doc_search (id)";
+/// #660's guard: `BLOB` is a BINARY string, which neither product builds a FULLTEXT over, so the
+/// refusal is lazyview's own rule and the statement is never sent.
+const FT_BLOB: &str = "CREATE FULLTEXT INDEX ft_blb ON doc_search (blb)";
 
 /// The seven columns of `FT_WIDE`, as `SHOW CREATE TABLE` and `MATCH … AGAINST` must spell them.
 const FT_WIDE_COLS: &[&str] = &["t1", "t2", "t3", "t4", "t5", "body", "notes"];
@@ -4116,17 +4125,18 @@ const FT_WIDE_COLS: &[&str] = &["t1", "t2", "t3", "t4", "t5", "body", "notes"];
 /// built as written, while every B-tree keeps the byte budget.
 /// `happy + edge · MYF (mysql80, mysql84, mariadb1011 — the flavors the issue names) · PG: n/a,
 /// E9 (`idx_fulltext_refused_on_pg`) owns the PostgreSQL refusal`
-/// (a) `CREATE VIEW doc_search AS SELECT id, t1 … x10 FROM documents;` + `CREATE FULLTEXT INDEX
+/// (a) `CREATE VIEW doc_search AS SELECT id, t1 … x10, blb FROM documents;` + `CREATE FULLTEXT INDEX
 /// ft_wide ON doc_search (t1, t2, t3, t4, t5, body, notes);` — five `VARCHAR(255)` (5100 bytes at
 /// utf8mb4) plus two `TEXT`, a key no B-tree of this family can hold; (b) corpus `BX`; (c) the
 /// index is BUILT as `FULLTEXT KEY `ft_wide` (`t1`, `t2`, `t3`, `t4`, `t5`, `body`, `notes`)` —
 /// whole columns, no prefix on any of them — and `MATCH … AGAINST` is answered from it, `EXPLAIN`
 /// naming `ft_wide` as the key it chose. (d) the refusals that ARE the FULLTEXT's own rules, each
 /// one ERROR line naming the index, the view and the rule, with the view `ready` and maintained
-/// without it (owner 2026-12-01): 17 columns over `MAX_KEY_PARTS` 16, and an `INT` column where the
-/// family indexes only character and text. (e) the B-tree legs, which #648 must not touch: the same
-/// columns as a B-tree are still refused by `MY_KEY_BYTES`, both the 7-column key and the
-/// 5-`VARCHAR(255)` one.
+/// without it (owner 2026-12-01): 17 columns over `MAX_KEY_PARTS` 16, an `INT` column and a `BLOB`
+/// column where the family indexes only character and text (#660) — and none of the three is ever a
+/// statement the server was asked to refuse, which the binlog says. (e) the B-tree legs, which #648
+/// must not touch: the same columns as a B-tree are still refused by `MY_KEY_BYTES`, both the
+/// 7-column key and the 5-`VARCHAR(255)` one.
 #[test]
 fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
     scenario(
@@ -4254,7 +4264,8 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                 budget_refusal(&ctx, tag, c, name).await?;
             }
 
-            // (e) the two refusals that ARE the FULLTEXT's own rules.
+            // (e) the three refusals that ARE the FULLTEXT's own rules: each one recorded, each one
+            // ONE ERROR line, none of them ever a statement the server was asked to refuse.
             for (tag, decl, name, words) in [
                 (
                     "idx_ft_parts_cap",
@@ -4268,6 +4279,24 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                     FT_INT,
                     "ft_id",
                     &["fulltext", "int", "ft_id", "doc_search"][..],
+                ),
+                (
+                    // #660's guard (owner, 2026-12-13): a `BLOB` is a BINARY string and InnoDB
+                    // builds a FULLTEXT over `CHAR`/`VARCHAR`/`TEXT` only, so this is lazyview's own
+                    // named refusal — the same line the `INT` column earns — and not whatever raw
+                    // error the server would have answered with.
+                    "idx_ft_blob_column",
+                    FT_BLOB,
+                    "ft_blb",
+                    &[
+                        "fulltext",
+                        "blob",
+                        "char",
+                        "varchar",
+                        "text",
+                        "ft_blb",
+                        "doc_search",
+                    ][..],
                 ),
             ] {
                 let c = Box::leak(Box::new(Case {
@@ -4305,6 +4334,17 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                 ensure!(
                     got.iter().all(|(n, ..)| n != name),
                     "FT-648 (e): the refused FULLTEXT `{name}` was created anyway: {got:?}",
+                );
+                // …and the SERVER never answered it either: the reason is lazyview speaking for the
+                // product (#332), not a server error quoted back. That is the witness here, and not
+                // the binlog: a `CREATE INDEX` the server refuses is an atomic DDL that failed, and a
+                // failed DDL leaves no event at all, so the binlog reads the same whether the
+                // statement was asked and refused or never asked. The record says which.
+                ensure!(
+                    !msg.contains("Server error") && !msg.contains("ERROR 1"),
+                    "FT-648 (e): {name}: a FULLTEXT the product's own rule refuses is refused \
+                     before anything is sent, so the record must be lazyview's own words and not a \
+                     server error quoted back: {msg:?}"
                 );
                 drop(_db);
                 eng.stop().await?;
@@ -8631,6 +8671,26 @@ fn reported_lines(log: &std::path::Path, needle: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The ERROR lines of the engine log that say a carried hand-made index the target refused — the
+/// count #627's cases hold at ONE (owner 2026-12-04: a hand-made index the new table cannot take is
+/// one `ERROR`, said once and then forgotten). Counted the way [`failed_error_lines`] counts the
+/// ERROR of a refused declaration, and NOT with [`reported_lines`]: the write path has its own line
+/// about the same values (the operator's own duplicate row cannot be applied to the target while the
+/// operator's own `UNIQUE` is on it), which is one `WARN` of a different subject and not a second
+/// refusal of the carry.
+fn carried_error_lines(log: &std::path::Path, index: &str) -> Result<Vec<String>> {
+    let needle = format!("hand-made index `{index}`");
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| l.contains(&needle))
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "ERROR")
+        })
+        .map(str::to_string)
+        .collect())
+}
+
 /// Every line of the engine's log that names `needle`, at ANY level — for the cases whose contract is
 /// "exactly one line, and it is this one", where the ERROR/WARN filter of [`reported_lines`] would
 /// read as silence and call it a pass.
@@ -9456,6 +9516,482 @@ fn idx_a_carry_naming_a_declared_index_never_costs_the_view_it_pg_target() {
             ensure!(
                 rec.is_empty(),
                 "{id} (c): the declaration was never refused, nothing is failed: {rec:?}"
+            );
+            eng.stop().await?;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            Ok(())
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// #627 — the hand-made index a rebuild carried onto the new table, which that table REFUSES
+//
+// The owner's rule (2026-12-04): an index of the operator's that the new table cannot take is
+// logged ONCE as an ERROR and forgotten. It is never retried, never repaired, and it never stalls
+// the view or anything else on the target. Before #627 the engine did the opposite in silence: a
+// carried index has no statement of lazyview's, so the failure record of #469 had no fingerprint
+// to key it by (no ERROR, nothing in `failed_indexes`), while `fold_converged` kept the whole carry
+// armed — so every recheck of the target sent the statement the server had already refused again,
+// for as long as the view lived.
+//
+// The shape is one the OLD table took and the NEW one cannot: a UNIQUE index over a column whose
+// values stop being distinct. The rebuild is a type change of another column the view reads, so
+// neither the definition nor the index line moves — only the table the carry is applied to.
+// ---------------------------------------------------------------------------------------------
+
+/// Corpus `BT`: `A`'s shape with the text column whose type the case changes (the rebuild trigger)
+/// and with `n`, the column the operator's UNIQUE index is made over — distinct in the seed, and
+/// duplicated by the row the case inserts before the rebuild.
+const BT: &[&str] = &[
+    "CREATE TABLE items (id INT PRIMARY KEY, owner_id INT NOT NULL, n INT NOT NULL, \
+     body VARCHAR(64) NOT NULL DEFAULT '')",
+    "INSERT INTO items VALUES (1,1,7,'alpha'),(2,1,8,'beta'),(3,2,9,'gamma')",
+];
+
+/// A plain projection, so every view column keeps the source column's own declared type: the type
+/// the rebuild renders the new table from is the one the source column carries (an aggregate of
+/// `body` would not be the VARCHAR the operator's key was made over).
+const SEL_BODY: &str = "SELECT id, owner_id, n, body FROM items";
+
+/// What #627's view declares: one plain index, which the rebuild and the refused carry must both
+/// leave alone. (`&'static`, because a `Case` is read by name long after the case opened.)
+const BODY_DECLS: &[&str] = &["CREATE INDEX i_owner ON item_body (owner_id)"];
+const BODY_DECLARED: &[Decl] = &[decl("i_owner", &["owner_id"])];
+
+/// The view of #627's case, on its own so its schema and its engine log name it.
+const BODY_VIEW: &str = "item_body";
+
+/// The two indexes the operator makes by hand on the MySQL-family table, both of them one the
+/// table takes today: the UNIQUE over `n` the rebuild will refuse, and a plain one that must
+/// survive it untouched. (The PostgreSQL leg writes the same two in its own dialect, on the target's
+/// own schema.)
+const HM_UNIQUE: &str = "CREATE UNIQUE INDEX hm_n ON item_body (n)";
+const HM_PLAIN: &str = "CREATE INDEX hm_ok ON item_body (owner_id)";
+
+/// #627 on the MySQL family, where the carried index is attempted twice per rebuild — on the
+/// shadow table before the swap, and online after it — and the online refusal used to be the silent
+/// endless one.
+/// `edge · MYF`
+/// (a) `CREATE VIEW item_body AS SELECT id, owner_id, n, body FROM items;` + `CREATE INDEX i_owner
+/// ON item_body (owner_id)`; by hand `CREATE UNIQUE INDEX hm_n ON item_body (n)` and `CREATE INDEX
+/// hm_ok ON item_body (owner_id)`; (b) corpus `BT`; (c) after the rebuild: the view is `ready` and
+/// its data is right, `i_owner` and `hm_ok` are on the table and `hm_n` is not, the refusal is ONE
+/// ERROR line naming the index, the view, the target and the server's own reason, the persisted
+/// carry is cleared, and neither two more rechecks nor a restart sends the refused statement again
+/// (the binlog counts the statements, `carry_indexes` is the record of the forgetting).
+#[test]
+fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten() {
+    scenario(
+        "idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten",
+        |ctx| async move {
+            let id = "idx_627_carried";
+            let case = Case {
+                id,
+                tag: "idx_627",
+                ddl: BT,
+                view: BODY_VIEW,
+                select: SEL_BODY,
+                decls: BODY_DECLS,
+                declared: BODY_DECLARED,
+                err: &[],
+                pg: false,
+            };
+            let spec = spec_of(&case, None);
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
+            settle(
+                &mut eng,
+                &mut sc,
+                id,
+                BODY_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            myf_wait_idx(&mut eng, &mut sc, id, BODY_VIEW, &["i_owner"], t_ready()).await?;
+            // (a) the operator's own indexes, made while the table takes both.
+            exec(&mut sc, HM_UNIQUE).await?;
+            exec(&mut sc, HM_PLAIN).await?;
+            let schema = scalar(&mut sc, "SELECT DATABASE()")
+                .await?
+                .unwrap_or_default();
+            // The binlog marker: everything after it that names `hm_n` on the LIVE table is a
+            // statement of the engine's, which is what counts the re-sends #627 is about.
+            let since = myf_binlog_pos(&mut sc).await?;
+            let swaps = myf_swaps(&eng.log_path, BODY_VIEW)?;
+            // (a) the rebuild: a column the view reads changes type, and the row that makes the
+            // operator's UNIQUE impossible comes in with it.
+            exec(&mut sc, "INSERT INTO items VALUES (4,1,7,'delta')").await?;
+            exec(&mut sc, "ALTER TABLE items MODIFY body TEXT NOT NULL").await?;
+            // (c) the whole of what the engine owes after the swap, waited for as one state: the
+            // table swapped, the refusal SAID, and the carry FORGOTTEN on disk. Bounded, 50 ms polls.
+            // The timeout path is where this case says what #627 looks like from the outside: the
+            // record still holding the entry (every pass from here owes the statement the server
+            // refused) and the log saying nothing about it.
+            let deadline = std::time::Instant::now() + t_ready();
+            let mut said = carried_error_lines(&eng.log_path, "hm_n")?;
+            let mut carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
+            loop {
+                eng.check_alive()?;
+                if myf_swaps(&eng.log_path, BODY_VIEW)? > swaps
+                    && said.iter().any(|l| l.contains("hm_n"))
+                    && carry.as_deref() == Some("")
+                {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    let sent = myf_binlog_statements(&mut sc, &since, &schema)
+                        .await?
+                        .into_iter()
+                        .filter(|s| {
+                            let s = s.to_ascii_lowercase();
+                            s.contains("hm_n") && !s.contains("__lv_new")
+                        })
+                        .collect::<Vec<_>>();
+                    bail!(
+                        "{id} (c): a rebuild whose carried hand-made index the target refused must \
+                         say it ONCE and forget it. It did not: the table swapped {} time(s), the \
+                         lines naming `hm_n` are {said:?}, `_lazyview_state.carry_indexes` is \
+                         {carry:?} (an armed entry is the refused statement going out again at \
+                         every recheck), and the LIVE table was asked for `hm_n` {} time(s): \
+                         {sent:?}",
+                        myf_swaps(&eng.log_path, BODY_VIEW)? - swaps,
+                        sent.len(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                said = carried_error_lines(&eng.log_path, "hm_n")?;
+                carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
+            }
+            // (c) ONE line, and it is an ERROR that names everything an operator needs.
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.len() == 1,
+                "{id} (c): a carried index the target refuses is ONE error: {said:?}",
+            );
+            let line = said[0].to_ascii_lowercase();
+            ensure!(
+                line.contains("hm_n")
+                    && line.contains(BODY_VIEW)
+                    && line.contains("source")
+                    && line.contains("duplicate"),
+                "{id} (c): the one line must be the ERROR that names the index, the view, the \
+                 target and the server's own reason: {}",
+                said[0]
+            );
+            // (c) the table: what the operator kept, kept; what the target refused, not there; the
+            // declaration intact.
+            let got = myf_idx(&mut sc, BODY_VIEW).await?;
+            ensure!(
+                got.iter()
+                    .any(|(n, c, _, _)| n == "hm_ok"
+                        && c.iter().map(String::as_str).eq(["owner_id"]))
+                    && got.iter().any(|(n, ..)| n == "i_owner")
+                    && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): the refused index must be the only one of them missing (the view keeps \
+                 its declaration and the operator keeps the index the table takes): {got:?}",
+            );
+            // (c) a carried index is not a declaration: nothing of it goes into the failed record,
+            // which is keyed by a statement lazyview never had.
+            let rec = failed_record(&mut sc, BODY_VIEW, "source").await?;
+            ensure!(
+                rec.is_empty(),
+                "{id} (c): a hand-made index is not a declared one, so nothing of it is recorded \
+                 failed: {rec:?}",
+            );
+            // (c) and the view itself went on working through all of it.
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "after #627's rebuild",
+            )
+            .await?;
+            // (c) two more rechecks of the target: the refused statement is not sent again, and no
+            // line is said again.
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 2 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): the periodic pass did not run twice more to be measured against"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
+            let evs = myf_binlog_statements(&mut sc, &since, &schema).await?;
+            // What the binlog can say here, and what it cannot. The engine's own carried creates of
+            // this rebuild went to the shadow the swap then renamed, so they are in the window under
+            // `<view>__lv_new` — `hm_ok` among them is the witness that the reader and the window
+            // work. For the LIVE table a `CREATE INDEX` the server REFUSES is an atomic DDL that
+            // failed, and a failed DDL leaves no event at all: so the count of an accepted `hm_n` is
+            // what this says (zero: the refused key never became part of the table), and whether the
+            // statement can go out again is what the RECORD answers — an entry still in
+            // `carry_indexes` is a statement the next pass owes.
+            ensure!(
+                evs.iter().any(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.contains("hm_ok") && s.contains("__lv_new")
+                }),
+                "{id} (c): the binlog window holds no create of the carried `hm_ok` on the shadow \
+                 either, so it cannot witness anything about `hm_n` (the reader or the window is \
+                 wrong): {evs:?}"
+            );
+            let sent = evs
+                .iter()
+                .filter(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.contains("hm_n") && !s.contains("__lv_new")
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            ensure!(
+                said.len() == 1 && carry.as_deref() == Some("") && sent.len() <= 1,
+                "{id} (c): two rechecks later the record is {carry:?} (an entry still in it is a \
+                 statement the next pass owes), the lines naming `hm_n` are {said:?} (one is the \
+                 most the rule allows), and the live table accepted `hm_n` {} time(s): {sent:?}",
+                sent.len(),
+            );
+            // (c) a restart: the carry is a record, and the record says nothing.
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            settle(
+                &mut eng,
+                &mut sc,
+                id,
+                BODY_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads > base {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): the start did not ask this target for its index set"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
+            let got = myf_idx(&mut sc, BODY_VIEW).await?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
+            ensure!(
+                said.is_empty() && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): a start re-created (or re-refused) an index the target had refused: \
+                 the new engine says {said:?} and the table carries {got:?}",
+            );
+            ensure!(
+                carry.as_deref() == Some(""),
+                "{id} (c): a start re-armed the carry the last pass forgot: {carry:?}"
+            );
+            let sent = myf_binlog_statements(&mut sc, &since, &schema)
+                .await?
+                .into_iter()
+                .filter(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.contains("hm_n") && !s.contains("__lv_new")
+                })
+                .count();
+            ensure!(
+                sent <= 1,
+                "{id} (c): across the rechecks and a restart the live table ACCEPTED `hm_n` \
+                 {sent} time(s), where one is the most a rebuild can owe; the record above is \
+                 empty, so the engine has nothing left to send at all",
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// #627 with PostgreSQL as the target, which is where the deferred carry was made for: a PG rebuild
+/// cannot name the operator's index while the live table still owns the name (names are
+/// schema-wide), so every carried index is created by the online pass AFTER the swap — the pass
+/// that refused it in silence and stayed armed. The same case, the same rule, PostgreSQL's own
+/// duplicate-key answer, and `CREATE INDEX CONCURRENTLY`'s aftermath: the INVALID leftover goes
+/// with the refusal (#626's cleanup is the one that may drop it, and only it).
+/// `edge · PG target`
+/// (a) #627's script materialized on `pg`; by hand the operator's two indexes on the target's own
+/// schema; (b) corpus `BT`; (c) as the MySQL-family case: one ERROR, the carry cleared, the view
+/// and the other indexes unaffected, nothing re-sent after two rechecks or a restart.
+#[test]
+fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_pg_target() {
+    scenario(
+        "idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_pg_target",
+        |ctx| async move {
+            let id = "idx_627_carried_pg";
+            let case = Case {
+                id,
+                tag: "idx_627pg",
+                ddl: BT,
+                view: BODY_VIEW,
+                select: SEL_BODY,
+                decls: BODY_DECLS,
+                declared: BODY_DECLARED,
+                err: &[],
+                pg: true,
+            };
+            let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+                ctx.log(format!(
+                    "{id}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                     integration-pg job, step `indexes (postgres target)`)"
+                ));
+                return Ok(());
+            };
+            pg::leg_ran(&ctx.test, id, &server);
+            let pgdb = pg::new_pg_db(&server, case.tag).await?;
+            let spec = spec_of(&case, Some("pg"));
+            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &ov).await?;
+            let client = pg::connect(&pgdb.dsn).await?;
+            let schema = pgdb.schema.clone();
+            settle(&mut eng, &mut sc, id, BODY_VIEW, "pg", "ready", t_ready()).await?;
+            // The declaration, under whichever physical name this schema gives it (E7).
+            let over = |n: &str, cols: &[String], want: &[&str]| -> bool {
+                cols.iter().map(|c| c.as_str()).eq(want.iter().copied()) && !engine_key(n)
+            };
+            pg_wait_idx_where(
+                &mut eng,
+                &client,
+                id,
+                &schema,
+                BODY_VIEW,
+                t_ready(),
+                |got| got.iter().any(|(n, c, ..)| over(n, c, &["owner_id"])),
+            )
+            .await?;
+            // (a) the operator's own indexes, on the target, while the table takes both.
+            client
+                .batch_execute(&format!(
+                    "CREATE UNIQUE INDEX hm_n ON \"{schema}\".\"{BODY_VIEW}\" (n); \
+                     CREATE INDEX hm_ok ON \"{schema}\".\"{BODY_VIEW}\" (owner_id)"
+                ))
+                .await
+                .context("the operator's hand-made indexes on the PostgreSQL target")?;
+            // (a) the rebuild.
+            let swapped = pg_table_oid(&client, &schema, BODY_VIEW).await?;
+            exec(&mut sc, "INSERT INTO items VALUES (4,1,7,'delta')").await?;
+            exec(&mut sc, "ALTER TABLE items MODIFY body TEXT NOT NULL").await?;
+            // (c) swapped, said once, forgotten on disk. Bounded, 50 ms polls; the timeout path says
+            // how many target passes ran with the carry still armed, which on main is the re-send of
+            // #627 counted in the only place a PostgreSQL re-send leaves a trace.
+            let passes = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            let mut said = carried_error_lines(&eng.log_path, "hm_n")?;
+            let mut carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
+            loop {
+                eng.check_alive()?;
+                if pg_table_oid(&client, &schema, BODY_VIEW).await? != swapped
+                    && said.iter().any(|l| l.contains("hm_n"))
+                    && carry.as_deref() == Some("")
+                {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    bail!(
+                        "{id} (c): a PostgreSQL rebuild whose carried hand-made index the target \
+                         refused must say it ONCE and forget it — the carry is the only place its \
+                         shape is kept, so an armed record is the refused statement going out at \
+                         every recheck, which is #627. The live name still points at {swapped} or \
+                         the refusal was never said or the record is still armed: {} target pass(es) \
+                         ran since the rebuild, the lines naming `hm_n` are {said:?}, the record is \
+                         {carry:?}",
+                        eng.snapshot().index_catalog_reads - passes,
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                said = carried_error_lines(&eng.log_path, "hm_n")?;
+                carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
+            }
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.len() == 1,
+                "{id} (c): the refusal of a carried index is ONE error: {said:?}",
+            );
+            let line = said[0].to_ascii_lowercase();
+            ensure!(
+                line.contains("hm_n")
+                    && line.contains(BODY_VIEW)
+                    && line.contains("pg")
+                    && (line.contains("duplicate") || line.contains("unique")),
+                "{id} (c): the one line must name the index, the view, the target and the \
+                 server's own reason: {}",
+                said[0]
+            );
+            let got = pg_idx(&client, &schema, BODY_VIEW).await?;
+            // The declaration and the operator's plain index are both over `owner_id`: two indexes
+            // the engine does not own must still be there (the physical name of the declared one
+            // depends on the other views of the schema, E7, so the count is what this leg can ask).
+            let over_owner = got
+                .iter()
+                .filter(|(n, c, ..)| over(n, c, &["owner_id"]))
+                .count();
+            ensure!(
+                got.iter().any(|(n, c, ..)| n == "hm_ok" && over(n, c, &["owner_id"]))
+                    && over_owner >= 2
+                    && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): the operator's refused index must be gone (with the INVALID leftover of \
+                 the refused CONCURRENTLY build), the declaration and the operator's other index \
+                 untouched: {got:?}",
+            );
+            let rec = failed_record(&mut sc, BODY_VIEW, "pg").await?;
+            ensure!(
+                rec.is_empty(),
+                "{id} (c): nothing of a hand-made index belongs in the failed record of \
+                 declarations: {rec:?}",
+            );
+            // (c) two more rechecks, and no second sending of the refused statement.
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 2 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): the periodic pass did not run twice more to be measured against"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
+            let got = pg_idx(&client, &schema, BODY_VIEW).await?;
+            ensure!(
+                said.len() == 1
+                    && carry.as_deref() == Some("")
+                    && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): two rechecks later the record is {carry:?}, the table carries {got:?} \
+                 and the lines naming `hm_n` are {said:?}",
+            );
+            // (c) a start cannot undo a record that says nothing.
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            settle(&mut eng, &mut sc, id, BODY_VIEW, "pg", "ready", t_ready()).await?;
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
+            let got = pg_idx(&client, &schema, BODY_VIEW).await?;
+            let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
+            ensure!(
+                said.is_empty() && !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{id} (c): the start brought back (or re-refused) the index the target refused: \
+                 {said:?} / {got:?}",
+            );
+            ensure!(
+                carry.as_deref() == Some(""),
+                "{id} (c): the start re-armed the forgotten carry: {carry:?}"
             );
             eng.stop().await?;
             let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;

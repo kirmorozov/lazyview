@@ -147,7 +147,8 @@ pub(crate) fn analyze_for(
                 let why = format!(
                     "the planned SELECT is {n} bytes (limit {MAX_PLANNED_SQL}): too large to run on every refresh"
                 );
-                return lower::full_plan(def, default_schema, tables, &why).map(Outcome::Plan);
+                return lower::full_plan(def, default_schema, tables, &why, for_family)
+                    .map(Outcome::Plan);
             }
         }
     }
@@ -179,8 +180,11 @@ fn analyze_block(
             },
         );
     }
-    let plan_as_written = || analyze::plan_block(def, default_schema, tables).map(Outcome::Plan);
-    let full = |why: &str| lower::full_plan(def, default_schema, tables, why).map(Outcome::Plan);
+    let plan_as_written =
+        || analyze::plan_block_for(def, default_schema, tables, for_family).map(Outcome::Plan);
+    let full = |why: &str| {
+        lower::full_plan(def, default_schema, tables, why, for_family).map(Outcome::Plan)
+    };
     let set_op = matches!(def.query.body.as_ref(), SetExpr::SetOperation { .. });
     if !opts.internal_views && !(opts.branch_plans && set_op) && !needs_analysis(&def.query) {
         return plan_as_written();
@@ -275,7 +279,7 @@ fn analyze_block(
     }
     // (A WITH clause whose CTEs are all merged or unreferenced is dropped.)
     let planned: std::result::Result<ViewPlan, String> = if !b.rewritten && query.with.is_none() {
-        let p = analyze::plan_block(def, default_schema, tables)?;
+        let p = analyze::plan_block_for(def, default_schema, tables, for_family)?;
         match &p.mode {
             Mode::Full(r) if r == NULL_SIDE_KEY || r == "subquery" => Err(r.clone()),
             _ => Ok(p),

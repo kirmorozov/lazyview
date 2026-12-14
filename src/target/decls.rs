@@ -301,19 +301,17 @@ pub(crate) fn unique_cols<'a>(
 
 /// Whether a MySQL-family column can carry a FULLTEXT index: InnoDB indexes only the character
 /// and text types (E9: a FULLTEXT over `DECIMAL` is a named refusal, not a server error).
+///
+/// The BLOB family is deliberately NOT one of them (#660, guard note of 2026-12-09): a `BLOB` is a
+/// *binary* string, and both products document FULLTEXT over `CHAR`/`VARCHAR`/`TEXT` alone (MySQL 8.4
+/// §15.1.15, MariaDB's Full-text Indexes page). Listing `blob` here handed such a declaration to the
+/// server and reported whatever raw error it answered with; the index-failure rule says the engine
+/// says it itself, as the ONE named ERROR of [`fulltext_key`] — the same line the `INT` column earns,
+/// naming the index, the view, the product and the column's type.
 fn fulltext_capable(col: &crate::mv::MvCol) -> bool {
     matches!(
         col.data_type.to_ascii_lowercase().as_str(),
-        "char"
-            | "varchar"
-            | "tinytext"
-            | "text"
-            | "mediumtext"
-            | "longtext"
-            | "tinyblob"
-            | "blob"
-            | "mediumblob"
-            | "longblob"
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
     )
 }
 
@@ -2590,6 +2588,71 @@ mod tests {
                 "{dsn}: the refusal of the FULLTEXT over `id` must name the index, the view, the \
                  product that refused and the column type it refused: {msg}"
             );
+
+            // (d2) #660's guard: a BLOB is a BINARY string, and neither product builds a FULLTEXT
+            // over one, so it is refused HERE — the same named ERROR the `INT` column earns — and
+            // never handed to the server to answer with a raw error of its own. Every width of the
+            // family is pinned, because `fulltext_capable` once listed all four as capable.
+            for ty in [
+                "tinyblob",
+                "blob",
+                "mediumblob",
+                "longblob",
+                "varbinary(64)",
+            ] {
+                let lb = layout(&[col("id", "int"), col("blb", ty)]);
+                let (w, refused) = desired(
+                    "orders",
+                    &[ft_decl("ft_blb", &["blb"])],
+                    &lb,
+                    &srv(dsn),
+                    &naming(),
+                );
+                assert!(
+                    w.is_empty() && refused.len() == 1,
+                    "{dsn}: a FULLTEXT over `{ty}` is not a declaration this product takes, so it \
+                     is refused by lazyview's own rule before any statement: want={w:?} \
+                     refused={refused:?}"
+                );
+                let msg = &refused[0].reason;
+                assert!(
+                    refused[0].name == "ft_blb"
+                        && msg.contains("ft_blb")
+                        && msg.contains("orders")
+                        && msg.contains("FULLTEXT")
+                        && msg.contains(&format!("target {named}"))
+                        && msg.contains("character and text")
+                        && msg.contains(ty.split('(').next().unwrap()),
+                    "{dsn}: the refusal of the FULLTEXT over a `{ty}` column must be lazyview's own \
+                     rule — the index, the view, the product, the rule (character and text) and the \
+                     column's type: {msg}"
+                );
+                // And the statement never went out at all: a refusal of the checks carries the
+                // declaration's own text as its fingerprint, which is what records it failed.
+                assert_eq!(
+                    refused[0].stmts.len(),
+                    1,
+                    "{dsn}: a refused FULLTEXT is recorded failed like any declaration: {:?}",
+                    refused[0]
+                );
+            }
+            // The text family of the same name stays buildable: the guard reads the TYPE, never the
+            // name, and `TINYTEXT`/`MEDIUMTEXT`/`LONGTEXT` are what the documentation names.
+            for ty in ["tinytext", "text", "mediumtext", "longtext"] {
+                let lt = layout(&[col("id", "int"), col("txt", ty)]);
+                let (w, refused) = desired(
+                    "orders",
+                    &[ft_decl("ft_t", &["txt"])],
+                    &lt,
+                    &srv(dsn),
+                    &naming(),
+                );
+                assert!(
+                    refused.is_empty() && w.len() == 1,
+                    "{dsn}: a FULLTEXT over `{ty}` is one both products build (MySQL 8.4 §15.1.15): \
+                     want={w:?} refused={refused:?}"
+                );
+            }
         }
 
         // (e) PostgreSQL: the refusal the family has always given, word for word.
