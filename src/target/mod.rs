@@ -90,6 +90,7 @@ impl Kind {
         &self,
         opts: &Opts,
         lock_wait_s: u64,
+        row_lock_wait: Option<std::time::Duration>,
         metrics: &Metrics,
     ) -> Result<Conn> {
         match (self, opts) {
@@ -109,11 +110,11 @@ impl Kind {
                             ))
                         }
                     };
-                mysql::init_session(&mut c, lock_wait_s, metrics).await?;
+                mysql::init_session(&mut c, lock_wait_s, row_lock_wait, metrics).await?;
                 Ok(Conn::Mysql(c))
             }
             (Kind::Postgres, Opts::Postgres(d)) => {
-                postgres::PgConn::connect_target(d, lock_wait_s, CONNECT_TIMEOUT)
+                postgres::PgConn::connect_target(d, lock_wait_s, row_lock_wait, CONNECT_TIMEOUT)
                     .await
                     .map(Conn::Postgres)
             }
@@ -377,7 +378,13 @@ pub(crate) async fn while_answering<T>(
     let probe = move || -> Probe<'_> {
         Box::pin(async move {
             let c = kind
-                .connect(opts, crate::config::DEFAULT_LOCK_WAIT_S, metrics)
+                .connect(
+                    opts,
+                    crate::config::DEFAULT_LOCK_WAIT_S,
+                    // A liveness probe: connect and disconnect, no writes — no #416 bound.
+                    None,
+                    metrics,
+                )
                 .await?;
             let _ = c.disconnect().await;
             Ok(())
@@ -855,24 +862,40 @@ impl WriteErr {
 }
 
 /// The statements that give a new pooled connection the family's session settings. Dispatched
-/// once per pooled connection (never per statement).
-pub(crate) fn session_setup(kind: Kind, sql_mode: &str, lock_wait_s: u64) -> Vec<String> {
+/// once per pooled connection (never per statement). `row_lock_wait` is the #416 bound on one
+/// row-lock wait, set on the sessions that carry target writes (see
+/// [`crate::target::Kind::connect`]); `None` keeps the family's defaults for it.
+pub(crate) fn session_setup(
+    kind: Kind,
+    sql_mode: &str,
+    lock_wait_s: u64,
+    row_lock_wait: Option<std::time::Duration>,
+) -> Vec<String> {
     match kind {
-        Kind::Mysql => Vec::from(crate::dialect::mysql::session_setup(sql_mode, lock_wait_s)),
-        Kind::Postgres => postgres::session_setup(lock_wait_s),
+        Kind::Mysql => {
+            let mut stmts = Vec::from(crate::dialect::mysql::session_setup(sql_mode, lock_wait_s));
+            if let Some(bound) = row_lock_wait {
+                stmts.push(crate::dialect::mysql::innodb_lock_wait_setup(bound));
+            }
+            stmts
+        }
+        Kind::Postgres => postgres::session_setup(lock_wait_s, row_lock_wait),
     }
 }
 
 /// Applies the family's session settings to a fresh direct connection. One dispatch per
 /// connection setup. (The PostgreSQL connection applies them inside its `connect`.)
+/// `row_lock_wait`: the #416 row-lock bound for sessions that carry target writes (see
+/// [`Kind::connect`]); `None` on the source's and the engine's own sessions.
 pub(crate) async fn init_session(
     conn: &mut mysql_async::Conn,
     kind: Kind,
     lock_wait_s: u64,
+    row_lock_wait: Option<std::time::Duration>,
     metrics: &Metrics,
 ) -> Result<()> {
     match kind {
-        Kind::Mysql => mysql::init_session(conn, lock_wait_s, metrics).await,
+        Kind::Mysql => mysql::init_session(conn, lock_wait_s, row_lock_wait, metrics).await,
         Kind::Postgres => postgres::init_session(conn, lock_wait_s).await,
     }
 }

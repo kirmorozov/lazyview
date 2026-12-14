@@ -1433,7 +1433,14 @@ impl Engine {
                 .sup
                 .as_ref()
                 .expect("supervised refresh")
-                .write_endpoint(t, target.kind, &opts, &mode, self.cfg.lock_wait_s);
+                .write_endpoint(
+                    t,
+                    target.kind,
+                    &opts,
+                    &mode,
+                    self.cfg.lock_wait_s,
+                    self.cfg.target_lock_wait,
+                );
             jobs.push(supervisor::TargetJob {
                 name: t.clone(),
                 kind: target.kind,

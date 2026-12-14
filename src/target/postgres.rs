@@ -482,14 +482,31 @@ fn presence_marks(p: &Presence, value: &Datum) -> String {
 /// the text forms are stable even under an `ALTER ROLE ... SET`; `lock_timeout` bounds the
 /// general statement's wait for a table lock, the analogue of MySQL's `lock_wait_timeout` —
 /// the swap itself waits only its own `swap_lock_wait_s`, `SET LOCAL` inside its block.
-pub(crate) fn session_setup(lock_wait_s: u64) -> Vec<String> {
-    vec![
+/// `row_lock_wait` (#416) is the bound on one row-lock wait of a session that CARRIES TARGET
+/// WRITES: PostgreSQL's `lock_timeout` is native milliseconds and covers both lock kinds, so
+/// the write session's last `SET` narrows the general one to the (#416) bound — the swap stays
+/// unaffected (its `SET LOCAL` runs inside its own block), and a contended write expires at the
+/// bound (55P03) to be retried on the lag backoff instead of freezing the flush on the server's
+/// unbounded wait. `None` (every non-write session: the fence's own connect, the lock session,
+/// the source's catalog) keeps the general bound alone.
+pub(crate) fn session_setup(
+    lock_wait_s: u64,
+    row_lock_wait: Option<std::time::Duration>,
+) -> Vec<String> {
+    let mut stmts = vec![
         "SET TimeZone = 'UTC'".into(),
         "SET DateStyle = 'ISO'".into(),
         "SET bytea_output = 'hex'".into(),
         "SET extra_float_digits = 1".into(),
         format!("SET lock_timeout = '{}s'", lock_wait_s.max(1)),
-    ]
+    ];
+    if let Some(bound) = row_lock_wait {
+        stmts.push(format!(
+            "SET lock_timeout = '{}ms'",
+            bound.as_millis().max(1)
+        ));
+    }
+    stmts
 }
 
 /// Applies [`session_setup`] to a fresh connection — the pool's `setup` of PR T5 runs the same
@@ -529,11 +546,22 @@ pub(crate) async fn write_opts(
 pub(crate) struct PgPool {
     dsn: String,
     lock_wait_s: u64,
+    /// The #416 row-lock bound this pool's backends carry (see
+    /// [`session_setup`](super::session_setup)); the write pool of a target always has one.
+    row_lock_wait: Option<std::time::Duration>,
 }
 
 impl PgPool {
-    pub(crate) fn new(dsn: String, lock_wait_s: u64) -> Arc<PgPool> {
-        Arc::new(PgPool { dsn, lock_wait_s })
+    pub(crate) fn new(
+        dsn: String,
+        lock_wait_s: u64,
+        row_lock_wait: Option<std::time::Duration>,
+    ) -> Arc<PgPool> {
+        Arc::new(PgPool {
+            dsn,
+            lock_wait_s,
+            row_lock_wait,
+        })
     }
 
     /// One dedicated backend for a write op; the caller fences it with its `pid` and
@@ -545,6 +573,7 @@ impl PgPool {
         PgConn::connect_target(
             &self.dsn,
             self.lock_wait_s,
+            self.row_lock_wait,
             crate::supervisor::CONNECT_TIMEOUT,
         )
         .await
@@ -588,7 +617,7 @@ pub(crate) async fn fence_and_wait(
             || async {
                 // The two statements take no locks, so this connection needs no session settings
                 // beyond what connect applies — `kill_and_wait`'s bare `Conn::new`, the PG form.
-                let c = PgConn::connect(dsn, 0, crate::supervisor::CONNECT_TIMEOUT).await?;
+                let c = PgConn::connect(dsn, 0, None, crate::supervisor::CONNECT_TIMEOUT).await?;
                 let pid = id as i32;
                 // false (not an error) when the backend is already gone.
                 c.client
@@ -2599,7 +2628,7 @@ mod tests {
 
     #[test]
     fn session_setup_lists_the_five_settings() {
-        let s = session_setup(30);
+        let s = session_setup(30, None);
         assert_eq!(s.len(), 5);
         assert_eq!(s[0], "SET TimeZone = 'UTC'");
         assert_eq!(s[1], "SET DateStyle = 'ISO'");
@@ -2607,7 +2636,14 @@ mod tests {
         assert_eq!(s[3], "SET extra_float_digits = 1");
         assert_eq!(s[4], "SET lock_timeout = '30s'");
         // The analogue of MySQL's `lock_wait_timeout` never waits zero seconds.
-        assert_eq!(session_setup(0)[4], "SET lock_timeout = '1s'");
+        assert_eq!(session_setup(0, None)[4], "SET lock_timeout = '1s'");
+        // #416: the write session's last `SET lock_timeout` is the row-lock bound, in native
+        // milliseconds, narrowing the general one for that session alone (the swap's own
+        // `SET LOCAL` still wins inside its block).
+        let s = session_setup(30, Some(std::time::Duration::from_millis(5_000)));
+        assert_eq!(s.len(), 6);
+        assert_eq!(s[4], "SET lock_timeout = '30s'");
+        assert_eq!(s[5], "SET lock_timeout = '5000ms'");
     }
 
     fn layout(cols: Vec<MvCol>, n_visible: usize, unit_pos: Vec<usize>, primary: bool) -> Layout {
@@ -3483,7 +3519,7 @@ mod live {
     /// A fresh [`PgConn`] on the leg's DSN (the write pool's own connect: session settings,
     /// `pg_backend_pid()`, the server's version and the target floor included, T1.4).
     async fn conn(server: &Server) -> PgConn {
-        PgConn::connect_target(&server.dsn, 0, Duration::from_secs(30))
+        PgConn::connect_target(&server.dsn, 0, None, Duration::from_secs(30))
             .await
             .unwrap()
     }
@@ -3499,7 +3535,7 @@ mod live {
             return;
         };
         for server in &servers {
-            let pool = PgPool::new(server.dsn.clone(), 0);
+            let pool = PgPool::new(server.dsn.clone(), 0, None);
             let p = pool.conn().await.unwrap();
             let tz: String = p
                 .client
@@ -3540,6 +3576,30 @@ mod live {
             );
             assert!(p.pid > 0, "{f}: pg_backend_pid() read at connect");
             assert_eq!(listed.len(), 1, "{f}: the backend is listed while it lives");
+            // #416: the write pool that carries the row-lock bound really carries it — the
+            // backend's own answer, read from `pg_settings` in the GUC's base unit (ms), so the
+            // server's display formatting cannot move the assertion. `lock_wait_s` was 0 here, so
+            // without the second `SET` of `session_setup` this session would answer 1000 ms (the
+            // `max(1)` seconds bound above): the row-lock bound has to WIN for this session.
+            let bound_pool = PgPool::new(server.dsn.clone(), 0, Some(Duration::from_millis(5_000)));
+            let bound_conn = bound_pool.conn().await.unwrap();
+            let row = bound_conn
+                .client
+                .query_one(
+                    "SELECT setting, unit FROM pg_settings WHERE name = 'lock_timeout'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let bound_lock: String = row.get(0);
+            let bound_unit: Option<String> = row.get(1);
+            drop(row);
+            bound_pool.disconnect();
+            assert_eq!(
+                (bound_lock.as_str(), bound_unit.as_deref()),
+                ("5000", Some("ms")),
+                "{f}: the #416 row-lock bound of the write session"
+            );
         }
     }
 

@@ -435,7 +435,8 @@ impl Drop for Inflight<'_> {
 impl Endpoint {
     /// A pool of at most `max` connections, created on demand with the service's session
     /// settings (`sql_mode`: the permissive mode `target::init_session` sets, see there; a table
-    /// lock wait of at most `lock_wait_s` s) and never
+    /// lock wait of at most `lock_wait_s` s; a row-lock wait of at most `row_lock_wait` — the
+    /// #416 bound the write pools carry, `None` on the read pool) and never
     /// reset between uses, closing when idle for [`INACTIVE_TTL`]. `metric_kind` is the pool's
     /// gauge label (`read` / `write`); `kind` is the target family its connections speak.
     pub fn new(
@@ -446,6 +447,7 @@ impl Endpoint {
         max: usize,
         sql_mode: &str,
         lock_wait_s: u64,
+        row_lock_wait: Option<Duration>,
         metrics: &Metrics,
     ) -> Arc<Endpoint> {
         let max = max.max(1);
@@ -459,7 +461,12 @@ impl Endpoint {
                 Pool::Mysql(mysql_async::Pool::new(
                     OptsBuilder::from_opts(o.clone())
                         .pool_opts(pool_opts)
-                        .setup(crate::target::session_setup(kind, sql_mode, lock_wait_s)),
+                        .setup(crate::target::session_setup(
+                            kind,
+                            sql_mode,
+                            lock_wait_s,
+                            row_lock_wait,
+                        )),
                 ))
             }
             (crate::target::Kind::Postgres, crate::target::Opts::Postgres(dsn)) => {
@@ -468,6 +475,7 @@ impl Endpoint {
                 Pool::Postgres(crate::target::postgres::PgPool::new(
                     dsn.clone(),
                     lock_wait_s,
+                    row_lock_wait,
                 ))
             }
             _ => unreachable!("internal: target family and parsed DSN disagree"),
@@ -812,6 +820,9 @@ impl Supervisor {
             cfg.max_source,
             src_sql_mode,
             lock_wait_s,
+            // A read session takes no row locks of its own: the #416 bound belongs to the write
+            // pools alone (it narrows `lock_timeout` on PG, which the reads still want wide).
+            None,
             &metrics,
         );
         Some(Supervisor {
@@ -860,7 +871,9 @@ impl Supervisor {
 
     /// The write pool of target `name` (created on first use). `&self`: the supervisor is shared
     /// with the lock task, which ends its write ops through it (ruling 1), so nothing takes it
-    /// mutably; the map is held for the insert alone, across no await.
+    /// mutably; the map is held for the insert alone, across no await. `target_lock_wait` is the
+    /// #416 row-lock bound every backend of the pool carries from its session setup — one
+    /// statement per connection, never per statement.
     pub fn write_endpoint(
         &self,
         name: &str,
@@ -868,6 +881,7 @@ impl Supervisor {
         opts: &crate::target::Opts,
         sql_mode: &str,
         lock_wait_s: u64,
+        target_lock_wait: Duration,
     ) -> Arc<Endpoint> {
         let max = self.cfg.max_for_target(name);
         let metrics = self.metrics.clone();
@@ -883,6 +897,7 @@ impl Supervisor {
                     max,
                     sql_mode,
                     lock_wait_s,
+                    Some(target_lock_wait),
                     &metrics,
                 )
             })
@@ -2333,6 +2348,7 @@ mod tests {
             2,
             "ANSI",
             1,
+            Some(Duration::from_millis(5_000)),
             &Metrics::default(),
         )
     }

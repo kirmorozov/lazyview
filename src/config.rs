@@ -114,6 +114,15 @@ pub const DEFAULT_SWAP_LOCK_WAIT_S: u64 = 5;
 /// [`Config::target_timeout`]: Config::target_timeout
 pub const DEFAULT_TARGET_TIMEOUT_MS: u64 = 60_000;
 
+/// `LAZYVIEW_TARGET_LOCK_WAIT_MS` ([`Config::target_lock_wait`]) when the operator sets nothing:
+/// the bound on one row-lock wait of a target write session (#416), far below the servers' own
+/// defaults (MySQL-family `innodb_lock_wait_timeout` 50 s, PostgreSQL waits indefinitely), so one
+/// target whose rows a foreign transaction holds costs a bounded attempt and the lag backoff's
+/// retry, never a frozen flush.
+///
+/// [`Config::target_lock_wait`]: Config::target_lock_wait
+pub const DEFAULT_TARGET_LOCK_WAIT_MS: u64 = 5_000;
+
 /// Whether this build honours the `LAZYVIEW_TEST_*` hooks. They belong to the integration
 /// suites, which cargo always builds in the dev profile (`debug_assertions` on), so the tests
 /// keep every hook; a shipped binary has no test that could set one and reads none of them
@@ -211,6 +220,16 @@ pub struct Config {
     /// Upper bound for one write round-trip to a target (an unresponsive target must not stall
     /// the binlog loop).
     pub target_timeout: Duration,
+    /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (default 5000, floor 1000): the bound on one **row-lock
+    /// wait** of a target write session (#416). A target whose rows another transaction holds
+    /// must cost one bounded attempt plus the lag backoff's retry, not the server's own lock
+    /// wait (MySQL-family `innodb_lock_wait_timeout`, default 50 s) with the whole sequential
+    /// flush frozen behind it. Set per connection at its session setup (`SET SESSION
+    /// innodb_lock_wait_timeout`, the MySQL family; `SET lock_timeout`, PostgreSQL), never per
+    /// statement. The client-side bound stays [`Config::target_timeout`]: a write whose lock
+    /// wait expires answers as a failed write, the target keeps its owed units in `lag` /
+    /// `behind` (#214) and the same backoff retries it.
+    pub target_lock_wait: Duration,
     /// Upper bound for planning one definition (`LAZYVIEW_PLAN_TIMEOUT_MS`). Planning runs off
     /// the binlog loop; a definition that takes longer goes into error and is not planned again
     /// until it changes.
@@ -883,6 +902,9 @@ impl Config {
             target_timeout: Duration::from_millis(
                 num("LAZYVIEW_TARGET_TIMEOUT_MS", DEFAULT_TARGET_TIMEOUT_MS)?.max(1_000),
             ),
+            target_lock_wait: Duration::from_millis(
+                num("LAZYVIEW_TARGET_LOCK_WAIT_MS", DEFAULT_TARGET_LOCK_WAIT_MS)?.max(1_000),
+            ),
             plan_timeout: Duration::from_millis(num("LAZYVIEW_PLAN_TIMEOUT_MS", 10_000)?.max(1)),
             test_plan_delay: marker_delay("LAZYVIEW_TEST_PLAN_DELAY")?,
             test_build_delay: marker_delay("LAZYVIEW_TEST_BUILD_DELAY")?,
@@ -1464,6 +1486,10 @@ mod tests {
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         assert_eq!(c.swap_lock_wait_s, DEFAULT_SWAP_LOCK_WAIT_S);
         assert_eq!(
+            c.target_lock_wait,
+            Duration::from_millis(DEFAULT_TARGET_LOCK_WAIT_MS)
+        );
+        assert_eq!(
             (
                 c.test_build_delay.clone(),
                 c.test_build_hold_bytes,
@@ -1489,11 +1515,21 @@ mod tests {
             ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1500"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3"),
+            ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "9000"),
         ])
         .unwrap();
         assert_eq!(c.plan_timeout, Duration::from_millis(1500));
         assert_eq!(c.lock_wait_s, 2);
         assert_eq!(c.swap_lock_wait_s, 3);
+        assert_eq!(c.target_lock_wait, Duration::from_millis(9000));
+        // The floor, like `target_timeout`'s: a bound below 1 s would fail a write before the
+        // server's whole-second `innodb_lock_wait_timeout` can even mean anything (#416).
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "x"),
+            ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "500"),
+        ])
+        .unwrap();
+        assert_eq!(c.target_lock_wait, Duration::from_millis(1_000));
         assert_eq!(
             c.test_plan_delay,
             Some(("/*slow:x*/".to_string(), Duration::from_millis(250)))
