@@ -6886,124 +6886,6 @@ fn idx_pg_concurrently_invalid_swept() {
     });
 }
 
-/// The engine's own index DDL for `table`, as the target's process list shows it: one row per
-/// session running a `CREATE INDEX CONCURRENTLY` against this table right now, with how long that
-/// ONE statement has been running and what its backend is waiting for. The PostgreSQL twin of the
-/// MySQL cases' `information_schema.PROCESSLIST` poll (`DECL_DDL_LIKE`), and this case's witness of
-/// two things: that the build the engine sent is really sitting on the server (so the `kill -9` that
-/// follows interrupts a build in flight and not a finished one), and which backend the crash orphaned
-/// (`pg_terminate_backend` needs its pid). A statement that inherits the session's general
-/// `lock_timeout` (the config's `lock_wait_s`, 60 s by default — `target::postgres::session_setup`)
-/// ages to that ceiling; the case reads the age so a failure message can say what it watched.
-///
-/// Only the `CREATE` is matched by the table name: `DROP INDEX CONCURRENTLY`
-/// (`target::postgres::converge_declarations`) names the INDEX, not its table, so a parked drop is
-/// not attributable to a table from the statement text alone — and the pass that drops always owes
-/// the `CREATE` of the same name right after it, which is the statement that carries the wait.
-async fn pg_ddl_in_flight(
-    client: &Client,
-    schema: &str,
-    table: &str,
-) -> Result<Vec<(i32, String, f64, String, String)>> {
-    let rows = client
-        .query(
-            "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
-                    EXTRACT(EPOCH FROM (now() - query_start))::float8, \
-                    coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
-             FROM pg_stat_activity \
-             WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' \
-               AND query ~* '^[[:space:]]*CREATE[[:space:]]+INDEX[[:space:]]+CONCURRENTLY' \
-               AND query LIKE $1 \
-             ORDER BY pid",
-            &[&format!("%\"{schema}\".\"{table}\"%")],
-        )
-        .await
-        .with_context(|| {
-            format!("the in-flight index DDL of {schema}.{table} (pg_stat_activity)")
-        })?;
-    Ok(rows
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
-        .collect())
-}
-
-/// `(oid, relfilenode)` of the index `name` of `schema`.`table`, or `None` when the table does not
-/// carry it. Reading the PAIR and not the name is what pins "the sweep built it ONCE": a pass that
-/// drops and re-creates the index on every period leaves the same name on the table while the
-/// physical build underneath it changes, which is the loop-shaped failure this case rules out.
-/// A catalog read (like `pg_idx`, and for the same reason: never `pg_indexes`, whose
-/// `pg_get_indexdef(oid)` opens each index outside the snapshot).
-async fn pg_index_ident(
-    client: &Client,
-    schema: &str,
-    table: &str,
-    name: &str,
-) -> Result<Option<(i64, i64)>> {
-    let row = client
-        .query_opt(
-            "SELECT c.oid::int8, c.relfilenode::int8 \
-             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
-             JOIN pg_class t ON t.oid = i.indrelid \
-             JOIN pg_namespace n ON n.oid = t.relnamespace \
-             WHERE n.nspname = $1 AND t.relname = $2 AND c.relname = $3",
-            &[&schema.to_string(), &table.to_string(), &name.to_string()],
-        )
-        .await
-        .with_context(|| format!("the physical identity of index `{name}` of {schema}.{table}"))?;
-    Ok(row.map(|r| (r.get(0), r.get(1))))
-}
-
-/// The parked idle transaction this case gates its interrupted build on. It writes its OWN scratch
-/// table rather than a row of the view table on purpose: an idle `UPDATE` of a view row would put the
-/// engine's own flush behind a row lock, which is a stall this case did not set out to measure (and
-/// an `ACCESS EXCLUSIVE` gate would block the writes it has to keep flowing). What the
-/// concurrent build waits for is the parked session's snapshot and its assigned XID
-/// (`CREATE INDEX CONCURRENTLY`'s "waiting for writers" phase), and an idle-in-transaction writer
-/// holds both — measured on pg17: the build parks there indefinitely, bounded only by the session's
-/// `lock_timeout`.
-///
-/// No `pg_sleep` and no timer: the session simply stays `idle in transaction` until the caller rolls
-/// it back.
-async fn pg_park_gate(client: &Client) -> Result<()> {
-    client
-        .batch_execute("CREATE TABLE IF NOT EXISTS gate_lock (id int PRIMARY KEY, v int)")
-        .await
-        .context("pg gate: the scratch table")?;
-    client
-        .batch_execute("BEGIN")
-        .await
-        .context("pg gate: BEGIN")?;
-    client
-        .batch_execute("INSERT INTO gate_lock VALUES (1, 1)")
-        .await
-        .context("pg gate: the parked write")?;
-    Ok(())
-}
-
-/// Releases the gate (the parked row is the test's own, so nothing else has to wait for it).
-async fn pg_release_gate(client: &Client) -> Result<()> {
-    client
-        .batch_execute("ROLLBACK")
-        .await
-        .context("pg gate: ROLLBACK")?;
-    client
-        .batch_execute("DROP TABLE IF EXISTS gate_lock")
-        .await
-        .context("pg gate: cleanup")?;
-    Ok(())
-}
-
-/// One count on the target's own table — the PostgreSQL twin of the MySQL cases' `scalar_i64`
-/// probe, and the way a PG leg asks "did the write I took on the source reach the view?".
-async fn pg_count(client: &Client, sql: &str) -> Result<i64> {
-    let v: i64 = client
-        .query_one(sql, &[])
-        .await
-        .with_context(|| format!("the target probe: {sql}"))?
-        .get(0);
-    Ok(v)
-}
-
 /// Research seed 3 + 4, PostgreSQL target — the aftermath of an interrupted
 /// `CREATE INDEX CONCURRENTLY` is detected and converges, with `RECHECK`s in between and no stall.
 /// `edge · PG` (pg17, pg18, pg19; the PostgreSQL twin of
@@ -7089,13 +6971,13 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     // (c) the gate parks the build, the declaration arrives, and the kill is on the engine's own
     // statement: the wait ends on the server's process list, never on a pause.
     let gate = pgdb.client().await?;
-    pg_park_gate(&gate).await?;
+    pg::pg_park_gate(&gate).await?;
     append_statement(&mut sc, VIEW, DECL).await?;
     let schema = pgdb.schema.clone();
     wait_until(
         "the engine's CREATE INDEX CONCURRENTLY parked behind the idle transaction",
         Duration::from_secs(120),
-        || async { Ok(!pg_ddl_in_flight(&cl, &schema, VIEW).await?.is_empty()) },
+        || async { Ok(!pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?.is_empty()) },
     )
     .await
     .with_context(|| {
@@ -7119,9 +7001,9 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         "the killed build's backend gone from the server",
         Duration::from_secs(60),
         || async {
-            let stuck = pg_ddl_in_flight(&cl, &schema, VIEW).await?;
+            let stuck = pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?;
             for (pid, _, _, _, _) in &stuck {
-                cl.query("SELECT pg_terminate_backend($1)", &[*pid])
+                cl.query("SELECT pg_terminate_backend($1)", &[&*pid])
                     .await
                     .with_context(|| format!("pg_terminate_backend({pid})"))?;
             }
@@ -7181,7 +7063,7 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         "the row taken during the restart to reach the target",
         Duration::from_secs(30),
         || async {
-            Ok(pg_count(
+            Ok(pg::pg_count(
                 &cl,
                 &format!(
                     "SELECT count(*) FROM \"{schema}\".\"{VIEW}\" WHERE owner_id = 3 AND \
@@ -7217,8 +7099,8 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
 
     // (f) the gate goes, and the sweep runs: the INVALID index is dropped and the declared key is
     // built valid, under the SAME physical name the killed build had.
-    pg_release_gate(&gate).await?;
-    wait_until(
+    pg::pg_release_gate(&gate).await?;
+    let swept = wait_until(
         "the INVALID index swept and the declared index built valid",
         t_ready(),
         || async {
@@ -7227,17 +7109,17 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
             Ok(invalid.is_empty() && pg_has(&got, &["total"], false).is_some())
         },
     )
-    .await
-    .with_context(|| {
-        format!(
+    .await;
+    if let Err(e) = swept {
+        let still = pg_invalid(&cl, &schema, VIEW).await?;
+        let got = pg_idx(&cl, &schema, VIEW).await?;
+        bail!(
             "{CASE} (f): the reconciler never swept the INVALID `{dead_name}` and re-built the \
-             declared key (a `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would skip it forever); \
-             still invalid {:?}, indexes {:?}; log tail:\n{}",
-            pg_invalid(&cl, &schema, VIEW).await?,
-            pg_idx(&cl, &schema, VIEW).await?,
+             declared key (a `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would skip it forever): \
+             {e:#}; still invalid {still:?}, indexes {got:?}; log tail:\n{}",
             p2.log_tail(25)
-        )
-    })?;
+        );
+    }
     let got = pg_idx(&cl, &schema, VIEW).await?;
     let (name, _, _, _) = pg_has(&got, &["total"], false)
         .with_context(|| format!("{CASE} (f): no valid index over (total) in {got:?}"))?
@@ -7252,7 +7134,7 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     // (g) ONCE, and not again: more than two RECHECK periods of the engine's own clock, during which
     // the physical build underneath the name must not change, nothing may turn INVALID, and rows must
     // keep landing.
-    let ident = pg_index_ident(&cl, &schema, VIEW, &name)
+    let ident = pg::pg_index_ident(&cl, &schema, VIEW, &name)
         .await?
         .with_context(|| format!("{CASE} (g): `{name}` vanished from `{schema}`.`{VIEW}`"))?;
     exec(&mut sc, "INSERT INTO items VALUES (202,3,1.25)").await?;
@@ -7260,7 +7142,7 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     let mut landed = false;
     let mut polls = 0usize;
     while std::time::Instant::now() < deadline {
-        let now_ident = pg_index_ident(&cl, &schema, VIEW, &name).await?;
+        let now_ident = pg::pg_index_ident(&cl, &schema, VIEW, &name).await?;
         ensure!(
             now_ident == Some(ident),
             "{CASE} (g): the pass rebuilt `{name}` again while the table needed nothing from it \
@@ -7274,7 +7156,7 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         );
         if !landed {
             // 7.75 (corpus `B`) + 3.75 (during the restart) + 1.25 (in this window) = 12.75.
-            landed = pg_count(
+            landed = pg::pg_count(
                 &cl,
                 &format!(
                     "SELECT count(*) FROM \"{schema}\".\"{VIEW}\" WHERE owner_id = 3 AND total >= \

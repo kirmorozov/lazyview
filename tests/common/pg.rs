@@ -572,3 +572,127 @@ pub fn align(
         None,
     )
 }
+
+// ── The shared observables of an index/lock case on a PostgreSQL target ─────────────────────
+// (2026-12-14, lv-worker-pgt-ra, #278 pg-parity row 2): the engine-as-process cases that park or
+// interrupt the engine's OWN index DDL read these, one copy for the whole suite as the mechanical
+// guard asks of harness helpers. R-B's lock_timeout case (`tests/indexes.rs`, lv-worker-pgt-rb)
+// uses these same names and signatures, so the two PRs cannot drift apart.
+
+/// The engine's own index DDL for `table`, as the target's process list shows it: one row per
+/// session running a `CREATE INDEX CONCURRENTLY` against this table right now, with how long that
+/// ONE statement has been running and what its backend is waiting for. The PostgreSQL twin of the
+/// MySQL cases' `information_schema.PROCESSLIST` poll (`DECL_DDL_LIKE`), and the witness for any
+/// case that interrupts a build: that the statement the engine sent is really sitting on the server
+/// (so a `kill -9` interrupts a build in flight and not a finished one), and which backend a crash
+/// orphaned (`pg_terminate_backend` needs its pid). A statement that inherits the session's general
+/// `lock_timeout` (the config's `lock_wait_s`, 60 s by default — `target::postgres::session_setup`)
+/// ages to that ceiling; the case reads the age so a failure message can say what it watched.
+///
+/// Only the `CREATE` is matched by the table name: `DROP INDEX CONCURRENTLY`
+/// (`target::postgres::converge_declarations`) names the INDEX, not its table, so a parked drop is
+/// not attributable to a table from the statement text alone — and the pass that drops always owes
+/// the `CREATE` of the same name right after it, which is the statement that carries the wait.
+pub async fn pg_ddl_in_flight(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<(i32, String, f64, String, String)>> {
+    let rows = client
+        .query(
+            "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
+                    EXTRACT(EPOCH FROM (now() - query_start))::float8, \
+                    coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
+             FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' \
+               AND query ~* '^[[:space:]]*CREATE[[:space:]]+INDEX[[:space:]]+CONCURRENTLY' \
+               AND query LIKE $1 \
+             ORDER BY pid",
+            &[&format!("%\"{schema}\".\"{table}\"%")],
+        )
+        .await
+        .with_context(|| {
+            format!("the in-flight index DDL of {schema}.{table} (pg_stat_activity)")
+        })?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect())
+}
+
+/// `(oid, relfilenode)` of the index `name` of `schema`.`table`, or `None` when the table does not
+/// carry it. Reading the PAIR and not the name is what pins "the sweep built it ONCE": a pass that
+/// drops and re-creates the index on every period leaves the same name on the table while the
+/// physical build underneath it changes, which is the loop-shaped failure such a case rules out.
+/// A catalog read, and for the same reason every other catalog read here is one: never
+/// `pg_indexes`, whose `pg_get_indexdef(oid)` opens each index outside the snapshot.
+pub async fn pg_index_ident(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<Option<(i64, i64)>> {
+    let row = client
+        .query_opt(
+            "SELECT c.oid::int8, c.relfilenode::int8 \
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
+             JOIN pg_class t ON t.oid = i.indrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = $1 AND t.relname = $2 AND c.relname = $3",
+            &[&schema.to_string(), &table.to_string(), &name.to_string()],
+        )
+        .await
+        .with_context(|| format!("the physical identity of index `{name}` of {schema}.{table}"))?;
+    Ok(row.map(|r| (r.get(0), r.get(1))))
+}
+
+/// The parked idle transaction a case gates a concurrent index build on. It writes its OWN scratch
+/// table rather than a row of the view table on purpose: an idle `UPDATE` of a view row would put the
+/// engine's own flush behind a row lock, which is a stall no such case means to measure (and
+/// an `ACCESS EXCLUSIVE` gate would block the writes a lock case has to keep flowing). What the
+/// concurrent build waits for is the parked session's snapshot and its assigned XID
+/// (`CREATE INDEX CONCURRENTLY`'s "waiting for writers" phase), and an idle-in-transaction writer
+/// holds both — measured on pg17: the build parks there indefinitely, bounded only by the session's
+/// `lock_timeout`.
+///
+/// No `pg_sleep` and no timer: the session simply stays `idle in transaction` until the caller rolls
+/// it back.
+pub async fn pg_park_gate(client: &Client) -> Result<()> {
+    client
+        .batch_execute("CREATE TABLE IF NOT EXISTS gate_lock (id int PRIMARY KEY, v int)")
+        .await
+        .context("pg gate: the scratch table")?;
+    client
+        .batch_execute("BEGIN")
+        .await
+        .context("pg gate: BEGIN")?;
+    client
+        .batch_execute("INSERT INTO gate_lock VALUES (1, 1)")
+        .await
+        .context("pg gate: the parked write")?;
+    Ok(())
+}
+
+/// Releases the gate (the parked row is the test's own, so nothing else has to wait for it).
+pub async fn pg_release_gate(client: &Client) -> Result<()> {
+    client
+        .batch_execute("ROLLBACK")
+        .await
+        .context("pg gate: ROLLBACK")?;
+    client
+        .batch_execute("DROP TABLE IF EXISTS gate_lock")
+        .await
+        .context("pg gate: cleanup")?;
+    Ok(())
+}
+
+/// One count on the target's own table — the PostgreSQL twin of the MySQL cases' `scalar_i64`
+/// probe, and the way a PG leg asks "did the write I took on the source reach the view?".
+pub async fn pg_count(client: &Client, sql: &str) -> Result<i64> {
+    let v: i64 = client
+        .query_one(sql, &[])
+        .await
+        .with_context(|| format!("the target probe: {sql}"))?
+        .get(0);
+    Ok(v)
+}
