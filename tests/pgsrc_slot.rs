@@ -43,12 +43,21 @@ const SERVER_DEADLINE: Duration = Duration::from_secs(30);
 /// The bound on the lost-slot leg's waits, which include a checkpoint: the work PostgreSQL does
 /// there is real (it flushes and recycles WAL), and the bound only has to be far above it.
 const LOST_SLOT_DEADLINE: Duration = Duration::from_secs(120);
-/// How much WAL the lost-slot leg writes on each side of giving its slot a resume position. The
-/// invalidation decision is made per 16 MiB WAL segment, so a burst far below one segment could
-/// leave the slot's `restart_lsn` inside the segment the checkpoint keeps and the server would have
-/// nothing to invalidate. Bytes, not a rate or a duration: the trigger is the `CHECKPOINT` below,
-/// never the clock, and this only has to be unambiguously more than one segment.
+/// Rows per round of the lost-slot leg's WAL drive — enough to be worth a round trip. The number
+/// that decides when to STOP is [`drive_wal_past`]'s segment arithmetic, not this guess of a count.
 const WAL_BURST: i64 = 100_000;
+/// How far past the slot's `restart_lsn` the leg insists the server's WAL has moved before it asks
+/// for the checkpoint, in WAL segments. One crossing is the math PostgreSQL invalidates on: with
+/// `max_slot_wal_keep_size = 0` the checkpoint's cutoff IS the current segment, so a slot whose
+/// `restart_lsn` sits in an OLDER one is invalidated by that very `CHECKPOINT`. The second segment is
+/// not slack for a slow server (the leg's waits cover that) — it is slack against the one thing a
+/// fixed row count cannot know: where inside its segment the slot's `restart_lsn` happened to land.
+/// "Write 100 000 rows and hope it crossed a boundary" is a coin flip, and a coin flip is the
+/// non-determinism this leg exists to keep out.
+const WAL_SEGMENTS_PAST_SLOT: u64 = 2;
+/// How many rounds [`drive_wal_past`] may write: enough that a server which cannot move its WAL is a
+/// failure that reports its numbers, never a hang.
+const WAL_DRIVE_ROUNDS: u32 = 20;
 /// The three tests share one server, and one of them bounds its WAL retention: an invalidated slot
 /// is a slot whose `restart_lsn` fell behind what the server keeps, and the WAL one test writes and
 /// the checkpoint it forces decide that for EVERY slot on the box — including a slot another test of
@@ -383,6 +392,71 @@ async fn write_wal(admin: &Client, tbl: &str, rows: i64) -> Result<()> {
     Ok(())
 }
 
+/// The server's WAL segment size in bytes, from `pg_catalog`: the invalidation decision is made per
+/// segment, so the leg measures its WAL drive in segments rather than in a hard-coded 16 MiB an image
+/// could disagree with. `wal_segment_size`'s `pg_settings` row carries the byte count with a NULL
+/// unit, which is why this parses the text directly instead of asking for a unit it does not have.
+async fn wal_segment_bytes(admin: &Client) -> Result<u64> {
+    let setting = admin
+        .query_one(
+            "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'wal_segment_size'",
+            &[],
+        )
+        .await
+        .context("reading wal_segment_size from pg_catalog.pg_settings")?
+        .get::<_, String>(0);
+    setting
+        .parse::<u64>()
+        .with_context(|| format!("parsing wal_segment_size = {setting:?} as a byte count"))
+}
+
+/// Writes WAL until the server's flush position is [`WAL_SEGMENTS_PAST_SLOT`] segments beyond `from`
+/// (the slot's `restart_lsn`), and returns how far it actually got.
+///
+/// The loop's condition is the server's own two numbers — `pg_current_wal_flush_lsn()` and the
+/// position it read off the slot's row — through this module's LSN grammar, never a row count it
+/// hoped would be enough and never the clock. `flush` and not `insert` is the conservative choice:
+/// flush is never ahead of insert, so two segments of flush are at least two segments of whatever
+/// the checkpoint measures.
+async fn drive_wal_past(admin: &Client, tbl: &str, from: u64) -> Result<u64> {
+    let target = wal_segment_bytes(admin)
+        .await?
+        .saturating_mul(WAL_SEGMENTS_PAST_SLOT);
+    let mut rounds = 0u32;
+    loop {
+        rounds += 1;
+        write_wal(admin, tbl, WAL_BURST).await?;
+        let printed = admin
+            .query_one("SELECT pg_catalog.pg_current_wal_flush_lsn()::text", &[])
+            .await
+            .context("reading the server's current WAL flush position")?
+            .get::<_, String>(0);
+        let now = parse_cursor(&printed)?;
+        // The one direction that cannot mean "write some more": the server's flush point BEHIND the
+        // WAL the slot holds. Bailing with both spellings beats grinding to the round cap on a leg
+        // whose premise is already gone.
+        let Some(gap) = now.checked_sub(from) else {
+            bail!(
+                "the server's WAL ({printed}) is behind the WAL the slot holds ({}): nothing to \
+                 drive past, and the checkpoint that follows would have nothing to recycle either",
+                cursor_text(from),
+            );
+        };
+        if gap >= target {
+            return Ok(gap);
+        }
+        if rounds >= WAL_DRIVE_ROUNDS {
+            bail!(
+                "the server's WAL moved only {gap} bytes past the slot's held position ({}) in \
+                 {rounds} rounds of {} rows, and {target} were needed: the CHECKPOINT that follows \
+                 would have had nothing to recycle",
+                cursor_text(from),
+                WAL_BURST,
+            );
+        }
+    }
+}
+
 /// Puts the bound on the server, takes it off again, and waits for each to land — see
 /// [`invalidate_by_wal_removal`] for why this setting can live nowhere else.
 ///
@@ -589,57 +663,79 @@ async fn invalidate_by_wal_removal(
         .await
         .with_context(|| format!("creating `{tbl}` to write WAL through"))?;
 
-    // WAL on both sides of the advance, so the position the slot ends up needing is one the server
-    // has demonstrably moved past.
+    // WAL first: the advance can only put a slot at a position the server has actually reached, so
+    // on a cluster with nothing written there would be nowhere to advance to.
     write_wal(admin, tbl, WAL_BURST).await?;
+    // The row BEFORE the advance. "It moved" is a comparison against this, not a hope: a slot that
+    // already stood where the advance left it would mean the leg is naming a position it never gave.
+    let at_before = slot
+        .current()
+        .await
+        .context("the slot's own row, before the advance")?
+        .and_then(|st| st.confirmed_flush_lsn);
     // A slot nobody ever acked has `confirmed_flush_lsn` NULL, and "the gone position" would be
     // nothing to name: the engine's lost slot is one that HAD a resume point. The server's own
     // advance function gives it one (the same position a first flush would have acked), which is also
     // why the WAL above comes first — the target has to be ahead of where the slot stands.
-    let advanced: Option<String> = admin
+    //
+    // `SELECT 1 FROM …` is deliberate. The function returns a RECORD, and an earlier draft of this
+    // leg named its columns (`consistent_point`, the signature of an older release); pg17 refused it
+    // outright with `column "consistent_point" does not exist` — 17 answers `(slot_name, end_lsn)`.
+    // A leg that names columns it never uses is a leg that breaks on the next major, so this asks
+    // only whether the call ran. Whether the POSITION moved is answered below by the slot's own row,
+    // which is the fact the leg is about anyway.
+    let called = admin
         .query_opt(
-            "SELECT consistent_point::text \
-             FROM pg_catalog.pg_replication_slot_advance($1, pg_catalog.pg_current_wal_flush_lsn())",
+            "SELECT 1 FROM pg_catalog.pg_replication_slot_advance($1::name, \
+             pg_catalog.pg_current_wal_flush_lsn())",
             &[&name.to_string()],
         )
         .await
         .with_context(|| format!("giving `{name}` a resume position (pg_replication_slot_advance)"))?
-        .map(|r| r.try_get(0))
-        .transpose()
-        .context("pg_replication_slot_advance's consistent_point (nullable pg_lsn, read as text)")?;
-    let advanced = match advanced {
-        Some(at) => at,
-        None => bail!(
-            "pg_replication_slot_advance did not move `{name}` off its creation point, so the slot \
-             has no position to lose and the leg would prove nothing"
-        ),
-    };
-    // The position this leg owns, read from the SLOT's own row while it is still usable: the assert
-    // after the loss compares the server's column and this module's line against THIS number, so
-    // "the line names the position it lost" is pinned to a value the leg holds rather than to
-    // whatever the row happens to print once the slot is dead (a verdict that carried some other
-    // position would otherwise be compared only with the row it came from, and agree with it).
-    // `consistent_point` above is the advance function's own answer that it moved; the row and that
-    // answer have to be one position, or the leg is measuring two different slots.
-    let advanced_at = slot
+        .is_some();
+    if !called {
+        bail!(
+            "pg_replication_slot_advance(`{name}`) answered no row at all, so the leg cannot tell \
+             whether the slot got a position to lose"
+        );
+    }
+    // The position this leg owns, and the WAL the slot holds for it, read from the SLOT's own row
+    // while it is still usable: the asserts after the loss compare the server's column and this
+    // module's line against THESE numbers, so "the line names the position it lost" is pinned to
+    // values the leg holds rather than to whatever the row prints once the slot is dead (a verdict
+    // carrying some other position would otherwise be compared only with the row it came from, and
+    // agree with it).
+    let st = slot
         .current()
         .await
         .context("the slot's own row, to pin the position this leg loses")?
-        .and_then(|st| st.confirmed_flush_lsn)
-        .ok_or_else(|| {
-            anyhow!(
-                "`{name}` has no confirmed_flush_lsn after the advance, so the leg \
-                               has no position it could require anyone to name"
-            )
-        })?;
-    if advanced_at == 0 || advanced_at != parse_cursor(advanced.as_str())? {
+        .ok_or_else(|| anyhow!("`{name}` disappeared between creating it and pinning its position"))?;
+    let advanced_at = st.confirmed_flush_lsn.ok_or_else(|| {
+        anyhow!(
+            "`{name}` has no confirmed_flush_lsn after the advance, so the leg has no position it \
+             could require anyone to name"
+        )
+    })?;
+    if advanced_at == 0 {
+        bail!("`{name}` advanced to LSN 0, which is no position for this leg to lose");
+    }
+    if at_before == Some(advanced_at) {
         bail!(
-            "pg_replication_slot_advance answered `{advanced}` for `{name}` while the slot's own row \
-             reads `{}`: the leg cannot name a position the server and the slot disagree on",
+            "`{name}` already stood at {} before the advance and never moved: the leg would be \
+             naming a position it never gave the slot",
             cursor_text(advanced_at),
         );
     }
-    write_wal(admin, tbl, WAL_BURST).await?;
+    // The checkpoint's decision is made against `restart_lsn`, not the flush position, so that is
+    // what the WAL has to get behind. A slot with no restart_lsn has nothing for the checkpoint to
+    // consider at all, which is the wrong kind of green: say so.
+    let held = st.restart_lsn.ok_or_else(|| {
+        anyhow!(
+            "`{name}` printed no restart_lsn, so the leg cannot measure how far the WAL has to move \
+             past the WAL it holds"
+        )
+    })?;
+    drive_wal_past(admin, tbl, held).await?;
 
     set_keep_size(admin, base, "0").await?;
     admin
