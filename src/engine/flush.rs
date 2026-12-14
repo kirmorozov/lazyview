@@ -577,12 +577,12 @@ impl Engine {
             {
                 // Targets the view could not be built on (retried as in `retry_down`). One skip is
                 // the consumer's own rule, which the scheduler here must mirror: `retry_down`
-                // leaves a down target alone while it has a `lag` entry (refresh.rs) — that entry's
-                // own `retry_at`, below, is what schedules its next attempt — and nothing else ever
-                // advances this entry's. Including one once its backoff had passed pinned the
-                // deadline in the past for as long as the target was behind: this is the ~1 kHz of
-                // empty flushes a fast-failing target costs the shared flush after its fifth
-                // failed write (#419, 63 164 flushes per 60 s against 7 binlog events).
+                // leaves a down target alone while it has a `lag` entry (refresh.rs) — that
+                // entry's own `retry_at`, below, is what schedules its next attempt — and
+                // nothing else ever advances this entry's. Including one once its backoff had
+                // passed pinned the deadline in the past for as long as the target was behind:
+                // this is the ~1 kHz of empty flushes a fast-failing target costs the shared
+                // flush after its fifth failed write (#419, 63 164 per 60 s, 7 events).
                 due.extend(
                     s.down
                         .iter()
@@ -623,14 +623,14 @@ impl Engine {
                 due.push(t);
             }
             // The two arms below schedule exactly what `lag_service` can act on, which is the set
-            // `lag_wake` already walks: it skips a slot whose rebuild is parked (`lag_due` holds its targets
-            // for the swap), an entry the bound reported `shed` (nothing claims it, its long-passed
+            // `lag_wake` already walks: it skips a slot whose rebuild is parked (`lag_due` holds
+            // its targets for the swap), an entry the bound reported `shed` (nothing claims it, its
             // `retry_at` would return `now` for the rest of the run), and an entry whose detached
-            // retry is running — that one keeps the `retry_at` of the backoff that scheduled it,
-            // already in the past for the whole life of the task (only the fold moves it), while
-            // the task's own result message is what must wake the loop. Including it is what kept
-            // the flush loop from sleeping at ~1 400 empty rounds a second while a black-holed
-            // target's retry hung (#405, 20 512 flushes in a 14.7 s run).
+            // retry is running — that one keeps the `retry_at` of the backoff that scheduled
+            // it, already in the past for the whole life of the task (only the fold moves it),
+            // while the task's own result message is what must wake the loop. Including it is
+            // what kept the flush loop from sleeping at ~1 400 empty rounds a second while a
+            // black-holed target's retry hung (#405, 20 512 flushes in a 14.7 s run).
             // Cost (guard R3): one `contains_key` per lag entry per flush round, never per event.
             if !s.next.as_ref().is_some_and(|n| n.parked()) {
                 for (t, g) in &l.lag {

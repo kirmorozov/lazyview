@@ -1238,7 +1238,8 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
         let specs = vec![ViewSpec::new(
             "r_spin",
             Kind::Incremental,
-            "SELECT o.id, o.status, c.name FROM orders o JOIN customers c ON c.id = o.customer_id",
+            "SELECT o.id, o.status, c.name FROM orders o JOIN customers c \
+                 ON c.id = o.customer_id",
         )
         .with_targets("source,tbad,tgood")];
         add_views(&mut c, &specs).await?;
@@ -1416,7 +1417,8 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
             ViewSpec::new(
                 "r_good",
                 Kind::Incremental,
-                "SELECT o.id, o.status, c.name FROM orders o JOIN customers c ON c.id = o.customer_id",
+                "SELECT o.id, o.status, c.name FROM orders o JOIN customers c \
+                 ON c.id = o.customer_id",
             )
             .with_targets("source,tgood"),
         ];
@@ -1513,7 +1515,8 @@ fn reg_retry_in_flight_lets_the_flush_sleep() {
             eng.stop().await?;
             ctx.skip(
                 "the supervisor is off: retries run inside the flush, so no detached claim can be \
-                 in flight to pin the wake deadline; the concurrent leg runs this scenario in full",
+                 in flight to pin the wake deadline; the concurrent leg runs this scenario in
+                 full",
             );
             return Ok(());
         }
