@@ -11123,3 +11123,545 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// #661: a unique value the write order cannot see — the target, not the client, is the authority
+// ---------------------------------------------------------------------------------------------
+//
+// Three legs, one per answer the write layer gives when the target refuses a value:
+//
+// * [`idx_unique_accent_insensitive_handover_keeps_the_index`] — a collation whose NAME says the
+//   accents do not matter: the plan compares values that way too, orders the hand-over, and the
+//   target refuses nothing (`mv_writes_deferred` stays 0).
+// * [`idx_unique_accent_insensitive_handover_waits_for_the_value`] — the same traffic under an
+//   accent-insensitive collation whose name says nothing of the kind, which no client comparison can
+//   know: the take is refused and WAITS, the chunk's other statements free the value, and the index
+//   is kept (`mv_writes_deferred` at least 1). This is the leg #661 is about.
+// * [`idx_unique_accent_insensitive_refused_no_frees`] — a value nothing in the chunk frees: the
+//   wait ends with nothing more written, and the target's own refusal is the answer, with the index
+//   dropped and recorded once as before #661.
+//
+// All three run over both write shapes (keyed rows upserted in place, keyless rows written as a
+// multiset) and on the MySQL family only: a table lazyview creates on a PostgreSQL target carries
+// the database's default collation, so `'cafe'` and `'café'` are two values there and no engine-level
+// leg over a PostgreSQL target can meet the refusal. The same hand-over on a hand-made
+// nondeterministic ICU collation — `'café'`, `'cafe'` and `'CAFE'` one value, verified on the pinned
+// pg17 server — is `live::write_tx_defers_a_23505_and_keeps_the_chunk`, in the target's own module,
+// where the statements are counted.
+
+/// The corpus of the three #661 legs: a table whose `code` column is compared under an
+/// accent-insensitive collation the leg probed ([`ai_collation`]) — `keyed` only decides whether the
+/// source has a primary key, which is what decides whether the view's rows have a row key at all
+/// (docs/internals.md: one without a primary key is written as a multiset, #399). No UNIQUE on the
+/// source: the index that can be broken is the one the view declares, and the equality that breaks it
+/// is the server's own, not one the write layer computes.
+fn aic_corpus(coll: &str, keyed: bool) -> Vec<String> {
+    vec![
+        format!(
+            "CREATE TABLE notes (id INT{}, code VARCHAR(16) CHARACTER SET utf8mb4 COLLATE {coll} \
+             NOT NULL, w INT NOT NULL) ENGINE=InnoDB",
+            if keyed { " PRIMARY KEY" } else { "" },
+        ),
+        "INSERT INTO notes VALUES (1,'x',5),(2,'café',5)".to_string(),
+    ]
+}
+
+/// Whether the leg wants a collation the plan's own comparison knows ([`Ai::Folded`]) or one it
+/// cannot know ([`Ai::Blind`]) — the two halves of the answer to a refused value (see the banner of
+/// this section, and `crate::mv::is_accent_insensitive` for what lazyview vouches for).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ai {
+    /// The name says the accents do not matter (`utf8mb4_0900_ai_ci`, `uca1400_ai_ci`, …) and lazyview
+    /// reads that name: the plan compares `'café'` and `'cafe'` as one value and orders the chunk.
+    Folded,
+    /// The server deems the two spellings one value while the name says nothing about accents
+    /// (`utf8mb4_unicode_520_ci`, `utf8mb4_polish_ci`, …): no client comparison can know it, so the
+    /// write layer must learn it from the refusal ([`crate::mv::defer`]).
+    Blind,
+}
+
+/// Whether this server compares `a` and `b` as ONE value under `name` — asked of the server itself,
+/// never read from the name's shape (`'café'` vs `'cafe'` for accents, `'cafe'` vs `'CAFE'` for case).
+async fn ai_eq(c: &mut Conn, name: &str, a: &str, b: &str) -> bool {
+    rows(
+        c,
+        &format!("SELECT _utf8mb4'{a}' COLLATE {name} = _utf8mb4'{b}' COLLATE {name}"),
+    )
+    .await
+    .unwrap_or_default()
+    .first()
+    .and_then(|r| r.first())
+    .and_then(|x| x.as_deref())
+        == Some("1")
+}
+
+/// An accent-insensitive, case-insensitive utf8mb4 collation of this server of the kind `want`
+/// asks for, probed rather than named per flavor: the names differ across the family and across
+/// versions (`uca1400_ai_ci` is MariaDB 11.4+), and a corpus that silently got a collation which
+/// does NOT deem the two spellings equal would leave the leg passing on nothing. Two things are
+/// asked of the server itself, never assumed from the name: that it compares `'café'` with `'cafe'`
+/// and `'cafe'` with `'CAFE'` as one value. `None` is a server with no such collation of the wanted
+/// kind, which the leg reports instead of pretending to prove.
+///
+/// A name lazyview's folding rule claims ([`lazyview::mv::is_accent_insensitive`], the `Folded` list)
+/// is held to that claim on every server that has it: a server that does not fold accents the way the
+/// rule says fails here, where the reason is named, rather than letting the plan order a chunk against
+/// an equality the target does not make. A `Blind` name the rule has come to claim is passed over —
+/// the rule widening is not this leg's business, it only loses that one candidate.
+async fn ai_collation(c: &mut Conn, want: Ai) -> Result<Option<String>> {
+    // Names whose meaning lazyview states in `is_accent_insensitive`, and names whose accent folding
+    // only the server can confirm. The two lists must not overlap.
+    let names: &[&str] = match want {
+        Ai::Folded => &[
+            "utf8mb4_0900_ai_ci",
+            "uca1400_ai_ci",
+            "utf8mb4_unicode_ci",
+            "utf8mb4_general_ci",
+        ],
+        Ai::Blind => &[
+            "utf8mb4_unicode_520_ci",
+            "utf8mb4_polish_ci",
+            "utf8mb4_roman_ci",
+            "utf8mb4_spanish_ci",
+            "utf8mb4_czech_ci",
+            "utf8mb4_estonian_ci",
+            "utf8mb4_latvian_ci",
+            "utf8mb4_slovenian_ci",
+        ],
+    };
+    let mut found: Option<String> = None;
+    for name in names {
+        let has = rows(
+            c,
+            &format!(
+                "SELECT COUNT(*) FROM information_schema.COLLATIONS WHERE COLLATION_NAME = {}",
+                q(name),
+            ),
+        )
+        .await?
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|x| x.as_deref())
+            == Some("1");
+        if !has {
+            continue; // a name this family or version does not have: not a contradiction, no proof
+        }
+        let folded = ai_eq(c, name, "café", "cafe").await && ai_eq(c, name, "cafe", "CAFE").await;
+        let claimed = lazyview::mv::is_accent_insensitive(Some(*name));
+        if want == Ai::Folded {
+            ensure!(
+                claimed && folded,
+                "`{name}` is on the folded list of `ai_collation` because \
+                 `lazyview::mv::is_accent_insensitive` (src/mv.rs) reads its name as accent- and \
+                 case-insensitive, and this server says otherwise (accents folded: {folded}): the \
+                 plan would order a chunk against an equality the target does not make"
+            );
+        } else if claimed {
+            continue; // the rule has come to claim this name: it is no longer one the plan cannot see
+        }
+        // Past the two checks above, this name is of the kind the leg wants and the server folds
+        // accents and case under it: it is the corpus's collation.
+        if folded && found.is_none() {
+            found = Some((*name).to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// The keyless shape over corpus `AIC` ([`aic_corpus`], whose collation is the server's own): the
+/// source has no primary key and the view projects no key either, so a unit is the multiset of its
+/// rows and a changed unit's new values are written before its old ones go (#399) — with `u_code`
+/// declared on the view.
+const CASE_AIC_GRID: Case = Case {
+    id: "E12-aic",
+    tag: "idx_e12_aic",
+    // The corpus is what [`aic_corpus`] builds from the server's own accent-insensitive collation
+    // (the name differs across the family and across versions), so nothing here pins a name the
+    // server may not have.
+    ddl: &[],
+    view: "note_codes",
+    select: "SELECT code, w FROM notes",
+    decls: &["CREATE UNIQUE INDEX u_code ON note_codes (code)"],
+    declared: &[unique("u_code", &["code"])],
+    err: &[],
+    pg: false,
+};
+
+/// The keyed shape over the same corpus (with its primary key) and declaration: the view projects
+/// the source's primary key, so each unit is one row, upserted in place by its row key, and the
+/// chunk writes its rows in row key order — the taker (id 1) before the row that still holds the
+/// value (id 2). `ddl` is empty in both cases: each shape is opened over the corpus [`aic_corpus`]
+/// builds for the server's collation and the shape.
+const CASE_AIC_KEYED: Case = Case {
+    id: "E12-aic-keyed",
+    tag: "idx_e12_aic_k",
+    // The corpus is what [`aic_corpus`] builds from the server's own accent-insensitive collation
+    // (the name differs across the family and across versions), so nothing here pins a name the
+    // server may not have.
+    ddl: &[],
+    view: "note_rows",
+    select: "SELECT id, code, w FROM notes",
+    decls: &["CREATE UNIQUE INDEX u_code ON note_rows (code)"],
+    declared: &[unique("u_code", &["code"])],
+    err: &[],
+    pg: false,
+};
+
+/// What a #661 hand-over leg costs the target, which is what the leg is really about: the plan's
+/// comparison saw the equality (`Ai::Folded`) or it did not and the target had to say so
+/// ([`Deferred::Waited`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Deferred {
+    /// No statement was refused: the plan ordered the chunk.
+    Never,
+    /// At least the take was refused, waited for, and written again.
+    Waited,
+}
+
+/// #661, the case the plan can see: the target's collation says in its NAME that accents do not
+/// matter, so lazyview compares values that way too ([`crate::mv::is_accent_insensitive`]) and the
+/// order of #650 puts the free before the take. `edge · MYF`
+/// (a) both shapes ([`CASE_AIC_GRID`], [`CASE_AIC_KEYED`]) over corpus `AIC` with `u_code (code)`
+///     declared and built, the table's `code` column asserted to carry the probed collation (a leg
+///     that quietly got a byte comparison would prove nothing);
+/// (b) ONE source transaction that hands the accent-equal value across: row 1 takes `'cafe'` while
+///     row 2 still holds `'café'`, and row 2 gives that value up for `'tea'` in the same transaction
+///     — the state between the two statements is one the source never holds, so the chunk that writes
+///     it is the one that has to order it;
+/// (c) the view reaches the source's rows (`'cafe'` and `'tea'` both there), the index is STILL on
+///     the table, nothing is recorded, no ERROR line names it, nothing is rebuilt — and the chunk
+///     paid NOTHING for the hand-over: `mv_writes_deferred` does not move, because the plan ordered
+///     it. That zero is not the leg passing vacuously: the sibling leg
+///     [`idx_unique_accent_insensitive_handover_waits_for_the_value`] runs the same traffic under a
+///     collation whose name says nothing, and there the same assertion is `>= 1`.
+#[test]
+fn idx_unique_accent_insensitive_handover_keeps_the_index() {
+    scenario(
+        "idx_unique_accent_insensitive_handover_keeps_the_index",
+        |ctx| async move { aic_handover(&ctx, Ai::Folded, Deferred::Never).await },
+    );
+}
+
+/// #661, the case no client comparison can see, and the leg the issue is about: an
+/// accent-insensitive collation whose name says nothing of the kind (`utf8mb4_unicode_520_ci`,
+/// `utf8mb4_polish_ci`, … — the server itself confirms `'café' = 'cafe'` under it, lazyview's folding
+/// rule refuses to claim it). Nothing in the write layer can know the equality before the target
+/// speaks, so the chunk writes the take first and the target refuses it; the refusal is a question
+/// back to the schedule, not the end of the index. `edge · MYF`
+/// (a), (b) and (c) as [`idx_unique_accent_insensitive_handover_keeps_the_index`], with (c) answered
+/// differently: the value moved and the index stayed, and the chunk paid the one wait that answers a
+/// refusal (`mv_writes_deferred >= 1`, `src/mv/defer.rs`) — the refused write ran again after the
+/// statements that free its value, which is what a plan that cannot see the equality must do.
+///
+/// RED before #661: the take is the first statement of the chunk and the server refuses it —
+/// `Duplicate entry 'cafe' for key '<view>.u_code'` (measured on mysql84 and mariadb118, for both
+/// the batch upsert and the plain INSERT) — the chunk fails, the declared UNIQUE is dropped and
+/// recorded, and the failure is the case's ONE ERROR line, exactly the shape
+/// [`idx_unique_swap_within_flush_is_named_and_drops_the_index`] expects of a UNIQUE no order keeps.
+#[test]
+fn idx_unique_accent_insensitive_handover_waits_for_the_value() {
+    scenario(
+        "idx_unique_accent_insensitive_handover_waits_for_the_value",
+        |ctx| async move { aic_handover(&ctx, Ai::Blind, Deferred::Waited).await },
+    );
+}
+
+/// [`idx_unique_accent_insensitive_handover_keeps_the_index`] and
+/// [`idx_unique_accent_insensitive_handover_waits_for_the_value`] on one server: probe the collation
+/// of the kind the leg wants, then run both write shapes over it.
+async fn aic_handover(ctx: &Ctx, want: Ai, paid: Deferred) -> Result<()> {
+    let mut probe = connect(&ctx.server().base_dsn).await?;
+    let coll = ai_collation(&mut probe, want)
+        .await
+        .with_context(|| "probing the accent-insensitive collations")?;
+    drop(probe);
+    let Some(coll) = coll else {
+        skip_scenario(
+            &ctx.test,
+            &format!(
+                "{} has no accent-insensitive utf8mb4 collation lazyview {}claims, so no UNIQUE \
+                 there can refuse a value on an accent-only difference this leg answers",
+                ctx.label(),
+                if want == Ai::Folded { "" } else { "cannot" },
+            ),
+        );
+        return Ok(());
+    };
+    for (case, keyed) in [(&CASE_AIC_GRID, false), (&CASE_AIC_KEYED, true)] {
+        // The two shapes differ in the corpus as much as in the view: projecting a source table that
+        // has a primary key gives the view a PRIMARY KEY of its own, whose rows are upserted in place,
+        // and one without it leaves the view's rows keyed by nothing but their own values, so a changed
+        // unit is written as a multiset (docs/internals.md, #399).
+        let corpus = aic_corpus(&coll, keyed);
+        let ddl: Vec<&str> = corpus.iter().map(String::as_str).collect();
+        let (_db, mut eng, mut sc) = open(ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
+        aic_kept(&mut eng, &mut sc, case, keyed, &coll, paid).await?;
+        eng.stop().await?;
+    }
+    Ok(())
+}
+
+/// One shape of the #661 hand-over, on the source target, `coll` the collation the corpus was built
+/// with (named in every failure message: a leg that fails on one collation and passes on another is
+/// the collation's answer, not the engine's) and `paid` what the chunk owed the target for it.
+async fn aic_kept(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    case: &Case,
+    keyed: bool,
+    coll: &str,
+    paid: Deferred,
+) -> Result<()> {
+    let (id, view) = (case.id, case.view);
+    settle(eng, sc, id, view, "source", "ready", t_ready()).await?;
+    idx_built(eng, sc, id, None, view, "u_code").await?;
+    // The two shapes, asserted where they are visible. Projecting the source's primary key gives the
+    // view table its OWN PRIMARY KEY (`PRIMARY`), which is the shape whose rows are upserted in place
+    // and whose vanished keys go last; a source with no primary key leaves the view's rows keyed by
+    // nothing but their own values, so a changed unit is written as a multiset (#399). `_lv_row` is
+    // neither of the two: it is the row key lazyview adds when it needs an identity it cannot derive
+    // (through a JOIN, a GROUP BY), and this corpus needs it in neither shape.
+    let names: Vec<String> = myf_idx(sc, view)
+        .await?
+        .into_iter()
+        .map(|(n, ..)| n)
+        .collect();
+    ensure!(
+        names.iter().any(|n| n == "PRIMARY") == keyed
+            && !names.iter().any(|n| n.ends_with("lv_row")),
+        "{id} (a): the view was meant to be {} and its table carries {names:?}",
+        if keyed {
+            "keyed, by a PRIMARY KEY of its own"
+        } else {
+            "keyless, with no row key at all"
+        },
+    );
+    // The precondition the whole leg stands on, asserted where it can be seen: the target's own
+    // column compares under the accent-insensitive collation (lazyview renders the source column's
+    // charset and collation onto its table, `crate::target::mysql::create_sql_marked`), so the declared
+    // UNIQUE is one the server enforces on the server's equality, not on bytes.
+    let got = rows(
+        sc,
+        &format!(
+            "SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = {} AND COLUMN_NAME = 'code'",
+            q(view),
+        ),
+    )
+    .await?;
+    ensure!(
+        got.first()
+            .and_then(|r| r.first())
+            .and_then(|x| x.as_deref())
+            == Some(coll),
+        "{id} (a): `{view}`.code is compared under {:?}, not under the corpus's `{coll}`: the \
+         declared UNIQUE would then compare bytes and this leg would prove nothing",
+        got.first().and_then(|r| r.first()),
+    );
+    aic_converged(eng, sc, case).await?;
+    let snap = eng.snapshot();
+    // (b) the hand-over, in one source transaction.
+    for sql in [
+        "START TRANSACTION",
+        "UPDATE notes SET code = 'cafe' WHERE id = 1",
+        "UPDATE notes SET code = 'tea' WHERE id = 2",
+        "COMMIT",
+    ] {
+        exec(sc, sql).await?;
+    }
+    // (c) the value moved, the index stayed, and the engine never said a word about it.
+    aic_converged(eng, sc, case)
+        .await
+        .with_context(|| format!("{id} (c): the accent-equal hand-over never converged"))?;
+    idx_kept(
+        sc,
+        id,
+        None,
+        view,
+        "source",
+        "u_code",
+        "the accent-equal hand-over",
+    )
+    .await?;
+    idx_kept_quietly(eng, sc, id, view, "source", "u_code", &snap).await?;
+    // (c) and the price, which is the half that says which of the two answers the write layer gave.
+    let d = eng.snapshot().since(&snap);
+    match paid {
+        Deferred::Never => ensure!(
+            d.mv_writes_deferred == 0,
+            "{id} (c): `{coll}` is a collation whose name lazyview reads, so the plan was meant to \
+             order this hand-over itself and refuse nothing; the chunk deferred {} write(s) instead: \
+             {d:?}",
+            d.mv_writes_deferred,
+        ),
+        Deferred::Waited => ensure!(
+            d.mv_writes_deferred >= 1,
+            "{id} (c): the hand-over of `{coll}`-equal value converged without the write layer ever \
+             being refused ({}), so the deferral of #661 is not what made this case pass and the leg \
+             proves nothing: {d:?}",
+            d.mv_writes_deferred,
+        ),
+    }
+    Ok(())
+}
+
+/// #661's other half: a refusal that waiting cannot answer, because nothing in the chunk frees the
+/// value. The source's own rows come to hold two spellings of one value — `code` carries no UNIQUE,
+/// so `INSERT INTO notes VALUES (3,'cafe',5)` beside the row that holds `'café'` is legal there, and
+/// it is the VIEW's declared `u_code` that cannot hold both. The chunk's INSERT is refused, no
+/// statement of the chunk gives the value up, so the wait writes nothing more and ends; the target's
+/// own refusal is the answer, exactly as before #661, one round later. `edge · MYF`
+/// (a) both shapes over corpus `AIC` with `u_code (code)` declared and built;
+/// (b) that INSERT;
+/// (c) the UNIQUE is dropped and recorded ONCE, the ONE ERROR line names the index, nothing is
+///     rebuilt, and the view still reaches the source's rows — both spellings and the `'x'` row, the
+///     chunk writing them once the index that could not hold them is gone. This is the answer #661
+///     did NOT change (docs/views.md: a UNIQUE the rows do not satisfy is recorded and forgotten);
+///     it is a guard against a wait that never ends, and against a wait that retires an index a chunk
+///     could have written.
+#[test]
+fn idx_unique_accent_insensitive_refused_no_frees() {
+    scenario(
+        "idx_unique_accent_insensitive_refused_no_frees",
+        |ctx| async move {
+            let mut probe = connect(&ctx.server().base_dsn).await?;
+            let coll = ai_collation(&mut probe, Ai::Folded)
+                .await
+                .with_context(|| "probing the accent-insensitive collations")?;
+            drop(probe);
+            let Some(coll) = coll else {
+                skip_scenario(
+                    &ctx.test,
+                    &format!(
+                        "{} has no accent-insensitive utf8mb4 collation lazyview claims, so the \
+                         view's rows cannot disagree on an accent alone",
+                        ctx.label(),
+                    ),
+                );
+                return Ok(());
+            };
+            for (case, keyed) in [(&CASE_AIC_GRID, false), (&CASE_AIC_KEYED, true)] {
+                let corpus = aic_corpus(&coll, keyed);
+                let ddl: Vec<&str> = corpus.iter().map(String::as_str).collect();
+                let (_db, mut eng, mut sc) =
+                    open(&ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
+                aic_no_frees(&mut eng, &mut sc, case, keyed).await?;
+                eng.stop().await?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// [`idx_unique_accent_insensitive_refused_no_frees`] on one shape of one server.
+async fn aic_no_frees(eng: &mut Engine, sc: &mut Conn, case: &Case, keyed: bool) -> Result<()> {
+    let (id, view) = (case.id, case.view);
+    settle(eng, sc, id, view, "source", "ready", t_ready()).await?;
+    idx_built(eng, sc, id, None, view, "u_code").await?;
+    // The two shapes, asserted where they are visible. Projecting the source's primary key gives the
+    // view table its OWN PRIMARY KEY (`PRIMARY`), which is the shape whose rows are upserted in place
+    // and whose vanished keys go last; a source with no primary key leaves the view's rows keyed by
+    // nothing but their own values, so a changed unit is written as a multiset (#399). `_lv_row` is
+    // neither of the two: it is the row key lazyview adds when it needs an identity it cannot derive
+    // (through a JOIN, a GROUP BY), and this corpus needs it in neither shape.
+    let names: Vec<String> = myf_idx(sc, view)
+        .await?
+        .into_iter()
+        .map(|(n, ..)| n)
+        .collect();
+    ensure!(
+        names.iter().any(|n| n == "PRIMARY") == keyed
+            && !names.iter().any(|n| n.ends_with("lv_row")),
+        "{id} (a): the view was meant to be {} and its table carries {names:?}",
+        if keyed {
+            "keyed, by a PRIMARY KEY of its own"
+        } else {
+            "keyless, with no row key at all"
+        },
+    );
+    aic_converged(eng, sc, case).await?;
+    let snap = eng.snapshot();
+    // (b) the source holds both spellings of the value, which its own column allows (no UNIQUE
+    // there) and the view's declared UNIQUE does not: the chunk's INSERT is the one that meets the
+    // refusal, and no other statement of the chunk gives `'café'` up.
+    exec(sc, "INSERT INTO notes VALUES (3,'cafe',5)").await?;
+    // (c) the index that cannot hold the view's rows is dropped and recorded once, with ONE ERROR
+    // line naming it, and nothing is rebuilt.
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        let gone = myf_idx(sc, view)
+            .await?
+            .into_iter()
+            .filter(|(n, ..)| n.ends_with("u_code"))
+            .count();
+        if gone == 0 {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < until,
+            "{id} (c): the UNIQUE the view's own rows do not satisfy must be dropped, `u_code` is \
+             still on `{view}`; the wait either never ended or never answered. Record: {:?}, state: \
+             {:?}",
+            failed_record(sc, view, "source").await.unwrap_or_default(),
+            view_state(sc, view).await.unwrap_or_default(),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    expect_recorded(eng, sc, id, view, "source", &["u_code"], &[])
+        .await
+        .with_context(|| format!("{id} (c): the refusal must be recorded once"))?;
+    let needle = "declared index `u_code`".to_string();
+    let lines: Vec<String> = std::fs::read_to_string(&eng.log_path)?
+        .lines()
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "ERROR") && l.contains(&needle)
+        })
+        .map(str::to_string)
+        .collect();
+    ensure!(
+        lines.len() == 1,
+        "{id} (c): the failure of the value nothing frees must be ONE ERROR line naming the index; \
+         it is {lines:?}"
+    );
+    // (c) and the rows are all there: the chunk that could not finish its INSERT wrote every one of
+    // them once the index that could not hold them was gone.
+    aic_converged(eng, sc, case)
+        .await
+        .with_context(|| format!("{id} (c): the view never reached the source's three rows"))?;
+    let some = |a: &str, b: &str| vec![Some(a.to_string()), Some(b.to_string())];
+    let want = rows(sc, "SELECT code, w FROM notes ORDER BY w, code").await?;
+    ensure!(
+        want == vec![some("café", "5"), some("cafe", "5"), some("x", "5")],
+        "{id} (c): the source must hold both spellings and the `'x'` row, it holds {want:?}"
+    );
+    let d = eng.snapshot().since(&snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{id} (c): the refused value rebuilt the view ({})",
+        d.full_rebuilds
+    );
+    Ok(())
+}
+
+/// Waits (bounded, 50 ms polls) until the view holds exactly the source's `(code, w)` rows. Every
+/// caller writes the source and then asks, so the comparison happens only at convergence.
+async fn aic_converged(eng: &mut Engine, c: &mut Conn, case: &Case) -> Result<()> {
+    let view = case.view;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        let want = rows(c, "SELECT code, w FROM notes ORDER BY code, w").await?;
+        let got = rows(c, &format!("SELECT code, w FROM {view} ORDER BY code, w")).await?;
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{} (c): the view never reached the source's rows: view {got:?}, source {want:?}",
+            case.id,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

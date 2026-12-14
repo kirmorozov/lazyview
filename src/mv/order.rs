@@ -37,11 +37,20 @@
 //! deleted for a while), which a reader would see, a NOT NULL column refuses, and the rule that a
 //! unit is never absent from the view (#399) forbids. Only a transaction applies it.
 //!
-//! Values are compared the way the MySQL family's case-insensitive collations compare text (lower
-//! case, trailing spaces trimmed), so a value that only changes its case between two rows is still
-//! the same value; this over-approximates a case-sensitive column and a PostgreSQL target, where it
-//! only orders two writes that did not need it. An accent-insensitive equality is not seen: such a
-//! value moving between rows still meets the server's refusal and the index is retired as before.
+//! Values are compared as the target's own collation compares text for a UNIQUE ([`fold`]): lower
+//! case and trailing spaces for any text column that is not case-sensitive, and for the collations
+//! whose NAME says accents do not matter (`utf8mb4_0900_ai_ci`, `uca1400_ai_ci`, …) also with the
+//! marks over the letters dropped, so `'café'` and `'cafe'` are one value here and the hand-over of
+//! such a value between two rows is ordered like any other ([`super::is_accent_insensitive`]).
+//! Folding stops at what a name states: an equality a collation makes without saying so in its name
+//! (`utf8mb4_polish_ci` and `utf8mb4_unicode_520_ci` are accent-insensitive on the servers, an
+//! expansion like `ä` = `ae` is one collation's and not another's) and a nondeterministic ICU
+//! collation of a PostgreSQL target are outside what any client can read from a catalog. Such a
+//! hand-over is still written take-first and still meets the server's refusal — and the refusal is
+//! now a question back to the schedule, not the end of the index: the write waits for the chunk's
+//! later statements and is written again once they have freed its value ([`super::defer`], #661).
+//! Both halves stay, because what the comparison does order costs the target nothing and keeps a
+//! refusal off the common path altogether.
 //!
 //! Cost (owner rule: nothing per event; guard R3): per chunk of a table with a declared UNIQUE, one
 //! hash entry per changed row and declared index, and one topological pass over the chunk's writes
@@ -119,6 +128,15 @@ pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &
         order,
     };
     let live = pair_moves(layout, sets, &mut ops, keys);
+    // #661 (see [`super::defer`]): the units whose rows this chunk deletes, paired moves included
+    // in neither. A new row the target refuses for a value another row holds waits for the chunk's
+    // later statements, and a unit that has no row of its own to keep while it waits is the #399
+    // the deferral may never cause: its write meets the refusal as it did before #661.
+    d.locked_units = ops
+        .iter()
+        .filter(|o| matches!(o.kind, OpKind::Delete | OpKind::Replace))
+        .map(|o| o.unit.clone())
+        .collect();
     // Nodes: the ops (a paired-away `Insert` is dead and gets none of its own), then two barriers
     // per unit that loses rows while it keeps writing others (#399).
     let mut edges: Vec<Edge> = Vec::new();
@@ -608,8 +626,19 @@ fn value(layout: &Layout, u: &UniqueCols, row: &Row2) -> Option<Key> {
         .collect()
 }
 
-/// A text value as a case-insensitive MySQL-family collation compares it: lower case, trailing
-/// spaces trimmed (see the module docs). Anything else, or a binary/case-sensitive collation, as is.
+/// A text value as the target's collation compares it for a UNIQUE: lower case and with trailing
+/// spaces trimmed (the `ci`/`_ai`/PAD SPACE half of every MySQL-family collation that is not
+/// case-sensitive), and for the collations whose name says accents do not matter
+/// ([`super::is_accent_insensitive`]) also with the marks over the letters dropped
+/// ([`super::base_letter`]) — `'café'` and `'cafe'` are one value there, and a chunk that hands such
+/// a value from one row to another is a hand-over the plan has to see to order (see the module docs
+/// and #661). Anything else — a binary or case- or accent-sensitive collation, a non-text type, or a
+/// collation whose name lazyview does not vouch for — is compared as it is, which costs a chunk
+/// nothing but a refusal it then waits out (`crate::mv::defer`).
+///
+/// Folding only ever *adds* knowledge of equality, and only of an equality the server itself states
+/// by name: a value pair lazyview folds together must be one value for the target, or the plan would
+/// order the chunk against an equality that does not exist and report a swap that is not one.
 fn fold(col: &MvCol, d: &Datum) -> Datum {
     let insensitive = super::is_text_type(&col.data_type)
         && col.charset.as_deref() != Some("binary")
@@ -617,13 +646,32 @@ fn fold(col: &MvCol, d: &Datum) -> Datum {
             .collation
             .as_deref()
             .is_none_or(|c| !c.ends_with("_bin") && !c.contains("_cs"));
+    if !insensitive {
+        return d.clone();
+    }
     match d {
-        Datum::Bytes(b) if insensitive => match std::str::from_utf8(b) {
-            Ok(s) => Datum::Bytes(s.trim_end_matches(' ').to_lowercase().into_bytes()),
+        Datum::Bytes(b) => match std::str::from_utf8(b) {
+            Ok(s) => Datum::Bytes(fold_text(
+                s,
+                super::is_accent_insensitive(col.collation.as_deref()),
+            )),
             Err(_) => d.clone(),
         },
         _ => d.clone(),
     }
+}
+
+/// A text value lower cased and with trailing spaces trimmed, and — `ai`, a collation that says so in
+/// its name — with the marks over the letters dropped as well (see [`fold`] and
+/// [`super::base_letter`]).
+fn fold_text(s: &str, ai: bool) -> Vec<u8> {
+    let s = s.trim_end_matches(' ').to_lowercase();
+    if ai {
+        s.chars().map(super::base_letter).collect::<String>()
+    } else {
+        s
+    }
+    .into_bytes()
 }
 
 /// A key or a value for the ERROR line: `(10)`, `('new', 1)`.
