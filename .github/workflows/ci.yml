@@ -3313,7 +3313,7 @@ jobs:
             grep -q "^test target::postgres::connect::tests::$t \.\.\. ok$" "$log" \
               || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
           done
-      - name: target-side live SQL leg (session, probes, hand_made, reconcile, writes, fence)
+      - name: target-side live SQL leg (session, probes, hand_made, reconcile, writes, fence, deferred unique)
         # The SQL audit (task_e8ea84d243ab): the in-crate live legs of `src/target/postgres.rs`
         # (`mod live`), run by name on every supported major the cell starts (the newest GA on
         # the fast tier), the way the `targets_pg_` step above pins its legs per major. REQUIRE_PG=1
@@ -3322,6 +3322,15 @@ jobs:
         # shape). These legs prove the statements no engine suite reaches (the CONCURRENTLY
         # reconcile's refusal sweep, `hand_made`, the ownership marker, both materialized filters,
         # the keyless surplus delete, the fence) and pin the engine-driven ones directly.
+        # The seventh leg is #661 on a PostgreSQL target (`write_tx_defers_a_23505_and_keeps_the_chunk`):
+        # a hand-made table whose `code` column carries a NONDETERMINISTIC ICU collation and a declared
+        # UNIQUE, and one chunk that moves a value the TARGET deems equal from one row to another — the
+        # refusal no client comparison can see coming, which the write layer waits out instead of
+        # retiring the UNIQUE for good. It is the only leg here that needs a server feature (a
+        # nondeterministic collation), and when a server cannot make one it prints its SKIP in the shape
+        # the gate below refuses (the harness's own `SKIP <full test name>:` shape, src/livetest.rs),
+        # so a leg that ran no statement is red on the SKIP gate first and never a green that measured
+        # nothing.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success'
         timeout-minutes: 15
         run: |
@@ -3336,10 +3345,12 @@ jobs:
               target::postgres::live::hand_made_indexes_are_classified \
               target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
               target::postgres::live::write_statements_update_and_read_a_live_table \
-              target::postgres::live::fence_terminates_the_fenced_backend 2>&1 | tee "$log"
+              target::postgres::live::fence_terminates_the_fenced_backend \
+              target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk 2>&1 | tee "$log"
             for t in pool_backends_carry_the_session_and_their_pid catalog_probes_read_a_built_table \
                      hand_made_indexes_are_classified declared_indexes_converge_and_invalid_ones_are_swept \
-                     write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend; do
+                     write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend \
+                     write_tx_defers_a_23505_and_keeps_the_chunk; do
               grep -qF "SKIP target::postgres::live::$t:" "$log" \
                 && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
               grep -q "^test target::postgres::live::$t \.\.\. ok$" "$log" \

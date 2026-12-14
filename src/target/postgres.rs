@@ -3980,9 +3980,13 @@ mod live {
                 )])
                 .await;
             if let Err(e) = nd {
+                // The harness shape of a skip (`SKIP <full test name>: <why>`, what `servers` above
+                // writes for a missing server): the CI step that runs this leg by name refuses that
+                // line, so a server without a nondeterministic collation is a RED leg and never a
+                // green that ran no statement (.github/workflows/ci.yml, "target-side live SQL leg").
                 println!(
-                    "SKIP {f}: write_tx_defers_a_23505_and_keeps_the_chunk — no \
-                          nondeterministic collation on this server: {e:#}"
+                    "SKIP target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk: \
+                     {f} — no nondeterministic collation on this server: {e:#}"
                 );
                 db.cleanup().await;
                 continue;
