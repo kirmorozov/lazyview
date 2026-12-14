@@ -45,6 +45,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio_postgres::Client as PgClient;
 
 /// Every bounded wait in this file: patient enough for a proxy to bind and for bytes to cross,
 /// small enough that a chaos test can never outlast `run_timeout()` (F5).
@@ -4527,7 +4528,403 @@ async fn wait_target_exact(
     Ok(())
 }
 
+/// [`check_views_pg_targets`] as a poll, the PostgreSQL twin of [`wait_target_exact`]: the same one
+/// bounded wait (one `wait_until`, the shared 50 ms cadence of `tests/common`), and the same "run the
+/// comparison once more at the deadline" so a failure names the rows the target is missing instead of
+/// only saying it disagreed. The rows themselves are compared by the oracle, never by a count read off
+/// a server view: `check_views_pg_targets` fetches the oracle from the source and the materialized
+/// table from the target's schema and diffs them as multisets.
+async fn wait_pg_target_exact(
+    src: &Db,
+    tpg: &HashMap<String, pg::PgDb>,
+    specs: &[ViewSpec],
+    what: &str,
+    budget: Duration,
+) -> Result<()> {
+    if let Err(e) = wait_until(what, budget, || async {
+        Ok(oracle::check_views_pg_targets(src, tpg, specs).await.is_ok())
+    })
+    .await
+    {
+        let why = oracle::check_views_pg_targets(src, tpg, specs)
+            .await
+            .err()
+            .map_or_else(
+                || "it agrees again on the last check".to_string(),
+                |e| format!("{e:#}"),
+            );
+        return Err(anyhow::anyhow!("{e}: {why}"));
+    }
+    Ok(())
+}
+
+/// A PostgreSQL string literal, for the probes of [`PgGate`] and [`Target`]. Everything handed here
+/// is this file's own vocabulary — a schema from `pg::new_pg_db`, a view or index name from a
+/// constant, a `LIKE` pattern of letters, digits, `_`, `%` and spaces — so the literal needs no
+/// escape rules at all, and the assert is what lets the file say that instead of quietly reusing
+/// MySQL's [`q`], whose doubled backslashes a PostgreSQL standard-conforming string would read
+/// literally.
+fn pgq(s: &str) -> String {
+    assert!(
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b' ')),
+        "pgq is for this file's own identifiers and patterns, not for arbitrary text: {s:?}"
+    );
+    format!("'{s}'")
+}
+
+/// The gate and the parked-statement probe of a leg whose target answers on PostgreSQL — the twin of
+/// the `START TRANSACTION` + `SELECT COUNT(*)` session the `chaos_tgt_blackhole_mid_*` bodies open on
+/// a MySQL-family target.
+///
+/// One session shape serves both the swap and the index-build leg, exactly as it does on MySQL, and
+/// that is a measured fact and not an assumption: the probes in
+/// `tmp/lv-worker-pgt-03-pglock-probe*.sh` (2026-12-14, `postgres:17.12`, the digest CI pins) found
+/// an open transaction that only *reads* the table parks the swap's `ALTER TABLE ... RENAME TO` (which
+/// needs `ACCESS EXCLUSIVE`) on the relation lock, and parks `CREATE INDEX CONCURRENTLY` on its
+/// snapshot wait (`virtualxid`, the build waiting for a transaction older than its first pass). Both
+/// waits name the gate's backend in `pg_stat_activity`'s `pg_blocking_pids`, and the un-gated control
+/// of each finished inside the same window, so the probe below asks the precise question and not the
+/// loose one.
+///
+/// `pg_stat_activity` is a live-state view of the statements in flight, used here to prove that a
+/// statement exists and waits — never to count rows, which is the rule of `tests/common/pg.rs`; the
+/// view's *rows* are compared only by [`oracle::check_views_pg_targets`].
+struct PgGate {
+    /// The session that holds the table: `BEGIN` plus one read of the view's live table.
+    gate: PgClient,
+    /// Its backend's pid, so the probe can ask whether *this* session is the blocker.
+    pid: i32,
+    /// The probe's own session on the same database: `pg_stat_activity` reports only the backends of
+    /// the calling backend's database, so a session on `lvtest` would see neither this gate nor the
+    /// engine's statement for the run's target database.
+    poll: tokio::sync::Mutex<PgClient>,
+    schema: String,
+    view: String,
+}
+
+impl PgGate {
+    /// Opens the gate and its probe. `app` names both sessions in `pg_stat_activity` and in the
+    /// server's log, the way every other leg of this harness names its own backends
+    /// ([`pg::connect_named`]), which is what makes a backend that outlives a hung leg traceable to
+    /// the leg that opened it.
+    async fn open(pgdb: &pg::PgDb, view: &str, app: &str) -> Result<Self> {
+        let (s, v) = (pgq(&pgdb.schema), pgq(view));
+        let gate = pg::connect_named(&pgdb.dsn, &format!("{app}_gate"), false).await?;
+        // The statement is the MySQL leg's own, in the target family's quoting: a read of the live
+        // table, inside a transaction the leg keeps open until `commit`.
+        gate.batch_execute("BEGIN").await?;
+        gate.batch_execute(&format!("SELECT COUNT(*) FROM {s}.{v}"))
+            .await
+            .with_context(|| format!("reading {s}.{v} open, to hold it"))?;
+        let poll = pg::connect_named(&pgdb.dsn, &format!("{app}_poll"), true)
+            .await
+            .context("opening the pg_stat_activity probe session")?;
+        let pid = gate
+            .process_id()
+            .context("the gate session reports no backend pid")?;
+        Ok(Self {
+            gate,
+            pid,
+            poll: tokio::sync::Mutex::new(poll),
+            schema: pgdb.schema.clone(),
+            view: view.to_string(),
+        })
+    }
+
+    /// One look: does the target show the engine's statement for this view parked on *this* gate?
+    ///
+    /// The claim is as strong as the MySQL leg's `STATE LIKE '%metadata lock%'` and no weaker: an
+    /// active backend waiting on a lock, whose `pg_blocking_pids` include the gate's backend. The
+    /// measured un-gated control is what makes the second half necessary — a
+    /// `CREATE INDEX CONCURRENTLY` that nothing holds is briefly an active row of this very view, so
+    /// "some lock wait for that statement" would have let the leg pass on a gate that held nothing.
+    async fn parked(&self, pats: &[&str]) -> Result<bool> {
+        let mut sql = String::from(
+            "SELECT COUNT(*) FROM pg_catalog.pg_stat_activity a \
+             WHERE a.pid <> pg_backend_pid() AND a.state = 'active' \
+               AND a.wait_event_type = 'Lock' AND a.query LIKE ",
+        );
+        sql.push_str(&pgq(&format!("%{}%", self.view)));
+        for p in pats {
+            sql.push_str(" AND a.query LIKE ");
+            sql.push_str(&pgq(&format!("%{p}%")));
+        }
+        sql.push_str(&format!(
+            " AND pg_blocking_pids(a.pid) @> ARRAY[{}]::int[]",
+            self.pid
+        ));
+        let n: i64 = self.poll.lock().await.query_one(&sql, &[]).await?.get(0);
+        Ok(n > 0)
+    }
+
+    /// Whether the target's table carries the index, from the target's own catalog, under the name the
+    /// engine gives a declared index on PostgreSQL: the table's name in front of the declared one
+    /// (`target::postgres::index_name`, the same fact `tests/indexes.rs`'s `pg_wait_idx` waits on).
+    /// It asks for a *valid* index, not merely a row in the catalog: an interrupted
+    /// `CREATE INDEX CONCURRENTLY` leaves an INVALID one behind and the pass that owes the index is the
+    /// one that sweeps it (`converge_declarations`), so an INVALID leftover is the debt still owed,
+    /// not the debt paid.
+    async fn carried(&self, index: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT COUNT(*) FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = {} AND t.relname = {} AND c.relname = {} AND i.indisvalid",
+            pgq(&self.schema),
+            pgq(&self.view),
+            pgq(&format!("{}_{}", self.view, index)),
+        );
+        let n: i64 = self.poll.lock().await.query_one(&sql, &[]).await?.get(0);
+        Ok(n > 0)
+    }
+
+    /// Releases the gate: the mirror of the MySQL leg's `COMMIT`. The server completes the parked
+    /// statement now, and its answer travels the link the scenario has already black-holed — which is
+    /// the whole point of the leg. The session itself ends with the leg, holding nothing.
+    async fn commit(&self) -> Result<()> {
+        self.gate
+            .batch_execute("COMMIT")
+            .await
+            .with_context(|| format!("committing the gate on {}.{}", self.schema, self.view))
+    }
+}
+
+/// Which of the engine's statements a `chaos_tgt_blackhole_mid_*` leg parks on its target, asked in
+/// the words each family uses for it: MySQL's `RENAME TABLE` and `CREATE INDEX` in
+/// `PROCESSLIST.INFO`, PostgreSQL's `ALTER TABLE ... RENAME TO` and `CREATE INDEX CONCURRENTLY` in
+/// `pg_stat_activity.query`.
+enum ParkKind {
+    /// The swap of a freshly built table into the view's name.
+    Swap,
+    /// The declared-index pass's online build of one declared index. The name is the declared one;
+    /// PostgreSQL's physical name carries it behind the table's name, so one name serves both.
+    Index { name: &'static str },
+}
+
+/// The target seat of a `chaos_tgt_blackhole_mid_*` leg, of either family: the target's own database,
+/// the proxy the engine reaches it through, the transaction that parks the engine's statement, and the
+/// probes that read the target's live-state view. The three `tgt_blackhole_mid_*` bodies drive one of
+/// these and say nothing about which family is under them — the split lives here, which is the shape
+/// [`tgt_blackhole`] and [`tgt_bandwidth`] have used since T8, taken far enough that the gates and the
+/// probes live on this side too.
+///
+/// The MySQL-family target is a schema of the source's own server (as it has always been in these
+/// bodies, which is why its `PROCESSLIST` is read on the source's connection); its PostgreSQL twin is
+/// a database of its own on the PostgreSQL server, which is why its probes ride a session of *that*
+/// database ([`PgGate`]) instead.
+enum Target {
+    /// `t1`: a second schema of the source's server, proxied under the label `t1`.
+    Mysql {
+        t1: Db,
+        p1: Proxy,
+        /// The source's connection: the server that hosts `t1`'s schema is the source's server, and
+        /// `information_schema.PROCESSLIST` is read there, as these bodies have always read it.
+        poll: tokio::sync::Mutex<Conn>,
+        /// The open transaction holding the view table's metadata lock.
+        gate: Option<Conn>,
+    },
+    /// `pg` ([`PG_TARGET`]): a database of the PostgreSQL server, proxied under the label `pgt1`
+    /// (the label [`tgt_blackhole`] gives its proxied PostgreSQL target).
+    Pg {
+        pgdb: pg::PgDb,
+        p1: Proxy,
+        gate: Option<PgGate>,
+    },
+}
+
+impl Target {
+    /// Builds the seat: `t1` on the source's server, or — with a PostgreSQL server given — the
+    /// target's own database on that server, and the proxy the engine's connection to it goes
+    /// through. The gate is *not* opened here: the bodies open it at the moment their scenario needs
+    /// the engine's statement to be parkable ([`Target::open_gate`]).
+    async fn open(
+        ctx: &Ctx,
+        toxi: &Toxi,
+        db: &Db,
+        tag: &str,
+        pg_server: Option<&pg::Server>,
+    ) -> Result<Self> {
+        match pg_server {
+            None => {
+                let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+                let p1 = toxi
+                    .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+                    .await?;
+                toxi.wait_listening(&p1).await?;
+                Ok(Self::Mysql {
+                    t1,
+                    p1,
+                    poll: tokio::sync::Mutex::new(db.conn().await?),
+                    gate: None,
+                })
+            }
+            Some(s) => {
+                let pgdb = pg::new_pg_db(s, tag).await?;
+                let p1 = toxi
+                    .proxy(&db.name, "pgt1", &toxi::pg_upstream())
+                    .await?;
+                toxi.wait_listening(&p1).await?;
+                Ok(Self::Pg {
+                    pgdb,
+                    p1,
+                    gate: None,
+                })
+            }
+        }
+    }
+
+    /// What the engine calls this target, in `LAZYVIEW_TARGETS`, in `_lazyview_state.target` and in
+    /// its own log lines.
+    fn tname(&self) -> &'static str {
+        match self {
+            Self::Mysql { .. } => "t1",
+            Self::Pg { .. } => PG_TARGET,
+        }
+    }
+
+    /// The target's DSN, for `LAZYVIEW_TARGET_<NAME>_DSN` (through [`toxi::proxied_target_env`]).
+    fn dsn(&self) -> &str {
+        match self {
+            Self::Mysql { t1, .. } => &t1.dsn,
+            Self::Pg { pgdb, .. } => &pgdb.dsn,
+        }
+    }
+
+    fn proxy(&self) -> &Proxy {
+        match self {
+            Self::Mysql { p1, .. } | Self::Pg { p1, .. } => p1,
+        }
+    }
+
+    /// The MySQL-family seat, for the oracle's target map.
+    fn mysql_db(&self) -> Option<&Db> {
+        match self {
+            Self::Mysql { t1, .. } => Some(t1),
+            Self::Pg { .. } => None,
+        }
+    }
+
+    /// The PostgreSQL seat, for the same map's PostgreSQL half.
+    fn pg_db(&self) -> Option<&pg::PgDb> {
+        match self {
+            Self::Pg { pgdb, .. } => Some(pgdb),
+            Self::Mysql { .. } => None,
+        }
+    }
+
+    /// Opens the gate: the transaction that holds the view's table so the engine's statement queues
+    /// behind it. Both families are opened by reading the live table inside a transaction; what each
+    /// read holds is the target server's business and is [`PgGate`]'s measured fact on the PostgreSQL
+    /// side, not this file's assumption.
+    async fn open_gate(&mut self, view: &str, app: &str) -> Result<()> {
+        match self {
+            Self::Mysql { t1, gate, .. } => {
+                let mut c = t1.conn().await?;
+                exec(&mut c, "START TRANSACTION").await?;
+                scalar_i64(&mut c, &format!("SELECT COUNT(*) FROM {}", ident(view))).await?;
+                *gate = Some(c);
+            }
+            Self::Pg { pgdb, gate, .. } => {
+                *gate = Some(PgGate::open(pgdb, view, app).await?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Is the engine's statement parked on the gate? One look at the family's own live-state view.
+    async fn parked(&self, view: &str, kind: &ParkKind) -> Result<bool> {
+        match self {
+            Self::Mysql { t1, poll, .. } => {
+                let (info, like) = match kind {
+                    ParkKind::Swap => ("RENAME TABLE%", format!("%{}%{view}%", t1.name)),
+                    ParkKind::Index { name } => (
+                        "CREATE %INDEX%",
+                        format!("%{name}%{}%{view}%", t1.name),
+                    ),
+                };
+                let sql = format!(
+                    "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+                     WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE {} AND p.`INFO` LIKE {} \
+                       AND p.`STATE` LIKE '%metadata lock%'",
+                    q(info),
+                    q(&like),
+                );
+                Ok(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+            }
+            Self::Pg { gate, .. } => {
+                let Some(g) = gate.as_ref() else {
+                    anyhow::bail!("{}: the gate was never opened", self.tname());
+                };
+                let pats: Vec<&str> = match kind {
+                    ParkKind::Swap => vec!["ALTER TABLE", "RENAME TO"],
+                    ParkKind::Index { name } => vec!["CREATE INDEX CONCURRENTLY", name],
+                };
+                g.parked(&pats).await
+            }
+        }
+    }
+
+    /// Releases the gate, which is the moment the scenario's fault becomes real: the server completes
+    /// the parked statement and its answer goes into the black hole.
+    ///
+    /// The MySQL leg's session is closed with the release, as it always was. The PostgreSQL leg's is
+    /// not: the same session carries the leg's probes (`carried` below runs after the release, when the
+    /// leg waits for the index to appear), and a committed, idle-in-transaction-free session holds
+    /// nothing, so keeping it open costs the server one backend and buys the leg one less connection
+    /// race to reason about.
+    async fn release(&mut self) -> Result<()> {
+        match self {
+            Self::Mysql { gate, .. } => {
+                if let Some(mut c) = gate.take() {
+                    exec(&mut c, "COMMIT").await?;
+                    c.disconnect().await.ok();
+                }
+                Ok(())
+            }
+            Self::Pg { gate, .. } => {
+                if let Some(g) = gate.as_ref() {
+                    g.commit().await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the target's own table carries the declared index (see [`PgGate::carried`] for the
+    /// PostgreSQL side, and `information_schema.STATISTICS` for the MySQL one — both read where the
+    /// index lives, never from an engine-side promise).
+    async fn carried(&self, view: &str, index: &str) -> Result<bool> {
+        match self {
+            Self::Mysql { poll, t1, .. } => {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} \
+                     AND TABLE_NAME = {} AND INDEX_NAME = {}",
+                    q(&t1.name),
+                    q(view),
+                    q(index),
+                );
+                Ok(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+            }
+            Self::Pg { gate, .. } => gate
+                .as_ref()
+                .map(|g| g.carried(index))
+                .map_or(Ok(false), |f| f.await),
+        }
+    }
+
+    /// Drops what the leg created on the PostgreSQL server. MySQL-family schemas go with the run.
+    async fn drop_dbs(&self) -> Result<()> {
+        match self {
+            Self::Pg { pgdb, .. } => pg::drop_dbs(std::slice::from_ref(pgdb)).await,
+            Self::Mysql { .. } => Ok(()),
+        }
+    }
+}
+
 /// #7 against a PostgreSQL target (T8, plan §6): the black hole on `lv_<s>_pgt1`, upstream
+
 /// `pg17:5432`, while the direct MySQL `t2` proves the PG write pool's stall does not spread.
 /// Skips, not fails, with no server in `LAZYVIEW_TEST_PG_DSNS` (C1's shape).
 #[test]
