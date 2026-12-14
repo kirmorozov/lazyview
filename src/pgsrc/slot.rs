@@ -199,17 +199,29 @@ pub struct SlotState {
     /// Whether the slot is synced to the standbys, so a promotion does not lose it (17+, the
     /// source's floor: `#RELEASE-17-LOGICAL` "Enable the failover of logical slots").
     pub failover: bool,
+    /// How the server rates the WAL this slot claims — `pg_replication_slots.wal_status`, whose
+    /// value [`LOST_WAL_STATUS`] means "this slot is no longer usable" ([the view's own
+    /// page](https://www.postgresql.org/docs/17/view-pg-replication-slots.html); 17, 18 and 19 spell
+    /// it identically, and there is no boolean for it on any of them — an earlier draft of this read
+    /// asked for `invalidated`, which pg17 answered with `column "invalidated" does not exist`, an
+    /// ERROR that would have taken the whole slot read down on every major).
+    ///
+    /// `None` is a slot with no WAL reserved yet (a fresh one). The other words — `reserved`,
+    /// `extended`, and especially `unreserved`, which the docs say "can return to `reserved`" — are
+    /// NOT stops: [`SlotState::is_lost`] stops only on the server's own unusable word, or on a
+    /// printed cause, so a slot under WAL pressure keeps streaming.
+    pub wal_status: Option<String>,
     /// Why the server says this slot is gone, exactly as `pg_replication_slots.invalidation_reason`
     /// prints it — `wal_removed`, `rows_removed` or `wal_level_insufficient`
-    /// ([the view's own page](https://www.postgresql.org/docs/current/view-pg-replication-slots.html)),
-    /// 15+, so present on every source the floor allows. `None` is the row saying nothing is wrong
-    /// with the slot.
+    /// ([the view's own page](https://www.postgresql.org/docs/17/view-pg-replication-slots.html)):
+    /// `wal_removed`, `rows_removed`, `wal_level_insufficient`, and on 18+ `idle_timeout`. `None` is
+    /// the row saying nothing is wrong with the slot.
     ///
     /// This is the difference between a slot that is behind and a slot that is LOST: an invalidated
-    /// slot keeps its row (its `invalidated` flag is the same fact, spelled as a boolean) so an
-    /// operator can read the cause, and only a dropped slot leaves no row at all.
-    /// [`Slot::current`] reads both shapes apart, which is what lets a lost slot be reported as a
-    /// lost slot rather than as a missing one.
+    /// slot KEEPS its row, so an operator can read the cause and the position, and only a dropped
+    /// slot leaves no row at all. [`Slot::current`] reads both shapes apart — which, with
+    /// [`SlotState::wal_status`], is what lets a lost slot be reported as a lost slot rather than as
+    /// a missing one or a merely stalled one.
     pub invalidation_reason: Option<String>,
 }
 
@@ -231,9 +243,16 @@ pub enum ResumeVerdict {
     Usable,
     /// The row is there and the server says the slot is lost, so the position it holds is gone.
     Lost {
-        /// What the server printed in `invalidation_reason` (`wal_removed` and its two siblings),
-        /// or `None` when the server said the slot is lost without a name for it.
-        reason: Option<String>,
+        /// The server's own word for why: what `invalidation_reason` printed (`wal_removed`,
+        /// `rows_removed`, `wal_level_insufficient`, and `idle_timeout` on 18+), or `wal_status`'s
+        /// `lost` when the server said the slot is unusable without naming a cause.
+        ///
+        /// Not an `Option`: this arm is only built from [`SlotState::is_lost`], which turns on one
+        /// of those two columns, so a row this module calls lost always has the word the server
+        /// itself used — and the operator's line always names something the server said rather than
+        /// a guess of ours. An empty cause column reads as no cause, so the line says `lost` rather
+        /// than printing nothing as if it were a reason.
+        reason: String,
         /// The position the slot last flushed — the gone position this verdict exists to name, or
         /// `None` when the server never advanced the slot at all.
         flushed_at: Option<u64>,
@@ -258,10 +277,7 @@ impl ResumeVerdict {
         match self {
             ResumeVerdict::Usable => format!("replication slot {slot} is usable"),
             ResumeVerdict::Lost { reason, flushed_at } => {
-                let why = match reason {
-                    Some(r) => r.to_string(),
-                    None => "the server gave no reason".to_string(),
-                };
+                let why = reason;
                 let pos = match flushed_at {
                     Some(at) => format!(
                         "{} (the last position the client confirmed)",
@@ -297,16 +313,25 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
     match state {
         None => ResumeVerdict::Gone,
         Some(st) if st.is_lost() => ResumeVerdict::Lost {
-            reason: st.lost_reason().map(str::to_string),
+            // The server's cause column when it printed one, otherwise its own `lost`. There is no
+            // third possibility here — `is_lost` turned on one of the two — and the fallback is that
+            // same word, never a cause we invented.
+            reason: st.lost_cause().unwrap_or(LOST_WAL_STATUS).to_string(),
             flushed_at: st.confirmed_flush_lsn,
         },
         Some(_) => ResumeVerdict::Usable,
     }
 }
 
+/// The one `wal_status` value that means the slot is finished: the view's own `lost`. The rest of
+/// the words are not stops — `unreserved` says the WAL MAY go at the next checkpoint and the docs
+/// promise the state "can return to `reserved`" — so treating them as one would stop healthy runs.
+const LOST_WAL_STATUS: &str = "lost";
+
 impl SlotState {
-    /// Why the server says this slot is gone, or `None` while the row is usable. An empty string
-    /// reads as `None`: a server that printed nothing said nothing.
+    /// The cause the server printed for a lost slot, or `None` when it printed nothing. An empty
+    /// string reads as `None`: a server that printed nothing said nothing — which is why this is only
+    /// the EXPLANATION, and [`SlotState::is_lost`] decides on the server's boolean.
     pub fn lost_reason(&self) -> Option<&str> {
         self.invalidation_reason
             .as_deref()
@@ -316,8 +341,24 @@ impl SlotState {
     /// Whether the server says the position in [`SlotState::confirmed_flush_lsn`] can never be
     /// streamed from again — the fact [`Slot::resume_verdict`] and [`ResumeVerdict::Lost`] are
     /// built from.
+    ///
+    /// The server's own word for an unusable slot — `wal_status = lost` — decides it; a printed
+    /// cause counts on its own too, because the two columns are set together and a row that names
+    /// `wal_removed` while its status still reads `reserved` is a server contradicting itself, and
+    /// the safe reading of that is a stop. Neither column alone is enough: the cause can arrive
+    /// empty on a row the server considers dead, and a merely-behind row prints `unreserved` with no
+    /// cause and must keep streaming.
     pub fn is_lost(&self) -> bool {
-        self.lost_reason().is_some()
+        self.wal_status.as_deref() == Some(LOST_WAL_STATUS) || self.lost_reason().is_some()
+    }
+
+    /// The server's own word for WHY this slot is gone, for [`ResumeVerdict::Lost`]'s line: the
+    /// cause column when it printed one, and otherwise the status column's `lost`, which is the
+    /// view's own way of saying "no longer usable". `None` means the server said nothing in either
+    /// column, and the operator's line says so rather than inventing a cause.
+    pub fn lost_cause(&self) -> Option<&str> {
+        self.lost_reason()
+            .or_else(|| self.wal_status.as_deref().filter(|w| *w == LOST_WAL_STATUS))
     }
 
     /// The operator's fix when this slot is not failover-ready, or `None` when it already is.
@@ -742,12 +783,19 @@ impl<C: GenericClient> Slot<C> {
         let invalidation_reason: Option<String> = row.try_get(4).context(
             "pg_replication_slots.invalidation_reason (text, NULL while the slot is usable)",
         )?;
+        // WAL availability, the column that carries the server's own "no longer usable" (see
+        // [`SlotState::wal_status`]). It is read beside the cause rather than instead of it: the
+        // cause can be NULL on a row the server considers dead, and this is the column that says so.
+        let wal_status: Option<String> = row.try_get(5).context(
+            "pg_replication_slots.wal_status (text, NULL while no WAL is reserved for the slot)",
+        )?;
         Ok(Some(SlotState {
             name: self.name.clone(),
             active,
             restart_lsn,
             confirmed_flush_lsn,
             failover: failover.unwrap_or(false),
+            wal_status,
             invalidation_reason,
         }))
     }
@@ -756,7 +804,8 @@ impl<C: GenericClient> Slot<C> {
     /// now — the lost-slot verdict.
     ///
     /// The point of the read is the two shapes a slot can be in that a resume must NOT ride through:
-    /// the server's row says the slot is lost (`invalidation_reason`, the WAL behind
+    /// the server's row says the slot is lost (`wal_status = lost`, with `invalidation_reason`
+    /// naming why, the WAL behind
     /// [`SlotState::confirmed_flush_lsn`] gone), or there is no row at all (dropped). Both are
     /// [`ResumeVerdict::is_lost`], and both mean: stop this stream and print [`ResumeVerdict::message`]
     /// — the gone position named, the operator's play named, and no rebuild. See [`ResumeVerdict`] for
@@ -807,7 +856,7 @@ const CREATE_SQL: &str =
 /// tell a lost slot (the server's row, with the cause) from a dropped one (no row at all); see
 /// [`ResumeVerdict`].
 const CURRENT_SQL: &str = "SELECT active, restart_lsn::text, confirmed_flush_lsn::text, failover, \
-                           invalidation_reason \
+                           invalidation_reason, wal_status \
                            FROM pg_replication_slots WHERE slot_name::text = $1";
 /// The one statement that removes one.
 const DROP_SQL: &str = "SELECT pg_drop_replication_slot($1)";
@@ -1000,6 +1049,10 @@ mod tests {
             restart_lsn: Some((1 << 32) | 0x0500),
             confirmed_flush_lsn: Some((1 << 32) | 0x0400),
             failover: false,
+            // A slot whose WAL is fine, lacking only the HA flag: that is the state this test's fix
+            // is about. A lost slot is a different answer entirely — see
+            // a_lost_slot_is_a_stop_that_names_its_position.
+            wal_status: Some("reserved".into()),
             invalidation_reason: None,
         };
         let fix = state.ensure_failover().expect("not failover-ready");
@@ -1033,36 +1086,48 @@ mod tests {
     #[test]
     fn a_lost_slot_is_a_stop_that_names_its_position() {
         let at = 0x1C29_8628u64;
-        let row = |reason: Option<&str>, flushed: Option<u64>| SlotState {
-            name: "lv_orders_eu_1".into(),
-            active: false,
-            restart_lsn: flushed,
-            confirmed_flush_lsn: flushed,
-            failover: true,
-            invalidation_reason: reason.map(str::to_string),
-        };
+        // WAL status and cause are separate arguments on purpose: the server sets them together,
+        // and [`SlotState::is_lost`] turns on either of them, so the test has to be able to say one
+        // without the other — including the shapes a real server prints only rarely.
+        let row =
+            |wal_status: Option<&str>, reason: Option<&str>, flushed: Option<u64>| SlotState {
+                name: "lv_orders_eu_1".into(),
+                active: false,
+                restart_lsn: flushed,
+                confirmed_flush_lsn: flushed,
+                failover: true,
+                wal_status: wal_status.map(str::to_string),
+                invalidation_reason: reason.map(str::to_string),
+            };
 
         // A healthy row is not a stop, and its line says nothing about loss: an operator reading it
         // must not start looking for a lost slot, and a run must not end because of it.
-        let ok = verdict_of(Some(&row(None, Some(at))));
+        let ok = verdict_of(Some(&row(Some("reserved"), None, Some(at))));
         assert_eq!(ok, ResumeVerdict::Usable);
         assert!(!ok.is_lost());
         assert_eq!(
             ok.message("lv_orders_eu_1"),
             "replication slot lv_orders_eu_1 is usable"
         );
-        // The three causes the server prints, each carried through to the line verbatim: an
-        // operator who sees `rows_removed` needs a different fix than one who sees `wal_removed`,
-        // so the word the server chose must survive to the log.
-        for reason in ["wal_removed", "rows_removed", "wal_level_insufficient"] {
-            let st = row(Some(reason), Some(at));
+        // The causes the server prints, each carried through to the line verbatim: an operator who
+        // sees `rows_removed` needs a different fix than one who sees `wal_removed`, so the word the
+        // server chose must survive to the log. `idle_timeout` is 18+ (`idle_replication_slot_timeout`
+        // gave a slot a shelf life), which is exactly why nothing here switches on the words: a new
+        // one on a new major must still arrive in the operator's line, and must still be a stop.
+        for reason in [
+            "wal_removed",
+            "rows_removed",
+            "wal_level_insufficient",
+            "idle_timeout",
+        ] {
+            let st = row(Some("lost"), Some(reason), Some(at));
             assert!(st.is_lost(), "{reason} must read as lost");
             assert_eq!(st.lost_reason(), Some(reason));
             let v = verdict_of(Some(&st));
             assert_eq!(
                 v,
                 ResumeVerdict::Lost {
-                    reason: Some(reason.to_string()),
+                    reason: reason.to_string(),
                     flushed_at: Some(at),
                 }
             );
@@ -1086,30 +1151,81 @@ mod tests {
                 "{line} refuses the rebuild in the same breath it mentions one"
             );
         }
+        // The words that are NOT a stop, and the case that matters most: `unreserved` is the
+        // server saying the WAL it claims may go at the next checkpoint — the view's own page promises
+        // the state "can return to `reserved`" — so a slot under WAL pressure with no cause printed is
+        // still the slot to resume from. Reading it as lost would be the other way this row fails: a
+        // healthy run ended because the server ran tight.
+        for status in ["reserved", "extended", "unreserved"] {
+            let behind = verdict_of(Some(&row(Some(status), None, Some(at))));
+            assert_eq!(
+                behind,
+                ResumeVerdict::Usable,
+                "`{status}` is a slot that is behind, not a slot that is gone: {behind:?}"
+            );
+            assert!(!behind.is_lost(), "`{status}` is no reason to stop");
+        }
         // A row that says lost without naming why (the column is there; a reason is the server's
         // choice to fill) still stops, and says so plainly instead of inventing a cause.
-        let whyless = verdict_of(Some(&row(Some(""), Some(at))));
+        // A cause column that exists but says nothing is NOT a cause: the line must fall back to
+        // the server's other word, `lost`, and must not print the empty value as a reason or borrow
+        // one of the causes this leg did not observe.
+        let whyless = verdict_of(Some(&row(Some("lost"), Some(""), Some(at))));
         assert_eq!(
             whyless,
             ResumeVerdict::Lost {
-                reason: None,
+                reason: "lost".to_string(),
                 flushed_at: Some(at)
             },
-            "an empty reason is the server saying nothing, not a cause"
+            "an empty reason is the server saying nothing, so its status word is what the line carries"
         );
         assert!(whyless.is_lost());
+        let whyless_line = whyless.message("lv_s");
         assert!(
-            whyless.message("lv_s").contains("no reason"),
+            whyless_line.contains("lost"),
+            "{whyless_line}: the server's own word carries the line"
+        );
+        for invented in ["wal_removed", "rows_removed", "wal_level_insufficient"] {
+            assert!(
+                !whyless_line.contains(invented),
+                "{whyless_line}: the line names no cause the server did not print (`{invented}`)"
+            );
+        }
+        // The shape that decided the read: the server's boolean says dead and its text says nothing
+        // at all (the column is nullable; the wording is the server's choice). An operator must still
+        // get a stop, or a run streams toward WAL the server has already recycled.
+        let status_only = verdict_of(Some(&row(Some("lost"), None, Some(at))));
+        assert_eq!(
+            status_only,
+            ResumeVerdict::Lost {
+                reason: "lost".to_string(),
+                flushed_at: Some(at)
+            },
+            "the server's own `lost` is the fact: a slot it calls unusable is unusable, cause or no \
+             cause — and the word it used travels to the line, which is why the line says `lost` \
+             rather than nothing"
+        );
+        assert!(status_only.is_lost(), "and that is a stop");
+        assert!(
+            status_only.message("lv_s").contains("lost"),
             "{}",
-            whyless.message("lv_s")
+            status_only.message("lv_s")
+        );
+        // And the reverse contradiction fails CLOSED: the two columns are set together, so a row
+        // that prints `wal_removed` while its status still reads `reserved` is a server contradicting
+        // itself, and the safe reading is a stop.
+        let prose_only = verdict_of(Some(&row(Some("reserved"), Some("wal_removed"), Some(at))));
+        assert!(
+            prose_only.is_lost(),
+            "{prose_only:?}: a named cause is a stop even against a flag that reads false"
         );
         // The slot the server never advanced has no position to name, and the line says so rather
         // than printing `0/0` as though that were a place to resume from.
-        let fresh = verdict_of(Some(&row(Some("wal_removed"), None)));
+        let fresh = verdict_of(Some(&row(Some("lost"), Some("wal_removed"), None)));
         assert_eq!(
             fresh,
             ResumeVerdict::Lost {
-                reason: Some("wal_removed".into()),
+                reason: "wal_removed".to_string(),
                 flushed_at: None
             }
         );
@@ -1163,7 +1279,7 @@ mod tests {
         for v in [&ok, &whyless, &fresh, &gone] {
             let _ = v.is_lost();
             let _ = v.message("lv_orders_eu_1");
-            let _ = verdict_of(Some(&row(Some("wal_removed"), Some(at))));
+            let _ = verdict_of(Some(&row(Some("lost"), Some("wal_removed"), Some(at))));
         }
         assert_eq!(
             m.snapshot().full_rebuilds,
@@ -1228,6 +1344,7 @@ mod tests {
         // positional (`current` reads them by index), so this also pins the order they are read in.
         assert!(
             CURRENT_SQL.contains("invalidation_reason")
+                && CURRENT_SQL.contains("wal_status")
                 && CURRENT_SQL.contains("confirmed_flush_lsn::text")
                 && CURRENT_SQL.contains("failover"),
             "{CURRENT_SQL}: the cause of a lost slot is part of the one statement that reads one"

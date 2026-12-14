@@ -14,9 +14,12 @@
 # invalidates slots from (src/backend/access/transam/xlog.c calls
 # InvalidateObsoleteReplicationSlots(RS_INVAL_WAL_REMOVED, …) where it decides which segments to
 # delete), so the trigger is the server's code path and nothing here sleeps or hopes. Then the row is
-# read two ways: the server's own (invalidated = true, invalidation_reason = wal_removed,
-# confirmed_flush_lsn still printed) and this module's (Slot::resume_verdict -> ResumeVerdict::Lost,
-# whose line names the slot, the cause, the position and the operator's play). Beside it the other
+# read two ways: the server's own columns (wal_status lost or unreserved — the view's word for a slot
+# that is no longer usable, since 17, 18 and 19 have no boolean column for the loss — with
+# invalidation_reason = wal_removed and confirmed_flush_lsn still printed) and this module's
+# (Slot::resume_verdict -> ResumeVerdict::Lost, whose line names the slot, the cause, the position and
+# the operator's play). The witness reads pg_catalog itself, so the verdict is judged against what the
+# server printed and not against the same read that produced it. Beside it the other
 # shape of a lost slot, the one with no row at all — dropped, so no position to name and the same
 # stop (ResumeVerdict::Gone). Both leave Metrics::full_rebuilds where they found it, with the control
 # that the counter does move when a build is recorded: no engine runs in this binary, so without that

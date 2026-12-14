@@ -28,10 +28,12 @@ mod common;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use common::{pg, wait_until};
 use lazyview::metrics::Metrics;
-use lazyview::pgsrc::slot::{cursor_text, failover_fix, parse_cursor, ResumeVerdict, Slot};
+use lazyview::pgsrc::slot::{
+    cursor_text, failover_fix, parse_cursor, ResumeVerdict, Slot, SlotState,
+};
 use lazyview::pgsrc::transport::{Options, ReplicationStream};
 use tokio_postgres::Client;
 
@@ -285,21 +287,36 @@ async fn pgsrc_slot_is_created_failover_ready() {
 
 /// What the server's row says about a slot, read straight from `pg_catalog` — the witness beside
 /// [`Slot::current`], so the verdict below is judged against what the server printed and not only
-/// against what our own read of it believes. `invalidated` is the flag `invalidation_reason` is the
-/// sentence for; the two positions are read as the server prints them (`pg_lsn` needs a driver
-/// feature to be typed, the same reason `tests/pgsrc_metrics.rs` keeps them in text).
+/// against what our own read of it believes. The two loss columns are the only two there are on the
+/// grid's majors: `wal_status` (whose `lost` is the view's own word for "no longer usable") and
+/// `invalidation_reason` (the cause). There is no boolean column for the loss on 17, 18 or 19 — the
+/// pg17 leg found that out by being refused with `column "invalidated" does not exist`, which is an
+/// ERROR, not a NULL, and is why this witness names the columns the view actually has. The two
+/// positions are read as the server prints them (`pg_lsn` needs a driver feature to be typed, the
+/// same reason `tests/pgsrc_metrics.rs` keeps them in text).
 #[derive(Debug)]
 struct ServerRow {
-    invalidated: bool,
+    wal_status: Option<String>,
     reason: Option<String>,
     restart_lsn: Option<String>,
     confirmed_flush_lsn: Option<String>,
 }
 
+impl ServerRow {
+    /// Whether the server's own columns say this slot is finished. Written against the RAW columns
+    /// rather than by asking [`SlotState::is_lost`], because this row exists to be the independent
+    /// witness the verdict is judged against: a witness that borrowed our predicate would agree by
+    /// construction and prove nothing.
+    fn says_lost(&self) -> bool {
+        self.wal_status.as_deref() == Some("lost")
+            || self.reason.as_deref().is_some_and(|r| !r.is_empty())
+    }
+}
+
 async fn server_row(admin: &Client, name: &str) -> Result<Option<ServerRow>> {
     let row = admin
         .query_opt(
-            "SELECT invalidated, invalidation_reason, restart_lsn::text, confirmed_flush_lsn::text \
+            "SELECT wal_status, invalidation_reason, restart_lsn::text, confirmed_flush_lsn::text \
              FROM pg_catalog.pg_replication_slots WHERE slot_name::text = $1",
             &[&name.to_string()],
         )
@@ -307,9 +324,9 @@ async fn server_row(admin: &Client, name: &str) -> Result<Option<ServerRow>> {
         .with_context(|| format!("reading pg_replication_slots for `{name}`"))?;
     let Some(row) = row else { return Ok(None) };
     Ok(Some(ServerRow {
-        invalidated: row
+        wal_status: row
             .try_get(0)
-            .context("pg_replication_slots.invalidated (bool, NOT NULL for a slot that exists)")?,
+            .context("pg_replication_slots.wal_status (text, NULL while no WAL is reserved)")?,
         reason: row
             .try_get(1)
             .context("pg_replication_slots.invalidation_reason (nullable text)")?,
@@ -340,14 +357,26 @@ async fn keep_size_of(client: &Client) -> Result<Option<String>> {
 
 /// WAL for the server to recycle: `rows` filler rows into a table no publication covers — this leg
 /// is about how far the server's WAL has moved, not about what the slot decodes.
+///
+/// The casts are load-bearing, not decoration. Left untyped, the server resolves
+/// `generate_series(1, $1)` to its **int4** overload and reports `$1` as `int4`, which tokio-postgres
+/// then refuses to fill from an `i64` (`cannot convert between the Rust type i64 and the Postgres
+/// type int4`) — the pg17 leg found that out in 2 s. Naming the parameter's type picks the `int8`
+/// overload and matches the `bigint` the `id` column is, so the count the leg asks for is the count
+/// the server is told to generate.
 async fn write_wal(admin: &Client, tbl: &str, rows: i64) -> Result<()> {
     let written = admin
         .execute(
-            &format!("INSERT INTO {tbl} (id, v) SELECT g, repeat('x', 100) FROM generate_series(1, $1) AS g"),
+            &format!(
+                "INSERT INTO {tbl} (id, v) \
+                 SELECT g, repeat('x', 100) FROM generate_series(1::bigint, $1::bigint) AS g"
+            ),
             &[&rows],
         )
         .await
-        .with_context(|| format!("writing {rows} rows into `{tbl}` to move the server's WAL forward"))?;
+        .with_context(|| {
+            format!("writing {rows} rows into `{tbl}` to move the server's WAL forward")
+        })?;
     if written as i64 != rows {
         bail!("`{tbl}`: asked for {rows} rows, the server answered {written}");
     }
@@ -382,11 +411,10 @@ async fn set_keep_size(admin: &Client, base: &str, value: &str) -> Result<()> {
         .batch_execute("SELECT pg_catalog.pg_reload_conf()")
         .await
         .context("the server re-reads its configuration file")?;
-    // `value` is a `&str`, which the repeated closure copies instead of moving: the wait runs the
-    // same comparison on every attempt.
-    let want = value;
+    // `value` is a `&str`: the repeated closure copies it instead of moving it, so every attempt
+    // makes the same comparison.
     wait_until(
-        &format!("a session that never saw the old configuration to answer with {want}"),
+        &format!("a session that never saw the old configuration to answer with {value}"),
         LOST_SLOT_DEADLINE,
         || {
             let base = base.to_string();
@@ -395,7 +423,7 @@ async fn set_keep_size(admin: &Client, base: &str, value: &str) -> Result<()> {
             // that would notice it changing.
             async move {
                 let fresh = pg::connect(&base).await.context("a fresh session")?;
-                Ok(keep_size_of(&fresh).await?.as_deref() == Some(want))
+                Ok(keep_size_of(&fresh).await?.as_deref() == Some(value))
             }
         },
     )
@@ -407,6 +435,14 @@ async fn set_keep_size(admin: &Client, base: &str, value: &str) -> Result<()> {
 struct Loss {
     row: Option<ServerRow>,
     verdict: ResumeVerdict,
+    /// This module's OWN read of the same row (`Slot::current`), kept beside the server's columns so
+    /// a positional slip in the statement is caught here instead of in a verdict that agrees with
+    /// the row it was read from.
+    ours: Option<SlotState>,
+    /// The resume position this leg gave the slot, as the number [`parse_cursor`] reads it. The
+    /// test compares it against what the server prints AFTER the loss: the line must name exactly
+    /// the position the slot had, not a position the leg guessed at after the fact.
+    advanced: u64,
 }
 
 /// How long the guard waits for its thread to confirm the server is unbounded again, and how long it
@@ -578,6 +614,31 @@ async fn invalidate_by_wal_removal(
              has no position to lose and the leg would prove nothing"
         ),
     };
+    // The position this leg owns, read from the SLOT's own row while it is still usable: the assert
+    // after the loss compares the server's column and this module's line against THIS number, so
+    // "the line names the position it lost" is pinned to a value the leg holds rather than to
+    // whatever the row happens to print once the slot is dead (a verdict that carried some other
+    // position would otherwise be compared only with the row it came from, and agree with it).
+    // `consistent_point` above is the advance function's own answer that it moved; the row and that
+    // answer have to be one position, or the leg is measuring two different slots.
+    let advanced_at = slot
+        .current()
+        .await
+        .context("the slot's own row, to pin the position this leg loses")?
+        .and_then(|st| st.confirmed_flush_lsn)
+        .ok_or_else(|| {
+            anyhow!(
+                "`{name}` has no confirmed_flush_lsn after the advance, so the leg \
+                               has no position it could require anyone to name"
+            )
+        })?;
+    if advanced_at == 0 || advanced_at != parse_cursor(advanced.as_str())? {
+        bail!(
+            "pg_replication_slot_advance answered `{advanced}` for `{name}` while the slot's own row \
+             reads `{}`: the leg cannot name a position the server and the slot disagree on",
+            cursor_text(advanced_at),
+        );
+    }
     write_wal(admin, tbl, WAL_BURST).await?;
 
     set_keep_size(admin, base, "0").await?;
@@ -600,7 +661,7 @@ async fn invalidate_by_wal_removal(
                 let fresh = pg::connect(&base).await.context("a fresh session")?;
                 Ok(server_row(&fresh, &name)
                     .await?
-                    .map(|r| r.invalidated)
+                    .map(|r| r.says_lost())
                     .unwrap_or(false))
             }
         },
@@ -610,11 +671,17 @@ async fn invalidate_by_wal_removal(
     // alone: "the checkpoint never invalidated it" and "it invalidated it differently" are different
     // bugs and the operator must be able to tell them apart from the log.
     let row = server_row(admin, name).await?;
+    let ours = slot.current().await?;
     let verdict = slot.resume_verdict().await?;
     if let Err(e) = waited {
         bail!("the server never lost the slot: {e}\nadvanced to {advanced}\nrow: {row:?}\nverdict: {verdict:?}");
     }
-    Ok(Loss { row, verdict })
+    Ok(Loss {
+        row,
+        ours,
+        verdict,
+        advanced: advanced_at,
+    })
 }
 
 /// pg-parity inventory row 11, on a server that really kills the slot: a lost slot is a stop that
@@ -771,8 +838,17 @@ async fn pgsrc_slot_lost_stops_cleanly() {
          which is exactly what a dropped slot does not leave behind",
     );
     assert!(
-        row.invalidated,
-        "the server's own flag says the slot is dead: {row:?}"
+        row.says_lost(),
+        "the server's own columns say this slot is finished, in its words and not ours: {row:?}"
+    );
+    // And which of its words said so. `lost` is the unusable one; `unreserved` is accepted as well,
+    // because on the way there the row can print the cause while the status still reads "some of them
+    // are to be removed at the next checkpoint". What must NOT appear here is `reserved` or `extended`:
+    // either would mean the WAL was still retained for this slot, and so that the CHECKPOINT this leg
+    // issued never recycled anything and the leg is proving nothing.
+    assert!(
+        matches!(row.wal_status.as_deref(), Some("lost") | Some("unreserved")),
+        "the WAL this slot needed is gone or going, not still held for it: {row:?}"
     );
     assert_eq!(
         row.reason.as_deref(),
@@ -786,10 +862,59 @@ async fn pgsrc_slot_lost_stops_cleanly() {
     )
     .expect("the server's position parses through this module's own LSN grammar");
     assert!(flushed > 0, "the gone position is a real one: {flushed}");
+    // And it is the position THIS LEG gave the slot, read off the row before anything could lose it:
+    // without this, the row, the verdict and the line could all three carry the same wrong number
+    // and agree with each other perfectly.
+    assert_eq!(
+        flushed, loss.advanced,
+        "the position the server says is gone is the one the leg set ({}), not one read back after \
+         the loss and compared only with itself",
+        cursor_text(loss.advanced),
+    );
+    // The row keeps BOTH of the slot's positions after the loss — which is the whole difference from
+    // a dropped slot — and they are ordered the way the server keeps them for a logical slot:
+    // `restart_lsn` is the WAL the slot still held for us (the WAL this leg made the server want to
+    // recycle), `confirmed_flush_lsn` the position a resume would have started from. An inverted or
+    // missing pair here means the row is not the slot this leg bounded, so the proof would be about
+    // something else.
+    let held = parse_cursor(
+        row.restart_lsn
+            .as_deref()
+            .expect("an invalidated slot keeps the WAL it held, not only the position it lost"),
+    )
+    .expect("this module's own LSN grammar reads the server's restart_lsn too");
+    assert!(
+        held <= flushed,
+        "the server's pair is ordered (restart {} at or below the flush point {}): the leg is \
+         reading the row of the slot it bounded, whose WAL was behind what a resume needed",
+        cursor_text(held),
+        cursor_text(flushed),
+    );
+    // And this module's read of that row is the server's row, not a story of its own: `current()`
+    // picks the columns by INDEX, so a statement whose columns slipped one place would be caught by
+    // these three lines rather than by a verdict that only ever agrees with the row it came from.
+    let ours = loss
+        .ours
+        .as_ref()
+        .expect("the module reads the row the server still prints for a lost slot");
+    assert_eq!(
+        ours.wal_status, row.wal_status,
+        "our `wal_status` is the server's column, not a reading of the cause's text: {ours:?} vs \
+         {row:?}"
+    );
+    assert!(
+        ours.is_lost(),
+        "{ours:?}: the row this module read is the lost one"
+    );
+    assert_eq!(
+        ours.confirmed_flush_lsn,
+        Some(loss.advanced),
+        "the position this module parsed out of the server's text is the position the leg set"
+    );
     assert_eq!(
         loss.verdict,
         ResumeVerdict::Lost {
-            reason: Some("wal_removed".to_string()),
+            reason: "wal_removed".to_string(),
             flushed_at: Some(flushed),
         },
         "our read of the server's row says lost, with the cause and the position it cannot come back to"
