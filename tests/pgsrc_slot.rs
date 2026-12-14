@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use common::pg;
-use lazyview::pgsrc::slot::{cursor_text, failover_fix, parse_cursor, Slot};
+use lazyview::pgsrc::slot::{cursor_text, failover_fix, parse_cursor, Slot, SlotState};
 use lazyview::pgsrc::transport::{Options, ReplicationStream};
 
 /// The bound on the two server-side round trips of the walsender leg: slack, not work — the
@@ -257,257 +257,293 @@ async fn pgsrc_slot_is_created_failover_ready() {
     assert_eq!(parse_cursor(&cursor_text(consistent)).unwrap(), consistent);
 }
 
-/// A row of `pg_replication_slots` that matches our slot name is not yet OUR slot, and the
-/// read says so at the read: a PHYSICAL slot of the name, a LOGICAL slot of another plugin
-/// (`test_decoding`), and a logical pgoutput slot of another database are each refused with
-/// one clear error naming the slot, what the server says it is, and what lazyview needs; and
-/// once the collision is cleared, the same name is accepted as ours — our own slot, made by
-/// our own statement, reads back unchanged. Before the kind columns joined `CURRENT_SQL` the
-/// physical row was folded into a usable `SlotState` (its NULL `failover` became `false`),
-/// the other rows read as ours outright, and the failure surfaced later and less clearly.
-/// The refusals are the user-mistake rule: one ERROR, no retry loop, and nothing dropped or
-/// changed by us — the legs below drop the foreign rows with raw statements precisely
-/// because `Slot::drop` must refuse them, not touch them.
+// ---------------------------------------------------------------------------------------------
+// The kind check, live: a row of `pg_replication_slots` that matches our slot name is not yet
+// OUR slot. Three legs, one per foreign shape — a PHYSICAL slot of the name, a LOGICAL slot of
+// another plugin (`test_decoding`), and a logical pgoutput slot of another database — each
+// refused at [`Slot::current`]'s own read with one clear error (the user-mistake rule: one
+// ERROR, no retry loop, nothing dropped by us), and each name then re-read as ours once the
+// collision is cleared, our own slot unchanged. Three separate tests because "red on main for
+// each" means each refuses on its own: on main every one of these reads returns `Ok` and each
+// leg's `expect_err` is its own failure.
+// ---------------------------------------------------------------------------------------------
+
+/// The name of the database the DSN connects to, asked of the server: the refusal's "what
+/// lazyview needs" half must carry the database the run actually streams, not a hardcoded one.
+async fn this_database(dsn: &str) -> String {
+    let c = pg::connect(dsn)
+        .await
+        .expect("a session to ask the server its own database");
+    c.query_one("SELECT current_database()::text", &[])
+        .await
+        .expect("the server names its database")
+        .try_get(0)
+        .expect("current_database()::text (name cast to text, NOT NULL)")
+}
+
+/// Reads `name` exactly the way the reader does: our own [`Slot::current`] on a fresh session
+/// on the source database. The result is returned, never unwrapped here — every leg finishes
+/// its server cleanup before the first assert, so a failed leg leaves no slot behind.
+async fn read_as_ours(dsn: &str, name: &str) -> anyhow::Result<Option<SlotState>> {
+    let c = pg::connect(dsn)
+        .await
+        .context("opening the session of the slot read")?;
+    Slot::named(c, name)?.current().await
+}
+
+/// Our own `create` on `name`, on a session of its own. Returned, not unwrapped.
+async fn ours_create(dsn: &str, name: &str) -> anyhow::Result<u64> {
+    let c = pg::connect(dsn)
+        .await
+        .context("opening the session of the slot create")?;
+    Slot::named(c, name)?.create().await
+}
+
+/// Our own `drop` on `name`, on a session of its own. Returned, not unwrapped.
+async fn ours_drop(dsn: &str, name: &str) -> anyhow::Result<bool> {
+    let c = pg::connect(dsn)
+        .await
+        .context("opening the session of the slot drop")?;
+    Slot::named(c, name)?.drop().await
+}
+
+/// Removes `name` through the raw server function — deliberately **not** `Slot::drop`: a
+/// foreign row must be refused by the product, so the test may not ask the product to touch
+/// what the product must not touch.
+async fn drop_raw(dsn: &str, name: &str) -> anyhow::Result<()> {
+    let c = pg::connect(dsn)
+        .await
+        .context("opening the cleanup session")?;
+    c.execute("SELECT pg_drop_replication_slot($1)", &[&name])
+        .await
+        .with_context(|| format!("pg_drop_replication_slot `{name}`"))?;
+    Ok(())
+}
+
+/// What every refusal must carry in its ONE message: the slot's name, and what lazyview
+/// needs (LOGICAL, `pgoutput`, this database), plus the promise that we touch nothing. What
+/// the row IS is case-specific and asserted by each leg beside this.
+fn assert_refusal(words: &str, name: &str, here: &str) {
+    assert!(words.contains(name), "the refusal names the slot: {words}");
+    assert!(words.contains("LOGICAL"), "…says the kind we need: {words}");
+    assert!(
+        words.contains("pgoutput"),
+        "…says the plugin we need: {words}"
+    );
+    assert!(
+        words.contains(&format!("`{here}`")),
+        "…says the database we need: {words}"
+    );
+    assert!(
+        words.contains("never changes or drops"),
+        "…says we touch nothing: {words}"
+    );
+}
+
+/// Our own slot, on a name the refusal has just refused: made by our own statement, read by
+/// our own read, removed by our own drop — the "our own slot unchanged" half, shared by the
+/// three legs and run after each foreign row is gone.
+async fn assert_ours_unchanged(
+    name: &str,
+    made: anyhow::Result<u64>,
+    state: anyhow::Result<Option<SlotState>>,
+    dropped: anyhow::Result<bool>,
+) {
+    let consistent =
+        made.unwrap_or_else(|e| panic!("our own slot `{name}` is accepted: {e:#}"));
+    assert!(consistent > 0, "the new slot reports its position");
+    let state = state
+        .unwrap_or_else(|e| panic!("our kind of row reads back without a refusal: {e:#}"))
+        .unwrap_or_else(|| panic!("the server names the slot we just made: `{name}`"));
+    assert_eq!(state.name, name);
+    assert!(
+        state.failover,
+        "the slot lazyview creates is still failover-ready (the failover NULL rule unchanged)"
+    );
+    assert!(
+        dropped.expect("our own slot drops"),
+        "`drop` reports `{name}` was there to drop"
+    );
+}
+
+/// A PHYSICAL slot wearing our name — the case the #689 comment names, where the row's NULL
+/// `failover` used to be folded into a usable `SlotState` (`None` -> `false`) and read as
+/// ours. The refusal fires at the read; the same name then reads as ours once the physical
+/// row is dropped (by raw statement: `Slot::drop` must refuse that row, not remove it).
 #[tokio::test]
-async fn pgsrc_slot_refuses_foreign_slot_of_our_name() {
-    const TEST: &str = "pgsrc_slot_refuses_foreign_slot_of_our_name";
+async fn pgsrc_slot_refuses_physical_slot_of_our_name() {
+    const TEST: &str = "pgsrc_slot_refuses_physical_slot_of_our_name";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = servers[0].base_dsn.clone();
+    let name = slot_of("slotkphys");
+
+    // Every server round trip first, teardown before any assert: the server is shared.
+    let out = tokio::time::timeout(4 * SERVER_DEADLINE, async {
+        let here = this_database(&dsn).await;
+        let made = {
+            let c = pg::connect(&dsn)
+                .await
+                .expect("a session for the physical fixture");
+            c.execute("SELECT pg_create_physical_replication_slot($1)", &[&name])
+                .await
+        };
+        let refused = read_as_ours(&dsn, &name).await;
+        let cleared = drop_raw(&dsn, &name).await;
+        let ours_made = ours_create(&dsn, &name).await;
+        let ours_state = read_as_ours(&dsn, &name).await;
+        let ours_dropped = ours_drop(&dsn, &name).await;
+        (here, made, refused, cleared, ours_made, ours_state, ours_dropped)
+    })
+    .await
+    .expect("the physical-name leg finishes within the bound");
+    let (here, made, refused, cleared, ours_made, ours_state, ours_dropped) = out;
+
+    made.expect("the fixture: a PHYSICAL slot of our name exists");
+    cleared.expect("the foreign row this leg made is dropped");
+    let e = refused.expect_err("a PHYSICAL slot of our name is refused at the read");
+    let words = format!("{e:#}");
+    assert_refusal(&words, &name, &here);
+    assert!(words.contains("PHYSICAL"), "…and says what the row is: {words}");
+    assert_ours_unchanged(
+        &name,
+        ours_made,
+        ours_state,
+        ours_dropped,
+    ).await;
+}
+
+/// A LOGICAL slot of ANOTHER PLUGIN under our name — what a colleague's pipeline or a
+/// `pg_recvlogical`-style tool makes. The name matches; the decoder does not; the read
+/// refuses rather than stream a foreign plugin's decisions, and the same name is ours again
+/// once the foreign row is gone.
+#[tokio::test]
+async fn pgsrc_slot_refuses_other_plugin_slot_of_our_name() {
+    const TEST: &str = "pgsrc_slot_refuses_other_plugin_slot_of_our_name";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = servers[0].base_dsn.clone();
+    let name = slot_of("slotkdec");
+
+    let out = tokio::time::timeout(4 * SERVER_DEADLINE, async {
+        let here = this_database(&dsn).await;
+        let made = {
+            let c = pg::connect(&dsn)
+                .await
+                .expect("a session for the test_decoding fixture");
+            c.execute(
+                "SELECT pg_create_logical_replication_slot($1, 'test_decoding', \
+                 temporary => false)",
+                &[&name],
+            )
+            .await
+        };
+        let refused = read_as_ours(&dsn, &name).await;
+        let cleared = drop_raw(&dsn, &name).await;
+        let ours_made = ours_create(&dsn, &name).await;
+        let ours_state = read_as_ours(&dsn, &name).await;
+        let ours_dropped = ours_drop(&dsn, &name).await;
+        (here, made, refused, cleared, ours_made, ours_state, ours_dropped)
+    })
+    .await
+    .expect("the other-plugin-name leg finishes within the bound");
+    let (here, made, refused, cleared, ours_made, ours_state, ours_dropped) = out;
+
+    made.expect("the fixture: a LOGICAL test_decoding slot of our name exists");
+    cleared.expect("the foreign row this leg made is dropped");
+    let e = refused.expect_err("a LOGICAL slot of another plugin is refused at the read");
+    let words = format!("{e:#}");
+    assert_refusal(&words, &name, &here);
+    assert!(
+        words.contains("test_decoding"),
+        "…and says the plugin the row has: {words}"
+    );
+    assert_ours_unchanged(
+        &name,
+        ours_made,
+        ours_state,
+        ours_dropped,
+    ).await;
+}
+
+/// A logical **pgoutput** slot of ANOTHER DATABASE under our name: `pg_replication_slots` is
+/// cluster-wide, so the same name on two databases is two rows and the other one is not
+/// ours — reading it as ours would resume this instance from another database's position.
+/// The fixture creates the row from a session on its own database (a leg of this test's
+/// own, dropped before the asserts); the refusal then names both databases: the row's and
+/// ours.
+#[tokio::test]
+async fn pgsrc_slot_refuses_slot_of_another_database() {
+    const TEST: &str = "pgsrc_slot_refuses_slot_of_another_database";
     let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
     };
     let server = &servers[0];
     let dsn = server.base_dsn.clone();
+    let name = slot_of("slotkdb");
 
-    // Names this run made, so a foreign row of one is this leg's fixture and nobody else's.
-    let phys = slot_of("slotkphys");
-    let decoding = slot_of("slotkdec");
-    let crossdb = slot_of("slotkdb");
-
-    // The bound on the whole leg: slack, not work — every step below is one statement on a
-    // server the suite has already booted, and the file's per-query bound above is 30 s.
-    let outcome = tokio::time::timeout(SERVER_DEADLINE * 4, async {
-        // (a) our own database's name, asked of the server rather than hardcoded: it is the
-        //     needle the refusals must carry for "what lazyview needs".
-        let admin = pg::connect(&dsn)
-            .await
-            .expect("admin connection to the PostgreSQL source");
-        let here: String = admin
-            .query_one("SELECT current_database()::text", &[])
-            .await
-            .expect("the server names its database")
-            .try_get(0)
-            .expect("current_database()::text (name cast to text, NOT NULL)");
-
-        // (b) the foreign rows. The physical and the other-plugin slots are made on the source
-        //     database by raw statements — an ordinary session, the functions, the way an
-        //     operator (or a colleague's tool) makes them.
-        let made_phys = admin
-            .execute(
-                "SELECT pg_create_physical_replication_slot($1)",
-                &[&phys],
-            )
-            .await;
-        let made_dec = admin
-            .execute(
-                "SELECT pg_create_logical_replication_slot($1, 'test_decoding', \
-                 temporary => false)",
-                &[&decoding],
-            )
-            .await;
-        drop(admin);
-        //     The cross-database slot needs a session ON its database: slots are cluster-wide
-        //     in the view but belong to one database's catalog, and that is the fact this case
-        //     is about. The database is this leg's own (`lvt_slotk_…`), dropped at the end.
+    let out = tokio::time::timeout(4 * SERVER_DEADLINE, async {
+        let here = this_database(&dsn).await;
         let other = pg::new_pg_db(server, "slotk")
             .await
             .expect("a database of our own for the other-database leg");
-        let on_other = pg::connect(&other.dsn)
-            .await
-            .expect("a session on the other database");
-        let made_db = on_other
-            .execute(
-                "SELECT pg_create_logical_replication_slot($1, 'pgoutput', temporary => false)",
-                &[&crossdb],
-            )
-            .await;
-
-        // (c) the three refusals, each on a session of its own (`Slot` owns its client) on the
-        //     SOURCE database — the session lazyview's own reader would be.
-        let refused_phys = {
-            let c = pg::connect(&dsn).await.expect("refusal session 1");
-            Slot::named(c, &phys)
-                .expect("the name this run made is usable")
-                .current()
-                .await
-        };
-        let refused_dec = {
-            let c = pg::connect(&dsn).await.expect("refusal session 2");
-            Slot::named(c, &decoding)
-                .expect("the name this run made is usable")
-                .current()
-                .await
-        };
-        let refused_db = {
-            let c = pg::connect(&dsn).await.expect("refusal session 3");
-            Slot::named(c, &crossdb)
-                .expect("the name this run made is usable")
-                .current()
-                .await
-        };
-
-        // (d) teardown before asserts: the FOREIGN rows go by raw statements — `Slot::drop`
-        //     runs the same read, so it refuses them by design, and the test may not ask the
-        //     product to touch what the product must not touch. Each on the session that owns
-        //     it. Errors are reported, not swallowed: a leaked row pins WAL on a shared server.
-        let cleared_phys = {
-            let c = pg::connect(&dsn).await.expect("cleanup session 1");
-            c.execute("SELECT pg_drop_replication_slot($1)", &[&phys]).await
-        };
-        let cleared_dec = {
-            let c = pg::connect(&dsn).await.expect("cleanup session 2");
-            c.execute("SELECT pg_drop_replication_slot($1)", &[&decoding])
-                .await
-        };
-        let cleared_db = on_other
-            .execute("SELECT pg_drop_replication_slot($1)", &[&crossdb])
-            .await;
-        drop(on_other);
-
-        // (e) the same names, now ours: made by our own `create`, read by our own `current`,
-        //     removed by our own `drop`. This is "our own slot unchanged" proved on the very
-        //     names the refusals just refused.
-        let ours_phys = {
-            let c = pg::connect(&dsn).await.expect("our-slot session 1");
-            let h = Slot::named(c, &phys).expect("the name is usable");
-            let made = h.create().await;
-            let state = h.current().await;
-            let dropped = h.drop().await;
-            (made, state, dropped)
-        };
-        let ours_dec = {
-            let c = pg::connect(&dsn).await.expect("our-slot session 2");
-            let h = Slot::named(c, &decoding).expect("the name is usable");
-            let made = h.create().await;
-            let state = h.current().await;
-            let dropped = h.drop().await;
-            (made, state, dropped)
-        };
-        let ours_db = {
-            let c = pg::connect(&dsn).await.expect("our-slot session 3");
-            let h = Slot::named(c, &crossdb).expect("the name is usable");
-            let made = h.create().await;
-            let state = h.current().await;
-            let dropped = h.drop().await;
-            (made, state, dropped)
-        };
-        // The name of that database is the needle the third refusal must carry; take it before
-        // the drop consumes the registration.
         let other_db = other.schema.clone();
+        let made = {
+            let c = pg::connect(&other.dsn)
+                .await
+                .expect("a session on the other database");
+            c.execute(
+                "SELECT pg_create_logical_replication_slot($1, 'pgoutput', temporary => false)",
+                &[&name],
+            )
+            .await
+        };
+        let refused = read_as_ours(&dsn, &name).await;
+        // The foreign row goes on the session of its own database: the drop function takes
+        // the slot of the database you are on, which is the fact this case is about.
+        let cleared = {
+            let c = pg::connect(&other.dsn)
+                .await
+                .expect("a second session on the other database");
+            c.execute("SELECT pg_drop_replication_slot($1)", &[&name])
+                .await
+        };
         pg::drop_dbs(std::slice::from_ref(&other))
             .await
             .expect("this leg's database is dropped");
-
+        let ours_made = ours_create(&dsn, &name).await;
+        let ours_state = read_as_ours(&dsn, &name).await;
+        let ours_dropped = ours_drop(&dsn, &name).await;
         (
             here,
             other_db,
-            made_phys,
-            made_dec,
-            made_db,
-            refused_phys,
-            refused_dec,
-            refused_db,
-            cleared_phys,
-            cleared_dec,
-            cleared_db,
-            ours_phys,
-            ours_dec,
-            ours_db,
+            made,
+            refused,
+            cleared,
+            ours_made,
+            ours_state,
+            ours_dropped,
         )
     })
     .await
-    .expect("the foreign-name leg finishes within the bound");
+    .expect("the other-database-name leg finishes within the bound");
+    let (here, other_db, made, refused, cleared, ours_made, ours_state, ours_dropped) = out;
 
-    // --- asserts, after the server has been cleaned up ---
-    let (
-        here,
-        other_db,
-        made_phys,
-        made_dec,
-        made_db,
-        refused_phys,
-        refused_dec,
-        refused_db,
-        cleared_phys,
-        cleared_dec,
-        cleared_db,
-        ours_phys,
-        ours_dec,
-        ours_db,
-    ) = outcome;
-    made_phys.expect("the fixture: a physical slot of our name exists");
-    made_dec.expect("the fixture: a test_decoding slot of our name exists");
-    made_db.expect("the fixture: a logical pgoutput slot of the same name exists on another database");
-    for cleared in [cleared_phys, cleared_dec, cleared_db] {
-        cleared.expect("every foreign row this leg made is dropped");
-    }
-    // The refusals: each is one Err whose message names the slot, what the server says it
-    // is, and what lazyview needs (LOGICAL, pgoutput, this database). The whole chain, not
-    // `to_string()`, as this file's other leg explains.
-    let said = |e: anyhow::Error| format!("{e:#}");
-    let needs = |words: &str, name: &str| {
-        assert!(words.contains(name), "the refusal names the slot: {words}");
-        assert!(words.contains("LOGICAL"), "…says the kind we need: {words}");
-        assert!(
-            words.contains("pgoutput"),
-            "…says the plugin we need: {words}"
-        );
-        assert!(
-            words.contains(&format!("`{here}`")),
-            "…says the database we need: {words}"
-        );
-        assert!(
-            words.contains("never changes or drops"),
-            "…says we touch nothing: {words}"
-        );
-    };
-    let words = said(refused_phys.expect_err("a PHYSICAL slot of our name is refused at the read"));
-    needs(&words, &phys);
-    assert!(words.contains("PHYSICAL"), "…and what the row is: {words}");
-    let words = said(
-        refused_dec.expect_err("a LOGICAL slot of another plugin of our name is refused at the read"),
-    );
-    needs(&words, &decoding);
-    assert!(
-        words.contains("test_decoding"),
-        "…and the plugin the row has: {words}"
-    );
-    let words = said(
-        refused_db.expect_err("a logical slot of ANOTHER database is refused at the read"),
-    );
-    needs(&words, &crossdb);
+    made.expect("the fixture: a logical pgoutput slot of the same name exists on another database");
+    cleared.expect("the foreign row this leg made is dropped");
+    let e = refused.expect_err("a logical slot of another database is refused at the read");
+    let words = format!("{e:#}");
+    assert_refusal(&words, &name, &here);
     assert!(
         words.contains(&format!("`{other_db}`")),
-        "…and the database the row belongs to: {words}"
+        "…and says the database the row belongs to: {words}"
     );
-    // Our own slot on each of the same names, unchanged: created by our statement
-    // (failover-ready), read by our read, dropped by our drop.
-    for (name, (made, state, dropped)) in [
-        (&phys, ours_phys),
-        (&decoding, ours_dec),
-        (&crossdb, ours_db),
-    ] {
-        let consistent = made.unwrap_or_else(|e| panic!("our own slot `{name}` is accepted: {e:#}"));
-        assert!(consistent > 0, "the new slot reports its position");
-        let state = state
-            .expect("our own kind of slot reads back without a refusal")
-            .unwrap_or_else(|| panic!("the server names the slot we just made: `{name}`"));
-        assert_eq!(state.name, name);
-        assert!(
-            state.failover,
-            "the slot lazyview creates is still failover-ready (the NULL rule unchanged)"
-        );
-        assert!(
-            dropped.expect("our own slot drops"),
-            "`drop` reports `{name}` was there to drop"
-        );
-    }
+    assert_ours_unchanged(
+        &name,
+        ours_made,
+        ours_state,
+        ours_dropped,
+    ).await;
 }
