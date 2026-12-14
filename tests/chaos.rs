@@ -5120,7 +5120,7 @@ fn lag_holds_for(eng: &Engine, target: &str) -> bool {
     let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
     lag_tick_rows(&log)
         .iter()
-        .any(|((_, t, _), _)| t == target)
+        .any(|((_, t, _), _)| t.as_str() == target)
 }
 
 /// How many times the engine's own lines ended a behind entry's whole-view debt for THIS target by
@@ -5130,8 +5130,7 @@ fn lag_holds_for(eng: &Engine, target: &str) -> bool {
 fn lag_releases_for(log: &str, target: &str) -> usize {
     log.lines()
         .filter(|l| {
-            l.contains("its catch-up build never landed")
-                && l.contains(&format!("target={target}"))
+            l.contains("its catch-up build never landed") && l.contains(&format!("target={target}"))
         })
         .count()
 }
@@ -5273,8 +5272,10 @@ async fn tgt_lag_bound_keeps_the_reader(
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
     toxi.wait_listening(&p1).await?;
-    let mut targets: Vec<(&str, &str, Option<&Proxy>)> =
-        vec![("t1", t1.dsn.as_str(), Some(&p1)), ("t2", t2.dsn.as_str(), None)];
+    let mut targets: Vec<(&str, &str, Option<&Proxy>)> = vec![
+        ("t1", t1.dsn.as_str(), Some(&p1)),
+        ("t2", t2.dsn.as_str(), None),
+    ];
     if let Some(pgdb) = &pgdb {
         targets.push((PG_TARGET, pgdb.dsn.as_str(), None));
     }
@@ -5444,14 +5445,7 @@ async fn tgt_lag_bound_keeps_the_reader(
             "the engine to attribute the held keys to t1 and never to the PostgreSQL target (a \
              bound that cannot say whose keys these are will blame the wrong one for them)",
             FAULT_BUDGET,
-            || {
-                let eng_log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
-                let rows = lag_tick_rows(&eng_log);
-                async move {
-                    Ok(rows.iter().any(|((_, t, _), _)| t == "t1")
-                        && !rows.iter().any(|((_, t, _), _)| t == PG_TARGET))
-                }
-            },
+            || async { Ok(lag_holds_for(&eng, "t1") && !lag_holds_for(&eng, PG_TARGET)) },
         )
         .await
         .with_context(|| {
@@ -5661,8 +5655,10 @@ async fn tgt_lag_never_returns(
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
     toxi.wait_listening(&p1).await?;
-    let mut targets: Vec<(&str, &str, Option<&Proxy>)> =
-        vec![("t1", t1.dsn.as_str(), Some(&p1)), ("t2", t2.dsn.as_str(), None)];
+    let mut targets: Vec<(&str, &str, Option<&Proxy>)> = vec![
+        ("t1", t1.dsn.as_str(), Some(&p1)),
+        ("t2", t2.dsn.as_str(), None),
+    ];
     // Proxied, because here the PostgreSQL seat is a cut target and not a bystander.
     let p2 = match &pgdb {
         Some(_) => Some(toxi.proxy(&db.name, "pgt1", &toxi::pg_upstream()).await?),
@@ -5920,7 +5916,13 @@ async fn tgt_lag_never_returns(
         &t2only,
         &HashMap::new(),
         &specs,
-        "t2 exact with t1 gone",
+        if tpg.is_empty() {
+            "t2 exact with t1 gone"
+        } else {
+            // The PostgreSQL seat is NOT compared here: its link stayed cut for the whole scenario,
+            // so its tables are owed what they never got — like t1's, which no leg compares either.
+            "t2 exact with t1 and pg gone"
+        },
     )
     .await?;
     let d = eng.snapshot().since(&before);
@@ -6032,23 +6034,28 @@ fn lag_shed_report(log: &str, target: &str) -> (usize, u64) {
 /// size that bulk makes them; the `Full`-mode view of [`chaos_specs`] is filtered out of the
 /// scenario's set (see the note at its `specs`), because the drop arm is never asked about a whole
 /// view's entry and that view's own catch-up is an engine question of its own.
-#[test]
-fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
-    let _one = toxi::exclusive();
-    scenario("chaos_tgt_lag_drop", |ctx| async move {
-        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
-            return Ok(());
-        };
-        tgt_lag_drop_refresh_sheds(&ctx, &toxi).await
-    });
-}
-
-async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    let tag = "chaos_tgt_lag_drop";
+async fn tgt_lag_drop_refresh_sheds(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    let (tag, seats) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_lag_drop", "source,t1,t2,pg"),
+        None => ("chaos_tgt_lag_drop", "source,t1,t2"),
+    };
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    // The bystander of the other family (pg-parity row 4, C21): the sharpest arm of the row's
+    // property. This is the one arm that throws a lagging target's refresh away at the INSTANT its
+    // keys pass the budget rather than at the next tick, so it is where a bound that mistook a
+    // healthy PostgreSQL target for the behind one would show up first — as a refresh lost and a
+    // view sitting at stale rows on the seat that never faulted.
+    let pgdb = match pg_server {
+        Some(s) => Some(pg::new_pg_db(s, "cx_tpld").await?),
+        None => None,
+    };
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
     // The `Full`-mode views are not part of this premise and are not in this scenario's set:
     // their entry is owed the WHOLE view (`all`), the bound is never asked for such an entry
@@ -6060,7 +6067,7 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     // pins the reported position for as long as the engine is willing to wait. A view this
     // scenario can neither drop nor fill has no business deciding whether its `wait_applied`
     // passes, so it is filtered here and the wedge is reported as the engine finding it is.
-    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+    let specs: Vec<ViewSpec> = chaos_specs(seats)
         .into_iter()
         .filter(|s| s.kind != Kind::Full)
         .collect();
@@ -6073,8 +6080,14 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
     toxi.wait_listening(&p1).await?;
-    let mut ov =
-        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    let mut targets: Vec<(&str, &str, Option<&Proxy>)> = vec![
+        ("t1", t1.dsn.as_str(), Some(&p1)),
+        ("t2", t2.dsn.as_str(), None),
+    ];
+    if let Some(pgdb) = &pgdb {
+        targets.push((PG_TARGET, pgdb.dsn.as_str(), None));
+    }
+    let mut ov = toxi::proxied_target_env(&targets)?;
     for (k, v) in [
         ("LAZYVIEW_HEARTBEAT_MS", "200"),
         ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
@@ -6104,14 +6117,32 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         ("t2".to_string(), t2.clone()),
     ]
     .into();
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(PG_TARGET.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
+    ctx.log(format!(
+        "{tag}: fan — LAZYVIEW_TARGETS={}, cut seat [t1], oracle seats that must never be blamed: \
+         t2{}",
+        targets
+            .iter()
+            .map(|(n, _, _)| *n)
+            .collect::<Vec<_>>()
+            .join(","),
+        if tpg.is_empty() {
+            String::new()
+        } else {
+            format!(", {PG_TARGET} (→ {})", pgdb.as_ref().unwrap().schema)
+        }
+    ));
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "initial build on both targets",
+        "initial build on every seat",
     )
     .await?;
     let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_w"), 400);
@@ -6232,6 +6263,44 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         eng.cfg.lag_hold_max,
         lag_decisions(&eng),
     ));
+    // The moment the row is about, for the seat of the other family: this is the instant the bound
+    // throws a lagging target's refresh away WITHOUT waiting for its share or its deadline, so it is
+    // where a bound that mistook a healthy PostgreSQL target for the behind one would land. Nothing
+    // it writes may name `pg`, and the engine's attribution of the held bytes must name t1 alone.
+    // Bounded wait on the attribution (the housekeeping tick prints it while the cut holds) — no
+    // fixed window.
+    if !tpg.is_empty() {
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
+        measured(format!(
+            "{tag}: MEASURED the drop at the bystander — t1 shed {sets} key set(s) / {freed} B at \
+             the cut; {PG_TARGET} shed {pg_sets} key set(s) / {pg_bytes} B, and the held bytes are \
+             attributed to: {}",
+            lag_holders(&eng),
+        ));
+        ensure!(
+            pg_sets == 0 && pg_bytes == 0,
+            "{tag}: the drop arm shed {pg_sets} key set(s) ({pg_bytes} B) for {PG_TARGET}, the seat \
+             whose link was never cut — a refresh thrown away for a target that is not behind. \
+             Decisions: {}",
+            lag_decisions(&eng)
+        );
+        wait_until(
+            "the engine to attribute the held keys to t1 and never to the PostgreSQL target (the \
+             drop arm acts on the instant, so a bound that cannot say whose keys these are will \
+             drop a healthy seat's refresh with it)",
+            FAULT_BUDGET,
+            || async { Ok(lag_holds_for(&eng, "t1") && !lag_holds_for(&eng, PG_TARGET)) },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "{tag}: the engine never named t1 as the holder of the behind-target keys without \
+                 also naming the PostgreSQL target: {}",
+                lag_holders(&eng)
+            )
+        })?;
+    }
     // The stream runs beside the drop: one target behind never holds the shared reader (guard
     // S4) — events and flushes keep advancing while t1 is owed its fill. The pressure starts
     // again here, AFTER the shed was measured: it is what the guard watches the pipeline for, and
@@ -6342,20 +6411,77 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         "{tag}: the drop-and-refresh arm was not observed end to end: {}",
         fmt_snapshot(&d)
     );
+    // The bystander's own line for the sharpest arm of the row: the drop acted on the instant, and
+    // still named only the target whose link was cut — no key set of the PostgreSQL seat thrown
+    // away, and none of its whole-view debts ended by a release. Its rows are compared below: a
+    // refresh dropped for a target that is not behind would sit there at stale values.
+    if !tpg.is_empty() {
+        let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
+        let pg_released = lag_releases_for(&log, PG_TARGET);
+        ensure!(
+            pg_sets == 0 && pg_bytes == 0 && pg_released == 0,
+            "{tag}: the drop arm acted on {PG_TARGET}, the seat whose link was never cut: \
+             {pg_sets} key set(s) ({pg_bytes} B) shed for it, {pg_released} whole-view debt(s) \
+             released for it. Held at the end by: {}; decisions: {}",
+            lag_holders(&eng),
+            lag_decisions(&eng)
+        );
+    }
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "both targets exact after the dropped target's fill",
+        "every seat exact after the dropped target's fill",
     )
     .await?;
     assert_no_rebuilds(&eng, &db, &specs, &before, "chaos_tgt_lag_drop")?;
     eng.check_alive()?;
     eng.stop().await?;
+    if let Some(pgdb) = &pgdb {
+        pg::drop_dbs(std::slice::from_ref(pgdb)).await?;
+    }
     Ok(())
+}
+
+/// R-01 / M3: `drop_refresh` decides at the moment the budget is passed, not one tick later.
+#[test]
+fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
+    let _one = toxi::exclusive();
+    scenario("chaos_tgt_lag_drop", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_lag_drop_refresh_sheds(&ctx, &toxi, None).await
+    });
+}
+
+/// pg-parity row 4 (C21): the `drop_refresh` arm — the one that throws a lagging target's refresh
+/// away the INSTANT its keys pass the budget, without waiting for its share or its deadline — with a
+/// PostgreSQL target seated beside the cut one. That instant is where a bound that mistook a healthy
+/// target of the other family for the behind one would land, so the PG leg demands of it: the shed
+/// lines name `t1` alone, the engine's attribution of the held bytes names `t1` alone, `pg` is shed
+/// and released nothing in the engine's own lines, and `pg` is exact against the oracle at
+/// convergence — a refresh dropped for a target that is not behind would sit at stale rows. Skips,
+/// not fails, with no server in `LAZYVIEW_TEST_PG_DSNS`; the `chaos scenarios (postgres target)`
+/// step runs it under `LAZYVIEW_TEST_REQUIRE_PG=1`, where a missing target is a FAILED test.
+#[test]
+fn chaos_tgt_pg_lag_drop_refresh_sheds_at_once() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_lag_drop") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_lag_drop", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_lag_drop_refresh_sheds(&ctx, &toxi, pgs.first()).await
+        }
+    });
 }
 
 /// #645: the whole-view catch-up of a Full-mode view onto a target that answers, but slowly.
