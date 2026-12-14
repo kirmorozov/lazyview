@@ -20,17 +20,25 @@
 # parsed once, the trust gate lives once (in that script), and what is left here is the judgement.
 #
 # THE BAND (why a number below it is evidence, and why one above it is not). Nothing here is a percentage
-# somebody picked: every bound is measured out of the nights the baseline holds for that cell - the
-# (leg, flavor, shape) x rate the nightly measured, per group of nights of the same runner type and the
-# same recipe. In band():
+# somebody picked: every bound is measured out of the nights of that cell the committed file marks as green
+# references - its K lines, the (leg, flavor, shape) x rate the nightly measured, per group of nights of
+# the same runner type and the same recipe - and out of NOTHING ELSE. In band(), over that one kept set:
 #
 #   C  the median of the nightly medians          the centre the cell is expected near
-#   F  the LOWEST median a green night of it published
+#   F  the LOWEST median a green reference night of it published
 #                                                the floor. Below it, the run is slower than anything this
 #                                                cell has ever had a green nightly publish, which is the
 #                                                only claim about the engine this data supports - and a
-#                                                rate a green nightly produced can never be a red, because
-#                                                the floor is one of those rates.
+#                                                rate a green reference produced can never be a red, because
+#                                                the floor is one of those rates. A night reject() excluded
+#                                                is not a green reference: its number stays in the file as
+#                                                what a contended host measured, and it moves no part of the
+#                                                band. Measured on a55ae2b4, where the floor was the minimum
+#                                                of every C line of the cell instead: the nights
+#                                                1000/1100/900 plus one stranger at 420 gave a floor of 420
+#                                                and a run at 500 - half the centre - printed "no confirmed
+#                                                regression", exit 0. A guard that passes a halving fails
+#                                                its one job, so the floor is the kept nights' minimum.
 #   W  the median of the per-night minima         the watch line: not a red, a "look at this" warning
 #   T  the widest relative spread of its nights   reported, and used for one thing only: a cell whose own
 #                                                nights disagree by more than their own value (T >= 1) is
@@ -43,15 +51,19 @@
 # that spread is a band a halved engine walks through - measured, before this rule was chosen, a 50% drop
 # of a real nightly came in "not below the floor". Centre-minus-nothing is the other failure: the nightly
 # of 2026-12-12 came in ~40% down on all 30 cell-metrics at once, a contended host rather than an engine
-# change. So the centre is the robust median, the floor is what was actually ever achieved, and the two
-# draws below decide which of the two it was.
+# change. So the centre is the robust median, the floor is the worst rate a green night of the cell ever
+# published, and the two draws below decide which of the two it was.
 #
 # GREEN NIGHTS (the reference is measured from green nights only). A night that sits below the floor its
 # OWN cell-mates derive is not a reference of green: it is that cell's version of 2026-12-12. reject()
-# leaves it out of C, W and F (the nights the file gates on are the K lines, so what was excluded is in
-# the committed file, not in a script), --validate-baseline names every one of them, and a cell is never
-# silently un-gated by the exclusion: if fewer than two green nights would be left, they are all kept, the
-# band stays as wide as its data, and the guard says so.
+# leaves it out of every statistic above - C, F, W and T all come from the kept set and nothing else (the
+# old code took F over every C line, which is the loophole the paragraph above measures). Which nights a
+# cell gates on are its K lines, so what was excluded is in the committed file and not in a script, and
+# --validate-baseline checks both halves of that: it names every night the file excludes, and it asks
+# reject() - with no K line in scope, the way --make-baseline asks it - whether the file's marks are still
+# its answer, because a night the file keeps while reject() calls it a stranger drags the floor down to
+# itself. A cell is never silently un-gated by the exclusion either: if fewer than two green nights would
+# be left, they are all kept, the band stays as wide as its data, and the guard says so.
 #
 # NOISE (a red is two independent draws, never one). A value below F is a CANDIDATE: the guard exits 3
 # and names the shapes, and the same command run again with a second, independent draw of those shapes
@@ -90,7 +102,9 @@ LABEL=throughput-regression
 TITLE="Nightly throughput guard: a confirmed drop below the measured band"
 
 usage() {
-  sed -n '2,60p' "$0" >&2
+  # the header of this file is the rule, so --help is the header: a fixed line range silently stops
+  # showing the paragraph someone needed as the header grows (and the rule is what a caller reads)
+  awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0" >&2
 }
 
 # ---- the band and the verdict ----------------------------------------------------------------------------
@@ -153,19 +167,24 @@ function verr(nm, why) {
   printf "::error title=Throughput baseline::%s: %s\n", nm, why
   verrs++
 }
-# The band of one cell, from the nights of it the committed file says are green references (the K
-# lines; see reject()). Pass the name of one night to leave it out, which is how reject() and
-# --validate-baseline ask whether a night is a stranger in the cell that claims it. Returns 0 when nothing
-# is left to measure a band from; otherwise fills bj (green nights), bn (nights measured at all), bc
-# (centre), bt (spread), bf (floor), bw (watch), br (rounds).
-function band(kk, skip,   i, n, m, l, h, r, mn, mx, wn, d, al, mnall) {
-  n = 0; mn = 0; mx = 0; wn = 0; al = 0; mnall = 0
+# The band of one cell, measured over the nights of it the committed file says are green references (the
+# K lines; see reject()) AND OVER NOTHING ELSE: centre, floor, spread and watch line all come from that
+# one kept set, so a night the cell excludes moves no part of its band. That is the false-alarm rule with
+# its one loophole shut: the review lv-super ran on 2026-12-14 measured the floor being taken over every C line
+# of the cell, which let one contended night define what "slower than anything this cell has published"
+# means and so decide for itself what a red is. Pass the name of one night to leave it out, which is how
+# reject() and --validate-baseline ask whether a night is a stranger in the cell that claims it. ignoreK
+# asks that question the way --make-baseline does, before any K line exists (a committed file must never
+# vouch for its own exclusions). Returns 0 when nothing is left to measure a band from; otherwise fills
+# bj (the nights it gated on), bn (nights measured at all: the history --min-nights counts), bc (centre),
+# bt (spread), bf (floor), bw (watch), br (rounds).
+function band(kk, skip,   i, n, m, l, h, r, mn, mx, wn, d, al) {
+  n = 0; mn = 0; mx = 0; wn = 0; al = 0
   for (i = 1; i <= nN; i++) {
     if (NL[i] == skip || !((kk SUBSEP NL[i]) in bmed)) continue
+    al++                                    # its history: measured at all, kept or excluded
+    if (!ignoreK && hasK[kk] && !((kk SUBSEP NL[i]) in keptn)) continue
     d = bmed[kk SUBSEP NL[i]] + 0
-    al++; if (al == 1 || d < mnall) mnall = d
-    if (hasK[kk] && !((kk SUBSEP NL[i]) in keptn)) continue
-    if (useexcl && !wide[kk] && ((kk SUBSEP NL[i]) in excl)) continue
     n++; m[n] = d; l[n] = blo[kk SUBSEP NL[i]]
     h[n] = bhi[kk SUBSEP NL[i]]; r[n] = brnd[kk SUBSEP NL[i]]
     if (n == 1 || m[n] < mn) mn = m[n]
@@ -176,39 +195,45 @@ function band(kk, skip,   i, n, m, l, h, r, mn, mx, wn, d, al, mnall) {
   if (n < 1) return 0
   bc = med(m, n); br = int(med(r, n) + 0.5)
   bt = (bc > 0 ? (mx - mn) / bc : 1); if (wn > bt) bt = wn
-  # The floor is the LOWEST median this cell has ever had a green nightly publish - including the nights
-  # left out of the centre above, because a rate a green nightly produced is never a red, whatever the
-  # other nights say. That one line is the false-alarm rule, and it is what keeps a guard people read
-  # instead of muting. Nothing chosen is in it: no percentage, no sigma multiple, no ratchet a human can
-  # tune down. What it costs, measured: the nights of source/mysql97/simple events_s run 7318 to 13238 for
-  # one build of one commit, so the centre is the median (the robust half), the floor the minimum of every
-  # night ever measured for the cell (the safe half), and the two-draw rule in the header is what turns
-  # "below every green night" into a red. reject() keeps a contended night out of the centre so one bad
-  # host cannot drag the reference down with it, and the band tightens by itself as green nights arrive.
-  bf = mnall
+  # The floor is the LOWEST median the green references of the cell have ever published: the kept set, the same
+  # nights the centre above is the median of, so an excluded night moves neither. It used to be the minimum
+  # of EVERY C line of the cell - "including the nights left out of the centre, because a rate a green
+  # nightly produced is never a red" - and the review lv-super ran measured what that cost: a cell of
+  # 1000/1100/900 plus one contended night at 420 has a floor of 420, and a run at 500, half the centre,
+  # printed "no confirmed regression". A rate a GREEN nightly produced is still never a red, which is what
+  # a minimum (and not centre-minus-spread) is for; a night reject() left out is not a green reference, so
+  # its number stays in the file as what a contended host measures and is never a bound. Nothing chosen is
+  # in it: no percentage, no sigma multiple, no ratchet a human can tune down. What it costs, measured: the
+  # nights of source/mysql97/simple events_s run 7318 to 13238 for one build of one commit, so the centre
+  # is the median (the robust half), the floor the worst green reference (the safe half), and the two-draw
+  # rule in the header is what turns "below every green night" into a red. reject() keeps a contended night
+  # out of the band entirely, so one bad host cannot drag the reference down with it, and the band tightens
+  # by itself as green nights arrive.
+  bf = mn
   bw = med(l, n)
   return 1
 }
-# A night the rest of its own cell calls a stranger goes out of the band of that cell. It is a measured
-# fact
-# that the nightly of 2026-12-12 ran ~40% down on every cell at once (a contended host, loadavg calm, no
-# PSI in the artifact to say otherwise), and a band that carries such a night is so wide that a real
-# halving of the engine walks through it: measured on the committed band, with the stranger kept, the
-# floor of source/mysql97/simple events_s sat at 42% of the centre, and a 50% drop was "not below the
-# floor". A green baseline is a reference of GREEN nights, so a night is judged against the others:
-# below the floor they derive, it is not one of them. No constant in it - the floor it is judged by is
-# the one its cell-mates measure. And a cell is never silently un-gated by the exclusion: if too few
-# nights would be left to gate anything, they are all kept, the band stays wide, and `wide` says so.
+# A night the rest of its own cell calls a stranger goes out of the band of that cell - out of all of it,
+# floor included. It is a measured fact that the nightly of 2026-12-12 ran ~40% down on every cell at once
+# (a contended host, loadavg calm, no PSI in the artifact to say otherwise), and a band that carries such a
+# night is so wide that a real halving of the engine walks through it: measured on the committed band, with
+# the stranger kept, the floor of source/mysql97/simple events_s sat at 42% of the centre, and a 50% drop
+# was "not below the floor". A green baseline is a reference of GREEN nights, so a night is judged against
+# the others: below the floor they derive (with the spread they measure allowed to it), it is not one of
+# them. No constant in it - the floor it is judged by is the one its cell-mates measure. And a cell is never
+# silently un-gated by the exclusion: if too few nights would be left to gate anything, they are all kept,
+# the band stays wide, and `wide` says so. --validate-baseline checks that the committed K lines are
+# exactly the answer of this function (--make-baseline writes them from it), because the file, not this
+# function, is what the nightly gates on.
 function reject(kk,   j, kept) {
   if (kk in didrej) return
-  didrej[kk] = 1; noexcl = 1; kept = 0
+  didrej[kk] = 1; kept = 0
   for (j = 1; j <= nN; j++) {
     if (!((kk SUBSEP NL[j]) in bmed)) continue
     if (!band(kk, NL[j]) || bj < 2) continue
     if (bf > 0 && bmed[kk SUBSEP NL[j]] + 0 < bf * (1 - bt)) excl[kk SUBSEP NL[j]] = 1
     else kept++
   }
-  noexcl = 0
   if (kept < 2) {
     # two nights is the least a band can be measured from: one night gives a floor of exactly its own
     # median, and the first dip of any size would be a red. If even two cannot be had, keep them all: the
@@ -217,14 +242,8 @@ function reject(kk,   j, kept) {
     wide[kk] = 1
   }
 }
-# How many nights this cell has ever measured (its history), which is what --min-nights is about: a cell
-# needs that much of it before the guard speaks about it. The band it gates on is then the GREEN nights of
-# that history (bj), which may be fewer.
-function bcnt(kk,   j, n) {
-  n = 0
-  for (j = 1; j <= nN; j++) if (((kk SUBSEP NL[j]) in bmed)) n++
-  return n
-}
+# (the history a cell has ever measured - what --min-nights counts - is the `bn` of band(), so there is no
+# second count of it to drift out of agreement with the band a nightly is actually gated by)
 {
   tag = $1; kind = $2; night = $3
   if (kind == "M") {
@@ -314,21 +333,48 @@ END {
       if (!band(kk, "")) { verr(nm, "no night of it can be measured a band from"); continue }
       if (bn < min_nights) { verr(nm, "only " bn " night(s) in the band and --min-nights is " min_nights ": two nights give a centre but no shape, so the floor is the space between them"); continue }
       if (bj < 2) { verr(nm, "fewer than two of its " bn " night(s) are a green reference: every floor is measured against the others, and if the others are all strangers there is no band here, only noise"); continue }
-      usable++
+      # The committed K lines ARE the band the nightly gates on, so they have to say exactly what reject()
+      # decides. It is asked the way --make-baseline asks it - with no K line in scope, because the file
+      # cannot be allowed to vouch for its own exclusions - and any night whose mark disagrees is named.
+      # The dangerous direction is the file keeping a night reject() calls a stranger: that night is then
+      # the floor of the cell, so a contended host decides for itself what a red is (measured on a55ae2b4: the
+      # nights 1000/1100/900 plus a stranger at 420 all marked green, and a run at half the centre printed
+      # "no confirmed regression" against a floor of 420).
+      ignoreK = 1; reject(kk); ignoreK = 0
+      cstale = 0
+      if (!hasK[kk]) {
+        vwarn(nm, "the committed file holds no K line for it, so its band is every night it holds, the strangers of it included: regenerate it with --make-baseline")
+        cstale = 1
+      } else for (j = 1; j <= nN; j++) {
+        if (!((kk SUBSEP NL[j]) in bmed)) continue
+        want = ((kk SUBSEP NL[j]) in excl) ? "excluded" : "kept"
+        got = ((kk SUBSEP NL[j]) in keptn) ? "kept" : "excluded"
+        if (want == got) continue
+        vwarn(nm, NL[j] " is marked " got " by the committed file while reject() decides it is " want ": the band of this cell is what its K lines say, so regenerate the file with --make-baseline")
+        cstale = 1
+      }
+      if (cstale) stalecells++
+      band(kk, "")                      # the globals again: what follows is about the committed band, not
+                                        # about the leave-one-out band reject() measured on its last night
       if (bt >= 1 || bf <= 0 || bc <= 0) { unusable++; vwarn(nm, "no number can be red in this cell (centre " fmt(bc) ", spread " sprintf("%.0f%%", bt * 100) ", floor " fmt(bf) "): its own nights are that far apart, so it gates nothing and is reported blind every nightly until more green nights come in"); continue }
+      usable++
+      # One honest note about the FILE (not about any run): an excluded night says why the file excludes
+      # it. Note what there is NO note for: the lowest green reference of a cell is, by the definition of a
+      # floor, always the own rate of some night, and the check that used to fire there ("the band holds a
+      # rate no green night can be red against - run --make-baseline") was wrong twice over: regenerating
+      # the file changes nothing, and the rate is the floor precisely because a green night published it.
+      # The K line of that night in the file is where that fact belongs.
       for (j = 1; j <= nN; j++) {
         if (!((kk SUBSEP NL[j]) in bmed)) continue
-        if (!band(kk, NL[j]) || bj < 2) continue
         if (hasK[kk] && !((kk SUBSEP NL[j]) in keptn)) {
-          printf "  warn: %s @ %s is not a green reference: it sits below the floor (%s) its own cell-mates derive, so the band of this cell excludes it (its number stays in the file as what a contended night measures)\n", nm, NL[j], fmt(bf)
-          continue
+          band(kk, NL[j])
+          if (bj >= 2)
+            printf "  warn: %s @ %s is not a green reference: it sits below the floor (%s) its own cell-mates derive, so the band of this cell excludes it (its number stays in the file as what a contended night measures, and it moves no part of the band)\n", nm, NL[j], fmt(bf)
         }
-        if (bf > 0 && bmed[kk SUBSEP NL[j]] + 0 < bf)
-          printf "  warn: %s @ %s sits below the floor (%s) the other %d night(s) of its cell derive: the band excludes it, and the committed file has to say so - run --make-baseline\n", nm, NL[j], fmt(bf), bj
       }
-      band(kk, "")
     }
     if (verrs) { printf "throughput guard: %d error(s) in the baseline - it would gate nothing, or gate the wrong thing\n", verrs; exit 4 }
+    if (stalecells) printf "throughput guard: %d cell-metric(s) of this file do not mark their nights the way reject() decides them: the band they gate on is not the band the generator would write - run --make-baseline\n", stalecells
     printf "throughput guard: the baseline holds %d cell-metric(s) over %d night(s): %d able to go red, %d reported blind because their own nights are too far apart\n", bk, nN, usable, unusable
     exit 0
   }
@@ -524,6 +570,9 @@ mode_make() {
     echo "# A night a cell has but does not gate on is a night that cell measured while its runner was"
     echo "# contended: it sits below the floor the rest of its cell derives, so it is not a green reference"
     echo "# (see reject() in scripts/throughput-guard.sh - it is judged by its own cell-mates, no constant)."
+    echo "# Such a night moves no part of that cell's band: centre, floor, spread and watch line are all"
+    echo "# measured over its K nights and nothing else, so a contended number is kept here as what a"
+    echo "# contended host measures, never as a bound a run has to clear."
     echo "# The floor each cell gates on is derived from these lines at check time, never stored here."
     sort -u "$filtered"
     sort -u "$klines"
@@ -615,8 +664,11 @@ self_test() {
 
   # One measured night of the fixture: two shapes, three rounds each, every round of a shape at the same
   # rate (so the within-night half of T is 0 and the night-to-night half is exactly what the three nights
-  # differ by). The three band nights are simple at 1000/1100/900 and cascade at 500/550/450, which gives
-  # centre 1000, spread 20%, floor 800, watch line 1000 - and the same quarter of that for cascade.
+  # differ by). The three band nights are simple at 1000/1100/900 and cascade at 500/550/450. Of those,
+  # reject() calls the 900 night a stranger of its own cell (it sits below the floor the other two derive,
+  # by more than the spread of two nights allows), so the band the fixture gates on is simple 1000/1100 and
+  # cascade 500/550: centre 1050, floor 1000, watch line 1050 - and half of that for cascade. The excluded
+  # night keeps its C line in the file, and case 10 is what pins that it moves nothing.
   night() { # <prefix> <night id> <ImageOS> <simple rate> <cascade rate>
     local p=$1 nid=$2 image=$3 ms=$4 mc=$5 shape m r first
     : > "$p.log"
@@ -673,13 +725,30 @@ self_test() {
   say "a run inside what the cell has always measured is green, and every cell-metric says it was compared"
 
   # 2. Inside the band, under the watch line: still green, with a warning. This is the case a chosen
-  #    percentage would have gotten wrong in both directions.
-  night "$dir/inside" x-2 ubuntu24.04 900 450
+  #    percentage would have gotten wrong in both directions. 1000 is the floor itself - a rate a green
+  #    reference night of the cell published, which is the one thing that can never be a red - and it is
+  #    under the watch line (the median of the per-night minima, 1050), so the guard says "look at this"
+  #    without calling it a regression.
+  night "$dir/inside" x-2 ubuntu24.04 1000 500
   out=$("$SELF" --cells "$dir/inside.tsv" --baseline "$dir/baseline.tsv" --verdict "$dir/v2" 2>&1); rc2=$?
   [ $rc2 = 0 ] || err "a drop inside the measured band exited $rc2 (it is not a regression): $out"
   grep -q 'title=Throughput guard watch' <<< "$out" || err "a value under the median of the per-night minima passed without a watch warning: $out"
   [ "$(sed -n 's/^red=//p' "$dir/v2")" = 0 ] || err "a drop inside the band was counted red"
   say "a drop inside the measured band stays green and says so out loud"
+
+  # 2b. And the rate of the night the cell EXCLUDED is not inside the band any more. 900 is what the third
+  #     night of this cell measured on a contended host, its C line is still in the file, and at a55ae2b4 a
+  #     run at exactly that rate printed "no confirmed regression" (exit 0) because the floor was the
+  #     minimum over every C line of the cell - the excluded night included. Now the floor is the minimum
+  #     of the kept nights, 1000, so this draw is a candidate below it: a number a contended host produced
+  #     cannot be the bound a run has to clear. (Case 10 is the same decision at the numbers lv-super
+  #     measured, 1000/1100/900 kept plus a stranger at 420, taken all the way to the red.)
+  night "$dir/strate" x-6 ubuntu24.04 900 450
+  out=$("$SELF" --cells "$dir/strate.tsv" --baseline "$dir/baseline.tsv" --verdict "$dir/v2b" 2>&1); rc2=$?
+  [ $rc2 = 3 ] || err "a run at the rate of the night the cell excludes exited $rc2, not 3: an excluded C line is moving the floor again: $out"
+  grep -q 'against a floor of 1000' <<< "$out" \
+    || err "the candidate was not measured against the kept nights floor of 1000 (the excluded night must not appear in the bound): $out"
+  say "the rate of an excluded night is no longer the floor: the same draw is a candidate now"
 
   # 3. Below the floor with no second draw available: exit 3, never a red.
   night "$dir/low" x-3 ubuntu24.04 700 350
@@ -770,7 +839,53 @@ self_test() {
     || err "a night the rest of its cell calls a stranger was not named: the contended nightly of 2026-12-12 is exactly this, and whoever reads the band has to see which night carries its spread"
   say "a poisoned band is refused, and a stranger night is named rather than hidden"
 
-  [ $rc = 0 ] && echo "throughput-guard self-test: ok (three measured nights of a fixture: the four decisions, like with like, the noise rule with its re-measure, the report, and the committed band)"
+  # 10. THE FLOOR IS THE KEPT NIGHTS' FLOOR, and nothing else. This is lv-super's measured case of
+  #     2026-12-14: the three green nights of the fixture band (1000/1100/900) plus a fourth night of the
+  #     SAME cell at 420 - a contended host, so reject() leaves it out of K, and --make-baseline keeps its
+  #     C line in the file on purpose, so a person reviewing the band can see what a contended night
+  #     measures. At a55ae2b4 the floor was the minimum over every C line of the cell, so this cell's floor
+  #     was 420 and a run at 500 - half the centre - printed "no confirmed regression" with exit 0. A guard
+  #     that passes a halving fails its one job, so this fixture is the halving: it must go RED after the
+  #     second draw, and it must name the kept nights' floor of 900 while doing it.
+  night "$dir/strange420" run-8 ubuntu24.04 420 210
+  MAKE_FILES=("$dir/n1.tsv" "$dir/n2.tsv" "$dir/n3.tsv" "$dir/strange420.tsv"); OUT="$dir/b5.tsv"
+  mode_make > /dev/null 2>&1 \
+    || { err "the band generator failed on the fourth, contended night"; return 1; }
+  [ "$(awk -F'\t' '$1 == "K" && $2 == "run-8"' "$dir/b5.tsv" | wc -l)" = 0 ] \
+    || err "the contended night at 420 is marked a green reference: reject() has to leave it out of its cell's band"
+  [ "$(awk -F'\t' '$1 == "K"' "$dir/b5.tsv" | wc -l)" = 12 ] \
+    || err "the band gates on $(awk -F'\t' '$1 == "K"' "$dir/b5.tsv" | wc -l) night-marks where the three nights 1000/1100/900 x 2 shapes x 2 rates = 12 are the green reference: reject() has to keep the cell-mates and leave out only the stranger"
+  [ "$(awk -F'\t' '$1 == "C"' "$dir/b5.tsv" | wc -l)" = 16 ] \
+    || err "the band holds $(awk -F'\t' '$1 == "C"' "$dir/b5.tsv" | wc -l) cell readings where 4 nights x 2 shapes x 2 rates = 16 were measured: the excluded night has to keep its C line"
+  # And --validate-baseline has to refuse the file that would have let that halving through: hand it the
+  # same band with the contended night marked green, and the committed file no longer says what reject()
+  # decides - which is the one way the committed band can stop guarding without a single test failing.
+  awk -F'\t' '$1 == "M" || $1 == "C" || $1 == "K" { print }
+              $1 == "C" && $2 == "run-8" { printf "K\t%s\t%s\t%s\t%s\t%s\n", $2, tolower($3), $4, $5, $6 }' \
+    "$dir/b5.tsv" > "$dir/b6.tsv"
+  out=$("$SELF" --validate-baseline "$dir/b6.tsv" 2>&1); rc2=$?
+  grep -q 'run-8 is marked kept by the committed file while reject() decides it is excluded' <<< "$out" \
+    || err "--validate-baseline passed a band that keeps a night reject() calls a stranger: that file is exactly the one that turns a halving into a green, and it is the committed file, not the script, that says what a cell gates on ($out)"
+  grep -q 'run --make-baseline' <<< "$out" \
+    || err "--validate-baseline named the disagreement without telling anyone how to fix it: $out"
+  [ "$(awk -F'\t' '$1 == "C" && $2 == "run-8"' "$dir/b5.tsv" | wc -l)" = 4 ] \
+    || err "the contended night is not in the file at all: its number is what a contended host measures, and whoever reviews the band has to see it"
+  night "$dir/half" x-5 ubuntu24.04 500 250
+  out=$("$SELF" --cells "$dir/half.tsv" --baseline "$dir/b5.tsv" --verdict "$dir/v7" --issue-body "$dir/issue7.md" \
+        --remeasure-cmd "cp $dir/half.log \"\$LV_GUARD_REMEASURE_LOG\"; cp $dir/half.json \"\$LAZYVIEW_TEST_BENCH_JSON\"" 2>&1); rc2=$?
+  [ $rc2 = 1 ] \
+    || err "a run at HALF the centre exited $rc2 where a contended night at 420 sits in the band file: an excluded night moved the floor, and the guard walked a halving through (its words: $out)"
+  [ "$(sed -n 's/^red=//p' "$dir/v7")" = 4 ] \
+    || err "the confirmed halving counted $(sed -n 's/^red=//p' "$dir/v7") red of 4 cell-metrics: $(tr '\n' ' ' < "$dir/v7")"
+  grep -q 'title=Throughput regression' <<< "$out" || err "the halving went red without an ::error:: line: $out"
+  grep -q 'against a floor of 900' <<< "$out" \
+    || err "the red did not measure itself against the kept nights' floor of 900 (the stranger at 420 must not appear in the bound at all): $out"
+  for f in simple cascade mysql97 floor centre; do
+    grep -q -- "$f" "$dir/issue7.md" || err "the issue body of the halving does not name $f"
+  done
+  say "a night the cell excludes moves no part of its band: 420 stays in the file, the floor stays 900, half the centre is red, and a file that marks 420 green is refused"
+
+  [ $rc = 0 ] && echo "throughput-guard self-test: ok (three measured nights of a fixture, a stranger night and the contended fourth night whose floor must not move: the four decisions, like with like, the noise rule with its re-measure, the report, and the committed band)"
   return $rc
 }
 
@@ -799,7 +914,7 @@ while [ $# -gt 0 ]; do
     --make-baseline) shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do MAKE_FILES+=("$1"); shift; done;;
     --validate-baseline) if [ $# -gt 1 ] && [ "${2#--}" = "$2" ]; then VALIDATE=$2; shift 2; else VALIDATE=$BASELINE; shift; fi;;
     --self-test) selftest=1; shift;;
-    -h|--help) sed -n '2,60p'; exit 0;;
+    -h|--help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0;;
     *) echo "throughput-guard: unknown argument $1" >&2; usage; exit 2;;
   esac
 done

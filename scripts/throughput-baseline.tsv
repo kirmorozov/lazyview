@@ -9,6 +9,9 @@
 # A night a cell has but does not gate on is a night that cell measured while its runner was
 # contended: it sits below the floor the rest of its cell derives, so it is not a green reference
 # (see reject() in scripts/throughput-guard.sh - it is judged by its own cell-mates, no constant).
+# Such a night moves no part of that cell's band: centre, floor, spread and watch line are all
+# measured over its K nights and nothing else, so a contended number is kept here as what a
+# contended host measures, never as a bound a run has to clear.
 # The floor each cell gates on is derived from these lines at check time, never stored here.
 C	48599266607-mariadb123	Source	mariadb123	aggregate	events_s	17864.086362436847	16904	17903	3
 C	48599266607-mariadb123	Source	mariadb123	aggregate	rows_s	159.50077109318613	132	199	3
