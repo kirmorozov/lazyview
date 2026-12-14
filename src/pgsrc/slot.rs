@@ -8,9 +8,9 @@
 //! is everything about the slot that an **ordinary** session does: read it from
 //! `pg_replication_slots`, make one with [`pg_create_logical_replication_slot`], drop one with
 //! `pg_drop_replication_slot`, and decide what position may be sent back as the slot's
-//! `confirmed_flush_lsn`. Like the rest of [`crate::pgsrc`] it is host code and not part of the
-//! copy set (D5): it reaches PostgreSQL through `tokio_postgres`, the same seam
-//! `crate::pgsrc::catalog` loads the catalog through, so no embedder copies it.
+//! `confirmed_flush_lsn`. Like the rest of [`crate::pgsrc`] it is host code (D5): it reaches
+//! PostgreSQL through `tokio_postgres`, the same seam
+//! `crate::pgsrc::catalog` loads the catalog through.
 //!
 //! # The two ways to create one slot, and why both exist
 //!

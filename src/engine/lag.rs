@@ -656,24 +656,21 @@ pub(super) fn hand_rebuild_to_build(s: &mut Slot, since: Option<Position>) {
     stale_from(&mut s.stale_since, since);
 }
 
-/// What a statement of `bytes` costs at the **worst** per-byte rate the run measured on the meta
-/// link. Each sample is one statement the flush loop itself timed: how long it took and how many
-/// bytes it put on the wire. `duration / bytes` is the only number that transfers between a
-/// 150-byte save and a 78-kilobyte one, and the worse rate is the one the apply loop would have to
-/// wait out, so it is the one to price with — [`Engine::set_write_cost`] says why the two shapes
-/// this replaced had to go.
+/// What a statement of `bytes` costs at the per-byte rate of `probe`: the fixed-size statement the
+/// flush loop timed on the meta link **for this decision** — how long it took and how many bytes it
+/// put on the wire. `duration / bytes` is the number that transfers between a 150-byte save and a
+/// 78-kilobyte one, and reading the probe's whole time as per-byte cost (its round trip included)
+/// makes it an upper bound of what a byte costs on the link right now: a sliced link reports itself
+/// in it, a healthy one does not. [`Engine::set_write_cost`] says why no other sample may enter it.
 ///
-/// `None` when no sample can speak (nothing timed yet, or a duration the clock could not see), which
-/// the caller reads as *no price*: the write goes, and it is what buys the next one its estimate.
-pub(super) fn price_at_worst_rate(
-    samples: impl IntoIterator<Item = (Duration, usize)>,
+/// `None` when the probe cannot speak (nothing timed yet, or a duration the clock could not see),
+/// which the caller reads as *no price*: the write goes.
+pub(super) fn price_at_probe_rate(
+    probe: Option<(Duration, usize)>,
     bytes: usize,
 ) -> Option<Duration> {
-    let rate = samples
-        .into_iter()
-        .filter(|(dur, size)| !dur.is_zero() && *size > 0)
-        .map(|(dur, size)| dur.as_nanos() / size as u128)
-        .max()?;
+    let (dur, size) = probe.filter(|(dur, size)| !dur.is_zero() && *size > 0)?;
+    let rate = dur.as_nanos() / size as u128;
     Some(Duration::from_nanos(
         (bytes as u128)
             .saturating_mul(rate)
@@ -735,6 +732,11 @@ pub(super) const SET_WRITE_BACKLOG_BUDGET_MULTIPLIER: u32 = 8;
 /// write's own sample, so the refusal feeds on itself — and a documented limitation that breaks a
 /// required check is a defect, not a limitation.
 ///
+/// #743 took the feeding half away: the price reads only the probe taken for the decision
+/// ([`Engine::set_write_cost`]), so a refusal no longer keeps its own reason alive. The bound stays
+/// for what is left — a link whose fresh probe keeps pricing the set out of reach on every flush
+/// still has to let the row go once the loop is idle.
+///
 /// Measured from the two deadlines that have to land on opposite sides of it, the way
 /// [`SET_WRITE_BACKLOG_BUDGET_MULTIPLIER`] is:
 ///
@@ -758,7 +760,7 @@ pub(super) fn set_write_hold_bound(interval: Duration) -> Duration {
 
 /// The price's own question: may the loop wait on a statement that [`Engine::price_set_write`] priced
 /// at `cost`, against the `budget` [`set_write_budget`] chose for whether work is waiting? `None` —
-/// nothing of this shape timed yet — goes: the first write buys the next one its price.
+/// no probe reading to price with — goes.
 pub(super) fn set_write_affordable(cost: Option<Duration>, budget: Duration) -> bool {
     cost.is_none_or(|c| c < budget)
 }
@@ -1990,17 +1992,28 @@ impl Engine {
 
     /// What a cursor rewrite of `bytes` would cost on the meta link **now**, from the one number that
     /// transfers between statements of different sizes: what a **byte** costs on this link, as the
-    /// run's own timed statements reported it.
+    /// fixed-size probe [`Self::price_set_write`] sent for this decision reported it.
     ///
-    /// Two statements put bytes on this link and the flush loop times both — the cursor rewrite, whose
-    /// size is the size of the consumed set, and the fixed-size `binlog_file`/`binlog_pos` save. Each
-    /// one says `duration / bytes`, and the price uses the **worse** of the two rates, because the risk
-    /// this gate exists to bound is asymmetric: a write sent on a link slower than the estimate makes
+    /// The gate exists for an asymmetric risk: a write sent on a link slower than the estimate makes
     /// the apply loop wait out a statement it cannot interrupt (the chaos suite's sliced link turned a
     /// 78,766-byte cursor into a 157 s statement, which is `chaos_both_sides_fragmented` red on five
     /// flavors in run 45896362347), while a write refused on a link faster than the estimate costs a
     /// longer replay after a restart — a path `lifecycle_resumes_from_a_cursor_behind_the_applied_position`
-    /// exists to prove, not to assert.
+    /// exists to prove, not to assert. The probe answers it from the safe side: its whole time, round
+    /// trip included, is read as per-byte cost, and it is taken right before the write it prices.
+    ///
+    /// The cursor rewrite's own timing is **not** a sample, though it used to be the second of two
+    /// whose worse rate won (#743). A rewrite that carries a few dozen bytes — the first save of a
+    /// run, whose seeded set is still held back — takes the statement's fixed cost, so its
+    /// `duration / bytes` is a round trip, a commit and whatever stall the server had at that moment
+    /// spread over 27 bytes: CI's mariadb1011 shard D (run 49108768486) timed one at 282 ms, read that
+    /// as 10 ms a byte, and priced the 75,646-byte set the row owed next at 791 s against a 60 s
+    /// budget while the probe beside it said 1 ms for 150 bytes. And that reading could only be
+    /// replaced by a rewrite — the statement it refused — so it ruled until the hold bound
+    /// (`SET_WRITE_HOLD_BOUND_MULTIPLIER` intervals, 150 s at the shipped cadence) and, with a backlog,
+    /// for as long as the backlog lasted. A sample the decision cannot refresh is older than the link
+    /// it describes by construction, which is the rule the probe already rests on (rA8, below): only
+    /// a measurement taken for the decision may decide it.
     ///
     /// Two earlier shapes of this price are worth naming, because CI measured both of them wrong. The
     /// first scaled **one** statement's duration by bytes: the ~150-byte pair save's, which is one
@@ -2013,26 +2026,20 @@ impl Engine {
     /// duration now over its duration then, a ratio meant to cancel the round trip out; the
     /// fragmentation leg showed that failing too (rA7, mysql84): a sliced link charges **per byte**, and
     /// a fixed-size statement says nothing whatever about per byte, so a write estimated at seconds
-    /// cost 157 of them. Per byte from both samples, a sliced link reports itself honestly — its
+    /// cost 157 of them. Per byte from the probe, a sliced link reports itself honestly — its
     /// 150-byte save takes 300 ms, so the whole set prices at hundreds of seconds and is refused — while
     /// a healthy link's 150-byte save takes about a millisecond, prices the same set inside a second,
     /// and the row gets its set.
     ///
-    /// `None` — no price, the write goes — until the run has timed one of these statements: there is
-    /// nothing to scale yet, and the first write is what buys the next one its price.
+    /// `None` — no price, the write goes — until the run has timed a probe: the forced saves of a
+    /// start and a stop send none, and go whatever they cost.
     pub(super) fn set_write_cost(&self, bytes: usize) -> Option<Duration> {
-        price_at_worst_rate(
-            [self.last_cheap_write, self.last_set_write]
-                .into_iter()
-                .flatten()
-                .map(|(_, dur, size)| (dur, size)),
+        price_at_probe_rate(
+            self.last_cheap_write.map(|(_, dur, size)| (dur, size)),
             bytes,
         )
     }
 
-    /// How long ago the run timed its last fixed-size save on the meta link — the sample the price's
-    /// freshness is judged by ([`Self::price_set_write`]) — or [`Duration::MAX`] when it has timed
-    /// none yet, which is the same as "the link is unknown to me".
     /// How long ago the run last timed a fixed-size pair statement, or `None` when it has never
     /// timed one: an age of `u64::MAX` in a log reads like a measurement, and it is not one.
     pub(super) fn pair_sample_age(&self) -> Option<Duration> {
@@ -2129,22 +2136,16 @@ pub(super) mod tests {
     /// The two directions the cursor's price has to get right, at the numbers the chaos legs
     /// measured: the same 78,766-byte statement is a 157 s one on the link sliced to a byte per
     /// 2 ms (so the apply loop must not wait on it) and a fraction of a second on the honest link
-    /// that carried it (so the row must get its set). Priced from the run's worst observed byte,
-    /// never from a round-trip count.
+    /// that carried it (so the row must get its set). Priced per byte from the probe taken for the
+    /// decision, never from a round-trip count.
     #[test]
-    pub(crate) fn a_cursor_write_is_priced_at_the_worst_per_byte_rate_the_run_measured() {
+    pub(crate) fn a_cursor_write_is_priced_at_the_per_byte_rate_of_its_probe() {
         let bound = Duration::from_millis(crate::config::DEFAULT_TARGET_TIMEOUT_MS);
         let set = 78_766;
-        // The fragmentation leg after the slice: a 150-byte pair save taking 300 ms on that link,
-        // beside the 20 ms the same set cost while the link was still honest. The fresh sample of
-        // the sliced link has to overrule the old write, or the loop waits out a 157 s statement.
-        let sliced = price_at_worst_rate(
-            [
-                (Duration::from_millis(300), 150),
-                (Duration::from_millis(20), set),
-            ],
-            set,
-        );
+        // The fragmentation leg after the slice: the probe, a 150-byte pair save, takes 300 ms on
+        // that link. That the same set went in 20 ms while the link was still honest is history the
+        // price never reads, or the loop waits out a 157 s statement.
+        let sliced = price_at_probe_rate(Some((Duration::from_millis(300), 150)), set);
         assert!(
             sliced > Some(bound),
             "a link that costs 2 ms a byte prices the run's set at {sliced:?}, which the apply \
@@ -2152,13 +2153,7 @@ pub(super) mod tests {
         );
         // The same set, on the link that actually carried it: affordable, so the row is not left
         // without the set (which is what left CI's rows holding 0 bytes).
-        let honest = price_at_worst_rate(
-            [
-                (Duration::from_millis(1), 150),
-                (Duration::from_millis(20), set),
-            ],
-            set,
-        );
+        let honest = price_at_probe_rate(Some((Duration::from_millis(1), 150)), set);
         assert!(
             honest < Some(bound),
             "a healthy link prices the same set at {honest:?}: refusing that is the self-refusing \
@@ -2168,16 +2163,50 @@ pub(super) mod tests {
         // fixed-size save alone cost 234,528 *round trips* (~130 µs at the harness's
         // LAZYVIEW_POSITION_PERSIST_MS=200), so nothing was ever affordable. A per-byte price of
         // the same statement is a real cost — far above one flush interval — and still allowed.
-        let from_pair_only = price_at_worst_rate([(Duration::from_millis(1), 150)], 234_528);
-        assert!(
-            from_pair_only > Some(Duration::from_millis(200)),
-            "{from_pair_only:?}"
+        let per_byte = price_at_probe_rate(Some((Duration::from_millis(1), 150)), 234_528);
+        assert!(per_byte > Some(Duration::from_millis(200)), "{per_byte:?}");
+        assert!(per_byte < Some(bound), "{per_byte:?}");
+        // No probe reading, or one the clock could not see, is no price at all: the write goes.
+        assert_eq!(price_at_probe_rate(None, set), None);
+        assert_eq!(price_at_probe_rate(Some((Duration::ZERO, 150)), set), None);
+        assert_eq!(
+            price_at_probe_rate(Some((Duration::from_millis(1), 0)), set),
+            None
         );
-        assert!(from_pair_only < Some(bound), "{from_pair_only:?}");
-        // Nothing timed yet, or a duration the clock could not see, is no price at all: the write
-        // goes, and it is what buys the next one its estimate.
-        assert_eq!(price_at_worst_rate([], set), None);
-        assert_eq!(price_at_worst_rate([(Duration::ZERO, 150)], set), None);
+    }
+
+    /// #743, at CI's own numbers (mariadb1011, run 49108768486): the row owed a 75,646-byte set,
+    /// and the probe sent for that decision took 1 ms for its ~150 bytes. That prices the set at
+    /// about half a second — inside the idle budget and inside the backlog budget of the shipped
+    /// 5 s cadence — whatever the run's first save cost. That save (27 bytes, 282 ms: a statement's
+    /// fixed cost on a busy server) is what the old worst-rate price scaled to 791 s, and nothing
+    /// but the refused rewrite could ever have replaced it.
+    #[test]
+    pub(crate) fn a_slow_small_save_does_not_price_the_set_the_row_owes_next() {
+        let timeout = Duration::from_millis(crate::config::DEFAULT_TARGET_TIMEOUT_MS);
+        let shipped = Duration::from_millis(5_000); // LAZYVIEW_POSITION_PERSIST_MS's default
+        let cost = price_at_probe_rate(Some((Duration::from_millis(1), 150)), 75_646);
+        assert!(
+            set_write_due(
+                cost,
+                set_write_budget(false, timeout, shipped),
+                false,
+                None,
+                shipped
+            ),
+            "an idle loop on a healthy link refuses CI's set at {cost:?}"
+        );
+        assert!(
+            set_write_due(
+                cost,
+                set_write_budget(true, timeout, shipped),
+                true,
+                None,
+                shipped
+            ),
+            "a loop with work waiting refuses CI's set at {cost:?} on a link that carries 150 \
+             bytes in a millisecond"
+        );
     }
 
     /// What the price is compared *against*, which is the half rA8 found missing. The apply loop's
@@ -2203,13 +2232,13 @@ pub(super) mod tests {
         // link's rate, every flush, 21 of them in 120 s) has to be refused by the backlog budget,
         // while the healthy link's big rewrite — the one the leg's `saved >= 65_536` needs — stays
         // affordable, or the cursor column is left holding nothing.
-        let sliced_5kb = price_at_worst_rate([(Duration::from_millis(300), 150)], 5_000);
+        let sliced_5kb = price_at_probe_rate(Some((Duration::from_millis(300), 150)), 5_000);
         assert!(
             sliced_5kb >= Some(backlog),
             "a 5 KB write on a link that costs 2 ms a byte prices at {sliced_5kb:?}: the loop has \
              10 transactions to apply and must not wait it out"
         );
-        let healthy_65kb = price_at_worst_rate([(Duration::from_millis(26), 2_348)], 65_536);
+        let healthy_65kb = price_at_probe_rate(Some((Duration::from_millis(26), 2_348)), 65_536);
         assert!(
             healthy_65kb < Some(backlog),
             "the same size on the link that carries 2,348 bytes in 26 ms prices at {healthy_65kb:?}: \
@@ -2218,7 +2247,7 @@ pub(super) mod tests {
         // A long-lived cluster's whole set, written while the stream is caught up: allowed, because
         // nothing is waiting on it (`set_write_affordable`'s `None`-means-go aside, this is the case
         // that keeps `lifecycle_resumes_from_a_cursor_behind_the_applied_position` honest).
-        let idle_234kb = price_at_worst_rate([(Duration::from_millis(1), 150)], 234_528);
+        let idle_234kb = price_at_probe_rate(Some((Duration::from_millis(1), 150)), 234_528);
         assert!(
             idle_234kb < Some(caught_up),
             "the set a long-lived cluster has to keep in the column prices at {idle_234kb:?} on a \

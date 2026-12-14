@@ -165,6 +165,20 @@ async fn main() -> ExitCode {
     match lazyview::engine::run(cfg, Arc::new(lazyview::Metrics::default()), rx).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // #684: the source endpoint reached another server under a running stream (a VIP or
+            // DNS failover). The run ended there, before that server was asked for anything, so no
+            // position of one server was taken for one of the other. A failover is an event, not
+            // an error: the next start (the restart the supervisor makes) attributes the saved
+            // cursor to the new server by the adoption rules, and resumes there by the GTID set or
+            // stops with the one ERROR that names why it cannot. Exit 3 says which exit this was.
+            if let Some(sw) = lazyview::source::server_changed(&e) {
+                tracing::warn!(
+                    "{sw}: the run ended before reading anything from it, and the next start \
+                     resumes there by the saved GTID set or refuses when that set cannot prove \
+                     the server holds what the views consumed (exit code 3: restart lazyview)"
+                );
+                return ExitCode::from(3);
+            }
             tracing::error!("fatal: {}", chain(&e));
             // A failed pre-flight of lazyview's own tables is a configuration error: exit 2,
             // the fix is `lazyview setup` with the setup account (named by the error).

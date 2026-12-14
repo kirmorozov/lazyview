@@ -1,6 +1,6 @@
 //! The hop cache of the dedup core (keymap §5, decision 4): per hop, the ids each link value reaches
-//! through the hop's chain, filled from the action's answers to deferred hop items. Copy set: std,
-//! foldhash, `crate::datum` and `super::key` only.
+//! through the hop's chain, filled from the action's answers to deferred hop items. Host-neutral
+//! (H2): std, foldhash, `crate::datum` and `super::key` only.
 //!
 //! An answer is cached only when no event invalidated its link value between the job's take and its
 //! completion (a flag per link value, kept only while an item for it is in flight); empty answers

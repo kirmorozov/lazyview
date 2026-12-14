@@ -566,7 +566,8 @@ pub(super) async fn session_sql_mode(conn: &mut Conn) -> Result<String> {
 /// Identity of the server that writes the binlog: a saved position only means something on
 /// that server. The *statement* is the flavor's (`Flavor::identity_sql`: the MySQL family names the
 /// uuid its events carry, MariaDB its `server_id` with the GTID domain, S4f), so this function holds
-/// no table of per-product SQL — it asks, reads the one row, and owns the test hook.
+/// no table of per-product SQL — it asks, reads the one row, and owns the test hook. The same read
+/// from a binlog connection, which has no hook to own, is [`crate::source::server_identity`] (#684).
 /// `fail_first` (test hook `LAZYVIEW_TEST_FAIL_IDENTITY`) fails the first such `try_no` reads
 /// of one start: a stand-in for a connection blip on this read.
 pub(crate) async fn server_identity(
