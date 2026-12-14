@@ -206,6 +206,49 @@ pub fn failover_fix(slot: &str) -> String {
     )
 }
 
+/// The one refusal [`Slot::current`] makes at its read: `Some(text)` when the row that matched
+/// our slot name is **not** the kind of slot lazyview owns, `None` when it is.
+///
+/// The row is ours only when the server itself says all three: `LOGICAL`, `pgoutput`, and the
+/// very database the session is on (`here`, which [`CURRENT_SQL`] reads from
+/// `current_database()` in the same statement — the server is the only one who knows what its
+/// session is connected to). Every other row belongs to someone else — a physical replica's
+/// slot wearing our name, another decoder's logical slot, the same name on another database —
+/// and streaming from such a row is worse than refusing: the run would resume from a position
+/// that is not its own, and the two writers would ack over each other. This is therefore the
+/// user-mistake rule's shape: **one** ERROR, said once at the read, no retry loop, and nothing
+/// dropped or altered by us (the row is not ours to touch), so the text has to name the slot,
+/// say what the server says it is, and say what lazyview needs — one line is enough for the
+/// operator to resolve the collision.
+///
+/// A cell the server did not answer is a refusal too (`None` never means "matches"): an
+/// un-named type, plugin or database cannot be *proved* ours, and a check that skipped a NULL
+/// is how a foreign row would be read as ours again.
+fn slot_kind_refusal(
+    name: &str,
+    here: &str,
+    slot_type: Option<&str>,
+    plugin: Option<&str>,
+    database: Option<&str>,
+) -> Option<String> {
+    if slot_type == Some("logical") && plugin == Some("pgoutput") && database == Some(here) {
+        return None;
+    }
+    let kind = match slot_type {
+        Some(t) if !t.is_empty() => t.to_ascii_uppercase(),
+        _ => "UNKNOWN-TYPE".to_string(),
+    };
+    let said = |cell: Option<&str>| cell.map_or_else(|| "none".to_string(), |c| format!("`{c}`"));
+    Some(format!(
+        "replication slot `{name}` is not lazyview's: the server says it is a {kind} slot with \
+         plugin {} on database {}; lazyview needs its own LOGICAL slot using plugin `pgoutput` \
+         on database `{here}` — it never changes or drops a slot it does not own, so remove the \
+         other slot or give this instance another `LAZYVIEW_INSTANCE_ID`",
+        said(plugin),
+        said(database),
+    ))
+}
+
 /// What this instance's stream knows about `max_slot_wal_keep_size`: the bound the server puts on
 /// how much WAL one slot may hold before PostgreSQL invalidates the slot, and whether the last
 /// measurement was already past it (PR S2i).
@@ -553,6 +596,15 @@ impl<C: GenericClient> Slot<C> {
     /// answers `column "failover" does not exist` — loud, and unreachable anyway: the source is
     /// refused at connect (`crate::pgsrc::transport::MIN_SOURCE_MAJOR`), and the ordinary-session
     /// half of that gate is S2e's preflight.
+    ///
+    /// A row that matches the name is not yet our slot: the name alone cannot say so, because
+    /// `pg_replication_slots` is cluster-wide and answers for every database and every kind of
+    /// slot on the server. So this read also compares the row's kind — `slot_type`, `plugin`,
+    /// `database` — against what lazyview owns, and a row that is not (LOGICAL, pgoutput, this
+    /// session's database) is **refused here, at the read**, with one clear error naming the
+    /// slot, what it is and what lazyview needs ([`slot_kind_refusal`]). Reading it as ours would
+    /// resume from a position that is not ours and surface later and less clearly; and nothing
+    /// is ever dropped or changed by us here — the row belongs to someone else.
     pub async fn current(&self) -> Result<Option<SlotState>> {
         let row = self
             .client
@@ -579,14 +631,53 @@ impl<C: GenericClient> Slot<C> {
             "confirmed_flush_lsn::text: pg_lsn cast, NULL for a fresh slot",
         )?;
         // `failover` is the one column of this view that answers NULL for a row that is otherwise
-        // real: it belongs to logical slots, so a physical slot of the same name — or a slot that
-        // predates the 17 upgrade — has none. `None` means the server did not say, which is exactly
-        // the state [`SlotState::ensure_failover`] exists to fix: reading it as `false` makes the
-        // operator see the (idempotent, never run by us) `ALTER REPLICATION SLOT … ENABLE FAILOVER`
-        // rather than a run that panicked on a column this floor made nullable.
+        // real: it belongs to logical slots, so a slot this server carried across the 17 upgrade
+        // can have none. (A physical slot of the same name never reaches this line: the kind check
+        // below refuses it at the read.) `None` means the server did not say, which is exactly the
+        // state [`SlotState::ensure_failover`] exists to fix: reading it as `false` makes the
+        // operator see the (idempotent, never run by us) `ALTER REPLICATION SLOT … ENABLE
+        // FAILOVER` rather than a run that panicked on a column this floor made nullable
+        // (lv-super's rule: NULL is `false`, the fix is printed, never run).
         let failover: Option<bool> = row
             .try_get(3)
             .context("pg_replication_slots.failover (bool, NULL where the server has no answer)")?;
+        // The kind columns and the session's own database, the four this one read added so a
+        // row of someone else cannot be read as ours (the refusal below says what happens when
+        // they disagree with the name). All four as the nullable `text` they are: `plugin` and
+        // `database` answer NULL for a physical row, so a plain-`String` read of them is the
+        // panic the rule above exists to keep out.
+        let slot_type: Option<String> = row.try_get(4).context(
+            "pg_replication_slots.slot_type (text; 'logical' or 'physical' for a slot that exists)",
+        )?;
+        let plugin: Option<String> = row.try_get(5).context(
+            "pg_replication_slots.plugin (name::text cast; NULL for a physical slot)",
+        )?;
+        let database: Option<String> = row.try_get(6).context(
+            "pg_replication_slots.database (name::text cast; NULL for a physical slot)",
+        )?;
+        let here: Option<String> = row.try_get(7).context(
+            "current_database() (name::text cast; the database this session is on)",
+        )?;
+        let Some(here) = here else {
+            // Not the operator's mistake — the server answered the row but not its own session.
+            // Nothing can be compared without it, and a silent skip of the database half of the
+            // check is how another database's slot would sneak through as ours.
+            bail!(
+                "reading pg_replication_slots for `{}`: the server named the row but not the \
+                 database of this session (current_database() answered NULL), so the row cannot \
+                 be checked against ours",
+                self.name
+            );
+        };
+        if let Some(refusal) = slot_kind_refusal(
+            &self.name,
+            &here,
+            slot_type.as_deref(),
+            plugin.as_deref(),
+            database.as_deref(),
+        ) {
+            bail!("{refusal}");
+        }
         Ok(Some(SlotState {
             name: self.name.clone(),
             active,
@@ -602,7 +693,10 @@ impl<C: GenericClient> Slot<C> {
     /// cleans up.
     ///
     /// A slot a walsender still holds answers `replication slot "…" is active`: end the stream
-    /// ([`crate::pgsrc::transport::ReplicationStream::close`]) before calling this.
+    /// ([`crate::pgsrc::transport::ReplicationStream::close`]) before calling this. And a foreign
+    /// row of the same name is refused, not dropped: this reads the slot through
+    /// [`Slot::current`] first, so the kind check runs before the server function — the row is
+    /// not ours to remove.
     pub async fn drop(&self) -> Result<bool> {
         if self.current().await?.is_none() {
             return Ok(false);
@@ -629,8 +723,19 @@ const CREATE_SQL: &str =
 /// The one statement that reads one. `::text` on every name and `pg_lsn` column, the way
 /// `crate::pgsrc::catalog` casts them: `slot_name` is of type `name`, and a `name = text`
 /// comparison has no operator under the extended protocol.
-const CURRENT_SQL: &str = "SELECT active, restart_lsn::text, confirmed_flush_lsn::text, failover \
-                           FROM pg_replication_slots WHERE slot_name::text = $1";
+///
+/// It reads the row's **kind** — `slot_type`, `plugin`, `database` — and this session's own
+/// database (`current_database()`, the one number the comparison in [`Slot::current`] needs
+/// and the server is the only one who knows) beside the position columns, because the name
+/// alone does not identify our slot: a physical slot, or a logical slot of another plugin or
+/// another database, can carry it too, and only these columns tell that row from ours. All
+/// four are read `::text` and nullable for the same reason ([`Slot::current`]'s `try_get`
+/// rule): `plugin` and `database` are NULL for a physical row, and a `Row::get` on one of
+/// those is a panic on the way to streaming. `pg_catalog.` qualified, the way every catalog
+/// read of this family names itself ([`KEEP_SIZE_SQL`]'s comment tells why).
+const CURRENT_SQL: &str = "SELECT active, restart_lsn::text, confirmed_flush_lsn::text, failover, \
+                           slot_type, plugin::text, database::text, current_database()::text \
+                           FROM pg_catalog.pg_replication_slots WHERE slot_name::text = $1";
 /// The one statement that removes one.
 const DROP_SQL: &str = "SELECT pg_drop_replication_slot($1)";
 
@@ -884,6 +989,23 @@ mod tests {
             CURRENT_SQL.contains("slot_name::text = $1"),
             "{CURRENT_SQL}"
         );
+        // The read must be able to answer "is this row even ours": the kind columns and the
+        // session's own database sit beside the positions in the ONE statement (a second round
+        // trip per read buys nothing the server cannot answer in the first), and the view is
+        // `pg_catalog`-qualified like every other catalog read of this family — a shadow schema
+        // must not get to answer what a slot is.
+        assert!(
+            CURRENT_SQL.contains(" FROM pg_catalog.pg_replication_slots"),
+            "{CURRENT_SQL}: an unqualified pg_replication_slots is answerable by a shadow schema"
+        );
+        assert!(
+            CURRENT_SQL.contains("slot_type")
+                && CURRENT_SQL.contains("plugin::text")
+                && CURRENT_SQL.contains("database::text")
+                && CURRENT_SQL.contains("current_database()::text"),
+            "{CURRENT_SQL}: without the kind columns and current_database() a foreign row of \
+             our name is read as ours"
+        );
         assert!(
             DROP_SQL.contains("pg_drop_replication_slot($1)"),
             "{DROP_SQL}"
@@ -898,6 +1020,94 @@ mod tests {
                 && KEEP_SIZE_SQL.contains("WHERE name = 'max_slot_wal_keep_size'")
                 && !KEEP_SIZE_SQL.contains(" FROM pg_settings"),
             "{KEEP_SIZE_SQL}: an unqualified pg_settings is answerable by a shadow schema"
+        );
+    }
+
+    /// The user-mistake rule for a name collision, as the pure check the read runs: **one**
+    /// ERROR at the read, no retry loop, nothing dropped by us. Every row shape that is not
+    /// ours is refused with a message that names the slot, says what the server says it is,
+    /// and says what lazyview needs; the row that is ours passes the check unchanged. The
+    /// live leg `pgsrc_slot_refuses_foreign_slot_of_our_name` (`tests/pgsrc_slot.rs`) makes
+    /// real servers produce each of these rows, red on main for each.
+    #[test]
+    fn a_foreign_slot_of_our_name_is_refused_at_the_read() {
+        // Ours, exactly as this module's own `create` makes it: the check is silent.
+        assert_eq!(
+            slot_kind_refusal("lv_s", "lvtest", Some("logical"), Some("pgoutput"), Some("lvtest")),
+            None
+        );
+        // What every refusal must carry: the name (whose slot), what it is (said per case
+        // below), what lazyview needs (the three words), and the promise we touch nothing.
+        let says = |e: &str| {
+            assert!(e.contains("lv_s"), "the refusal must name the slot: {e}");
+            assert!(e.contains("LOGICAL"), "…must say what lazyview needs (kind): {e}");
+            assert!(e.contains("pgoutput"), "…(plugin): {e}");
+            assert!(e.contains("`lvtest`"), "…(its own database): {e}");
+            assert!(e.contains("never changes or drops"), "…and that we touch nothing: {e}");
+        };
+        // (1) A PHYSICAL replication slot wearing our name — the `failover`-NULL case the #689
+        // comment names: below this check it was read as ours, its NULLs folded to a usable
+        // state, and the failure surfaced later and less clearly.
+        let e = slot_kind_refusal("lv_s", "lvtest", Some("physical"), None, None).unwrap();
+        says(&e);
+        assert!(e.contains("PHYSICAL"), "{e}");
+        // (2) A LOGICAL slot of another plugin: the name is shared with whatever else decodes
+        // on this server (test_decoding, wal2json, a colleague's pipeline).
+        let e = slot_kind_refusal(
+            "lv_s",
+            "lvtest",
+            Some("logical"),
+            Some("test_decoding"),
+            Some("lvtest"),
+        )
+        .unwrap();
+        says(&e);
+        assert!(e.contains("test_decoding"), "{e}");
+        // (3) A logical pgoutput slot of ANOTHER database: `pg_replication_slots` is
+        // cluster-wide, so the same name on two databases is two rows, and the other one is
+        // not ours — it would resume us from another database's position.
+        let e = slot_kind_refusal(
+            "lv_s",
+            "lvtest",
+            Some("logical"),
+            Some("pgoutput"),
+            Some("lvother"),
+        )
+        .unwrap();
+        says(&e);
+        assert!(e.contains("lvother"), "{e}");
+        // A cell the server did not answer matches nothing: a NULL cannot be proved to be
+        // ours, and a check that skipped NULLs is how a foreign row gets back in.
+        for (ty, pl, db) in [
+            (None, Some("pgoutput"), Some("lvtest")),
+            (Some("logical"), None, Some("lvtest")),
+            (Some("logical"), Some("pgoutput"), None),
+            (None, None, None),
+        ] {
+            let e = slot_kind_refusal("lv_s", "lvtest", ty, pl, db)
+                .unwrap_or_else(|| panic!("({ty:?}, {pl:?}, {db:?}) is not provably ours"));
+            says(&e);
+        }
+        // The server's own spellings are lowercase and the comparison does not fold: a
+        // lookalike that is not the server's word is a mismatch, not a match.
+        assert!(
+            slot_kind_refusal("lv_s", "lvtest", Some("Logical"), Some("pgoutput"), Some("lvtest"))
+                .is_some()
+        );
+        assert!(
+            slot_kind_refusal("lv_s", "lvtest", Some("logical"), Some("PGOUTPUT"), Some("lvtest"))
+                .is_some()
+        );
+        // And our own slot passes on any database's name: nothing here is lvtest-shaped.
+        assert_eq!(
+            slot_kind_refusal(
+                "lv_s",
+                "orders_eu",
+                Some("logical"),
+                Some("pgoutput"),
+                Some("orders_eu")
+            ),
+            None
         );
     }
 
