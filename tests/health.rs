@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -639,7 +640,71 @@ fn health_database_outage() {
 // a view has applied every change the reader has seen (an idle source reads exactly 0), the real
 // age during a backlog (an engine restarted over a gap reads the gap's length until it catches up),
 // and growing while binlog reading is held (the "paused reader"). The engine's unit tests pin the
-// formula; these run it against a real server on every flavor.
+// formula; these run it against a real server on every flavor. Three of them run the scenario a
+// second time with the view's table on a PostgreSQL target (pg-parity inventory row 8, O2/P5):
+// the figure is the age of the SOURCE position the view has not applied, so the family of the fan
+// must not move it — the gauge, the hold and the alert that reads them are proven on both.
+
+/// The target of a PostgreSQL family leg, and the rule that keeps such a leg from being a green
+/// that measured nothing (the helper of the same name in tests/indexes.rs, whose shape it is):
+/// `Some` when `LAZYVIEW_TEST_PG_DSNS` publishes one; otherwise a note naming the step that runs
+/// the leg for real, so the cells (which have no PostgreSQL server and run these tests for their
+/// MySQL legs) stay green with a note. `LAZYVIEW_TEST_REQUIRE_PG=1` — the env of the CI step that
+/// DOES run these legs (`health (postgres target)`, ci.yml) — turns a missing target into a FAILED
+/// test instead of a note: a leg that cannot reach its server must never be the run that ships
+/// the feature (the owner's rule of pg-parity row 2, 2026-12-13). The harness `SKIP` line is kept
+/// out on purpose: the cells run these tests without a target and their skip guard reads `SKIP`.
+fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
+    match pg::pg_servers().and_then(|v| v.into_iter().next()) {
+        Some(server) => Some(server),
+        None => {
+            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
+                panic!(
+                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
+                    ctx.test
+                );
+            }
+            ctx.log(format!(
+                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                 integration-pg job, step `health (postgres target)`)"
+            ));
+            None
+        }
+    }
+}
+
+/// The view spec of a family leg: materialized on the `pg` target when the leg runs over one,
+/// exactly as tests/targets.rs declares a PostgreSQL-target view.
+fn on_target(spec: ViewSpec, on_pg: bool) -> ViewSpec {
+    if on_pg {
+        spec.with_targets("pg")
+    } else {
+        spec
+    }
+}
+
+/// The rows proof of a family leg. MySQL legs keep the in-source compare of [`lag_rows_match`];
+/// the PostgreSQL leg compares the source's own aggregate against the view's rows ON THE TARGET
+/// (the oracle of issue #56) — the gauge being honest is no substitute for the rows being right
+/// where they actually live.
+async fn lag_rows_match_target(
+    db: &Db,
+    pgdb: Option<&pg::PgDb>,
+    c: &mut mysql_async::Conn,
+    source_view: &str,
+    specs: &[ViewSpec],
+) -> Result<()> {
+    match pgdb {
+        None => lag_rows_match(c, source_view).await,
+        Some(p) => {
+            let mut maps: HashMap<String, pg::PgDb> = HashMap::new();
+            maps.insert("pg".to_string(), p.clone());
+            oracle::check_views_pg_targets(db, &maps, specs)
+                .await
+                .with_context(|| "the PostgreSQL target's view rows do not match the source")
+        }
+    }
+}
 
 /// A grouped view over a neutral `entity` table.
 fn lag_view() -> ViewSpec {
@@ -881,112 +946,142 @@ async fn lag_rows_match(c: &mut mysql_async::Conn, view: &str) -> Result<()> {
 fn lag_grows_while_the_reader_is_held() {
     init_env();
     scenario("lag_reader_held", |ctx| async move {
-        let db = ctx.new_db("lag_reader_held").await?;
-        lag_seed(&db, 200).await?;
-        let (mut eng, _) = start_with_views(
-            &ctx,
-            &db,
-            &[lag_view()],
-            &[
-                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
-                ("LAZYVIEW_HEARTBEAT_MS", "500"),
-                ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
-                ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_reader*/:45000"),
-            ],
-        )
-        .await?;
-        let addr = eng.wait_health_addr().await?;
-        let key = format!("{}.vs_lag", db.name);
-        lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
-        // The second view's build sleeps 45 s; every change queued for it during that time sits
-        // past the 1-byte build budget, which is what holds the reader. It is that building
-        // view whose gauge must speak: the changes handed to it wait undelivered, while the
-        // ready view keeps applying what it is handed and reads its honest 0 throughout.
-        let hkey = format!("{}.vs_hold", db.name);
-        let mut c = db.conn().await?;
-        add_views(
-            &mut c,
-            &[ViewSpec::new(
-                "vs_hold",
-                Kind::Incremental,
-                "SELECT grp, MAX(val) AS mx FROM entity WHERE /*hold_reader*/ 1=1 GROUP BY grp",
-            )],
-        )
-        .await?;
-        wait_state(
-            &mut c,
-            &mut eng,
-            "vs_hold",
-            "building",
-            Duration::from_secs(60),
-        )
-        .await?;
-        tokio::time::sleep(Duration::from_millis(1500)).await; // into the build's sleep
-        lag_rows(&db, 1001, 300).await?; // the backlog that queues behind the held reader
-                                         // Above zero while the reader is held (ruling 1: not "green while a backlog sits").
-        let t = Instant::now();
-        let mut g1 = 0;
-        // (Samples before the building view's first publish carry no entry yet and do not count.)
-        loop {
-            if let Ok(g) = lag_of(&addr, &hkey).await {
-                g1 = g;
-                if g1 >= 3 {
-                    break;
-                }
-            }
-            ensure!(
-                t.elapsed() < Duration::from_secs(45),
-                "{hkey} never went above zero while the reader was held (last {g1} s): \
-                 the build-hold never engaged or the gauge ignores it"
-            );
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        lag_reader_held(&ctx, None).await?;
+        // The same scenario over a PostgreSQL target (pg-parity inventory row 8, O2/P5): the held
+        // reader, the gauge above zero and growing, and the queued changes landing in full — now
+        // with the fan writing to PostgreSQL. The figure the gauge serves is the age of the
+        // SOURCE position the view has not applied; where the fan writes must not move it. CI
+        // runs this leg for real in the integration-pg job, step `health (postgres target)`.
+        if let Some(server) = pg_target_or_note(&ctx, "lag_reader_held (postgres target)") {
+            let pgdb = pg::new_pg_db(&server, "lag_reader_held_pg").await?;
+            pg::leg_ran(&ctx.test, "lag_reader_held (postgres target)", &server);
+            let r = lag_reader_held(&ctx, Some(&pgdb)).await;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            r?;
         }
-        assert_alive(&addr, "while the reader is held").await?;
-        // And growing: the source keeps writing while the build's queue waits. The number only
-        // moves at publishes (the flush cadence of the hold loop), so the budget is that
-        // cadence plus a margin.
-        let t = Instant::now();
-        let mut grew = false;
-        while !grew {
-            let g = lag_of(&addr, &hkey).await?;
-            ensure!(
-                g >= g1,
-                "{hkey} went backwards ({g1} s to {g} s) while the reader was held"
-            );
-            grew = g >= g1 + 3;
-            ensure!(
-                t.elapsed() < Duration::from_secs(40),
-                "{hkey} did not grow past {g1} s while the reader was held (last {g} s)"
-            );
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        let m = lag_metric(&addr, &hkey).await?;
-        ensure!(m > 0, "/metrics reports {hkey} at {m} s during the hold");
-        ctx.log(format!(
-            "lag_reader_held: the building view at {g1} s and grown past {g1}+3 s while the \
-             reader was held by the build budget; /metrics agrees ({m} s)"
-        ));
-        // The build finishes, the reader resumes, the queue lands and the number reads 0 again.
-        wait_state(
-            &mut c,
-            &mut eng,
-            "vs_hold",
-            "ready",
-            Duration::from_secs(120),
-        )
-        .await?;
-        lag_wait_zero(&addr, &key, Duration::from_secs(120)).await?;
-        lag_wait_zero(
-            &addr,
-            &format!("{}.vs_hold", db.name),
-            Duration::from_secs(120),
-        )
-        .await?;
-        lag_rows_match(&mut c, "vs_lag").await?;
-        c.disconnect().await.ok();
-        eng.stop().await?;
         Ok(())
     });
+}
+
+/// One run of the held-reader scenario. `pgdb` publishes the views' table on a PostgreSQL
+/// target: the only difference of that leg is where the fan writes (same engine, same hold,
+/// same gauge), and the final rows proof compares against the target instead of the source.
+async fn lag_reader_held(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
+    let on_pg = pgdb.is_some();
+    let db = ctx
+        .new_db(if on_pg {
+            "lag_reader_held_pg"
+        } else {
+            "lag_reader_held"
+        })
+        .await?;
+    lag_seed(&db, 200).await?;
+    let spec_lag = on_target(lag_view(), on_pg);
+    let spec_hold = on_target(
+        ViewSpec::new(
+            "vs_hold",
+            Kind::Incremental,
+            "SELECT grp, MAX(val) AS mx FROM entity WHERE /*hold_reader*/ 1=1 GROUP BY grp",
+        ),
+        on_pg,
+    );
+    let env = pgdb
+        .map(|p| target_env(&[("pg", &p.dsn)]))
+        .unwrap_or_default();
+    let mut ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+    ov.extend_from_slice(&[
+        ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
+        ("LAZYVIEW_HEARTBEAT_MS", "500"),
+        ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
+        ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_reader*/:45000"),
+    ]);
+    let (mut eng, _) = start_with_views(ctx, &db, &[spec_lag.clone()], &ov).await?;
+    let addr = eng.wait_health_addr().await?;
+    let key = format!("{}.vs_lag", db.name);
+    lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
+    // The second view's build sleeps 45 s; every change queued for it during that time sits
+    // past the 1-byte build budget, which is what holds the reader. It is that building
+    // view whose gauge must speak: the changes handed to it wait undelivered, while the
+    // ready view keeps applying what it is handed and reads its honest 0 throughout.
+    let hkey = format!("{}.vs_hold", db.name);
+    let mut c = db.conn().await?;
+    add_views(&mut c, &[spec_hold.clone()]).await?;
+    wait_state(
+        &mut c,
+        &mut eng,
+        "vs_hold",
+        "building",
+        Duration::from_secs(60),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // into the build's sleep
+    lag_rows(&db, 1001, 300).await?; // the backlog that queues behind the held reader
+                                     // Above zero while the reader is held (ruling 1: not "green while a backlog sits").
+    let t = Instant::now();
+    let mut g1 = 0;
+    // (Samples before the building view's first publish carry no entry yet and do not count.)
+    loop {
+        if let Ok(g) = lag_of(&addr, &hkey).await {
+            g1 = g;
+            if g1 >= 3 {
+                break;
+            }
+        }
+        ensure!(
+            t.elapsed() < Duration::from_secs(45),
+            "{hkey} never went above zero while the reader was held (last {g1} s): \
+             the build-hold never engaged or the gauge ignores it"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_alive(&addr, "while the reader is held").await?;
+    // And growing: the source keeps writing while the build's queue waits. The number only
+    // moves at publishes (the flush cadence of the hold loop), so the budget is that
+    // cadence plus a margin.
+    let t = Instant::now();
+    let mut grew = false;
+    while !grew {
+        let g = lag_of(&addr, &hkey).await?;
+        ensure!(
+            g >= g1,
+            "{hkey} went backwards ({g1} s to {g} s) while the reader was held"
+        );
+        grew = g >= g1 + 3;
+        ensure!(
+            t.elapsed() < Duration::from_secs(40),
+            "{hkey} did not grow past {g1} s while the reader was held (last {g} s)"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let m = lag_metric(&addr, &hkey).await?;
+    ensure!(m > 0, "/metrics reports {hkey} at {m} s during the hold");
+    ctx.log(format!(
+        "lag_reader_held{}: the building view at {g1} s and grown past {g1}+3 s while the \
+         reader was held by the build budget; /metrics agrees ({m} s)",
+        if on_pg { " on the pg target" } else { "" }
+    ));
+    // The build finishes, the reader resumes, the queue lands and the number reads 0 again.
+    wait_state(
+        &mut c,
+        &mut eng,
+        "vs_hold",
+        "ready",
+        Duration::from_secs(120),
+    )
+    .await?;
+    lag_wait_zero(&addr, &key, Duration::from_secs(120)).await?;
+    lag_wait_zero(
+        &addr,
+        &format!("{}.vs_hold", db.name),
+        Duration::from_secs(120),
+    )
+    .await?;
+    // The queue landed in full — on the source for the MySQL leg, on the target for the
+    // PostgreSQL one.
+    lag_rows_match_target(&db, pgdb, &mut c, "vs_lag", &[spec_lag, spec_hold]).await?;
+    c.disconnect().await.ok();
+    eng.stop().await?;
+    Ok(())
 }
 
 /// Ruling 1's "a stopped engine with writes in the gap, restarted, reports about the gap's
@@ -1002,89 +1097,115 @@ fn lag_grows_while_the_reader_is_held() {
 fn lag_reports_the_gap_after_a_restart() {
     init_env();
     scenario("lag_gap_restart", |ctx| async move {
-        let db = ctx.new_db("lag_gap_restart").await?;
-        lag_seed(&db, 200).await?;
-        let (mut eng, _) = start_with_views(
-            &ctx,
-            &db,
-            &[lag_view()],
-            &[
-                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
-                ("LAZYVIEW_HEARTBEAT_MS", "500"),
-            ],
-        )
-        .await?;
-        let addr1 = eng.wait_health_addr().await?;
-        let key = format!("{}.vs_lag", db.name);
-        lag_wait_zero(&addr1, &key, Duration::from_secs(90)).await?;
-        eng.stop().await?;
-        // The gap: a backlog written while the engine is down, then time for it to age so "about
-        // the gap's length" is a number no single-flush catch-up can fake. Measured on the
-        // source's own clock.
-        let down_t0 = lag_source_now(&db).await?;
-        lag_rows(&db, 201, 600_000).await?;
-        tokio::time::sleep(Duration::from_secs(45)).await;
-        let down_t1 = lag_source_now(&db).await?;
-        let gap = (down_t1 - down_t0) as u64;
-        ensure!(
-            gap >= 45,
-            "the gap only lasted {gap} s (measured on the source clock)"
-        );
-        ctx.log(format!(
-            "lag_gap_restart: {gap} s of writes in the gap with the engine down; restarting \
-             over it (LAZYVIEW_TEST_LAG_HOLD_BYTES=256)"
-        ));
-        let (mut eng, addr2) = start_engine_with_health(
-            &ctx,
-            &db,
-            &[
-                ("LAZYVIEW_HEARTBEAT_MS", "500"),
-                ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "256"),
-            ],
-        )
-        .await?;
-        let mut c = db.conn().await?;
-        wait_ready(&mut c, &mut eng, &["vs_lag"], t_ready()).await?;
-        // Sample the replay: the figure is the age of the gap, not the idle 0. (Samples that
-        // land before the first publish carry no views yet and do not count.)
-        let (mut samples, mut high, mut maxg) = (0u32, 0u32, 0u64);
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(30) {
-            if let Ok(g) = lag_of(&addr2, &key).await {
-                samples += 1;
-                if g >= gap.saturating_sub(10) {
-                    high += 1;
-                }
-                maxg = maxg.max(g);
-                ensure!(
-                    g <= gap + 180,
-                    "{key} reports {g} s behind the source — no gap of {gap} s explains that"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        lag_gap_restart(&ctx, None).await?;
+        // The same scenario over a PostgreSQL target (pg-parity inventory row 8, O2/P5): the gap
+        // sits between the reader's position and the VIEW, and the view's rows live on PostgreSQL
+        // — the restarted engine must still read the gap's length, not the idle 0, and replay it
+        // into the target in full. CI runs this leg for real in the integration-pg job, step
+        // `health (postgres target)`.
+        if let Some(server) = pg_target_or_note(&ctx, "lag_gap_restart (postgres target)") {
+            let pgdb = pg::new_pg_db(&server, "lag_gap_restart_pg").await?;
+            pg::leg_ran(&ctx.test, "lag_gap_restart (postgres target)", &server);
+            let r = lag_gap_restart(&ctx, Some(&pgdb)).await;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            r?;
         }
-        ctx.log(format!(
-            "lag_gap_restart: {samples} samples while the backlog sat, {high} at >= \
-             {} s (gap {gap} s, max {maxg} s)",
-            gap.saturating_sub(10)
-        ));
-        ensure!(
-            samples >= 40,
-            "only {samples} /stats samples fell inside the backlog window"
-        );
-        ensure!(
-            high >= 8,
-            "the restarted engine reported the backlog as caught up: only {high} of {samples} \
-             samples showed the gap ({gap} s) instead of the idle 0"
-        );
-        // ... and 0 once it has caught up (ruling 1's full sentence).
-        lag_wait_zero(&addr2, &key, Duration::from_secs(240)).await?;
-        // The replay lost nothing: every row of the gap is summed.
-        lag_rows_match(&mut c, "vs_lag").await?;
-        c.disconnect().await.ok();
-        eng.stop().await?;
         Ok(())
     });
+}
+
+/// One run of the gap-after-restart scenario; see [`lag_reader_held`] for what the `pgdb` leg
+/// changes (where the fan writes; the rows proof then compares against the target).
+async fn lag_gap_restart(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
+    let on_pg = pgdb.is_some();
+    let db = ctx
+        .new_db(if on_pg {
+            "lag_gap_restart_pg"
+        } else {
+            "lag_gap_restart"
+        })
+        .await?;
+    lag_seed(&db, 200).await?;
+    let spec_lag = on_target(lag_view(), on_pg);
+    let env = pgdb
+        .map(|p| target_env(&[("pg", &p.dsn)]))
+        .unwrap_or_default();
+    let mut ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+    ov.extend_from_slice(&[
+        ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
+        ("LAZYVIEW_HEARTBEAT_MS", "500"),
+    ]);
+    let (mut eng, _) = start_with_views(ctx, &db, &[spec_lag.clone()], &ov).await?;
+    let addr1 = eng.wait_health_addr().await?;
+    let key = format!("{}.vs_lag", db.name);
+    lag_wait_zero(&addr1, &key, Duration::from_secs(90)).await?;
+    eng.stop().await?;
+    // The gap: a backlog written while the engine is down, then time for it to age so "about
+    // the gap's length" is a number no single-flush catch-up can fake. Measured on the
+    // source's own clock.
+    let down_t0 = lag_source_now(&db).await?;
+    lag_rows(&db, 201, 600_000).await?;
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    let down_t1 = lag_source_now(&db).await?;
+    let gap = (down_t1 - down_t0) as u64;
+    ensure!(
+        gap >= 45,
+        "the gap only lasted {gap} s (measured on the source clock)"
+    );
+    ctx.log(format!(
+        "lag_gap_restart{}: {gap} s of writes in the gap with the engine down; restarting \
+         over it (LAZYVIEW_TEST_LAG_HOLD_BYTES=256)",
+        if on_pg { " on the pg target" } else { "" }
+    ));
+    let mut ov2: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+    ov2.extend_from_slice(&[
+        ("LAZYVIEW_HEARTBEAT_MS", "500"),
+        ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "256"),
+    ]);
+    let (mut eng, addr2) = start_engine_with_health(ctx, &db, &ov2).await?;
+    let mut c = db.conn().await?;
+    wait_ready(&mut c, &mut eng, &["vs_lag"], t_ready()).await?;
+    // Sample the replay: the figure is the age of the gap, not the idle 0. (Samples that
+    // land before the first publish carry no views yet and do not count.)
+    let (mut samples, mut high, mut maxg) = (0u32, 0u32, 0u64);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(30) {
+        if let Ok(g) = lag_of(&addr2, &key).await {
+            samples += 1;
+            if g >= gap.saturating_sub(10) {
+                high += 1;
+            }
+            maxg = maxg.max(g);
+            ensure!(
+                g <= gap + 180,
+                "{key} reports {g} s behind the source — no gap of {gap} s explains that"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    ctx.log(format!(
+        "lag_gap_restart{}: {samples} samples while the backlog sat, {high} at >= \
+         {} s (gap {gap} s, max {maxg} s)",
+        if on_pg { " on the pg target" } else { "" },
+        gap.saturating_sub(10)
+    ));
+    ensure!(
+        samples >= 40,
+        "only {samples} /stats samples fell inside the backlog window"
+    );
+    ensure!(
+        high >= 8,
+        "the restarted engine reported the backlog as caught up: only {high} of {samples} \
+         samples showed the gap ({gap} s) instead of the idle 0"
+    );
+    // ... and 0 once it has caught up (ruling 1's full sentence).
+    lag_wait_zero(&addr2, &key, Duration::from_secs(240)).await?;
+    // The replay lost nothing: every row of the gap is summed — in the source's table for the
+    // MySQL leg, in the target's for the PostgreSQL one.
+    lag_rows_match_target(&db, pgdb, &mut c, "vs_lag", &[spec_lag]).await?;
+    c.disconnect().await.ok();
+    eng.stop().await?;
+    Ok(())
 }
 
 // ── The shipped alert rules for the stall states (review O-02) ────────────────────────────────
@@ -1383,120 +1504,148 @@ fn alert_rule_file_matches_its_overrides() {
 fn alert_rules_behind_source_and_paused_reader() {
     init_env();
     scenario("alert_behind_source", |ctx| async move {
-        let db = ctx.new_db("alert_behind").await?;
-        lag_seed(&db, 200).await?;
-        let behind = behind_source_threshold()?;
-        let (mut eng, _) = start_with_views(
-            &ctx,
-            &db,
-            &[lag_view()],
-            &[
-                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
-                ("LAZYVIEW_HEARTBEAT_MS", "500"),
-                ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
-                // Longer than the threshold plus the test's margin: the hold must outlast the
-                // crossing, or the rule would never see it.
-                ("LAZYVIEW_TEST_BUILD_DELAY", "/*alert_hold*/:420000"),
-            ],
-        )
-        .await?;
-        let addr = eng.wait_health_addr().await?;
-        let key = format!("{}.vs_lag", db.name);
-        lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
-        let before = eng.snapshot();
-        let ready_before = {
-            let (_, body) = http_get(&addr, "/metrics").await?;
-            metric(&body, "lazyview_views_ready").context("no lazyview_views_ready")?
-        };
-        let hkey = format!("{}.vs_hold", db.name);
-        let mut c = db.conn().await?;
-        add_views(
-            &mut c,
-            &[ViewSpec::new(
-                "vs_hold",
-                Kind::Incremental,
-                "SELECT grp, MAX(val) AS mx FROM entity WHERE /*alert_hold*/ 1=1 GROUP BY grp",
-            )],
-        )
-        .await?;
-        wait_state(
-            &mut c,
-            &mut eng,
-            "vs_hold",
-            "building",
-            Duration::from_secs(60),
-        )
-        .await?;
-        tokio::time::sleep(Duration::from_millis(1500)).await; // into the build's sleep
-        lag_rows(&db, 1001, 300).await?; // what queues behind the held reader
-        let base = counter_of(&addr, "lazyview_binlog_backpressure_total").await?;
-        // Both rule expressions evaluated on the same scrapes, until they are true.
-        let t = Instant::now();
-        let (lag, holds) = loop {
-            let (status, body) = http_get(&addr, "/metrics").await?;
-            ensure!(status == 200, "/metrics answered {status}");
-            let lag = per_view_max(&body, "lazyview_view_source_lag_seconds");
-            let holds = metric(&body, "lazyview_binlog_backpressure_total").unwrap_or(0.0);
-            if lag > behind as f64 && holds > base {
-                // The rule's guard: the stream is up, so this state is nobody else's alert.
-                ensure!(
-                    metric(&body, "lazyview_streaming") == Some(1.0),
-                    "the reader is held but the scrape says the stream is down: the guard of \
-                     LazyviewViewBehindSource would swallow this state"
-                );
-                break (lag, holds);
-            }
-            ensure!(
-                t.elapsed() < Duration::from_secs(behind + 240),
-                "neither rule ever became true behind the held reader: lag {lag} s (needs > \
-                 {behind} s), holds {holds} (was {base}), after {:?}",
-                t.elapsed()
-            );
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-        };
-        // The probes and the old rules still say the instance is healthy, and no view was rebuilt
-        // to get here (owner rule).
-        assert_alive(&addr, "while the reader is held").await?;
-        let (status, _) = http_get(&addr, K8S_READY).await?;
-        ensure!(status == 200, "/readyz while the reader is held: {status}");
-        let d = eng.snapshot().since(&before);
-        ensure!(
-            d.binlog_backpressure >= 1,
-            "the hold was never counted in binlog_backpressure: {d:?}"
-        );
-        let (_, body) = http_get(&addr, "/metrics").await?;
-        ensure!(
-            metric(&body, "lazyview_views_ready").unwrap_or(0.0) >= ready_before,
-            "the ready view lost its live version while the reader was held"
-        );
-        // The WARN line the rule's description points an operator at is really written.
-        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
-        ensure!(
-            log.contains("binlog reading paused until a build is applied"),
-            "the hold was never reported in the log: {}",
-            eng.log_path.display()
-        );
-        ctx.log(format!(
-            "alert_behind_source: {lag:.0} s behind a running stream and {holds:.0} reader holds \
-             in {:?} (threshold {behind} s)",
-            t.elapsed()
-        ));
-        // The resolve side: the build lands, the queue is applied in full, both rules go quiet.
-        wait_state(
-            &mut c,
-            &mut eng,
-            "vs_hold",
-            "ready",
-            Duration::from_secs(240),
-        )
-        .await?;
-        lag_wait_zero(&addr, &key, Duration::from_secs(240)).await?;
-        lag_wait_zero(&addr, &hkey, Duration::from_secs(240)).await?;
-        lag_rows_match(&mut c, "vs_lag").await?;
-        c.disconnect().await.ok();
-        eng.stop().await?;
+        alert_behind_source(&ctx, None).await?;
+        // The same scenario over a PostgreSQL target (pg-parity inventory row 8, O2/P5): the
+        // shipped `LazyviewViewBehindSource` rule reads the per-view lag series, and that series
+        // must cross the shipped threshold — with its guard intact and no view rebuilt — also
+        // when the view's table lives on PostgreSQL. An alert that fires only while the fan is
+        // MySQL is a blind spot of the same family the gauge would be. CI runs this leg for real
+        // in the integration-pg job, step `health (postgres target)`.
+        if let Some(server) = pg_target_or_note(&ctx, "alert_behind_source (postgres target)") {
+            let pgdb = pg::new_pg_db(&server, "alert_behind_pg").await?;
+            pg::leg_ran(&ctx.test, "alert_behind_source (postgres target)", &server);
+            let r = alert_behind_source(&ctx, Some(&pgdb)).await;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            r?;
+        }
         Ok(())
     });
+}
+
+/// One run of the behind-source/paused-reader alert scenario; see [`lag_reader_held`] for what
+/// the `pgdb` leg changes (where the fan writes; the rows proof then compares against the target).
+async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
+    let on_pg = pgdb.is_some();
+    let db = ctx
+        .new_db(if on_pg {
+            "alert_behind_pg"
+        } else {
+            "alert_behind"
+        })
+        .await?;
+    lag_seed(&db, 200).await?;
+    let behind = behind_source_threshold()?;
+    let spec_lag = on_target(lag_view(), on_pg);
+    let spec_hold = on_target(
+        ViewSpec::new(
+            "vs_hold",
+            Kind::Incremental,
+            "SELECT grp, MAX(val) AS mx FROM entity WHERE /*alert_hold*/ 1=1 GROUP BY grp",
+        ),
+        on_pg,
+    );
+    let env = pgdb
+        .map(|p| target_env(&[("pg", &p.dsn)]))
+        .unwrap_or_default();
+    let mut ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+    ov.extend_from_slice(&[
+        ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
+        ("LAZYVIEW_HEARTBEAT_MS", "500"),
+        ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
+        // Longer than the threshold plus the test's margin: the hold must outlast the
+        // crossing, or the rule would never see it.
+        ("LAZYVIEW_TEST_BUILD_DELAY", "/*alert_hold*/:420000"),
+    ]);
+    let (mut eng, _) = start_with_views(ctx, &db, &[spec_lag.clone()], &ov).await?;
+    let addr = eng.wait_health_addr().await?;
+    let key = format!("{}.vs_lag", db.name);
+    lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
+    let before = eng.snapshot();
+    let ready_before = {
+        let (_, body) = http_get(&addr, "/metrics").await?;
+        metric(&body, "lazyview_views_ready").context("no lazyview_views_ready")?
+    };
+    let hkey = format!("{}.vs_hold", db.name);
+    let mut c = db.conn().await?;
+    add_views(&mut c, &[spec_hold.clone()]).await?;
+    wait_state(
+        &mut c,
+        &mut eng,
+        "vs_hold",
+        "building",
+        Duration::from_secs(60),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // into the build's sleep
+    lag_rows(&db, 1001, 300).await?; // what queues behind the held reader
+    let base = counter_of(&addr, "lazyview_binlog_backpressure_total").await?;
+    // Both rule expressions evaluated on the same scrapes, until they are true.
+    let t = Instant::now();
+    let (lag, holds) = loop {
+        let (status, body) = http_get(&addr, "/metrics").await?;
+        ensure!(status == 200, "/metrics answered {status}");
+        let lag = per_view_max(&body, "lazyview_view_source_lag_seconds");
+        let holds = metric(&body, "lazyview_binlog_backpressure_total").unwrap_or(0.0);
+        if lag > behind as f64 && holds > base {
+            // The rule's guard: the stream is up, so this state is nobody else's alert.
+            ensure!(
+                metric(&body, "lazyview_streaming") == Some(1.0),
+                "the reader is held but the scrape says the stream is down: the guard of \
+                 LazyviewViewBehindSource would swallow this state"
+            );
+            break (lag, holds);
+        }
+        ensure!(
+            t.elapsed() < Duration::from_secs(behind + 240),
+            "neither rule ever became true behind the held reader: lag {lag} s (needs > \
+             {behind} s), holds {holds} (was {base}), after {:?}",
+            t.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    };
+    // The probes and the old rules still say the instance is healthy, and no view was rebuilt
+    // to get here (owner rule).
+    assert_alive(&addr, "while the reader is held").await?;
+    let (status, _) = http_get(&addr, K8S_READY).await?;
+    ensure!(status == 200, "/readyz while the reader is held: {status}");
+    let d = eng.snapshot().since(&before);
+    ensure!(
+        d.binlog_backpressure >= 1,
+        "the hold was never counted in binlog_backpressure: {d:?}"
+    );
+    let (_, body) = http_get(&addr, "/metrics").await?;
+    ensure!(
+        metric(&body, "lazyview_views_ready").unwrap_or(0.0) >= ready_before,
+        "the ready view lost its live version while the reader was held"
+    );
+    // The WARN line the rule's description points an operator at is really written.
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    ensure!(
+        log.contains("binlog reading paused until a build is applied"),
+        "the hold was never reported in the log: {}",
+        eng.log_path.display()
+    );
+    ctx.log(format!(
+        "alert_behind_source{}: {lag:.0} s behind a running stream and {holds:.0} reader holds \
+         in {:?} (threshold {behind} s)",
+        if on_pg { " on the pg target" } else { "" },
+        t.elapsed()
+    ));
+    // The resolve side: the build lands, the queue is applied in full, both rules go quiet.
+    wait_state(
+        &mut c,
+        &mut eng,
+        "vs_hold",
+        "ready",
+        Duration::from_secs(240),
+    )
+    .await?;
+    lag_wait_zero(&addr, &key, Duration::from_secs(240)).await?;
+    lag_wait_zero(&addr, &hkey, Duration::from_secs(240)).await?;
+    lag_rows_match_target(&db, pgdb, &mut c, "vs_lag", &[spec_lag, spec_hold]).await?;
+    c.disconnect().await.ok();
+    eng.stop().await?;
+    Ok(())
 }
 
 /// `LazyviewTargetBehind` and `LazyviewViewMetricAbsent`, on a real server. The first: the target
