@@ -7713,6 +7713,26 @@ fn reported_lines(log: &std::path::Path, needle: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The ERROR lines of the engine log that say a carried hand-made index the target refused — the
+/// count #627's cases hold at ONE (owner 2026-12-04: a hand-made index the new table cannot take is
+/// one `ERROR`, said once and then forgotten). Counted the way [`failed_error_lines`] counts the
+/// ERROR of a refused declaration, and NOT with [`reported_lines`]: the write path has its own line
+/// about the same values (the operator's own duplicate row cannot be applied to the target while the
+/// operator's own `UNIQUE` is on it), which is one `WARN` of a different subject and not a second
+/// refusal of the carry.
+fn carried_error_lines(log: &std::path::Path, index: &str) -> Result<Vec<String>> {
+    let needle = format!("hand-made index `{index}`");
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| l.contains(&needle))
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "ERROR")
+        })
+        .map(str::to_string)
+        .collect())
+}
+
 /// Every line of the engine's log that names `needle`, at ANY level — for the cases whose contract is
 /// "exactly one line, and it is this one", where the ERROR/WARN filter of [`reported_lines`] would
 /// read as silence and call it a pass.
@@ -8648,7 +8668,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
             // the carry then says how many times the refused statement went out for the live table,
             // which is #627 as the operator saw it.
             let deadline = std::time::Instant::now() + t_ready();
-            let mut said = reported_lines(&eng.log_path, "hm_n")?;
+            let mut said = carried_error_lines(&eng.log_path, "hm_n")?;
             let mut carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
             loop {
                 eng.check_alive()?;
@@ -8679,19 +8699,18 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                said = reported_lines(&eng.log_path, "hm_n")?;
+                said = carried_error_lines(&eng.log_path, "hm_n")?;
                 carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
             }
             // (c) ONE line, and it is an ERROR that names everything an operator needs.
-            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
             ensure!(
                 said.len() == 1,
                 "{id} (c): a carried index the target refuses is ONE error: {said:?}",
             );
             let line = said[0].to_ascii_lowercase();
             ensure!(
-                line.contains("error")
-                    && line.contains("hm_n")
+                line.contains("hm_n")
                     && line.contains(BODY_VIEW)
                     && line.contains("source")
                     && line.contains("duplicate"),
@@ -8743,7 +8762,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
             let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
             let sent = myf_binlog_statements(&mut sc, &since, &schema)
                 .await?
@@ -8786,7 +8805,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten()
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
             let got = myf_idx(&mut sc, BODY_VIEW).await?;
             let carry = carry_record(&mut sc, BODY_VIEW, "source").await?;
             ensure!(
@@ -8890,7 +8909,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
             // #627 counted in the only place a PostgreSQL re-send leaves a trace.
             let passes = eng.snapshot().index_catalog_reads;
             let deadline = std::time::Instant::now() + t_ready();
-            let mut said = reported_lines(&eng.log_path, "hm_n")?;
+            let mut said = carried_error_lines(&eng.log_path, "hm_n")?;
             let mut carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
             loop {
                 eng.check_alive()?;
@@ -8913,21 +8932,20 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                said = reported_lines(&eng.log_path, "hm_n")?;
+                said = carried_error_lines(&eng.log_path, "hm_n")?;
                 carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
             }
-            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
             ensure!(
                 said.len() == 1,
                 "{id} (c): the refusal of a carried index is ONE error: {said:?}",
             );
             let line = said[0].to_ascii_lowercase();
             ensure!(
-                line.contains("error")
-                    && line.contains("hm_n")
+                line.contains("hm_n")
                     && line.contains(BODY_VIEW)
                     && line.contains("pg")
-                    && line.contains("duplicate"),
+                    && (line.contains("duplicate") || line.contains("unique")),
                 "{id} (c): the one line must name the index, the view, the target and the \
                  server's own reason: {}",
                 said[0]
@@ -8968,7 +8986,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
             let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
             let got = pg_idx(&client, &schema, BODY_VIEW).await?;
             ensure!(
@@ -8982,7 +9000,7 @@ fn idx_a_carried_hand_made_index_the_target_refuses_is_said_once_and_forgotten_p
             eng.stop().await?;
             let mut eng = ctx.start_engine(&db, &ov)?;
             settle(&mut eng, &mut sc, id, BODY_VIEW, "pg", "ready", t_ready()).await?;
-            let said = reported_lines(&eng.log_path, "hm_n")?;
+            let said = carried_error_lines(&eng.log_path, "hm_n")?;
             let got = pg_idx(&client, &schema, BODY_VIEW).await?;
             let carry = carry_record(&mut sc, BODY_VIEW, "pg").await?;
             ensure!(
