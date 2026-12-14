@@ -3740,8 +3740,8 @@ jobs:
           done
           # The libtest summary beside the by-name greps: six passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 6 passed; 0 failed' "$log" \
-            || { echo "::error::the six budget cases did not all pass (no 'test result: ok. 6 passed; 0 failed' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 6 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the six budget cases did not all pass (no 'test result: ok. 6 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server. Zero means the target was never there; fewer than the six names above means the
           # case measured its budgets against its MySQL leg alone — the vacuous green the P4 finding
