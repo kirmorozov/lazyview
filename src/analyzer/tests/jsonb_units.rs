@@ -12,7 +12,7 @@
 //! unquoted `text`, and that a `jsonb_*` result compares by value like the column — is proven live
 //! in [`crate::pgsrc::jsonb_units`].
 
-use super::super::plan_for;
+use super::super::{analyze_for, plan_for};
 use super::*;
 use crate::analyze::{plan_block as block_plan, plan_block_for};
 use crate::dialect::{scoping, Family, Scoping};
@@ -290,4 +290,169 @@ fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinne
         !matches!(planned(distinct, Family::Postgres).mode, Mode::Full(_)),
         "{distinct}: and on the family whose filter compares a jsonb key by value it is a plan"
     );
+}
+
+/// The two refusals read the family of **the block they are planned in**, not of the flat view:
+/// [`crate::analyzer::lower::plan_block`] passes `b.family` and [`crate::analyzer::union::branches`]
+/// passes `bld.family` into `plan_block_for`, so a jsonb unit key inside a CTE or a derived table
+/// must follow its block's family exactly as the flat shapes above follow the view's — the bar the
+/// S4d flag tests set in [`super::group_scope`] (derived tables and renamed aliases), applied to
+/// this PR's flag. A block that lost its family answers here what the flat case would answer for
+/// the wrong family: the MySQL family refuses with the flat case's own words (the two tests above
+/// pin those literal), and the PostgreSQL family plans.
+#[test]
+fn a_jsonb_unit_key_in_a_cte_or_derived_block_carries_its_family() {
+    // The CTE is inlined as a copy and merges into one join block with the outer SELECT; the
+    // derived table is aliased (`d`, `e`) and its columns renamed (`g`, `k`), so the jsonb key
+    // reaches the unit rules through the block's own names — `d.doc`, the alias `e.k` — and not
+    // through a bare base-table column. Both shapes keep the block's GROUP BY (with its aggregate)
+    // as its own: the merged block is what `lower::plan_block` plans for the block's family.
+    let composite_tail = "in a composite group key: MySQL compares JSON by representation in \
+                          multi-row IN lists";
+    for sql in [
+        "WITH d AS (SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k) \
+         SELECT d.grp, d.k, d.n FROM d",
+        "SELECT d.grp, d.k, d.n \
+         FROM (SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k) d",
+    ] {
+        let r = reason(sql, Family::Mysql);
+        assert!(
+            r.starts_with("group key `") && r.contains("is a JSON value computed by a function"),
+            "{sql}: {r}"
+        );
+        assert!(
+            !matches!(planned(sql, Family::Postgres).mode, Mode::Full(_)),
+            "{sql}: the block carries the family its plan was asked of"
+        );
+    }
+    for sql in [
+        "WITH d AS (SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc) \
+         SELECT d.grp, d.doc, d.n FROM d",
+        "SELECT d.grp, d.doc, d.n \
+         FROM (SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc) d",
+        "SELECT e.g, e.k, e.n \
+         FROM (SELECT grp AS g, doc AS k, COUNT(*) AS n FROM docs GROUP BY grp, doc) e",
+    ] {
+        let r = reason(sql, Family::Mysql);
+        assert!(
+            r.starts_with("JSON value `") && r.ends_with(composite_tail),
+            "{sql}: {r}"
+        );
+        assert!(
+            !matches!(planned(sql, Family::Postgres).mode, Mode::Full(_)),
+            "{sql}: the block carries the family its plan was asked of"
+        );
+    }
+    // The shapes outside the two refusals, inside a block: a single jsonb key was already a plain
+    // unit for both families and a `->>` text key beside a grouped one is one too, so here the
+    // families must not differ at all — byte for byte, as the flat file's own legs demand.
+    for sql in [
+        "WITH d AS (SELECT doc, COUNT(*) AS n FROM docs GROUP BY doc) SELECT d.doc, d.n FROM d",
+        "SELECT d.grp, d.a, d.n \
+         FROM (SELECT grp, doc ->> '$.a' AS a, COUNT(*) AS n FROM docs GROUP BY grp, a) d",
+    ] {
+        assert_eq!(
+            shape(sql, Family::Mysql),
+            shape(sql, Family::Postgres),
+            "{sql}: a shape outside the two refusals must not shift inside a block either"
+        );
+        assert!(!shape(sql, Family::Mysql).starts_with("FULL:"), "{sql}");
+    }
+}
+
+/// The set-op half of the same threading: [`crate::analyzer::union::branches`] probes the
+/// full-refresh SELECT for the builder's family (`bld.family`) and plans each branch alone
+/// through `lower::plan_block` (`b.family`). The engine maintains a UNION ALL view only through
+/// [`Options`]' `branch_plans`, and [`plan_for`] does not enable it — there a UNION ALL is a
+/// `Full` "needs branch plans" plan on **both** families — so this leg drives [`analyze_for`]
+/// with it (as [`super::internal_views`] does). The MySQL family must refuse a branch that the
+/// flat case refuses, in the flat case's own words plus the branch's position; the PostgreSQL
+/// family must split and plan every branch alone. A branch or probe that lost its family answers
+/// the other family's plan here: MySQL would split what it must refuse, PostgreSQL would refuse
+/// what its unit filter can compare by value.
+#[test]
+fn a_jsonb_unit_key_in_a_union_all_branch_carries_its_family() {
+    let opts = Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let go = |sql: &str, family: Family| -> Outcome {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        analyze_for(&d, "db", &catalog(), &opts, family).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    };
+    let branch = "SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc";
+    let sql = format!("{branch} UNION ALL {branch}");
+    let Outcome::Plan(p) = go(&sql, Family::Mysql) else {
+        panic!("{sql}: the MySQL family refuses a branch, so the view is not split into plans");
+    };
+    let Mode::Full(r) = &p.mode else {
+        panic!(
+            "{sql}: the MySQL family must refuse the branch's composite jsonb unit, got {:?}",
+            p.mode
+        );
+    };
+    assert!(
+        r.starts_with("JSON value `")
+            && r.contains(
+                "in a composite group key: MySQL compares JSON by representation in multi-row \
+                 IN lists"
+            )
+            && r.ends_with("in UNION ALL branch 1"),
+        "{sql}: {r}"
+    );
+    let Outcome::Branches(b) = go(&sql, Family::Postgres) else {
+        panic!(
+            "{sql}: the PostgreSQL family plans each branch alone — its unit filter compares \
+                a jsonb key by value (`crate::pgsrc::jsonb_units`)"
+        );
+    };
+    assert_eq!(
+        b.plans.len(),
+        2,
+        "{sql}: each UNION ALL branch is planned alone"
+    );
+    for (i, p) in b.plans.iter().enumerate() {
+        assert!(
+            !matches!(p.mode, Mode::Full(_)),
+            "{sql}: branch {}: {:#?}",
+            i + 1,
+            p.mode
+        );
+    }
+    assert!(b.probe_sql.contains("UNION ALL"), "{sql}: {}", b.probe_sql);
+    // The function-computed refusal inside a branch, the other half of the pair: the same
+    // refusal the flat case earns, in the same words, with the branch's position.
+    let fbranch = "SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k";
+    let fsql = format!("{fbranch} UNION ALL {fbranch}");
+    let Outcome::Plan(p) = go(&fsql, Family::Mysql) else {
+        panic!("{fsql}: the MySQL family refuses a branch, so the view is not split into plans");
+    };
+    let Mode::Full(r) = &p.mode else {
+        panic!(
+            "{fsql}: the MySQL family must refuse the branch's computed jsonb unit, got {:?}",
+            p.mode
+        );
+    };
+    assert!(
+        r.starts_with("group key `")
+            && r.contains("is a JSON value computed by a function")
+            && r.ends_with("in UNION ALL branch 1"),
+        "{fsql}: {r}"
+    );
+    let Outcome::Branches(b) = go(&fsql, Family::Postgres) else {
+        panic!("{fsql}: the PostgreSQL family plans each branch alone");
+    };
+    assert_eq!(
+        b.plans.len(),
+        2,
+        "{fsql}: each UNION ALL branch is planned alone"
+    );
+    for (i, p) in b.plans.iter().enumerate() {
+        assert!(
+            !matches!(p.mode, Mode::Full(_)),
+            "{fsql}: branch {}: {:#?}",
+            i + 1,
+            p.mode
+        );
+    }
 }
