@@ -7,7 +7,6 @@
 //! ack that moves `confirmed_flush_lsn`) is [`crate::pgsrc::relation`]'s own tests and the live legs
 //! of `tests/pgsrc_transport.rs` and `tests/pgsrc_items.rs`.
 
-use anyhow::Context;
 use bytes::Bytes;
 
 use super::{gap_bytes, is_already_there, rel_id_of, Open, PgItem, PgOp};
@@ -415,9 +414,11 @@ fn an_existing_slot_is_reuse_however_many_sentences_wrap_the_answer() {
     impl std::error::Error for Server {}
 
     // `Slot::create`'s shape exactly: our sentence, the driver's, the server's.
-    let e = anyhow::Error::new(Server("ERROR: replication slot \"lv_src_1\" already exists"))
-        .context("db error")
-        .context("creating the replication slot `lv_src_1`");
+    let e = anyhow::Error::new(Server(
+        "ERROR: replication slot \"lv_src_1\" already exists",
+    ))
+    .context("db error")
+    .context("creating the replication slot `lv_src_1`");
     assert!(
         !e.to_string().contains("already exists"),
         "the trap this test exists for: the top line is our sentence, and it is all `to_string()` prints"
@@ -432,5 +433,8 @@ fn an_existing_slot_is_reuse_however_many_sentences_wrap_the_answer() {
     let e = anyhow::Error::new(Server("ERROR: replication slot \"lv_src_1\" is invalid"))
         .context("db error")
         .context("creating the replication slot `lv_src_1`");
-    assert!(!is_already_there(&e), "an invalid slot is not a reusable one: {e:#}");
+    assert!(
+        !is_already_there(&e),
+        "an invalid slot is not a reusable one: {e:#}"
+    );
 }
