@@ -1985,7 +1985,8 @@ async fn insert_rows_each_on<C: GenericClient>(
     let row_bytes = |r: &Vec<Value>| text + r.iter().map(crate::mv::value_bytes).sum::<usize>();
     let key = upsert.then(|| layout.row_key_for(Kind::Postgres)).flatten();
     for chunk in crate::mv::batches(rows, per, w.batch_bytes, row_bytes) {
-        let Err(e) = insert_batch_on(c, schema, table, layout, chunk, key, metrics).await else {
+        let Err(e) = insert_batch_on(c, schema, table, layout, chunk, key, upsert, metrics).await
+        else {
             continue;
         };
         let Some(park) = park.as_deref_mut() else {
@@ -2002,6 +2003,7 @@ async fn insert_rows_each_on<C: GenericClient>(
                 layout,
                 std::slice::from_ref(r),
                 key,
+                upsert,
                 metrics,
             )
             .await
@@ -2021,7 +2023,9 @@ async fn insert_rows_each_on<C: GenericClient>(
 }
 
 /// One multi-row INSERT (upsert with `key`) of [`insert_rows_each_on`]: its statement and its
-/// parameters, sent as one autocommit.
+/// parameters, sent as one autocommit. `upsert` is what the counters call it, as it was before #661
+/// refactored this out of `insert_rows_on`: the rows of an upsert-shaped write are counted as
+/// upserted whether or not this target had a row key to upsert them by.
 async fn insert_batch_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -2029,14 +2033,17 @@ async fn insert_batch_on<C: GenericClient>(
     layout: &Layout,
     chunk: &[Vec<Value>],
     key: Option<&[usize]>,
+    upsert: bool,
     metrics: &Metrics,
 ) -> Result<()> {
     let sql = insert_sql(schema, table, layout, chunk.len(), key);
     let mut bound: Vec<Option<String>> = Vec::with_capacity(chunk.len() * layout.cols.len());
-    for r in chunk {
+    // `vals`, not `row`: these are the statement's bound parameters (one `Vec<Value>` per row of the
+    // batch, in column order), values lazyview made — nothing here reads a row the target returned.
+    for vals in chunk {
         for (i, col) in layout.cols.iter().enumerate() {
             bound.push(
-                r.get(i)
+                vals.get(i)
                     .and_then(|v| param_text(v, col).map(Cow::into_owned)),
             );
         }
@@ -2044,7 +2051,7 @@ async fn insert_batch_on<C: GenericClient>(
     exec(c, &sql, bound).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
-    if key.is_some() {
+    if upsert {
         Metrics::add(&metrics.mv_rows_upserted, chunk.len() as u64);
     }
     Ok(())

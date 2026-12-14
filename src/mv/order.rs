@@ -52,6 +52,14 @@
 //! Both halves stay, because what the comparison does order costs the target nothing and keeps a
 //! refusal off the common path altogether.
 //!
+//! The two comparisons of a chunk are not the same thing, so they are not the same function:
+//! [`collate`] is the order the target's index keeps a column's values in (#331), a sort a value may
+//! be folded for as much as one likes, while this `fold` is the equality a declared UNIQUE is judged
+//! against, where folding an equality the target does not make would order a chunk against a
+//! hand-over that does not exist and report, and retire, a cycle that is not one. `collate` folds a
+//! Latin-1 accent for every collation it weighs at all; this one folds it only when the collation's
+//! own name says that accents do not matter.
+//!
 //! Cost (owner rule: nothing per event; guard R3): per chunk of a table with a declared UNIQUE, one
 //! hash entry per changed row and declared index, and one topological pass over the chunk's writes
 //! and its ordering edges — one per value that changes holder, two per unit that both gains and

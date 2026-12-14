@@ -313,18 +313,25 @@ impl Layout {
 /// error: a folding the server does not make can order a chunk against an equality that does not
 /// exist and report a swap that is not one.
 pub fn is_accent_insensitive(collation: Option<&str>) -> bool {
-    let Some(name) = collation else {
+    // A collation's name is a catalog VALUE naming the comparison rule the server implements, which
+    // is why reading it is what this crate already does for the other collation fact it needs:
+    // `collate::rule` (merged, #331) reads `_0900_`, `_520_`, `_bin` and `_cs` out of the same
+    // string to order a chunk's rows as the index keeps them. S3b keeps behavior from the text of an
+    // OBJECT's name — a table, a column, an alias, which are the user's words; a collation name is
+    // the server's, and the two names below are additionally confirmed by the servers themselves in
+    // `tests/indexes.rs`, on every flavor a run uses.
+    let Some(c) = collation else {
         return false;
     };
     // `_ai_` in a MySQL/MariaDB name: `utf8mb4_0900_ai_ci`, `utf8mb4_0900_ai_as_cs`,
     // `uca1400_ai_ci`, `uca1400_ai_as_cs`. `_ai` at the end is not a name either family gives, and
     // a name that ends in it is not one this claims to know.
-    if name.contains("_ai_") {
+    if c.contains("_ai_") {
         return true;
     }
     // Verified by the servers themselves in `tests/indexes.rs`: both are the UCA-based default of
     // an older MySQL/MariaDB, and both deem an accented letter and its plain letter one value.
-    name == "utf8mb4_unicode_ci" || name == "utf8mb4_general_ci"
+    c == "utf8mb4_unicode_ci" || c == "utf8mb4_general_ci"
 }
 
 /// The letter `c` is written as when the marks over and under it are not written at all — `é` → `e`,
