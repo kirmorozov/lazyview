@@ -3603,6 +3603,75 @@ mod live {
         }
     }
 
+    /// What the #416 bound DOES, on the family whose server bounds a row-lock wait at nothing
+    /// (PostgreSQL has no `innodb_lock_wait_timeout`): a write of the session that carries
+    /// `row_lock_wait` meets a row a foreign transaction holds and the SERVER refuses it at the
+    /// bound — SQLSTATE 55P03 — and [`crate::target::is_lock_wait_timeout`] calls that contention,
+    /// which is exactly what keeps the write out of `Lag::failures`
+    /// (`engine::lag::met_row_lock_bound`) instead of marching a busy target to a down
+    /// report, its state row's `error` and its exclusion from the refresh's targets.
+    ///
+    /// The assertion is the ANSWER itself: with the session's second `SET lock_timeout` gone, the
+    /// statement would not return at all and this test would not finish (which is the frozen flush
+    /// of #416, quoted in `reg_one_lag_retry_per_target_at_a_time`). The bound is 1 s, so the 30 s
+    /// table-lock bound of [`session_setup`] cannot explain the answer either.
+    #[tokio::test]
+    async fn a_held_row_answers_the_write_at_the_bound() {
+        let Some(servers) =
+            servers("target::postgres::live::a_held_row_answers_the_write_at_the_bound")
+        else {
+            return;
+        };
+        for server in &servers {
+            let f = &server.flavor;
+            let db = Db::new(server, "tgt_lwb").await.unwrap();
+            let s = db.schema.clone();
+            db.exec(&[
+                "CREATE TABLE gated (id integer PRIMARY KEY, v text)",
+                "INSERT INTO gated VALUES (1, 'x')",
+            ])
+            .await
+            .unwrap();
+            // The holder: a real transaction that has the row locked and stays open — the premise
+            // the MySQL leg of `reg_one_lag_retry_per_target_at_a_time` sets the same way.
+            let holders = PgPool::new(server.dsn.clone(), 0, None);
+            let h = holders.conn().await.unwrap();
+            // Two statements, never one: a simple query of several statements commits its implicit
+            // transaction when it ends, which would release the row before the write arrives.
+            h.client.batch_execute("BEGIN").await.unwrap();
+            h.client
+                .batch_execute(&format!("UPDATE {s}.gated SET v = 'held' WHERE id = 1"))
+                .await
+                .unwrap();
+            // The writer: a backend of the pool that carries the bound.
+            let pool = PgPool::new(server.dsn.clone(), 0, Some(Duration::from_millis(1_000)));
+            let w = pool.conn().await.unwrap();
+            let r = w
+                .client
+                .execute(
+                    &format!("UPDATE {s}.gated SET v = 'written' WHERE id = 1"),
+                    &[],
+                )
+                .await;
+            // Everything released before the assertions (and before `cleanup`): a red here must not
+            // leave a row locked or a schema held on a server the next flavor shares.
+            drop(w);
+            pool.disconnect();
+            drop(h);
+            holders.disconnect();
+            db.cleanup().await;
+            let e = anyhow::Error::new(r.expect_err(&format!(
+                "{f}: a write whose row another transaction holds must ANSWER at the \
+                     bound, not wait it out"
+            )));
+            assert!(
+                crate::target::is_lock_wait_timeout(&e),
+                "{f}: the refused write is the server answering at the row-lock bound (55P03), \
+                 the contention the engine retries and never counts against its target: {e:#}"
+            );
+        }
+    }
+
     /// The catalog probes of the build and the resume check, against a table the module's own
     /// DDL built: [`create_shadow`] (the whole [`create_table_sql`] batch), [`PgConn::table_marker`],
     /// [`PgConn::table_kind`], [`PgConn::table_columns`], [`PgConn::has_row_index`], the index

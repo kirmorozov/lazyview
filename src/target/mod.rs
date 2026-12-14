@@ -736,10 +736,15 @@ impl std::fmt::Display for SwapLockWait {
 
 impl std::error::Error for SwapLockWait {}
 
-/// Whether `e` is a swap giving up on the table lock: MySQL error 1205 (a `lock_wait_timeout`
-/// expiry), PostgreSQL SQLSTATE 55P03 (`lock_not_available`, its `lock_timeout`), or a
-/// [`SwapLockWait`] reported by an earlier try. Call sites report such a swap and leave it to the
-/// next rebuild instead of retrying it (N-01, N-02).
+/// Whether `e` is a write the server refused because a **lock wait expired**: MySQL error 1205 (a
+/// `lock_wait_timeout` expiry for a table lock, or an `innodb_lock_wait_timeout` expiry for a row
+/// lock, #416), PostgreSQL SQLSTATE 55P03 (`lock_not_available`, its `lock_timeout`, which covers
+/// both kinds), or a [`SwapLockWait`] reported by an earlier try. Call sites report such a swap and
+/// leave it to the next rebuild instead of retrying it (N-01, N-02), and a target WRITE that meets
+/// it is contention, not a target failing: the state row stays `building`
+/// ([`crate::engine::refresh`]'s record) and the lag entry's `failures` — the march to a down
+/// report — does not grow ([`crate::engine::lag::met_row_lock_bound`], #416). The peer answered;
+/// its rows are held by someone else's transaction.
 pub(crate) fn is_lock_wait_timeout(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<SwapLockWait>().is_some()
