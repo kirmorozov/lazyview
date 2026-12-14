@@ -3661,6 +3661,117 @@ jobs:
           grep -q '"leg": "pg"' "$LAZYVIEW_TEST_BENCH_JSON" \
             || { echo "::error::throughput (postgres target): $LAZYVIEW_TEST_BENCH_JSON holds no window of leg \"pg\": the leg measured nothing (see $bench)"; exit 1; }
           exit "$rc"
+      # pg-parity inventory row 8 (O2/P5, 2026-12-14): the lag gauge and the shipped behind-source
+      # alert over a PostgreSQL target. The three tests of the health binary that measure seconds
+      # behind the source -- lag_grows_while_the_reader_is_held, lag_reports_the_gap_after_a_restart
+      # and alert_rules_behind_source_and_paused_reader -- now run each scenario twice: once with
+      # the fan on the source (their MySQL legs, unchanged, still run by the cells' shard A on
+      # every flavor) and once with the view's table on a PostgreSQL target. The figure all three
+      # judge is the age of the SOURCE position the view has not applied, so the family of the fan
+      # must not move it -- and the only job with the pair for that proof (mysql84 next to pg17)
+      # is this one. LEGS gives the three names to this job (scripts/ci-cells.sh: health ... pg,
+      # cells included so no cell ever stops running their MySQL legs), and the step keeps every
+      # discipline of the XA, bench and indexes legs above: REQUIRE_PG=1 plus a STRICT naming the
+      # three turns a lost server or opt-in into a FAILED test (tests/health.rs
+      # pg_target_or_note), the tests are required BY NAME, one PG-LEG line per test (the
+      # tests/common/pg.rs leg_ran of each PostgreSQL leg) is the pin that the legs reached a
+      # real server, and a SKIP line for any of them is an error, never a green. stdout is
+      # libtest's own stream and stderr the leg's PG-LEG stream, in separate files (the #737
+      # rule of the bench step: never merge what a by-name grep reads); the stderr file ends in
+      # .stderr, not .log, so the skip guard below judges the run's stream and this step judges
+      # the leg's.
+      - name: health (postgres target)
+        # the three scenarios on both families (the pg leg doubles each scenario's engine, build
+        # holds and backlog); above the XA leg's bound, under the job's own.
+        timeout-minutes: 35
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          # The full tier has the floor's oldest major, the fast tier boots only the newest GA:
+          # the leg follows the choice the steps above make.
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg17=postgres://lv:lv@127.0.0.1:35433/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          # The target must be there: a lost service or a lost opt-in fails, it does not skip (the
+          # rule of every PostgreSQL step in this job).
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          # And so must the measurement: a SKIP of one of these tests here is a FAILED test, never
+          # a green step that quietly ran one family.
+          LAZYVIEW_TEST_STRICT: "lag_grows_while_the_reader_is_held,lag_reports_the_gap_after_a_restart,alert_rules_behind_source_and_paused_reader"
+          # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/health-pg-target.log"
+          err="$LV_TEST_LOGS/health-pg-target.stderr"
+          rc=0
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv health -- \
+            --test-threads=1 --color never --exact \
+            lag_grows_while_the_reader_is_held lag_reports_the_gap_after_a_restart \
+            alert_rules_behind_source_and_paused_reader \
+            >"$log" 2>"$err" || rc=$?
+          cat "$log" "$err"   # the step's console output: both streams, one after the other
+          for t in lag_grows_while_the_reader_is_held lag_reports_the_gap_after_a_restart \
+                   alert_rules_behind_source_and_paused_reader; do
+            grep -qF "SKIP $t:" "$log" "$err" \
+              && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT must fail, not skip (see $log, $err)"; exit 1; }
+            grep -q "^test $t \.\.\. ok\$" "$log" \
+              || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
+            grep -q "^PG-LEG $t " "$err" \
+              || { echo "::error::$t ran no PostgreSQL leg (no PG-LEG line for it; LAZYVIEW_TEST_PG_DSNS lost?) (see $err)"; exit 1; }
+          done
+          legs=$(grep -oE 'PG-LEG [A-Za-z0-9_]+ [^:]+: ran on [a-z0-9]+' "$err" | sort -u) || true
+          n=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### health (postgres target): ${n} PostgreSQL leg(s) executed"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "health (postgres target): ${n} PostgreSQL leg(s) executed"
+          exit "$rc"
+      # pg-parity inventory row 8 (O2/P5, 2026-12-14), the stats half: scripts/stats-check.sh
+      # judges every deployment's /stats document -- ids_marked = ids_absorbed + entities_updated
+      # + ids_pending, nothing pending, no whole-view refresh, and the balance is only judged
+      # while no statistics batch was dropped. view_stats_balance_follows_a_postgres_target runs
+      # the very same contract over a view whose table lives on PostgreSQL -- the counters are
+      # per view and keyed by the source's schema.view, so the bookkeeping the cells prove for
+      # MySQL fans must not change when the fan writes PostgreSQL, and the rows the counters
+      # claim are compared on the target (the oracle of issue #56) so a balance over rows that
+      # are not there cannot read green. The same discipline as the step above (REQUIRE_PG, STRICT,
+      # by name, PG-LEG pin, no SKIP); LEGS gives the name here and keeps the cells running the
+      # whole binary as before.
+      - name: view_stats (postgres target)
+        # the burst twice the size of a dedup round over two views on the target; under the XA
+        # leg's bound.
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg17=postgres://lv:lv@127.0.0.1:35433/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          LAZYVIEW_TEST_STRICT: "view_stats_balance_follows_a_postgres_target"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/view-stats-pg-target.log"
+          err="$LV_TEST_LOGS/view-stats-pg-target.stderr"
+          rc=0
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv view_stats -- \
+            --test-threads=1 --color never --exact view_stats_balance_follows_a_postgres_target \
+            >"$log" 2>"$err" || rc=$?
+          cat "$log" "$err"
+          t=view_stats_balance_follows_a_postgres_target
+          grep -qF "SKIP $t:" "$log" "$err" \
+            && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT must fail, not skip (see $log, $err)"; exit 1; }
+          grep -q "^test $t \.\.\. ok\$" "$log" \
+            || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
+          grep -q "^PG-LEG $t " "$err" \
+            || { echo "::error::$t ran no PostgreSQL leg (no PG-LEG line for it; LAZYVIEW_TEST_PG_DSNS lost?) (see $err)"; exit 1; }
+          legs=$(grep -oE 'PG-LEG [A-Za-z0-9_]+ [^:]+: ran on [a-z0-9]+' "$err" | sort -u) || true
+          n=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### view_stats (postgres target): ${n} PostgreSQL leg(s) executed"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "view_stats (postgres target): ${n} PostgreSQL leg(s) executed"
+          exit "$rc"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
