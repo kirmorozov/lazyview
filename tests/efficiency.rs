@@ -27,6 +27,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Result};
@@ -258,17 +259,7 @@ where
     F: Fn(Arc<Ctx>, Leg) -> Fut + Copy + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let leg = start_leg(
-        ctx,
-        tag,
-        specs,
-        sizes,
-        pre,
-        ov,
-        Family::Mysql,
-        None,
-    )
-    .await?;
+    let leg = start_leg(ctx, tag, specs, sizes, pre, ov, Family::Mysql, None).await?;
     case(ctx.clone(), leg).await?;
 
     let Some(server) = pg_target_or_note(ctx, tag) else {
@@ -276,9 +267,10 @@ where
     };
     let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
     // One PG-LEG line per case that reached a real PostgreSQL server: the pin of
-    // tests/indexes.rs, and the count the CI step of this suite's PostgreSQL leg refuses zero of.
-    pg::leg_ran(&ctx.test, tag, &server);
-    let r = start_leg(
+    // tests/indexes.rs, and the count the CI step of this suite's PostgreSQL leg refuses zero of
+    // (it names the six of them, so a case whose target vanished cannot leave a green run).
+    pg::leg_ran(&ctx.test, "pg-target", &server);
+    let r = match start_leg(
         ctx,
         &format!("{tag}_src_pg"),
         specs,
@@ -289,7 +281,10 @@ where
         Some(pgdb.clone()),
     )
     .await
-    .and_then(|leg| case(ctx.clone(), leg));
+    {
+        Ok(leg) => case(ctx.clone(), leg).await,
+        Err(e) => Err(e),
+    };
     // Cleanup whatever the assertions said (`tests/indexes.rs`'s `with_pg`).
     let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
     r
@@ -297,11 +292,7 @@ where
 
 /// Runs `stmts` (as one transaction or as autocommit statements), waits for catch-up and returns
 /// the metric delta.
-async fn measure_writes(
-    leg: &mut Leg,
-    stmts: &[String],
-    one_txn: bool,
-) -> Result<Snapshot> {
+async fn measure_writes(leg: &mut Leg, stmts: &[String], one_txn: bool) -> Result<Snapshot> {
     Ok(measure_writes_timed(leg, stmts, one_txn).await?.0)
 }
 
@@ -441,7 +432,12 @@ async fn dedup_30_writes_one_unit(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
             d.units_changed,
             fmt_snapshot(&d)
         );
-        ensure!(d.lookup_queries == 0, "{mode}: {} lookup queries although every table maps to the unit directly; delta {}", d.lookup_queries, fmt_snapshot(&d));
+        ensure!(
+            d.lookup_queries == 0,
+            "{mode}: {} lookup queries although every table maps to the unit directly; delta {}",
+            d.lookup_queries,
+            fmt_snapshot(&d)
+        );
         ensure!(
             d.source_queries <= SOURCE_QUERIES_PER_VIEW_MAX * n_views,
             "{mode}: {} source queries (one SELECT of the unit per view, budget {} each); delta {}",
@@ -614,7 +610,8 @@ async fn one_row_fans_out_once_per_view(ctx: Arc<Ctx>, mut leg: Leg) -> Result<(
             MV_QUERIES_PER_VIEW_MAX,
             fmt_snapshot(&d)
         );
-        leg.verify(&ctx, &format!("after price change #{k}")).await?;
+        leg.verify(&ctx, &format!("after price change #{k}"))
+            .await?;
     }
     leg.eng.stop().await?;
     Ok(())
@@ -641,9 +638,8 @@ fn efficiency_output_neutral_updates_write_nothing() {
             ),
         ];
         // The row the cases move in and out of the filters, put in the filter once up front.
-        let pre = [
-            "UPDATE products SET price = 10.00, category = 'books', active = 1 WHERE id = 1",
-        ];
+        let pre =
+            ["UPDATE products SET price = 10.00, category = 'books', active = 1 WHERE id = 1"];
         both_families(
             &ctx,
             "eff_noop",
