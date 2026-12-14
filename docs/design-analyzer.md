@@ -118,7 +118,8 @@ PostgreSQL answers reach a plan only through `analyzer::plan_for`: the lib tests
 family's bundle and pin `Scoping::MYSQL` byte for byte (a MySQL-family plan is what those answers
 have always produced, so a change to that bundle is a MySQL plan change with its own guard), and
 the live legs of `src/pgsrc/group_scope.rs` measure the PostgreSQL answers on pg17, pg18 and pg19
-(CI's `integration-pgsrc` step "GROUP BY scoping live SQL leg").
+(CI's `integration-pgsrc` leg "GROUP BY scoping live SQL leg",
+`scripts/pgsrc-legs.d/20-group-scope-live-sql.sh`).
 
 Contract: `analyzer::analyze(def, schema, tables, opts) -> Outcome` with `Outcome::Plan`,
 `Outcome::NeedsInternal(Vec<InternalView>)` or `Outcome::Branches`; `analyzer::plan()` (what
