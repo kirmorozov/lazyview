@@ -1273,8 +1273,10 @@ struct Engine {
     idx_rx: mpsc::UnboundedReceiver<reconcile::IdxMsg>,
     /// …the jobs that wait for their target's turn (one turn per target at a time)…
     idx_queue: BTreeMap<String, Vec<reconcile::IdxJob>>,
-    /// …and the turn each target runs now, with the (definition, round) of every job it holds.
-    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>)>,
+    /// …and the turn each target runs now, with the (definition, round) of every job it holds and the
+    /// tables those jobs cover (a task that ends without a report leaves no per-view answer to say
+    /// which tables to distrust, so its whole table list loses its cached read).
+    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>, Vec<String>)>,
     /// The id of the last round started.
     idx_seq: u64,
     /// Counts [`Engine::forget_index_set`] calls made while a turn was out, and `idx_forgot` says
