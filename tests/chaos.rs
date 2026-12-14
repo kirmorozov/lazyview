@@ -4740,6 +4740,20 @@ fn pgq(s: &str) -> String {
     format!("'{s}'")
 }
 
+/// A PostgreSQL *identifier*, quoted for a position that wants one (`FROM {schema}.{view}`) rather
+/// than a string literal: the two are different productions, and `'schema'.'view'` in a `FROM` is a
+/// syntax error, not a name. Double-quoting is also what the engine's own DDL uses for this file's
+/// names, so the gate reads exactly the relation the run created. Same no-escape-rules vocabulary as
+/// [`pgq`].
+fn pgqi(s: &str) -> String {
+    assert!(
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "pgqi is for this file's own relation names, not for arbitrary text: {s:?}"
+    );
+    format!("\"{s}\"")
+}
+
 /// The gate and the parked-statement probe of a leg whose target answers on PostgreSQL — the twin of
 /// the `START TRANSACTION` + `SELECT COUNT(*)` session the `chaos_tgt_blackhole_mid_*` bodies open on
 /// a MySQL-family target.
@@ -4776,7 +4790,7 @@ impl PgGate {
     /// ([`pg::connect_named`]), which is what makes a backend that outlives a hung leg traceable to
     /// the leg that opened it.
     async fn open(pgdb: &pg::PgDb, view: &str, app: &str) -> Result<Self> {
-        let (s, v) = (pgq(&pgdb.schema), pgq(view));
+        let (s, v) = (pgqi(&pgdb.schema), pgqi(view));
         let gate = pg::connect_named(&pgdb.dsn, &format!("{app}_gate"), false).await?;
         // The statement is the MySQL leg's own, in the target family's quoting: a read of the live
         // table, inside a transaction the leg keeps open until `commit`.
