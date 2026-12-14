@@ -3033,9 +3033,9 @@ jobs:
     if: needs.scope.outputs.pg == 'fast' || needs.scope.outputs.pg == 'full'
     needs: [scope, build-tests]
     runs-on: ubuntu-24.04
-    # 3 blocking target legs + the chaos_tgt_pg_ scenarios (7 x ~120 s worst
-    # case: the #242/#307 legs and pg-parity row 3's four `chaos_tgt_blackhole_mid_*` twins) + the
-    # servers' wait (no compile: the binaries are the build-tests artifact).
+    # 3 blocking target legs + the chaos_tgt_pg_ scenarios (8 x ~120 s worst
+    # case: the four pre-existing legs and pg-parity row 3's four `chaos_tgt_blackhole_mid_*`
+    # twins) + the servers' wait (no compile: the binaries are the build-tests artifact).
     timeout-minutes: 90
     env:
       COMPOSE_FILE: docker-compose.test.yml
@@ -3421,9 +3421,9 @@ jobs:
         # needs.scope.outputs.full == 'true' here meant "the comprehensive set", which the map now
         # decides per path instead of per label.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
-        # 7 scenarios x ~120 s worst case + the tee: the three #242/#307 legs and the four
-        # `chaos_tgt_pg_blackhole_mid_*` twins of pg-parity row 3, each of which parks one of the
-        # engine's statements on the target and then black-holes the link under it (a bounded
+        # 8 scenarios x ~120 s worst case + the tee: the four pre-existing chaos_tgt_pg_ legs and
+        # the four `chaos_tgt_pg_blackhole_mid_*` twins of pg-parity row 3, each of which parks one
+        # of the engine's statements on the target and then black-holes the link under it (a bounded
         # `FAULT_BUDGET` wait per stage, so the worst case is minutes, not unbounded).
         timeout-minutes: 30
         env:
