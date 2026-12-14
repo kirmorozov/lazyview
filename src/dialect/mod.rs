@@ -278,7 +278,18 @@ pub struct Scoping {
     pub distinct_on: bool,
     /// The family has an ordered string aggregate (`string_agg`; MySQL's is `GROUP_CONCAT`).
     pub string_agg: bool,
-    /// A unit key may be built over a `jsonb` column.
+    /// A unit key may be built over a `jsonb` column. The MySQL family answers `false`: there a
+    /// JSON value computed by a function compares as JSON on the server while its unit filter binds
+    /// the text (MariaDB), and a JSON value in a composite unit compares by representation in the
+    /// engine's multi-row `IN` list (MySQL) — both asymmetries would refresh groups empty or miss
+    /// JSON-equal rows, so `crate::analyze` refuses such units at plan time. The PostgreSQL family
+    /// answers `true` (PR S4e): its unit filter (`crate::target::postgres`'s `filter_bind`) binds
+    /// every key as an **untyped** text parameter and lets the server type it as `jsonb` in the
+    /// comparison, which compares **by value** in the single `(c) = $n` and in the multi-row `IN`
+    /// list alike; `->` yields `jsonb`, `->>` unquotes to `text` (a plain unit), and the `jsonb_*`
+    /// family results are `jsonb` too. Every one of those is measured on pg17/pg18/pg19 by the live
+    /// legs of `crate::pgsrc::jsonb_units`; the analyzer's answers both directions are pinned by
+    /// its lib tests (`crate::analyzer::tests::jsonb_units`).
     pub jsonb_units: bool,
 }
 
@@ -322,11 +333,23 @@ impl Scoping {
     ///   `crate::analyzer::build::lateral_refusal` (which refuses it for the MySQL family too) and
     ///   both by the parse profile ([`postgres::tokenize_view`], which reads these flags, not its own
     ///   copy of the rule). The PR that accepts one flips it here; no new seam appears at either site.
-    /// * `string_agg`, `jsonb_units`: off, as they are today. The server does have the ordered string
-    ///   aggregate, and a `jsonb` column can carry a unit key, but neither is S4d's claim: the first
-    ///   is read by the row that makes aggregate recognition per family (the vocabulary work of S4c
-    ///   gave the tables, not the reading) and the second is a plan-time decision of PR S4e. Each
-    ///   turns on with its own proof, in this file, at this one seam.
+    /// * `string_agg`: off, as it is today. The server does have the ordered string aggregate, but
+    ///   the flag is read by the row that makes aggregate recognition per family (the vocabulary
+    ///   work of S4c gave the tables, not the reading); it turns on with its own proof, here.
+    /// * `jsonb_units`: on (PR S4e). A `jsonb` value may carry a unit key on this family. The unit
+    ///   filter is `crate::target::postgres`'s `filter_bind`: it binds every key as an untyped text
+    ///   parameter — no MySQL `CAST(? AS JSON)` — so the server types it as `jsonb` in the position
+    ///   and compares **by value**, in the single `(c) = $n` and in the multi-row `IN` list alike
+    ///   (where MySQL compares JSON by representation and MariaDB types both sides differently).
+    ///   The legs of `crate::pgsrc::jsonb_units` measure exactly that on pg17/pg18/pg19:
+    ///   `{"a": 1, "b": 2}` equals `{"b":2,"a":1}` through an untyped parameter in both filter
+    ///   shapes, a differing document does not match, `doc -> 'a'` is `jsonb` and `doc ->> 'a'` is
+    ///   unquoted `text`, and a `jsonb_*` function result compares by value like the column. That
+    ///   is why both of `crate::analyze`'s JSON unit-key refusals (the computed-JSON rule and the
+    ///   composite G5 rule) are plan-time decisions reading this flag, not rendering changes;
+    ///   `Datum` gained no variant for it — jsonb is text on the wire, and the canonical text the
+    ///   decoder prints is the counterpart of the MySQL reader's `json_canonical`
+    ///   ([`crate::datum::Datum::from_pg_text`]).
     pub const POSTGRES: Scoping = Scoping {
         group_by_output_alias: true,
         having_output_alias: false,
@@ -334,16 +357,18 @@ impl Scoping {
         lateral: false,
         distinct_on: false,
         string_agg: false,
-        jsonb_units: false,
+        jsonb_units: true,
     };
 }
 
 /// The scoping answers of one family, read once per plan (PR S4d wired them: `GROUP BY`/`HAVING`
 /// alias resolution, the functional-dependency merge and the two construct refusals ask this
-/// question instead of assuming MySQL's). The analyzer still asks for [`Family::Mysql`] only — the
-/// plan family arrives with the S5d-2 lift, exactly like the vocabularies of S4c — so the
-/// PostgreSQL arm is proven by `crate::analyzer`'s lib tests (which call the seam with the family)
-/// and by the live legs of `crate::pgsrc::group_scope`.
+/// question instead of assuming MySQL's; PR S4e wired the JSON unit-key rules of
+/// `crate::analyze::plan_block` onto `jsonb_units` the same way). The analyzer still asks for
+/// [`Family::Mysql`] only — the plan family arrives with the S5d-2 lift, exactly like the
+/// vocabularies of S4c — so the PostgreSQL arm is proven by `crate::analyzer`'s lib tests (which
+/// call the seam with the family) and by the live legs of `crate::pgsrc::group_scope` and
+/// `crate::pgsrc::jsonb_units`.
 pub fn scoping(family: Family) -> Scoping {
     match family {
         Family::Mysql => Scoping::MYSQL,

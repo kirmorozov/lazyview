@@ -194,6 +194,21 @@ pub struct Config {
     pub drop_removed: bool,
     pub on_missing_binlog: MissingBinlog,
     pub heartbeat: Duration,
+    /// `LAZYVIEW_NET_WRITE_TIMEOUT_MS` (unset by default): how long the server waits on a **blocked
+    /// write to the binlog dump connection** before it ends the dump thread. The server takes that
+    /// timeout from the *session* of the connection the dump was requested on, so an operator whose
+    /// targets are slow enough to hold the binlog loop up for minutes — the loop stops polling while
+    /// a write batch is in flight, and the server's dump thread sits blocked in its write all that
+    /// time — sets this above the worst pause and keeps the connection instead of losing it at the
+    /// server's global (both families default to 60 s) and reconnecting. It is carried to the server
+    /// as a connect-time session setting of the replication connection
+    /// ([`SessionVar`](crate::binlog::SessionVar), issued by
+    /// [`BinlogReader::connect_session`](crate::binlog::BinlogReader::connect_session)) before the
+    /// dump is requested. Unset or `0` issues no statement at all: the connect is exactly what it
+    /// was. A set value is at least 1000 ms, and the server's own unit is the second, so what the
+    /// server is told is that many milliseconds **rounded up** to whole seconds — never fewer, since
+    /// the timeout that can cost anything is the one that ends a dump too early.
+    pub net_write_timeout: Option<Duration>,
     /// `LAZYVIEW_LOCK_HEARTBEAT_MS` (default 5000, floor 1000): how often the leadership lock's
     /// own session is beaten, and so how fast a lost lock is noticed. Nothing to do with
     /// `heartbeat` (the binlog heartbeat) but the name, which is kept clear on purpose.
@@ -922,6 +937,12 @@ impl Config {
             lock_wait_s: num("LAZYVIEW_TEST_LOCK_WAIT_S", DEFAULT_LOCK_WAIT_S)?.max(1),
             swap_lock_wait_s: num("LAZYVIEW_SWAP_LOCK_WAIT_S", DEFAULT_SWAP_LOCK_WAIT_S)?.max(1),
             heartbeat: Duration::from_millis(num("LAZYVIEW_HEARTBEAT_MS", 5_000)?.max(100)),
+            // Unset (or 0) is no statement at all on the replication connection; a set value is
+            // carried as a session setting of the dump connection (#567, see Config).
+            net_write_timeout: match num("LAZYVIEW_NET_WRITE_TIMEOUT_MS", 0)? {
+                0 => None,
+                ms => Some(Duration::from_millis(ms.max(1_000))),
+            },
             lock_heartbeat,
             lock_lease,
             visibility_delay: Duration::from_millis(num("LAZYVIEW_VISIBILITY_DELAY_MS", 20)?),

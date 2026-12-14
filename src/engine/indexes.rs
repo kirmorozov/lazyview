@@ -505,23 +505,62 @@ impl Engine {
         self.set_built(idx, t, &record).await;
         // The deferred carry is spent once this pass has put those indexes on the table (or found
         // them there already). Nothing remembers them afterwards — from here they are an ordinary
-        // hand-made index, which is what lets the operator drop one for good. A carried index this
-        // pass was REFUSED (the target would not take it) stays armed: the entry is the only place
-        // its shape is kept, and forgetting it here would lose the operator's index silently instead
-        // of saying, once, that it failed. Only the carry this pass was GIVEN is spent: a rebuild that
-        // swapped while a live round ran left a new one, which is the next pass's. A refusal counts
-        // only when it is the CARRIED index's own: an entry under a name lazyview owns was never sent
-        // (`target::decls::with_carry`, #624), and the declaration's verdict under that name is the
-        // declaration's — recorded failed by its own rule — not a reason to keep the carry armed.
-        if !job.carry.is_empty()
-            && self.slots[idx].carry.get(t) == Some(&job.carry)
-            && !job.carry.iter().any(|h| {
-                refused
+        // hand-made index, which is what lets the operator drop one for good. Only the carry this
+        // pass was GIVEN is spent: a rebuild that swapped while a live round ran left a new one,
+        // which is the next pass's. A refusal counts only when it is the CARRIED index's own: an
+        // entry under a name lazyview owns was never sent (`target::decls::with_carry`, #624), and
+        // the declaration's verdict under that name is the declaration's — recorded failed by its
+        // own rule — not a reason to touch the carry.
+        //
+        // #627 decides the half of it the target REFUSED (owner, 2026-12-04: "a hand-made index that
+        // cannot survive a rebuild = one ERROR"). It used to stay armed in silence: a carried index
+        // has no statement of lazyview's, so the failure record of #469 has no fingerprint to key it
+        // by and the refusal was neither recorded nor logged, while the armed entry sent the very
+        // statement the server had refused again at every recheck, for the life of the view. Now the
+        // refusal is SAID — one ERROR naming the index, the view, the target and the server's own
+        // reason, the shape of the line the build writes for an index whose key it cannot render at
+        // all (`src/engine/build.rs`, "rebuild cannot carry the index") — and then forgotten, the
+        // state row rewritten without it at once so a restart forgets it with it and nothing re-sends
+        // it. The indexes this pass was not refused stay armed and are created by the next pass: one
+        // index of the operator's that the new table cannot take never costs the others their carry.
+        if !job.carry.is_empty() && self.slots[idx].carry.get(t) == Some(&job.carry) {
+            let lost: Vec<&str> = job
+                .carry
+                .iter()
+                .filter(|h| {
+                    refused
+                        .iter()
+                        .any(|r| r.of_carried() && r.name.eq_ignore_ascii_case(&h.name))
+                })
+                .map(|h| h.name.as_str())
+                .collect();
+            for name in &lost {
+                let reason = refused
                     .iter()
-                    .any(|r| r.of_carried() && r.name.eq_ignore_ascii_case(&h.name))
-            })
-        {
-            self.slots[idx].carry.remove(t);
+                    .find(|r| r.of_carried() && r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.reason.as_str())
+                    .unwrap_or("the target refused it");
+                error!(view = %job.name, target = %t, index = %name,
+                       "hand-made index `{}` of view `{}`, which the last rebuild carried onto the \
+                        table it swapped in, failed on target {t}: {}; the view operates without it \
+                        and lazyview forgets the carry, so it is sent no more — not after a restart \
+                        either; an index the operator makes by hand again is its own index",
+                       name, job.name, reason);
+            }
+            if lost.is_empty() {
+                self.slots[idx].carry.remove(t);
+            } else {
+                if let Some(list) = self.slots[idx].carry.get_mut(t) {
+                    list.retain(|h| !lost.iter().any(|n| n.eq_ignore_ascii_case(&h.name)));
+                }
+                if self.slots[idx]
+                    .carry
+                    .get(t)
+                    .is_some_and(|list| list.is_empty())
+                {
+                    self.slots[idx].carry.remove(t);
+                }
+            }
             // …and the state row with it, or the next start would arm the pass again with indexes it
             // did not create — and an index the operator drops by hand after this would come back.
             self.slots[idx].carry_unsaved.insert(t.to_string());

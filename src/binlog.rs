@@ -15,6 +15,13 @@
 //! self-signed certificates (rustls with the `ring` provider); MariaDB 10.11 has no TLS unless
 //! certificates are configured (`have_ssl=DISABLED`). See [`replica_opts`].
 //!
+//! A connection that must survive a consumer that stops reading for a while passes its session
+//! settings to [`BinlogReader::connect_session`]: the reader puts them on the replication
+//! connection before the dump is requested, which is the only moment the server's dump thread can
+//! take them (#567; a paused consumer fills the socket buffers and the server would otherwise end
+//! the dump thread at the global `net_write_timeout`). No settings, no statement: every other
+//! connect is unchanged.
+//!
 //! # Positions
 //!
 //! Every event header carries `log_pos`, the offset *after* the event in the current file. The
@@ -61,7 +68,7 @@ mod stream;
 // compiling; new code names them in `crate::source`.
 pub use self::connect::{replica_opts, server_info, set_product};
 pub use self::probe::{binlog_exists, binlog_filters, current_position, schema_filtered};
-pub use self::stream::{BinlogReader, ColumnMap, DecodedRows, ImageColumns};
+pub use self::stream::{BinlogReader, ColumnMap, DecodedRows, ImageColumns, SessionVar};
 pub use crate::source::{
     is_access_denied, is_duplicate_server_id, is_missing_binlog, is_transient, Flavor, Item,
     MissingBinlog, Position, RowsKind, ServerInfo,
@@ -94,7 +101,7 @@ use self::connect::{product, requirement_problems, split_ca_params, unmet_requir
 #[cfg(test)]
 use self::probe::with_hint;
 #[cfg(test)]
-use self::stream::{crc32, ty, Tracker, ARTIFICIAL_FLAG, DUMMY_TABLE_ID};
+use self::stream::{apply_session_vars, crc32, ty, Tracker, ARTIFICIAL_FLAG, DUMMY_TABLE_ID};
 #[cfg(test)]
 use crate::source::maria::gtid as mariadb_gtid;
 #[cfg(test)]
