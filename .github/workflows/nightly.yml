@@ -287,110 +287,49 @@ jobs:
             --rounds 3 \
             --json "${{ env.LV_BENCH_JSON }}" \
             --title "Nightly throughput, ${{ matrix.name }} (${{ matrix.leg == 'pg' && 'PostgreSQL target' || 'views on the source' }} leg)" \
+            --cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv" \
             "$LV_TEST_LOGS/throughput-${{ matrix.name }}.log"
-      - name: "guard the table against the measured band (a drop is red only after a re-measure)"
+      - name: "guard the table against the measured band (a red is two independent draws, never one)"
         # The missing half of the step above (the owner's ask of 2026-12-13: "make sure mysql-like does
-        # not get any degradation" while the PostgreSQL source work lands). `throughput-check.sh` holds
-        # no rate at all and cannot see a regression; this is the check that can, and it judges against
-        # what the last green nightlies MEASURED on this runner type (scripts/throughput-baseline.json),
-        # never against a percentage someone picked — see the header of scripts/throughput-guard.sh for
-        # the rule and for why the band is an envelope around the published medians.
+        # not get any degradation" while the PostgreSQL source work lands). `throughput-check.sh` publishes
+        # a table and holds no rate, so it cannot see a regression; this is the check that can, and what it
+        # compares against is what the last green nightlies MEASURED for that cell on this runner type
+        # (scripts/throughput-baseline.tsv, generated and reviewed in the diff) - never a percentage
+        # someone picked. The header of scripts/throughput-guard.sh is the rule and its measured basis.
         #
-        # `!cancelled()`, not `always()`: a job killed by its own timeout leaves a half-written artifact,
-        # and "this build is slower" is not a claim to make about a run that was stopped mid-measurement.
-        # A FAILED measurement is exactly when the verdict matters, and !cancelled() runs for that (the
-        # trust lines in the log decide: a suite that did not measure cannot regress).
+        # One step, not a job tree: it reads the cells the step above wrote (parsed and trusted once, there,
+        # which is also why it is `!cancelled()` - a run check.sh refused wrote no cells and the guard says
+        # so with exit 4 rather than calling an unmeasured night fast), and when a cell lands below the
+        # floor it re-measures exactly those shapes itself, on the servers this job already has up, before
+        # believing it. A first draw is a candidate; two independent draws below the same floor are a red.
         #
-        # Advisory like every other step here — `continue-on-error` on the job keeps the run green. The
-        # red is an owner issue (the `throughput-guard-report` job below), not a closed gate: a guard
-        # that has measured three nights does not yet get to stop anyone's merge.
+        # Advisory like every other step here (`continue-on-error` on the job): the red is an owner issue,
+        # which `throughput-guard-report` below opens, not a gate that closes anyone's merge. A guard with
+        # a week of measured nights does not yet get to do that.
         if: ${{ !cancelled() }}
-        run: |
-          scripts/throughput-guard.sh \
-            --json "${{ env.LV_BENCH_JSON }}" \
-            --log "$LV_TEST_LOGS/throughput-${{ matrix.name }}.log" \
-            --baseline scripts/throughput-baseline.json \
-            --legs "${{ matrix.leg }}" \
-            --flavor "${{ matrix.flavor }}" \
-            --verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict" \
-            --summary "$GITHUB_STEP_SUMMARY" \
-            --issue-body "$LV_TEST_LOGS/guard-${{ matrix.name }}-issue.md" \
-            --record "$LV_TEST_LOGS/night-${{ matrix.name }}.json"
-      - name: "does a shape need an independent re-measure?"
-        # Nothing is red on one draw (the brief's false-alarm rule, and the measured history says why:
-        # the nightly of 2026-12-12 was ~40% down on EVERY cell at once — 30 cell-metrics, one runner,
-        # loadavg calm — which no engine change does and a contended host does). The guard exits 3 for a
-        # first pass below the floor and names the shapes in its verdict file; the next step re-runs
-        # exactly those shapes on the servers this job already has up, and the guard runs again with
-        # that second, independent draw. Only two draws below the same floor make a red.
-        if: ${{ !cancelled() }}
-        id: remeasure
-        run: |
-          v="$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict"
-          if [ -s "$v" ] && grep -qx 'state=NEEDS_REMEASURE' "$v"; then
-            echo "needed=1" >> "$GITHUB_OUTPUT"
-            echo "shapes=$(sed -n 's/^remeasure_shapes=//p' "$v" | head -1)" >> "$GITHUB_OUTPUT"
-          else
-            echo "needed=0" >> "$GITHUB_OUTPUT"
-          fi
-      - name: re-measure the below-band shapes (the second, independent draw)
-        # Same binary, same servers, same recipe (the guard compares the controls of both draws), new
-        # windows: a draw is independent in the way that matters here — the engine and the views are
-        # started and measured again. Its log is kept beside the first so a reader can see both; the
-        # guard reads the trust lines of the FIRST log (the run the band is compared against) and treats
-        # a missing or partial re-measure as "not red", never as evidence.
-        if: ${{ steps.remeasure.outputs.needed == '1' && steps.remeasure.outputs.shapes != '' }}
         timeout-minutes: 35
         env:
           LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
           LAZYVIEW_TEST_PG_DSNS: ${{ matrix.pg_dsn }}
           LAZYVIEW_TEST_REQUIRE_PG: ${{ matrix.leg == 'pg' && '1' || '0' }}
           LAZYVIEW_TEST_STRICT: bench_throughput
-          LAZYVIEW_TEST_BENCH_JSON: tmp/out/ci-test-logs/bench-throughput-remeasure-${{ matrix.name }}.json
-          # exactly the shapes the guard could not explain, nothing else: a re-measure of the whole
-          # suite would pay minutes for cells nobody questioned.
-          LAZYVIEW_TEST_BENCH_SHAPES: ${{ steps.remeasure.outputs.shapes }}
-        run: |
-          set -o pipefail
-          cargo test --locked --release --test bench_throughput -- --exact --nocapture --test-threads=1 \
-            "${{ matrix.test }}" 2>&1 | tee "$LV_TEST_LOGS/throughput-remeasure-${{ matrix.name }}.log"
-      - name: "guard again: a red is two independent draws below the band, never one"
-        if: ${{ steps.remeasure.outputs.needed == '1' && steps.remeasure.outputs.shapes != '' }}
         run: |
           scripts/throughput-guard.sh \
-            --json "${{ env.LV_BENCH_JSON }}" \
-            --log "$LV_TEST_LOGS/throughput-${{ matrix.name }}.log" \
-            --baseline scripts/throughput-baseline.json \
+            --cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv" \
+            --baseline scripts/throughput-baseline.tsv \
             --legs "${{ matrix.leg }}" \
             --flavor "${{ matrix.flavor }}" \
-            --remeasure-json tmp/out/ci-test-logs/bench-throughput-remeasure-${{ matrix.name }}.json \
             --verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict" \
             --summary "$GITHUB_STEP_SUMMARY" \
             --issue-body "$LV_TEST_LOGS/guard-${{ matrix.name }}-issue.md" \
-            --record "$LV_TEST_LOGS/night-${{ matrix.name }}.json"
-      - name: upload the guard's verdict, issue body and night record
-        # The verdict files are what `throughput-guard-report` reads (the legs are advisory, so the run
-        # says nothing about what the guard thought), and the night record is what the NEXT baseline
-        # refresh reads: unlike the suite's own artifact it carries the runner type, the controls and
-        # the PSI of the numbers it published, so a band built from records does not lose its machine.
-        # `ignore`, not `warn`: a guard that refused to judge (exit 4) wrote no verdict file at all, and
-        # that absence is itself the finding — it is red in its own step.
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: throughput-guard-${{ matrix.name }}
-          path: |
-            tmp/out/ci-test-logs/guard-*.verdict
-            tmp/out/ci-test-logs/guard-*-issue.md
-            tmp/out/ci-test-logs/night-*.json
-            tmp/out/ci-test-logs/throughput-remeasure-*.log
-            tmp/out/ci-test-logs/bench-throughput-remeasure-*.json
-          retention-days: 30
-          if-no-files-found: ignore
-      - name: upload the run (the JSON windows, the log, the engine logs)
-        # Always: the numbers ARE the artifact of an advisory job, a red one included (its JSON holds
-        # the rounds that did measure). tmp/out/test-logs/ is where the harness keeps the engine logs of
-        # a failed run (tests/common/mod.rs logs_root).
+            --remeasure-cmd 'set -o pipefail; cargo test --locked --release --test bench_throughput -- --exact --nocapture --test-threads=1 "${{ matrix.test }}" 2>&1 | tee "$LV_GUARD_REMEASURE_LOG"'
+      - name: upload the run (the numbers, the guard's verdict, the second draw)
+        # Always: the numbers ARE the artifact of an advisory job, a red one included (its JSON holds the
+        # rounds that did measure). Everything the guard needs and produced travels in it - the cells the
+        # check step wrote, the verdict, the issue section, and the log and JSON of the re-measure a red
+        # required - so one artifact per leg is what `throughput-guard-report` downloads and what a later
+        # `--make-baseline` rebuilds the band from. tmp/out/test-logs/ is where the harness keeps the
+        # engine logs of a failed run (tests/common/mod.rs logs_root).
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -475,10 +414,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # one directory, all three legs: the guard's verdict per leg, its issue section, and the
-          # records a later `--make-baseline` reads. `continue-on-error` because the absence of the
-          # artifacts is the finding, and `--report` is the step that says it out loud.
-          pattern: throughput-guard-*
+          # one directory, all three legs: the guard's verdict per leg, the issue section it wrote for a
+          # confirmed red, and the cells (first draw and second) a red has to be auditable from.
+          # `continue-on-error` because the absence of the artifacts IS the finding - a nightly whose legs
+          # never got as far as a verdict has no throughput verdict, and `--report` is the step that says
+          # that out loud instead of printing a green nothing.
+          pattern: throughput-*
           path: guard-out
           merge-multiple: true
         continue-on-error: true

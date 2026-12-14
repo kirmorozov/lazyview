@@ -1535,12 +1535,12 @@ jobs:
         run: scripts/throughput-guard.sh --self-test
       - name: committed throughput baseline is self-consistent
         # The band the guard gates on is a committed file, so the file that would silently stop gating
-        # anything is checked here: every number a positive min<=med<=max with rounds, one runner type and
-        # one recipe per cell, the nights a band needs, and a derived floor that can actually be red (a
-        # cell whose own nights are 100 % apart gates nothing, which is how a guard dies quiet). A night
-        # outside the band its cell-mates derive is a WARNING with a name, not an error: the contended
-        # 2026-12-12 nightly is such a night, and the envelope floor is what keeps it from ever reding.
-        run: scripts/throughput-guard.sh --validate-baseline scripts/throughput-baseline.json
+        # anything is checked here: every number a positive min<=med<=max with rounds, every cell with the
+        # history --min-nights asks for and at least two green nights to measure a band from. What is NOT
+        # an error is a night the rest of its cell calls a stranger: the contended 2026-12-12 nightly is
+        # exactly that, --make-baseline already keeps such a night out of the centre it gates against, and
+        # this step names every one of them (a reference band nobody can audit is a ratchet with a filename).
+        run: scripts/throughput-guard.sh --validate-baseline scripts/throughput-baseline.tsv
 
   helm:
     name: helm chart (lint + render)
