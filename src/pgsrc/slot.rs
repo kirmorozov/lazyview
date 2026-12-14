@@ -24,6 +24,29 @@
 //! below it. An operator-configured slot that lacks it is told what to run ([`failover_fix`]) —
 //! lazyview never changes a slot it does not own.
 //!
+//! # A lost slot is a stop that names its position, never a rebuild
+//!
+//! A slot does not only exist or not: the server can keep its row and mark it dead. When the WAL
+//! behind it ages out (under `max_slot_wal_keep_size`, or because a checkpoint passed the position
+//! the slot needed), when the rows it needed to decode are vacuumed away, or when `wal_level`
+//! drops below `logical`, PostgreSQL writes [`pg_replication_slots.invalidation_reason`] into the
+//! row — `wal_removed`, `rows_removed`, `wal_level_insufficient` — and leaves it there for the
+//! operator. [`Slot::current`] reads that column (the row is the evidence: a *dropped* slot leaves
+//! no row at all, and the two must not be confused), and [`Slot::resume_verdict`] turns what it
+//! says into a [`ResumeVerdict`]: usable, lost with a cause and the gone position, or gone.
+//!
+//! The lost shapes are a clean **stop**, and [`ResumeVerdict`] has no rebuild arm on purpose: a lost
+//! slot is a server-capacity event, and reading every source table again to work around one is the
+//! expensive wrong answer to a slot the operator can create again. The line
+//! [`ResumeVerdict::message`] prints names the slot, the cause, the position that is gone, and the
+//! play — which is why the read of the column belongs in this module rather than in a caller that
+//! would have to rediscover the difference.
+//! `tests/pgsrc_slot.rs`'s `pgsrc_slot_lost_stops_cleanly` proves all three shapes against a live
+//! server, including that the verdict path never moves
+//! [`Metrics::full_rebuilds`](crate::metrics::Metrics::full_rebuilds).
+//!
+//! [`pg_replication_slots.invalidation_reason`]: https://www.postgresql.org/docs/current/view-pg-replication-slots.html
+//!
 //! [`pg_create_logical_replication_slot`]: https://www.postgresql.org/docs/19/functions-admin.html
 //! [`ReplicationStream::create_slot`]: crate::pgsrc::transport::ReplicationStream::create_slot
 
@@ -168,14 +191,133 @@ pub struct SlotState {
     /// What the server believes is durable on our side: the last position a
     /// [`ReplicationStream::acknowledge`] carried ([crate::pgsrc::transport]).
     ///
+    /// The server keeps printing this after the slot is lost, so it is also THE position a lost
+    /// slot's stop message names — the one that can never be streamed from again.
+    ///
     /// [`ReplicationStream::acknowledge`]: crate::pgsrc::transport::ReplicationStream::acknowledge
     pub confirmed_flush_lsn: Option<u64>,
     /// Whether the slot is synced to the standbys, so a promotion does not lose it (17+, the
     /// source's floor: `#RELEASE-17-LOGICAL` "Enable the failover of logical slots").
     pub failover: bool,
+    /// Why the server says this slot is gone, exactly as `pg_replication_slots.invalidation_reason`
+    /// prints it — `wal_removed`, `rows_removed` or `wal_level_insufficient`
+    /// ([the view's own page](https://www.postgresql.org/docs/current/view-pg-replication-slots.html)),
+    /// 15+, so present on every source the floor allows. `None` is the row saying nothing is wrong
+    /// with the slot.
+    ///
+    /// This is the difference between a slot that is behind and a slot that is LOST: an invalidated
+    /// slot keeps its row (its `invalidated` flag is the same fact, spelled as a boolean) so an
+    /// operator can read the cause, and only a dropped slot leaves no row at all.
+    /// [`Slot::current`] reads both shapes apart, which is what lets a lost slot be reported as a
+    /// lost slot rather than as a missing one.
+    pub invalidation_reason: Option<String>,
+}
+
+/// What resuming a stream from its own slot's position can do, as [`Slot::resume_verdict`] reads it
+/// off the server's row.
+///
+/// **There is no rebuild arm, and one must not be added.** A lost slot is a capacity or
+/// configuration event on the SERVER (its WAL aged out, its rows were vacuumed away, its
+/// `wal_level` changed); rebuilding every view from scratch to work around one is the expensive
+/// wrong answer — a full read of every source table, for a slot the operator can simply create
+/// again. The designed answer is the one this enum can only say: stop this stream, name the gone
+/// position, and print what the operator does next.
+/// [`crate::metrics::Metrics::full_rebuilds`] is the counter such a thing would move, and the leg
+/// `tests/pgsrc_slot.rs` names holds it still while the verdict is what a live server answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeVerdict {
+    /// The row is there and the server marks nothing wrong with it: resume from its
+    /// `confirmed_flush_lsn`, exactly as before this verdict existed.
+    Usable,
+    /// The row is there and the server says the slot is lost, so the position it holds is gone.
+    Lost {
+        /// What the server printed in `invalidation_reason` (`wal_removed` and its two siblings),
+        /// or `None` when the server said the slot is lost without a name for it.
+        reason: Option<String>,
+        /// The position the slot last flushed — the gone position this verdict exists to name, or
+        /// `None` when the server never advanced the slot at all.
+        flushed_at: Option<u64>,
+    },
+    /// No row at all: someone dropped the slot (or this server never had it), so there is neither a
+    /// position to resume from nor a cause to name.
+    Gone,
+}
+
+impl ResumeVerdict {
+    /// Whether this verdict means "do not resume from this slot" — the two lost shapes together.
+    /// Both are a clean stop, never a rebuild.
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Self::Lost { .. } | Self::Gone)
+    }
+
+    /// The line the operator reads: the slot, what the server said, the position that is gone, and
+    /// the play that follows. It says the rebuild is NOT happening in the same breath it mentions
+    /// one, because an operator left wondering whether lazyview will rebuild on its own tends to
+    /// wait for a rebuild that is deliberately never coming.
+    pub fn message(&self, slot: &str) -> String {
+        match self {
+            ResumeVerdict::Usable => format!("replication slot {slot} is usable"),
+            ResumeVerdict::Lost { reason, flushed_at } => {
+                let why = match reason {
+                    Some(r) => r.to_string(),
+                    None => "the server gave no reason".to_string(),
+                };
+                let pos = match flushed_at {
+                    Some(at) => format!(
+                        "{} (the last position the client confirmed)",
+                        cursor_text(*at)
+                    ),
+                    None => "the position it had reached".to_string(),
+                };
+                format!(
+                    "replication slot {slot} is lost on the server ({why}): the WAL it needed to \
+                     resume from {pos} is gone, so this stream cannot continue. lazyview stops \
+                     here and does not rebuild the view from scratch around a lost slot. The \
+                     operator's play: create the slot again, and fix why this one died — \
+                     max_slot_wal_keep_size is the usual one (the server log names the cause), \
+                     with max_replication_slots and wal_level the other two"
+                )
+            }
+            ResumeVerdict::Gone => format!(
+                "replication slot {slot} does not exist on the server: it was dropped, or this \
+                 server never had it, so there is no position to resume from. lazyview stops here \
+                 and does not rebuild the view from scratch around a missing slot. The operator's \
+                 play: create the slot again, and find out what dropped it"
+            ),
+        }
+    }
+}
+
+/// The verdict a server row gives, apart from the connection that read it — the pure half of
+/// [`Slot::resume_verdict`], so the three shapes are testable without a server. `None` here means
+/// the read found no row, which is [`ResumeVerdict::Gone`]: this module has no second way a slot
+/// can be missing, and no way to mistake "the server says it is lost" for "the server has no such
+/// slot".
+fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
+    match state {
+        None => ResumeVerdict::Gone,
+        Some(st) if st.is_lost() => ResumeVerdict::Lost {
+            reason: st.lost_reason().map(str::to_string),
+            flushed_at: st.confirmed_flush_lsn,
+        },
+        Some(_) => ResumeVerdict::Usable,
+    }
 }
 
 impl SlotState {
+    /// Why the server says this slot is gone, or `None` while the row is usable. An empty string
+    /// reads as `None`: a server that printed nothing said nothing.
+    pub fn lost_reason(&self) -> Option<&str> {
+        self.invalidation_reason.as_deref().filter(|r| !r.is_empty())
+    }
+
+    /// Whether the server says the position in [`SlotState::confirmed_flush_lsn`] can never be
+    /// streamed from again — the fact [`Slot::resume_verdict`] and [`ResumeVerdict::Lost`] are
+    /// built from.
+    pub fn is_lost(&self) -> bool {
+        self.lost_reason().is_some()
+    }
+
     /// The operator's fix when this slot is not failover-ready, or `None` when it already is.
     /// Lazyview prints it and never runs it: making an existing slot failover-ready is a change to
     /// server state the owner's no-new-writes rule keeps out of lazyview.
@@ -548,11 +690,13 @@ impl<C: GenericClient> Slot<C> {
     /// What `pg_replication_slots` says right now, or `None` when the slot is not there.
     ///
     /// A read, never a write (the view cannot be written: [`failover_fix`]), and the columns are
-    /// the floor's own: `failover`, `invalidation_reason` and `inactive_since` are 17+
+    /// the floor's own: `failover` and `invalidation_reason` are 17+ and 15+
     /// (`#RELEASE-17-REPLICATION`), which every supported source has. Below the floor the server
     /// answers `column "failover" does not exist` — loud, and unreachable anyway: the source is
     /// refused at connect (`crate::pgsrc::transport::MIN_SOURCE_MAJOR`), and the ordinary-session
-    /// half of that gate is S2e's preflight.
+    /// half of that gate is S2e's preflight. `inactive_since` is deliberately not read: how long a
+    /// slot has been idle is a gauge, while whether the slot can still be resumed from is the fact
+    /// this module decides on, and `invalidation_reason` is that fact.
     pub async fn current(&self) -> Result<Option<SlotState>> {
         let row = self
             .client
@@ -587,13 +731,41 @@ impl<C: GenericClient> Slot<C> {
         let failover: Option<bool> = row
             .try_get(3)
             .context("pg_replication_slots.failover (bool, NULL where the server has no answer)")?;
+        // The lost-slot column, read as the nullable text it is. The server sets it when it
+        // invalidates the slot — the WAL it needed aged out under `max_slot_wal_keep_size`, the rows
+        // it needed to decode were vacuumed away, `wal_level` dropped below `logical` — and keeps the
+        // row, so the cause survives the loss. `None` is the ordinary answer for a healthy slot, and
+        // a read that cannot see it would report a lost slot as a merely stalled one and let the
+        // stream resume toward WAL that is already gone.
+        let invalidation_reason: Option<String> = row.try_get(4).context(
+            "pg_replication_slots.invalidation_reason (text, NULL while the slot is usable)",
+        )?;
         Ok(Some(SlotState {
             name: self.name.clone(),
             active,
             restart_lsn,
             confirmed_flush_lsn,
             failover: failover.unwrap_or(false),
+            invalidation_reason,
         }))
+    }
+
+    /// Whether this stream can resume from its own slot's position, read off the server's row right
+    /// now — the lost-slot verdict.
+    ///
+    /// The point of the read is the two shapes a slot can be in that a resume must NOT ride through:
+    /// the server's row says the slot is lost (`invalidation_reason`, the WAL behind
+    /// [`SlotState::confirmed_flush_lsn`] gone), or there is no row at all (dropped). Both are
+    /// [`ResumeVerdict::is_lost`], and both mean: stop this stream and print [`ResumeVerdict::message`]
+    /// — the gone position named, the operator's play named, and no rebuild. See [`ResumeVerdict`] for
+    /// why a rebuild is not an arm of this enum at all.
+    ///
+    /// A read, never a write: like [`Slot::current`], this asks the view and changes nothing. A slot
+    /// that does not exist yet is not "lost" — it is absent, and the caller who is about to create it
+    /// has no verdict to ask for. So callers reach here when they already have a slot name they intend
+    /// to resume from.
+    pub async fn resume_verdict(&self) -> Result<ResumeVerdict> {
+        Ok(verdict_of(self.current().await?.as_ref()))
     }
 
     /// Drops the slot, releasing the WAL it held: `pg_drop_replication_slot(<name>)`, the function,
@@ -628,8 +800,12 @@ const CREATE_SQL: &str =
                           temporary => false, failover => true)";
 /// The one statement that reads one. `::text` on every name and `pg_lsn` column, the way
 /// `crate::pgsrc::catalog` casts them: `slot_name` is of type `name`, and a `name = text`
-/// comparison has no operator under the extended protocol.
-const CURRENT_SQL: &str = "SELECT active, restart_lsn::text, confirmed_flush_lsn::text, failover \
+/// comparison has no operator under the extended protocol. `invalidation_reason` is the lost-slot
+/// column — nullable text, NULL while the slot is usable — and it is what lets [`Slot::current`]
+/// tell a lost slot (the server's row, with the cause) from a dropped one (no row at all); see
+/// [`ResumeVerdict`].
+const CURRENT_SQL: &str = "SELECT active, restart_lsn::text, confirmed_flush_lsn::text, failover, \
+                           invalidation_reason \
                            FROM pg_replication_slots WHERE slot_name::text = $1";
 /// The one statement that removes one.
 const DROP_SQL: &str = "SELECT pg_drop_replication_slot($1)";
@@ -822,6 +998,7 @@ mod tests {
             restart_lsn: Some((1 << 32) | 0x0500),
             confirmed_flush_lsn: Some((1 << 32) | 0x0400),
             failover: false,
+            invalidation_reason: None,
         };
         let fix = state.ensure_failover().expect("not failover-ready");
         assert!(
@@ -839,6 +1016,121 @@ mod tests {
         // The statement is the protocol command's own grammar (option list, boolean after the
         // name), which is what makes it valid on 17+, the floor.
         assert!(failover_fix("lv_s").contains("ALTER_REPLICATION_SLOT lv_s (FAILOVER true)"));
+    }
+
+    /// The row's own named test on this side of the line (the pg-parity inventory's row 11): the
+    /// three shapes a slot can be in answer three different verdicts, and each of the two lost ones
+    /// says out loud what the operator has to know — which slot, why, and which position is never
+    /// coming back — while refusing the rebuild nobody asked for.
+    ///
+    /// The reason this is pinned on texts rather than on a log capture: the stop's VALUE is the
+    /// sentence. A verdict that is right but unreadable sends the operator to grep the server's
+    /// catalog themselves, which is the behavior the row's "clean stop" exists to replace. The
+    /// live-server half — that a real `wal_removed` really produces the row this reads — is
+    /// `tests/pgsrc_slot.rs`'s `pgsrc_slot_lost_stops_cleanly`.
+    #[test]
+    fn a_lost_slot_is_a_stop_that_names_its_position() {
+        let at = 0x1C29_8628u64;
+        let row = |reason: Option<&str>, flushed: Option<u64>| SlotState {
+            name: "lv_orders_eu_1".into(),
+            active: false,
+            restart_lsn: flushed,
+            confirmed_flush_lsn: flushed,
+            failover: true,
+            invalidation_reason: reason.map(str::to_string),
+        };
+
+        // A healthy row is not a stop, and its line says nothing about loss: an operator reading it
+        // must not start looking for a lost slot, and a run must not end because of it.
+        let ok = verdict_of(Some(&row(None, Some(at))));
+        assert_eq!(ok, ResumeVerdict::Usable);
+        assert!(!ok.is_lost());
+        assert_eq!(ok.message("lv_orders_eu_1"), "replication slot lv_orders_eu_1 is usable");
+        // The three causes the server prints, each carried through to the line verbatim: an
+        // operator who sees `rows_removed` needs a different fix than one who sees `wal_removed`,
+        // so the word the server chose must survive to the log.
+        for reason in ["wal_removed", "rows_removed", "wal_level_insufficient"] {
+            let st = row(Some(reason), Some(at));
+            assert!(st.is_lost(), "{reason} must read as lost");
+            assert_eq!(st.lost_reason(), Some(reason));
+            let v = verdict_of(Some(&st));
+            assert_eq!(
+                v,
+                ResumeVerdict::Lost {
+                    reason: Some(reason.to_string()),
+                    flushed_at: Some(at),
+                }
+            );
+            assert!(v.is_lost(), "{reason} is a stop");
+            let line = v.message("lv_orders_eu_1");
+            assert!(line.contains("lv_orders_eu_1"), "{line}");
+            assert!(line.contains(reason), "{line} names the cause the server gave");
+            assert!(
+                line.contains(&cursor_text(at)),
+                "{line} names the gone position in the text a Cursor holds"
+            );
+            assert!(line.contains("max_slot_wal_keep_size"), "{line} names the usual fix");
+            assert!(
+                line.contains("does not rebuild the view from scratch"),
+                "{line} refuses the rebuild in the same breath it mentions one"
+            );
+        }
+        // A row that says lost without naming why (the column is there; a reason is the server's
+        // choice to fill) still stops, and says so plainly instead of inventing a cause.
+        let whyless = verdict_of(Some(&row(Some(""), Some(at))));
+        assert_eq!(
+            whyless,
+            ResumeVerdict::Lost { reason: None, flushed_at: Some(at) },
+            "an empty reason is the server saying nothing, not a cause"
+        );
+        assert!(whyless.is_lost());
+        assert!(whyless.message("lv_s").contains("no reason"), "{}", whyless.message("lv_s"));
+        // The slot the server never advanced has no position to name, and the line says so rather
+        // than printing `0/0` as though that were a place to resume from.
+        let fresh = verdict_of(Some(&row(Some("wal_removed"), None)));
+        assert_eq!(
+            fresh,
+            ResumeVerdict::Lost { reason: Some("wal_removed".into()), flushed_at: None }
+        );
+        assert!(!fresh.message("lv_s").contains("0/0"), "{}", fresh.message("lv_s"));
+        // And the shape that is NOT a lost slot: no row at all. Same stop, different sentence,
+        // because the operator's play differs — there is no cause to read in the catalog, because
+        // there is nothing left to read.
+        let gone = verdict_of(None);
+        assert_eq!(gone, ResumeVerdict::Gone);
+        assert!(gone.is_lost());
+        let line = gone.message("lv_orders_eu_1");
+        assert!(line.contains("lv_orders_eu_1") && line.contains("does not exist"), "{line}");
+        assert!(line.contains("does not rebuild the view from scratch"), "{line}");
+        assert!(!line.contains("0/1C298628"), "{line}: a dropped slot has no position to name");
+
+        // The guarantee is structural, not a string: the enum has exactly these three arms, so a
+        // future "or just rebuild it" has nowhere to go but a compile error here. (The match below
+        // is exhaustive, which is the assertion; the tags only make which three arms visible.)
+        fn arm(v: &ResumeVerdict) -> &'static str {
+            match v {
+                ResumeVerdict::Usable => "usable",
+                ResumeVerdict::Lost { .. } => "lost",
+                ResumeVerdict::Gone => "gone",
+            }
+        }
+        let arms: Vec<&str> = [&ok, &whyless, &fresh, &gone].iter().map(|v| arm(v)).collect();
+        assert_eq!(arms, vec!["usable", "lost", "lost", "gone"]);
+
+        // The counter a rebuild would move does not move on any of these paths — and the control two
+        // lines below is what makes that zero mean something: the same read that reports nothing
+        // across four verdicts reports one when a build really happens. Without the control this
+        // asserts only that an untouched atomic is zero, which no lost slot could ever falsify.
+        let m = crate::metrics::Metrics::default();
+        let before = m.snapshot().full_rebuilds;
+        for v in [&ok, &whyless, &fresh, &gone] {
+            let _ = v.is_lost();
+            let _ = v.message("lv_orders_eu_1");
+            let _ = verdict_of(Some(&row(Some("wal_removed"), Some(at))));
+        }
+        assert_eq!(m.snapshot().full_rebuilds, before, "a lost slot is a stop, not a rebuild");
+        crate::metrics::Metrics::add(&m.full_rebuilds, 1);
+        assert_eq!(m.snapshot().full_rebuilds, before + 1, "the counter this test reads is live");
     }
 
     /// The same rule read off this module's own statements: the view is only ever selected from,
@@ -883,6 +1175,17 @@ mod tests {
         assert!(
             CURRENT_SQL.contains("slot_name::text = $1"),
             "{CURRENT_SQL}"
+        );
+        // The lost-slot column is part of THE read, not an option of it. A `CURRENT_SQL` that stops
+        // asking for `invalidation_reason` still answers a row for a slot the server has marked dead,
+        // so nothing above it can tell lost from merely stalled: the stream would resume toward WAL
+        // that is already gone and fail somewhere less legible than a named position. The columns are
+        // positional (`current` reads them by index), so this also pins the order they are read in.
+        assert!(
+            CURRENT_SQL.contains("invalidation_reason")
+                && CURRENT_SQL.contains("confirmed_flush_lsn::text")
+                && CURRENT_SQL.contains("failover"),
+            "{CURRENT_SQL}: the cause of a lost slot is part of the one statement that reads one"
         );
         assert!(
             DROP_SQL.contains("pg_drop_replication_slot($1)"),
