@@ -588,7 +588,10 @@ impl Engine {
                         .iter()
                         .filter(|(t, _)| {
                             s.targets.contains(t)
-                                && !s.live.as_ref().is_some_and(|l| l.lag.contains_key(t.as_str()))
+                                && !s
+                                    .live
+                                    .as_ref()
+                                    .is_some_and(|l| l.lag.contains_key(t.as_str()))
                         })
                         .map(|(_, d)| d.retry_at),
                 );
