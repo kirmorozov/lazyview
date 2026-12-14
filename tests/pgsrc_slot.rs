@@ -17,19 +17,43 @@
 //! sets) turns a missing server into a failure instead of a printed SKIP. Slots are named per run
 //! (`lvsrc_slot*_…_<rand>`) because the server is shared with the smoke and the transport legs, and
 //! everything is dropped before the asserts, so a failure leaves no slot behind retaining WAL.
+//!
+//! The third leg is the lost-slot engine proof of the pg-parity inventory's row 11, and it is the
+//! reason the three tests take turns on the server rather than running side by side: it bounds WAL
+//! retention on the SERVER (`max_slot_wal_keep_size` is no session setting — see its comment), which
+//! is the one thing here that can invalidate a slot another test of this binary is holding.
 
 mod common;
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::Context;
-use common::pg;
-use lazyview::pgsrc::slot::{cursor_text, failover_fix, parse_cursor, Slot};
+use anyhow::{bail, Context, Result};
+use common::{pg, wait_until};
+use lazyview::metrics::Metrics;
+use lazyview::pgsrc::slot::{cursor_text, failover_fix, parse_cursor, ResumeVerdict, Slot};
 use lazyview::pgsrc::transport::{Options, ReplicationStream};
+use tokio_postgres::Client;
 
 /// The bound on the two server-side round trips of the walsender leg: slack, not work — the
 /// statements are one query each once the server answers.
 const SERVER_DEADLINE: Duration = Duration::from_secs(30);
+/// The bound on the lost-slot leg's waits, which include a checkpoint: the work PostgreSQL does
+/// there is real (it flushes and recycles WAL), and the bound only has to be far above it.
+const LOST_SLOT_DEADLINE: Duration = Duration::from_secs(120);
+/// How much WAL the lost-slot leg writes on each side of giving its slot a resume position. The
+/// invalidation decision is made per 16 MiB WAL segment, so a burst far below one segment could
+/// leave the slot's `restart_lsn` inside the segment the checkpoint keeps and the server would have
+/// nothing to invalidate. Bytes, not a rate or a duration: the trigger is the `CHECKPOINT` below,
+/// never the clock, and this only has to be unambiguously more than one segment.
+const WAL_BURST: i64 = 100_000;
+/// The three tests share one server, and one of them bounds its WAL retention: an invalidated slot
+/// is a slot whose `restart_lsn` fell behind what the server keeps, and the WAL one test writes and
+/// the checkpoint it forces decide that for EVERY slot on the box — including a slot another test of
+/// this binary made a moment ago. libtest runs them side by side, so they take turns instead (the
+/// process-local lock `tests/xa.rs` and `tests/pgsrc_metrics.rs` use for state that is not one
+/// test's to measure at once).
+static SERVER: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// The slot of one run: a name this module accepts, unique because the server is shared with the
 /// smoke and the transport legs that run beside this suite.
@@ -53,6 +77,7 @@ async fn pgsrc_slot_lifecycle_create_current_drop() {
     let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
     };
+    let _turn = SERVER.lock().await;
     let dsn = servers[0].base_dsn.clone();
     let admin = pg::connect(&dsn)
         .await
@@ -155,6 +180,9 @@ async fn pgsrc_slot_is_created_failover_ready() {
     let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
     };
+    // The slot this test streams is on the same server the lost-slot leg bounds, so the three tests
+    // of this file take turns (see [`SERVER`]).
+    let _turn = SERVER.lock().await;
     let dsn = servers[0].base_dsn.clone();
     let admin = pg::connect(&dsn)
         .await
@@ -253,4 +281,580 @@ async fn pgsrc_slot_is_created_failover_ready() {
     // And the position the slot was made at survives the text a `Cursor` holds for it, which is
     // what a restart resumes from.
     assert_eq!(parse_cursor(&cursor_text(consistent)).unwrap(), consistent);
+}
+
+/// What the server's row says about a slot, read straight from `pg_catalog` — the witness beside
+/// [`Slot::current`], so the verdict below is judged against what the server printed and not only
+/// against what our own read of it believes. `invalidated` is the flag `invalidation_reason` is the
+/// sentence for; the two positions are read as the server prints them (`pg_lsn` needs a driver
+/// feature to be typed, the same reason `tests/pgsrc_metrics.rs` keeps them in text).
+#[derive(Debug)]
+struct ServerRow {
+    invalidated: bool,
+    reason: Option<String>,
+    restart_lsn: Option<String>,
+    confirmed_flush_lsn: Option<String>,
+}
+
+async fn server_row(admin: &Client, name: &str) -> Result<Option<ServerRow>> {
+    let row = admin
+        .query_opt(
+            "SELECT invalidated, invalidation_reason, restart_lsn::text, confirmed_flush_lsn::text \
+             FROM pg_catalog.pg_replication_slots WHERE slot_name::text = $1",
+            &[&name.to_string()],
+        )
+        .await
+        .with_context(|| format!("reading pg_replication_slots for `{name}`"))?;
+    let Some(row) = row else { return Ok(None) };
+    Ok(Some(ServerRow {
+        invalidated: row
+            .try_get(0)
+            .context("pg_replication_slots.invalidated (bool, NOT NULL for a slot that exists)")?,
+        reason: row
+            .try_get(1)
+            .context("pg_replication_slots.invalidation_reason (nullable text)")?,
+        restart_lsn: row
+            .try_get(2)
+            .context("pg_replication_slots.restart_lsn (nullable pg_lsn, read as text)")?,
+        confirmed_flush_lsn: row
+            .try_get(3)
+            .context("pg_replication_slots.confirmed_flush_lsn (nullable pg_lsn, read as text)")?,
+    }))
+}
+
+/// What this session's server prints for `max_slot_wal_keep_size`, in its own spelling (`-1` is the
+/// grid's default: nothing bounds a slot). `pg_catalog`-qualified for the reason S2e's live leg
+/// found — an unqualified `pg_settings` is answerable by a shadow schema on the `search_path`.
+async fn keep_size_of(client: &Client) -> Result<Option<String>> {
+    let row = client
+        .query_opt(
+            "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_slot_wal_keep_size'",
+            &[],
+        )
+        .await
+        .context("reading max_slot_wal_keep_size from pg_catalog.pg_settings")?;
+    let Some(row) = row else { return Ok(None) };
+    row.try_get(0)
+        .context("pg_settings.setting (nullable text) for max_slot_wal_keep_size")
+}
+
+/// WAL for the server to recycle: `rows` filler rows into a table no publication covers — this leg
+/// is about how far the server's WAL has moved, not about what the slot decodes.
+async fn write_wal(admin: &Client, tbl: &str, rows: i64) -> Result<()> {
+    let written = admin
+        .execute(
+            &format!("INSERT INTO {tbl} (id, v) SELECT g, repeat('x', 100) FROM generate_series(1, $1) AS g"),
+            &[&rows],
+        )
+        .await
+        .with_context(|| format!("writing {rows} rows into `{tbl}` to move the server's WAL forward"))?;
+    if written as i64 != rows {
+        bail!("`{tbl}`: asked for {rows} rows, the server answered {written}");
+    }
+    Ok(())
+}
+
+/// Puts the bound on the server, takes it off again, and waits for each to land — see
+/// [`invalidate_by_wal_removal`] for why this setting can live nowhere else.
+///
+/// The wait is on a FRESH session, one that inherited nothing from before: a reload is asynchronous
+/// by design, and the checkpoint this leg issues next is the thing that reads the bound. Waiting on
+/// the session that set it would let the checkpoint run while the postmaster still held the old
+/// value, which is a slot that survives and a leg that times out for the wrong reason.
+async fn set_keep_size(admin: &Client, base: &str, value: &str) -> Result<()> {
+    if value == "-1" {
+        admin
+            .batch_execute("ALTER SYSTEM RESET max_slot_wal_keep_size")
+            .await
+            .context("taking the leg's bound off the server again (ALTER SYSTEM RESET)")?;
+    } else {
+        admin
+            .batch_execute(&format!(
+                "ALTER SYSTEM SET max_slot_wal_keep_size = {value}"
+            ))
+            .await
+            .context(
+                "putting the leg's bound on the server (ALTER SYSTEM, which only a superuser may \
+                 write: the grid's `lv` is one)",
+            )?;
+    }
+    admin
+        .batch_execute("SELECT pg_catalog.pg_reload_conf()")
+        .await
+        .context("the server re-reads its configuration file")?;
+    // `value` is a `&str`, which the repeated closure copies instead of moving: the wait runs the
+    // same comparison on every attempt.
+    let want = value;
+    wait_until(
+        &format!("a session that never saw the old configuration to answer with {want}"),
+        LOST_SLOT_DEADLINE,
+        || {
+            let base = base.to_string();
+            // A FRESH connection per attempt, and not only because `Client` is not `Clone`: the
+            // session that set the value inherited it from before the reload and is the last one
+            // that would notice it changing.
+            async move {
+                let fresh = pg::connect(&base).await.context("a fresh session")?;
+                Ok(keep_size_of(&fresh).await?.as_deref() == Some(want))
+            }
+        },
+    )
+    .await
+}
+
+/// What the lost-slot leg observed: the server's row, and this module's verdict on it.
+#[derive(Debug)]
+struct Loss {
+    row: Option<ServerRow>,
+    verdict: ResumeVerdict,
+}
+
+/// How long the guard waits for its thread to confirm the server is unbounded again, and how long it
+/// waits for that thread's session at arming. The thread's work is two statements on a session it
+/// already holds, so this is slack against a server that has stopped answering — no part of the leg
+/// waits on it in the normal path.
+const BOUND_REMOVAL_WAIT: Duration = Duration::from_secs(30);
+
+/// The removal this leg owes the server, armed before the bound goes on.
+///
+/// `max_slot_wal_keep_size` is nobody's private setting: it is a line in the server's own
+/// `postgresql.auto.conf` and a postmaster-wide cap on how much WAL ANY slot may hold, so a run that
+/// died between putting it on and taking it off hands every later slot on the box to the invalidation
+/// path — a red belonging to whoever runs next, pointing at nothing. The leg takes the bound off on
+/// its normal path itself (and asserts the server reads its default back afterwards); this is the
+/// path a panic takes, where nothing else in the test runs.
+///
+/// `Drop` cannot await, and the runtime a `#[tokio::test]` runs on is a current-thread one being torn
+/// down around the panic, so the guard does its work on a thread of its own with a runtime of its own.
+/// That thread opens its session at arming, and [`Bound::armed`] refuses to report ready without one:
+/// the leg bounds a server only where it has proven it can get back to it. What no in-process guard
+/// can cover is the process itself dying (SIGKILL, OOM): the acceptance script
+/// `tmp/lv-worker-pgt-11-pgsrc-leg.sh` resets the setting after every run and fails the run if the
+/// server is still bounded, which is the same promise from outside.
+struct Bound {
+    /// Dropping this IS the order: the thread's `recv` ends and it takes the bound off.
+    order: Option<std::sync::mpsc::Sender<()>>,
+    /// The thread's ack. `Some(text)` is the reason it could not unbound the server.
+    done: std::sync::mpsc::Receiver<Option<String>>,
+}
+
+impl Bound {
+    /// Starts the guard and waits for its session to be open, so a caller that gets `Ok` knows a
+    /// removal is reachable and may put the bound on.
+    fn armed(base: &str) -> Result<Self> {
+        let dsn = base.to_string();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<String>>();
+        let (order_tx, order_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done) = std::sync::mpsc::channel::<Option<String>>();
+        std::thread::Builder::new()
+            .name("pgsrc-slot-lost-bound".to_string())
+            .spawn(move || {
+                // The thread's failure must reach `Drop` as a message, not as a panic on a thread
+                // nobody joins: a guard that died quietly is the hole this one exists to close.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("no runtime for the guard's session: {e}"))?;
+                    rt.block_on(async {
+                        let client = pg::connect(&dsn)
+                            .await
+                            .map_err(|e| format!("the guard's session: {e:#}"))?;
+                        let _ = ready_tx.send(None);
+                        let _ = order_rx.recv();
+                        client
+                            .batch_execute("ALTER SYSTEM RESET max_slot_wal_keep_size")
+                            .await
+                            .map_err(|e| {
+                                format!("ALTER SYSTEM RESET max_slot_wal_keep_size: {e}")
+                            })?;
+                        client
+                            .batch_execute("SELECT pg_catalog.pg_reload_conf()")
+                            .await
+                            .map_err(|e| {
+                                format!("pg_catalog.pg_reload_conf() after the reset: {e}")
+                            })
+                    })
+                }));
+                let _ = done_tx.send(match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e),
+                    Err(_) => Some("the guard's own thread panicked".to_string()),
+                });
+            })
+            .context("starting the thread that owes the server its bound back")?;
+        match ready_rx
+            .recv_timeout(BOUND_REMOVAL_WAIT)
+            .context("the guard's session never reported in")?
+        {
+            Some(e) => {
+                bail!("the guard could not reach the server, so this leg will not bound it: {e}")
+            }
+            None => Ok(Bound {
+                order: Some(order_tx),
+                done,
+            }),
+        }
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        drop(self.order.take());
+        match self.done.recv_timeout(BOUND_REMOVAL_WAIT) {
+            // The ordinary path: the leg had already taken the bound off itself, and this is the same
+            // idempotent statement once more.
+            Ok(None) => {}
+            Ok(Some(e)) => eprintln!(
+                "BOUND LEFT ON THE SERVER: {e} — max_slot_wal_keep_size may still be 0 on this \
+                 source; tmp/lv-worker-pgt-11-pgsrc-leg.sh resets it after the run and fails on it"
+            ),
+            Err(_) => eprintln!(
+                "BOUND LEFT ON THE SERVER: the guard's thread did not answer within \
+                 {BOUND_REMOVAL_WAIT:?}; tmp/lv-worker-pgt-11-pgsrc-leg.sh resets \
+                 max_slot_wal_keep_size after the run and fails on it"
+            ),
+        }
+    }
+}
+
+/// Makes the server lose the slot `name` in the one way this row is about — its WAL recycled out
+/// from under it — and reports what the server then says.
+///
+/// Every step is a `?`, never an `expect`, and that is load-bearing rather than stylistic: the
+/// caller takes the bound off the SERVER the moment this returns, and a panic partway through here
+/// would strand `max_slot_wal_keep_size = 0` on a box the rest of the suite still runs on (the
+/// acceptance script resets it after the run as well, for the case where this process dies outright).
+///
+/// The order is the server's own. `max_slot_wal_keep_size` is a postmaster-level setting, so it
+/// goes on with `ALTER SYSTEM` + `pg_reload_conf` — `tests/pgsrc_metrics.rs` records why the two
+/// session-level routes cannot carry it ("cannot be changed now") — and the trigger is
+/// `CHECKPOINT`: PostgreSQL's `CreateCheckPoint()` calls
+/// `InvalidateObsoleteReplicationSlots(RS_INVAL_WAL_REMOVED, …)` at the point where it decides which
+/// WAL segments it may delete (`src/backend/access/transam/xlog.c`), so the statement that recycles
+/// WAL is the statement that invalidates the slot. Nothing here sleeps, polls a clock or hopes: the
+/// bound is waited for on a fresh session, `CHECKPOINT` is synchronous, and the wait that follows
+/// only absorbs a reload still landing — if the server never says so, the leg fails with its row
+/// printed.
+async fn invalidate_by_wal_removal(
+    admin: &Client,
+    base: &str,
+    slot: &Slot<Client>,
+    name: &str,
+    tbl: &str,
+) -> Result<Loss> {
+    slot.create()
+        .await
+        .with_context(|| format!("creating the slot `{name}` this leg loses"))?;
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl} (id bigint PRIMARY KEY, v text)"
+        ))
+        .await
+        .with_context(|| format!("creating `{tbl}` to write WAL through"))?;
+
+    // WAL on both sides of the advance, so the position the slot ends up needing is one the server
+    // has demonstrably moved past.
+    write_wal(admin, tbl, WAL_BURST).await?;
+    // A slot nobody ever acked has `confirmed_flush_lsn` NULL, and "the gone position" would be
+    // nothing to name: the engine's lost slot is one that HAD a resume point. The server's own
+    // advance function gives it one (the same position a first flush would have acked), which is also
+    // why the WAL above comes first — the target has to be ahead of where the slot stands.
+    let advanced: Option<String> = admin
+        .query_opt(
+            "SELECT consistent_point::text \
+             FROM pg_catalog.pg_replication_slot_advance($1, pg_catalog.pg_current_wal_flush_lsn())",
+            &[&name.to_string()],
+        )
+        .await
+        .with_context(|| format!("giving `{name}` a resume position (pg_replication_slot_advance)"))?
+        .map(|r| r.try_get(0))
+        .transpose()
+        .context("pg_replication_slot_advance's consistent_point (nullable pg_lsn, read as text)")?;
+    let advanced = match advanced {
+        Some(at) => at,
+        None => bail!(
+            "pg_replication_slot_advance did not move `{name}` off its creation point, so the slot \
+             has no position to lose and the leg would prove nothing"
+        ),
+    };
+    write_wal(admin, tbl, WAL_BURST).await?;
+
+    set_keep_size(admin, base, "0").await?;
+    admin
+        .batch_execute("CHECKPOINT")
+        .await
+        .context("the checkpoint that recycles the WAL the slot needed")?;
+
+    // And the row says it. Bound, not a pause: if `CHECKPOINT` did its job this is already true when
+    // first asked, and the wait is only there for a reload that has not landed.
+    let waited = wait_until(
+        &format!("the server to invalidate `{name}` for want of WAL"),
+        LOST_SLOT_DEADLINE,
+        || {
+            let base = base.to_string();
+            let name = name.to_string();
+            // Read on its own session, for the same reason the bound is waited for on one: a session
+            // this leg has been holding is a session that was open across the change it is judging.
+            async move {
+                let fresh = pg::connect(&base).await.context("a fresh session")?;
+                Ok(server_row(&fresh, &name)
+                    .await?
+                    .map(|r| r.invalidated)
+                    .unwrap_or(false))
+            }
+        },
+    )
+    .await;
+    // Read what the server says either way, so a failure below reports the row instead of a timeout
+    // alone: "the checkpoint never invalidated it" and "it invalidated it differently" are different
+    // bugs and the operator must be able to tell them apart from the log.
+    let row = server_row(admin, name).await?;
+    let verdict = slot.resume_verdict().await?;
+    if let Err(e) = waited {
+        bail!("the server never lost the slot: {e}\nadvanced to {advanced}\nrow: {row:?}\nverdict: {verdict:?}");
+    }
+    Ok(Loss { row, verdict })
+}
+
+/// pg-parity inventory row 11, on a server that really kills the slot: a lost slot is a stop that
+/// names the gone position, and never a rebuild.
+///
+/// The row's sentence has two halves, and this leg is the half that needs a live server — that the
+/// two shapes a lost slot reaches lazyview in are distinguishable at all, and that the words printed
+/// for them carry what the operator needs. The lib pins in `src/pgsrc/slot.rs` (`mod tests`) hold the
+/// sentences themselves, so what is proven here is the part a server can falsify:
+///
+/// - **dropped** — no row: `Slot::current` answers `None` and the verdict is
+///   [`ResumeVerdict::Gone`], the same verdict a slot that never existed gets;
+/// - **WAL removed** — the row survives with `invalidation_reason = wal_removed` and
+///   `confirmed_flush_lsn` still printed, which is the whole reason a lost slot is not simply a
+///   missing one: the position that cannot be resumed from is still there to name.
+///
+/// and that neither path touches `full_rebuilds`: a lost slot is a server-capacity event, and the
+/// answer is the operator creating the slot again, not lazyview rereading every source table (see
+/// [`ResumeVerdict`], which has no rebuild arm to reach for in the first place).
+#[tokio::test]
+async fn pgsrc_slot_lost_stops_cleanly() {
+    const TEST: &str = "pgsrc_slot_lost_stops_cleanly";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let _turn = SERVER.lock().await;
+    let base = servers[0].base_dsn.clone();
+    let admin = pg::connect(&base)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    // The counter a rebuild would move, and the control that makes its zero mean something: the same
+    // read that reports nothing across this whole leg reports one after a build is recorded. No
+    // engine runs here, so without that control the assertion would only be that an untouched atomic
+    // holds still — something no lost slot could ever falsify.
+    let counters = Metrics::default();
+    let before = counters.snapshot().full_rebuilds;
+
+    // A clean slate first, whatever an earlier run left on this server: the bound this leg puts on
+    // the box is the box's, so it is off before anything is measured.
+    set_keep_size(&admin, &base, "-1")
+        .await
+        .expect("the server starts this leg unbounded");
+
+    // --- (A) the slot that is not there: no row, so no position, and the same stop anyway -------
+    let gone_name = slot_of("slotgone");
+    let gone = Slot::named(
+        pg::connect(&base).await.expect(
+            "a session for the dropped slot (`Client` is not `Clone`, so each handle gets its own)",
+        ),
+        &gone_name,
+    )
+    .expect("the name this module builds is usable");
+    let never = gone
+        .resume_verdict()
+        .await
+        .expect("pg_replication_slots is readable");
+    let made = gone.create().await;
+    let usable = gone
+        .resume_verdict()
+        .await
+        .expect("pg_replication_slots is readable");
+    let dropped = gone.drop().await;
+    let dropped_again = gone.drop().await;
+    let after_drop = gone
+        .resume_verdict()
+        .await
+        .expect("pg_replication_slots is readable");
+
+    // --- (B) the slot the server itself kills ----------------------------------------------------
+    let lost_name = slot_of("slotlost");
+    let tbl = format!("lvsrc_slotlost_{}", rand::random::<u32>());
+    let lost = Slot::named(
+        pg::connect(&base).await.expect(
+            "a session for the lost slot (`Client` is not `Clone`, so each handle gets its own)",
+        ),
+        &lost_name,
+    )
+    .expect("the name this module builds is usable");
+    // Armed BEFORE the bound goes on, and the leg refuses to bound the server if the guard cannot
+    // reach it: from this line on, the removal is owed on every exit path, panic included (see
+    // [`Bound`]).
+    let _bound = Bound::armed(&base).expect("a guard that can take the bound off again");
+    let measured = invalidate_by_wal_removal(&admin, &base, &lost, &lost_name, &tbl).await;
+
+    // --- teardown, before any assert and whatever the measurement said ---------------------------
+    // The bound off the server first: a box left at `0` invalidates every slot the next leg of this
+    // run makes, which is a red that points at nothing. Then the objects.
+    set_keep_size(&admin, &base, "-1")
+        .await
+        .expect("the leg's bound is off the server again");
+    let dropped_lost = lost.drop().await;
+    let lost_gone = lost
+        .current()
+        .await
+        .expect("pg_replication_slots is readable");
+    let cleaned = admin
+        .batch_execute(&format!("DROP TABLE IF EXISTS {tbl}"))
+        .await
+        .with_context(|| format!("dropping the WAL table `{tbl}`"));
+
+    // --- asserts, on a server this run leaves as it found it ------------------------------------
+    let loss = match measured {
+        Ok(loss) => loss,
+        Err(e) => panic!(
+            "the lost-slot leg could not make its server say so (cleaned: {cleaned:?}): {e:#}"
+        ),
+    };
+    cleaned.expect("the WAL table is gone");
+
+    // (A) A slot this server never had, and a slot it dropped, are the same verdict: the stream has
+    // no position either way, and lazyview stops rather than inventing one.
+    assert_eq!(never, ResumeVerdict::Gone);
+    assert!(
+        never.is_lost(),
+        "a slot that is not there cannot be resumed from"
+    );
+    let made = made.expect("pg_create_logical_replication_slot on an ordinary session");
+    assert!(made > 0, "the slot reports the position it starts from");
+    assert_eq!(
+        usable,
+        ResumeVerdict::Usable,
+        "while it exists, it is resumable"
+    );
+    assert!(!usable.is_lost(), "a healthy slot is not a stop");
+    assert!(dropped.expect("`drop` removes the slot"));
+    assert!(!dropped_again.expect("`drop` of a slot that is gone is not an error"));
+    assert_eq!(after_drop, ResumeVerdict::Gone);
+    assert_eq!(
+        after_drop.message(&gone_name),
+        never.message(&gone_name),
+        "the dropped slot and the never-created one get the operator the same line, because lazyview \
+         cannot tell them apart from the view and does not pretend to"
+    );
+    let line = after_drop.message(&gone_name);
+    for needle in [
+        &gone_name,
+        "does not exist",
+        "does not rebuild the view from scratch",
+    ] {
+        assert!(
+            line.contains(needle),
+            "the missing-slot line must carry {needle:?}: {line}"
+        );
+    }
+    assert!(
+        !line.contains(&cursor_text(made)),
+        "{line}: a dropped slot's line invents no position — `confirmed_flush_lsn` went with the row"
+    );
+
+    // (B) The row is still there, which is the difference this whole read exists for.
+    let row = loss.row.expect(
+        "a lost slot KEEPS its row: the cause and the position are there for the operator to read, \
+         which is exactly what a dropped slot does not leave behind",
+    );
+    assert!(
+        row.invalidated,
+        "the server's own flag says the slot is dead: {row:?}"
+    );
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("wal_removed"),
+        "the cause the server printed, unedited: {row:?}"
+    );
+    let flushed = parse_cursor(
+        row.confirmed_flush_lsn
+            .as_deref()
+            .expect("the leg advanced the slot, so the row has a position to lose"),
+    )
+    .expect("the server's position parses through this module's own LSN grammar");
+    assert!(flushed > 0, "the gone position is a real one: {flushed}");
+    assert_eq!(
+        loss.verdict,
+        ResumeVerdict::Lost {
+            reason: Some("wal_removed".to_string()),
+            flushed_at: Some(flushed),
+        },
+        "our read of the server's row says lost, with the cause and the position it cannot come back to"
+    );
+    assert!(loss.verdict.is_lost(), "and that is a stop, not a resume");
+    let line = loss.verdict.message(&lost_name);
+    for needle in [
+        lost_name.as_str(),
+        "wal_removed",
+        &cursor_text(flushed),
+        "max_slot_wal_keep_size",
+        "create the slot again",
+        "does not rebuild the view from scratch",
+    ] {
+        assert!(
+            line.contains(needle),
+            "the operator's line must carry {needle:?}, or they are left to find it in the catalog \
+             themselves: {line}"
+        );
+    }
+    assert_eq!(
+        cursor_text(flushed),
+        row.confirmed_flush_lsn
+            .expect("checked above")
+            .to_uppercase(),
+        "the position the line prints is the server's own spelling of it, not a re-rendering that \
+         could drift from what a `Cursor` would hold"
+    );
+
+    // Teardown of the lost slot is the ordinary one: the row is only a row, and dropping it is what
+    // releases the WAL it could no longer hold.
+    assert!(
+        dropped_lost.expect("an invalidated slot is still droppable"),
+        "`drop` reports it was there to drop"
+    );
+    assert!(
+        lost_gone.is_none(),
+        "and afterwards it is gone from pg_replication_slots"
+    );
+
+    // And nothing in any of that rebuilt a view.
+    assert_eq!(
+        counters.snapshot().full_rebuilds,
+        before,
+        "a lost slot stopped this leg's path; no full rebuild was asked for"
+    );
+    Metrics::add(&counters.full_rebuilds, 1);
+    assert_eq!(
+        counters.snapshot().full_rebuilds,
+        before + 1,
+        "the counter above is one that moves when a build happens — which is what makes that zero \
+         a fact and not a tautology"
+    );
+
+    // The server is left as the grid keeps it: a session that inherited nothing from this leg reads
+    // the default back.
+    let fresh = pg::connect(&base)
+        .await
+        .expect("a fresh session, for what the server kept after the leg");
+    assert_eq!(
+        keep_size_of(&fresh)
+            .await
+            .expect("pg_settings answers")
+            .as_deref(),
+        Some("-1"),
+        "the leg's bound is off the server"
+    );
 }

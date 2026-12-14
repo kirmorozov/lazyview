@@ -308,7 +308,9 @@ impl SlotState {
     /// Why the server says this slot is gone, or `None` while the row is usable. An empty string
     /// reads as `None`: a server that printed nothing said nothing.
     pub fn lost_reason(&self) -> Option<&str> {
-        self.invalidation_reason.as_deref().filter(|r| !r.is_empty())
+        self.invalidation_reason
+            .as_deref()
+            .filter(|r| !r.is_empty())
     }
 
     /// Whether the server says the position in [`SlotState::confirmed_flush_lsn`] can never be
@@ -1045,7 +1047,10 @@ mod tests {
         let ok = verdict_of(Some(&row(None, Some(at))));
         assert_eq!(ok, ResumeVerdict::Usable);
         assert!(!ok.is_lost());
-        assert_eq!(ok.message("lv_orders_eu_1"), "replication slot lv_orders_eu_1 is usable");
+        assert_eq!(
+            ok.message("lv_orders_eu_1"),
+            "replication slot lv_orders_eu_1 is usable"
+        );
         // The three causes the server prints, each carried through to the line verbatim: an
         // operator who sees `rows_removed` needs a different fix than one who sees `wal_removed`,
         // so the word the server chose must survive to the log.
@@ -1064,12 +1069,18 @@ mod tests {
             assert!(v.is_lost(), "{reason} is a stop");
             let line = v.message("lv_orders_eu_1");
             assert!(line.contains("lv_orders_eu_1"), "{line}");
-            assert!(line.contains(reason), "{line} names the cause the server gave");
+            assert!(
+                line.contains(reason),
+                "{line} names the cause the server gave"
+            );
             assert!(
                 line.contains(&cursor_text(at)),
                 "{line} names the gone position in the text a Cursor holds"
             );
-            assert!(line.contains("max_slot_wal_keep_size"), "{line} names the usual fix");
+            assert!(
+                line.contains("max_slot_wal_keep_size"),
+                "{line} names the usual fix"
+            );
             assert!(
                 line.contains("does not rebuild the view from scratch"),
                 "{line} refuses the rebuild in the same breath it mentions one"
@@ -1080,19 +1091,33 @@ mod tests {
         let whyless = verdict_of(Some(&row(Some(""), Some(at))));
         assert_eq!(
             whyless,
-            ResumeVerdict::Lost { reason: None, flushed_at: Some(at) },
+            ResumeVerdict::Lost {
+                reason: None,
+                flushed_at: Some(at)
+            },
             "an empty reason is the server saying nothing, not a cause"
         );
         assert!(whyless.is_lost());
-        assert!(whyless.message("lv_s").contains("no reason"), "{}", whyless.message("lv_s"));
+        assert!(
+            whyless.message("lv_s").contains("no reason"),
+            "{}",
+            whyless.message("lv_s")
+        );
         // The slot the server never advanced has no position to name, and the line says so rather
         // than printing `0/0` as though that were a place to resume from.
         let fresh = verdict_of(Some(&row(Some("wal_removed"), None)));
         assert_eq!(
             fresh,
-            ResumeVerdict::Lost { reason: Some("wal_removed".into()), flushed_at: None }
+            ResumeVerdict::Lost {
+                reason: Some("wal_removed".into()),
+                flushed_at: None
+            }
         );
-        assert!(!fresh.message("lv_s").contains("0/0"), "{}", fresh.message("lv_s"));
+        assert!(
+            !fresh.message("lv_s").contains("0/0"),
+            "{}",
+            fresh.message("lv_s")
+        );
         // And the shape that is NOT a lost slot: no row at all. Same stop, different sentence,
         // because the operator's play differs — there is no cause to read in the catalog, because
         // there is nothing left to read.
@@ -1100,9 +1125,18 @@ mod tests {
         assert_eq!(gone, ResumeVerdict::Gone);
         assert!(gone.is_lost());
         let line = gone.message("lv_orders_eu_1");
-        assert!(line.contains("lv_orders_eu_1") && line.contains("does not exist"), "{line}");
-        assert!(line.contains("does not rebuild the view from scratch"), "{line}");
-        assert!(!line.contains("0/1C298628"), "{line}: a dropped slot has no position to name");
+        assert!(
+            line.contains("lv_orders_eu_1") && line.contains("does not exist"),
+            "{line}"
+        );
+        assert!(
+            line.contains("does not rebuild the view from scratch"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("0/1C298628"),
+            "{line}: a dropped slot has no position to name"
+        );
 
         // The guarantee is structural, not a string: the enum has exactly these three arms, so a
         // future "or just rebuild it" has nowhere to go but a compile error here. (The match below
@@ -1114,7 +1148,10 @@ mod tests {
                 ResumeVerdict::Gone => "gone",
             }
         }
-        let arms: Vec<&str> = [&ok, &whyless, &fresh, &gone].iter().map(|v| arm(v)).collect();
+        let arms: Vec<&str> = [&ok, &whyless, &fresh, &gone]
+            .iter()
+            .map(|v| arm(v))
+            .collect();
         assert_eq!(arms, vec!["usable", "lost", "lost", "gone"]);
 
         // The counter a rebuild would move does not move on any of these paths — and the control two
@@ -1128,9 +1165,17 @@ mod tests {
             let _ = v.message("lv_orders_eu_1");
             let _ = verdict_of(Some(&row(Some("wal_removed"), Some(at))));
         }
-        assert_eq!(m.snapshot().full_rebuilds, before, "a lost slot is a stop, not a rebuild");
+        assert_eq!(
+            m.snapshot().full_rebuilds,
+            before,
+            "a lost slot is a stop, not a rebuild"
+        );
         crate::metrics::Metrics::add(&m.full_rebuilds, 1);
-        assert_eq!(m.snapshot().full_rebuilds, before + 1, "the counter this test reads is live");
+        assert_eq!(
+            m.snapshot().full_rebuilds,
+            before + 1,
+            "the counter this test reads is live"
+        );
     }
 
     /// The same rule read off this module's own statements: the view is only ever selected from,
