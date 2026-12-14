@@ -305,7 +305,9 @@ jobs:
         #
         # Advisory like every other step here (`continue-on-error` on the job): the red is an owner issue,
         # which `throughput-guard-report` below opens, not a gate that closes anyone's merge. A guard with
-        # a week of measured nights does not yet get to do that.
+        # a week of measured nights does not yet get to do that. The re-measure command is single-quoted on
+        # purpose: `$LV_GUARD_REMEASURE_LOG` is the guard's variable, set when it runs the command, and a
+        # shell that expanded it here would expand it to nothing (the guard's --self-test pins that contract).
         if: ${{ !cancelled() }}
         timeout-minutes: 35
         env:
