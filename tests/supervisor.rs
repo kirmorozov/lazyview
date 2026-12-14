@@ -398,9 +398,10 @@ struct Run {
 
 impl Run {
     /// Starts one leg: a fresh source schema with the case's fixtures, its views inserted, and an
-    /// engine that keeps them on `family`'s target. `tag` names the schemas (so a case that runs
-    /// the pair twice says which run made which schema), and is the `leg` field of the `PG-LEG`
-    /// line the CI step counts.
+    /// engine that keeps them on `family`'s target. `tag` names the schemas (so a case that runs the
+    /// pair twice, like the hot-unit case with its two batch windows, says which run made which
+    /// schema) and is the tag of the leg's PostgreSQL schema, whose name every message of the
+    /// PostgreSQL leg quotes.
     ///
     /// `Ok(None)` is the PostgreSQL family's answer when the run publishes no PostgreSQL server
     /// (with [`pg_target_or_note`]'s note): the caller moves on to the next leg, and where the
@@ -508,8 +509,9 @@ impl Run {
                 tokio::spawn(async move { pg_hold(pgdb, &view, upto, tx).await })
             }
         };
-        rx.await
-            .map_err(|e| anyhow!("the lock holder of {what} died before it held the locks: {e}"))??;
+        rx.await.map_err(|e| {
+            anyhow!("the lock holder of {what} died before it held the locks: {e}")
+        })??;
         Ok(Guard {
             held: Some(held),
             what,
@@ -523,18 +525,19 @@ impl Run {
     /// counted against.
     async fn finish(self) {
         let Run {
-            leg, ctx, eng, pgdb, ..
+            leg,
+            ctx,
+            eng,
+            pgdb,
+            ..
         } = self;
-        let mut eng = eng;
+        let eng = eng;
         if let Err(e) = eng.stop().await {
             ctx.log(format!("{leg}: engine stop failed: {e:#}"));
         }
         if let Some(pgdb) = pgdb.as_ref() {
             if let Err(e) = pg::drop_dbs(std::slice::from_ref(pgdb)).await {
-                ctx.log(format!(
-                    "{leg}: dropping {} failed: {e:#}",
-                    pgdb.schema
-                ));
+                ctx.log(format!("{leg}: dropping {} failed: {e:#}", pgdb.schema));
             }
         }
     }
@@ -551,7 +554,9 @@ async fn mysql_hold(
     let r = async {
         exec(&mut c, "START TRANSACTION").await?;
         let _: Vec<mysql_async::Row> = c
-            .query(format!("SELECT id FROM {view} WHERE id <= {upto} FOR UPDATE"))
+            .query(format!(
+                "SELECT id FROM {view} WHERE id <= {upto} FOR UPDATE"
+            ))
             .await?;
         Ok(())
     }
@@ -621,13 +626,16 @@ impl Drop for Guard {
 
 /// Whether a PostgreSQL error is the target's own way of saying this lock attempt did not win: a
 /// deadlock it broke (40P01), a serialization failure (40001), or a lock that did not come within
-/// the holding session's `lock_timeout` (55P03). The counterpart of
-/// `common::workload::txn_retryable` on the MySQL side, spelled with the SQLSTATEs the server
-/// answers with rather than a driver's constant list.
+/// the holding session's `lock_timeout` (55P03). The counterpart of the MySQL side's retryable
+/// list, spelled with the server's own conditions — the ones `src/target/mod.rs:744` and
+/// `src/pgsrc/fence.rs:187` already name, rather than a driver's list of error numbers.
 fn pg_lock_retryable(e: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
     matches!(
-        e.code().map(|c| c.code()),
-        Some("40P01") | Some("40001") | Some("55P03")
+        e.code(),
+        Some(&SqlState::T_R_DEADLOCK_DETECTED)
+            | Some(&SqlState::T_R_SERIALIZATION_FAILURE)
+            | Some(&SqlState::LOCK_NOT_AVAILABLE)
     )
 }
 
@@ -644,7 +652,8 @@ async fn pg_locker(pgdb: pg::PgDb, stop: Arc<AtomicBool>) -> Result<u64> {
             c.batch_execute("SET LOCAL lock_timeout = '5s'").await?;
             let sql = format!("SELECT id FROM s_ctr WHERE id <= {} FOR UPDATE", HOT / 3);
             c.query(sql.as_str(), &[]).await?;
-            c.query("SELECT grp FROM s_grp WHERE grp <= 3 FOR UPDATE", &[]).await?;
+            c.query("SELECT grp FROM s_grp WHERE grp <= 3 FOR UPDATE", &[])
+                .await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
             c.batch_execute("COMMIT").await
         }
@@ -677,15 +686,14 @@ async fn pg_monitor(pgdb: pg::PgDb, stop: Arc<AtomicBool>) -> Result<u64> {
         for view in ["s_ctr", "s_join"] {
             let sql = format!("SELECT id::text, seq::text FROM {view} WHERE id <= {HOT}");
             for r in c.query(sql.as_str(), &[]).await? {
-                let (Some(id), Some(seq)) = (
-                    r.get::<_, Option<String>>(0),
-                    r.get::<_, Option<String>>(1),
-                ) else {
+                let (Some(id), Some(seq)) =
+                    (r.get::<_, Option<String>>(0), r.get::<_, Option<String>>(1))
+                else {
                     continue;
                 };
-                let id = id
-                    .parse::<i64>()
-                    .map_err(|e| anyhow!("{}.{view}: id {id:?} is not a number: {e}", pgdb.schema))?;
+                let id = id.parse::<i64>().map_err(|e| {
+                    anyhow!("{}.{view}: id {id:?} is not a number: {e}", pgdb.schema)
+                })?;
                 let seq = seq.parse::<i64>().map_err(|e| {
                     anyhow!(
                         "{}.{view}: row {id}'s seq {seq:?} is not a number: {e}",
@@ -708,7 +716,6 @@ async fn pg_monitor(pgdb: pg::PgDb, stop: Arc<AtomicBool>) -> Result<u64> {
     }
     Ok(polls)
 }
-
 
 /// Hot units across consecutive flushes, chunks of 7 units, 4 reads and 4 writes in flight,
 /// batch windows 0 and 200 ms; the view tables are locked now and then. Both target families
