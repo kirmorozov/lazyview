@@ -349,8 +349,7 @@ async fn assert_ours_unchanged(
     state: anyhow::Result<Option<SlotState>>,
     dropped: anyhow::Result<bool>,
 ) {
-    let consistent =
-        made.unwrap_or_else(|e| panic!("our own slot `{name}` is accepted: {e:#}"));
+    let consistent = made.unwrap_or_else(|e| panic!("our own slot `{name}` is accepted: {e:#}"));
     assert!(consistent > 0, "the new slot reports its position");
     let state = state
         .unwrap_or_else(|e| panic!("our kind of row reads back without a refusal: {e:#}"))
@@ -394,7 +393,15 @@ async fn pgsrc_slot_refuses_physical_slot_of_our_name() {
         let ours_made = ours_create(&dsn, &name).await;
         let ours_state = read_as_ours(&dsn, &name).await;
         let ours_dropped = ours_drop(&dsn, &name).await;
-        (here, made, refused, cleared, ours_made, ours_state, ours_dropped)
+        (
+            here,
+            made,
+            refused,
+            cleared,
+            ours_made,
+            ours_state,
+            ours_dropped,
+        )
     })
     .await
     .expect("the physical-name leg finishes within the bound");
@@ -405,13 +412,11 @@ async fn pgsrc_slot_refuses_physical_slot_of_our_name() {
     let e = refused.expect_err("a PHYSICAL slot of our name is refused at the read");
     let words = format!("{e:#}");
     assert_refusal(&words, &name, &here);
-    assert!(words.contains("PHYSICAL"), "…and says what the row is: {words}");
-    assert_ours_unchanged(
-        &name,
-        ours_made,
-        ours_state,
-        ours_dropped,
-    ).await;
+    assert!(
+        words.contains("PHYSICAL"),
+        "…and says what the row is: {words}"
+    );
+    assert_ours_unchanged(&name, ours_made, ours_state, ours_dropped).await;
 }
 
 /// A LOGICAL slot of ANOTHER PLUGIN under our name — what a colleague's pipeline or a
@@ -445,7 +450,15 @@ async fn pgsrc_slot_refuses_other_plugin_slot_of_our_name() {
         let ours_made = ours_create(&dsn, &name).await;
         let ours_state = read_as_ours(&dsn, &name).await;
         let ours_dropped = ours_drop(&dsn, &name).await;
-        (here, made, refused, cleared, ours_made, ours_state, ours_dropped)
+        (
+            here,
+            made,
+            refused,
+            cleared,
+            ours_made,
+            ours_state,
+            ours_dropped,
+        )
     })
     .await
     .expect("the other-plugin-name leg finishes within the bound");
@@ -460,12 +473,7 @@ async fn pgsrc_slot_refuses_other_plugin_slot_of_our_name() {
         words.contains("test_decoding"),
         "…and says the plugin the row has: {words}"
     );
-    assert_ours_unchanged(
-        &name,
-        ours_made,
-        ours_state,
-        ours_dropped,
-    ).await;
+    assert_ours_unchanged(&name, ours_made, ours_state, ours_dropped).await;
 }
 
 /// A logical **pgoutput** slot of ANOTHER DATABASE under our name: `pg_replication_slots` is
@@ -540,10 +548,5 @@ async fn pgsrc_slot_refuses_slot_of_another_database() {
         words.contains(&format!("`{other_db}`")),
         "…and says the database the row belongs to: {words}"
     );
-    assert_ours_unchanged(
-        &name,
-        ours_made,
-        ours_state,
-        ours_dropped,
-    ).await;
+    assert_ours_unchanged(&name, ours_made, ours_state, ours_dropped).await;
 }

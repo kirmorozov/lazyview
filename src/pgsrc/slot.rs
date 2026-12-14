@@ -649,15 +649,15 @@ impl<C: GenericClient> Slot<C> {
         let slot_type: Option<String> = row.try_get(4).context(
             "pg_replication_slots.slot_type (text; 'logical' or 'physical' for a slot that exists)",
         )?;
-        let plugin: Option<String> = row.try_get(5).context(
-            "pg_replication_slots.plugin (name::text cast; NULL for a physical slot)",
-        )?;
-        let database: Option<String> = row.try_get(6).context(
-            "pg_replication_slots.database (name::text cast; NULL for a physical slot)",
-        )?;
-        let here: Option<String> = row.try_get(7).context(
-            "current_database() (name::text cast; the database this session is on)",
-        )?;
+        let plugin: Option<String> = row
+            .try_get(5)
+            .context("pg_replication_slots.plugin (name::text cast; NULL for a physical slot)")?;
+        let database: Option<String> = row
+            .try_get(6)
+            .context("pg_replication_slots.database (name::text cast; NULL for a physical slot)")?;
+        let here: Option<String> = row
+            .try_get(7)
+            .context("current_database() (name::text cast; the database this session is on)")?;
         let Some(here) = here else {
             // Not the operator's mistake — the server answered the row but not its own session.
             // Nothing can be compared without it, and a silent skip of the database half of the
@@ -1033,17 +1033,29 @@ mod tests {
     fn a_foreign_slot_of_our_name_is_refused_at_the_read() {
         // Ours, exactly as this module's own `create` makes it: the check is silent.
         assert_eq!(
-            slot_kind_refusal("lv_s", "lvtest", Some("logical"), Some("pgoutput"), Some("lvtest")),
+            slot_kind_refusal(
+                "lv_s",
+                "lvtest",
+                Some("logical"),
+                Some("pgoutput"),
+                Some("lvtest")
+            ),
             None
         );
         // What every refusal must carry: the name (whose slot), what it is (said per case
         // below), what lazyview needs (the three words), and the promise we touch nothing.
         let says = |e: &str| {
             assert!(e.contains("lv_s"), "the refusal must name the slot: {e}");
-            assert!(e.contains("LOGICAL"), "…must say what lazyview needs (kind): {e}");
+            assert!(
+                e.contains("LOGICAL"),
+                "…must say what lazyview needs (kind): {e}"
+            );
             assert!(e.contains("pgoutput"), "…(plugin): {e}");
             assert!(e.contains("`lvtest`"), "…(its own database): {e}");
-            assert!(e.contains("never changes or drops"), "…and that we touch nothing: {e}");
+            assert!(
+                e.contains("never changes or drops"),
+                "…and that we touch nothing: {e}"
+            );
         };
         // (1) A PHYSICAL replication slot wearing our name — the `failover`-NULL case the #689
         // comment names: below this check it was read as ours, its NULLs folded to a usable
@@ -1090,14 +1102,22 @@ mod tests {
         }
         // The server's own spellings are lowercase and the comparison does not fold: a
         // lookalike that is not the server's word is a mismatch, not a match.
-        assert!(
-            slot_kind_refusal("lv_s", "lvtest", Some("Logical"), Some("pgoutput"), Some("lvtest"))
-                .is_some()
-        );
-        assert!(
-            slot_kind_refusal("lv_s", "lvtest", Some("logical"), Some("PGOUTPUT"), Some("lvtest"))
-                .is_some()
-        );
+        assert!(slot_kind_refusal(
+            "lv_s",
+            "lvtest",
+            Some("Logical"),
+            Some("pgoutput"),
+            Some("lvtest")
+        )
+        .is_some());
+        assert!(slot_kind_refusal(
+            "lv_s",
+            "lvtest",
+            Some("logical"),
+            Some("PGOUTPUT"),
+            Some("lvtest")
+        )
+        .is_some());
         // And our own slot passes on any database's name: nothing here is lvtest-shaped.
         assert_eq!(
             slot_kind_refusal(
