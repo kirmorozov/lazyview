@@ -6988,6 +6988,14 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
             p.log_tail(20)
         )
     })?;
+    // What the process list said about the statement at the moment of the kill: the evidence that
+    // `kill -9` interrupted a build IN FLIGHT (a finished build leaves a VALID index, and (d) fails),
+    // and the backend the crash was about to orphan.
+    let parked = pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?;
+    let (bpid, _, bsecs, bwait_type, bwait) = parked
+        .first()
+        .cloned()
+        .with_context(|| format!("{CASE} (c): the parked build left the process list before the kill"))?;
     let pid = p.pid();
     p.kill_now()?;
     engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
@@ -7025,6 +7033,12 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         "{CASE} (d): `{schema}`.`{VIEW}` already carries a VALID index over (total) ({got:?}) \
          although the only build of it was killed while it waited — the aftermath this case plants \
          is not there",
+    );
+    eprintln!(
+        "MEASURED {CASE} (c,d) [{}]: the engine's own build of `{dead_name}` had waited {bsecs:.1} s \
+         on {bwait_type}/{bwait} when the engine was `kill -9`'d (backend {bpid}); the aftermath is \
+         exactly one INVALID index and no valid one over (total) (the table carries {got:?})",
+        server.flavor,
     );
 
     // (e) rows taken while the engine is down, and the restart behind the SAME gate: the view serves,
@@ -7090,7 +7104,9 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         scraped.counter("full_rebuilds"),
         p2.log_tail(25)
     );
-    println!(
+    // stderr, like `PG-LEG` and `SKIP`: libtest throws a PASSING test's stdout away, and these
+    // numbers are the run's evidence, not only its failure message.
+    eprintln!(
         "MEASURED {CASE} (e) [{}]: serving {} ms after the spawn, the resume pass's build parked \
          behind an idle transaction (general session lock_timeout {LOCK_WAIT_S} s)",
         server.flavor,
@@ -7099,6 +7115,7 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
 
     // (f) the gate goes, and the sweep runs: the INVALID index is dropped and the declared key is
     // built valid, under the SAME physical name the killed build had.
+    let t_sweep = std::time::Instant::now();
     pg::pg_release_gate(&gate).await?;
     let swept = wait_until(
         "the INVALID index swept and the declared index built valid",
@@ -7129,6 +7146,12 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         "{CASE} (f): the sweep built the declared key as `{name}` while the interrupted build had \
          left `{dead_name}`: the same declaration must converge under one physical name, or every \
          interrupted build leaves a differently-named index behind ({got:?})",
+    );
+    eprintln!(
+        "MEASURED {CASE} (f) [{}]: `{dead_name}` swept and `{name}` built valid {} ms after the \
+         gate was released",
+        server.flavor,
+        t_sweep.elapsed().as_millis(),
     );
 
     // (g) ONCE, and not again: more than two RECHECK periods of the engine's own clock, during which
@@ -7179,9 +7202,9 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         "{CASE} (g): the engine died after converging the interrupted build; log tail:\n{}",
         p2.log_tail(25)
     );
-    println!(
+    eprintln!(
         "MEASURED {CASE} (g) [{}]: `{name}` (oid {}, relfilenode {}) unchanged across {polls} polls \
-         over {:?}",
+         over {:?}, rows still landing",
         server.flavor,
         ident.0,
         ident.1,
