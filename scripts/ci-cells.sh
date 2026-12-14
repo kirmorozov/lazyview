@@ -332,14 +332,15 @@ tests/xa.rs                              base lts slow pg
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/bench_throughput.rs                base lts slow pg
 # the lag trio and the statistics contract (pg-parity row 8, O2/P5, 2026-12-14): four tests of
-# two suites now run each scenario a second time over a PostgreSQL TARGET (the fan writes to pg,
-# the source stays MySQL), and the only job with that pair (mysql84 next to pg17) is
-# integration-pg: the LEGS lines below hand the four names to it and the two ci.yml steps
-# "health (postgres target)" and "view_stats (postgres target)" run them by name with the PG-LEG
-# pins. Unlike tests/xa.rs above these legs do NOT take the tests out of the cells: the LEGS rows
-# keep cells in their units, so --skips leaves them alone and every cell runs the MySQL family of
-# each scenario exactly as before (the pg side is the added dimension, not a replacement, and the
-# engine of the pg leg needs the pair this job alone has). Rule 2 refuses a rule narrowed back to
+# two suites gained a PostgreSQL-TARGET family leg (the fan writes to pg, the source stays MySQL),
+# and the only job with that pair (mysql84 next to pg17) is integration-pg: the LEGS lines below
+# hand the four names to it and the two ci.yml steps "health (postgres target)" and
+# "view_stats (postgres target)" run them by name with the PG-LEG pins. The units split by the
+# shape of each test, and the LEGS comment above tells the whole story: the three health rows keep
+# cells in their units (their MySQL leg is a full scenario that must keep running in every cell,
+# so --skips leaves them alone), while view_stats_balance_follows_a_postgres_target names pg alone
+# the way tests/xa.rs above does, because that test has no MySQL leg at all and a cell would read
+# its note-only pass as a green that measured nothing. Rule 2 refuses a rule narrowed back to
 # base lts slow: a change to either suite would then stop running the pg legs while the cells
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/health.rs                          base lts slow pg
@@ -684,11 +685,19 @@ src/lib.rs                               base lts
 # target)" run them by name with REQUIRE_PG=1 plus a STRICT naming them (a lost server or opt-in
 # is a FAILED test, tests/health.rs and tests/view_stats.rs pg_target_or_note), each required BY
 # NAME, and one PG-LEG line per test (tests/common/pg.rs leg_ran) pinned — the discipline of the
-# XA, bench and indexes legs above. What differs is the units: these rows keep `cells` IN them,
-# because the four tests are MySQL subjects first (the MySQL family of each scenario still runs
-# in every cell on every flavor — the --skips rule above leaves a row whose units name cells
-# alone), and the PostgreSQL leg is the added dimension, priced on this job because it is the one
-# with the mysql84-next-to-pg17 pair. The two suites' MAP rows above gained `pg` for rule 2.
+# XA, bench and indexes legs above. The units differ between the two halves, and the difference is
+# the shape of each test. The three health rows keep `cells` IN them: those tests are MySQL
+# subjects first, their MySQL leg is a full scenario that must keep running in every cell on every
+# flavor (the --skips rule above leaves a row whose units name cells alone), and the PostgreSQL
+# leg is the added family dimension beside it. The view_stats row names `pg` ALONE, the way tests/xa.rs
+# and bench_throughput_pg_target above do: view_stats_balance_follows_a_postgres_target has NO
+# MySQL leg — its whole body is the target leg — so with no target published it notes why and
+# returns Ok, and Ctx::log is the harness's captured stdout (a passing test's notes are hidden), so
+# in a MySQL cell it would be a green that measured nothing. --skips therefore filters it out of
+# the cells (a harness ctx.skip would print SKIP and red this job's own skip guard instead: the #285
+# rule, run 47557707367), and the only run of it is the step above, where LAZYVIEW_TEST_REQUIRE_PG=1
+# turns a missing target into a FAILED test instead of a note. The two suites' MAP rows above gained
+# `pg` for rule 2, which is what keeps each of these four legs running somewhere on a change.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -730,7 +739,7 @@ bench_throughput    bench_throughput_pg_target                                  
 health                lag_grows_while_the_reader_is_held                            cells pg
 health                lag_reports_the_gap_after_a_restart                           cells pg
 health                alert_rules_behind_source_and_paused_reader                   cells pg
-view_stats            view_stats_balance_follows_a_postgres_target                  cells pg
+view_stats            view_stats_balance_follows_a_postgres_target                  pg
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----

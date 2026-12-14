@@ -3735,8 +3735,11 @@ jobs:
       # MySQL fans must not change when the fan writes PostgreSQL, and the rows the counters
       # claim are compared on the target (the oracle of issue #56) so a balance over rows that
       # are not there cannot read green. The same discipline as the step above (REQUIRE_PG, STRICT,
-      # by name, PG-LEG pin, no SKIP); LEGS gives the name here and keeps the cells running the
-      # whole binary as before.
+      # by name, PG-LEG pin, no SKIP). Its LEGS row (scripts/ci-cells.sh) names `pg` ALONE, the way
+      # the xa and throughput rows do and unlike the three health rows beside it: this test has no
+      # MySQL leg at all -- with no target published it notes why and returns Ok, and Ctx::log is
+      # the harness's captured stdout (hidden for a passing test) -- so the cells --skip it and the
+      # only run it has is this step, where REQUIRE_PG=1 makes a missing target a FAILED test.
       - name: view_stats (postgres target)
         # the burst twice the size of a dedup round over two views on the target; under the XA
         # leg's bound.
