@@ -243,6 +243,18 @@ pub(crate) fn session_setup(sql_mode: &str, lock_wait_s: u64) -> [String; 3] {
     ]
 }
 
+/// The statement bounding one **row-lock** wait of a target write session (#416): MySQL-family
+/// `innodb_lock_wait_timeout` is whole **seconds**, so the millisecond bound of
+/// [`Config::target_lock_wait`](crate::config::Config::target_lock_wait) rounds up. Without it a
+/// write to a target whose rows a foreign transaction holds waits the server's own 50 s default
+/// while the shared flush stands still; with it the wait expires at the bound, the write answers
+/// as a failed write (1205) and the lag backoff retries it. The table-lock bound
+/// [`session_setup`] sets (`lock_wait_timeout`) is a different variable and stays as it was.
+pub(crate) fn innodb_lock_wait_setup(lock_wait: std::time::Duration) -> String {
+    let secs = lock_wait.as_millis().div_ceil(1_000).max(1);
+    format!("SET SESSION innodb_lock_wait_timeout = {secs}")
+}
+
 /// `mode` without the flags that reject values the source holds (strict mode, zero dates) and
 /// without the flags that change how SQL text is parsed (`ANSI_QUOTES`, `PIPES_AS_CONCAT`,
 /// `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES`, `IGNORE_SPACE`): lazyview parses definitions
@@ -884,6 +896,21 @@ mod tests {
         // A quote cannot end the string literal early.
         assert_eq!(session_setup("A'B", 2)[1], "SET SESSION sql_mode = 'AB'");
         assert_eq!(session_setup("", 2)[2], "SET SESSION lock_wait_timeout = 2");
+        // #416: the row-lock bound rides the target's write sessions only, is whole seconds, and
+        // rounds up — a 5 000 ms bound is `5`, a 1 001 ms bound is `2`, never `0` (a 0-second
+        // wait would refuse every contended write outright).
+        assert_eq!(
+            innodb_lock_wait_setup(std::time::Duration::from_millis(5_000)),
+            "SET SESSION innodb_lock_wait_timeout = 5"
+        );
+        assert_eq!(
+            innodb_lock_wait_setup(std::time::Duration::from_millis(1_001)),
+            "SET SESSION innodb_lock_wait_timeout = 2"
+        );
+        assert_eq!(
+            innodb_lock_wait_setup(std::time::Duration::from_millis(1)),
+            "SET SESSION innodb_lock_wait_timeout = 1"
+        );
         assert_eq!(
             permissive_sql_mode(
                 "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
