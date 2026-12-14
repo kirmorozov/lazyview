@@ -1855,6 +1855,17 @@ pub async fn server_gtid_set(c: &mut mysql_async::Conn, maria: bool) -> Result<S
     .unwrap_or_default())
 }
 
+/// The source uuid of the injected transactions. Deliberately not the server's own: its
+/// auto-assigned numbers never collide with these, so the only thing the injected set holds is
+/// the intervals this loop gave it. Named (with [`FRAG_DOMAIN_BASE`]) for the leg that has to
+/// ask the engine's row for the **last** transaction the injector committed — the convergence
+/// gate of `chaos_fragmented_link_catches_up_with_a_fragmented_cursor` (#768) reads it there.
+pub const FRAG_INJECT_UUID: &str = "1ec44047-e72e-11f1-81ab-7ab4f2cf23bf";
+
+/// The first of the MariaDB domain ids [`fragment_gtid_stream`]`s MariaDB half injects with: one
+/// domain per injected transaction, so the last one is `FRAG_DOMAIN_BASE + groups - 1`.
+pub const FRAG_DOMAIN_BASE: u64 = 4_000_000_000;
+
 /// Grows the server's GTID stream until the **cursor the engine has saved for `instance`** is at
 /// least `at_least` bytes — the quantity `binlog_cursor` has to hold, so the loop measures it on
 /// the row itself rather than guessing it from how the server spells a set. One committed
@@ -1879,10 +1890,6 @@ pub async fn fragment_gtid_stream(
     table: &str,
     at_least: usize,
 ) -> Result<(usize, usize, usize)> {
-    /// The source uuid of the injected transactions. Deliberately not the server's own: its
-    /// auto-assigned numbers never collide with these, so the only thing the injected set holds is
-    /// the intervals this loop gave it.
-    const INJECT_UUID: &str = "1ec44047-e72e-11f1-81ab-7ab4f2cf23bf";
     let started = std::time::Instant::now();
     let mut groups = 0usize;
     loop {
@@ -1891,7 +1898,7 @@ pub async fn fragment_gtid_stream(
                 c,
                 &format!(
                     "SET SESSION gtid_domain_id = {}",
-                    4_000_000_000u64 + groups as u64
+                    FRAG_DOMAIN_BASE + groups as u64
                 ),
             )
             .await?;
@@ -1906,7 +1913,7 @@ pub async fn fragment_gtid_stream(
             exec(
                 c,
                 &format!(
-                    "SET @@SESSION.GTID_NEXT = '{INJECT_UUID}:{}'",
+                    "SET @@SESSION.GTID_NEXT = '{FRAG_INJECT_UUID}:{}'",
                     groups * 2 + 1
                 ),
             )
