@@ -53,7 +53,7 @@ use anyhow::{anyhow, Context, Result};
 use common::{pg, wait_until};
 use lazyview::metrics::Metrics;
 use lazyview::pgsrc::fence::MAX_UNACKED;
-use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot, SlotState};
+use lazyview::pgsrc::slot::{cursor_text, slot_name, Slot, SlotState};
 use lazyview::pgsrc::stream::{Config, PgItem, PgReader, ResumeFrom};
 use lazyview::source::FenceVerdict;
 use tokio_postgres::Client;
@@ -166,7 +166,41 @@ impl Src {
     }
 
     /// Drops our own slot, so no leg leaves WAL pinned behind it.
+    ///
+    /// A closed reader is not yet a gone walsender: `close` ends our side of the connection and the
+    /// server retires its backend a moment later, and `DROP REPLICATION SLOT` refuses a slot some
+    /// PID is still holding (`is active for PID …`) — which would turn a green leg red for a race
+    /// with the server's own teardown. So wait for the server's word (`active` false) and only then
+    /// drop — on a fresh session per poll, the way the other pgsrc suites wait for a catalog row, so
+    /// the poll can never read a answer its own backend cached.
     async fn drop_slot(&self) -> bool {
+        let (dsn, slot) = (self.dsn.clone(), self.slot.clone());
+        wait_until(
+            "the server stops reporting a walsender on our slot",
+            SERVER_WAIT,
+            || {
+                let (dsn, slot) = (dsn.clone(), slot.clone());
+                async move {
+                    let c = pg::connect(&dsn).await.map_err(|e| {
+                        anyhow!("a session to read the slot's active column: {e:#}")
+                    })?;
+                    let row = c
+                        .query_one(
+                            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots \
+                             WHERE slot_name = $1 AND active",
+                            &[&slot],
+                        )
+                        .await
+                        .map_err(|e| anyhow!("reading the slot's active column: {e:#}"))?;
+                    let active: i64 = row
+                        .try_get(0)
+                        .map_err(|e| anyhow!("the count of active walsenders: {e:#}"))?;
+                    Ok(active == 0)
+                }
+            },
+        )
+        .await
+        .expect("a closed reader's walsender stops holding the slot");
         let c = pg::connect(&self.dsn)
             .await
             .expect("a session to drop the slot");
@@ -190,30 +224,39 @@ impl Src {
     }
 
     /// Moves the slot FORWARD to the server's current WAL position the way an operator does it:
-    /// `pg_replication_slot_advance`, answered with the position it restored. This is the trigger of
-    /// the fourth verdict and the statement the operator's line names — so the leg reaches past the
-    /// product for it, because the product never advances a slot and must not.
+    /// `pg_replication_slot_advance`. This is the trigger of the fourth verdict and the statement the
+    /// operator's line names — so the leg reaches past the product for it, because the product never
+    /// advances a slot and must not.
+    ///
+    /// Answered with where the slot IS afterwards, read back out of `pg_replication_slots`: the
+    /// witness has to be the catalog the gate reads, not a value the same call printed. (And
+    /// `SELECT pg_replication_slot_advance(…)` hands back ONE composite column whose fields are the
+    /// function's OUT list — a leg that asked for "the second column" is asking the function's
+    /// signature to stay as it liked it across 17, 18 and 19.)
     async fn advance_to_current_wal(&self) -> u64 {
-        let row = self
-            .admin
-            .query_one(
+        self.admin
+            .execute(
                 "SELECT pg_catalog.pg_replication_slot_advance($1, \
                         pg_catalog.pg_current_wal_lsn())",
                 &[&self.slot],
             )
             .await
             .expect("the operator's advance of our own slot");
-        let at: Option<String> = row
-            .try_get(1)
-            .expect("pg_replication_slot_advance's second column (the new confirmed position)");
-        parse_cursor(&at.expect("an advanced slot reports where it is"))
-            .expect("the server's LSN text parses")
+        self.confirmed()
+            .await
+            .expect("an advanced slot reports where the server restored it")
     }
 
     /// Commits `n` single-row transactions in ONE round trip: a procedure that commits inside its
     /// loop, which is the only way to make that many transactions without that many client waits.
     /// They are the server's own transactions — each reaches the stream as its own `Begin`, which is
     /// the point (a client-side batch would be one transaction and one xid).
+    ///
+    /// `synchronous_commit = off` for the session while they go in: this leg's subject is the size of
+    /// the fence's batch, not what a crash costs, and 8 192 commits that each wait for a WAL flush
+    /// measured twenty minutes of leg on a shared box. They still commit, still get an xid and still
+    /// reach the stream — the wait that is skipped is for the flush, not for the visibility. Reset
+    /// afterwards, so the rest of the leg's writes are ordinary ones.
     async fn commit_many(&self, n: i64) {
         let proc = format!("lvsrc_stream_spill_{}", self.table);
         self.admin
@@ -225,7 +268,8 @@ impl Src {
                      COMMIT; \
                    END LOOP; \
                  END \
-                 $$;",
+                 $$; \
+                 SET synchronous_commit = off;",
                 table = self.table
             ))
             .await
@@ -235,9 +279,13 @@ impl Src {
             .await
             .expect("the transactions are committed");
         self.admin
-            .batch_execute(&format!("DROP PROCEDURE {proc}(bigint)"))
+            .batch_execute(&format!(
+                "RESET synchronous_commit; DROP PROCEDURE {proc}(bigint);"
+            ))
             .await
-            .expect("the procedure is this leg's alone");
+            .expect(
+                "the procedure is this leg's alone and the session is the server's default again",
+            );
     }
 }
 
@@ -656,12 +704,17 @@ async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
         .expect("the first stream of a slot of this instance's name");
     src.commit_many((MAX_UNACKED + 64) as i64).await;
 
-    // Read until the batch is past the bound: the wait is on the fence's own constant, not on a
-    // guessed number of items, and it remembers the last boundary it saw so the flush below is asked
-    // at a commit — the only position WAL may be released up to.
+    // Read until the fence's own bound bites. The bound is the thing under test, so the wait is written
+    // against what `Batch::record` actually does with it: past `MAX_UNACKED` it REFUSES the record (the
+    // bounded-memory rule, the same reason the transport's queue is bounded) and marks the batch one the
+    // snapshot cannot answer as a whole. So the length stops at exactly the bound while the stream goes
+    // on delivering — a leg that waited for `MAX_UNACKED + 1` recorded entries was waiting for a state
+    // this reader is built never to reach, and it timed out having seen 8 192 of them, which is the
+    // product being right and the leg being wrong.
     let started = Instant::now();
     let mut boundary: Option<u64> = None;
-    while reader.unacked().len() < MAX_UNACKED + 1 {
+    let mut delivered = 0usize;
+    while delivered <= MAX_UNACKED {
         let item = tokio::time::timeout(RECV_WAIT * 3, reader.next_item())
             .await
             .expect("the stream answers")
@@ -669,22 +722,30 @@ async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
             .expect("the server does not end the session");
         if let PgItem::Commit { end, .. } = item {
             boundary = Some(end);
+            delivered += 1;
         }
+        let (took, recorded) = (started.elapsed(), reader.unacked().len());
         assert!(
-            started.elapsed() < SERVER_WAIT * 8,
-            "the batch never reached {} transactions in {:?} ({} so far)",
-            MAX_UNACKED + 1,
-            started.elapsed(),
-            reader.unacked().len()
+            took < SERVER_WAIT * 8,
+            "the stream never delivered past the fence's bound: {delivered} transactions delivered \
+             and {recorded} recorded in {took:?}"
         );
     }
-    let delivered = reader.unacked().len();
+    let refused = delivered - MAX_UNACKED;
+    assert_eq!(
+        reader.unacked().len(),
+        MAX_UNACKED,
+        "the batch holds the bound and nothing more: {delivered} transactions were delivered, so \
+         {refused} of them were refused a record — which is exactly why no single snapshot question \
+         can answer for the batch"
+    );
+    let recorded = reader.unacked().len();
     assert!(
         reader
             .unacked()
             .windows(2)
             .all(|w| w[0].final_lsn <= w[1].final_lsn),
-        "the batch is in stream order, oldest first ({delivered} transactions)"
+        "the {recorded} recorded transactions are in stream order, oldest first"
     );
     let boundary = boundary.expect("the stream delivered a committed transaction");
     let before = src.confirmed().await;
