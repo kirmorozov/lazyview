@@ -2937,7 +2937,33 @@ fn chaos_refresh_failing_while_ready_is_visible() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        refresh_failing_while_ready(&ctx, &toxi).await
+        refresh_failing_while_ready(&ctx, &toxi, None).await
+    });
+}
+
+/// The same alert-state scenario over a PostgreSQL target (pg-parity inventory row 5, C11):
+/// the fault stays the engine's read link on the source — what the family switches is the fan,
+/// and the property under test is that a refresh failing on every attempt is VISIBLE (the rule's
+/// streak climbs, `/readyz` and the old rules stay green, the state rows say why) with the view
+/// kept on `pg17` instead of a MySQL `t1`, and that the recovery applies the kept changes
+/// exactly, never by a rebuild. The MySQL leg above stays byte-identical (its tag, its `t1`, its
+/// narrowed set); the `pgall` step `chaos scenarios (postgres target)` picks this name up by its
+/// `chaos_tgt_pg_` prefix (`scripts/ci-cells.sh` LEGS), with `LAZYVIEW_TEST_STRICT` and
+/// `LAZYVIEW_TEST_REQUIRE_PG=1` — a lost server fails this leg, it never skips.
+#[test]
+fn chaos_tgt_pg_refresh_failing_while_ready_is_visible() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_ref_fail") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_ref_fail", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            refresh_failing_while_ready(&ctx, &toxi, pgs.first()).await
+        }
     });
 }
 
@@ -2946,12 +2972,27 @@ fn chaos_refresh_failing_while_ready_is_visible() {
 /// changes, never re-planned, never rebuilt (owner rule). Everything the probes and the six old
 /// rules read must stay green while the new gauge and the backstop counter climb; after the link
 /// recovers the gauge must clear and the oracle must be exact.
-async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    let tag = "chaos_ref_fail";
+///
+/// Parameterised over the target family (the `tgt_reset`/`tgt_blackhole`/`tgt_bandwidth` shape):
+/// `pg_server: Some` runs the identical fault with the fan on a PostgreSQL target instead of
+/// the MySQL `t1` (pg-parity row 5, C11). The fault is a SOURCE read link, so nothing below the
+/// fan construction, the target env and the final comparison changes with the family.
+async fn refresh_failing_while_ready(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    let (tag, tname) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_ref_fail", PG_TARGET),
+        None => ("chaos_ref_fail", "t1"),
+    };
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name); // the §2.2 guard, before the first proxy
     let ids = setup_soak(&db, ctx.sub_seed(tag), small_sizes()).await?;
-    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let (t1, pgdb) = match pg_server {
+        Some(s) => (None, Some(pg::new_pg_db(s, "cx_tpgrf").await?)),
+        None => (Some(ctx.new_db(&format!("{tag}_t1")).await?), None),
+    };
     // The narrowed neutral set on two direct targets: the fault is only the engine's read link,
     // so a failing refresh must still leave everything else advancing.
     let specs: Vec<ViewSpec> = chaos_views()?
@@ -2960,7 +3001,7 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
             if s.kind == Kind::Chained {
                 s
             } else {
-                s.with_targets("source,t1")
+                s.with_targets(&format!("source,{tname}"))
             }
         })
         .collect();
@@ -2969,7 +3010,11 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         .await?;
     toxi.wait_listening(&p).await?;
     let qdsn = dsn_via_proxy(&engine_dsn(&db), p.listen)?;
-    let mut env: Vec<(String, String)> = target_env(&[("t1", t1.dsn.as_str())]);
+    let mut env: Vec<(String, String)> = match (&t1, &pgdb) {
+        (Some(t1), None) => target_env(&[("t1", t1.dsn.as_str())]),
+        (None, Some(pgdb)) => target_env(&[(tname, pgdb.dsn.as_str())]),
+        _ => return Err(anyhow::anyhow!("{tag}: exactly one target family is built")),
+    };
     for (k, v) in [
         // The same knobs `setup` pins: the engine's own timeouts decide how long a fault lasts.
         ("LAZYVIEW_HEARTBEAT_MS", "200"),
@@ -2987,6 +3032,14 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         HEALTH_ADDR_ANY.to_string(),
     ));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&env)).await?;
+    let tmysql = match &t1 {
+        Some(t1) => tmap(t1),
+        None => HashMap::new(),
+    };
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(tname.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
     // The port is the endpoint's to choose (`:0`, issue #431): the address is what it bound, read
     // back from its own log.
     let health = eng.wait_health_addr().await?;
@@ -3149,8 +3202,8 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         ctx,
         &mut eng,
         &db,
-        &tmap(&t1),
-        &HashMap::new(),
+        &tmysql,
+        &tpg,
         &specs,
         "after the refresh link recovered",
     )
