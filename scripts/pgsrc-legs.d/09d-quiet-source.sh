@@ -14,7 +14,8 @@
 #     past the first change of a transaction that is still open; it commits, and both its rows arrive,
 #     on the same stream and on one re-opened at the saved position in between.
 #   - `pgsrc_stream_a_save_does_not_feed_the_next_one`: every save writes WAL on the source, as with
-#     lazyview's own tables there. 200 keepalives ahead of the saved position, and not one save.
+#     lazyview's own tables there. 200 keepalives ahead of the saved position, and no more saves than
+#     the server wrote whole segments meanwhile: none, when nobody else writes.
 #
 # REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip is never green. The row closes WAL segments
 # (pg_switch_wal) and bounds nothing, so it can invalidate no slot another leg holds.

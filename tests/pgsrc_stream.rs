@@ -220,15 +220,16 @@ impl Src {
             .expect("the slot is made")
     }
 
-    /// Drops our own slot, so no leg leaves WAL pinned behind it.
+    /// Waits until the server has let go of our slot after a reader was closed.
     ///
     /// A closed reader is not yet a gone walsender: `close` ends our side of the connection and the
-    /// server retires its backend a moment later, and `DROP REPLICATION SLOT` refuses a slot some
-    /// PID is still holding (`is active for PID …`) — which would turn a green leg red for a race
-    /// with the server's own teardown. So wait for the server's word (`active` false) and only then
-    /// drop — on a fresh session per poll, the way the other pgsrc suites wait for a catalog row, so
-    /// the poll can never read a answer its own backend cached.
-    async fn drop_slot(&self) -> bool {
+    /// server retires its backend when it next looks at the socket, which takes longer the more WAL it
+    /// is decoding. Until then the slot is refused (`is active for PID …`) to a `DROP REPLICATION SLOT`
+    /// and to the next stream alike — which would turn a green leg red for a race with the server's own
+    /// teardown. So wait for the server's word (`active` false), on a fresh session per poll, the way
+    /// the other pgsrc suites wait for a catalog row, so the poll can never read an answer its own
+    /// backend cached.
+    async fn released(&self) {
         let (dsn, slot) = (self.dsn.clone(), self.slot.clone());
         wait_until(
             "the server stops reporting a walsender on our slot",
@@ -256,6 +257,11 @@ impl Src {
         )
         .await
         .expect("a closed reader's walsender stops holding the slot");
+    }
+
+    /// Drops our own slot, so no leg leaves WAL pinned behind it.
+    async fn drop_slot(&self) -> bool {
+        self.released().await;
         let c = pg::connect(&self.dsn)
             .await
             .expect("a session to drop the slot");
@@ -708,6 +714,7 @@ async fn pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor() {
     .expect("the server confirms what the flush saved");
     // The kill: the session ends; the process would exit here.
     reader.close().await.expect("the session ends cleanly");
+    src.released().await;
 
     // Second life: the same slot, the saved cursor, and the stream carries on.
     let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(end)))
@@ -773,6 +780,7 @@ async fn pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing() {
         .close()
         .await
         .expect("the process ends with the save behind it and the ack unwritten");
+    src.released().await;
 
     // Committed while nothing was streaming: the transaction the restart must deliver, and the one a
     // replay would bury under the transaction the views already have.
@@ -1046,6 +1054,7 @@ async fn pgsrc_stream_a_quiet_published_table_releases_the_servers_wal() {
 
     // The position is a real resume point: the gate accepts it, and the next change arrives.
     reader.close().await.expect("the session ends cleanly");
+    src.released().await;
     let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
         .await
         .unwrap_or_else(|e| panic!("an idle position resumes: {e:#}"));
@@ -1107,6 +1116,7 @@ async fn pgsrc_stream_an_open_transaction_survives_the_idle_position_passing_it(
         }
         if restart {
             reader.close().await.expect("the session ends cleanly");
+            src.released().await;
             reader = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
                 .await
                 .unwrap_or_else(|e| panic!("the stream re-opens at the idle position: {e:#}"));
@@ -1131,11 +1141,13 @@ async fn pgsrc_stream_an_open_transaction_survives_the_idle_position_passing_it(
     }
 }
 
-/// A source nobody else writes to: the position is not saved again and again for the WAL of the saves.
+/// A quiet source: the position is not saved again and again for the WAL of the saves.
 ///
 /// Every save here is a committed write on the source, as it is when lazyview's own tables are there,
 /// so each one moves the server's next beat. Counted, not timed: 200 beats that all stand ahead of the
-/// saved position, and no save among them.
+/// saved position, and at most one save for each whole segment the server wrote meanwhile. Alone on the
+/// server that is none; the legs beside this one write segments of their own. A save that feeds the next
+/// one shows as a save per beat over a few KiB.
 #[tokio::test]
 async fn pgsrc_stream_a_save_does_not_feed_the_next_one() {
     const TEST: &str = "pgsrc_stream_a_save_does_not_feed_the_next_one";
@@ -1143,6 +1155,7 @@ async fn pgsrc_stream_a_save_does_not_feed_the_next_one() {
     let Some(src) = Src::new(TEST, "echo").await else {
         return;
     };
+    let segment = src.wal_segment().await;
     let other = src.other_table().await;
     let mut cfg = src.config(ResumeFrom::FirstStream);
     // The server answers each status update with a beat while its WAL is ahead of the ack.
@@ -1152,7 +1165,7 @@ async fn pgsrc_stream_a_save_does_not_feed_the_next_one() {
         .expect("the first stream of a slot of this instance's name");
     src.insert(1, "the last change before the silence").await;
     let (mut saved, _, _) = read_commit(&mut reader).await;
-    let mut saves = 0usize;
+    let (began, mut saves) = (saved, 0u64);
     let save = |at: u64| {
         let (admin, other) = (&src.admin, &other);
         async move {
@@ -1185,9 +1198,11 @@ async fn pgsrc_stream_a_save_does_not_feed_the_next_one() {
             saves += 1;
         }
     }
-    assert_eq!(
-        saves, 0,
-        "{BEATS} beats ahead of the saved position, and nobody wrote but the saves themselves"
+    let wrote = src.wal_insert().await - began;
+    assert!(
+        saves <= wrote / segment,
+        "{saves} saves in {BEATS} beats, while the server wrote {wrote} bytes of WAL: a segment is \
+         {segment}"
     );
     reader.close().await.expect("the session ends cleanly");
     assert!(src.drop_slot().await, "the leg's own slot is removed");
