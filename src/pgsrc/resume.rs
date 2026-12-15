@@ -186,12 +186,17 @@ pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
             })?;
         let at = super::slot::parse_cursor(fields.next().ok_or_else(|| missing("branch LSN"))?)
             .with_context(|| format!("history line {}", no + 1))?;
-        let reason = fields.collect::<Vec<_>>().join(" ");
+        let reason: Vec<&str> = fields.collect();
+        if reason.is_empty() {
+            // A line without a reason is not a line a promote wrote: every real history line ends
+            // with the server's own words for why it branched.
+            return Err(missing("reason"));
+        }
         lines.push(HistoryLine {
             from,
             to: from + 1,
             at,
-            reason,
+            reason: reason.join(" "),
         });
     }
     Ok(lines)
@@ -523,9 +528,9 @@ pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
         };
     }
     // Older timeline: walk the history for the hop where the saved timeline forked into this
-    // server's chain. The chain is the file's parent links followed from the server's own
-    // timeline downward, so a line counts only when its PARENT is what the chain has reached —
-    // the first (unique) line with parent == saved_timeline is exactly the branch point the
+    // server's chain. The chain is the file's hops followed from the server's own timeline
+    // downward (each hop's `to` is the timeline it created), so a line counts only when it LEAVES
+    // what the chain has reached — the line leaving saved_timeline is exactly the branch point the
     // ruling names, never some other hop that happened to mention the number.
     match branch_off(facts, saved_timeline) {
         Some(point) if saved.at <= point => ServerIdentity::GoOn,
@@ -563,4 +568,343 @@ fn branch_off(facts: &ServerFacts, saved_timeline: u32) -> Option<u64> {
         current = hop.from;
     }
     branch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pgsrc::slot;
+    use crate::source::Flavor;
+
+    /// The bytes of `00000003.history` recorded from a real promoted server — a `postgres:17.12`
+    /// container of the very image `docker-compose.test.yml` pins for pg17 (digest
+    /// `sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9`), base-backupped,
+    /// recovered to an immediate target twice (two REAL promotes, `tmp/lvs-h3-record-history.sh`).
+    /// sha256 `25de7cadbe021f3259ca918e930f82350b6b5bf1b3f5403fc2d86d6890231b57`; the cluster that
+    /// wrote it reported `system_identifier` 7719574348750512156 and lives under
+    /// `tmp/out/lvs-pgsrc-h3/history/` with its provenance files. Embedded rather than loaded
+    /// because the fixture is the point: a promote has to be done once somewhere, and CI has no
+    /// HA flavor to do it in (lv-super's ruling point 7 — "a recorded real history file with more
+    /// than one entry"). Note the real file's quirks this parser must survive: tab separators and
+    /// a BLANK LINE between the two hops.
+    const RECORDED_HISTORY: &str =
+        "1\t0/2000190\treached consistency\n\n2\t0/3000120\treached consistency\n";
+
+    /// The recorded cluster's facts as `IDENTIFY_SYSTEM`/`TIMELINE_HISTORY` answered them after
+    /// the second promote: timeline 3, WAL past both branch points.
+    fn recorded_facts() -> ServerFacts {
+        ServerFacts {
+            system_identifier: "7719574348750512156".to_string(),
+            timeline: 3,
+            xlogpos: 0x0300_0500,
+            history: parse_history(RECORDED_HISTORY).expect("the recorded file parses"),
+        }
+    }
+
+    /// A saved cursor of this flavor with the given LSN and carried field.
+    fn saved_cursor(at: &str, carried: Option<&str>) -> Cursor {
+        let text = match carried {
+            Some(g) => format!("{at}[g={g}]"),
+            None => at.to_string(),
+        };
+        Flavor::Postgres
+            .parse_cursor(&text)
+            .unwrap_or_else(|| panic!("`{text}` is this flavor's cursor text"))
+    }
+
+    /// A saved position on the recorded cluster with the given LSN and timeline.
+    fn saved_on(at: u64, timeline: Option<u32>) -> Saved {
+        let carried = format!(
+            "7719574348750512156:lvsrc{}",
+            timeline.map(|t| format!(":timeline={t}")).unwrap_or_default()
+        );
+        let cursor = saved_cursor(&slot::cursor_text(at), Some(&carried));
+        saved(&cursor).expect("this cursor carries a position")
+    }
+
+    // ---- the ruling's table, each line its own test (point 7: "lib truth table … each line,
+    // ---- and the exact branch point"), driven on the RECORDED history.
+
+    /// Ruling line 1: another cluster (`system_identifier` differs) stops — on any timeline, and
+    /// the message is #781's shape: what happened, what cannot be replayed, the rebuild-once way
+    /// out. And nothing in it can be read as a `mark_unusable` instruction: a stop leaves views
+    /// and the saved cursor as they were.
+    #[test]
+    fn another_cluster_stops_and_names_both_sides() {
+        let s = saved_on(0x0100_0000, None);
+        let facts = ServerFacts {
+            system_identifier: "9999999999999999999".to_string(),
+            ..recorded_facts()
+        };
+        assert_eq!(
+            verdict(&s, &facts),
+            ServerIdentity::AnotherCluster {
+                saved: "7719574348750512156".to_string(),
+                answered: "9999999999999999999".to_string(),
+                at: 0x0100_0000,
+            }
+        );
+        let msg = verdict(&s, &facts).message();
+        for want in [
+            "7719574348750512156",                 // the cluster the cursor names
+            "9999999999999999999",                 // the cluster that answered
+            "0/1000000",                            // the position whose WAL is not here
+            "cannot be replayed",                   // #781's honest words
+            "LAZYVIEW_START_MODE=rebuild",          // the operator's one way out
+            "does not rebuild the views",           // the clean stop, not a rebuild
+        ] {
+            assert!(msg.contains(want), "the line must contain `{want}`: {msg}");
+        }
+        assert!(!msg.contains("mark_unusable"), "a stop never unusables: {msg}");
+    }
+
+    /// Ruling line 2: same cluster, same timeline — go on (the slot check decides the rest).
+    #[test]
+    fn same_cluster_same_timeline_goes_on() {
+        let s = saved_on(0x0300_0400, Some(3));
+        assert_eq!(verdict(&s, &recorded_facts()), ServerIdentity::GoOn);
+        assert!(verdict(&s, &recorded_facts()).is_go_on());
+    }
+
+    /// Ruling line 3, the boundary itself: the saved position AT the point where the server's
+    /// timeline branched off the saved one is still shared WAL — at goes on, and so does one
+    /// byte before it. (Timeline 2 → 3 forked at `0/3000120`, the recorded file's word.)
+    #[test]
+    fn at_or_before_the_branch_point_goes_on() {
+        let at = saved_on(0x0300_0120, Some(2));
+        assert_eq!(verdict(&at, &recorded_facts()), ServerIdentity::GoOn);
+        let before = saved_on(0x0300_011F, Some(2));
+        assert_eq!(verdict(&before, &recorded_facts()), ServerIdentity::GoOn);
+    }
+
+    /// Ruling line 4, the other side of the same line: one byte past the branch point is WAL the
+    /// new primary never had — stop, and name both the branch point and the gone position.
+    #[test]
+    fn one_byte_past_the_branch_point_stops() {
+        let past = saved_on(0x0300_0121, Some(2));
+        assert_eq!(
+            verdict(&past, &recorded_facts()),
+            ServerIdentity::BranchBeyond {
+                saved_timeline: 2,
+                answered_timeline: 3,
+                at: 0x0300_0121,
+                branch_point: Some(0x0300_0120),
+            }
+        );
+        let msg = verdict(&past, &recorded_facts()).message();
+        for want in [
+            "0/3000121",                   // the gone position
+            "0/3000120",                   // the branch the new timeline took
+            "cannot be replayed",
+            "LAZYVIEW_START_MODE=rebuild",
+        ] {
+            assert!(msg.contains(want), "the line must contain `{want}`: {msg}");
+        }
+        assert!(!msg.contains("mark_unusable"), "a stop never unusables: {msg}");
+    }
+
+    /// The exact branch point per line: with a multi-hop recorded history (1 → 2 → 3), a position
+    /// saved on timeline 1 is judged against WHERE TIMELINE 1 LEFT the chain (`0/2000190`), not
+    /// the later fork into 3 — past the first fork stops, at it goes on, and the message names
+    /// the FIRST fork's point.
+    #[test]
+    fn the_branch_point_is_the_saved_timelines_own_fork() {
+        let facts = recorded_facts();
+        let past = saved_on(0x0200_0191, Some(1));
+        assert_eq!(
+            verdict(&past, &facts),
+            ServerIdentity::BranchBeyond {
+                saved_timeline: 1,
+                answered_timeline: 3,
+                at: 0x0200_0191,
+                branch_point: Some(0x0200_0190),
+            }
+        );
+        let at = saved_on(0x0200_0190, Some(1));
+        assert_eq!(verdict(&at, &facts), ServerIdentity::GoOn);
+        let msg = verdict(&past, &facts).message();
+        assert!(msg.contains("0/2000190"), "the named branch is tl1's own fork: {msg}");
+    }
+
+    /// A saved timeline *ahead* of the server's (we streamed a timeline this server predates):
+    /// its WAL cannot be here, and there is no branch point in the file to name — stop, and say
+    /// the absence.
+    #[test]
+    fn a_saved_timeline_ahead_of_the_server_stops_without_a_point() {
+        let s = saved_on(0x0100_0000, Some(5));
+        assert_eq!(
+            verdict(&s, &recorded_facts()),
+            ServerIdentity::BranchBeyond {
+                saved_timeline: 5,
+                answered_timeline: 3,
+                at: 0x0100_0000,
+                branch_point: None,
+            }
+        );
+        let msg = verdict(&s, &recorded_facts()).message();
+        assert!(msg.contains("never forked from"), "{msg}");
+        assert!(msg.contains("LAZYVIEW_START_MODE=rebuild"), "{msg}");
+    }
+
+    /// A history file whose chain skips a timeline is no proof of a branch point — the walk
+    /// returns `None` and the verdict stops (a corrupt history is not a licence to guess one).
+    #[test]
+    fn a_history_chain_that_skips_a_timeline_stops_not_guesses() {
+        let facts = ServerFacts {
+            history: parse_history("1\t0/2000190\treached consistency\n").expect("one whole line"),
+            ..recorded_facts() // timeline 3, but the file knows only the 1 → 2 hop
+        };
+        let s = saved_on(0x0300_0121, Some(2));
+        let v = verdict(&s, &facts);
+        assert!(
+            matches!(v, ServerIdentity::BranchBeyond { branch_point: None, .. }),
+            "a file missing the 2 → 3 hop proves nothing: {v:?}"
+        );
+    }
+
+    // ---- what the saved side holds today (ruling point 4), and the honest verdicts when it
+    // ---- holds less than the branch rule would need.
+
+    /// A cursor with no `[g=…]` at all: no identity was ever recorded, so the module cannot say
+    /// "another cluster" (the server said nothing about that — we did) and must not let the
+    /// position resume as if it had been checked. The line names the row that has to save the
+    /// identity — `_lazyview_status.binlog_cursor`, the column
+    /// `crate::meta::postgres::save_position_sql` writes — and the rebuild-once way out.
+    #[test]
+    fn no_saved_identity_is_unproven_and_names_the_row_that_saves_it() {
+        let cursor = saved_cursor("0/9", None);
+        let s = saved(&cursor).expect("a position, an empty identity");
+        assert_eq!(s.system_identifier, None);
+        let v = verdict(&s, &recorded_facts());
+        assert!(matches!(v, ServerIdentity::Unproven { .. }), "{v:?}");
+        assert!(!v.is_go_on(), "an unverifiable position never passes the guard");
+        let msg = v.message();
+        for want in [
+            "_lazyview_status.binlog_cursor",
+            "save_position_sql",
+            "LAZYVIEW_START_MODE=rebuild",
+            "touches nothing",
+        ] {
+            assert!(msg.contains(want), "the line must contain `{want}`: {msg}");
+        }
+        assert!(!msg.contains("mark_unusable"), "a stop never unusables: {msg}");
+    }
+
+    /// A carried identity with a non-digit where the `system_identifier` must be is not an
+    /// identity either — it must not become a string that "differs" from the server's and stops
+    /// a stream over what may be a writer's mistake elsewhere in the field.
+    #[test]
+    fn a_carried_field_that_is_not_an_identity_is_unproven_too() {
+        let cursor = saved_cursor("0/9", Some("abc123:lvsrc"));
+        let s = saved(&cursor).expect("a position");
+        assert_eq!(s.system_identifier, None, "digits only, or nothing");
+        assert_eq!(s.database.as_deref(), Some("abc123:lvsrc"), "printed as carried");
+        assert!(matches!(
+            verdict(&s, &recorded_facts()),
+            ServerIdentity::Unproven { .. }
+        ));
+    }
+
+    /// The branch rule needs the timeline the saved side does not carry today: a cursor with the
+    /// identity but no `timeline=` goes on (a same-server restart of a promoted server must not
+    /// stop), whatever position it holds — and the module doc, the PR body and `message` all name
+    /// `binlog_cursor` as the row that has to start saving it.
+    #[test]
+    fn no_saved_timeline_goes_on_because_nothing_writes_one_yet() {
+        let s = saved_on(0x0F00_0000, None); // far past both recorded forks
+        assert_eq!(s.timeline, None);
+        assert_eq!(verdict(&s, &recorded_facts()), ServerIdentity::GoOn);
+    }
+
+    /// H1's grammar, read: the identity, the database (colons intact) and the promoted
+    /// `:timeline=N` suffix all come back as they were written; a `timeline=` part whose digits
+    /// are not digits stays part of the database name rather than becoming a guessed timeline.
+    #[test]
+    fn the_saved_side_reads_the_h1_carried_field() {
+        let cursor = saved_cursor(
+            "0/1C298628",
+            Some("7719574348750512156:lv:test:timeline=3"),
+        );
+        let s = saved(&cursor).expect("a position");
+        assert_eq!(s.at, 0x1C29_8628, "the position is the cursor's LSN number");
+        assert_eq!(
+            s.system_identifier.as_deref(),
+            Some("7719574348750512156")
+        );
+        assert_eq!(s.database.as_deref(), Some("lv:test"));
+        assert_eq!(s.timeline, Some(3));
+
+        let odd = saved_cursor("0/1", Some("77:lv:timeline=x")).to_string();
+        let s = saved(&Flavor::Postgres.parse_cursor(&odd).expect("parses")).unwrap();
+        assert_eq!(s.timeline, None, "not digits, not a timeline");
+        assert_eq!(s.database.as_deref(), Some("lv:timeline=x"));
+    }
+
+    /// A cursor with no position has nothing to resume and nothing to verify: `saved` says so
+    /// with `None` — the fresh-build path never consults a verdict about a position that was
+    /// never taken.
+    #[test]
+    fn a_cursor_without_a_position_has_nothing_to_verify() {
+        assert_eq!(saved(&Cursor::none(Flavor::Postgres)), None);
+    }
+
+    // ---- the history file's grammar, on bytes a real server wrote (ruling point 7).
+
+    /// The recorded pg17.12 file, parsed to the digit: two hops from two REAL promotes, tab
+    /// separators, the blank line between them ignored, the reasons kept whole, and `to` derived
+    /// from PostgreSQL's own numbering (a promote steps up by one).
+    #[test]
+    fn the_recorded_real_history_file_parses() {
+        let h = parse_history(RECORDED_HISTORY).expect("a real file parses");
+        assert_eq!(
+            h,
+            vec![
+                HistoryLine {
+                    from: 1,
+                    to: 2,
+                    at: 0x0200_0190,
+                    reason: "reached consistency".to_string(),
+                },
+                HistoryLine {
+                    from: 2,
+                    to: 3,
+                    at: 0x0300_0120,
+                    reason: "reached consistency".to_string(),
+                },
+            ],
+            "the bytes recorded from the promoted pg17.12"
+        );
+    }
+
+    /// A line that is not whole is an error naming its number and the shape, never a quietly
+    /// skipped line: the guard's branch points come from this file or they come from nowhere.
+    #[test]
+    fn a_malformed_history_line_is_an_error_not_a_skipped_line() {
+        for bad in [
+            "2\tnot-an-lsn\treached consistency\n",
+            "x\t0/2000190\treached consistency\n",
+            "2\t0/3000120\n", // whole shape minus the reason is legal; minus the LSN is not —
+            "2\n",            // the line above has the LSN slot as its only field
+        ] {
+            let err = match parse_history(bad) {
+                Ok(lines) if lines.is_empty() => panic!("`{bad}` is not a history line at all"),
+                Ok(lines) => panic!("`{bad}` must not parse, parsed {lines:?}"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains("history line 1"), "{err}");
+        }
+        // A reason with spaces in it is one reason, and a file may end without a newline.
+        let h = parse_history("1\t0/9\tsome promoted for a reason").expect("whole line, no newline");
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].reason, "some promoted for a reason");
+    }
+
+    /// `GoOn` is not silence: it says which server it just blessed, so a log line always names
+    /// what the guard answered.
+    #[test]
+    fn go_on_says_so_in_one_line() {
+        let s = saved_on(0x0300_0120, Some(2));
+        let msg = verdict(&s, &recorded_facts()).message();
+        assert!(msg.contains("saved position"), "{msg}");
+    }
 }
