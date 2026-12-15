@@ -270,11 +270,11 @@ pub struct SlotState {
 /// `confirmed_flush_lsn` is **ahead** of the cursor lazyview saved. Nothing in the catalog looks
 /// wrong — which is exactly what makes it dangerous. PostgreSQL restores a logical stream at the
 /// **greater** of the position in `START_REPLICATION` and the slot's `confirmed_flush_lsn` (see
-/// [`crate::pgsrc::transport::ReplicationStream::open_at`], whose statement 17 and up refuse to answer
-/// from a point *below* `confirmed_flush_lsn` rather than rewinding to it), so a saved cursor behind
-/// the slot's is moved forward silently and never back: starting now delivers the WAL from the slot's
-/// point and silently skips every transaction between the saved cursor and it. Those transactions never
-/// reach the views, and the run reports itself fresh — a wrong answer given silently, so a stop.
+/// [`crate::pgsrc::transport::ReplicationStream::open_at`]): a position behind the slot's is moved
+/// forward to it silently — no error, nothing the operator reads — and never back. So starting now
+/// delivers the WAL from the slot's point and silently skips every transaction between the saved
+/// cursor and it. Those transactions never reach the views, and the run reports itself fresh — a wrong
+/// answer given silently, so a stop.
 ///
 /// The state arrives from outside: a DBA who "fixed" a lost slot by dropping and re-creating it, a
 /// slot restored from another node, a hand-run `pg_replication_slot_advance`. In every one of those

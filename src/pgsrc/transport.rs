@@ -237,10 +237,12 @@ impl ReplicationStream {
     /// point. `None` is the statement without a position of our asking (`LOGICAL 0/0`).
     ///
     /// **What the position does.** PostgreSQL restores a logical stream at the greater of the position
-    /// in `START_REPLICATION` and the slot's `confirmed_flush_lsn` (`protocol-replication`; the 17
-    /// refusal of a start point below `confirmed_flush_lsn` is the same rule stated as an error, see
-    /// [`is_transient`]'s arm). So a position at or behind the slot's is silently moved forward to it,
-    /// and a position ahead of the slot's is honoured: the transactions below it are never sent.
+    /// in `START_REPLICATION` and the slot's `confirmed_flush_lsn` (`protocol-replication`). It does not
+    /// refuse a position behind the slot's, and it says nothing the operator would read about it: the
+    /// position is silently moved forward to the slot's own. So a position at or behind the slot's gets
+    /// the slot's point, and a position ahead of the slot's is honoured: the transactions below it are
+    /// never sent. That silence is why a stream's right to ask is decided by
+    /// [`super::slot::admission`] and not by the server.
     ///
     /// Asking for the saved position is what makes a crash between the durable save and the ack cost
     /// nothing: without it the server repeats every transaction since the slot's own point and the
