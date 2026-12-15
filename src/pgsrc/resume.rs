@@ -1,0 +1,559 @@
+//! The server-identity half of resuming a PostgreSQL stream (issue #57, PR H3).
+//!
+//! A saved cursor is a promise about a *server*: "this stream had applied everything up to this
+//! LSN on the cluster that answered `system_identifier` N". The slot half of the resume question —
+//! is the slot still there, still behind or at the saved position, never ahead of it — is
+//! [`super::slot`]'s [`super::slot::ResumeVerdict`] (PR #781), and a slot can look perfectly
+//! usable and still be the wrong slot: a promoted standby carries the same slot row (that is what
+//! the failover flag buys — H2's recipe), the same name, and a `confirmed_flush_lsn` that still
+//! matches the saved cursor, while the WAL that made those changes arrived only on the primary it
+//! left behind. Only the server itself can answer the identity question, and this module asks it
+//! two commands on the replication connection and reads the saved cursor's carried field:
+//!
+//! * `IDENTIFY_SYSTEM` → `systemid`, `timeline`, `xlogpos` — the server's own words for *who*
+//!   answers and *where* its WAL stands; a replication session must answer this before anything
+//!   else, so an unauthenticated or half-open session fails the read rather than the verdict.
+//! * `TIMELINE_HISTORY <timeline>` → the history file of the current timeline, the server's own
+//!   words for *when* it branched off which older timeline: one line per hop,
+//!   `<child> <parent> <LSN> <reason...>`, the file `pg_wal/0000000T.history` that a real promote
+//!   writes. Timeline 1 has no history and gets no query.
+//!
+//! The saved side is the `[g=…]` carried field of the cursor text (PR H1's grammar,
+//! [`crate::source::postgres::cursor`]): `system_identifier:database`, with the optional trailing
+//! `timeline=<N>` a promoted writer appends. **What the saved cursor holds today:** the cluster
+//! identity and the database — the timeline is NOT saved yet (no PG cursor row has been written by
+//! a live engine at all; the config still refuses PostgreSQL sources until S5d-2, and the row that
+//! has to save it is `_lazyview_status.binlog_cursor`, the `TEXT` column
+//! [`crate::meta::postgres::save_position_sql` writes). Nothing here adds the timeline to the
+//! saved side (lv-super's ruling of 2026-12-15, `tmp/out/lvsuper/specs/pgsrc-h3-ruling.md` point
+//! 4): the [verdict] simply cannot fire its branch rule for a saved cursor that carries no
+//! timeline, and says so rather than guessing one.
+//!
+//! The decision (the ruling's table, point 3 — each line has its own lib test):
+//!
+//! * another cluster (`system_identifier` differs): **stop** — this server is not the one the
+//!   position came from, whatever its slot row looks like;
+//! * same cluster, same timeline: **go on** — [super::slot]'s slot check decides the rest;
+//! * same cluster, newer timeline, saved position at or before the point where that timeline
+//!   branched off the saved one: **go on** — that WAL is shared history, the promote inherited it;
+//! * same cluster, newer timeline, saved position *after* the branch point: **stop** — we applied
+//!   changes the new primary never had, and they cannot be replayed from here.
+//!
+//! A stop is a clean stop, in #781's shape: [ServerIdentity::message] says what happened, names
+//! the position and the point that makes it unreplayable, and points at the operator's one way
+//! out (`LAZYVIEW_START_MODE=rebuild`, started by hand once). It never says `mark_unusable` and
+//! the module has no hand that could: views and the saved cursor stay exactly as they were, and
+//! there is no `Metrics` here at all — the counter a rebuild would move
+//! ([`crate::metrics::Metrics::full_rebuilds`]) has no caller on this path.
+//!
+//! The name is deliberately *not* a second `ResumeVerdict`: [`super::slot::ResumeVerdict`]
+//! answers "is this slot alive", which is a different question asked of a different row.
+
+use anyhow::{Context, Result, bail};
+
+use crate::pgsrc::{transport, walsender};
+use crate::source::Cursor;
+
+/// What the saved cursor promises, read out of a `Cursor` of this flavor: the position, and the
+/// cluster identity the carried field held when it was stored. The pieces are `Option`s because
+/// the [verdict] must be able to tell "the cursor says it" from "the cursor never said it" —
+/// H1's grammar stores what the writer had and refuses to invent the rest
+/// ([`crate::source::postgres::cursor::parse`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    /// The saved LSN — the position the stream had confirmed before it stopped.
+    pub at: u64,
+    /// The `system_identifier` half of the carried field: digits as the server printed them, or
+    /// `None` when the cursor carries no identity (an early cursor, or a hand-edited status row).
+    pub system_identifier: Option<String>,
+    /// The database half of the carried field. Kept for the operator's line, not compared: the
+    /// slot is per-database, so a wrong database shows up as a missing slot — a question of
+    /// [`super::slot`], not of this module.
+    pub database: Option<String>,
+    /// The `timeline=` part of the carried field, if a writer ever put one there. Nothing does
+    /// today (module doc), which is why the branch rule has an arm for it and no live cursor
+    /// reaches it yet.
+    pub timeline: Option<u32>,
+}
+
+/// What the saved cursor says, or `None` when it holds no position at all — a cursor with no
+/// position has nothing to resume and nothing to verify (the fresh-build path, not this one).
+///
+/// The carried field splits at the FIRST colon, the way H1's writer joined it
+/// ([`crate::source::postgres::cursor::fmt_text`] through `Cursor`'s `Display`): the
+/// `system_identifier` is a run of digits with no colon in it, so the split is unambiguous even
+/// for a database name that contains colons. A first part that is not digits is not an identity
+/// (it becomes `None`, never a string that could "differ" from the server's and stop a stream on a
+/// typo in some other field), and the trailing `timeline=<digits>` part counts as a timeline only
+/// spelled exactly that way — a `timeline=three` stays part of the database name, because
+/// inventing a timeline is exactly the guessing this module exists to refuse.
+#[allow(dead_code)] // the wiring follows (ruling point 6); the lib truth table and the live leg are its callers now
+pub fn saved(cursor: &Cursor) -> Option<Saved> {
+    if !cursor.is_some() {
+        return None;
+    }
+    let carried = cursor.gtid().map(str::trim).filter(|s| !s.is_empty());
+    let (system_identifier, database, timeline) = match carried {
+        Some(text) => match text.split_once(':') {
+            Some((sysid, rest)) if !sysid.is_empty() && sysid.bytes().all(|b| b.is_ascii_digit()) => {
+                let (database, timeline) = split_timeline(rest);
+                (Some(sysid.to_string()), Some(database), timeline)
+            }
+            // Carried text with no usable identity in it: the verdict's `Unproven` arm names the
+            // row that must save one. The whole text stays the "database" so the message can
+            // print what the cursor actually carried.
+            _ => (None, Some(text.to_string()), None),
+        },
+        None => (None, None, None),
+    };
+    Some(Saved {
+        at: cursor.to_position().pos,
+        system_identifier,
+        database,
+        timeline,
+    })
+}
+
+/// Peel a trailing `timeline=<digits>` off the database part of the carried field, H1's promoted
+/// shape `sysid:db:timeline=3` — H1's own `identity_survives_a_timeline_change` test pins that
+/// text survives `Ord`/`Eq`/`Hash` untouched; this is where it is *read*. The suffix is only
+/// peeled when the digits parse: a database legitimately named `x:timeline=abc` keeps its name
+/// whole.
+fn split_timeline(rest: &str) -> (String, Option<u32>) {
+    if let Some((db, digits)) = rest.rsplit_once(':') {
+        if let Some(tail) = digits.strip_prefix("timeline=") {
+            if let Ok(tl) = tail.parse::<u32>() {
+                return (db.to_string(), Some(tl));
+            }
+        }
+    }
+    (rest.to_string(), None)
+}
+
+/// One line of a timeline history file: the `TIMELINE_HISTORY` answer (and the file
+/// `pg_wal/0000000T.history` behind it) is exactly these lines, written by a real promote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryLine {
+    /// The timeline that branched off.
+    pub child: u32,
+    /// The timeline it branched from.
+    pub parent: u32,
+    /// The LSN where it branched: WAL below this is the same history on both timelines, WAL at or
+    /// after it on the parent exists on the parent only.
+    pub at: u64,
+    /// Why it branched, the server's own words (`no-recovery-target-state` on a promote) — kept
+    /// for the operator's line; the verdict does not read it.
+    pub reason: String,
+}
+
+/// Parse the text a `TIMELINE_HISTORY` answered with, the file's own grammar: one line per hop,
+/// whitespace-separated `<child> <parent> <lsn> <reason...>`, empty and blank lines ignored (the
+/// file ends with a newline). Every line that is not whole is an error rather than a skipped
+/// line: a half-parsed history is a guessed branch point, and a guard that guesses is the thing
+/// the whole failover plan is written against. The LSN half goes through the crate's one LSN
+/// codec ([`super::slot::parse_cursor`]), the same refusal `pg_lsn` itself makes.
+#[allow(dead_code)] // the live leg reads real files through it; the wiring follows (ruling point 6)
+pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
+    let mut lines = Vec::new();
+    for (no, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let missing = |what: &str| {
+            anyhow::anyhow!(
+                "history line {}: `{line}` has no {what} (the file's lines are \
+                 `<child> <parent> <lsn> <reason>`)",
+                no + 1
+            )
+        };
+        let child: u32 = fields
+            .next()
+            .ok_or_else(|| missing("child timeline"))?
+            .parse()
+            .with_context(|| format!("history line {}: the child timeline is not a number", no + 1))?;
+        let parent: u32 = fields
+            .next()
+            .ok_or_else(|| missing("parent timeline"))?
+            .parse()
+            .with_context(|| format!("history line {}: the parent timeline is not a number", no + 1))?;
+        let at = super::slot::parse_cursor(
+            fields
+                .next()
+                .ok_or_else(|| missing("branch LSN"))?,
+        )
+        .with_context(|| format!("history line {}", no + 1))?;
+        let reason = fields.collect::<Vec<_>>().join(" ");
+        lines.push(HistoryLine {
+            child,
+            parent,
+            at,
+            reason,
+        });
+    }
+    Ok(lines)
+}
+
+/// The facts the identity verdict needs, as the server itself answered them on the replication
+/// connection. Built by [`server_facts`]; an async read of this data is the only way into a
+/// verdict, so the pure [`verdict`] can be — and in the lib tests, is — driven from fixtures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerFacts {
+    /// `IDENTIFY_SYSTEM`'s `systemid`: the cluster's own name, the same digits
+    /// `pg_catalog.pg_control_system()` prints (the two sessions' readings of it must agree —
+    /// the live leg pins that against H2's catalog reading, because a guard cannot work off a
+    /// fact no second source confirms).
+    pub system_identifier: String,
+    /// `IDENTIFY_SYSTEM`'s `timeline`: which branch of history the server is writing now.
+    pub timeline: u32,
+    /// `IDENTIFY_SYSTEM`'s `xlogpos`: the server's current WAL end. Not a gate — the slot's own
+    /// flush position is the resume boundary (PR #781's question) — but the leg prints it, and a
+    /// saved position *ahead* of the live WAL end on the same timeline is the picture an
+    /// operator wants to see named before anything else surprises them.
+    pub xlogpos: u64,
+    /// `TIMELINE_HISTORY <timeline>`'s file parsed: the chain of branches that made the current
+    /// timeline, oldest hop first. Empty for timeline 1 — the original timeline has no history,
+    /// and the server is asked for none (no command is sent, not a failed one).
+    pub history: Vec<HistoryLine>,
+}
+
+/// Read the facts on a fresh `replication=database` session: the transport's own DSN reading and
+/// walsender client ([`transport::replication_config`], [`walsender::Walsender::connect`], the
+/// same code path a stream takes, including the server-floor refusal and TLS), then
+/// `IDENTIFY_SYSTEM`, then `TIMELINE_HISTORY <timeline>` when the timeline is above 1. The
+/// `slot`/`publication` names ride the session's startup parameters exactly as a stream's do;
+/// neither is touched — the session only ever issues reads, and it ends when this call returns
+/// ([`walsender::Walsender`]'s `Drop` closes the session it owns).
+///
+/// The follow-up that wires the guard (module doc) already holds its resume session and may read
+/// the same facts on it through [`facts_of`] instead of opening a second one.
+#[allow(dead_code)] // no production caller yet: the follow-up of lv-super's ruling point 6 (2026-12-15)
+                    // puts this beside S3c's one function once S3c is on main — see the module doc
+pub async fn server_facts(
+    dsn: &str,
+    slot: &str,
+    publication: &str,
+    options: &transport::Options,
+) -> Result<ServerFacts> {
+    let (cfg, tls) = transport::replication_config(dsn, slot, publication, options)?;
+    let mut ws = walsender::Walsender::connect(cfg, tls)
+        .await
+        .context("opening the walsender session for the identity read")?;
+    facts_of(&mut ws).await
+}
+
+/// [`server_facts`] on a session the caller already holds, so the resume path can ask the
+/// identity question on the very connection it will stream on. The source floor is checked here
+/// too, the way [`transport::ReplicationStream::open`] checks it: `TIMELINE_HISTORY`'s answer and
+/// the failover slots this whole plan rides are 17+ facts, and a server below the floor is
+/// refused before any verdict is read from it.
+pub(crate) async fn facts_of(ws: &mut walsender::Walsender) -> Result<ServerFacts> {
+    let version = transport::read_server_version(ws)
+        .await
+        .context("reading the source version for the identity read")?;
+    transport::check_server_version(version)?;
+    let identify = ws
+        .simple_query("IDENTIFY_SYSTEM")
+        .await
+        .context("IDENTIFY_SYSTEM on the identity session")?;
+    let (system_identifier, timeline, xlogpos) = identify_system(&identify)?;
+    // Timeline 1 has no history file; asking for it would be a command the server answers with
+    // nothing, and "nothing" belongs written here, not read off a round trip.
+    let history = if timeline == 1 {
+        Vec::new()
+    } else {
+        let rows = ws
+            .simple_query(&format!("TIMELINE_HISTORY {timeline}"))
+            .await
+            .with_context(|| format!("TIMELINE_HISTORY {timeline} on the identity session"))?;
+        parse_history(&history_text(&rows)?)?
+    };
+    Ok(ServerFacts {
+        system_identifier,
+        timeline,
+        xlogpos,
+        history,
+    })
+}
+
+/// `IDENTIFY_SYSTEM`'s one row — `systemid`, `timeline`, `xlogpos`, `database` — read as the
+/// text it is (simple-query answers arrive as bytes of the text format, the same reading
+/// [`transport`]'s version check does): each cell present, UTF-8, and the two that must be
+/// numbers actually are. A row that answers less than that is an error naming the command, never
+/// a fact filled in by hand.
+fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(String, u32, u64)> {
+    let cell = |col: usize, what: &str| -> Result<String> {
+        let raw = rows
+            .first()
+            .and_then(|row| row.get(col))
+            .and_then(|c| c.as_ref())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "IDENTIFY_SYSTEM: the server answered with {} row(s) and no {what} in \
+                     column {}",
+                    rows.len(),
+                    col + 1
+                )
+            })?;
+        let text = std::str::from_utf8(raw)
+            .with_context(|| format!("IDENTIFY_SYSTEM's {what} is not UTF-8"))?
+            .trim();
+        if text.is_empty() {
+            bail!("IDENTIFY_SYSTEM's {what} came back empty");
+        }
+        Ok(text.to_string())
+    };
+    let system_identifier = cell(0, "systemid")?;
+    let timeline: u32 = cell(1, "timeline")?
+        .parse()
+        .context("IDENTIFY_SYSTEM's timeline is not a number")?;
+    let xlogpos = super::slot::parse_cursor(&cell(2, "xlogpos")?)
+        .context("IDENTIFY_SYSTEM's xlogpos is not an LSN")?;
+    Ok((system_identifier, timeline, xlogpos))
+}
+
+/// The one row `TIMELINE_HISTORY <t>` answers with: `<filename> <content>` — the file's text as
+/// the server's own bytes, second column. No row is an error: a timeline above 1 has a history
+/// file (the promote that created the timeline wrote it), and an answer without one is a server
+/// that lost a file, which is the last thing to resume a stream past.
+fn history_text(rows: &[pgwire_replication::QueryRow]) -> Result<String> {
+    let raw = rows
+        .first()
+        .and_then(|row| row.get(1))
+        .and_then(|c| c.as_ref())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "TIMELINE_HISTORY answered with {} row(s) and no file content — a timeline above \
+                 1 has a history file, and a server missing it is not a server to resume onto",
+                rows.len()
+            )
+        })?;
+    std::str::from_utf8(raw)
+        .context("TIMELINE_HISTORY's file content is not UTF-8")
+        .map(str::to_string)
+}
+
+/// The verdict of the identity half — the ruling's four answers (module doc), and nothing else.
+/// This type never says what happens to the slot or the views; it says whether the server that
+/// answered is allowed to have the WAL the saved position names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerIdentity {
+    /// The identity half raises no objection: the cluster matches and (where the cursor carried
+    /// one) the saved position lies on history this server's timeline inherited. The slot check
+    /// ([`super::slot`]'s [`super::slot::ResumeVerdict`]) decides the rest, as it does whenever
+    /// this module is quiet.
+    GoOn,
+    /// The `system_identifier` we saved is not the one that answered: a different cluster — the
+    /// usual face of it is a connection string pointed at a standby or a restored copy while the
+    /// slot row says "mine". Whatever that row looks like, the WAL after the saved position was
+    /// written on the other cluster and never arrived here.
+    AnotherCluster {
+        /// The digits the saved cursor carried.
+        saved: String,
+        /// The digits the server answered with (`IDENTIFY_SYSTEM`'s `systemid`).
+        answered: String,
+        /// The saved position — the one whose WAL is not here.
+        at: u64,
+    },
+    /// Same cluster, but the saved position lies on a branch this server's timeline never carried:
+    /// we applied changes this timeline does not contain, and no slot state makes them exist.
+    BranchBeyond {
+        /// The timeline the position was saved on, from the carried field.
+        saved_timeline: u32,
+        /// The timeline the server is on now.
+        answered_timeline: u32,
+        /// The saved LSN — the position that is beyond the branch.
+        at: u64,
+        /// Where the saved timeline branched into this server's chain, when the history file says:
+        /// the position being *at or before* this point is what turns the same question into a
+        /// `GoOn`. `None` when the history never forked from the saved timeline at all (a sibling
+        /// or a future timeline) — then there is no shared point to name, only the absence.
+        branch_point: Option<u64>,
+    },
+    /// The saved cursor carries no cluster identity, so there is nothing to compare: this is
+    /// *not* an "another cluster" stop (the server said nothing about that, we did), and it is
+    /// not a go-on either — the guard cannot let a position whose cluster was never recorded
+    /// resume as if it had been. The message names the row that has to save it.
+    Unproven {
+        /// What the carried field lacked, in the words the message prints.
+        why: String,
+    },
+}
+
+impl ServerIdentity {
+    /// The one question the wiring asks: may the stream go on to the slot check. Anything else
+    /// is a clean stop, and every stop's whole recovery path is in [`Self::message`].
+    #[allow(dead_code)] // the wiring's one question, until the follow-up of ruling point 6
+    pub fn is_go_on(&self) -> bool {
+        matches!(self, ServerIdentity::GoOn)
+    }
+
+    /// The operator's whole line, in #781's shape (`super::slot::ResumeVerdict::message`): what
+    /// happened, what cannot be replayed and why recreating the slot does not bring it back, and
+    /// the one way out — start ONCE by hand with `LAZYVIEW_START_MODE=rebuild`. Nothing in these
+    /// lines touches the views or the saved cursor, and nothing here can: this module's only
+    /// statements are `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY`.
+    #[allow(dead_code)] // the wiring that prints it on a stop follows (ruling point 6); the
+                        // lib truth table pins these lines meanwhile
+    pub fn message(&self) -> String {
+        match self {
+            ServerIdentity::GoOn => "the server is the one the saved position names".to_string(),
+            ServerIdentity::AnotherCluster { saved, answered, at } => format!(
+                "the source answered as cluster {answered}, but the saved cursor was written on \
+                 cluster {saved}: this is a different cluster (a standby, a restored copy, a \
+                 connection string moved since the last run), and the WAL holding the changes \
+                 after {} does not exist here, so those changes cannot be replayed from this \
+                 server — a slot row that still looks usable does not change that. lazyview \
+                 stops here; it does not rebuild the views or move the saved cursor around a \
+                 cluster it cannot prove. The operator's play: confirm which cluster this stream \
+                 belongs on — if this one is right (the old one is gone), start ONCE with \
+                 LAZYVIEW_START_MODE=rebuild, which rebuilds the views from a new snapshot; \
+                 lazyview never does that by itself",
+                super::slot::cursor_text(*at)
+            ),
+            ServerIdentity::BranchBeyond {
+                saved_timeline,
+                answered_timeline,
+                at,
+                branch_point,
+            } => {
+                let where_it_split = match branch_point {
+                    Some(point) => format!(
+                        "timeline {answered_timeline} branched off timeline {saved_timeline} at \
+                         {} — the WAL from that point up to {} was written on timeline \
+                         {saved_timeline} only",
+                        super::slot::cursor_text(*point),
+                        super::slot::cursor_text(*at)
+                    ),
+                    None => format!(
+                        "timeline {answered_timeline}'s history never forked from timeline \
+                         {saved_timeline}, so nothing at or after the saved position exists on \
+                         this timeline"
+                    ),
+                };
+                format!(
+                    "the saved position {} was applied on timeline {saved_timeline} of this \
+                     cluster, but the server answers as timeline {answered_timeline}: {where_it_split}. \
+                     The changes after the branch were consumed here and the new primary never \
+                     had them, so they cannot be replayed — recreating the slot does not bring \
+                     them back. lazyview stops here; it does not rebuild the views or move the \
+                     saved cursor around a timeline gap it cannot prove. The operator's play: \
+                     confirm the topology (the timeline history file is the evidence), and if \
+                     this timeline is the one to keep, start ONCE with \
+                     LAZYVIEW_START_MODE=rebuild, which rebuilds the views from a new snapshot; \
+                     lazyview never does that by itself",
+                    super::slot::cursor_text(*at),
+                )
+            }
+            ServerIdentity::Unproven { why } => format!(
+                "the saved cursor carries no {why}, so this module cannot prove the position's \
+                 cluster matches the server that answered — and guessing would be resuming from \
+                 an unverifiable position, the exact failure the failover plan is written against. \
+                 The row that has to save it is _lazyview_status.binlog_cursor, the cursor text \
+                 crate::meta::postgres::save_position_sql writes (its [g=…] carried field is where \
+                 the identity lives; the timeline rides beside it as :timeline=N the same way). \
+                 lazyview stops here and touches nothing: not the views, not the saved cursor. \
+                 The operator's play: if the source is known-good (a fresh cluster this instance \
+                 built once upon), start ONCE with LAZYVIEW_START_MODE=rebuild, which rebuilds \
+                 the views from a new snapshot; lazyview never does that by itself"
+            ),
+        }
+    }
+}
+
+/// The ruling's table, pure. `GoOn` means only what the module doc says it means — the identity
+/// half raised no objection — and the slot check beside it still has to answer for the position.
+///
+/// * a saved identity that differs from the answer is [`ServerIdentity::AnotherCluster`], on any
+///   timeline;
+/// * a saved identity equal to the answer, and no saved timeline (everything saved today), is
+///   [`ServerIdentity::GoOn`] — the branch rule needs the timeline the saved side does not
+///   carry yet (module doc), and inventing one would fail every promoted server on a same-server
+///   restart;
+/// * same cluster, saved timeline equal to the answer's: [`ServerIdentity::GoOn`];
+/// * newer timeline: the branch point is the line of the answer's history whose **parent** is the
+///   saved timeline — that is the hop where the saved timeline split into this server's chain —
+///   and the saved position at or before it `GoOn`s, after it [`ServerIdentity::BranchBeyond`];
+/// * a saved timeline the history chain never forked from (a sibling branch), or one *ahead* of
+///   the server's own timeline (a server from before our branch): [`ServerIdentity::BranchBeyond`]
+///   with no point to name — the WAL is not here, and the history file is the server's proof of
+///   that.
+#[allow(dead_code)] // no production caller yet: the follow-up of lv-super's ruling point 6 (2026-12-15)
+                    // calls this in front of S3c's slot check at the one place S3c creates
+pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
+    let Some(saved_id) = saved.system_identifier.as_deref() else {
+        return ServerIdentity::Unproven {
+            why: match saved.database.as_deref() {
+                Some(db) => format!("cluster identity (it carries database `{db}` only)"),
+                None => "cluster identity or database at all".to_string(),
+            },
+        };
+    };
+    if saved_id != facts.system_identifier {
+        return ServerIdentity::AnotherCluster {
+            saved: saved_id.to_string(),
+            answered: facts.system_identifier.clone(),
+            at: saved.at,
+        };
+    }
+    let Some(saved_timeline) = saved.timeline else {
+        // No saved timeline to compare against: nothing saved today says where the position
+        // was written, and the only fact that could still stop this (another cluster) has just
+        // been checked against the server's own word. The slot check answers the position.
+        return ServerIdentity::GoOn;
+    };
+    if saved_timeline == facts.timeline {
+        return ServerIdentity::GoOn;
+    }
+    if saved_timeline > facts.timeline {
+        // A timeline above the answer's cannot appear in the answer's history (that file ends
+        // at the server's own timeline): its WAL is by construction not here.
+        return ServerIdentity::BranchBeyond {
+            saved_timeline,
+            answered_timeline: facts.timeline,
+            at: saved.at,
+            branch_point: None,
+        };
+    }
+    // Older timeline: walk the history for the hop where the saved timeline forked into this
+    // server's chain. The chain is the file's parent links followed from the server's own
+    // timeline downward, so a line counts only when its PARENT is what the chain has reached —
+    // the first (unique) line with parent == saved_timeline is exactly the branch point the
+    // ruling names, never some other hop that happened to mention the number.
+    match branch_off(facts, saved_timeline) {
+        Some(point) if saved.at <= point => ServerIdentity::GoOn,
+        Some(point) => ServerIdentity::BranchBeyond {
+            saved_timeline,
+            answered_timeline: facts.timeline,
+            at: saved.at,
+            branch_point: Some(point),
+        },
+        None => ServerIdentity::BranchBeyond {
+            saved_timeline,
+            answered_timeline: facts.timeline,
+            at: saved.at,
+            branch_point: None,
+        },
+    }
+}
+
+/// Where the chain of timelines leading to `facts.timeline` forked away from `saved_timeline`, as
+/// the history file says: follow `child → parent` from the server's timeline down and return the
+/// branch LSN of the line whose parent is the saved timeline. `None` when the chain never stood
+/// on that timeline (a sibling branch: no shared point exists in the file).
+fn branch_off(facts: &ServerFacts, saved_timeline: u32) -> Option<u64> {
+    let mut current = facts.timeline;
+    loop {
+        let hop = facts.history.iter().find(|l| l.child == current)?;
+        if hop.parent == saved_timeline {
+            return Some(hop.at);
+        }
+        if hop.parent >= current {
+            // The file claims a chain that does not descend (a cycle or a self-fork): there is
+            // no trustworthy branch point in a file like this, and `None` stops the stream.
+            return None;
+        }
+        current = hop.parent;
+    }
+}

@@ -483,7 +483,7 @@ pub const MIN_SOURCE_MAJOR: u32 = 17;
 /// `major * 10000 + minor * 100` before it (`90624` is 9.6), so one integer division names the
 /// major the operator has to hear about. A major newer than the grid is accepted, the way the
 /// target accepts one: refusing the future would be a second, undocumented floor.
-fn check_server_version(server_version_num: u32) -> Result<()> {
+pub(crate) fn check_server_version(server_version_num: u32) -> Result<()> {
     let major = server_version_num / 10000;
     if major < MIN_SOURCE_MAJOR {
         let supported = MIN_SOURCE_MAJOR;
@@ -499,7 +499,7 @@ fn check_server_version(server_version_num: u32) -> Result<()> {
 /// (the crate's own gated-session test runs `SELECT 41 + 1`, `tests/integration_postgres.rs:884`),
 /// so the floor needs no second connection and no second driver. The same statement the target
 /// reads at connect (`src/target/postgres.rs`), because it is the same question.
-async fn read_server_version(ws: &mut Walsender) -> Result<u32> {
+pub(crate) async fn read_server_version(ws: &mut Walsender) -> Result<u32> {
     let rows = ws
         .simple_query("SELECT current_setting('server_version_num')::int8")
         .await
