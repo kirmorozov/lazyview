@@ -206,8 +206,13 @@ until `next_try` says no more ([`src/supervisor.rs`](../src/supervisor.rs)), so
 about 240.5 s. Both loops, `retrying` and `retrying_mut`, decide through that one shared step
 `next_try` ([`src/supervisor.rs`](../src/supervisor.rs)) — the overload predicate, the two
 counters, the folding WARN and the liveness beat — so the statement retry never repeats a failed
-write connect or a zombie fence that could not confirm. One failed reconnect round of the
-binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
+write connect or a zombie fence that could not confirm. In the flush it also does not repeat a write
+whose target stopped answering: that write goes to the target's own retry, which starts right after
+the flush. The log says this once per outage and target, not once per view: one WARN `write failed: …`
+with the target and the number of views that wait (`views_waiting`) when the flush ends, and one INFO
+`the target takes writes again` when it is over (`report_outages` and `target_takes_writes`,
+[`src/engine/lag.rs`](../src/engine/lag.rs)). The lines per view are at debug level. One failed
+reconnect round of the binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
 [`src/engine/connect.rs`](../src/engine/connect.rs)), the waits between them (1 s doubling, capped at 30 s;
 `Policy::CONNECT` in [`src/supervisor.rs`](../src/supervisor.rs)) and the one cap wait that follows a run which failed entirely
 (the reconnect loop in `stream`, [`src/engine/stream.rs`](../src/engine/stream.rs)): about 152.5 s. That bound counts the policy's attempts as tries; the
@@ -285,7 +290,8 @@ included), `mv_rows_upserted` (of those, rows upserted by their row key), `mv_ro
 because the aggregator lagged; see [per-view update statistics](#per-view-update-statistics)), and
 for [concurrent refreshes](configuration.md#concurrent-refreshes)
 `supervisor_overload_errors` (ops that failed with an overload error), `supervisor_retries`,
-`supervisor_zombie_kills` (writes killed after a timeout inside their transaction) and
+`supervisor_zombie_kills` (writes that timed out or lost their connection while a statement was
+open, and had to be killed) and
 `supervisor_cpu_offloads` (diffs run off the async threads). The binlog keeps being read while a
 flush runs, within the read-ahead queue's event and byte bounds
 ([performance](performance.md#memory-what-is-bounded-and-by-what)): `flushes_overlapped` counts
