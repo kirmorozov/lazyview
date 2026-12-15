@@ -1765,7 +1765,8 @@ jobs:
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
                  the_image_map_a_dependent_builds_reads_back_both_ways
-                 the_gtid_state_edge_is_public_at_the_binlog_edge)
+                 the_gtid_state_edge_is_public_at_the_binlog_edge
+                 the_dead_stream_detector_reads_a_host_stream_the_way_a_host_does)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \.\.\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: the surface lazy-wire-fire builds against must run here"; exit 1; }
@@ -1966,7 +1967,8 @@ jobs:
                  the_testkit_seam_hands_a_short_image_to_a_dependent
                  the_image_map_a_dependent_builds_reads_back_both_ways
                  the_gtid_state_edge_is_public_at_the_binlog_edge
-                 the_decode_twin_constructors_are_public_under_testkit)
+                 the_decode_twin_constructors_are_public_under_testkit
+                 the_dead_stream_detector_reads_a_host_stream_the_way_a_host_does)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \\.\\.\\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: this is the shape lazy-wire-fire builds, where the surface and the testkit seam must both be public"; exit 1; }
