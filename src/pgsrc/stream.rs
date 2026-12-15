@@ -1010,39 +1010,16 @@ impl PgReader {
         F: FnOnce(u64) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let outcome = self.fence().await;
-        if outcome.verdict != crate::source::FenceVerdict::Exact {
-            let restart = self.unproven.is_unsure();
-            if restart {
-                warn!(
-                    "the stream delivered a transaction with no id, which the fence cannot answer \
-                     for: the stream must be re-opened at the saved cursor before the next flush \
-                     (nothing was acked)"
-                );
-            } else if let Some(e) = &outcome.error {
-                warn!(
-                    "the PostgreSQL xid fence did not answer Exact for this flush ({:?}): {e:#}, \
-                     nothing saved and nothing acked",
-                    outcome.verdict,
-                );
-            }
-            return Ok(Flushed {
-                verdict: outcome.verdict,
-                acked: None,
-                restart,
-            });
-        }
-        persist(through)
-            .await
-            .with_context(|| "the flush's durable save of the PostgreSQL cursor failed")?;
+        let mut server = super::fence::PgSession {
+            client: self.slot.client(),
+        };
+        let flushed = prove_and_save(&mut server, &mut self.unproven, through, persist).await?;
         // The save is committed: from here the ack may name this position, because a restart from it
         // re-reads everything the WAL still holds and nothing less.
-        self.acknowledge(through);
-        Ok(Flushed {
-            verdict: crate::source::FenceVerdict::Exact,
-            acked: Some(through),
-            restart: false,
-        })
+        if let Some(saved) = flushed.acked {
+            self.acknowledge(saved);
+        }
+        Ok(flushed)
     }
 
     /// What this instance's slot looks like from here, measured once per flush (PR S2i): the two
@@ -1154,6 +1131,52 @@ async fn describe(
             "the Relation message of `{}`.`{}` (oid {})",
             r.namespace, r.name, r.rel_id
         )
+    })
+}
+
+/// What [`PgReader::flush_and_ack`] does before its ack: the fence's answer for `batch`, and on an
+/// `Exact` alone the caller's save of `through`. [`Flushed::acked`] is the position the ack may name;
+/// `None`: the save was never called.
+async fn prove_and_save<S, F, Fut>(
+    server: &mut S,
+    batch: &mut super::fence::Batch,
+    through: u64,
+    persist: F,
+) -> Result<Flushed>
+where
+    S: super::fence::FenceServer,
+    F: FnOnce(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let outcome = super::fence::verdict_from(server, batch).await;
+    if outcome.verdict != crate::source::FenceVerdict::Exact {
+        let restart = batch.is_unsure();
+        if restart {
+            warn!(
+                "the stream delivered a transaction with no id, which the fence cannot answer for: \
+                 the stream must be re-opened at the saved cursor before the next flush (nothing was \
+                 acked)"
+            );
+        } else if let Some(e) = &outcome.error {
+            warn!(
+                "the PostgreSQL xid fence did not answer Exact for this flush ({:?}): {e:#}, nothing \
+                 saved and nothing acked",
+                outcome.verdict,
+            );
+        }
+        return Ok(Flushed {
+            verdict: outcome.verdict,
+            acked: None,
+            restart,
+        });
+    }
+    persist(through)
+        .await
+        .context("the flush's durable save of the PostgreSQL cursor failed")?;
+    Ok(Flushed {
+        verdict: outcome.verdict,
+        acked: Some(through),
+        restart: false,
     })
 }
 

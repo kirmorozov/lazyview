@@ -10,12 +10,12 @@
 use bytes::Bytes;
 
 use super::{
-    follow, gap_bytes, is_already_there, make_room, position_at, rel_id_of, Open, PgItem, PgOp,
-    ASK_AGAIN,
+    follow, gap_bytes, is_already_there, make_room, position_at, prove_and_save, rel_id_of,
+    Flushed, Open, PgItem, PgOp, ASK_AGAIN,
 };
 use crate::pgsrc::fence::{Batch, FenceServer, MAX_UNPROVEN};
 use crate::pgsrc::transport::Event;
-use crate::source::{Cursor, Flavor, Position};
+use crate::source::{Cursor, FenceVerdict, Flavor, Position};
 
 /// A pgoutput row record: the tag, the relation OID, and whatever the test wants after them. The
 /// item layer reads only the first five bytes, so the rest stays as opaque as the socket's payload.
@@ -665,4 +665,66 @@ async fn a_full_batch_of_invisible_commits_waits_and_is_reported_once() {
     // A server that cannot be asked ends the stream; nothing is taken for proven.
     assert!(make_room(&mut server, &mut batch).await.is_err());
     assert!(batch.is_full());
+}
+
+/// A flush saves only on an `Exact`, and offers the ack a position only once that save is done. A
+/// refusal costs the flush and leaves the batch owed; the stream is re-opened for one reason, a
+/// transaction without an id, which no later answer can settle.
+#[tokio::test]
+async fn a_refused_flush_saves_nothing_and_acks_nothing() {
+    const THROUGH: u64 = 700;
+    let refused = |verdict, restart| Flushed {
+        verdict,
+        acked: None,
+        restart,
+    };
+    for (xids, answers, want, owed) in [
+        // 8 is still running in the server's snapshot.
+        (
+            &[7, 8][..],
+            &["8:9:8"][..],
+            refused(FenceVerdict::NotYet, false),
+            &[8][..],
+        ),
+        // The server cannot be asked.
+        (&[7, 8], &[], refused(FenceVerdict::Unknown, false), &[7, 8]),
+        (
+            &[7, 0],
+            &["9:9:"],
+            refused(FenceVerdict::Unknown, true),
+            &[],
+        ),
+    ] {
+        let mut server = Snapshots(answers.iter().map(|a| a.to_string()).collect());
+        let mut batch = Batch::default();
+        xids.iter().for_each(|x| batch.record(*x));
+        let mut saved = None;
+        let out = prove_and_save(&mut server, &mut batch, THROUGH, |at| {
+            saved = Some(at);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .expect("a refusal is a verdict, not an error that reads as a dead stream");
+        assert_eq!((out, saved), (want, None), "{xids:?}");
+        assert_eq!(batch.as_slice(), owed, "{xids:?}");
+        assert!(!batch.is_empty(), "{xids:?}: the next flush still owes it");
+    }
+
+    let mut server = Snapshots(["9:9:".to_string()].into());
+    let mut batch = Batch::default();
+    batch.record(7);
+    let failed = prove_and_save(&mut server, &mut batch, THROUGH, |_| async {
+        Err(anyhow::anyhow!("the meta store is on fire"))
+    })
+    .await;
+    assert!(failed.is_err(), "no position to ack after a failed save");
+    // The next flush has nothing left to prove, and still saves before it offers the ack.
+    let mut saved = None;
+    let out = prove_and_save(&mut server, &mut batch, THROUGH, |at| {
+        saved = Some(at);
+        std::future::ready(Ok(()))
+    })
+    .await
+    .expect("the save succeeds");
+    assert_eq!((saved, out.acked), (Some(THROUGH), Some(THROUGH)));
 }
