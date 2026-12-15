@@ -3022,16 +3022,17 @@ mod tests {
         let ep = write_endpoint();
         let first = Inflight::new(&ep, 42);
         let second = Inflight::new(&ep, 42);
-        assert_eq!(
-            metrics::lock(&ep.writing).get(&42).copied(),
-            Some(2),
-            "two ops note one backend: the record has to know both, not one"
-        );
         drop(first);
         assert_eq!(
             metrics::lock(&ep.writing).keys().copied().collect::<Vec<_>>(),
             vec![42],
             "the op that ended was the first of the two, so the id is still writing and stays listed"
+        );
+        assert_eq!(
+            metrics::lock(&ep.writing).get(&42).copied(),
+            Some(1),
+            "one op still notes it: the record is a count, and a set would have lost the second \
+             note as a no-op and this id with the first guard's drop"
         );
         let settled = tokio::time::timeout(Duration::from_secs(30), ep.fence_inflight(&m))
             .await
