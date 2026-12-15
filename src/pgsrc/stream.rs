@@ -933,10 +933,10 @@ impl PgReader {
     /// on before it reads the sources, persists the cursor and acks the slot (PR S3a,
     /// [`super::fence`] for the statements and the cost).
     ///
-    /// Runs on the slot's ordinary session, which this task owns — the three statements are one
-    /// sequence on one transaction, so the flush that opens its own read transaction (S3c) fences
-    /// **before** opening it, never inside it. Never a delay, never a retry, never an `Err`: a
-    /// verdict, plus the error behind an `Unknown` if the session could not be asked.
+    /// One statement on the slot's ordinary session, none when nothing is owed a verdict. Never a
+    /// delay, never a retry, never an `Err`: a verdict, plus the error behind an `Unknown` if the
+    /// session could not be asked. A flush that reads the sources in a transaction of its own opens it
+    /// after this answer (S3c).
     ///
     /// A flush does not call this on its own: [`PgReader::flush_and_ack`] is the flush's entry point
     /// and puts this first in the order that keeps the ack behind the durable save. It is separate
