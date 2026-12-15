@@ -20,6 +20,7 @@
 //!   `idle_session_timeout` and not a support rule). Neither is a target, so neither inherits the
 //!   target's floor, and none of the three rules is written in the other's words.
 
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -94,6 +95,7 @@ impl PgConn {
             pid,
             dsn,
             server_version_num,
+            session_open: AtomicBool::new(false),
         })
     }
 

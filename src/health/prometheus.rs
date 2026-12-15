@@ -140,22 +140,34 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
     // review R-7.2 / #599): no hand-written gauge for this bound, and no value of it that is a copy
     // somebody computed. What the bound gave up stays a pair of counters (`xa_rows_dropped`,
     // `xa_txn_shed`).
-    // Per connection pool of the refresh supervisor (src/supervisor.rs).
+    // Per connection pool of the refresh supervisor (src/supervisor.rs). Every pool's `values()`
+    // has the same shape, so the names come from the first one and the values line up by position;
+    // a gauge a pool does not maintain is `None` there and gets no series at all — a `0` for a
+    // number nobody measured would be a lie on the endpoint (`PoolGauges::values`, #786).
     let pools = m.pool_gauges();
     if let Some(first) = pools.first() {
         for (k, (name, help, _)) in first.values().into_iter().enumerate() {
+            let lines: Vec<String> = pools
+                .iter()
+                .filter_map(|p| {
+                    let v = p.values()[k].2?;
+                    Some(format!(
+                        "lazyview_supervisor_{{name}}{{pool=\"{}\",endpoint=\"{}\"}} {v}",
+                        escape_label(&p.pool),
+                        escape_label(&p.endpoint),
+                        name = name
+                    ))
+                })
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "# HELP lazyview_supervisor_{name} {help}\n# TYPE lazyview_supervisor_{name} gauge"
             );
-            for p in &pools {
-                let _ = writeln!(
-                    out,
-                    "lazyview_supervisor_{name}{{pool=\"{}\",endpoint=\"{}\"}} {}",
-                    escape_label(&p.pool),
-                    escape_label(&p.endpoint),
-                    p.values()[k].2
-                );
+            for l in lines {
+                let _ = writeln!(out, "{l}");
             }
         }
     }
