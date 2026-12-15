@@ -1202,6 +1202,40 @@ fn dsn_parts(dsn: &str) -> Option<DsnParts<'_>> {
     })
 }
 
+/// A DSN as it may be printed, in a log line, an error or a `Debug`: `scheme://user@host:port/db`,
+/// with neither the password nor the parameters. Nothing is decoded. A DSN that cannot be split for
+/// certain is `scheme://...` only: an unencoded `#`, `?` or `://` in a password moves a piece of it
+/// to where the host is read ([`dsn_parts`]), so a host that is not one, or an `@` after the `#` or
+/// the `?`, is not printed.
+pub(crate) fn safe_dsn(dsn: &str) -> String {
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let Some(p) = dsn_parts(dsn).filter(|p| is_scheme(p.head.trim_end_matches("://"))) else {
+        return "...".to_string();
+    };
+    // `host`, `host:port` and `[v6]:port`; PostgreSQL takes a list of them.
+    let is_host = |h: &str| {
+        let port = match h.strip_prefix('[') {
+            Some(v6) => v6.split_once(']').map(|(_, port)| port),
+            None => Some(h.find(':').map_or("", |i| &h[i..])),
+        };
+        port.is_some_and(|p| {
+            p.is_empty()
+                || p.strip_prefix(':')
+                    .is_some_and(|n| n.parse::<u16>().is_ok())
+        })
+    };
+    let hosts = p.host.split('/').next().unwrap_or_default();
+    if p.query.contains('@') || !hosts.split(',').all(is_host) {
+        return format!("{}...", p.head);
+    }
+    let at = if p.user.is_empty() { "" } else { "@" };
+    format!("{}{}{at}{}", p.head, p.user, p.host)
+}
+
 /// The host of a DSN with the port and the brackets gone, percent-decoded (`None` when there is
 /// no `://`). An empty host means the DSN carries no host at all.
 fn dsn_host(dsn: &str) -> Option<(String, String)> {
@@ -1478,6 +1512,64 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    /// What may be printed of a DSN, per shape. Every password here contains `s3` and nothing else
+    /// does, so one rule holds for all of them.
+    #[test]
+    fn a_printed_dsn_never_carries_its_password() {
+        let cases = [
+            ("mysql://lv:s3cr3t@h:3306/db", "mysql://lv@h:3306/db"),
+            ("mariadb://lv:s3cr3t@h/db", "mariadb://lv@h/db"),
+            (
+                "postgres://lv:s3cr3t@h:5432/db?sslmode=require&password=s3",
+                "postgres://lv@h:5432/db",
+            ),
+            // `@` and `/` in the password, encoded and raw
+            ("mysql://lv:s3%40s3%2Fs3@h/db", "mysql://lv@h/db"),
+            ("mysql://lv:s3@s3/s3@h:3306/db", "mysql://lv@h:3306/db"),
+            // an empty password, none, no user, nothing but a host
+            ("mysql://lv:@h/db", "mysql://lv@h/db"),
+            ("mysql://lv@h/db", "mysql://lv@h/db"),
+            ("mysql://:s3@h/db", "mysql://h/db"),
+            ("mysql://h", "mysql://h"),
+            // IPv6, and the host list PostgreSQL takes
+            (
+                "postgres://lv:s3@[::1]:5432/db",
+                "postgres://lv@[::1]:5432/db",
+            ),
+            (
+                "postgres://lv:s3@[fe80::1]/db",
+                "postgres://lv@[fe80::1]/db",
+            ),
+            (
+                "postgres://lv:s3@a:1,b,[::1]:2/db",
+                "postgres://lv@a:1,b,[::1]:2/db",
+            ),
+            // a secret reference, encoded and raw; raw with a `#` or without a host it is not split
+            (
+                "mysql://lv:aws-secret%3A%2F%2Fs3%23key@h/db",
+                "mysql://lv@h/db",
+            ),
+            ("mysql://lv:file:///run/s3@h/db", "mysql://lv@h/db"),
+            ("mysql://lv:aws-secret://s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:file:///run/s3", "mysql://..."),
+            // a raw `#` or `?` in the password: what is left of it would read as the host
+            ("mysql://lv:s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:s3?s3@h/db", "mysql://..."),
+            ("mysql://lv:s3@s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:s3", "mysql://..."),
+            ("postgres://lv@[::1/s3", "postgres://..."),
+            // no scheme
+            ("lv:s3@h/db?next=http://x", "..."),
+            ("host=h user=lv password=s3", "..."),
+            ("", "..."),
+        ];
+        for (dsn, want) in cases {
+            let got = safe_dsn(dsn);
+            assert_eq!(got, want, "from `{dsn}`");
+            assert!(!got.contains("s3"), "`{got}` from `{dsn}`");
+        }
     }
 
     /// The fourth role the network tests can aim a fault at (review A-06): the leadership lock's
