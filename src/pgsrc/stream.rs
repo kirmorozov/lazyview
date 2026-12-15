@@ -72,7 +72,7 @@ use super::ddl_check::{DdlCheck, Verdict};
 use super::relation::{RelationMaps, RowAnswer};
 use super::slot::{Crossing, KeepSize, Slot};
 use super::transport::{Event, Options, Pending, ReplicationStream};
-use crate::binlog::ImageRead;
+use crate::binlog::{ImageMap, ImageRead};
 use crate::catalog::TableInfo;
 use crate::datum::{PgRowImage, RowImage};
 use crate::pgoutput;
@@ -347,6 +347,26 @@ impl<'a> RowImages<'a> {
             // `RowImages` carries a refused layout. Answering `None` keeps that a short image (a
             // rebuild) rather than a panic, should the cache and a record ever disagree.
             ImageRead::Refused => None,
+        }
+    }
+
+    /// The layout these two images are in, as the feeds ask for it: the `Option<&ImageMap>` a
+    /// binlog rows event resolves from its TABLE_MAP ([`crate::engine`]'s `rows_image`), answered
+    /// here from the `Relation` message's published column list. `None` is the identity layout —
+    /// every catalog column, in catalog order — and `Some` a list that leaves columns out
+    /// (pgoutput's own omission of the table's generated columns, which is what makes a
+    /// PostgreSQL relation's layout `Mapped`).
+    ///
+    /// The one layout question a fed row asks is therefore answered by the relation's owner in
+    /// both families and nowhere in the feed (PR S2j). Borrowed, like [`Self::slot_of`]: the map
+    /// is two `Arc<[u16]>`s and a per-row pair of refcount bumps is what this file's hot-path rule
+    /// forbids. `Refused` is unreachable here for the same reason [`Self::slot_of`] says, and
+    /// answers `None` — a positional read, which a fenced record never reaches.
+    #[inline]
+    pub fn image(&self) -> Option<&ImageMap> {
+        match self.read {
+            ImageRead::Mapped(m) => Some(m),
+            ImageRead::Positional | ImageRead::Refused => None,
         }
     }
 }
