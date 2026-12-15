@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use common::pg;
 use lazyview::datum::{Datum, RowImage};
 use lazyview::pgsrc::slot::{cursor_text, Slot};
-use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::source::{Reader, ReaderArm, SourceItem};
 
 /// How long one `next_item` may take before the leg calls the session dead. Generous: a beat is
@@ -259,6 +259,7 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
@@ -542,6 +543,7 @@ async fn pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it(
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on a publication that publishes no TRUNCATE");
@@ -672,6 +674,7 @@ async fn pgsrc_reader_streams_postgres_items_through_the_generic_arm() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the generic reader's PostgreSQL arm: slot, walsender session, START_REPLICATION");
@@ -1133,6 +1136,7 @@ async fn pgsrc_decoded_row_reads_every_type_family_the_server_prints() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
@@ -1449,6 +1453,7 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         publication: &pub_off,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on the publication that leaves TRUNCATE out");
@@ -1504,6 +1509,7 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         publication: &pub_on,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on the publication that publishes TRUNCATE");
@@ -1669,6 +1675,7 @@ async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped()
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the slot, the walsender session and START_REPLICATION over both tables");
