@@ -1104,13 +1104,31 @@ async fn pgsrc_slot_lost_stops_cleanly() {
              themselves: {line}"
         );
     }
+    // The position the line names is the server's — compared as a VALUE, not as a string, because the
+    // two are not the same text and never were. Measured on the grid's images (`'0/3246BD0'::pg_lsn::
+    // text`): pg17.12 and pg18.7 print `0/3246BD0`, pg19.0 prints `0/03246BD0` — 19 pads the low half
+    // to eight digits, 17 and 18 print the shortest form, which is also what our own `cursor_text`
+    // prints. The first draft of this line required the server's text to equal ours; it was green on
+    // 17 and 18 only because those runs' WAL position happened to have eight significant digits, and
+    // red on 19 where it did not — a check whose verdict depended on the data, which is the shape of
+    // bug that survives to CI on the newest major. So: compare parsed values, and let the operator's
+    // line keep OUR one canonical spelling (asserted in the loop above) so a log line reads the same
+    // whatever major the slot came from, while naming a position that is the server's, not ours.
+    let server_position = row
+        .confirmed_flush_lsn
+        .expect("checked above: a lost slot keeps printing the position it lost");
     assert_eq!(
-        cursor_text(flushed),
-        row.confirmed_flush_lsn
-            .expect("checked above")
-            .to_uppercase(),
-        "the position the line prints is the server's own spelling of it, not a re-rendering that \
-         could drift from what a `Cursor` would hold"
+        parse_cursor(&server_position)
+            .expect("the server's own position parses through this module's LSN grammar"),
+        flushed,
+        "the row's position and the position the leg set are one position, whatever either of them \
+         prints"
+    );
+    assert_eq!(
+        parse_cursor(&cursor_text(flushed))
+            .expect("this module's own rendering is readable by this module's own grammar"),
+        flushed,
+        "the spelling the line carries round-trips: it names that position and not a nearby one"
     );
 
     // Teardown of the lost slot is the ordinary one: the row is only a row, and dropping it is what

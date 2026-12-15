@@ -956,6 +956,29 @@ mod tests {
         assert_eq!(parse_cursor("  0/1C298628  ").unwrap(), 0x1C29_8628);
         assert_eq!(parse_cursor("0/1c298628").unwrap(), 0x1C29_8628);
         assert_eq!(parse_cursor("0/0").unwrap(), 0);
+        // A position is its value, not its typography, and on a real server the two come apart. Run
+        // on the grid's own images — `SELECT '0/3246BD0'::pg_lsn::text, '0/03246BD0'::pg_lsn::text,
+        // '0/0'::pg_lsn::text` — the three majors answer:
+        //
+        // ```text
+        // pg17.12  0/3246BD0  | 0/3246BD0   | 0/0
+        // pg18.7   0/3246BD0  | 0/3246BD0   | 0/0
+        // pg19.0   0/03246BD0 | 0/03246BD0  | 0/00000000
+        // ```
+        //
+        // So 17 and 18 print the shortest form — which is what `Lsn`'s own `Display`, and therefore
+        // [`cursor_text`], prints too — and 19 pads the low half to eight digits. A text read out of a
+        // pg19 row is therefore NOT textually equal to our rendering of the same position, and both
+        // spellings must parse: comparing positions as STRINGS is a check whose verdict depends on how
+        // many significant digits the WAL happened to reach. (The lost-slot leg found this by being red
+        // on pg19 and green on 17/18 — green by luck of the position, not by any property of 17/18.)
+        assert_eq!(parse_cursor("0/3246BD0").unwrap(), 0x0324_6BD0);
+        assert_eq!(
+            parse_cursor("0/03246BD0").unwrap(),
+            parse_cursor("0/3246BD0").unwrap(),
+            "the padded and the shortest spelling name one position"
+        );
+        assert_eq!(cursor_text(0x0324_6BD0), "0/3246BD0");
         // A cursor of the other family, or of no family at all, is refused with the text the
         // operator needs: a position that silently became `0` would resume from the start of the
         // WAL and re-deliver everything.
