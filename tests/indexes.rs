@@ -6924,7 +6924,8 @@ fn idx_pg_concurrently_invalid_swept() {
 ///   (msg_a94eb2ab5dc9): the fix is that startup must not wait for PostgreSQL index DDL at all — NOT a
 ///   copy of `MDL_WAIT_S`, because CIC waits AGAIN at the end for every older snapshot, and a 2 s bound
 ///   would make one long query or a `pg_dump` cost a full build, a failure, a drop and a restart, on
-///   repeat. That fix has its own issue and PR, and its red-to-green test is this case's parked-serve
+///   repeat. The fix is issue **#782** ("PostgreSQL target: a restart waits for a parked index build
+///   before it serves"), queued after this PR, and its red-to-green test is this case's parked-serve
 ///   half, kept verbatim in `tmp/out/lv-worker-pgt-ra/serves-while-parked.patch`.
 ///
 /// * **(f)+(g) it converges, ONCE, and never loops**: after the gate is released the INVALID index
@@ -6970,7 +6971,8 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     /// instead of the crash's aftermath.
     ///
     /// It is deliberately NOT a statement about how long a restart may take: (e) restarts with the gate
-    /// released, and the parked-restart question is a product gap with its own issue, PR and test.
+    /// released, and the parked-restart question is a product gap that belongs to issue #782, with its
+    /// own fix and its own test.
     const LOCK_WAIT_S: &str = "15";
     /// (e)'s startup budget: the gate is released before the restart, so nothing in this bullet is
     /// waiting on a lock and the number is an ordinary "the service comes up" budget — the same one the
@@ -7087,7 +7089,8 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     // lv-super ruled (msg_a94eb2ab5dc9) that this PR stays tests + CI and must be green on main, so the
     // parked half is neither asserted here nor pinned away: it travels as
     // tmp/out/lv-worker-pgt-ra/serves-while-parked.patch and is the red-to-green test of the fix
-    // (startup must not wait for PostgreSQL index DDL at all; its own issue and PR, queued after this).
+    // (startup must not wait for PostgreSQL index DDL at all), which is issue #782 — queued after this
+    // PR, not folded into it.
     let t_sweep = std::time::Instant::now();
     pg::pg_release_gate(&gate).await?;
     // Taken while the engine is still down, so its landing on the target is a real test of the flush
