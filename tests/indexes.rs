@@ -6925,16 +6925,23 @@ fn idx_pg_concurrently_invalid_swept() {
 ///   copy of `MDL_WAIT_S`, because CIC waits AGAIN at the end for every older snapshot, and a 2 s bound
 ///   would make one long query or a `pg_dump` cost a full build, a failure, a drop and a restart, on
 ///   repeat. The fix is issue **#782** ("PostgreSQL target: a restart waits for a parked index build
-///   before it serves"), queued after this PR, and its red-to-green test is this case's parked-serve
-///   half, kept verbatim in `tmp/out/lv-worker-pgt-ra/serves-while-parked.patch`.
+///   before it serves"), queued after this PR. Its red-to-green test is this case's parked-serve
+///   half: the same (e) with the gate **not** released, asserting that the restarted engine answers
+///   `/readyz` while its own resume pass still sits in `waiting for writers before build`. It is
+///   quoted in full on #782, because on `main` that half fails — and it fails for a reason that is a
+///   product gap, not a test bug.
 ///
 /// * **(f)+(g) it converges, ONCE, and never loops**: after the gate is released the INVALID index
 ///   is gone, exactly one valid index over the declared key is there under the SAME physical name
-///   the killed build had, and its `(oid, relfilenode)` does not change across more than two
-///   `RECHECK` periods (8 s each) while rows keep flowing — a pass that dropped and rebuilt the
-///   index every period would keep the view "converging" forever, which is the stall this half pins.
-/// * **(g) the crash cost the view nothing else**: the restart resumed from its saved position
-///   (`full_rebuilds == 0`), the same assertion the MySQL twin makes.
+///   the killed build had — the invariant (g) holds is that **physical build**, `(pg_class.oid,
+///   pg_class.relfilenode)`: it must not change while the engine's own periodic pass runs at least two
+///   ANSWERED rounds (`index_catalog_reads`, the counter the recheck-period cases read) with rows
+///   landing. Waiting for rounds rather than for a window is the point: a recheck clock that never woke
+///   up leaves the same quiet table as one that found nothing to do, and a pass that dropped and rebuilt
+///   the index every period would keep the view "converging" forever, which is the stall this half pins.
+/// * **the crash costs the view nothing else**: the restart resumed from its saved position
+///   (`full_rebuilds == 0`, asserted with (e), where the restart is measured) — the same assertion the
+///   MySQL twin makes.
 #[test]
 fn idx_pg_interrupted_index_build_converges_after_restart() {
     scenario(
@@ -6960,6 +6967,11 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     const DECL: &str = "CREATE INDEX i_total ON item_totals (total)";
     /// The engine's own period: "once" is only a claim across more than two of them.
     const RECHECK: Duration = Duration::from_secs(8);
+    /// (g)'s bound on **waiting for the engine's own rounds**, not a window it concludes from: two
+    /// answered rounds at RECHECK=8s need >= 16 s, and 60 s leaves room for a slow round trip or a
+    /// scrape behind a busy pass. The loop leaves as soon as the two rounds and the landed row are
+    /// there, so the number is only ever what a STALLED recheck clock pays before it is refused.
+    const RECHECK_BUDGET: Duration = Duration::from_secs(60);
     /// The general bound every target session carries (`target::postgres::session_setup`'s
     /// `SET lock_timeout`, from the config's `lock_wait_s`), pinned here so the case cannot drift with
     /// a later default — the env override below sends this same number and the two have to agree.
@@ -7088,9 +7100,10 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     // `lock_timeout` (the config's `lock_wait_s`) before the version installs and `/readyz` answers.
     // lv-super ruled (msg_a94eb2ab5dc9) that this PR stays tests + CI and must be green on main, so the
     // parked half is neither asserted here nor pinned away: it travels as
-    // tmp/out/lv-worker-pgt-ra/serves-while-parked.patch and is the red-to-green test of the fix
-    // (startup must not wait for PostgreSQL index DDL at all), which is issue #782 — queued after this
-    // PR, not folded into it.
+    // Its parked twin — the four bullets above with the gate NOT released, serving while the pass is
+    // still in `waiting for writers before build` — is quoted in full on #782 and is that issue's
+    // red-to-green test: startup must not wait for PostgreSQL index DDL at all. #782 is queued after
+    // this PR, not folded into it.
     let t_sweep = std::time::Instant::now();
     pg::pg_release_gate(&gate).await?;
     // Taken while the engine is still down, so its landing on the target is a real test of the flush
@@ -7212,17 +7225,33 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         t_sweep.elapsed().as_millis(),
     ));
 
-    // (g) ONCE, and not again: more than two RECHECK periods of the engine's own clock, during which
-    // the physical build underneath the name must not change, nothing may turn INVALID, and rows must
-    // keep landing.
+    // (g) ONCE, and not again: proven against the engine's periodic pass HAVING RUN, never against a
+    // quiet stretch of wall clock. `index_catalog_reads` counts one per answered round trip of that
+    // pass (`src/engine/reconcile.rs`, the Ok arm of its catalog read) — the same oracle
+    // `idx_the_recheck_asks_a_target_once_per_period` and the two idempotence cases read. A fixed
+    // window here would stay green with a recheck clock that never woke up: no round, no rebuild,
+    // "converged once" by pure silence, which is the failure this part exists to catch. So the part
+    // waits for at least two answered rounds AND for the row taken in the window to have landed.
     let ident = pg::pg_index_ident(&cl, &schema, VIEW, &name)
         .await?
         .with_context(|| format!("{CASE} (g): `{name}` vanished from `{schema}`.`{VIEW}`"))?;
     exec(&mut sc, "INSERT INTO items VALUES (202,3,1.25)").await?;
-    let deadline = std::time::Instant::now() + 2 * RECHECK + Duration::from_secs(4);
-    let mut landed = false;
+    let reads_at_convergence = p2.scrape().await?.counter("index_catalog_reads");
+    let started = std::time::Instant::now();
+    // Deliberately uninitialized: every poll assigns it from a scrape before the break or the refusal
+    // reads it, so the number a refusal prints is always a number the engine actually answered with.
+    let mut rounds;
     let mut polls = 0usize;
-    while std::time::Instant::now() < deadline {
+    let mut landed = false;
+    loop {
+        // Three checks on every poll: the engine is still the process we started, the identity
+        // underneath the name has not moved, and nothing on the table has turned INVALID.
+        ensure!(
+            engineproc::pid_alive(p2.pid()),
+            "{CASE} (g): the engine died while its periodic pass was being watched for rechecks; \
+             log tail:\n{}",
+            p2.log_tail(25)
+        );
         let now_ident = pg::pg_index_ident(&cl, &schema, VIEW, &name).await?;
         ensure!(
             now_ident == Some(ident),
@@ -7247,26 +7276,39 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
             .await?
                 >= 1;
         }
+        rounds = p2
+            .scrape()
+            .await?
+            .counter("index_catalog_reads")
+            .saturating_sub(reads_at_convergence);
         polls += 1;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if rounds >= 2 && landed {
+            break;
+        }
+        ensure!(
+            started.elapsed() < RECHECK_BUDGET,
+            "{CASE} (g): within {RECHECK_BUDGET:?} the engine's periodic pass answered only {rounds} \
+             catalog read(s) since the sweep, and the row taken here {}landed on \
+             `{schema}`.`{VIEW}` ({polls} polls): this part owes at least two RECHECK rounds of \
+             RECHECK={RECHECK:?} to have RUN, because a recheck that never woke up leaves exactly the \
+             same quiet table as one that found nothing to do",
+            if landed { "has " } else { "has not " },
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    ensure!(
-        landed,
-        "{CASE} (g): rows stopped reaching the view during the {RECHECK:?}-period RECHECK window \
-         after it had converged"
-    );
     ensure!(
         engineproc::pid_alive(p2.pid()),
         "{CASE} (g): the engine died after converging the interrupted build; log tail:\n{}",
         p2.log_tail(25)
     );
     engineproc::measured(format!(
-        "{CASE} (g) [{}]: `{name}` (oid {}, relfilenode {}) unchanged across {polls} polls over \
-         {:?}, rows still landing",
+        "{CASE} (g) [{}]: {rounds} of the engine's own RECHECK rounds (index_catalog_reads) in {:.1} \
+         s of polling ({polls} polls): `{name}` still (oid {}, relfilenode {}), no INVALID index, rows \
+         still landing",
         server.flavor,
+        started.elapsed().as_secs_f64(),
         ident.0,
         ident.1,
-        2 * RECHECK + Duration::from_secs(4)
     ));
     p2.stop()?;
     drop(gate);
