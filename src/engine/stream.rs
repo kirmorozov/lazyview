@@ -10,7 +10,6 @@ use crate::datum::{Datum, Key};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
-use crate::engine::liveness::Liveness;
 use crate::engine::plan::columns_changed;
 use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
@@ -22,6 +21,7 @@ use crate::engine::{
 use crate::meta;
 use crate::metrics::Metrics;
 use crate::pgsrc::stream::PgItem;
+use crate::source::liveness::Liveness;
 use crate::source::{self, mysql, Cursor, Reader, SourceItem};
 use crate::supervisor;
 use anyhow::{anyhow, bail, Result};
@@ -868,6 +868,12 @@ impl Engine {
                             live.proved();
                             read = Some(item);
                         }
+                        // A target's own retry ended: folded by the `lag_service` of this round,
+                        // so a target that answered is back in the flush at once and not at the
+                        // next poll of `lag_wake` (#785). After the reader on purpose: while the
+                        // stream delivers this arm is not even polled, and each of those rounds
+                        // drains the channel through `lag_service` anyway.
+                        Some(m) = self.lag_rx.recv() => self.lag_held.push_back(m),
                         // Polled last: fires only while the stream has nothing to deliver.
                         _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
                         _ = tokio::time::sleep_until(silent_at.into()) => {
@@ -1178,6 +1184,9 @@ impl Engine {
             }
         }
         if let Some(sup) = &self.sup {
+            // A write the last flushes lost and parked is fenced before the lock goes (#785): the next
+            // instance writes the same rows, and ours must not land after them.
+            sup.fence_parked_writes().await;
             sup.disconnect().await;
         }
         for s in &self.slots {

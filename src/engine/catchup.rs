@@ -561,6 +561,8 @@ impl BufferedCtx {
                     .max(1),
                 timeout: self.target_timeout,
                 fresh: self.caps.fresh_snapshot,
+                // The catch-up of a build runs on a task of its own, beside the flush.
+                detached: true,
             });
         }
         Ok(p)

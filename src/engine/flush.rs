@@ -4,7 +4,6 @@ use crate::analyze::Mode;
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
-use crate::engine::liveness::Liveness;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
@@ -16,6 +15,7 @@ use crate::metrics::Metrics;
 use crate::otel;
 use crate::pgsrc::ddl_check::Verdict;
 use crate::pgsrc::stream::PgItem;
+use crate::source::liveness::Liveness;
 use crate::source::{mysql, Reader, SourceItem};
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -855,6 +855,7 @@ impl Engine {
                 self.rebuild_routes();
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
+            self.report_outages();
         }
         // #278 (P7): the declared-index rounds start here, on the engine's own clock, after the
         // refreshes have been applied. Started, never waited for: each target's turn runs off the

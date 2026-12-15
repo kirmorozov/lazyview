@@ -49,6 +49,21 @@
 //! `ColumnMap::for_test_table` shape, not the default surface — and
 //! [`the_decode_twin_constructors_are_public_under_testkit`] pins them, together with what
 //! [`lazyview::source::mysql::DecodeTwin`] hands back (`tme()` to decode with, `fix()` to apply).
+//!
+//! A twelfth item joined the surface on 2026-12-15, at lwf-super's request: the dead-stream
+//! detector of the #669 fix, [`lazyview::source::liveness::Liveness`]. lazy-wire-fire's own stream
+//! loop has the bug #669 fixed here — its silence arm resets only on whole items, so one large
+//! event over a slow link reconnects forever — and this counting waker is the cure. It moved out of
+//! `engine` into `source` because `engine` is compiled only under `service`, which lazy-wire-fire
+//! leaves off (`default-features = false`), so `pub` inside `engine` never reached it; here it is in
+//! the library shape that host really builds. `pub` on exactly `new`, `read`, `proved`, `deadline`
+//! and `receiving`; the counting `Tap` and its `poll` stay private.
+//! [`the_dead_stream_detector_reads_a_host_stream_the_way_a_host_does`] pins it from outside the
+//! crate the way a host uses it: a tokio duplex read through `live.read(...)`, whose `receiving()`
+//! is true while a slow sender dribbles a frame in (the re-arm case) and false when the peer is
+//! silent (the half-open case). The read future is polled by hand and the duplex written directly,
+//! so the test waits on no timer and sleeps nowhere, and it checks the host's own task waker too:
+//! an arrival's wake must reach it, a silent loop's must not.
 
 use lazyview::catalog::HEX_PARAM;
 use lazyview::dedup::buffer::{Buffer, IdSet};
@@ -549,4 +564,131 @@ fn the_decode_twin_constructors_are_public_under_testkit() {
             "the bare twin carries no name at all"
         );
     }
+}
+
+/// The dead-stream detector of the #669 fix (`source::liveness::Liveness`), the twelfth surface
+/// item — added on 2026-12-15 at lwf-super's request, when lazy-wire-fire reported that its own
+/// stream loop has the same bug: a silence arm that resets only on whole items reconnects forever on
+/// one large event over a slow link. It reaches the detector exactly the way a host must, from
+/// OUTSIDE the crate and naming only the public surface — `new`, `read`, `proved`, `deadline`,
+/// `receiving` (the counting `Tap` and its `poll` are private, so this test cannot reach them, which
+/// is the point: a `pub(crate)` slip is a compile error here, in both shapes). A tokio duplex stands
+/// in for the replication socket, driven by polling the `read` future and writing the duplex
+/// directly — the way the host's `select!` arms interleave — so no timer sleeps and nothing is
+/// waited on: the read answers as bytes arrive, and the two `receiving()` answers are the contract.
+///
+/// (a) A slow sender that writes only part of a frame keeps the socket waking, so `receiving()` is
+/// true at the deadline (re-arm — this is #669: one large event over a slow link must not read as a
+/// half-open connection) and false again once nothing further arrives. (b) A silent peer wakes
+/// nothing, so `receiving()` is false — the half-open connection #669 still has to catch, at the same
+/// instant it always did, and it moves the deadline nothing.
+#[tokio::test]
+async fn the_dead_stream_detector_reads_a_host_stream_the_way_a_host_does() {
+    use lazyview::source::liveness::Liveness;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The host's own task waker — the one a `select!` hands the read branch. The detector's
+    /// counting `Tap` forwards to it, and a host needs those wakes: they are what re-polls its read
+    /// branch. This test drives readiness itself (it writes the duplex and polls by hand) so it
+    /// never waits on this waker; it only counts, which lets it pin that an arrival reaches the
+    /// host's task as well as the detector. One waker per case, so the detector keeps (does not
+    /// rebuild) its counting tap across that case's polls.
+    struct Host(AtomicUsize);
+
+    impl Wake for Host {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn host_task() -> (Arc<Host>, Waker) {
+        let h = Arc::new(Host(AtomicUsize::new(0)));
+        (Arc::clone(&h), Waker::from(h))
+    }
+
+    let bound = Duration::from_secs(15);
+
+    // (a) A slow sender writing PART of a frame: bytes are arriving, so the connection is not dead.
+    let mut live = Liveness::new();
+    let (mut tx, mut rx) = tokio::io::duplex(64);
+    let (host, waker) = host_task();
+    live.proved();
+    let at = live.deadline(bound);
+    {
+        let mut buf = [0u8; 4];
+        // The read branch: the reader awaited under the detector's counting waker. It is held alive
+        // across the write below (the socket must stay registered to count the arrival), then dropped
+        // at this block's end before the deadline question — exactly as `select!` cancels it before
+        // its handler runs, which is what frees `live` for `receiving()` below.
+        let mut read = std::pin::pin!(live.read(rx.read(&mut buf)));
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(read.as_mut().poll(&mut cx), Poll::Pending),
+            "no byte of the frame has arrived yet"
+        );
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            0,
+            "nothing has woken the host's task yet"
+        );
+        tx.write_all(b"ab").await.unwrap(); // part of the frame arrives: the socket wakes, counted
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            1,
+            "the arrival's wake reaches the host's task too, through the detector"
+        );
+    }
+    assert!(
+        live.receiving(),
+        "bytes still arriving at the deadline: re-arm, not dead"
+    );
+    assert!(
+        live.deadline(bound) >= at,
+        "re-armed: the deadline moved out from now"
+    );
+    assert!(
+        !live.receiving(),
+        "and nothing since that wake: dead at the next deadline"
+    );
+
+    // (b) A silent peer: a read that receives nothing wakes nothing, so at the deadline the
+    // connection is dead — the exact half-open case #669 must still catch, and it moves nothing.
+    let mut live = Liveness::new();
+    let (_peer, mut rx) = tokio::io::duplex(64); // `_peer` held, so the stream never closes (no EOF)
+    let (host, waker) = host_task();
+    live.proved();
+    let at = live.deadline(bound);
+    {
+        let mut buf = [0u8; 1];
+        let mut read = std::pin::pin!(live.read(rx.read(&mut buf)));
+        let mut cx = Context::from_waker(&waker);
+        // One poll each time the stream loop wakes for something else (a flush, a timer, a beat):
+        // none is a byte, so none may count as receiving.
+        for _ in 0..1000 {
+            assert!(
+                matches!(read.as_mut().poll(&mut cx), Poll::Pending),
+                "the peer is silent"
+            );
+        }
+        assert_eq!(
+            host.0.load(Ordering::SeqCst),
+            0,
+            "a loop that wakes for other reasons must not look like a receiving socket, \
+             not even to the host's own task"
+        );
+    }
+    assert!(!live.receiving(), "nothing ever received: dead");
+    assert_eq!(
+        live.deadline(bound),
+        at,
+        "a dead answer moves the deadline nothing"
+    );
 }
