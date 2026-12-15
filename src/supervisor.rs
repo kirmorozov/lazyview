@@ -21,7 +21,7 @@
 //! [`retrying`], diffs of [`OFFLOAD_ROWS`] rows or [`OFFLOAD_DATUMS`] values off the async
 //! threads, idle pooled connections closed after [`INACTIVE_TTL`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -408,8 +408,16 @@ pub struct Endpoint {
     /// gate can end them the moment the lease stops being provable (ruling 1: the lease must not
     /// expire with a write of ours still running). Noted once per write op, when its connection is
     /// picked, and removed by the guard that noted it — never per row, never per binlog event. A
-    /// plain `std` mutex: it is held for an insert or a remove, across no await.
-    writing: Mutex<BTreeSet<u32>>,
+    /// plain `std` mutex: it is held for an increment or a decrement, across no await.
+    ///
+    /// A **count per id, not a set of ids**, because a backend can now be the connection of two ops
+    /// at once (issue #786): [`crate::target::postgres::PgPool`] puts a healthy backend back before
+    /// the op's [`Inflight`] guard dies, so the next op can check that very backend out and note the
+    /// same id while the first op's guard is still alive. A set would make the second note a no-op
+    /// and the first guard's drop would then remove an id that is still writing, leaving a running
+    /// write unlisted for [`Endpoint::fence_inflight`] to miss. An id is listed while its count is
+    /// above zero, which is the same rule for both families.
+    writing: Mutex<BTreeMap<u32, u32>>,
 }
 
 /// A permit of an [`Endpoint`] (the in-flight gauge follows it).
@@ -426,8 +434,12 @@ impl Drop for Permit {
 
 /// The note that a write op is running on connection `id` of `endpoint`, for as long as the guard
 /// lives (see [`Endpoint::writing`]). A guard rather than a pair of calls because a write op can be
-/// left without a tail: an op that never returns must still leave the set clean, or the target
+/// left without a tail: an op that never returns must still leave the record clean, or the target
 /// would stay closed to writes for the rest of the process.
+///
+/// The record is a **count per id** rather than a set of ids, so two ops that hold the same backend
+/// at once (the first has been recycled, its guard has not died — see [`Endpoint::writing`]) each
+/// add to it and the id leaves it only when the last of them goes.
 struct Inflight<'a> {
     endpoint: &'a Endpoint,
     id: u32,
@@ -435,14 +447,23 @@ struct Inflight<'a> {
 
 impl<'a> Inflight<'a> {
     fn new(endpoint: &'a Endpoint, id: u32) -> Inflight<'a> {
-        metrics::lock(&endpoint.writing).insert(id);
+        metrics::lock(&endpoint.writing)
+            .entry(id)
+            .and_modify(|n| *n += 1)
+            .or_insert(1);
         Inflight { endpoint, id }
     }
 }
 
 impl Drop for Inflight<'_> {
     fn drop(&mut self) {
-        metrics::lock(&self.endpoint.writing).remove(&self.id);
+        let mut writing = metrics::lock(&self.endpoint.writing);
+        match writing.get_mut(&self.id) {
+            // Still noted by another op: the id stays listed, it is only one less shared.
+            Some(n) if *n > 1 => *n -= 1,
+            // The last op on this id: nothing is listed for it any more.
+            _ => drop(writing.remove(&self.id)),
+        }
     }
 }
 
@@ -522,7 +543,7 @@ impl Endpoint {
             max,
             gauges,
             zombies: tokio::sync::Mutex::new(Vec::new()),
-            writing: Mutex::new(BTreeSet::new()),
+            writing: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -634,7 +655,7 @@ impl Endpoint {
     /// before every one of these is settled; one that a fence could not confirm stays parked and
     /// keeps its target closed to writes, exactly as a timed-out write does.
     async fn fence_inflight(&self, metrics: &Metrics) -> usize {
-        let ids: Vec<u32> = metrics::lock(&self.writing).iter().copied().collect();
+        let ids: Vec<u32> = metrics::lock(&self.writing).keys().copied().collect();
         if ids.is_empty() {
             return 0;
         }
@@ -2576,6 +2597,47 @@ mod tests {
         assert!(
             metrics::lock(&ep.writing).is_empty(),
             "a finished op is removed from the record, guard or no guard"
+        );
+    }
+
+    /// The same record, seen from the side reuse made possible (#786): a healthy backend goes back to
+    /// [`crate::target::postgres::PgPool`] inside [`fenced`], *before* the op's [`Inflight`] guard
+    /// dies, so the next write op can check that very backend out and note the **same id** while the
+    /// first op's guard is still alive. A set made the second note a no-op and the first guard's drop
+    /// then unlisted an id that was still writing — and `fence_inflight`, the leadership gate of
+    /// ruling 1, would have run no fence for a write in flight. So an id is listed while at least one
+    /// op notes it: the count is the record, and this is the leg that is red with a set.
+    #[tokio::test]
+    async fn an_id_two_ops_share_stays_listed_until_the_last_of_them_ends() {
+        let m = Metrics::default();
+        let ep = write_endpoint();
+        let first = Inflight::new(&ep, 42);
+        let second = Inflight::new(&ep, 42);
+        assert_eq!(
+            metrics::lock(&ep.writing).get(&42).copied(),
+            Some(2),
+            "two ops note one backend: the record has to know both, not one"
+        );
+        drop(first);
+        assert_eq!(
+            metrics::lock(&ep.writing).keys().copied().collect::<Vec<_>>(),
+            vec![42],
+            "the op that ended was the first of the two, so the id is still writing and stays listed"
+        );
+        let settled = tokio::time::timeout(Duration::from_secs(30), ep.fence_inflight(&m))
+            .await
+            .expect("the fence is bounded per id");
+        assert_eq!(settled, 0, "no server to confirm it gone");
+        assert_eq!(
+            Metrics::get(&m.supervisor_zombie_kills),
+            1,
+            "and the gate fenced it: with a set the first guard's drop would have unlisted this id \
+             while the second op was mid-write, and no fence would have run at all"
+        );
+        drop(second);
+        assert!(
+            metrics::lock(&ep.writing).is_empty(),
+            "the last op on that id ended: the record is clean again"
         );
     }
 

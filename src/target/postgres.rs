@@ -728,9 +728,11 @@ impl PgPool {
                 // and the op follows the same retry policy the network edge already has
                 // (`supervisor::is_overload`'s `pg_backend_lost` arm).
                 Metrics::add(&self.metrics.supervisor_pg_reconnects, 1);
+                // `pid` only: `conn.dsn` is the DSN this backend came from, password included, and a
+                // debug line is not where that belongs. The pid names the backend in the server's own
+                // logs, which is all a reader of this line needs.
                 tracing::debug!(
                     pid = conn.pid,
-                    dsn = %conn.dsn,
                     "a parked PostgreSQL target backend was closed by the server: reconnecting"
                 );
                 drop(conn); // ends the driver task; `slot` goes with it
