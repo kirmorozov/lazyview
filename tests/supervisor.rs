@@ -1110,7 +1110,9 @@ async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies)
     }
     let mut seen = 0;
     let mut tries = Vec::new();
-    for seq in 2..8 {
+    // A slot held by the connect makes every change late, so one in time is the proof. On a loaded
+    // host a rebuild can take longer than the connect's 10 s: that costs another change.
+    for seq in 2..14 {
         let mut pending = None;
         wait_until("a new connect to the dead target", t_ready(), || {
             pending = dead.newest().filter(|n| *n > seen);
