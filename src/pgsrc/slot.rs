@@ -38,9 +38,14 @@
 //! The lost shapes are a clean **stop**, and [`ResumeVerdict`] has no rebuild arm on purpose: a lost
 //! slot is a server-capacity event, and reading every source table again to work around one is the
 //! expensive wrong answer to a slot the operator can create again. The line
-//! [`ResumeVerdict::message`] prints names the slot, the cause, the position that is gone, and the
-//! play — which is why the read of the column belongs in this module rather than in a caller that
-//! would have to rediscover the difference.
+//! [`ResumeVerdict::message`] prints is the operator's whole recovery path: the slot, the cause, the
+//! position that is gone, the fact that the changes after it cannot be replayed (a recreated slot
+//! starts at the server's CURRENT position and does not bring them back), and the play — fix the
+//! cause, create the slot again, then start ONCE by hand with `LAZYVIEW_START_MODE=rebuild`, which
+//! rebuilds the views from a new snapshot and is the one rebuild lazyview never runs by itself. An
+//! operator left with only "create the slot again" would restart into silently missing those
+//! changes. That is also why the read of the column belongs in this module rather than in a caller
+//! that would have to rediscover the difference.
 //! `tests/pgsrc_slot.rs`'s `pgsrc_slot_lost_stops_cleanly` proves all three shapes against a live
 //! server, including that the verdict path never moves
 //! [`Metrics::full_rebuilds`](crate::metrics::Metrics::full_rebuilds).
@@ -238,7 +243,10 @@ pub struct SlotState {
 /// `wal_level` changed); rebuilding every view from scratch to work around one is the expensive
 /// wrong answer — a full read of every source table, for a slot the operator can simply create
 /// again. The designed answer is the one this enum can only say: stop this stream, name the gone
-/// position, and print what the operator does next.
+/// position, and print what the operator does next — fix the cause, create the slot again, and
+/// start ONCE by hand with `LAZYVIEW_START_MODE=rebuild`, the only rebuild this path knows and the
+/// one lazyview never starts itself, because the changes after the gone position are never streamed
+/// again on their own and a recreated slot does not bring them back.
 /// [`crate::metrics::Metrics::full_rebuilds`] is the counter such a thing would move, and the leg
 /// `tests/pgsrc_slot.rs` names holds it still while the verdict is what a live server answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,9 +283,14 @@ impl ResumeVerdict {
     }
 
     /// The line the operator reads: the slot, what the server said, the position that is gone, and
-    /// the play that follows. It says the rebuild is NOT happening in the same breath it mentions
-    /// one, because an operator left wondering whether lazyview will rebuild on its own tends to
-    /// wait for a rebuild that is deliberately never coming.
+    /// the whole path back — the changes after that position cannot be replayed and a recreated slot
+    /// does not bring them back (it starts at the server's CURRENT position), so the play is to fix
+    /// the cause, create the slot again, and start ONCE by hand with `LAZYVIEW_START_MODE=rebuild`,
+    /// which rebuilds the views from a new snapshot. It says lazyview is never the one that starts
+    /// that rebuild, in the same breath it mentions one, because an operator left wondering whether
+    /// lazyview will rebuild on its own tends to wait for a rebuild that is deliberately never
+    /// coming — and an operator told only "create the slot again" restarts into silently missing
+    /// every change between the last confirmed position and the recreation.
     pub fn message(&self, slot: &str) -> String {
         match self {
             ResumeVerdict::Usable => format!("replication slot {slot} is usable"),
@@ -292,18 +305,24 @@ impl ResumeVerdict {
                 };
                 format!(
                     "replication slot {slot} is lost on the server ({why}): the WAL it needed to \
-                     resume from {pos} is gone, so this stream cannot continue. lazyview stops \
-                     here and does not rebuild the view from scratch around a lost slot. The \
-                     operator's play: create the slot again, and fix why this one died — \
-                     max_slot_wal_keep_size is the usual one (the server log names the cause), \
-                     with max_replication_slots and wal_level the other two"
+                     resume from {pos} is gone, so this stream cannot continue and the changes \
+                     after that position cannot be replayed — creating the slot again does not \
+                     bring them back. lazyview stops here and does not rebuild the view from \
+                     scratch around a lost slot. The operator's play: fix why this one died — \
+                     max_slot_wal_keep_size is the usual one (the server log names the cause), with \
+                     max_replication_slots and wal_level the other two — then create the slot again \
+                     and start ONCE with LAZYVIEW_START_MODE=rebuild, which rebuilds the views \
+                     from a new snapshot; lazyview never does that by itself"
                 )
             }
             ResumeVerdict::Gone => format!(
                 "replication slot {slot} does not exist on the server: it was dropped, or this \
-                 server never had it, so there is no position to resume from. lazyview stops here \
-                 and does not rebuild the view from scratch around a missing slot. The operator's \
-                 play: create the slot again, and find out what dropped it"
+                 server never had it, so there is no position to resume from and the changes after \
+                 the position the client last confirmed cannot be replayed — creating the slot \
+                 again does not bring them back. lazyview stops here and does not rebuild the view \
+                 from scratch around a missing slot. The operator's play: find out what dropped it, \
+                 then create the slot again and start ONCE with LAZYVIEW_START_MODE=rebuild, which \
+                 rebuilds the views from a new snapshot; lazyview never does that by itself"
             ),
         }
     }
@@ -813,7 +832,9 @@ impl<C: GenericClient> Slot<C> {
     /// naming why, the WAL behind
     /// [`SlotState::confirmed_flush_lsn`] gone), or there is no row at all (dropped). Both are
     /// [`ResumeVerdict::is_lost`], and both mean: stop this stream and print [`ResumeVerdict::message`]
-    /// — the gone position named, the operator's play named, and no rebuild. See [`ResumeVerdict`] for
+    /// — the gone position named, the operator's whole play named (fix the cause, create the slot
+    /// again, then start ONCE by hand with `LAZYVIEW_START_MODE=rebuild`, which lazyview never does
+    /// by itself), and no rebuild lazyview runs around the loss. See [`ResumeVerdict`] for
     /// why a rebuild is not an arm of this enum at all.
     ///
     /// A read, never a write: like [`Slot::current`], this asks the view and changes nothing. A slot
@@ -1103,8 +1124,10 @@ mod tests {
 
     /// The row's own named test on this side of the line (the pg-parity inventory's row 11): the
     /// three shapes a slot can be in answer three different verdicts, and each of the two lost ones
-    /// says out loud what the operator has to know — which slot, why, and which position is never
-    /// coming back — while refusing the rebuild nobody asked for.
+    /// says out loud the operator's whole path — which slot, why, which position is never coming
+    /// back, that the changes after it are not replayed and no recreated slot brings them back, and
+    /// the one start that rebuilds the views (LAZYVIEW_START_MODE=rebuild, by hand) — while
+    /// refusing the rebuild lazyview might run itself.
     ///
     /// The reason this is pinned on texts rather than on a log capture: the stop's VALUE is the
     /// sentence. A verdict that is right but unreadable sends the operator to grep the server's
@@ -1177,6 +1200,21 @@ mod tests {
             assert!(
                 line.contains("does not rebuild the view from scratch"),
                 "{line} refuses the rebuild in the same breath it mentions one"
+            );
+            // The recovery must be the WHOLE path: an operator told only "create the slot again"
+            // restarts and silently misses every change between the confirmed position and the
+            // recreation, because a recreated slot starts at the server's CURRENT position. So the
+            // line must say those changes are not replayed and name the one start that does
+            // rebuild them — LAZYVIEW_START_MODE=rebuild, run by hand.
+            assert!(
+                line.contains("cannot be replayed") && line.contains("does not bring them back"),
+                "{line} says the changes after the gone position are never streamed again and a \
+                 recreated slot does not bring them back"
+            );
+            assert!(
+                line.contains("LAZYVIEW_START_MODE=rebuild"),
+                "{line} names the one start that rebuilds the views from a new snapshot, which is \
+                 the operator's to run and lazyview's never to run by itself"
             );
         }
         // The words that are NOT a stop, and the case that matters most: `unreserved` is the
@@ -1262,6 +1300,18 @@ mod tests {
             "{}",
             fresh.message("lv_s")
         );
+        // The play does not depend on having a position: the slot the server never advanced loses
+        // nothing of the line — same "not replayed", same one start the operator runs by hand.
+        let fresh_line = fresh.message("lv_s");
+        assert!(
+            fresh_line.contains("cannot be replayed")
+                && fresh_line.contains("does not bring them back"),
+            "{fresh_line}: no position to name, same truth about the missed changes"
+        );
+        assert!(
+            fresh_line.contains("LAZYVIEW_START_MODE=rebuild"),
+            "{fresh_line}: the operator still gets the one start that rebuilds the views"
+        );
         // And the shape that is NOT a lost slot: no row at all. Same stop, different sentence,
         // because the operator's play differs — there is no cause to read in the catalog, because
         // there is nothing left to read.
@@ -1280,6 +1330,18 @@ mod tests {
         assert!(
             !line.contains("0/1C298628"),
             "{line}: a dropped slot has no position to name"
+        );
+        // And the same whole path as the lost arm: with no row there is no position to print, but
+        // the operator still has to hear that the changes the client had not confirmed are gone from
+        // the stream — a recreated slot starts at the server's CURRENT position — and still has to
+        // be told the one start that rebuilds the views from a new snapshot.
+        assert!(
+            line.contains("cannot be replayed") && line.contains("does not bring them back"),
+            "{line}: a recreated slot does not bring back what the dropped slot never streamed"
+        );
+        assert!(
+            line.contains("LAZYVIEW_START_MODE=rebuild"),
+            "{line}: the gone arm names the same one start the lost arm names"
         );
 
         // The guarantee is structural, not a string: the enum has exactly these three arms, so a
