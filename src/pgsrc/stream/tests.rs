@@ -648,7 +648,11 @@ async fn a_full_batch_of_invisible_commits_waits_and_is_reported_once() {
         assert_eq!(batch.as_slice().len(), MAX_UNPROVEN, "all of them are kept");
         assert!(!batch.is_unsure(), "waiting is not a reason to restart");
     }
-    assert_eq!(asked.elapsed(), 2 * ASK_AGAIN, "one bounded wait per question");
+    assert_eq!(
+        asked.elapsed(),
+        2 * ASK_AGAIN,
+        "one bounded wait per question"
+    );
     assert_eq!(warned(), 1, "one line, however long it lasts");
 
     assert!(make_room(&mut server, &mut batch).await.expect("an answer"));

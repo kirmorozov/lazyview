@@ -361,7 +361,11 @@ mod tests {
     impl FenceServer for Scripted {
         async fn snapshot(&mut self) -> Result<String> {
             self.asked += 1;
-            match self.answers.pop_front().expect("a question the test scripted") {
+            match self
+                .answers
+                .pop_front()
+                .expect("a question the test scripted")
+            {
                 Ok(v) => Ok(v.to_string()),
                 Err(e) => Err(anyhow!(e)),
             }
@@ -401,10 +405,18 @@ mod tests {
     #[test]
     fn a_snapshot_sees_what_is_over_also_past_the_first_epoch() {
         for (text, seen, unseen) in [
-            ("100:110:104,107", &[3, 99, 100, 103, 109][..], &[104, 107, 110, 500][..]),
+            (
+                "100:110:104,107",
+                &[3, 99, 100, 103, 109][..],
+                &[104, 107, 110, 500][..],
+            ),
             ("100:100:", &[99], &[100, 101]),
             // 4294967400 is 104, 4294967500 is 204, 4294967450 is 154.
-            ("4294967400:4294967500:4294967450", &[103, 104, 203], &[154, 204]),
+            (
+                "4294967400:4294967500:4294967450",
+                &[103, 104, 203],
+                &[154, 204],
+            ),
             // The wrap inside the snapshot: 4294967298 is 2.
             (
                 "4294967290:4294967300:4294967293,4294967298",
@@ -420,7 +432,14 @@ mod tests {
                 assert!(!s.sees(*x), "{text} does not see {x}");
             }
         }
-        for text in ["", "100", "100:110", "a:b:", "100:110:104,", "100:110:104;107"] {
+        for text in [
+            "",
+            "100",
+            "100:110",
+            "a:b:",
+            "100:110:104,",
+            "100:110:104;107",
+        ] {
             assert!(Snapshot::parse(text).is_err(), "`{text}` is no snapshot");
         }
     }
@@ -432,9 +451,17 @@ mod tests {
         let mut b = batch(&[7, 8, 9]);
         let mut s = Scripted::says(&[Err("the connection is closed"), Ok("8:10:8"), Ok("10:10:")]);
         verdict_from(&mut s, &mut b).await;
-        assert_eq!(b.as_slice(), [7, 8, 9], "an unanswered question proves nothing");
+        assert_eq!(
+            b.as_slice(),
+            [7, 8, 9],
+            "an unanswered question proves nothing"
+        );
         verdict_from(&mut s, &mut b).await;
-        assert_eq!(b.as_slice(), [8], "8 still runs; what is around it is proven");
+        assert_eq!(
+            b.as_slice(),
+            [8],
+            "8 still runs; what is around it is proven"
+        );
         assert!(!b.is_empty());
         let out = verdict_from(&mut s, &mut b).await;
         assert!(out.verdict == FenceVerdict::Exact && b.is_empty());
@@ -496,7 +523,10 @@ mod tests {
             let mut s = Scripted::says(&[answer]);
             let out = verdict_from(&mut s, &mut batch(&[100, 200])).await;
             assert_eq!(out.verdict, FenceVerdict::Unknown);
-            let err = format!("{:#}", out.error.expect("the reason is kept for the caller"));
+            let err = format!(
+                "{:#}",
+                out.error.expect("the reason is kept for the caller")
+            );
             assert!(
                 err.contains(why) && err.contains("reading the server's snapshot"),
                 "the message names what failed: {err}"

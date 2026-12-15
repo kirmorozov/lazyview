@@ -849,7 +849,11 @@ async fn pgsrc_stream_a_long_backlog_passes_without_a_restart() {
         match next(&mut reader).await {
             row @ PgItem::Row { .. } => {
                 seen += 1;
-                assert_eq!(row_id(&reader, &row), seen, "every row once, in commit order");
+                assert_eq!(
+                    row_id(&reader, &row),
+                    seen,
+                    "every row once, in commit order"
+                );
             }
             PgItem::Commit { end, .. } if seen % INTERVAL == 0 => {
                 let out = reader
@@ -880,7 +884,11 @@ async fn pgsrc_stream_a_long_backlog_passes_without_a_restart() {
         .expect("the flush that ends the backlog");
     restarts += usize::from(out.restart);
     assert_eq!(restarts, 0, "a backlog is no reason to read it again");
-    assert_eq!(out.acked, Some(end), "and the whole of it is saved and acked");
+    assert_eq!(
+        out.acked,
+        Some(end),
+        "and the whole of it is saved and acked"
+    );
     assert_eq!(
         saves.taken().len() as i64,
         N / INTERVAL + 1,
@@ -907,12 +915,15 @@ async fn pgsrc_stream_a_flush_held_open_does_not_stop_the_reader() {
         .await
         .expect("the first stream of a slot of this instance's name");
     let before = src.confirmed().await;
-    src.insert(0, "the transaction of the flush that is held").await;
+    src.insert(0, "the transaction of the flush that is held")
+        .await;
     let (through, _, _) = read_commit(&mut reader).await;
 
     // The flush's own three steps, taken apart so that the stream can go on during the second.
     assert_eq!(reader.fence().await.verdict, FenceVerdict::Exact);
-    let gate = pg::connect(&src.dsn).await.expect("a session to hold the gate");
+    let gate = pg::connect(&src.dsn)
+        .await
+        .expect("a session to hold the gate");
     gate.batch_execute(&format!(
         "BEGIN; SELECT n FROM {other} WHERE id = 0 FOR UPDATE;"
     ))
@@ -933,7 +944,11 @@ async fn pgsrc_stream_a_flush_held_open_does_not_stop_the_reader() {
             PgItem::Begin { .. } => fullest = fullest.max(reader.unproven().len()),
             row @ PgItem::Row { .. } => {
                 seen += 1;
-                assert_eq!(row_id(&reader, &row), seen, "every row once, in commit order");
+                assert_eq!(
+                    row_id(&reader, &row),
+                    seen,
+                    "every row once, in commit order"
+                );
             }
             PgItem::Commit { end, .. } if seen == N => last = end,
             _ => {}
@@ -943,13 +958,17 @@ async fn pgsrc_stream_a_flush_held_open_does_not_stop_the_reader() {
     assert!(!save.is_finished(), "all of it arrived behind the gate");
     assert_eq!(src.confirmed().await, before, "and nothing was acked");
 
-    gate.batch_execute("ROLLBACK").await.expect("the gate opens");
+    gate.batch_execute("ROLLBACK")
+        .await
+        .expect("the gate opens");
     let saved = save.await.expect("the save's task").expect("the save");
     assert_eq!(saved, 1, "the position is durable");
     reader.acknowledge(through);
-    wait_until("the held flush's ack reaches the slot", SERVER_WAIT, || async {
-        Ok(src.confirmed().await == Some(through))
-    })
+    wait_until(
+        "the held flush's ack reaches the slot",
+        SERVER_WAIT,
+        || async { Ok(src.confirmed().await == Some(through)) },
+    )
     .await
     .expect("the ack of what was saved, and of no more");
 

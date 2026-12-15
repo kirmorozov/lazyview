@@ -1353,7 +1353,9 @@ impl Engine {
     ///
     /// A `Heartbeat` and an `Other` are accepted, because they carry no change and the answer to a
     /// liveness signal cannot be an error: a stream that died on its first idle beat could never be
-    /// observed at all. Neither moves a boundary or a position, so accepting them saves nothing.
+    /// observed at all. An `Other` moves nothing; a `Heartbeat` moves the boundary only to where the
+    /// reader itself moved on it ([`Engine::on_heartbeat`]), between transactions, past nothing that
+    /// was not handed over.
     ///
     /// Unreachable in production until PR S5d-2 lifts the config's `postgres://` source refusal
     /// (`Config::from_lookup` → [`crate::target::Kind::from_source_dsn`]), pinned by
