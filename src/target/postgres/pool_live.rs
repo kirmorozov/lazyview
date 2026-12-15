@@ -6,6 +6,7 @@
 //! Gated like `mod live` (the servers of `LAZYVIEW_TEST_PG_DSNS`, skip-quietly without them,
 //! panic with `LAZYVIEW_TEST_REQUIRE_PG=1`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -566,6 +567,95 @@ async fn the_pool_bounds_its_backends_publishes_them_and_ages_them_out() {
         assert!(
             listed.is_empty(),
             "{}: the server agrees the aged-out backend is gone (pid {pid})",
+            server.flavor
+        );
+    }
+}
+
+/// The two counters mean what the pool claims they mean, because they are the only way an operator
+/// can see reuse at all (`/metrics` has no per-backend view): `supervisor_pg_reuses` counts the
+/// checkouts that took a backend the pool was already holding, `supervisor_pg_reconnects` the ones
+/// that dropped a dead one and dialed. Twenty writes through one pool are therefore 19 reuses and
+/// zero reconnects, on the one backend they all ran on — and if the pool ever goes back to
+/// connecting per write, this leg is the second one to say so (the first is the count leg in
+/// [`mod@super::pool_red`], which is the one that is red without the fix).
+#[tokio::test]
+async fn the_counters_say_what_the_pool_did() {
+    let Some(servers) = servers(
+        "target::postgres::pool_live::the_counters_say_what_the_pool_did",
+    ) else {
+        return;
+    };
+    for server in &servers {
+        let db = Db::new(server, "p786c").await.unwrap();
+        let s = db.schema.clone();
+        let layout = keyed_layout();
+        db.exec(&[&create_table_sql(&layout, &s, "t", None)])
+            .await
+            .unwrap();
+        let m = Arc::new(Metrics::default());
+        let gauges = Arc::new(PoolGauges::new("write", "postgres").owns_connections());
+        let pool = PgPool::new(
+            server.dsn.clone(),
+            0,
+            None,
+            2,
+            Duration::from_secs(600),
+            m.clone(),
+            gauges.clone(),
+        );
+        let mut pids = HashSet::new();
+        for i in 0..20 {
+            let c = pool.conn().await.unwrap();
+            let w = c.write_opts(Kind::Postgres, 1000, 1 << 20).await.unwrap();
+            pids.insert(c.pid);
+            c.insert_rows(
+                &s,
+                "t",
+                &layout,
+                &[vec![Value::Int(i), Value::Bytes(b"c".to_vec())]],
+                &w,
+                false,
+                &m,
+            )
+            .await
+            .unwrap();
+            pool.recycle(c, true);
+        }
+        let rows = db
+            .rows(&format!("SELECT count(*)::text FROM {s}.t"))
+            .await
+            .unwrap();
+        db.cleanup().await;
+        assert_eq!(rows[0][0].as_deref(), Some("20"), "all 20 writes landed");
+        assert_eq!(
+            pids.len(),
+            1,
+            "{}: 20 writes stood on the one backend the pool kept: {pids:?}",
+            server.flavor
+        );
+        assert_eq!(
+            Metrics::get(&m.supervisor_pg_reuses),
+            19,
+            "{}: every checkout after the first took the backend that was already there",
+            server.flavor
+        );
+        assert_eq!(
+            Metrics::get(&m.supervisor_pg_reconnects),
+            0,
+            "{}: nothing was dropped and dialed again, so nothing is counted as a reconnect",
+            server.flavor
+        );
+        assert_eq!(
+            Metrics::get(&gauges.connections),
+            1,
+            "{}: one backend open, and the gauges say one",
+            server.flavor
+        );
+        assert_eq!(
+            Metrics::get(&gauges.idle),
+            1,
+            "{}: and it is idle, not held",
             server.flavor
         );
     }

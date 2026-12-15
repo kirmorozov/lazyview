@@ -3344,7 +3344,7 @@ jobs:
         # first two of them are the write session's row-lock bound: the session carries it
         # (`pool_backends_…`, read back from `pg_settings`) and a row a foreign transaction holds
         # answers at it (`a_held_row_answers_…`, SQLSTATE 55P03, the contention the engine retries).
-        # Since #786 the five `pool_red`/`pool_live` legs ride the same list: the write pool keeps a
+        # Since #786 the six `pool_red`/`pool_live` legs ride the same list: the write pool keeps a
         # healthy backend for the next write (the count leg, red on the build before it, where every
         # write connected), never hands out one that timed out / was fenced / died / is inside a
         # transaction block, bounds how many exist, ages idle ones out, and publishes the gauges it
@@ -3369,7 +3369,8 @@ jobs:
               target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
               target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
               target::postgres::pool_live::a_backend_that_is_not_known_good_is_never_handed_out_again \
-              target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out 2>&1 | tee "$log"
+              target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out \
+              target::postgres::pool_live::the_counters_say_what_the_pool_did 2>&1 | tee "$log"
             for t in target::postgres::live::pool_backends_carry_the_session_and_their_pid \
                      target::postgres::live::a_held_row_answers_the_write_at_the_bound \
                      target::postgres::live::catalog_probes_read_a_built_table \
@@ -3381,7 +3382,8 @@ jobs:
                      target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
                      target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
                      target::postgres::pool_live::a_backend_that_is_not_known_good_is_never_handed_out_again \
-                     target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out; do
+                     target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out \
+                     target::postgres::pool_live::the_counters_say_what_the_pool_did; do
               grep -qF "SKIP $t:" "$log" \
                 && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
               grep -q "^test $t \.\.\. ok$" "$log" \
