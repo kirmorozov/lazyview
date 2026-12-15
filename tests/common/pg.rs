@@ -806,7 +806,9 @@ pub async fn pg_build_phase(client: &Client, schema: &str, table: &str) -> Resul
             &[&format!("%\"{schema}\".\"{table}\"%")],
         )
         .await
-        .with_context(|| format!("the build phase of {schema}.{table} (pg_stat_progress_create_index)"))?;
+        .with_context(|| {
+            format!("the build phase of {schema}.{table} (pg_stat_progress_create_index)")
+        })?;
     Ok(row.and_then(|r| r.get(0)))
 }
 
@@ -845,8 +847,10 @@ pub async fn pg_wait_build_parked(
                 .any(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev));
             // Both, from the same poll: a `Lock` wait event while the progress view still says the
             // build is scanning would be a transient lock wait, not the park this waits for.
-            let parked =
-                waiting && phase.as_deref().is_some_and(|p| p.contains("waiting for writers"));
+            let parked = waiting
+                && phase
+                    .as_deref()
+                    .is_some_and(|p| p.contains("waiting for writers"));
             *seen.lock().unwrap() = (rows, phase);
             Ok(parked)
         },
