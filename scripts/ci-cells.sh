@@ -396,6 +396,13 @@ src/mv.rs                                base groups pg multi
 # orders a chunk, so the same routes as src/mv.rs above (self-test rule 1 needs a line here)
 src/mv/order.rs                          base groups pg multi
 src/mv/collate.rs                        base groups pg multi
+# the write the target refused for a duplicate key while the chunk still holds the write that frees
+# its value (#661): the half of the same write path as src/mv/order.rs above -- the chunk ordered by
+# the target index, the refused row written again after the statements that freed its value -- so the
+# same routes as its two siblings, and the live proof of it on a real target is the by-name leg
+# target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk of integration-pg (self-test
+# rule 1 needs a line here, the same way the collate pair two lines up does)
+src/mv/defer.rs                          base groups pg multi
 src/exec.rs                              base groups pg multi
 src/accumulate.rs                        base groups pg
 src/cascade.rs                           base groups pg
@@ -636,10 +643,13 @@ src/lib.rs                               base lts
 # The SQL audit (task_e8ea84d243ab, 2026-12-10) adds the lib leg row below:
 # `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
 # setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
-# reconcile and its INVALID sweep, the write statements, the fence), run by name per major by the
-# ci.yml step "target-side live SQL leg" of integration-pg with LAZYVIEW_TEST_REQUIRE_PG=1 (every
-# major on the full tier, the newest GA on fast). `pg` and not `pgall`: integration-pg-multi runs
-# no such step, and naming it would claim a cell that does not read these tests.
+# reconcile and its INVALID sweep, the write statements, the fence, and the write of a declared
+# UNIQUE the target refuses on a value the chunk frees (#661) — the one leg of the row that needs a
+# nondeterministic collation and so says SKIP when a server cannot make one — run by name per major
+# by the ci.yml step "target-side live SQL leg" of integration-pg with LAZYVIEW_TEST_REQUIRE_PG=1
+# (every major on the full tier, the newest GA on fast). `pg` and not `pgall`:
+# integration-pg-multi runs no such step, and naming it would claim a cell that does not read these
+# tests.
 # The PostgreSQL-as-source rows (the `pgsrc_*` suite legs and the `lib pgsrc::*::`,
 # `lib dialect::postgres::tests::` and `lib source::postgres::cursor::tests::` filters of the same
 # job) are NOT written here: each leg is a file of scripts/pgsrc-legs.d/ and legs() splices
