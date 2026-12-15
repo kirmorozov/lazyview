@@ -14,10 +14,10 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio_postgres::Client;
 
-use super::{dsn_with_db, oracle};
+use super::{dsn_with_db, oracle, wait_until};
 
 /// One PostgreSQL server from `LAZYVIEW_TEST_PG_DSNS` (a target, never a source).
 #[derive(Debug, Clone)]
@@ -646,43 +646,125 @@ pub async fn pg_index_ident(
     Ok(row.map(|r| (r.get(0), r.get(1))))
 }
 
-/// The parked idle transaction a case gates a concurrent index build on. It writes its OWN scratch
-/// table rather than a row of the view table on purpose: an idle `UPDATE` of a view row would put the
-/// engine's own flush behind a row lock, which is a stall no such case means to measure (and
-/// an `ACCESS EXCLUSIVE` gate would block the writes a lock case has to keep flowing). What the
-/// concurrent build waits for is the parked session's snapshot and its assigned XID
-/// (`CREATE INDEX CONCURRENTLY`'s "waiting for writers" phase), and an idle-in-transaction writer
-/// holds both — measured on pg17: the build parks there indefinitely, bounded only by the session's
-/// `lock_timeout`.
+/// The parked idle transaction a case gates a concurrent index build on: an open transaction that
+/// **writes the table the build is building**, in a form that locks NO row. The caller must confirm
+/// the park with [`pg_wait_build_parked`] before believing it.
+///
+/// What parks a `CREATE INDEX CONCURRENTLY` is a lock on *that table* held by another open
+/// transaction, and specifically one its "wait for older snapshots" phase waits out; measured on
+/// pg17 (`tmp/out/lv-worker-pgt-ra/exp-gate.sh`, 2026-12-14, every build bounded by its own session
+/// `lock_timeout` so a parked one shows up as a `55P03` cancellation with the INVALID index left):
+///
+/// * an idle-in-transaction session that wrote only some OTHER (scratch) table — the shape this
+///   helper had until the measurement — does **not** park it: the build walked past it in 0.47 s
+///   with no wait event ever sampled (pgt-rb measured the same shape at 0.04 s `IO/WalSync`, and an
+///   earlier run of this file's own case killed a build that had waited 0.0 s on `IO/WalSync`, i.e.
+///   the table scan, not a wait). It holds nothing on the built table, so the build waits for nothing.
+/// * `SELECT ... FOR NO KEY UPDATE` and `LOCK TABLE ... IN ROW SHARE` do **not** park it either
+///   (0.44 s and 0.50 s, no `Lock` sample): `ROW SHARE` is not a lock that phase waits out.
+/// * A WRITE on the built table parks it: `UPDATE ... SET col = col` on one existing row, an `INSERT`
+///   of a new row, and the shape used here all reached `Lock/virtualxid` and stayed there until the
+///   statement's `lock_timeout` cancelled it, leaving the INVALID index behind.
+///
+/// The write deliberately matches ZERO rows (`WHERE 1 = 0`, one `ROW EXCLUSIVE` relation lock and
+/// `0` tuple locks on the server's own lock list), which is what keeps this gate honest for the
+/// cases that use it: they all have to keep the engine's own flush flowing while the build is parked,
+/// and a gate holding a row lock could stall a write on that row. Measured with this shape: a new
+/// row landed in 0.15 s and an `UPDATE` of an existing row in 0.21 s while the build sat in
+/// `Lock/virtualxid`. A parked `DROP INDEX CONCURRENTLY` (what a restarted engine's pass sends
+/// first) waits too — `Lock/relation` — so a service that comes up behind it is coming up behind a
+/// real DDL wait, not behind a wait that was never there.
 ///
 /// No `pg_sleep` and no timer: the session simply stays `idle in transaction` until the caller rolls
-/// it back.
-pub async fn pg_park_gate(client: &Client) -> Result<()> {
-    client
-        .batch_execute("CREATE TABLE IF NOT EXISTS gate_lock (id int PRIMARY KEY, v int)")
+/// it back. The column is whatever the table's first user column is — the assignment writes it back
+/// to itself, so the statement could not change a value even if its `WHERE` matched.
+pub async fn pg_park_gate(client: &Client, schema: &str, table: &str) -> Result<()> {
+    let col: String = client
+        .query_opt(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = ($1 || '.' || $2)::regclass AND attnum > 0 AND NOT attisdropped \
+             ORDER BY attnum LIMIT 1",
+            &[&schema.to_string(), &table.to_string()],
+        )
         .await
-        .context("pg gate: the scratch table")?;
+        .with_context(|| format!("pg gate: a column of {schema}.{table} to write"))?
+        .with_context(|| format!("pg gate: {schema}.{table} has no column to write"))?
+        .get(0);
     client
         .batch_execute("BEGIN")
         .await
         .context("pg gate: BEGIN")?;
     client
-        .batch_execute("INSERT INTO gate_lock VALUES (1, 1)")
+        .batch_execute(&format!(
+            "UPDATE \"{schema}\".\"{table}\" SET \"{col}\" = \"{col}\" WHERE 1 = 0"
+        ))
         .await
-        .context("pg gate: the parked write")?;
+        .with_context(|| format!("pg gate: the parked write on {schema}.{table}"))?;
     Ok(())
 }
 
-/// Releases the gate (the parked row is the test's own, so nothing else has to wait for it).
+/// Whether a process-list row of a build (`pg_ddl_in_flight`'s shape) says the build is **waiting**
+/// rather than working: `CREATE INDEX CONCURRENTLY`'s wait-for-older-snapshots phase parks on the
+/// server's `Lock` wait event, on the virtual/real transaction id of a session it must not miss.
+/// Anything else — `IO/WalSync` in particular — is the build doing its own work (the table scan),
+/// which is not a park and not what a gated case means to interrupt.
+pub fn pg_build_is_waiting(wait_event_type: &str, wait_event: &str) -> bool {
+    wait_event_type == "Lock"
+        || wait_event.contains("virtualxid")
+        || wait_event.contains("transactionid")
+}
+
+/// Waits until the engine's build on `schema`.`table` is provably PARKED behind [`pg_park_gate`],
+/// and returns that process-list row (`pid`, `query_start`, seconds running, wait type, wait event)
+/// so the caller can name the backend it is about to orphan and how long the wait had already been.
+///
+/// This is the half of a gated case that makes the gate mean something: a build that merely APPEARS
+/// on the process list proves only that a statement arrived, and on a small table it is on that list
+/// for milliseconds, so a case that kills (or measures) at that moment interrupts the table scan
+/// while believing it interrupted a lock wait. Nothing believes "parked" without a `Lock` sample.
+pub async fn pg_wait_build_parked(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    timeout: std::time::Duration,
+) -> Result<(i32, String, f64, String, String)> {
+    // A cell, not a plain `mut`: the poll's future only borrows the closure's state immutably, so
+    // the samples survive between polls without the async-closure mutable-borrow problem.
+    let seen: std::cell::RefCell<Vec<(i32, String, f64, String, String)>> =
+        std::cell::RefCell::new(Vec::new());
+    let parked = wait_until(
+        "the engine's CREATE INDEX CONCURRENTLY to be WAITING behind the gate",
+        timeout,
+        || async {
+            let rows = pg_ddl_in_flight(client, schema, table).await?;
+            let parked = rows
+                .iter()
+                .any(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev));
+            *seen.borrow_mut() = rows;
+            Ok(parked)
+        },
+    )
+    .await;
+    let rows = seen.into_inner();
+    match parked {
+        Ok(()) => rows
+            .into_iter()
+            .find(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev))
+            .context("the parked build left the process list between polls"),
+        Err(e) => bail!(
+            "the build of {schema}.{table} was never parked (the gate held nothing, or the pass \
+             never ran): last process-list rows {rows:?} (want wait_event_type Lock, e.g. \
+             Lock/virtualxid): {e}"
+        ),
+    }
+}
+
+/// Releases the gate (it locked no row, so nothing has been waiting on it but index DDL).
 pub async fn pg_release_gate(client: &Client) -> Result<()> {
     client
         .batch_execute("ROLLBACK")
         .await
         .context("pg gate: ROLLBACK")?;
-    client
-        .batch_execute("DROP TABLE IF EXISTS gate_lock")
-        .await
-        .context("pg gate: cleanup")?;
     Ok(())
 }
 

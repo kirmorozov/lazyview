@@ -6940,17 +6940,6 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
 /// One PostgreSQL major of `idx_pg_interrupted_index_build_converges_after_restart`: the whole
 /// case against one target server (the step's `LAZYVIEW_TEST_PG_DSNS` lists the majors the grid
 /// blocks on, so one leg per published server is what "on pg17 + pg18 + pg19" means here).
-/// Whether a row of the engine's build on the server's process list is **waiting** rather than
-/// working: the second phase of `CREATE INDEX CONCURRENTLY` waits out every session whose snapshot
-/// the build must not miss, which the server reports as `Lock`/`virtualxid` (or `transactionid`).
-/// That is the phase an idle-in-transaction writer holds a build in, and the phase this case kills
-/// in — `pg_stat_activity` is the only place the difference is visible.
-fn pg_build_parked(wait_event_type: &str, wait_event: &str) -> bool {
-    wait_event_type == "Lock"
-        || wait_event.contains("virtualxid")
-        || wait_event.contains("transactionid")
-}
-
 async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     const CASE: &str = "PG-intb";
     const VIEW: &str = "item_totals";
@@ -6986,42 +6975,25 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     // (c) the gate parks the build, the declaration arrives, and the kill is on the engine's own
     // statement: the wait ends on the server's process list, never on a pause.
     let gate = pgdb.client().await?;
-    pg::pg_park_gate(&gate).await?;
-    append_statement(&mut sc, VIEW, DECL).await?;
     let schema = pgdb.schema.clone();
+    pg::pg_park_gate(&gate, &schema, VIEW).await?;
+    append_statement(&mut sc, VIEW, DECL).await?;
     // WAITING, not merely running: a build that is still scanning its table would also be interrupted
     // by the kill, but it is not the interruption this case is about (and on a table this small the
     // scan is over in milliseconds, so a "is it there?" poll alone would usually kill the wrong
-    // phase). The wait the gate creates is the build waiting out the sessions whose snapshots it must
-    // not miss — `Lock`/`virtualxid` on the server's own process list.
-    let parked_build = wait_until(
-        "the engine's CREATE INDEX CONCURRENTLY WAITING on the idle transaction's snapshot",
-        Duration::from_secs(120),
-        || async {
-            Ok(pg::pg_ddl_in_flight(&cl, &schema, VIEW)
-                .await?
-                .iter()
-                .any(|(_, _, _, ty, ev)| pg_build_parked(ty, ev)))
-        },
-    )
-    .await;
-    if let Err(e) = parked_build {
-        let seen = pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?;
-        bail!(
-            "{CASE} (c): the declaration never reached the server as a build WAITING behind the \
-             idle transaction (the gate did not hold, or the pass never ran): last process-list \
-             rows {seen:?} (want wait_event_type Lock, e.g. Lock/virtualxid); engine log tail:\n{}",
-            p.log_tail(20)
-        );
-    }
-    // What the process list says about the statement at the moment of the kill: the evidence that
-    // `kill -9` interrupted a build that was WAITING (a finished build leaves a VALID index, and (d)
-    // fails), and the backend the crash was about to orphan.
-    let (bpid, _, bsecs, bwait_type, bwait) = pg::pg_ddl_in_flight(&cl, &schema, VIEW)
-        .await?
-        .into_iter()
-        .find(|(_, _, _, ty, ev)| pg_build_parked(ty, ev))
-        .with_context(|| format!("{CASE} (c): the parked build left the process list before the kill"))?;
+    // phase — an earlier run of this case did exactly that and its log said so: 0.0 s on IO/WalSync).
+    // The shared waiter returns the process-list row it sampled a `Lock` wait on, so the kill is
+    // taken in the wait and the evidence names the backend and how long the wait had already been.
+    let (bpid, _, bsecs, bwait_type, bwait) =
+        pg::pg_wait_build_parked(&cl, &schema, VIEW, Duration::from_secs(120))
+            .await
+            .with_context(|| {
+                format!(
+                    "{CASE} (c): the declaration never reached the server as a build WAITING \
+                     behind the gate; engine log tail:\n{}",
+                    p.log_tail(20)
+                )
+            })?;
     let pid = p.pid();
     p.kill_now()?;
     engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
@@ -7136,7 +7108,10 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     // way — not "the INVALID index is still there" — because the pass may be parked inside either
     // statement, and a `DROP INDEX CONCURRENTLY` parked in its final phase has already taken the
     // catalog entry with it. Without this the bullet would prove only that a restart is fast.
-    let (served_idx, owed) = (pg_idx(&cl, &schema, VIEW).await?, pg_invalid(&cl, &schema, VIEW).await?);
+    let (served_idx, owed) = (
+        pg_idx(&cl, &schema, VIEW).await?,
+        pg_invalid(&cl, &schema, VIEW).await?,
+    );
     ensure!(
         pg_has(&served_idx, &["total"], false).is_none(),
         "{CASE} (e): the restarted engine served only after its pass had already built the declared \
