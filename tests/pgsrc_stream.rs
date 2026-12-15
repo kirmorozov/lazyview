@@ -120,6 +120,62 @@ impl Src {
         })
     }
 
+    /// The server's WAL segment, in bytes: what the quiet-source legs measure their distances in.
+    async fn wal_segment(&self) -> u64 {
+        let row = self
+            .admin
+            .query_one(
+                "SELECT pg_catalog.pg_size_bytes(pg_catalog.current_setting('wal_segment_size'))",
+                &[],
+            )
+            .await
+            .expect("the server says how large a WAL segment is");
+        let bytes: i64 = row.try_get(0).expect("pg_size_bytes answers a bigint");
+        u64::try_from(bytes).expect("a size")
+    }
+
+    /// Where the server writes its next WAL record.
+    async fn wal_insert(&self) -> u64 {
+        let row = self
+            .admin
+            .query_one(
+                "SELECT pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_insert_lsn(), \
+                 '0/0')::bigint",
+                &[],
+            )
+            .await
+            .expect("the server says where its WAL ends");
+        let at: i64 = row.try_get(0).expect("a bigint");
+        u64::try_from(at).expect("an LSN below 2^63")
+    }
+
+    /// A table the publication does not publish: what the rest of a busy server writes to, and where
+    /// a leg keeps what lazyview's own tables would hold.
+    async fn other_table(&self) -> String {
+        let other = format!("{}_other", self.table);
+        self.admin
+            .batch_execute(&format!(
+                "CREATE TABLE {other}(id bigint primary key, n bigint); \
+                 INSERT INTO {other} VALUES (0, 0);"
+            ))
+            .await
+            .expect("a table outside the publication");
+        other
+    }
+
+    /// Committed writes to `other` that fill `n` WAL segments: each round closes the segment it
+    /// wrote to, so the distance is the server's own and no bulk data is needed for it.
+    async fn fill_segments(&self, other: &str, n: u64) {
+        for _ in 0..n {
+            self.admin
+                .batch_execute(&format!(
+                    "UPDATE {other} SET n = n + 1 WHERE id = 0; SELECT pg_catalog.pg_switch_wal();"
+                ))
+                .await
+                .expect("a committed write outside the publication");
+        }
+    }
+
     /// The reader's config, from this run's fixture. The publication name reaches
     /// `START_REPLICATION` unchanged, as every other pgsrc leg asserts.
     fn config(&self, resume_from: ResumeFrom) -> Config<'_> {
@@ -307,7 +363,7 @@ async fn read_commit(reader: &mut PgReader) -> (u64, String, usize) {
             }
             PgItem::Row { .. } => rows += 1,
             // A beat while waiting, or a record that cannot change a row: nothing this leg counts.
-            PgItem::Heartbeat | PgItem::Other | PgItem::Truncate { .. } => {}
+            PgItem::Heartbeat { .. } | PgItem::Other | PgItem::Truncate { .. } => {}
             PgItem::Begin { .. } => {}
         }
         assert!(
@@ -315,6 +371,15 @@ async fn read_commit(reader: &mut PgReader) -> (u64, String, usize) {
             "no transaction boundary arrived within {SERVER_WAIT:?} (rows so far: {rows})"
         );
     }
+}
+
+/// The next item, within the bound every leg gives a session to answer.
+async fn next(reader: &mut PgReader) -> PgItem {
+    tokio::time::timeout(RECV_WAIT, reader.next_item())
+        .await
+        .expect("the session answers within the recv bound")
+        .expect("the stream stays readable")
+        .expect("the server does not end the session on its own")
 }
 
 /// A durable save that succeeds, recording what it was asked to save: the legs assert that the ack
@@ -930,4 +995,211 @@ async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
 
     assert!(src.drop_slot().await, "the leg's own slot is removed");
     no_rebuild.assert_still_zero(TEST);
+}
+
+/// A quiet published table on a busy server does not pin the server's WAL.
+///
+/// Nothing this stream publishes is written, so no commit ever arrives; the server writes more than
+/// two WAL segments for a table of its own. Before the idle advance the slot stayed where the stream
+/// began: the server kept every segment since, until its disk was full or `max_slot_wal_keep_size`
+/// invalidated the slot. Now the beats move the reader, the consumer saves and acks, and the slot
+/// passes the first segment — with the ack never ahead of the save, read from the server after each.
+#[tokio::test]
+async fn pgsrc_stream_a_quiet_published_table_releases_the_servers_wal() {
+    const TEST: &str = "pgsrc_stream_a_quiet_published_table_releases_the_servers_wal";
+    let Some(src) = Src::new(TEST, "quiet").await else {
+        return;
+    };
+    let segment = src.wal_segment().await;
+    let other = src.other_table().await;
+    let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
+        .await
+        .expect("the first stream of a slot of this instance's name");
+    let began = reader.position().pos;
+    src.fill_segments(&other, 3).await;
+
+    let saves = Saves::new();
+    let mut saved = began;
+    let started = Instant::now();
+    while saved < began + 2 * segment {
+        let item = next(&mut reader).await;
+        assert!(
+            matches!(item, PgItem::Heartbeat { .. }),
+            "nothing this stream publishes was written: {item:?}"
+        );
+        let at = reader.position().pos;
+        if at != saved {
+            assert!(at >= saved + segment, "an idle step is a whole segment");
+            let out = reader
+                .flush_and_ack(at, saves.seal())
+                .await
+                .expect("an idle position is a boundary a flush may close");
+            assert_eq!(out.acked, Some(at));
+            saved = at;
+            let confirmed = src.confirmed().await.expect("the slot has a position");
+            assert!(
+                confirmed <= saved,
+                "the slot is at {} and only {} is saved",
+                cursor_text(confirmed),
+                cursor_text(saved)
+            );
+        }
+        assert!(
+            started.elapsed() < SERVER_WAIT,
+            "the stream stands at {} while the server wrote three segments past {}: the slot pins \
+             all of them",
+            cursor_text(at),
+            cursor_text(began)
+        );
+    }
+    wait_until("the slot passes the first segment", SERVER_WAIT, || async {
+        Ok(src.confirmed().await.is_some_and(|c| c >= began + segment))
+    })
+    .await
+    .expect("the ack reaches the slot");
+    let confirmed = src.confirmed().await.expect("the slot has a position");
+    assert!(confirmed <= saved, "and is never ahead of the saved cursor");
+
+    // The position is a real resume point: the gate accepts it, and the next change arrives.
+    reader.close().await.expect("the session ends cleanly");
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+        .await
+        .unwrap_or_else(|e| panic!("an idle position resumes: {e:#}"));
+    src.insert(1, "the table is not quiet any more").await;
+    let (end, _, rows) = read_commit(&mut again).await;
+    assert!(rows == 1 && end > saved, "{rows} rows at {}", cursor_text(end));
+    again.close().await.expect("the session ends cleanly");
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+}
+
+/// A transaction that is open on the server while the idle position moves past its first change loses
+/// nothing when it commits: what the server sends is decided by where a transaction commits.
+///
+/// Both ways a run can meet it: on the stream that saw the position move, and on one opened at that
+/// saved position — after a restart — where the change itself lies below the position asked for.
+#[tokio::test]
+async fn pgsrc_stream_an_open_transaction_survives_the_idle_position_passing_it() {
+    const TEST: &str = "pgsrc_stream_an_open_transaction_survives_the_idle_position_passing_it";
+    for (tag, restart) in [("open", false), ("openre", true)] {
+        let Some(src) = Src::new(TEST, tag).await else {
+            return;
+        };
+        let other = src.other_table().await;
+        let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
+            .await
+            .expect("the first stream of a slot of this instance's name");
+        let writer = pg::connect(&src.dsn).await.expect("a second session");
+        writer
+            .batch_execute(&format!(
+                "BEGIN; INSERT INTO {}(id, v) VALUES (1, 'before the idle position');",
+                src.table
+            ))
+            .await
+            .expect("a transaction with its first change written, and still open");
+        let first_change = src.wal_insert().await;
+        src.fill_segments(&other, 3).await;
+
+        let saves = Saves::new();
+        let mut saved = reader.position().pos;
+        let started = Instant::now();
+        while saved <= first_change {
+            next(&mut reader).await;
+            let at = reader.position().pos;
+            if at != saved {
+                let out = reader.flush_and_ack(at, saves.seal()).await.expect("saved");
+                assert_eq!(out.acked, Some(at));
+                saved = at;
+            }
+            assert!(
+                started.elapsed() < SERVER_WAIT,
+                "the idle position stands at {}, below the open transaction's change at {}",
+                cursor_text(at),
+                cursor_text(first_change)
+            );
+        }
+        if restart {
+            reader.close().await.expect("the session ends cleanly");
+            reader = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+                .await
+                .unwrap_or_else(|e| panic!("the stream re-opens at the idle position: {e:#}"));
+        }
+        writer
+            .batch_execute(&format!(
+                "INSERT INTO {}(id, v) VALUES (2, 'after it'); COMMIT;",
+                src.table
+            ))
+            .await
+            .expect("the transaction commits");
+        let (end, _, rows) = read_commit(&mut reader).await;
+        assert_eq!(
+            rows, 2,
+            "restart {restart}: the change below the saved position {} is part of the transaction",
+            cursor_text(saved)
+        );
+        assert!(end > saved);
+        reader.close().await.expect("the session ends cleanly");
+        assert!(src.drop_slot().await, "the leg's own slot is removed");
+    }
+}
+
+/// A source nobody else writes to: the position is not saved again and again for the WAL of the saves.
+///
+/// Every save here is a committed write on the source, as it is when lazyview's own tables are there,
+/// so each one moves the server's next beat. Counted, not timed: 200 beats that all stand ahead of the
+/// saved position, and no save among them.
+#[tokio::test]
+async fn pgsrc_stream_a_save_does_not_feed_the_next_one() {
+    const TEST: &str = "pgsrc_stream_a_save_does_not_feed_the_next_one";
+    const BEATS: usize = 200;
+    let Some(src) = Src::new(TEST, "echo").await else {
+        return;
+    };
+    let other = src.other_table().await;
+    let mut cfg = src.config(ResumeFrom::FirstStream);
+    // The server answers each status update with a beat while its WAL is ahead of the ack.
+    cfg.status_interval = Duration::from_millis(10);
+    let mut reader = PgReader::connect(&cfg)
+        .await
+        .expect("the first stream of a slot of this instance's name");
+    src.insert(1, "the last change before the silence").await;
+    let (mut saved, _, _) = read_commit(&mut reader).await;
+    let mut saves = 0usize;
+    let save = |at: u64| {
+        let (admin, other) = (&src.admin, &other);
+        async move {
+            let at = i64::try_from(at).expect("an LSN below 2^63");
+            admin
+                .execute(&format!("UPDATE {other} SET n = $1 WHERE id = 0"), &[&at])
+                .await
+                .context("the save, a committed write on the source")?;
+            Ok(())
+        }
+    };
+    reader
+        .flush_and_ack(saved, save)
+        .await
+        .expect("the change is saved");
+    let mut ahead = 0usize;
+    while ahead < BEATS {
+        let item = next(&mut reader).await;
+        assert!(
+            matches!(item, PgItem::Heartbeat { .. }),
+            "nothing is written but the saves: {item:?}"
+        );
+        if src.wal_insert().await > saved {
+            ahead += 1;
+        }
+        let at = reader.position().pos;
+        if at != saved {
+            reader.flush_and_ack(at, save).await.expect("saved");
+            saved = at;
+            saves += 1;
+        }
+    }
+    assert_eq!(
+        saves, 0,
+        "{BEATS} beats ahead of the saved position, and nobody wrote but the saves themselves"
+    );
+    reader.close().await.expect("the session ends cleanly");
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
 }

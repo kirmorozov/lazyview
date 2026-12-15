@@ -166,7 +166,12 @@ pub enum PgItem {
     /// stays in the engine (issue #669 moves it from a binlog-position test to byte counting); this
     /// is the fact the transport reports, handed across unchanged so the item layer is not the place
     /// a stalled source hides.
-    Heartbeat,
+    Heartbeat {
+        /// The server's read position as this beat carried it ([`Event::Heartbeat`]): everything the
+        /// stream publishes below it came before this item. [`PgReader::next_item`] is what decides
+        /// whether it moves the stream ([`follow`]); a consumer asks [`PgReader::position`].
+        wal_end: u64,
+    },
     /// A record the engine has no handling for: a `Type` description, an `Origin` (a transaction
     /// replayed from another node), a `pg_logical_emit_message` message. Not an error — PostgreSQL is
     /// allowed to say things, and a record that cannot change a row must not stop a stream.
@@ -221,7 +226,7 @@ impl PgItem {
                     cursor: crate::pgsrc::slot::cursor_text(end),
                 }))
             }
-            Event::Heartbeat => Ok(Some(PgItem::Heartbeat)),
+            Event::Heartbeat { wal_end } => Ok(Some(PgItem::Heartbeat { wal_end })),
             Event::Data { payload, .. } => {
                 // Every pgoutput record is a tag byte, and a row record has the relation OID right
                 // after it. Nothing here parses a tuple; the one record whose fields this layer
@@ -383,7 +388,7 @@ fn item_kind(item: &PgItem) -> &'static str {
         // relations, so the kind name is all this message can quote — the caller says what a
         // non-row record costs, the OIDs are the engine's to name (`Reader::table`).
         PgItem::Truncate { .. } => "a Truncate",
-        PgItem::Heartbeat => "a heartbeat",
+        PgItem::Heartbeat { .. } => "a heartbeat",
         PgItem::Other => "a record with no handling",
     }
 }
@@ -412,10 +417,13 @@ pub struct PgReader {
     open: Option<Open>,
     /// Where the stream started, from the slot: the baseline a resume decision is measured against.
     start: u64,
-    /// Where the stream has got to: the last commit's end, in the pair
-    /// [`crate::source::Reader::position`] answers with. See [`PgReader::position`] for what a
-    /// PostgreSQL stream means by it.
+    /// Where the stream has got to: the last commit's end, or the position an idle beat moved it to
+    /// ([`follow`]), in the pair [`crate::source::Reader::position`] answers with. See
+    /// [`PgReader::position`] for what a PostgreSQL stream means by it.
     pos: crate::source::Position,
+    /// The server's `wal_segment_size`, read once at connect: the smallest step an idle beat moves
+    /// [`Self::pos`] by ([`follow`]).
+    wal_segment: u64,
     /// The transactions the stream delivered and the consumer has not acked: their xids, per
     /// `Begin`, which is what one [`PgReader::fence`] call answers for (PR S3a). One bounded push
     /// per transaction — the S2g cost line for knowing the xid, unchanged.
@@ -685,6 +693,10 @@ impl PgReader {
                 KeepSize::new(None)
             }
         };
+        // An error and not a guess, unlike the gauge's bound above: with a wrong step a quiet stream
+        // either pins the server's WAL or saves a position per beat, and a session that cannot answer
+        // this one is a connect the supervisor retries.
+        let wal_segment = super::slot::read_wal_segment_size(slot.client()).await?;
         Ok(Self {
             slot,
             stream,
@@ -693,6 +705,7 @@ impl PgReader {
             open: None,
             start,
             pos: position_at(start),
+            wal_segment,
             keep_size,
             unacked: super::fence::Batch::default(),
         })
@@ -741,11 +754,7 @@ impl PgReader {
                 if let PgItem::Begin { xid, final_lsn } = &item {
                     self.unacked.record(*xid, *final_lsn);
                 }
-                // A commit is the only item that moves the stream: a row is inside a transaction the
-                // consumer has not finished, and a beat says nothing was read.
-                if let PgItem::Commit { end, .. } = &item {
-                    self.pos = position_at(*end);
-                }
+                follow(&mut self.pos, &item, self.open.is_some(), self.wal_segment);
                 return Ok(Some(item));
             }
         }
@@ -882,7 +891,8 @@ impl PgReader {
     }
 
     /// Where this stream has got to, as the source layer's [`crate::source::Position`] pair: the
-    /// last commit's end LSN, as the text the metadata table stores a cursor in *and* as the number.
+    /// last commit's end LSN, or the position an idle beat moved the stream to since
+    /// ([`follow`]), as the text the metadata table stores a cursor in *and* as the number.
     ///
     /// A PostgreSQL stream has no binlog file and no offset, so this pair is a stand-in the shared
     /// flush path can hold (`crate::engine` reads a `Position` at a flush's boundaries, where an
@@ -957,9 +967,10 @@ impl PgReader {
     /// then the ack** (PR S3c — the ordering [`super::slot::ResumeVerdict`]'s doc quotes from
     /// `src/engine/flush.rs` and `src/engine/state.rs`, here as code).
     ///
-    /// `through` is the boundary this flush is closing: a [`PgItem::Commit`]'s `end`, the only
-    /// position WAL may be released up to (never a `Begin`'s `final_lsn`, which would discard a
-    /// transaction that was not finished). `persist` is the caller's own durable save of that
+    /// `through` is the boundary this flush is closing: a [`PgItem::Commit`]'s `end`, or between
+    /// transactions the [`PgReader::position`] an idle beat moved the stream to — the only positions
+    /// WAL may be released up to (never a `Begin`'s `final_lsn`, which would discard a transaction
+    /// that was not finished). `persist` is the caller's own durable save of that
     /// position — the meta store's `persist_position`, which answers `Ok(())` only once the write is
     /// committed and the engine's `persisted`/`persisted_at` have moved with it.
     ///
@@ -1112,6 +1123,48 @@ impl PgReader {
 ///   flat line `saturating_sub` gives.
 fn gap_bytes(server_wal_end: u64, flush_lsn: u64) -> Option<u64> {
     (server_wal_end != 0 && flush_lsn != 0).then(|| server_wal_end.saturating_sub(flush_lsn))
+}
+
+/// Moves the stream's position `pos` over one item: to the end of a commit, and to where an idle
+/// beat says the server has read. Every other item leaves it: a row is inside a transaction the
+/// consumer has not finished.
+///
+/// **Why a beat moves it.** pgoutput sends nothing for a transaction that touches no published table,
+/// so on a busy server whose published tables are quiet no [`PgItem::Commit`] arrives, and the slot
+/// would hold every WAL segment written since the last one — until the disk is full, or until
+/// `max_slot_wal_keep_size` invalidates the slot and the stream can never resume. The beats do arrive,
+/// and between transactions a beat's `wal_end` is a position like a commit's: the server has decoded
+/// its WAL up to there, and everything it had to send came before the beat. A transaction still open
+/// on the *server* is not lost by it: the server decides what to send by where a transaction commits,
+/// which is above `wal_end`, and the slot keeps the WAL of its changes on its own account
+/// (`restart_lsn`).
+///
+/// **When it does not.**
+///
+/// - `in_txn`: the consumer holds part of a transaction. The position stays at the boundary before it,
+///   or a restart would skip the rest.
+/// - Less than one WAL `segment` ahead of `pos`. A position that moves is a position the consumer
+///   saves, and where lazyview's own tables are on the source each save writes WAL, which moves the
+///   next beat: without a step this feeds itself for ever on a source nobody else writes to. The
+///   server frees WAL by whole segments, so a smaller step buys nothing. The same comparison keeps a
+///   beat *behind* `pos` from moving the stream back (after a connect the server reads again from the
+///   slot's `restart_lsn`).
+///
+/// Cost: per beat one subtraction and one comparison, per commit one copy into the buffer the last
+/// position left behind. Text is rendered only when a beat moves the stream, once per segment.
+fn follow(pos: &mut crate::source::Position, item: &PgItem, in_txn: bool, segment: u64) {
+    match item {
+        PgItem::Commit { end, cursor } => {
+            pos.file.clone_from(cursor);
+            pos.pos = *end;
+        }
+        PgItem::Heartbeat { wal_end }
+            if !in_txn && wal_end.saturating_sub(pos.pos) >= segment =>
+        {
+            *pos = position_at(*wal_end);
+        }
+        _ => {}
+    }
 }
 
 /// The `Position` pair of an LSN: the text [`super::slot::cursor_text`] renders (what the metadata

@@ -68,7 +68,7 @@
 //! [`pg_create_logical_replication_slot`]: https://www.postgresql.org/docs/19/functions-admin.html
 //! [`ReplicationStream::create_slot`]: crate::pgsrc::transport::ReplicationStream::create_slot
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use pgwire_replication::Lsn;
 use tokio_postgres::GenericClient;
 
@@ -730,6 +730,27 @@ pub(crate) async fn read_keep_size<C: GenericClient>(client: &C) -> Result<Optio
         return Ok(None);
     };
     keep_size_bytes(&setting, unit.as_deref())
+}
+
+/// The one statement [`read_wal_segment_size`] runs. The server turns its own spelling (`16MB`) into
+/// bytes, so there is no unit to read here.
+const WAL_SEGMENT_SQL: &str = "SELECT pg_catalog.pg_size_bytes(\
+                               pg_catalog.current_setting('wal_segment_size'))";
+
+/// Reads `wal_segment_size` on an ordinary session, in bytes: the unit the server frees WAL in, so the
+/// smallest step worth moving a quiet stream by ([`super::stream`], `follow`). Fixed when the
+/// cluster was made, so one read per stream, at connect. A value that is not a size is an error: `0`
+/// would make every beat a step.
+pub(crate) async fn read_wal_segment_size<C: GenericClient>(client: &C) -> Result<u64> {
+    let bytes: i64 = client
+        .query_one(WAL_SEGMENT_SQL, &[])
+        .await
+        .and_then(|row| row.try_get(0))
+        .context("reading wal_segment_size on the catalog session")?;
+    u64::try_from(bytes)
+        .ok()
+        .filter(|b| *b > 0)
+        .ok_or_else(|| anyhow!("the server reports a wal_segment_size of {bytes} bytes"))
 }
 
 /// `max_slot_wal_keep_size` as the server printed it, in bytes — or `None` when it bounds nothing,

@@ -3601,6 +3601,28 @@ pub(super) mod tests {
         assert_eq!(held, pos("binlog.000004", 400), "the XA hold still applies");
     }
 
+    /// #57: an idle beat moves a PostgreSQL source's boundary over WAL no view reads, and the same
+    /// floor holds the save at whatever is still owed below it. Pinned on LSNs whose order as numbers
+    /// and as text differ, because these positions are compared by the rule of the binlog files.
+    #[test]
+    pub(crate) fn an_idle_lsn_is_not_saved_past_a_pending_row() {
+        let lsn = |at: u64| Position {
+            file: crate::source::postgres::cursor::lsn_text(at),
+            pos: at,
+        };
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        // `0/9000000` sorts after `0/10000000` as text, and `0/F0000000` after `1/0`.
+        for (owed, idle) in [(0x0900_0000, 0x1000_0000), (0xF000_0000, 0x1_0000_0000)] {
+            let floor = |since: Option<u64>, dedup: Option<u64>| {
+                let slots = [slot(Some(live(&p, false, since.map(lsn))), None)];
+                save_floor_of(&lsn(idle), &slots, |_| dedup.map(lsn), None)
+            };
+            assert_eq!(floor(Some(owed), None), lsn(owed), "a pending row holds it");
+            assert_eq!(floor(None, Some(owed)), lsn(owed), "so does a buffered key");
+            assert_eq!(floor(None, None), lsn(idle), "nothing pending: it is saved");
+        }
+    }
+
     /// #507: a round that meets a change it cannot trace hands it to a build and then clears the
     /// live version's `since` (`since_after_round`). Whatever build is in flight, the reported and
     /// the saved position stop at the hand-off until a build that shows the change swaps in. Before

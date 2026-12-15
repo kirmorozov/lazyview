@@ -139,7 +139,7 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 # switch the pin off, it makes every real leg an unexpected one.
 PGSRC_LEGS_PINNED='build-read boundaries cursor ddl-check export-snapshot fence flags
   generic items metrics pg-source-tests pgsrc-catalog pgsrc-fn-vocab pgsrc-group-scope
-  pgsrc-jsonb-units pgsrc-walsender-tests preflight publication-truncate ready row-decode
+  pgsrc-jsonb-units pgsrc-walsender-tests preflight publication-truncate quiet-source ready row-decode
   row-image-layout slot slot-lost smoke stream-admission transport transport-tls-pg17-tls truncation'
 
 

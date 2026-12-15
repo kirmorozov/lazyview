@@ -174,7 +174,13 @@ pub enum Event {
     /// ([`crate::pgsrc::walsender`], `a_beat_the_queue_cannot_take_is_dropped_and_the_reply_is_still_answered`),
     /// so a consumer sees beats when it is keeping up — which is exactly when the distinction
     /// "idle" versus "stalled" matters.
-    Heartbeat,
+    Heartbeat {
+        /// The server's read position when it sent the beat, in order with the events around it:
+        /// everything this stream publishes below it has been handed over before this event. Outside
+        /// a transaction that makes it a position to resume from, which is how a stream whose tables
+        /// are quiet moves on ([`crate::pgsrc::stream::PgReader::next_item`]). `0`: not said.
+        wal_end: u64,
+    },
 }
 
 /// What the transport still holds for its consumer, as the consumer asks (PR S2i). The shape of
@@ -381,7 +387,7 @@ impl ReplicationStream {
             Some(StreamEvent::Begin { xid, final_lsn }) => {
                 Ok(Some(Event::Begin { xid, final_lsn }))
             }
-            Some(StreamEvent::Heartbeat) => Ok(Some(Event::Heartbeat)),
+            Some(StreamEvent::Heartbeat { wal_end }) => Ok(Some(Event::Heartbeat { wal_end })),
         }
     }
 

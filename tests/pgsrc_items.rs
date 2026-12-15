@@ -182,7 +182,7 @@ async fn read_transaction(reader: &mut PgReader, want: PgOp) -> Transaction {
                 txn.truncated = true;
                 txn.truncates.push(rel_ids);
             }
-            PgItem::Heartbeat => txn.beats += 1,
+            PgItem::Heartbeat { .. } => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }
     }
@@ -205,7 +205,7 @@ async fn wait_for_beats(reader: &mut PgReader, wanted: usize) -> Vec<PgItem> {
                 "the server does not end the session: a 1 s wal_sender_timeout resets a walsender \
                  whose requested keepalives go unanswered",
             );
-        let is_beat = item == PgItem::Heartbeat;
+        let is_beat = matches!(item, PgItem::Heartbeat { .. });
         seen.push(item);
         if !is_beat || seen.len() >= wanted {
             return seen;
@@ -480,7 +480,7 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
          that read it instead of guessing"
     );
     assert!(
-        between.len() >= 2 && between.iter().all(|i| *i == PgItem::Heartbeat),
+        between.len() >= 2 && between.iter().all(|i| matches!(i, PgItem::Heartbeat { .. })),
         "the idle session said nothing but {between:?}: it must have said only that it is alive, \
          at least twice (wal_sender_timeout=1s on a session with nothing to send)"
     );
@@ -776,7 +776,7 @@ async fn read_row_transaction(reader: &mut PgReader) -> Vec<PgItem> {
             .expect("the server does not end the stream mid-transaction");
         let closes_a_row = matches!(item, PgItem::Commit { .. })
             && items.iter().any(|i| matches!(i, PgItem::Row { .. }));
-        if item != PgItem::Heartbeat {
+        if !matches!(item, PgItem::Heartbeat { .. }) {
             items.push(item);
         }
         if closes_a_row {
@@ -1378,7 +1378,7 @@ async fn read_generic_transaction(reader: &mut Reader, want: PgOp) -> Transactio
                 txn.truncated = true;
                 txn.truncates.push(rel_ids);
             }
-            PgItem::Heartbeat => txn.beats += 1,
+            PgItem::Heartbeat { .. } => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }
     }

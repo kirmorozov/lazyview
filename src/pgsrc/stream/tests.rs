@@ -9,7 +9,8 @@
 
 use bytes::Bytes;
 
-use super::{gap_bytes, is_already_there, rel_id_of, Open, PgItem, PgOp};
+use super::{follow, gap_bytes, is_already_there, position_at, rel_id_of, Open, PgItem, PgOp};
+use crate::source::{Cursor, Flavor, Position};
 use crate::pgsrc::transport::Event;
 
 /// A pgoutput row record: the tag, the relation OID, and whatever the test wants after them. The
@@ -241,8 +242,8 @@ fn a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row() {
     // the session is alive, routes the truncate by the relations it names, and ignores what it has
     // no handling for.
     assert_eq!(
-        item_of(Event::Heartbeat, &mut None),
-        Some(PgItem::Heartbeat),
+        item_of(Event::Heartbeat { wal_end: 77 }, &mut None),
+        Some(PgItem::Heartbeat { wal_end: 77 }),
         "the idle session's beat is an item, so a stalled source cannot hide behind a full queue"
     );
     // The record as a publisher writes it: `'T'`, the relation count, the options byte, then one
@@ -436,5 +437,130 @@ fn an_existing_slot_is_reuse_however_many_sentences_wrap_the_answer() {
     assert!(
         !is_already_there(&e),
         "an invalid slot is not a reusable one: {e:#}"
+    );
+}
+
+/// A segment small enough to read in a test; the rule is the same for every size.
+const SEGMENT: u64 = 0x100;
+
+/// The stream's position after `events`, through the two steps `PgReader::next_item` takes with each.
+fn walked(from: u64, events: Vec<Event>) -> u64 {
+    let (mut pos, mut open) = (position_at(from), None);
+    for e in events {
+        if let Some(item) = item_of(e, &mut open) {
+            follow(&mut pos, &item, open.is_some(), SEGMENT);
+        }
+    }
+    assert_eq!(
+        pos,
+        position_at(pos.pos),
+        "the text and the number of a position are one LSN, whichever item moved it"
+    );
+    pos.pos
+}
+
+/// The whole rule of a quiet source (#57): a beat moves the stream between transactions, by one WAL
+/// segment at least, and never back.
+#[test]
+fn a_beat_moves_an_idle_stream_by_a_whole_segment_and_an_open_transaction_not_at_all() {
+    let begin = || Event::Begin {
+        xid: 7,
+        final_lsn: 0x1_0010,
+    };
+    let beat = |wal_end| Event::Heartbeat { wal_end };
+    const AT: u64 = 0x1_0000;
+    for (what, events, want) in [
+        ("just below one segment", vec![beat(AT + SEGMENT - 1)], AT),
+        ("exactly one segment", vec![beat(AT + SEGMENT)], AT + SEGMENT),
+        ("far above", vec![beat(AT + 9 * SEGMENT + 5)], AT + 9 * SEGMENT + 5),
+        ("no position said", vec![beat(0)], AT),
+        ("behind: the server reads again after a connect", vec![beat(AT - 0x80)], AT),
+        (
+            "the step is measured from the last move, not from the last beat",
+            vec![beat(AT + SEGMENT), beat(AT + 2 * SEGMENT - 1)],
+            AT + SEGMENT,
+        ),
+        (
+            "below, below, above: the small steps add up",
+            vec![beat(AT + 0x40), beat(AT + 0x80), beat(AT + SEGMENT + 1)],
+            AT + SEGMENT + 1,
+        ),
+        (
+            "an open transaction holds the boundary before it",
+            vec![begin(), beat(AT + 9 * SEGMENT)],
+            AT,
+        ),
+        (
+            "also after its first rows",
+            vec![begin(), row_event(b'I', 700, AT), beat(AT + 9 * SEGMENT)],
+            AT,
+        ),
+        (
+            "its commit moves the stream by any distance",
+            vec![begin(), Event::Commit { end: AT + 0x30 }],
+            AT + 0x30,
+        ),
+        (
+            "and the beats count again behind it",
+            vec![
+                begin(),
+                Event::Commit { end: AT + 0x30 },
+                beat(AT + SEGMENT),
+                beat(AT + 0x30 + SEGMENT),
+            ],
+            AT + 0x30 + SEGMENT,
+        ),
+    ] {
+        assert_eq!(walked(AT, events), want, "{what}");
+    }
+}
+
+/// A busy server sends a beat for every stretch of WAL this stream skips, so a beat that moves nothing
+/// is the frequent case and costs nothing: no text is rendered by the reader, and the engine finds its
+/// boundary at the reader's position without building a cursor. The two numbers beside the zero are
+/// what the same questions cost as they were asked before (#57), or the zero proves nothing.
+#[test]
+fn a_beat_that_moves_nothing_allocates_nothing() {
+    use std::hint::black_box;
+    let mut pos = position_at(0x2_132f_e128);
+    let boundary = Cursor::from_position(Flavor::Postgres, &pos);
+    let beat = PgItem::Heartbeat {
+        wal_end: 0x2_132f_e128 + SEGMENT - 1,
+    };
+    let (at_head, now) = crate::alloc_measure::count(|| {
+        follow(&mut pos, black_box(&beat), false, SEGMENT);
+        black_box(&boundary).is_at(&pos)
+    });
+    let (same, before) = crate::alloc_measure::count(|| {
+        let moved = Cursor::from_position(Flavor::Postgres, black_box(&pos)) > boundary;
+        !moved && black_box(&boundary).to_position() == pos
+    });
+    crate::alloc_measure::report("a PostgreSQL beat that moves nothing", now, "2 or more");
+    assert!(at_head && same, "both forms answer the same question");
+    assert_eq!(now, 0, "per beat: one comparison of two integers, and no String");
+    assert!(before >= 2, "the old form must cost, or this measures nothing: {before}");
+}
+
+/// What a transaction's end costs: the item's text (which becomes the core's boundary, moved) and the
+/// engine's cursor. The reader's own copy goes into the buffer it already has.
+#[test]
+fn a_commit_copies_its_position_into_the_buffer_the_reader_has() {
+    use std::hint::black_box;
+    let mut pos = position_at(0x2_132f_e128);
+    let commit = PgItem::Commit {
+        end: 0x2_132f_f000,
+        cursor: crate::pgsrc::slot::cursor_text(0x2_132f_f000),
+    };
+    let ((), n) = crate::alloc_measure::count(|| {
+        follow(&mut pos, black_box(&commit), false, SEGMENT);
+    });
+    crate::alloc_measure::report("the reader's position at a commit", n, "1 or more");
+    assert_eq!(n, 0, "a commit's text fits the buffer of the position before it");
+    assert_eq!(
+        pos,
+        Position {
+            file: "2/132FF000".to_string(),
+            pos: 0x2_132f_f000
+        }
     );
 }

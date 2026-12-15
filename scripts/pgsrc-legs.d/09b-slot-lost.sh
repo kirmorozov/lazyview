@@ -7,7 +7,8 @@
 # the server has killed must be a CLEAN STOP that names the gone position, and never a rebuild: this
 # row makes PostgreSQL kill the slot for real rather than simulating the row that says so. The leg
 # puts `max_slot_wal_keep_size` on the SERVER (ALTER SYSTEM + pg_catalog.pg_reload_conf, waited for on
-# a fresh session, because the setting is postmaster-level and no session-level route carries it —
+# a fresh session, because the setting is a sighup one (server-wide, applied by the reload without a
+# restart) and no session-level route carries it —
 # tests/pgsrc_metrics.rs records the two refusals), writes WAL past the slot's `restart_lsn` on both
 # sides of giving it a resume position (pg_replication_slot_advance, so there IS a position to lose),
 # and issues the CHECKPOINT that recycles that WAL — the statement PostgreSQL's own CreateCheckPoint()
