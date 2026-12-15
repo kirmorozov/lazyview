@@ -1872,6 +1872,13 @@ impl Engine {
             .and_then(|l| l.lag.get(t))
             .is_some_and(|g| g.posted_all),
                "the whole view is owed to a lagging target: its catch-up is the streamed build");
+        // No build reads the sources for this target now, so the whole view it owes covers its re-fed
+        // marks. Every attempt drops them, or they would grow for as long as the target is silent and
+        // the bound above would release it for them. [`Self::take_answers`] drops them once more, when
+        // the build's read starts.
+        if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
+            g.clear_posted();
+        }
         self.ask_target(i, t);
     }
 

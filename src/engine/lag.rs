@@ -75,7 +75,7 @@ impl Lag {
     /// A rebuild computes the view from its sources, so the fill covers everything the entry owed
     /// when its read started — the units and partial keys as much as the whole view. What stays
     /// owed is what the flushes re-fed **after** that moment, which is exactly what these marks
-    /// hold: [`Engine::lag_build`] cleared them with [`Self::clear_posted`] when the attempt began,
+    /// hold: [`Engine::take_answers`] cleared them with [`Self::clear_posted`] when the build began,
     /// so a feed after the read re-posted it (ruling lv-super 2026-11-27 — the fold of
     /// [`Engine::lag_subtract`]'s, applied to a build's result; a build entry never reaches that
     /// function, because `lag_due` deliberately leaves it in the map so the flush keeps skipping
