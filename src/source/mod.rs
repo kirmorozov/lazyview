@@ -1272,13 +1272,19 @@ impl Reader {
     }
 
     /// Opens a stream from `from` as replica `server_id`, on the reader of `family`: the same
-    /// call the arm's own reader makes ([`crate::binlog::BinlogReader::connect_on`] for the
-    /// MySQL family, with its GTID start, its heartbeat and its server check), so this adds no
-    /// request, no allocation and no cost — only the choice, made here and nowhere else.
+    /// call the arm's own reader makes ([`crate::binlog::BinlogReader::connect_session`] for the
+    /// MySQL family, with its GTID start, its heartbeat, its server check and its connect-time
+    /// session settings), so this adds no request, no allocation and no cost — only the choice,
+    /// made here and nowhere else.
     ///
     /// `server` is the identity of the server whose binlog `from` and `gtid` belong to (#684):
     /// the connection asks the server it reached who it is before it requests anything, and
     /// another server is refused with [`ServerChanged`]. `None` asks nothing.
+    ///
+    /// `settings` are the session variables to put on the replication connection before the dump is
+    /// requested (empty is every connect as it was): what the server has to hold a blocked dump
+    /// write open for is the caller's question, so it comes from the caller and this seam only
+    /// carries it — see [`crate::binlog::SessionVar`].
     #[allow(clippy::too_many_arguments)] // the arm's own connect, plus the server it must reach
     pub async fn connect(
         family: crate::dialect::Family,
@@ -1289,11 +1295,12 @@ impl Reader {
         gtid: Option<&str>,
         heartbeat: std::time::Duration,
         server: Option<&str>,
+        settings: &[crate::binlog::SessionVar],
     ) -> anyhow::Result<Reader> {
         match Self::arm_of(family)? {
             ReaderArm::Mysql => Ok(Reader::Mysql(
-                crate::binlog::BinlogReader::connect_on(
-                    opts, server_id, flavor, from, gtid, heartbeat, server,
+                crate::binlog::BinlogReader::connect_session(
+                    opts, server_id, flavor, from, gtid, heartbeat, server, settings,
                 )
                 .await?,
             )),

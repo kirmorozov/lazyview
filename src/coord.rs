@@ -431,6 +431,7 @@ impl<F: FencingRow> LockBackend for PgAdvisory<F> {
         let conn = PgConn::connect(
             &self.dsn,
             PG_LOCK_SESSION_LOCK_WAIT_S,
+            None,
             crate::supervisor::CONNECT_TIMEOUT,
         )
         .await

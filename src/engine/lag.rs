@@ -95,6 +95,9 @@ impl Lag {
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
         self.failures = 0;
+        // The fill wrote the target, so the row-lock contention it met before is over too; the
+        // retry pacing starts from the beginning with the failure count (#416).
+        self.lock_waits = 0;
         self.retry_at = Instant::now();
         self.units.is_empty() && self.partial.iter().all(UnitSet::is_empty) && !self.all
     }
@@ -236,6 +239,7 @@ pub(super) fn owe_excluded_target(
         all: false,
         since: since.clone(),
         failures: 0,
+        lock_waits: 0,
         retry_at: now,
         down: false,
         posted: UnitSet::default(),
@@ -1241,6 +1245,7 @@ impl Engine {
                         .clone()
                         .unwrap_or_else(|| self.boundary.to_position()),
                     failures: 0,
+                    lock_waits: 0,
                     retry_at: now,
                     down: false,
                     held_since: now,
@@ -1485,6 +1490,7 @@ impl Engine {
             all: true,
             since,
             failures: 0,
+            lock_waits: 0,
             retry_at: Instant::now() + connect_retry_delay(1),
             down: false,
             posted: UnitSet::default(),
@@ -1685,8 +1691,16 @@ impl Engine {
                         return;
                     }
                 }
-                g.failures += 1;
+                if met_row_lock_bound(&e, &mut g) {
+                    // #416, for the operator who greps for the target: the peer ANSWERED, its rows
+                    // are held by another transaction, and this write stays owed to it — the line
+                    // that says the failed write was contention and not a target going away.
+                    debug!(view = %name, target = %t, lock_waits = g.lock_waits,
+                           "the write met the target's row-lock bound: the target answers, its rows \
+                            are held by another transaction, and it stays owed");
+                }
                 warn!(view = %name, target = %t, failures = g.failures,
+                      lock_waits = g.lock_waits,
                       "lagged target refresh failed: {e:#}");
                 // --- the per-target bound, stage 1 (review R-01) ----------------------
                 // Both maintenance modes end a lag retry here, so this is the single site that
@@ -1775,7 +1789,11 @@ impl Engine {
                         }
                     }
                 }
-                g.retry_at = Instant::now() + connect_retry_delay(g.failures);
+                // The same capped connect backoff paces the next attempt. #416: a target whose
+                // writes keep meeting the row-lock bound is paced by `lock_waits`, because its
+                // `failures` — the march to a down report — deliberately does not grow there.
+                g.retry_at =
+                    Instant::now() + connect_retry_delay(g.failures.max(g.lock_waits).max(1));
                 if let Some(l) = self.slots[i].live.as_mut() {
                     l.lag.insert(t, g);
                 }
@@ -2116,6 +2134,38 @@ impl Engine {
 /// A lagging target is reported down after this many failed retries.
 pub(super) const LAG_MAX_FAILURES: u32 = 5;
 
+/// What one failed write of a target that is behind costs its lag entry, and whether it was the
+/// **row-lock bound** of [`Config::target_lock_wait`](crate::config::Config::target_lock_wait)
+/// (#416) rather than a target that did not answer.
+///
+/// MySQL 1205 and PostgreSQL 55P03 are the server ANSWERING the statement — at the bound we set on
+/// its row-lock wait, because a foreign transaction holds the rows. So the write does not move
+/// [`Lag::failures`], the counter that reports a target down at [`LAG_MAX_FAILURES`] (excluded from
+/// the refresh's targets, its state row showing the error, `lazyview_target_down` saying the
+/// database is not answering): a target whose rows a batch of someone else's holds for a minute is
+/// a healthy target that is busy, and the reports above are false about it. It moves
+/// [`Lag::lock_waits`] instead, which paces the retry at the same capped connect backoff (the
+/// caller), so a hold of minutes costs a few attempts and not a hot loop. The owed keys are
+/// untouched: the memory bound still decides about them ([`Engine::lag_overflow`]'s site), and the
+/// state row is the one `is_lock_wait_timeout` already keeps at `building` rather than `error`.
+///
+/// Before #416 this branch was unreachable by design: the write simply waited out the server's own
+/// 50 s (`innodb_lock_wait_timeout`), which is the frozen flush the issue is about, so at most one
+/// such failure arrived per 50 s and the march to a down report was never what bounded it.
+///
+/// Cost: one `anyhow` chain walk per failed write of a target that is ALREADY behind — the shape
+/// the caller's own classification (`WriteErr::classify`, `declared_collision`) already pays; never
+/// per event.
+pub(super) fn met_row_lock_bound(e: &anyhow::Error, g: &mut Lag) -> bool {
+    if crate::target::is_lock_wait_timeout(e) {
+        g.lock_waits += 1;
+        true
+    } else {
+        g.failures += 1;
+        false
+    }
+}
+
 /// How long the reported position may stand still while the reader is ahead of it before the
 /// engine says *why* ([`Engine::report_floor_stall`]). Well past any bounded wait the engine
 /// itself takes — a connect cycle, a statement timeout — so the line means "something is owed and
@@ -2132,6 +2182,74 @@ pub(super) mod tests {
     use crate::engine::slots::tests::*;
     use crate::engine::*;
     use anyhow::anyhow;
+
+    /// #416, the question the guard asked of the PR in code: a target whose rows a foreign
+    /// transaction holds is **busy**, not down. MySQL 1205 — what the peer answers when the row-lock
+    /// bound of [`Config::target_lock_wait`](crate::config::Config::target_lock_wait) expires on a
+    /// write — moves `lock_waits`, the counter that only paces the retry, and leaves `failures`
+    /// exactly where it was: five ordinary write failures still report the target down at
+    /// `LAG_MAX_FAILURES`, five of these never do (which is the whole of `lazyview_target_down`, the
+    /// state row's `error`, and the target's exclusion from the refresh's targets). The other arm is
+    /// pinned beside it, because a rule with no ordinary failure in it proves nothing: 1062 is a
+    /// server answer too, and it still counts.
+    ///
+    /// PostgreSQL's half of the same line (SQLSTATE 55P03, the family whose server bounds a row-lock
+    /// wait at nothing) is pinned against a server that really holds a row:
+    /// `target::postgres::live::a_held_row_answers_the_write_at_the_bound`.
+    #[test]
+    fn a_write_at_the_row_lock_bound_is_contention_and_not_a_failed_target() {
+        let server_err = |code: u16, message: &str, state: &str| {
+            anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: message.into(),
+                state: state.into(),
+            }))
+        };
+        let held = server_err(
+            1205,
+            "Lock wait timeout exceeded; try restarting transaction",
+            "HY000",
+        );
+        let mut g = lag(("bin.000001", 4), false);
+        for _ in 0..LAG_MAX_FAILURES {
+            assert!(
+                met_row_lock_bound(&held, &mut g),
+                "a write at the bound is the contention arm"
+            );
+        }
+        assert_eq!(
+            g.lock_waits, LAG_MAX_FAILURES,
+            "the attempts are still counted — they pace the retry"
+        );
+        assert_eq!(
+            g.failures, 0,
+            "a target whose rows are held never marches toward a down report"
+        );
+        // The same position the down report reads, unchanged: what makes an entry report is a
+        // target that does not answer, and this one answered.
+        assert!(!g.down, "nothing here reports the target down");
+
+        let collided = server_err(1062, "Duplicate entry '1' for key 'PRIMARY'", "23000");
+        let mut g = lag(("bin.000001", 4), false);
+        for _ in 0..LAG_MAX_FAILURES {
+            assert!(
+                !met_row_lock_bound(&collided, &mut g),
+                "an ordinary server answer is the other arm"
+            );
+        }
+        assert_eq!(
+            g.failures, LAG_MAX_FAILURES,
+            "a target that keeps failing writes is still reported down"
+        );
+        assert_eq!(g.lock_waits, 0, "and it is not contention");
+
+        // An error that is not the server answering at all (the link died) is the other arm too.
+        let mut g = lag(("bin.000001", 4), false);
+        let gone = anyhow!("connection reset by peer");
+        assert!(!met_row_lock_bound(&gone, &mut g));
+        assert_eq!(g.failures, 1);
+        assert_eq!(g.lock_waits, 0);
+    }
 
     /// The two directions the cursor's price has to get right, at the numbers the chaos legs
     /// measured: the same 78,766-byte statement is a 157 s one on the link sliced to a byte per
@@ -2330,6 +2448,7 @@ pub(super) mod tests {
                 pos: since.1,
             },
             failures: 0,
+            lock_waits: 0,
             retry_at: Instant::now(),
             down,
             held_since: Instant::now(),
@@ -2828,6 +2947,7 @@ pub(super) mod tests {
                 pos: 42,
             },
             failures: 0,
+            lock_waits: 0,
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
@@ -2894,6 +3014,7 @@ pub(super) mod tests {
                     pos: 42,
                 },
                 failures: 2,
+                lock_waits: 0,
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
@@ -2915,6 +3036,7 @@ pub(super) mod tests {
                     pos: 40,
                 },
                 failures: 3,
+                lock_waits: 0,
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
@@ -2937,6 +3059,7 @@ pub(super) mod tests {
                     pos: 41,
                 },
                 failures: 9,
+                lock_waits: 0,
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
@@ -3016,6 +3139,7 @@ pub(super) mod tests {
             all: false,
             since: since.clone(),
             failures: 2,
+            lock_waits: 0,
             retry_at: now,
             down: false,
             held_since: now,
@@ -3133,6 +3257,7 @@ pub(super) mod tests {
                 pos: 42,
             },
             failures: 2,
+            lock_waits: 0,
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
@@ -3194,6 +3319,7 @@ pub(super) mod tests {
                 pos: 42,
             },
             failures: 2,
+            lock_waits: 0,
             retry_at,
             down: false,
             held_since: past,

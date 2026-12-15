@@ -32,6 +32,7 @@ mod routes;
 mod vocab;
 
 pub(crate) use self::build::expand_star_over_using;
+pub(crate) use self::build::plan_block_for;
 pub use self::build::{plan, plan_block};
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};

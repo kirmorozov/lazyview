@@ -183,6 +183,7 @@ LAZYVIEW_TARGET_REPORTING_DSN=mysql://lazyview:change-me@reporting-db:3306/repor
 | `LAZYVIEW_SWAP_LOCK_WAIT_S` | `5` | how long one try of the online rebuild's shadow-table swap waits for the view table's metadata lock (MySQL `lock_wait_timeout` / PostgreSQL `lock_timeout`, set on the swap's own statements only), a bounded number of tries. A swap that cannot get the lock is reported at WARN and left to the next full rebuild: the process does not fail, the view is not marked broken, and the live table stays serving its readers. It is never retried on the binlog loop. Every other statement keeps the general session table-lock wait of 60 s (`SET SESSION lock_wait_timeout`) |
 | `LAZYVIEW_VISIBILITY_DELAY_MS` | `20` | fallback wait before reading the sources when no exact visibility check is available: Oracle MySQL with GTIDs off and `binlog_order_commits=OFF`, or when lazyview cannot write `_lazyview_fence` (both logged as a warning). Unused otherwise |
 | `LAZYVIEW_HEARTBEAT_MS` | `5000` | replication heartbeat period (minimum `100`); 3 × this (at least 15 s) with nothing received from the source marks the binlog connection dead (see [metrics](operations.md#metrics)) |
+| `LAZYVIEW_NET_WRITE_TIMEOUT_MS` | unset | how long the source waits on a **blocked write to the binlog dump connection** before it ends the dump thread. The source takes that timeout from the *session* of the connection the dump was requested on, so lazyview sets it there: one `SET SESSION net_write_timeout = <seconds>` on the replication connection, immediately before it asks for the dump ([`BinlogReader::connect_session`](../src/binlog/stream.rs)). What the setting has to outlast is one flush writing its batch to the targets while the binlog read-ahead queue is full — past that queue's bounds nothing is read from the stream until the flush is through, and the source's dump thread sits blocked in its write all that time (see [metrics](operations.md#metrics)). A target that keeps answering its connection is waited for however slow its write is (`LAZYVIEW_TARGET_TIMEOUT_MS` bounds an unresponsive target, not a slow one), and how much a flush owes its slowest target is what `LAZYVIEW_BATCH_MAX_KEYS` and `LAZYVIEW_WRITE_BATCH_ROWS` / `LAZYVIEW_WRITE_BATCH_BYTES` make big. The global of both families is 60 s, so a run whose targets are slower than that ends its own dump thread and pays a reconnect and a re-read for a pause that is its own normal behaviour: set this above the longest pause the run really takes and the connection is kept. Unset or `0` sends no statement at all and the source's global governs, exactly as before. A set value is at least `1000`, and the source's own unit is the second, so what it is told is this many milliseconds rounded **up** — never down, since the timeout that can cost anything is the one that ends a dump too early. It is a setting of this one connection: no other session on the source is touched |
 | `LAZYVIEW_POSITION_PERSIST_MS` | `5000` | how often the binlog position is saved when nothing else is written |
 | `LAZYVIEW_LOCK_HEARTBEAT_MS` | `5000` | period (minimum `1000`) of the leadership lock's own session: a `DO 1` and an ownership check on a connection of its own, from a task of its own — never on the binlog loop and never per binlog event. Also how fast a lost lock is noticed: two periods without an answered beat close every write gate. Nothing to do with `LAZYVIEW_HEARTBEAT_MS` above but the name (that one is the binlog heartbeat) |
 | `LAZYVIEW_LOCK_LEASE_MS` | `20000` | the `wait_timeout` (minimum `2000`) the leadership lock's own session sets for itself: the server ends a session it has heard nothing from this long, and a MySQL named lock dies with its session. How long a lost node keeps the lock, so the main term of how long a replacement waits for it (see [duplicate instances](operations.md#duplicate-instances-and-hot-standby)). Must be at least `4 × LAZYVIEW_LOCK_HEARTBEAT_MS` — two periods to notice the beats have stopped and one more to confirm the lock on the way back have to end before the lease does, and startup refuses a combination that does not |
@@ -193,15 +194,20 @@ Refreshes read the dirty units of a view in chunks from the source and write eac
 target, several chunks and targets at once, on persistent connection pools: one read pool on the
 source and one write pool per target (the source included). Each unit is in exactly one chunk
 of a refresh, and a refresh finishes every write before the next one of the view starts, so no
-older write lands after a newer one. Each chunk is written to a target as one transaction: the
-rows that vanished are deleted by key and the changed and new rows upserted, or, for a view
-without a row key, the changed units are deleted and inserted again (see
+older write lands after a newer one. Each chunk is written to a target as autocommit statements in
+one key order shared by every writer, so concurrent chunks queue instead of deadlocking (a
+transaction held every row lock of the chunk to its `COMMIT`, #331): the rows that vanished are
+deleted by key and the changed and new rows upserted, or, for a view without a row key, the new
+copies of each row value go in first and the surplus old copies are deleted one per copy by their
+exact values (see
 [internals](internals.md)), in statements of `LAZYVIEW_WRITE_BATCH_ROWS` rows and
 `LAZYVIEW_WRITE_BATCH_BYTES` bytes. Tables without an index on the unit get one write at a time
 per target. Errors of an overloaded or unreachable server (too many connections, lock wait
 timeout, deadlock, lost connection, `LAZYVIEW_TARGET_TIMEOUT_MS`) are retried up to 3 times with
-backoff and never lead to a rebuild. A write that times out after its transaction began is
-killed (`KILL CONNECTION`) and the target takes no further writes until the server no longer
+backoff and never lead to a rebuild; that code list is the MySQL family's, so on a PostgreSQL
+target the statement retry sees only a lost backend or a timeout today (#772). A write that
+times out after its first statement began is killed (`KILL CONNECTION`, `pg_terminate_backend`
+on a PostgreSQL target) and the target takes no further writes until the server no longer
 lists it. See [design: refresh supervisor](design-supervisor.md).
 
 | variable | default | meaning |
