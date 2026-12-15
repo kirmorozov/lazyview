@@ -428,20 +428,27 @@ services:
   #      naming that slot) with ALTER SYSTEM, BEFORE the basebackup;
   #   4. pg_basebackup -R into the standby's empty data volume (single -d conninfo — `pg_basebackup -d
   #      <dbname>` together with -h/-p/-U mis-parses; a single full conninfo is the documented form),
-  #      then chowns it to uid 999 so the standby's own entrypoint can start on it.
-  # WHY ALTER SYSTEM AND NOT THE STANDBY'S COMMAND LINE (measured, and the reason this is easy to get
-  # wrong): a promotion does not rewrite the standby's config, so the promoted node still names the
-  # physical slot of a standby that no longer exists, and PG17 then makes logical decoding of the
-  # failover slot WAIT FOR THAT STANDBY'S CONFIRMATION — `pg_logical_slot_peek_binary_changes` hangs in
-  # wait event `Client/WaitForStandbyConfirmation` and the log repeats "Logical replication is waiting
-  # on the standby associated with replication slot ...". The operator's fix is to clear the entry, and
-  # that fix only works if the value came from a FILE: a command-line `-c` beats postgresql.auto.conf
+  #      then appends the STANDBY half of the slot-sync pair to the copy's postgresql.auto.conf (see
+  #      below: -R wrote that file itself, so this is the only place it can still be added), and chowns
+  #      the whole copy to uid 999 so the standby's own entrypoint can start on it.
+  # WHY A FILE AND NOT THE COMMAND LINE (measured, and the reason this is easy to get wrong): a
+  # promotion does not rewrite the standby's config, so the promoted node still names the physical
+  # slot of a standby that no longer exists, and PG17 then makes logical decoding of the failover slot
+  # WAIT FOR THAT STANDBY'S CONFIRMATION — `pg_logical_slot_peek_binary_changes` hangs in wait event
+  # `Client/WaitForStandbyConfirmation` and the log repeats "Logical replication is waiting on the
+  # standby associated with replication slot ...". The operator's fix is to clear the entry, and that
+  # fix only works if the value came from a FILE: a command-line `-c` beats postgresql.auto.conf
   # (pg_settings.source stays `command line` after ALTER SYSTEM + pg_reload_conf, measured on the
   # promoted node), so a `-c` value needs a RESTART and a promoted node would be unreadable until then.
-  # Writing them on the primary before -R puts them in postgresql.auto.conf, which the basebackup copies
-  # to the standby, so the promoted node can clear them with ALTER SYSTEM + pg_reload_conf (the GUC is
-  # context sighup — no restart). The standby's own command line keeps only what is inert once out of
-  # recovery (primary_conninfo, primary_slot_name, hot_standby_feedback, the headroom).
+  # So the standby's half is written INTO its postgresql.auto.conf, after the basebackup — and it has
+  # to be after, because `pg_basebackup -R` opens the target's postgresql.auto.conf with O_TRUNC and
+  # writes only primary_conninfo/primary_slot_name, which is what discarded the first attempt at this.
+  # The GUC is context sighup, so the promoted node clears it with ALTER SYSTEM + pg_reload_conf, no
+  # restart. The primary keeps its own half (`ALTER SYSTEM ... synchronized_standby_slots`, before the
+  # basebackup — the docs' primary half): that is what makes the primary retain the WAL the standby's
+  # synchronized copy still needs, which is the gap the promotion leg reads after the promote. The
+  # standby's command line keeps only what is inert once out of recovery (primary_conninfo,
+  # primary_slot_name, hot_standby_feedback, the headroom).
   # ${PGHA_PRIMARY_HOST}/${PGHA_PRIMARY_PORT} default to the compose service name + 5432 (CI, compose
   # network); a bridge-network run overrides them with the primary's bridge IP, because Docker's default
   # bridge has no service-name DNS. NOTE: every shell `$` in this command is written `$$` so compose's
@@ -466,6 +473,8 @@ services:
         psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg17'" >/dev/null;
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=/var/lib/postgresql/data/postgresql.auto.conf;
+        printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg17\n' >> "$$A";
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true
@@ -565,6 +574,8 @@ services:
         psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg18'" >/dev/null;
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=/var/lib/postgresql/data/postgresql.auto.conf;
+        printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg18\n' >> "$$A";
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true
@@ -657,6 +668,8 @@ services:
         psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg19'" >/dev/null;
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=/var/lib/postgresql/data/postgresql.auto.conf;
+        printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg19\n' >> "$$A";
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true

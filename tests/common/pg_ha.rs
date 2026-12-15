@@ -18,24 +18,49 @@
 //! `wait_until`), never a `pg_stat_*` count and never a fixed sleep: promotion is confirmed by
 //! `pg_is_in_recovery()` going false, hand-off by the standby's own `pg_replication_slots` row
 //! reporting the failover slot at the position the test advanced it to, and delivery of the gap by
-//! the walreceiver's `received_lsn` passing a position the test just read from the primary.
+//! the walreceiver's `flushed_lsn` passing a position the test just read from the primary (PG17
+//! renamed that column, and FLUSHED is the honest bar anyway: only flushed WAL survives a promote).
 //!
-//! Two facts about PG17 measured on this pair shaped this file, and each has a method for it:
-//! the failover slot must be *synchronized* before the standby's catalog horizon moves past it
-//! ([`wait_failover_slot_synced`](Self::wait_failover_slot_synced)), and a promoted node keeps
-//! naming the vanished standby in `synchronized_standby_slots`, which makes logical decoding wait
-//! for a confirmation that can never arrive until the entry is cleared
+//! Two facts about PG17 measured on this pair shaped this file, and each has a method for it: a
+//! freshly created idle failover slot is NOT synchronizable until it has been advanced past new xids
+//! on the primary ([`advance_until_synchronized`](Self::advance_until_synchronized)), and a promoted
+//! node keeps naming the vanished standby in `synchronized_standby_slots`, which makes logical
+//! decoding wait for a confirmation that can never arrive until the entry is cleared
 //! ([`clear_synchronized_standby_slots`](Self::clear_synchronized_standby_slots)).
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use tokio_postgres::Client;
 
 use super::{pg, wait_until};
 
-/// The bounded budget for a server-side wait: generous on a loaded host, finite always.
-const WAIT: Duration = Duration::from_secs(120);
+/// The bounded budget for a server-side wait: generous on a loaded host, finite always. It has to
+/// span several slotsync-worker cycles, which were measured at ~30 s apart on an idle pair, so a
+/// budget shorter than a minute can lose a hand-off that is merely waiting for the next cycle.
+const WAIT: Duration = Duration::from_secs(180);
+
+/// How long a best-effort `pg_sync_replication_slots()` nudge is allowed to run before the SERVER
+/// cancels it. The function retries until every failover slot is sync-ready, so with nothing to sync
+/// it returns at once and with something to sync it either finishes or is cut off here; either way a
+/// nudge never turns a bounded wait into an unbounded one.
+const NUDGE: &str = "2s";
+
+/// The SERVER-side budget for a read that could otherwise wait on the other side of the pair (the
+/// primary holds a consumer until the standby named in `synchronized_standby_slots` confirms, so a
+/// stalled standby would otherwise stall the test). Generous on a loaded host, finite always.
+const STATEMENT_BUDGET: &str = "90s";
+
+/// How many write-and-consume rounds [`HaPair::advance_until_synchronized`] may spend making a fresh
+/// failover slot synchronizable before it gives up. Measured on this pair the copy becomes usable
+/// within a handful of rounds; the bound exists so a pair that cannot synchronize fails the leg with
+/// the standby's own reason instead of hanging it.
+const ADVANCE_ROUNDS: u32 = 40;
+
+/// How many one-row transactions an advance round writes. The horizon the standby compares is per
+/// TRANSACTION, not per row, so a round has to be a burst of small transactions: one 10-row insert per
+/// round needed 24 rounds on this pair (measured), while a burst converges in a couple.
+const ADVANCE_BURST: i64 = 300;
 
 /// The two sides of one HA pair, each a connectable DSN.
 #[derive(Debug, Clone)]
@@ -118,40 +143,133 @@ impl HaPair {
         Ok(lsn)
     }
 
-    /// Wait until the failover logical slot `slot` (created on the primary) has appeared on the
-    /// standby as a SYNCED copy, at ANY position. Call this RIGHT AFTER creating the slot and
-    /// BEFORE any catalog churn: once the standby's `catalog_xmin` advances past the slot's, the
-    /// sync worker refuses to synchronize it forever ("Synchronization could lead to data loss"), so
-    /// the copy has to be established while the standby is still idle. The gate is the STANDBY's own
-    /// row — the primary's `synced` column is documented (docs 17 §52.19, and `tests/pgsrc_ha.rs`)
-    /// to render `false` even for a perfect configuration, and gating on it hangs the leg.
-    pub async fn wait_failover_slot_synced(&self, slot: &str) -> Result<()> {
-        let standby = self.standby().await?;
-        wait_until(
-            &format!("failover slot '{slot}' to synchronize to the standby"),
-            WAIT,
-            || {
-                let (standby, slot) = (standby.clone(), slot);
-                async move {
-                    let synced: Option<bool> = standby
-                        .query_opt(
-                            "SELECT synced FROM pg_replication_slots WHERE slot_name = $1",
-                            &[&slot],
-                        )
-                        .await?
-                        .map(|r| r.get(0));
-                    Ok(synced == Some(true))
-                }
-            },
-        )
-        .await
+    /// Ask the standby to run a slot-sync cycle NOW instead of on the slotsync worker's next visit.
+    /// `pg_sync_replication_slots()` is the documented manual trigger; it retries until the slots that
+    /// existed on the primary when it was called are sync-ready, so it is bounded here by the server's
+    /// own `statement_timeout` and its outcome is deliberately ignored — the caller still waits on the
+    /// standby's own `pg_replication_slots` row. Without this nudge a hand-off can sit idle until the
+    /// worker's next cycle, measured at ~30 s apart.
+    async fn nudge_slot_sync(&self) {
+        if let Ok(c) = self.standby().await {
+            let _ = c
+                .batch_execute(&format!(
+                    "SET statement_timeout = '{NUDGE}'; SELECT pg_sync_replication_slots()"
+                ))
+                .await;
+        }
     }
 
-    /// Wait until the standby's synced copy of failover slot `slot` reports `confirmed_flush_lsn` at
-    /// or past `x` (the position the caller advanced the primary's slot to). This is the hand-off
-    /// proof before promotion: without it, resuming would test a slot that never carried the position.
+    /// Makes the failover slot `slot` (created on the primary, whose changes are published through
+    /// `publication`) synchronizable and waits until the STANDBY'S OWN ROW says its copy is usable,
+    /// returning how many write-and-consume rounds that took. `scratch` is a table the caller created
+    /// for this purpose (it takes the rows that push the slot forward).
+    ///
+    /// This is the step the intuitive recipe gets wrong. Waiting for the copy right after creating the
+    /// slot hangs forever, because a fresh idle failover slot is REFUSED on every worker cycle —
+    /// measured on this pair, repeated every ~30 s:
+    /// `LOG: could not synchronize replication slot "..."` / `DETAIL: Synchronization could lead to
+    /// data loss, because the remote slot needs WAL at LSN 0/3000060 and catalog xmin 740, but the
+    /// standby has LSN 0/3000060 and catalog xmin 743.` The reason: the physical slot the standby
+    /// streams through pins a low `catalog_xmin` on the primary, `pg_create_logical_replication_slot`
+    /// INHERITS that value, and the copy the standby is about to make is stamped with the standby's own
+    /// newest xid — so the remote horizon PRECEDES the local one and copying it would move the local
+    /// slot backward. One consume is not enough either (measured: 403 records decoded and the slot was
+    /// still at catalog_xmin 740), because the horizon only lifts when the slot DECODES PAST NEW XIDS.
+    /// Hence: write a few rows, consume everything, ask for a sync cycle, repeat.
+    ///
+    /// The gate is the STANDBY's own row and it must exclude `temporary`: while the copy cannot build a
+    /// consistent snapshot the worker keeps it as a temporary slot that reports `synced` and then drops
+    /// it, so `synced` alone would pass on a copy that is about to vanish. (The primary's `synced` is
+    /// no gate either — docs 17 §52.19 and `tests/pgsrc_ha.rs`: it renders `false` even beside a perfect
+    /// copy.)
+    pub async fn advance_until_synchronized(
+        &self,
+        slot: &str,
+        publication: &str,
+        scratch: &str,
+    ) -> Result<u32> {
+        let primary = self.primary().await?;
+        // The advance drain can wait on the standby (that is what `synchronized_standby_slots` means on
+        // the primary: it holds a consumer until the named standby's slot confirms), so it gets a
+        // SERVER-side budget rather than the test's patience: a stalled standby arrives as an error.
+        primary
+            .batch_execute(&format!("SET statement_timeout = '{STATEMENT_BUDGET}'"))
+            .await
+            .context("bound the advance session's reads")?;
+        let standby = self.standby().await?;
+        for round in 1..=ADVANCE_ROUNDS {
+            // New committed transactions and the drain are ONE step: writing without consuming leaves
+            // the rows unconsumed (and steals them from the gap the test later reads), and consuming
+            // without writing decodes nothing new, so the horizon never moves. Each statement is its
+            // own transaction because the horizon tracks XIDS — a single multi-row INSERT is one xid.
+            for i in 0..ADVANCE_BURST {
+                let id = i64::from(round) * 1_000_000 + i;
+                primary
+                    .execute(
+                        &format!("INSERT INTO {scratch}(id, v) VALUES ($1, 'x')"),
+                        &[&id],
+                    )
+                    .await
+                    .with_context(|| format!("write advance round {round} into {scratch}"))?;
+            }
+            primary
+                .query(
+                    "SELECT count(*) FROM pg_logical_slot_get_binary_changes( \
+                       $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
+                    &[&slot, &publication],
+                )
+                .await
+                .with_context(|| format!("advance the failover slot in round {round}"))?;
+            self.nudge_slot_sync().await;
+            let ready: Option<bool> = standby
+                .query_opt(
+                    "SELECT coalesce(synced AND NOT temporary, false) \
+                     FROM pg_replication_slots WHERE slot_name = $1",
+                    &[&slot],
+                )
+                .await
+                .context("read the standby's own verdict on its copy of the failover slot")?
+                .map(|r| r.get(0));
+            if ready == Some(true) {
+                return Ok(round);
+            }
+        }
+        bail!(
+            "the standby never took a usable copy of the failover slot '{slot}' in {ADVANCE_ROUNDS} \
+             advance rounds; the standby's row says {}",
+            self.standby_copy_state(slot).await
+        );
+    }
+
+    /// The standby's own account of its copy of `slot` — for a failure message that names the reason
+    /// the server gave instead of just "it did not happen". Never a verdict, always a description.
+    async fn standby_copy_state(&self, slot: &str) -> String {
+        match self.standby().await {
+            Ok(c) => c
+                .query_opt(
+                    "SELECT coalesce(synced::text, '-') || '/' || coalesce(temporary::text, '-') \
+                           || '/' || coalesce(confirmed_flush_lsn::text, '-') || '||' \
+                           || coalesce(invalidation_reason::text, '-') \
+                     FROM pg_replication_slots WHERE slot_name = $1",
+                    &[&slot],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get::<_, String>(0))
+                .unwrap_or_else(|| "<no row on the standby>".to_string()),
+            Err(e) => format!("<the standby is not readable: {e}>"),
+        }
+    }
+
+    /// Wait until the standby's usable copy of failover slot `slot` reports `confirmed_flush_lsn` at
+    /// or past `x` (the position the caller advanced the primary's slot to). This is the hand-off proof
+    /// before promotion: without it, resuming would test a slot that never carried the position. The
+    /// copy must still be `NOT temporary` at that position — a temporary copy is one the worker is
+    /// about to drop, so its position proves nothing (see [`advance_until_synchronized`](Self::advance_until_synchronized)).
     pub async fn wait_failover_slot_at(&self, slot: &str, x: &str) -> Result<()> {
         let standby = self.standby().await?;
+        self.nudge_slot_sync().await;
         wait_until(
             &format!("the standby's copy of '{slot}' to reach confirmed_flush_lsn >= {x}"),
             WAIT,
@@ -160,7 +278,8 @@ impl HaPair {
                 async move {
                     let at_or_past: Option<bool> = standby
                         .query_opt(
-                            "SELECT synced AND confirmed_flush_lsn >= $1::pg_lsn \
+                            "SELECT coalesce(synced AND NOT temporary \
+                                        AND confirmed_flush_lsn >= $1::pg_lsn, false) \
                              FROM pg_replication_slots WHERE slot_name = $2",
                             &[&x, &slot],
                         )
@@ -173,20 +292,23 @@ impl HaPair {
         .await
     }
 
-    /// Wait until the standby's walreceiver has RECEIVED WAL up to `lsn`. Before a promotion this is
+    /// Wait until the standby's walreceiver has FLUSHED WAL up to `lsn`. Before a promotion this is
     /// what makes "the gap is readable on the new primary" a claim about delivered WAL rather than
-    /// about hope: the rows the test wrote on the primary have to be on the node being promoted.
-    pub async fn wait_standby_received(&self, lsn: &str) -> Result<()> {
+    /// about hope: the rows the test wrote on the primary have to be on the node being promoted, and
+    /// only flushed WAL is there to survive the promotion. (PG17 renamed this column from
+    /// `received_lsn` — asking for the old name is an ERROR, not a NULL, so a wrong column here fails
+    /// the wait loudly instead of quietly.)
+    pub async fn wait_standby_flushed(&self, lsn: &str) -> Result<()> {
         let standby = self.standby().await?;
         wait_until(
-            &format!("the standby to receive WAL up to {lsn}"),
+            &format!("the standby to flush WAL up to {lsn}"),
             WAIT,
             || {
                 let (standby, lsn) = (standby.clone(), lsn);
                 async move {
                     let got: Option<bool> = standby
                         .query_opt(
-                            "SELECT coalesce(received_lsn >= $1::pg_lsn, false) \
+                            "SELECT coalesce(flushed_lsn >= $1::pg_lsn, false) \
                              FROM pg_stat_wal_receiver",
                             &[&lsn],
                         )
@@ -215,16 +337,11 @@ impl HaPair {
         if !promoted {
             bail!("pg_promote returned false (the standby did not promote)");
         }
-        wait_until(
-            "the promoted standby to leave recovery",
-            WAIT,
-            || async {
-                let c = self.standby().await?;
-                let in_recovery: bool =
-                    c.query_one("SELECT pg_is_in_recovery()", &[]).await?.get(0);
-                Ok(!in_recovery)
-            },
-        )
+        wait_until("the promoted standby to leave recovery", WAIT, || async {
+            let c = self.standby().await?;
+            let in_recovery: bool = c.query_one("SELECT pg_is_in_recovery()", &[]).await?.get(0);
+            Ok(!in_recovery)
+        })
         .await
     }
 
@@ -252,12 +369,9 @@ impl HaPair {
             .await
             .context("read where synchronized_standby_slots came from")?
             .get(0);
-        c.execute(
-            "ALTER SYSTEM SET synchronized_standby_slots = ''",
-            &[],
-        )
-        .await
-        .context("clear the promoted node's synchronized_standby_slots")?;
+        c.execute("ALTER SYSTEM SET synchronized_standby_slots = ''", &[])
+            .await
+            .context("clear the promoted node's synchronized_standby_slots")?;
         c.query_one("SELECT pg_reload_conf()", &[])
             .await
             .context("reload the promoted node's configuration")?;
