@@ -104,7 +104,10 @@ async fn fifty_writes_run_on_the_backends_the_pool_holds() {
 
         // The writes are in the table: the leg measured real writes, not checkouts that skipped
         // their statements.
-        let rows = db.rows("SELECT count(*)::text FROM t").await.unwrap();
+        let rows = db
+            .rows(&format!("SELECT count(*)::text FROM {s}.t"))
+            .await
+            .unwrap();
         assert_eq!(
             rows[0][0].as_deref(),
             Some("50"),
@@ -184,7 +187,10 @@ async fn two_writes_never_stand_on_the_same_backend() {
         )
         .await
         .unwrap();
-        let rows = db.rows("SELECT id::text FROM t ORDER BY id").await.unwrap();
+        let rows = db
+            .rows(&format!("SELECT id::text FROM {s}.t ORDER BY id"))
+            .await
+            .unwrap();
         let ids: Vec<String> = rows.iter().map(|r| r[0].clone().unwrap()).collect();
         hand_back(&pool, a);
         hand_back(&pool, b);

@@ -583,26 +583,49 @@ struct Parked {
 /// issue #786 keeps with a *never shared* backend instead of a new one.
 ///
 /// It goes back through [`PgPool::recycle`] and nowhere else. Any other end — the future dropped
-/// mid-statement, a `?` that returned early, a timeout — leaves the wrapper to `Drop`, which
-/// closes the backend: a connection whose fate the pool cannot vouch for is not handed to anyone.
+/// mid-statement, a `?` that returned early, a cancelled run — leaves the wrapper to `Drop`, which
+/// closes the backend and corrects the pool's count: a connection whose fate the pool cannot vouch
+/// for is not handed to anyone, and is not left counted as open either.
 pub(crate) struct Pooled {
-    conn: PgConn,
-    slot: OwnedSemaphorePermit,
+    /// `Some` until the write is over: [`PgPool::recycle`] takes both halves out, and the `Drop`
+    /// below finds them gone. (Options rather than plain fields so `Drop` can tell the two ends
+    /// apart — a type with a `Drop` impl cannot be destructured.)
+    conn: Option<PgConn>,
+    slot: Option<OwnedSemaphorePermit>,
     /// The pool's generation when this was checked out: a pool disconnected in between
     /// ([`PgPool::disconnect`]) does not take it back.
     generation: u64,
+    /// Only to publish the gauges on the end nobody hands back: `recycle` publishes itself.
+    pool: Arc<PgPool>,
 }
 
 impl std::ops::Deref for Pooled {
     type Target = PgConn;
     fn deref(&self) -> &PgConn {
-        &self.conn
+        self.conn
+            .as_ref()
+            .expect("a checked-out backend is live until its write has ended")
     }
 }
 
 impl std::ops::DerefMut for Pooled {
     fn deref_mut(&mut self) -> &mut PgConn {
-        &mut self.conn
+        self.conn
+            .as_mut()
+            .expect("a checked-out backend is live until its write has ended")
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        // The end that never reached `recycle`: the operation was dropped before it finished (its
+        // future cancelled, a `?` on the way to `fenced`). Whatever the backend was mid-way
+        // through, nobody knows whether it committed, so it closes here — its own `Drop` ends the
+        // driver task — and its slot goes with it. Then the pool's numbers follow, so an operation
+        // that never reported cannot leave the pool claiming a backend the server no longer has.
+        self.conn.take();
+        self.slot.take();
+        self.pool.publish();
     }
 }
 
@@ -716,9 +739,10 @@ impl PgPool {
             Metrics::add(&self.metrics.supervisor_pg_reuses, 1);
             self.publish();
             return Ok(Pooled {
-                conn,
-                slot,
+                conn: Some(conn),
+                slot: Some(slot),
                 generation,
+                pool: self.clone(),
             });
         }
         // Nothing idle. The slot is what bounds the backends, and the claim is before the dial:
@@ -740,9 +764,10 @@ impl PgPool {
         .await?;
         self.publish();
         Ok(Pooled {
-            conn,
-            slot,
+            conn: Some(conn),
+            slot: Some(slot),
             generation,
+            pool: self.clone(),
         })
     }
 
@@ -759,12 +784,18 @@ impl PgPool {
     ///   is what it says,
     /// * a socket that died while the write ran: `is_closed()`,
     /// * checked out before a [`PgPool::disconnect`]: its generation is the pool's old one.
-    pub(crate) fn recycle(self: &Arc<Self>, c: Pooled, clean: bool) {
-        let Pooled {
-            conn,
-            slot,
-            generation,
-        } = c;
+    pub(crate) fn recycle(self: &Arc<Self>, mut c: Pooled, clean: bool) {
+        // The two halves come OUT of the wrapper here: the `Drop` of `Pooled` then finds them gone
+        // and does nothing but republish, which is what tells "handed back by an operation that
+        // finished" from "abandoned on the way to it".
+        let (conn, slot, generation) = (
+            c.conn.take().expect("a live backend until its write has ended"),
+            c.slot
+                .take()
+                .expect("the slot of a checked-out backend is there until its write has ended"),
+            c.generation,
+        );
+        let pid = conn.pid;
         // Decided here, in one place: anything the pool cannot vouch for is closed, and the
         // question is never asked of an error MESSAGE (`is_closed`, `session_open`, and the
         // caller's verdict — which for a connection-level failure came from
@@ -780,23 +811,25 @@ impl PgPool {
         } else {
             None
         };
-        let Some(why) = why else {
-            metrics::lock(&self.idle).push_back(Parked {
-                conn,
-                slot,
-                at: tokio::time::Instant::now(),
-            });
+        if let Some(why) = why {
+            tracing::debug!(
+                pid,
+                "closed a PostgreSQL target backend instead of reusing it: {why}"
+            );
+            drop(conn); // the driver task ends, the backend closes; `slot` goes with it
+            drop(slot);
             self.publish();
-            self.ensure_reaper();
             return;
-        };
-        tracing::debug!(
-            pid = conn.pid,
-            "closed a PostgreSQL target backend instead of reusing it: {why}"
-        );
-        drop(conn); // the driver task ends, the backend closes; `slot` goes with it
-        drop(slot);
+        }
+        // The hot end (the back): the backend most likely still alive, and the one the TTL reaper
+        // will therefore reach last.
+        metrics::lock(&self.idle).push_back(Parked {
+            conn,
+            slot,
+            at: tokio::time::Instant::now(),
+        });
         self.publish();
+        self.ensure_reaper();
     }
 
     /// Closes every backend the pool holds, and makes any backend still checked out close when it

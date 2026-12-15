@@ -74,7 +74,7 @@ async fn a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write() 
 
         // The server closes it, and we wait for the server to say it is gone (a poll on the event
         // with a deadline: nothing here sleeps to pass time).
-        db.rows(&format!("SELECT pg_terminate_backend({parked_pid})"))
+        db.rows(&format!("SELECT pg_terminate_backend({parked_pid})::text"))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -150,7 +150,10 @@ async fn a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write() 
                 pool.recycle(c, true);
             }
         }
-        let rows = db.rows("SELECT id::text FROM t ORDER BY id").await.unwrap();
+        let rows = db
+            .rows(&format!("SELECT id::text FROM {s}.t ORDER BY id"))
+            .await
+            .unwrap();
         let ids: Vec<String> = rows.iter().map(|r| r[0].clone().unwrap()).collect();
         db.cleanup().await;
         assert_eq!(ids, ["1", "2"], "{}: no write was lost", server.flavor);
@@ -339,7 +342,7 @@ async fn a_backend_that_is_not_known_good_is_never_handed_out_again() {
         // leg, arriving DURING the write rather than while parked.
         let dying = pool.conn().await.unwrap();
         let dying_pid = dying.pid;
-        db.rows(&format!("SELECT pg_terminate_backend({dying_pid})"))
+        db.rows(&format!("SELECT pg_terminate_backend({dying_pid})::text"))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
