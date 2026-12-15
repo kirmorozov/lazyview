@@ -33,15 +33,26 @@
 #   - `pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor`: the negative case. The same gate
 #     that stops the three above must not stop an ordinary kill and restart on the same slot, or the fix
 #     would be the worse bug; the proof it resumed is the next transaction arriving whole.
+#   - `pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing`: the case the ack's ordering
+#     exists for, on its far side. The save is durable, the process dies before the ack, so the slot's
+#     confirmed_flush_lsn never moved and the WAL since is all still there. PostgreSQL restores a logical
+#     stream at the GREATER of the position in START_REPLICATION and the slot's own point, so asking for
+#     nothing re-reads (and the core re-applies) everything the views already have, while asking for the
+#     saved cursor starts the stream where the views stop. The leg asserts the second: after the crash the
+#     FIRST transaction the re-opened stream carries is the one committed during the outage, not the
+#     transaction the views already have — with the catalog read on the way, because an un-acked slot is
+#     exactly where that replay would have been invisible.
 #   - `pgsrc_stream_an_unanswerable_batch_restarts_the_stream`: past fence::MAX_UNACKED no single
 #     snapshot question answers for every transaction the stream delivered, so the honest verdict is
-#     Unknown and the honest action is to re-open the stream at the saved cursor rather than ack. The
-#     batch is filled with that many transactions of the SERVER's own (one CALL of a procedure that
-#     COMMITs per row — a client-side batch would be one transaction and one xid and would test
-#     nothing), and the leg proves the refusal cost nothing: the save seam was never called, the slot's
-#     position did not move, and the re-open at the saved cursor really does deliver again.
+#     Unknown and the honest action is to re-open the stream rather than ack. The batch is filled with
+#     that many transactions of the SERVER's own (one CALL of a procedure that COMMITs per row — a
+#     client-side batch would be one transaction and one xid and would test nothing), and the leg proves
+#     the refusal cost nothing: the save seam was never called, the slot's position did not move, and
+#     re-opened at the position that was really saved (the slot's own point, since the refused flush
+#     saved nothing) the stream delivers ALL of the batch again, each transaction once, position for
+#     position the stream the flush had in hand.
 #
-# All five hold Metrics::full_rebuilds where they found it, with the control that makes the zero mean
+# All six hold Metrics::full_rebuilds where they found it, with the control that makes the zero mean
 # something (no engine runs in this binary, so without the control "0" would only say an untouched
 # atomic was never touched). REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip is never green;
 # every leg names its slot, table and publication from a per-run random instance id and drops its own
@@ -55,13 +66,14 @@
 PGSRC_LEG=stream-admission
 PGSRC_MAJORS=(pg17 pg18 pg19)
 PGSRC_STRICT=pgsrc_
-PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_stream -- --color never --exact pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc_stream_an_unanswerable_batch_restarts_the_stream "
+PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_stream -- --color never --exact pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc_stream_an_unanswerable_batch_restarts_the_stream "
 PGSRC_UNITS="pgsrc"
 PGSRC_LEGS=(
   "pgsrc_stream pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc"
   "pgsrc_stream pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc"
   "pgsrc_stream pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc"
   "pgsrc_stream pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc"
+  "pgsrc_stream pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc"
   "pgsrc_stream pgsrc_stream_an_unanswerable_batch_restarts_the_stream pgsrc"
 )
 PGSRC_PATHS=(tests/pgsrc_stream.rs)

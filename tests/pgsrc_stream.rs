@@ -677,6 +677,80 @@ async fn pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor() {
     no_rebuild.assert_still_zero(TEST);
 }
 
+/// The crash between the durable save and the ack: the re-opened stream delivers the transaction
+/// AFTER the saved cursor, not the saved one again.
+///
+/// The save-then-ack ordering (`flush_and_ack`, and the engine's own `persist_state` step it quotes)
+/// has a failure mode on its far side that only a server can falsify. The save reached the meta store;
+/// the process died before the ack, so the slot's `confirmed_flush_lsn` never moved and the WAL of
+/// every transaction since is still there. Two answers are then possible, and they are not
+/// equivalent:
+///
+/// - ask the server for nothing (a `START_REPLICATION` with no position of ours) and the stream is
+///   restored at the slot's own point, so the run re-reads — and the core re-applies — every
+///   transaction the views already have;
+/// - ask for the saved cursor, and PostgreSQL starts the stream there: it restores at the GREATER of
+///   the position it is given and the slot's own point, so the first transaction the stream carries is
+///   the first one the views do not have.
+///
+/// The second is what `ResumeFrom::Saved` asks for, and this leg is the assert that says so — with the
+/// catalog checked on the way, because a slot that was never acked is exactly the case where the
+/// replay would have been invisible in it.
+#[tokio::test]
+async fn pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing() {
+    const TEST: &str = "pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing";
+    let Some(src) = Src::new(TEST, "crash").await else {
+        return;
+    };
+    let no_rebuild = NoRebuild::start();
+    let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
+        .await
+        .expect("the first stream of a slot of this instance's name");
+    src.insert(1, "saved, never acked").await;
+    let (saved, _, rows) = read_commit(&mut reader).await;
+    assert_eq!(rows, 1, "the leg's first transaction is one row");
+
+    // THE CRASH: the position is durable here (this is what the meta store would hold), the ack never
+    // happened, and the session ends — `acknowledge` is the only call that moves the server's copy and
+    // this leg's whole point is that it was never made.
+    let at_the_crash = src.confirmed().await;
+    reader
+        .close()
+        .await
+        .expect("the process ends with the save behind it and the ack unwritten");
+
+    // Committed while nothing was streaming: the transaction the restart must deliver, and the one a
+    // replay would bury under the transaction the views already have.
+    src.insert(2, "committed during the outage").await;
+
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+        .await
+        .unwrap_or_else(|e| panic!("the stream re-opens at the saved cursor: {e:#}"));
+    let (first, _, rows) = read_commit(&mut again).await;
+    assert_eq!(rows, 1, "and it arrives whole, as it was committed");
+    assert!(
+        first > saved,
+        "the first transaction the re-opened stream carries is the one AFTER the saved cursor: it \
+         delivered {} when {} was already saved and applied (the slot still reports {}, so the server \
+         was never told anything and would have replayed from there)",
+        cursor_text(first),
+        cursor_text(saved),
+        at_the_crash.map_or_else(|| "no position at all".to_string(), cursor_text),
+    );
+    assert_eq!(
+        src.confirmed().await,
+        at_the_crash,
+        "and asking for a position moves nothing: only an ack moves the slot"
+    );
+    again
+        .close()
+        .await
+        .expect("the re-opened session ends cleanly");
+
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+    no_rebuild.assert_still_zero(TEST);
+}
+
 /// A batch the fence cannot answer for is a re-opened stream, not an ack.
 ///
 /// Past [`MAX_UNACKED`] the fence answers `Unknown` for the whole batch (judging the part it could
@@ -702,7 +776,15 @@ async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
     let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
         .await
         .expect("the first stream of a slot of this instance's name");
-    src.commit_many((MAX_UNACKED + 64) as i64).await;
+    // Where the server restored this stream — the slot's own point, which is also the last position
+    // anything was ever SAVED here, because the flush below refuses and so saved nothing. The re-open
+    // at the end of the leg goes back to exactly this number.
+    let slot_point = reader.position().pos;
+    // More transactions than the fence answers for, and the server's own transactions each one: a
+    // procedure that commits inside its loop (a client-side batch would be one transaction with one
+    // xid, and would test nothing).
+    const N: usize = MAX_UNACKED + 64;
+    src.commit_many(N as i64).await;
 
     // Read until the fence's own bound bites. The bound is the thing under test, so the wait is written
     // against what `Batch::record` actually does with it: past `MAX_UNACKED` it REFUSES the record (the
@@ -777,20 +859,69 @@ async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
         "the slot kept the WAL the re-open is about to read"
     );
 
-    // And the re-open the flag asks for works: same saved position, delivery continues, because
-    // nothing was promised away while the batch was unanswerable.
+    // And the re-open the flag asks for works — at the position that was REALLY saved. In this leg that
+    // is the slot's own point: the refused flush saved nothing, so nothing past `slot_point` is durable
+    // and the stream has to be re-read from there. (Re-opening at `boundary` — the position the refused
+    // flush was *asked* for — would prove the opposite of what this leg is about: that position never
+    // reached the meta store, and asking the server for it, which PostgreSQL honours when it is ahead of
+    // the slot's, would skip the very batch whose WAL the leg is proving is still there.)
     reader.close().await.expect("the session ends cleanly");
-    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(boundary)))
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(slot_point)))
         .await
-        .unwrap_or_else(|e| panic!("the stream re-opens at the saved cursor: {e:#}"));
-    src.insert(999_999, "after the re-open").await;
-    let (end, _, rows) = read_commit(&mut again).await;
-    assert_eq!(rows, 1, "the re-opened stream delivered a transaction");
+        .unwrap_or_else(|e| {
+            panic!(
+                "the stream re-opens at the position that was really saved ({}): {e:#}",
+                cursor_text(slot_point),
+            )
+        });
+    // ALL of the refused batch arrives again, each transaction once. That is what "nothing was promised
+    // away" costs to check: the WAL is still on the server because no ack ever told it to discard any of
+    // it, and a re-read that quietly lost the front of the batch would be the same bug the leg exists
+    // for, wearing the other hat.
+    let started = Instant::now();
+    let mut replayed: Vec<u64> = Vec::with_capacity(N);
+    while replayed.len() < N {
+        let (at, _, _) = read_commit(&mut again).await;
+        replayed.push(at);
+        let took = started.elapsed();
+        assert!(
+            took < SERVER_WAIT * 8,
+            "the re-open delivered {} of the batch's {N} transactions in {took:?}",
+            replayed.len(),
+        );
+    }
+    let (first, last) = (replayed[0], replayed[replayed.len() - 1]);
     assert!(
-        end >= boundary,
-        "{} after the saved {}",
-        cursor_text(end),
-        cursor_text(boundary)
+        replayed.windows(2).all(|w| w[0] < w[1]),
+        "each of the batch's {N} transactions arrived once, oldest first: {} ends from {} to {}",
+        replayed.len(),
+        cursor_text(first),
+        cursor_text(last),
+    );
+    assert_eq!(
+        replayed[MAX_UNACKED], boundary,
+        "and it is the same stream the refused flush had in hand: the {}th transaction ends at {}, the \
+         position that flush was asked to promise",
+        MAX_UNACKED + 1,
+        cursor_text(boundary),
+    );
+    // Past the replayed batch the stream is an ordinary one: the next transaction arrives whole.
+    src.insert(999_999, "after the re-open").await;
+    let (end2, _, rows) = read_commit(&mut again).await;
+    assert_eq!(
+        rows, 1,
+        "the re-opened stream delivered one row of the new transaction"
+    );
+    assert!(
+        end2 > last,
+        "delivery continued past the replayed batch: {} -> {}",
+        cursor_text(last),
+        cursor_text(end2),
+    );
+    assert_eq!(
+        src.confirmed().await,
+        before,
+        "and a re-read stream still owes the server no promise: nothing was acked on either session"
     );
     again
         .close()

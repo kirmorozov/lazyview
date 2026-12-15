@@ -54,8 +54,9 @@
 //! that would otherwise rediscover it wrong: a slot that is there, ours and usable, but **restored
 //! ahead of the cursor lazyview saved** (recreated, or advanced, behind its back). Starting such a
 //! stream skips every change in between and leaves the views wrong while they report themselves
-//! fresh, because PostgreSQL resumes a logical stream at the slot's own point and ignores the
-//! position in `START_REPLICATION` ([`crate::pgsrc::transport`]). [`admission`] is the ONE answer to
+//! fresh, because PostgreSQL resumes a logical stream at the greater of the position asked for and the
+//! slot's own `confirmed_flush_lsn` ([`crate::pgsrc::transport::ReplicationStream::open_at`]): a saved
+//! cursor behind the slot's is moved forward silently, never back. [`admission`] is the ONE answer to
 //! "may this stream start from the saved cursor?" — the only place the saved cursor and the slot's
 //! position are compared, with one call site in [`crate::pgsrc::stream::PgReader::connect`]. It is
 //! the gate that protects the engine's save-then-ack ordering (save the position durably, only then
@@ -267,12 +268,13 @@ pub struct SlotState {
 /// [`admission`] adds one case that no server column can tell us, and it is the reason this enum is
 /// the one place the question is answered. The row is there, ours and usable, and its
 /// `confirmed_flush_lsn` is **ahead** of the cursor lazyview saved. Nothing in the catalog looks
-/// wrong — which is exactly what makes it dangerous. `START_REPLICATION` carries no position the
-/// server honours for a logical slot (see [`crate::pgsrc::transport`]'s arm: PostgreSQL resumes at
-/// the slot's own restored point, and 17 and up refuse a start point *below* `confirmed_flush_lsn`
-/// rather than rewinding to it), so starting now delivers the WAL from the slot's point and silently
-/// skips every transaction between the saved cursor and it. Those transactions never reach the
-/// views, and the run reports itself fresh — a wrong answer given silently, so a stop.
+/// wrong — which is exactly what makes it dangerous. PostgreSQL restores a logical stream at the
+/// **greater** of the position in `START_REPLICATION` and the slot's `confirmed_flush_lsn` (see
+/// [`crate::pgsrc::transport::ReplicationStream::open_at`], whose statement 17 and up refuse to answer
+/// from a point *below* `confirmed_flush_lsn` rather than rewinding to it), so a saved cursor behind
+/// the slot's is moved forward silently and never back: starting now delivers the WAL from the slot's
+/// point and silently skips every transaction between the saved cursor and it. Those transactions never
+/// reach the views, and the run reports itself fresh — a wrong answer given silently, so a stop.
 ///
 /// The state arrives from outside: a DBA who "fixed" a lost slot by dropping and re-creating it, a
 /// slot restored from another node, a hand-run `pg_replication_slot_advance`. In every one of those
@@ -308,7 +310,10 @@ pub struct SlotState {
 /// position into [`crate::pgsrc::stream::Config::resume_from`], and [`admission`] refuses to start a
 /// stream whose slot is restored past it. The live proof of the ordering — a flush whose save fails
 /// costs a retry, never an ack — is `tests/pgsrc_stream.rs`'s
-/// `pgsrc_stream_save_then_ack_never_acks_past_a_saved_position`.
+/// `pgsrc_stream_save_then_ack_never_acks_past_a_saved_position`; the live proof of what the other
+/// half buys, that a crash after the save and before the ack re-reads nothing (the re-open asks the
+/// server to start at the saved cursor, and PostgreSQL honours a position ahead of the slot's), is the
+/// same file's `pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeVerdict {
     /// The row is there and the server marks nothing wrong with it: resume from its
@@ -474,8 +479,9 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
 ///    itself: silently making a missing slot would start the stream at the server's *current*
 ///    position and lose every change in between without a word, which is what "gone" means here;
 /// 4. **recreated** — usable, but its `confirmed_flush_lsn` is ahead of `saved`. PostgreSQL restores
-///    a logical stream at the slot's own point and ignores the position in `START_REPLICATION` (see
-///    [`crate::pgsrc::transport`]), so a resume now silently skips the transactions in between and
+///    a logical stream at the greater of the position asked for and the slot's own point (see
+///    [`crate::pgsrc::transport::ReplicationStream::open_at`]), so our saved cursor is moved forward
+///    to the slot's and never back: a resume now silently skips the transactions in between and
 ///    the views end up wrong while reporting themselves fresh. Stop.
 ///
 /// No answer rebuilds anything: see the enum's "**There is no rebuild arm**" above, and the
@@ -1729,9 +1735,9 @@ mod tests {
     ///
     /// The first assert below is the whole reason this test exists: `verdict_of`, which reads only
     /// what the server printed, calls this row `Usable`. A stream started on it delivers the WAL from
-    /// the slot's point (the position in `START_REPLICATION` is not what PostgreSQL resumes at) and
-    /// silently skips the transactions between it and the saved cursor — views wrong, freshness
-    /// claimed, no error anywhere. Only the comparison with the saved cursor sees it, so the
+    /// the slot's point — PostgreSQL moves the position we ask for forward to the slot's and never
+    /// back — and so silently skips the transactions between it and the saved cursor: views wrong,
+    /// freshness claimed, no error anywhere. Only the comparison with the saved cursor sees it, so the
     /// comparison lives in this module, in the one gate the stream asks.
     #[test]
     fn an_older_cursor_than_the_slot_stops() {
