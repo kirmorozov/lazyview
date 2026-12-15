@@ -152,10 +152,10 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
                 .filter_map(|p| {
                     let v = p.values()[k].2?;
                     Some(format!(
-                        "lazyview_supervisor_{{name}}{{pool=\"{}\",endpoint=\"{}\"}} {v}",
+                        "lazyview_supervisor_{}{{pool=\"{}\",endpoint=\"{}\"}} {v}",
+                        name,
                         escape_label(&p.pool),
                         escape_label(&p.endpoint),
-                        name = name
                     ))
                 })
                 .collect();

@@ -226,7 +226,12 @@ pub fn is_overload(e: &anyhow::Error) -> bool {
 /// write. The arms are `tokio_postgres::Error::is_closed()` and its IO kind (tokio-postgres 0.7
 /// has no public `is_io()`), which reaches the chain as the `std::io::Error` cause: any IO kind
 /// means the backend is gone here, not only the five kinds `is_transient` retries.
-fn is_conn_lost(e: &anyhow::Error) -> bool {
+///
+/// `pub(crate)` rather than private for one reader outside this module: the live leg of
+/// [`crate::target::postgres::pool_live`] asserts that the error a write meets on a backend the
+/// server closed is classified here, by TYPE, which is the property that makes the pool's
+/// "never reuse what you cannot vouch for" rule need no message matching.
+pub(crate) fn is_conn_lost(e: &anyhow::Error) -> bool {
     crate::binlog::is_transient(e)
         || e.chain().any(|c| {
             c.downcast_ref::<tokio_postgres::Error>()
@@ -1871,14 +1876,16 @@ async fn write_once(
 /// anything else; `mysql_async`'s `Conn` returns itself to its pool on drop, dirty or not, which
 /// is how the MySQL path has always been fed and what #786 leaves alone.
 trait WriteConnEnd {
-    /// `clean` says the operation's statements answered inside its timeout; an operation that was
-    /// cancelled or dropped never reaches this call at all — its wrapper closes on `Drop`, because
-    /// "back to the pool" is a decision only an operation that finished gets to make.
+    /// `clean` says the operation's statements answered inside its timeout. An operation that was
+    /// cancelled or dropped before it got here never reaches this call at all — its wrapper closes
+    /// on `Drop`, because "back to the pool" is a decision only an operation that finished makes.
     fn end(self, endpoint: &Endpoint, clean: bool);
 }
 
 impl WriteConnEnd for Conn {
     fn end(self, _endpoint: &Endpoint, _clean: bool) {
+        // The MySQL path is untouched by #786: `mysql_async`'s own pool decides what is fit to
+        // hand out (`reset_connection(false)` plus its `INACTIVE_TTL` sweep, `Endpoint::new`).
         drop(self);
     }
 }
@@ -1894,10 +1901,11 @@ impl WriteConnEnd for crate::target::postgres::Pooled {
 /// commit, so the connection is closed and the backend `id` fenced before the error
 /// surfaces (`settle_zombies` then blocks further writes until the fence completes).
 ///
-/// The connection leaves first, and where it goes is the question #786 asks: an operation that
-/// FINISHED hands its backend to the pool for the next write; one that did not (a timeout, an
-/// error, a fence) closes it before the fence runs, so our own socket is gone before the server
-/// is asked to end the backend.
+/// The connection leaves first, and where it goes is the question #786 asks, one match per
+/// operation (never per row): an operation that FINISHED hands its PostgreSQL backend to
+/// [`Endpoint::recycle_pg`] for the next write, and one that did not — a timeout, an error, a
+/// fence — closes it before the fence runs, so our own socket is gone before the server is asked
+/// to end the backend.
 async fn fenced<T: WriteConnEnd>(
     run: &Run,
     target: &TargetJob,
@@ -2410,6 +2418,9 @@ mod tests {
     fn write_endpoint() -> Arc<Endpoint> {
         let (_, opts) =
             crate::target::opts("mysql://root@127.0.0.1:1/lazyview").expect("a MySQL target DSN");
+        // The pool of #786 publishes into the metrics registry, so `Endpoint::new` takes the
+        // registry by `Arc` (the PostgreSQL arm hands that `Arc` to its pool).
+        let metrics = Arc::new(Metrics::default());
         Endpoint::new(
             "write",
             "items",
@@ -2419,7 +2430,7 @@ mod tests {
             "ANSI",
             1,
             Some(Duration::from_millis(5_000)),
-            &Metrics::default(),
+            &metrics,
         )
     }
 

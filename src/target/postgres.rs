@@ -704,9 +704,7 @@ impl PgPool {
             DEFAULT_POOL_MAX,
             DEFAULT_IDLE_TTL,
             Arc::new(Metrics::default()),
-            Arc::new(
-                PoolGauges::new("write", "postgres").owns_connections(),
-            ),
+            Arc::new(PoolGauges::new("write", "postgres").owns_connections()),
         )
     }
 
@@ -875,7 +873,10 @@ impl PgPool {
         let n = expired.len();
         drop(expired);
         if n > 0 {
-            tracing::debug!("closed {n} PostgreSQL target backend(s) idle past {ttl:?}", ttl = self.idle_ttl);
+            tracing::debug!(
+                "closed {n} PostgreSQL target backend(s) idle past {ttl:?}",
+                ttl = self.idle_ttl
+            );
             self.publish();
         }
         hot
@@ -3789,6 +3790,14 @@ mod tests {
 // `LAZYVIEW_TEST_PG_DSNS` (CI `integration-pg`), skip-quietly without them, panic with
 // `LAZYVIEW_TEST_REQUIRE_PG=1` (`crate::livetest`). Teardown runs BEFORE the assertions (the
 // pgsrc convention: a red leaves no objects on a shared server).
+// The issue #786 proof, in two files apart from `mod live`: the legs a build of `origin/main` can
+// run too (so the backend count is genuinely red there — see their headers) and the legs only a
+// build that keeps its backends has. Same gating, same harness, same servers.
+#[cfg(all(test, feature = "service"))]
+mod pool_live;
+#[cfg(all(test, feature = "service"))]
+mod pool_red;
+
 // ---------------------------------------------------------------------------------------------
 #[cfg(all(test, feature = "service"))]
 mod live {

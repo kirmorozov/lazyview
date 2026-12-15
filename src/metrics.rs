@@ -669,9 +669,14 @@ impl PoolGauges {
     /// Says "this pool owns its backends, so it maintains `connections` and `idle` itself"
     /// (#786 — the PostgreSQL write pool; `mysql_async`'s pool has no such hook and leaves the
     /// two unpublished). Set before the gauges are shared, never read as a race.
-    pub fn owns_connections(mut self) -> Self {
-        self.maintains_connections.store(true, Ordering::Relaxed);
+    pub fn owns_connections_if(self, owned: bool) -> Self {
+        self.maintains_connections.store(owned, Ordering::Relaxed);
         self
+    }
+
+    /// [`PoolGauges::owns_connections_if`] with the answer already known to be yes.
+    pub fn owns_connections(self) -> Self {
+        self.owns_connections_if(true)
     }
 
     /// `(name, help, value)` of every gauge that is maintained. With fixed limits the limiter's
