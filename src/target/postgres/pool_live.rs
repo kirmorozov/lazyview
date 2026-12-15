@@ -581,9 +581,8 @@ async fn the_pool_bounds_its_backends_publishes_them_and_ages_them_out() {
 /// [`mod@super::pool_red`], which is the one that is red without the fix).
 #[tokio::test]
 async fn the_counters_say_what_the_pool_did() {
-    let Some(servers) = servers(
-        "target::postgres::pool_live::the_counters_say_what_the_pool_did",
-    ) else {
+    let Some(servers) = servers("target::postgres::pool_live::the_counters_say_what_the_pool_did")
+    else {
         return;
     };
     for server in &servers {
