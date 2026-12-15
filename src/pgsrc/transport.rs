@@ -226,9 +226,40 @@ impl ReplicationStream {
     /// [`ReplicationStream::create_slot`] first. Both run on this one session, which is what makes
     /// the `CREATE_REPLICATION_SLOT` work at all: it is a walsender command, and on an ordinary
     /// session PostgreSQL answers `syntax error at or near "CREATE_REPLICATION_SLOT"` (42601).
+    ///
+    /// This is [`ReplicationStream::open_at`] with no position asked for, which is how it has always
+    /// started: at the slot's own restored point.
     pub async fn open(dsn: &str, slot: &str, publication: &str, options: &Options) -> Result<Self> {
+        Self::open_at(dsn, slot, publication, options, None).await
+    }
+
+    /// `open`, and asks the server to start the stream at `start_lsn` instead of at the slot's own
+    /// point. `None` is the statement without a position of our asking (`LOGICAL 0/0`).
+    ///
+    /// **What the position does.** PostgreSQL restores a logical stream at the greater of the position
+    /// in `START_REPLICATION` and the slot's `confirmed_flush_lsn` (`protocol-replication`; the 17
+    /// refusal of a start point below `confirmed_flush_lsn` is the same rule stated as an error, see
+    /// [`is_transient`]'s arm). So a position at or behind the slot's is silently moved forward to it,
+    /// and a position ahead of the slot's is honoured: the transactions below it are never sent.
+    ///
+    /// Asking for the saved position is what makes a crash between the durable save and the ack cost
+    /// nothing: without it the server repeats every transaction since the slot's own point and the
+    /// core re-applies changes the views already have. And it is safe to ask only because the caller's
+    /// gate ([`super::slot::admission`]) proved the saved position is at or ahead of the slot's — a
+    /// position the server would have to move forward is exactly the silent gap that gate refuses, so
+    /// this layer never has to guess whether the stream it gets is the one that was asked for.
+    pub async fn open_at(
+        dsn: &str,
+        slot: &str,
+        publication: &str,
+        options: &Options,
+        start_lsn: Option<u64>,
+    ) -> Result<Self> {
         check_slot_name(slot)?;
-        let (cfg, tls) = replication_config(dsn, slot, publication, options)?;
+        let (mut cfg, tls) = replication_config(dsn, slot, publication, options)?;
+        if let Some(at) = start_lsn {
+            cfg = cfg.with_start_lsn(Lsn::from_u64(at));
+        }
         let timeout = options.connect_timeout;
         let ws = tokio::time::timeout(timeout, async move {
             // Everything the session needs to be usable — dial, TLS handshake, startup,
@@ -310,9 +341,9 @@ impl ReplicationStream {
     /// (`CopyBothResponse`). The statement carries the pgoutput options — `proto_version '1'`,
     /// `publication_names '<publication>'`, `messages 'true'` — exactly as the S2a client sent them
     /// (`walsender::Worker::start_replication`, pinned by
-    /// `start_replication_quotes_and_joins_publications`), and starts from the slot's own restored
-    /// point, which is why no position is passed here; the WAL below the slot's `restart_lsn` is
-    /// gone anyway.
+    /// `start_replication_quotes_and_joins_publications`), and `<pos>` is the position
+    /// [`ReplicationStream::open_at`] was given (or `0/0`, which is the slot's own point: PostgreSQL
+    /// restores the stream at the greater of the two).
     ///
     /// A slot that has vanished surfaces here, not at `open`: PostgreSQL answers
     /// `replication slot "…" does not exist` (42704), which [`is_transient`] calls permanent.

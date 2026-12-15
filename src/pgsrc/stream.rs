@@ -537,9 +537,10 @@ impl PgReader {
     /// **The gate.** [`super::slot::admission`] is the one function that decides whether a stream may
     /// start from a saved cursor, and this is its one call site: it runs on a read of
     /// `pg_replication_slots` *before* `START_REPLICATION`, because the server cannot be trusted to
-    /// say no — a logical stream is restored at the slot's own point whatever position this side asks
-    /// for (see [`super::transport`]'s arm), so a slot that is lost, gone, or advanced past the saved
-    /// cursor would deliver a silently short stream and views that report themselves fresh. Every
+    /// say no — a logical stream is restored at the greater of the position asked for and the slot's
+    /// own `confirmed_flush_lsn` ([`super::transport::ReplicationStream::open_at`]), so a position
+    /// behind the slot's is silently moved forward and a slot that is lost, gone, or advanced past the
+    /// saved cursor would deliver a silently short stream and views that report themselves fresh. Every
     /// stop returns one `Err` whose message is [`super::slot::ResumeVerdict::message`]: the slot, the
     /// server's own word, the positions, and the play. A stop creates, advances and drops nothing,
     /// rebuilds nothing, and leaves the views and the saved cursor where they were. A later
@@ -627,27 +628,44 @@ impl PgReader {
             // view touched, nothing rebuilt, the saved cursor where it was.
             return Err(anyhow!("{}", verdict.message(slot.name())));
         }
-        // Where the server will really restore the stream: its own point, which the gate just proved
-        // is at or behind the saved cursor. At it, the stream delivers from where the views are;
-        // behind it, it repeats transactions the core has already applied — the safe direction, and
-        // possible because nothing was ever acked past the saved cursor.
-        let start = state
-            .as_ref()
-            .and_then(|st| st.confirmed_flush_lsn)
-            .or(created_at)
-            .unwrap_or_default();
+        // The position to ask the server for, and the position the stream therefore delivers from.
+        // PostgreSQL restores a logical stream at the GREATER of the requested position and the slot's
+        // `confirmed_flush_lsn` (`protocol-replication`), so:
+        //
+        //  - `Saved(at)`: the gate above proved `at >= confirmed`, so the ask is honoured exactly and
+        //    the first transaction the stream carries is the first one the views do not have. Ask for
+        //    nothing and the server sends everything since the slot's own point, and the core re-applies
+        //    transactions the saved cursor already covers: a crash between the durable save and the ack
+        //    would otherwise cost a full re-read of everything the views have.
+        //  - `FirstStream`: no position claimed, none asked for. The stream is restored at the slot's
+        //    own point, which for a slot made here is the consistent point `create_slot` answered with.
+        //
+        // The gate is what makes asking safe: a position behind the slot's would be moved forward
+        // silently, and that silent move is the gap `admission` refuses.
+        let (ask, start) = match cfg.resume_from {
+            ResumeFrom::Saved(at) => (Some(at), at),
+            ResumeFrom::FirstStream => (
+                None,
+                state
+                    .as_ref()
+                    .and_then(|st| st.confirmed_flush_lsn)
+                    .or(created_at)
+                    .unwrap_or_default(),
+            ),
+        };
         let opts = Options {
             connect_timeout: cfg.connect_timeout,
             status_interval: cfg.status_interval,
         };
-        let mut stream = ReplicationStream::open(cfg.dsn, slot.name(), cfg.publication, &opts)
-            .await
-            .with_context(|| {
-                format!(
-                    "opening the walsender session for the slot `{}`",
-                    slot.name()
-                )
-            })?;
+        let mut stream =
+            ReplicationStream::open_at(cfg.dsn, slot.name(), cfg.publication, &opts, ask)
+                .await
+                .with_context(|| {
+                    format!(
+                        "opening the walsender session for the slot `{}`",
+                        slot.name()
+                    )
+                })?;
         stream
             .start()
             .await
