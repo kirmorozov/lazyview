@@ -29,6 +29,7 @@ use mysql_async::binlog::events::Event;
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, OptsBuilder, Row, Value};
+use tokio::sync::mpsc::error::TrySendError;
 
 // ---------------------------------------------------------------------------------------------
 // harness
@@ -2318,6 +2319,10 @@ const NWT_BULK: i64 = 6_000;
 /// has sent all binlog to slave; …`). In that state no write is pending, so no write timeout can
 /// end the thread. The case proves the text on each server: its caught-up reader must show it.
 const NWT_IDLE: &str = "has sent all binlog";
+/// Looks in a row that have to find B's dump thread in a write before A connects. A thread that is
+/// only filling its connection's buffers is idle well before that, and then it is fed; one that
+/// lasts is blocked. So nothing has to be written for B while A's clock runs.
+const NWT_STILL: u32 = 20;
 /// Rows per statement of the backlog: one rows event of about 1 MB, under every server's
 /// `max_allowed_packet` (MariaDB 10.11's default is 16 MB).
 const NWT_BATCH: usize = 250;
@@ -2392,55 +2397,48 @@ fn nwt_idle(dumps: &[(u64, String, String)]) -> bool {
     dumps.iter().any(|(_, _, state)| state.contains(NWT_IDLE))
 }
 
-/// The two paused dumps as the server sees them, and the backlog that keeps both in a write.
+/// The two paused dumps as the server sees them.
 struct NwtWatch {
     w: Conn,
-    schema: String,
     user_a: String,
     user_b: String,
-    /// The last row id written to the case's table, and how many rows the next feed writes.
-    last_id: i64,
-    feed: i64,
-    /// A's dump session the last time the server listed it.
+    /// Asks the feeder for one more batch. The feeder writes on a connection of its own, so no look
+    /// waits for a write, and it stops when this sender is dropped.
+    hungry: tokio::sync::mpsc::Sender<()>,
+    /// A's dump session the last time the server listed it, and whether the last look found it gone.
     last_a: Vec<(u64, String, String)>,
-    /// Whether the last look found A's dump session gone, and B's session in that same look.
     a_gone: bool,
+    /// B's dump session in the last look, and for how many looks in a row it has been in a write.
     b: Vec<(u64, String, String)>,
-    /// The last moment A's dump thread is known to have had nothing to write, and the first one
-    /// from which it has had something: A's connect for both, until a look finds it idle. A write
-    /// timeout only runs in a write, so the kill is never early counted from the first, and never
-    /// late counted from the second.
-    idle_at: Instant,
-    fed_at: Instant,
+    b_still: u32,
+    /// The last moment A's dump thread had nothing to write: its connect, or the last look that
+    /// found it idle. A write timeout only runs in a write, so this is the clock of the kill.
+    since: Instant,
 }
 
 impl NwtWatch {
     /// One look at the process list. A dump thread that is idle is not blocked: the connection
     /// swallowed the whole backlog, and the server would rightly keep the thread for ever. So it is
-    /// fed, and a thread that outlives its timeout outlives it with a write pending. A feed is one
-    /// transaction (one commit, whatever its size) and twice the one before, so it outgrows the
-    /// buffers, which are finite, in a few looks and on a slow disk too.
+    /// fed until it is not, which the buffers being finite guarantees, and a thread that outlives
+    /// its timeout outlives it with a write pending.
     async fn look(&mut self) -> Result<()> {
         let looked_at = Instant::now();
         let all = nwt_dumps(&mut self.w).await?;
         let a = nwt_mine(&all, &self.user_a);
         self.b = nwt_mine(&all, &self.user_b);
-        self.a_gone = a.is_empty();
-        if self.a_gone {
-            return Ok(());
+        let (a_idle, b_idle) = (nwt_idle(&a), nwt_idle(&self.b));
+        if a_idle {
+            self.since = looked_at;
         }
-        let a_idle = nwt_idle(&a);
-        self.last_a = a;
-        if a_idle || nwt_idle(&self.b) {
-            let to = self.last_id + self.feed;
-            self.w.query_drop("BEGIN").await?;
-            nwt_insert(&mut self.w, &self.schema, self.last_id + 1, to).await?;
-            let commit_at = Instant::now();
-            self.w.query_drop("COMMIT").await?;
-            self.last_id = to;
-            self.feed *= 2;
-            if a_idle {
-                (self.idle_at, self.fed_at) = (looked_at, commit_at);
+        self.b_still = if b_idle { 0 } else { self.b_still + 1 };
+        self.a_gone = a.is_empty();
+        if !self.a_gone {
+            self.last_a = a;
+        }
+        if a_idle || b_idle {
+            // A full channel is a feed that is still being written.
+            if let Err(TrySendError::Closed(())) = self.hungry.try_send(()) {
+                bail!("the feeder stopped while a dump thread was idle");
             }
         }
         Ok(())
@@ -2616,93 +2614,122 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
                 let start = current_position(&mut w).await?;
                 nwt_insert(&mut w, &schema, 1, NWT_SEEN).await?;
                 nwt_insert(&mut w, &schema, NWT_SEEN + 1, NWT_SEEN + NWT_BULK).await?;
-                let watch_conn = connect(&dsn).await?;
-
-                // B pauses first, at 600 s: by the time A is dead, B has been paused for longer.
-                let mut b = BinlogReader::connect_session(
-                    opts(&user_b)?,
-                    server_id(),
-                    info.flavor,
-                    &start,
-                    None,
-                    Duration::ZERO,
-                    None,
-                    std::slice::from_ref(&lives),
-                )
-                .await
-                .context("connecting the reader that must survive")?;
-                let (seen_b, _) = nwt_read(&mut b, &schema, NWT_SEEN, "B(paused)").await?;
-                ensure!(
-                    seen_b == (1..=NWT_SEEN).collect::<Vec<_>>(),
-                    "B delivered {seen_b:?} before its pause, want 1..={NWT_SEEN}"
-                );
-
-                // A pauses the same way at 2 s: same source, same backlog. Its clocks start at the
-                // connect, because that is the request the server's dump thread starts writing on.
-                let connect_at = Instant::now();
-                let mut a = BinlogReader::connect_session(
-                    opts(&user_a)?,
-                    server_id(),
-                    info.flavor,
-                    &start,
-                    None,
-                    Duration::ZERO,
-                    None,
-                    std::slice::from_ref(&died),
-                )
-                .await
-                .context("connecting the reader that must be killed")?;
-                let (seen_a, saved) = nwt_read(&mut a, &schema, NWT_SEEN, "A(paused)").await?;
-                ensure!(
-                    seen_a == (1..=NWT_SEEN).collect::<Vec<_>>(),
-                    "A delivered {seen_a:?} before its pause, want 1..={NWT_SEEN}"
-                );
-
-                // Wait for the server to end A's dump thread. One look reads both threads in one
-                // statement: A gone and B at that instant is the whole proof, so nothing may run
-                // between the two. (`wait_until` hands the closure's future out of the closure, so
-                // what the future writes sits behind a shared handle.)
+                let (hungry, mut feeds) = tokio::sync::mpsc::channel::<()>(1);
                 let watch = tokio::sync::Mutex::new(NwtWatch {
-                    w: watch_conn,
-                    schema: schema.clone(),
+                    w: connect(&dsn).await?,
                     user_a: user_a.clone(),
                     user_b: user_b.clone(),
-                    last_id: NWT_SEEN + NWT_BULK,
-                    feed: NWT_BATCH as i64,
+                    hungry,
                     last_a: Vec::new(),
                     a_gone: false,
                     b: Vec::new(),
-                    idle_at: connect_at,
-                    fed_at: connect_at,
+                    b_still: 0,
+                    since: Instant::now(),
                 });
-                let waited = common::wait_until(
-                    "the server to end A's dump thread",
-                    Duration::from_secs(90),
-                    || {
-                        let watch = &watch;
-                        async move {
-                            let mut g = watch.lock().await;
-                            g.look().await?;
-                            Ok(g.a_gone)
-                        }
-                    },
-                )
-                .await;
-                let mut watch = watch.into_inner();
-                let (idle_for, after) = (watch.idle_at.elapsed(), watch.fed_at.elapsed());
-                let fed = watch.last_id - NWT_SEEN - NWT_BULK;
-                if let Err(e) = waited {
-                    let end = current_position(&mut watch.w).await?;
-                    bail!(
-                        "{e:#}; A's dump thread last seen {:?}, B's {:?}; A has had something to \
-                         write for {after:?}, after {fed} rows on top of the backlog; {}; {}",
-                        watch.last_a,
-                        watch.b,
-                        nwt_unread("A", a.position(), &end),
-                        nwt_unread("B", b.position(), &end),
+
+                // `wait_until` hands the closure's future out of the closure, so what the looks
+                // write sits behind a shared handle.
+                let kill = async {
+                    // B pauses first, at 600 s, and is blocked before A exists.
+                    let mut b = BinlogReader::connect_session(
+                        opts(&user_b)?,
+                        server_id(),
+                        info.flavor,
+                        &start,
+                        None,
+                        Duration::ZERO,
+                        None,
+                        std::slice::from_ref(&lives),
+                    )
+                    .await
+                    .context("connecting the reader that must survive")?;
+                    let (seen_b, _) = nwt_read(&mut b, &schema, NWT_SEEN, "B(paused)").await?;
+                    ensure!(
+                        seen_b == (1..=NWT_SEEN).collect::<Vec<_>>(),
+                        "B delivered {seen_b:?} before its pause, want 1..={NWT_SEEN}"
                     );
-                }
-                let (last_a, with_a_gone) = (&watch.last_a, &watch.b);
+                    let blocked = common::wait_until(
+                        "B's dump thread to block in its write",
+                        Duration::from_secs(90),
+                        || {
+                            let watch = &watch;
+                            async move {
+                                let mut g = watch.lock().await;
+                                g.look().await?;
+                                ensure!(!g.b.is_empty(), "the server ended B's dump thread");
+                                Ok(g.b_still >= NWT_STILL)
+                            }
+                        },
+                    )
+                    .await;
+                    if let Err(e) = blocked {
+                        bail!("{e:#}; last seen {:?}", watch.lock().await.b);
+                    }
+
+                    // A pauses the same way at 2 s: same source, same backlog. Its clock starts at
+                    // the connect, the request the server's dump thread starts writing on.
+                    watch.lock().await.since = Instant::now();
+                    let mut a = BinlogReader::connect_session(
+                        opts(&user_a)?,
+                        server_id(),
+                        info.flavor,
+                        &start,
+                        None,
+                        Duration::ZERO,
+                        None,
+                        std::slice::from_ref(&died),
+                    )
+                    .await
+                    .context("connecting the reader that must be killed")?;
+                    let (seen_a, saved) = nwt_read(&mut a, &schema, NWT_SEEN, "A(paused)").await?;
+                    ensure!(
+                        seen_a == (1..=NWT_SEEN).collect::<Vec<_>>(),
+                        "A delivered {seen_a:?} before its pause, want 1..={NWT_SEEN}"
+                    );
+
+                    // Wait for the server to end A's dump thread. One look reads both threads in
+                    // one statement: A gone and B at that instant is the whole proof.
+                    let waited = common::wait_until(
+                        "the server to end A's dump thread",
+                        Duration::from_secs(90),
+                        || {
+                            let watch = &watch;
+                            async move {
+                                let mut g = watch.lock().await;
+                                g.look().await?;
+                                Ok(g.a_gone)
+                            }
+                        },
+                    )
+                    .await;
+                    let mut g = watch.into_inner();
+                    let after = g.since.elapsed();
+                    if let Err(e) = waited {
+                        let end = current_position(&mut g.w).await?;
+                        bail!(
+                            "{e:#}; A's dump thread last seen {:?}, B's {:?}; A has had something \
+                             to write for {after:?}; {}; {}",
+                            g.last_a,
+                            g.b,
+                            nwt_unread("A", a.position(), &end),
+                            nwt_unread("B", b.position(), &end),
+                        );
+                    }
+                    Ok((a, seen_a, saved, b, g.last_a, g.b, after))
+                };
+                let feeder = async {
+                    let mut last = NWT_SEEN + NWT_BULK;
+                    while feeds.recv().await.is_some() {
+                        let to = last + NWT_BATCH as i64;
+                        nwt_insert(&mut w, &schema, last + 1, to).await?;
+                        last = to;
+                    }
+                    Ok::<i64, anyhow::Error>(last)
+                };
+                let (killed, backlog) = tokio::join!(kill, feeder);
+                let backlog = backlog.context("feeding the paused dumps")?;
+                let (a, seen_a, saved, mut b, last_a, with_a_gone, after) = killed?;
+                let fed = backlog - NWT_SEEN - NWT_BULK;
                 println!(
                     "[{name}] {:?} v{}: global net_write_timeout {global}s, A's session {}s, B's \
                      session {}s; {fed} rows on top of the backlog to block both; A's dump thread \
@@ -2711,8 +2738,8 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
                     info.flavor, info.version, NWT_DIED_S, NWT_LIVES_S
                 );
                 ensure!(
-                    idle_for >= Duration::from_secs(NWT_DIED_S as u64 - 1),
-                    "A's dump thread was ended after {idle_for:?}, sooner than the {}s its own session \
+                    after >= Duration::from_secs(NWT_DIED_S as u64 - 1),
+                    "A's dump thread was ended after {after:?}, sooner than the {}s its own session \
                      was set to: something other than net_write_timeout ended it (last state \
                      {last_a:?})",
                     NWT_DIED_S
@@ -2724,7 +2751,7 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
                     NWT_DIED_S
                 );
                 ensure!(
-                    with_a_gone.len() == 1 && !nwt_idle(with_a_gone),
+                    with_a_gone.len() == 1 && !nwt_idle(&with_a_gone),
                     "at A's death the server held {with_a_gone:?} of B (session {}s, paused exactly \
                      like A's {}s one), want one dump thread with a write pending: a global timeout \
                      takes both, so what was read here would not be the session value",
@@ -2734,7 +2761,6 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
 
                 // And not only in the process list: B's stream is live at the reader level too,
                 // with the whole backlog it never polled still in order behind it.
-                let backlog = watch.last_id;
                 let (b_ids, _) = nwt_read(&mut b, &schema, backlog, "B(resumed)").await?;
                 ensure!(
                     b_ids == ((NWT_SEEN + 1)..=backlog).collect::<Vec<_>>(),
@@ -2743,17 +2769,15 @@ async fn stream_stalled_dump_dies_at_its_session_net_write_timeout() {
                     NWT_SEEN + 1,
                 );
                 // B is caught up, so this is the server's own word for the state `look` acts on.
-                let watch = tokio::sync::Mutex::new(watch);
+                let looks = tokio::sync::Mutex::new(&mut w);
                 common::wait_until(
                     "B's caught-up dump thread to say that it has sent everything",
                     Duration::from_secs(30),
                     || {
-                        let watch = &watch;
+                        let (looks, user_b) = (&looks, &user_b);
                         async move {
-                            let mut g = watch.lock().await;
-                            let all = nwt_dumps(&mut g.w).await?;
-                            g.b = nwt_mine(&all, &g.user_b);
-                            Ok(nwt_idle(&g.b))
+                            let all = nwt_dumps(&mut **looks.lock().await).await?;
+                            Ok(nwt_idle(&nwt_mine(&all, user_b)))
                         }
                     },
                 )
