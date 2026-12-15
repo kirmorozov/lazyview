@@ -611,8 +611,13 @@ impl Endpoint {
             .filter(|z| which(z))
             .collect();
         let (mut gone, mut err) = (0, None);
+        // A repeat counts and beats nowhere. The retries inside a fence beat the liveness heartbeat
+        // ([`next_try`]), and a target that stays dead is fenced again by every retry of it, on tasks
+        // of their own: beating here, they would hide a stalled engine loop from `/livez`.
+        let unheard = Metrics::default();
         for z in todo {
-            match crate::target::fence(self.kind, &self.opts, z.id, metrics).await {
+            let m = if z.tried { &unheard } else { metrics };
+            match crate::target::fence(self.kind, &self.opts, z.id, m).await {
                 Ok(()) => {
                     metrics::lock(&self.zombies).retain(|x| x.id != z.id);
                     self.lost.store(false, Ordering::SeqCst);
@@ -2621,6 +2626,14 @@ mod tests {
             ep.lost.load(Ordering::SeqCst),
             "and the flush stays away from it"
         );
+        // The first fence is on the record; a repeat of it neither counts nor beats, or the retries
+        // of a target that stays dead would keep the heartbeat of a stalled engine fresh.
+        let counted = Metrics::get(&m.supervisor_overload_errors);
+        assert!(counted > 0);
+        Metrics::set(&m.gauges.heartbeat_unix, 1);
+        assert!(ep.admit_write(&AlwaysLeader, true, &m).await.is_err());
+        assert_eq!(Metrics::get(&m.supervisor_overload_errors), counted);
+        assert_eq!(Metrics::get(&m.gauges.heartbeat_unix), 1);
 
         let ep = write_endpoint();
         let deadlock = anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
