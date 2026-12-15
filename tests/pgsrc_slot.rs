@@ -44,7 +44,7 @@ const SERVER_DEADLINE: Duration = Duration::from_secs(30);
 /// there is real (it flushes and recycles WAL), and the bound only has to be far above it.
 const LOST_SLOT_DEADLINE: Duration = Duration::from_secs(120);
 /// Rows per round of the lost-slot leg's WAL drive — enough to be worth a round trip. The number
-/// that decides when to STOP is [`drive_wal_past`]'s segment arithmetic, not this guess of a count.
+/// that decides when to STOP is [`WalDrive::drive_past`]'s segment arithmetic, not this guess.
 const WAL_BURST: i64 = 100_000;
 /// How far past the slot's `restart_lsn` the leg insists the server's WAL has moved before it asks
 /// for the checkpoint, in WAL segments. One crossing is the math PostgreSQL invalidates on: with
@@ -55,7 +55,7 @@ const WAL_BURST: i64 = 100_000;
 /// "Write 100 000 rows and hope it crossed a boundary" is a coin flip, and a coin flip is the
 /// non-determinism this leg exists to keep out.
 const WAL_SEGMENTS_PAST_SLOT: u64 = 2;
-/// How many rounds [`drive_wal_past`] may write: enough that a server which cannot move its WAL is a
+/// How many rounds [`WalDrive::drive_past`] may write: enough that a server which cannot move WAL is a
 /// failure that reports its numbers, never a hang.
 const WAL_DRIVE_ROUNDS: u32 = 20;
 /// The three tests share one server, and one of them bounds its WAL retention: an invalidated slot
@@ -364,32 +364,120 @@ async fn keep_size_of(client: &Client) -> Result<Option<String>> {
         .context("pg_settings.setting (nullable text) for max_slot_wal_keep_size")
 }
 
-/// WAL for the server to recycle: `rows` filler rows into a table no publication covers — this leg
-/// is about how far the server's WAL has moved, not about what the slot decodes.
+/// Writes the WAL this leg needs, on a table it created and no publication covers — the leg is
+/// about how far the server's WAL has moved, not about what the slot decodes.
 ///
-/// The casts are load-bearing, not decoration. Left untyped, the server resolves
-/// `generate_series(1, $1)` to its **int4** overload and reports `$1` as `int4`, which tokio-postgres
-/// then refuses to fill from an `i64` (`cannot convert between the Rust type i64 and the Postgres
-/// type int4`) — the pg17 leg found that out in 2 s. Naming the parameter's type picks the `int8`
-/// overload and matches the `bigint` the `id` column is, so the count the leg asks for is the count
-/// the server is told to generate.
-async fn write_wal(admin: &Client, tbl: &str, rows: i64) -> Result<()> {
-    let written = admin
-        .execute(
-            &format!(
-                "INSERT INTO {tbl} (id, v) \
-                 SELECT g, repeat('x', 100) FROM generate_series(1::bigint, $1::bigint) AS g"
-            ),
-            &[&rows],
-        )
-        .await
-        .with_context(|| {
-            format!("writing {rows} rows into `{tbl}` to move the server's WAL forward")
-        })?;
-    if written as i64 != rows {
-        bail!("`{tbl}`: asked for {rows} rows, the server answered {written}");
+/// The id range is the leg's own state, and that is the whole reason this is a type and not a
+/// function. Every round of a WAL drive writes more rows into a table whose `id` is the PRIMARY KEY,
+/// so a `generate_series(1, n)` fixed per call is a duplicate-key error on the SECOND round
+/// (`Key (id)=(1) already exists`) — the pg17 leg hit exactly that once the drive became a loop
+/// instead of one burst. Counting the ids here makes "rounds do not collide" a property of the type
+/// rather than a rule each caller has to remember.
+///
+/// The casts are load-bearing too. Left untyped, the server resolves `generate_series(1, $1)` to its
+/// **int4** overload and reports `$1` as `int4`, which tokio-postgres then refuses to fill from an
+/// `i64` (`cannot convert between the Rust type i64 and the Postgres type int4`) — the pg17 leg found
+/// that out as well. Naming the parameters' type picks the `int8` overload and matches the `bigint`
+/// the `id` column is, so the count the leg asks for is the count the server is told to generate.
+struct WalDrive<'a> {
+    admin: &'a Client,
+    tbl: &'a str,
+    /// The id the next round starts at: one past the highest id this leg has written.
+    next_id: i64,
+}
+
+impl WalDrive<'_> {
+    fn new(admin: &Client, tbl: &str) -> WalDrive<'_> {
+        WalDrive {
+            admin,
+            tbl,
+            next_id: 1,
+        }
     }
-    Ok(())
+
+    /// Appends `rows` filler rows and returns the highest id written.
+    async fn write(&mut self, rows: i64) -> Result<i64> {
+        if rows <= 0 {
+            bail!("writing {rows} rows moves no WAL: the leg asks for a burst, not for nothing");
+        }
+        let first = self.next_id;
+        let last = first.checked_add(rows - 1).with_context(|| {
+            format!("{} rows from id {first} would overflow the id column", rows)
+        })?;
+        let written = self
+            .admin
+            .execute(
+                &format!(
+                    "INSERT INTO {} (id, v) \
+                     SELECT g, repeat('x', 100) FROM generate_series($1::bigint, $2::bigint) AS g",
+                    self.tbl
+                ),
+                &[&first, &last],
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "writing ids {first}..={last} into `{}` to move the server's WAL forward",
+                    self.tbl
+                )
+            })?;
+        if written != rows {
+            bail!(
+                "`{}`: asked for {rows} rows (ids {first}..={last}), the server answered {written}",
+                self.tbl
+            );
+        }
+        self.next_id = last + 1;
+        Ok(last)
+    }
+
+    /// Writes until the server's flush position is [`WAL_SEGMENTS_PAST_SLOT`] segments beyond `from`
+    /// (the slot's `restart_lsn`), and returns how far it actually got.
+    ///
+    /// The loop's condition is the server's own two numbers — `pg_current_wal_flush_lsn()` and the
+    /// position it read off the slot's row — through this module's LSN grammar, never a row count it
+    /// hoped would be enough and never the clock. `flush` and not `insert` is the conservative
+    /// choice: flush is never ahead of insert, so two segments of flush are at least two segments of
+    /// whatever the checkpoint measures.
+    async fn drive_past(&mut self, from: u64) -> Result<u64> {
+        let target = wal_segment_bytes(self.admin)
+            .await?
+            .saturating_mul(WAL_SEGMENTS_PAST_SLOT);
+        let mut rounds = 0u32;
+        loop {
+            rounds += 1;
+            self.write(WAL_BURST).await?;
+            let printed = self
+                .admin
+                .query_one("SELECT pg_catalog.pg_current_wal_flush_lsn()::text", &[])
+                .await
+                .context("reading the server's current WAL flush position")?
+                .get::<_, String>(0);
+            let now = parse_cursor(&printed)?;
+            // The one direction that cannot mean "write some more": the server's flush point BEHIND
+            // the WAL the slot holds. Bailing with both spellings beats grinding to the round cap on
+            // a leg whose premise is already gone.
+            let Some(gap) = now.checked_sub(from) else {
+                bail!(
+                    "the server's WAL ({printed}) is behind the WAL the slot holds ({}): nothing to \
+                     drive past, and the checkpoint that follows would have nothing to recycle either",
+                    cursor_text(from),
+                );
+            };
+            if gap >= target {
+                return Ok(gap);
+            }
+            if rounds >= WAL_DRIVE_ROUNDS {
+                bail!(
+                    "the server's WAL moved only {gap} bytes past the slot's held position ({}) in \
+                     {rounds} rounds of {} rows, and {target} were needed: the CHECKPOINT that \
+                     follows would have had nothing to recycle",
+                    cursor_text(from),
+                    WAL_BURST,
+                );
+            }
+        }
+    }
 }
 
 /// The server's WAL segment size in bytes, from `pg_catalog`: the invalidation decision is made per
@@ -408,53 +496,6 @@ async fn wal_segment_bytes(admin: &Client) -> Result<u64> {
     setting
         .parse::<u64>()
         .with_context(|| format!("parsing wal_segment_size = {setting:?} as a byte count"))
-}
-
-/// Writes WAL until the server's flush position is [`WAL_SEGMENTS_PAST_SLOT`] segments beyond `from`
-/// (the slot's `restart_lsn`), and returns how far it actually got.
-///
-/// The loop's condition is the server's own two numbers — `pg_current_wal_flush_lsn()` and the
-/// position it read off the slot's row — through this module's LSN grammar, never a row count it
-/// hoped would be enough and never the clock. `flush` and not `insert` is the conservative choice:
-/// flush is never ahead of insert, so two segments of flush are at least two segments of whatever
-/// the checkpoint measures.
-async fn drive_wal_past(admin: &Client, tbl: &str, from: u64) -> Result<u64> {
-    let target = wal_segment_bytes(admin)
-        .await?
-        .saturating_mul(WAL_SEGMENTS_PAST_SLOT);
-    let mut rounds = 0u32;
-    loop {
-        rounds += 1;
-        write_wal(admin, tbl, WAL_BURST).await?;
-        let printed = admin
-            .query_one("SELECT pg_catalog.pg_current_wal_flush_lsn()::text", &[])
-            .await
-            .context("reading the server's current WAL flush position")?
-            .get::<_, String>(0);
-        let now = parse_cursor(&printed)?;
-        // The one direction that cannot mean "write some more": the server's flush point BEHIND the
-        // WAL the slot holds. Bailing with both spellings beats grinding to the round cap on a leg
-        // whose premise is already gone.
-        let Some(gap) = now.checked_sub(from) else {
-            bail!(
-                "the server's WAL ({printed}) is behind the WAL the slot holds ({}): nothing to \
-                 drive past, and the checkpoint that follows would have nothing to recycle either",
-                cursor_text(from),
-            );
-        };
-        if gap >= target {
-            return Ok(gap);
-        }
-        if rounds >= WAL_DRIVE_ROUNDS {
-            bail!(
-                "the server's WAL moved only {gap} bytes past the slot's held position ({}) in \
-                 {rounds} rounds of {} rows, and {target} were needed: the CHECKPOINT that follows \
-                 would have had nothing to recycle",
-                cursor_text(from),
-                WAL_BURST,
-            );
-        }
-    }
 }
 
 /// Puts the bound on the server, takes it off again, and waits for each to land — see
@@ -665,7 +706,8 @@ async fn invalidate_by_wal_removal(
 
     // WAL first: the advance can only put a slot at a position the server has actually reached, so
     // on a cluster with nothing written there would be nowhere to advance to.
-    write_wal(admin, tbl, WAL_BURST).await?;
+    let mut wal = WalDrive::new(admin, tbl);
+    wal.write(WAL_BURST).await?;
     // The row BEFORE the advance. "It moved" is a comparison against this, not a hope: a slot that
     // already stood where the advance left it would mean the leg is naming a position it never gave.
     let at_before = slot
@@ -739,7 +781,7 @@ async fn invalidate_by_wal_removal(
              past the WAL it holds"
         )
     })?;
-    let driven = drive_wal_past(admin, tbl, held).await?;
+    let driven = wal.drive_past(held).await?;
 
     set_keep_size(admin, base, "0").await?;
     admin
