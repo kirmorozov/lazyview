@@ -1396,12 +1396,12 @@ self_test() {
   #     class of hole -- a gate that reads what is there instead of what must be there.
   local leg_pin='
     build-read                boundaries                  cursor                    ddl-check
-    fence                     flags                       generic                   items
-    metrics                   pg-source-tests             pgsrc-catalog             pgsrc-fn-vocab
-    pgsrc-group-scope         pgsrc-jsonb-units           pgsrc-walsender-tests     preflight
-    publication-truncate      ready                       row-decode                row-image-layout
-    slot                      smoke                       transport                 transport-tls-pg17-tls
-    truncation
+    export-snapshot           fence                       flags                     generic
+    items                     metrics                     pg-source-tests           pgsrc-catalog
+    pgsrc-fn-vocab            pgsrc-group-scope           pgsrc-jsonb-units         pgsrc-walsender-tests
+    preflight                 publication-truncate        ready                     row-decode
+    row-image-layout          slot                        smoke                     transport
+    transport-tls-pg17-tls    truncation
   '
   local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
   # the names as the directory declares them: the same lines the readers parse, with any quoting the
