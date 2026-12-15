@@ -59,9 +59,11 @@
 //!   PostgreSQL arm still refuses [`PgItem::Row`] rather than feeding it: `feed_rows` is the MySQL
 //!   family's shape, and the feed that carries a `RowImage::Pg` to it is PR S2j. This layer resolves
 //!   a relation, reads cells, and never applies anything.
-//! - **Resuming from a saved position**: the reader starts where the slot says, which is right while
-//!   the engine's saved position for this family can only be the slot's own. PR S3c adds the fence
-//!   ([`Open`]'s two values are what it compares) and the re-anchor.
+//! - **Resuming from a saved position**: landed with PR S3c. The caller says where it is
+//!   ([`Config::resume_from`]), [`super::slot::admission`] decides — before `START_REPLICATION` — whether
+//!   that stream may start at all (a lost, gone or recreated slot is one clean stop, never a resume and
+//!   never a rebuild), and [`PgReader::flush_and_ack`] puts each flush's ack behind its durable save.
+//!   Feeding the rows is still the row above.
 //! - **The publication**: S2d's preflight creates and checks it; this layer only names it.
 
 use anyhow::{anyhow, Context, Result};
@@ -458,6 +460,57 @@ pub struct SlotLag {
     pub keep_size_bytes: Option<u64>,
 }
 
+/// Where a stream is asked to start, and the only arm of it that ever makes a slot (PR S3c).
+///
+/// Two arms, because there are exactly two honest answers to "where does this stream start?": a run
+/// with no saved position of its own, and a run that has one. There is deliberately **no** "start
+/// wherever the slot happens to be, I have no position" arm: that is the case where silently
+/// following the slot loses every change between the saved cursor and the slot's point and leaves the
+/// views wrong while they report themselves fresh, and an arm that reads as "I don't care" is how it
+/// comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeFrom {
+    /// The caller has no saved position — this is the first stream this instance opens from this
+    /// slot. [`PgReader::connect`] then makes the slot if the server has none ([`Slot::create`],
+    /// failover-ready) and reuses the one that is already there, which is the only place in this
+    /// module that creates one. The first build's slot is NOT made here: `CREATE_REPLICATION_SLOT …
+    /// SNAPSHOT 'export'` in [`super::build`] makes that pair, and a stream that follows a build has
+    /// a position to name and so comes under [`Self::Saved`].
+    FirstStream,
+    /// The position the views durably applied — the engine's `persisted_at`, the number its
+    /// `persist_position` wrote to the meta store, in the same form [`super::slot::cursor_text`]
+    /// renders for `materialized_views.source_cursor`. This arm **never creates a slot**: the server
+    /// is asked what it has, and [`super::slot::admission`] decides whether the stream may start from
+    /// it at all. A saved `0` is a position claim (`0/0` is no PostgreSQL stream's position), so this
+    /// arm stops on it rather than treating it as "nothing saved"; a run that means "no position"
+    /// says so with [`Self::FirstStream`].
+    Saved(u64),
+}
+
+/// What one PostgreSQL flush cost or bought, as [`PgReader::flush_and_ack`] answered it (PR S3c).
+///
+/// A plain record of what happened, with nothing to act on inside it: the caller (the engine's stream
+/// task, and above it the supervisor) owns the one retry and restart policy. What it does allow is
+/// saying *why* a flush did not move: the three reasons are distinguishable from here — refused by the
+/// fence, refused by a failed save (`Err`), or past the batch the fence can answer for — and each
+/// costs something different to the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flushed {
+    /// The fence's answer for the batch this flush covered.
+    pub verdict: crate::source::FenceVerdict,
+    /// The position the server was told to discard WAL up to — the position the caller's save
+    /// confirmed. `None`: nothing was acked (the fence refused, the batch was unanswerable, or the
+    /// save failed), the slot still holds the WAL a restart will read again, and the saved cursor
+    /// still names where the views really are.
+    pub acked: Option<u64>,
+    /// Re-open the stream at the saved cursor before the next flush: the batch passed
+    /// [`super::fence::MAX_UNACKED`], so no single snapshot question can answer for every transaction
+    /// the stream delivered, and an ack is the one thing that must never happen on such a batch. The
+    /// reader keeps no state a reconnect cannot rebuild, so this is the caller's `close` and a fresh
+    /// [`PgReader::connect`] with the same [`ResumeFrom::Saved`] — which the gate then re-checks.
+    pub restart: bool,
+}
+
 /// What a stream is opened on: where, as what, and how long to wait for it.
 pub struct Config<'a> {
     /// The source's connection string — the same form the target's is, TLS rules included.
@@ -471,15 +524,34 @@ pub struct Config<'a> {
     pub connect_timeout: std::time::Duration,
     /// How often to tell the server what we have durably read.
     pub status_interval: std::time::Duration,
+    /// Where the stream is asked to start, and what the reader may therefore do to the slot: see
+    /// [`ResumeFrom`]. This is the number [`super::slot::admission`] compares the slot's
+    /// `confirmed_flush_lsn` against before `START_REPLICATION` — one gate, one call site.
+    pub resume_from: ResumeFrom,
 }
 
 impl PgReader {
-    /// Opens both sessions and starts streaming, leaving nothing behind when it fails.
+    /// Opens both sessions and starts streaming, or stops with the operator's line — and leaves the
+    /// slot exactly as it found it either way.
     ///
-    /// The slot is created if it does not exist ([`Slot::create`], failover-ready) and reused when
-    /// the server already has it under this instance's name — the normal case after a restart, where
-    /// the slot's `confirmed_flush_lsn` IS the resume point (S2c's documented caller's half). A slot
-    /// of someone else's name is never touched: the name this uses carries this instance's id.
+    /// **The gate.** [`super::slot::admission`] is the one function that decides whether a stream may
+    /// start from a saved cursor, and this is its one call site: it runs on a read of
+    /// `pg_replication_slots` *before* `START_REPLICATION`, because the server cannot be trusted to
+    /// say no — a logical stream is restored at the slot's own point whatever position this side asks
+    /// for (see [`super::transport`]'s arm), so a slot that is lost, gone, or advanced past the saved
+    /// cursor would deliver a silently short stream and views that report themselves fresh. Every
+    /// stop returns one `Err` whose message is [`super::slot::ResumeVerdict::message`]: the slot, the
+    /// server's own word, the positions, and the play. A stop creates, advances and drops nothing,
+    /// rebuilds nothing, and leaves the views and the saved cursor where they were. A later
+    /// server-identity check (another cluster, a diverged timeline: PR H3's) belongs IN FRONT of this
+    /// call, not beside it (lv-super's ruling of 2026-12-15, so that the two can never disagree).
+    ///
+    /// **The slot.** [`ResumeFrom::Saved`] never creates one: a run that has a position to resume from
+    /// and no slot has lost the WAL that position lives in, and making a fresh slot there would start
+    /// the stream at the server's *current* point — the silent gap the gate exists to refuse.
+    /// [`ResumeFrom::FirstStream`] is the arm that makes the slot (failover-ready, this instance's
+    /// name) when the server has none, and reuses the one that is there; it too refuses a slot the
+    /// server has marked lost.
     pub async fn connect(cfg: &Config<'_>) -> Result<Self> {
         // The target's own connect: one definition of what a PostgreSQL session's TLS means in this
         // crate (`crate::tls` is the one client-config builder), and the same session settings,
@@ -493,25 +565,74 @@ impl PgReader {
         .await
         .context("opening the catalog session of the PostgreSQL source")?;
         let slot = Slot::for_instance(conn.client, cfg.instance_id);
-        let start = match slot.create().await {
-            Ok(at) => at,
-            // The restart case: the slot is the one we want, and its position is where we resume.
-            Err(e) if is_already_there(&e) => slot
-                .current()
-                .await
-                .with_context(|| format!("reading back the existing slot `{}`", slot.name()))?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "the slot `{}` answered `already exists` and then was not there to read",
-                        slot.name()
-                    )
-                })?
-                .confirmed_flush_lsn
-                .unwrap_or_default(),
-            Err(e) => {
-                return Err(e).with_context(|| format!("creating the slot `{}`", slot.name()))
-            }
+        // 1. What the server has under this instance's name. The two arms differ in exactly one
+        //    thing: [`ResumeFrom::FirstStream`] may make the slot, [`ResumeFrom::Saved`] may not.
+        //    Both end with the row, because both ask the same gate about it below.
+        let mut created_at: Option<u64> = None;
+        let state = match cfg.resume_from {
+            // The resume path never reaches for `Slot::create`: a run with a position to return to
+            // and no slot has lost the WAL that position lives in, and a slot made now starts at the
+            // server's CURRENT point — the silent gap this arm exists to refuse. `None` here is the
+            // row that is not there, which the gate answers as [`super::slot::ResumeVerdict::Gone`].
+            // One read of the catalog per stream start, never per event.
+            ResumeFrom::Saved(_) => slot.current().await.with_context(|| {
+                format!("reading the replication slot `{}`", slot.name())
+            })?,
+            ResumeFrom::FirstStream => match slot.create().await {
+                Ok(at) => {
+                    created_at = Some(at);
+                    slot.current()
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "the server created the slot `{}` and then did not name it in \
+                                 pg_replication_slots",
+                                slot.name()
+                            )
+                        })?
+                }
+                // The restart case: the slot of this instance's name is already there, and it is the
+                // one this stream wants. Asked of the same gate as every other row, so a slot the
+                // server killed is a stop with the operator's line rather than a `START_REPLICATION`
+                // that dies on the server's own words.
+                Err(e) if is_already_there(&e) => slot
+                    .current()
+                    .await
+                    .with_context(|| format!("reading back the existing slot `{}`", slot.name()))?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "the slot `{}` answered `already exists` and then was not there to read",
+                            slot.name()
+                        )
+                    })?,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("creating the slot `{}`", slot.name()))
+                }
+            },
         };
+        // 2. THE gate. One function, one call site (lv-super's ruling of 2026-12-15, so PR H3's
+        //    server-identity check can be put in front of this call and beside nothing). A saved
+        //    cursor is what the caller claims the views durably applied; `FirstStream` claims none and
+        //    so asks only the questions the server can answer.
+        let saved = match cfg.resume_from {
+            ResumeFrom::Saved(at) => Some(at),
+            ResumeFrom::FirstStream => None,
+        };
+        let verdict = super::slot::admission(state.as_ref(), saved);
+        if verdict.is_stop() {
+            // One line, the operator's whole path, and nothing changed: no slot made or moved, no
+            // view touched, nothing rebuilt, the saved cursor where it was.
+            return Err(anyhow!("{}", verdict.message(slot.name())));
+        }
+        // Where the server will really restore the stream: its own point, which the gate just proved
+        // is at or behind the saved cursor. At it, the stream delivers from where the views are;
+        // behind it, it repeats transactions the core has already applied — the safe direction, and
+        // possible because nothing was ever acked past the saved cursor.
+        let start = state
+            .as_ref()
+            .and_then(|st| st.confirmed_flush_lsn)
+            .or(created_at)
+            .unwrap_or_default();
         let opts = Options {
             connect_timeout: cfg.connect_timeout,
             status_interval: cfg.status_interval,
@@ -769,6 +890,15 @@ impl PgReader {
     /// one more xid to check (S3a). A consumer that acks every flush keeps the batch to the
     /// transactions of one flush; one that stops acking gets [`super::fence::MAX_UNACKED`] and
     /// then `Unknown`, not an unbounded `Vec`.
+    ///
+    /// **A flush never calls this directly: [`PgReader::flush_and_ack`] does, after its durable
+    /// save** (PR S3c). An ack moves what the server discards, so it may only name a position the meta
+    /// store already holds — an ack that ran ahead of the saved cursor would delete the WAL the
+    /// restart needs to catch up, and the gap would be permanent (`src/engine/state.rs`'s
+    /// `persist_position` is the save that has to come first, and
+    /// [`super::slot::admission`] is what the next connect checks against it). This stays `pub` for
+    /// the legs that drive the protocol directly; the ordering is the flush's rule, not each caller's
+    /// judgement.
     pub fn acknowledge(&mut self, durable: u64) {
         self.stream.acknowledge(durable);
         self.unacked.acked_up_to(durable);
@@ -783,7 +913,11 @@ impl PgReader {
     /// sequence on one transaction, so the flush that opens its own read transaction (S3c) fences
     /// **before** opening it, never inside it. Never a delay, never a retry, never an `Err`: a
     /// verdict, plus the error behind an `Unknown` if the session could not be asked.
-    #[allow(dead_code)] // the flush that fences before it promotes its cursor is PR S3c; the live leg (tests/pgsrc_fence.rs) already drives it
+    ///
+    /// A flush does not call this on its own: [`PgReader::flush_and_ack`] is the flush's entry point
+    /// and puts this first in the order that keeps the ack behind the durable save. It is separate
+    /// because the live legs of `tests/pgsrc_fence.rs` drive the verdict by itself, and because a
+    /// caller that only wants to know (a gauge, a diagnostic) must never be handed the ack with it.
     pub async fn fence(&mut self) -> super::fence::Outcome {
         super::fence::visibility(self.slot.client(), &self.unacked).await
     }
@@ -791,9 +925,88 @@ impl PgReader {
     /// What [`PgReader::fence`] still owes a verdict for: the `Begin`s recorded since the last
     /// [`PgReader::acknowledge`], oldest first. The live leg asserts this against the transactions
     /// it streamed, so the batch and the stream cannot silently disagree.
-    #[allow(dead_code)] // read by tests/pgsrc_fence.rs today; the flush's own accounting is PR S3c
+    ///
+    /// A flush does not read this to decide anything: [`PgReader::flush_and_ack`] is the flush's call,
+    /// and it is the only one that acks. This is what its live legs assert against.
     pub fn unacked(&self) -> &[super::fence::Unacked] {
         self.unacked.as_slice()
+    }
+
+    /// The PostgreSQL flush, in the one order that is safe: **fence, then the caller's durable save,
+    /// then the ack** (PR S3c — the ordering [`super::slot::ResumeVerdict`]'s doc quotes from
+    /// `src/engine/flush.rs` and `src/engine/state.rs`, here as code).
+    ///
+    /// `through` is the boundary this flush is closing: a [`PgItem::Commit`]'s `end`, the only
+    /// position WAL may be released up to (never a `Begin`'s `final_lsn`, which would discard a
+    /// transaction that was not finished). `persist` is the caller's own durable save of that
+    /// position — the meta store's `persist_position`, which answers `Ok(())` only once the write is
+    /// committed and the engine's `persisted`/`persisted_at` have moved with it.
+    ///
+    /// The three steps, and why their order is the contract and not a style choice:
+    ///
+    /// 1. [`PgReader::fence`] first, over the batch the stream delivered since the last ack. A
+    ///    `NotYet` or `Unknown` costs this flush and nothing else — no save, no ack, the batch still
+    ///    owes its verdict, the views keep what they last applied ("a lost verdict costs a flush,
+    ///    never a view", [`super::fence]). Nothing is ever acked on a batch the fence could not
+    ///    answer for as a whole.
+    /// 2. `persist(through)` second, and only on an `Exact`. If the save fails, this returns that
+    ///    error and **the ack is never sent**: the slot keeps the WAL, the restart re-reads from the
+    ///    position the meta store really holds, and the transactions in between arrive a second time
+    ///    (the core's de-duplication is the answer to that). Acking first would be the data-loss bug
+    ///    this ordering exists to keep out: by the time the restart asked, the WAL that filled the
+    ///    hole would be gone, and the saved cursor would be the only witness.
+    /// 3. [`PgReader::acknowledge`] last, with exactly the position `persist` confirmed and no further.
+    ///    That position is what the next [`PgReader::connect`] hands [`super::slot::admission`] as
+    ///    [`ResumeFrom::Saved`], which is how the two halves of the promise meet.
+    ///
+    /// A batch that grew past [`super::fence::MAX_UNACKED`] — the fence's own `Unknown`, with
+    /// [`super::fence::Batch::is_unsure`] set — is not a wait: it says the stream and the saved cursor
+    /// have drifted too far apart for one question to answer for, and the answer is to stop reading and
+    /// re-open the stream at the saved cursor, which is what [`Flushed::restart`] tells the caller to
+    /// do. Nothing here retries or waits: the one retry policy is the supervisor's (S3a's ruling).
+    pub async fn flush_and_ack<F, Fut>(
+        &mut self,
+        through: u64,
+        persist: F,
+    ) -> Result<Flushed>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let outcome = self.fence().await;
+        if outcome.verdict != crate::source::FenceVerdict::Exact {
+            let restart = self.unacked.is_unsure();
+            if restart {
+                warn!(
+                    "the fence cannot answer for the {} transactions this stream delivered since \
+                     the last ack: the stream must be re-opened at the saved cursor before the next \
+                     flush (nothing was acked)",
+                    self.unacked.as_slice().len(),
+                );
+            } else if let Some(e) = &outcome.error {
+                warn!(
+                    "the PostgreSQL xid fence did not answer Exact for this flush ({:?}): {e:#}, \
+                     nothing saved and nothing acked",
+                    outcome.verdict,
+                );
+            }
+            return Ok(Flushed {
+                verdict: outcome.verdict,
+                acked: None,
+                restart,
+            });
+        }
+        persist(through)
+            .await
+            .with_context(|| "the flush's durable save of the PostgreSQL cursor failed")?;
+        // The save is committed: from here the ack may name this position, because a restart from it
+        // re-reads everything the WAL still holds and nothing less.
+        self.acknowledge(through);
+        Ok(Flushed {
+            verdict: crate::source::FenceVerdict::Exact,
+            acked: Some(through),
+            restart: false,
+        })
     }
 
     /// What this instance's slot looks like from here, measured once per flush (PR S2i): the two

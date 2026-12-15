@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use common::pg;
 use lazyview::pgsrc::fence::{visibility, Batch, Outcome};
 use lazyview::pgsrc::slot::{slot_name, Slot};
-use lazyview::pgsrc::stream::{Config, PgItem, PgReader};
+use lazyview::pgsrc::stream::{Config, PgItem, PgReader, ResumeFrom};
 use lazyview::source::FenceVerdict;
 
 /// How long one `next_item` may take before the leg calls the session dead. The DSN pins
@@ -131,6 +131,7 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");

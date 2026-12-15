@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use common::{pg, wait_until};
 use lazyview::pgsrc::slot::Slot;
-use lazyview::pgsrc::stream::{Config, PgItem, PgReader, SlotLag};
+use lazyview::pgsrc::stream::{Config, PgItem, PgReader, SlotLag, ResumeFrom};
 use tokio_postgres::Client;
 
 /// The reader reports an acked position within this interval, and the legs wait on it to see
@@ -340,6 +340,7 @@ async fn open_reader(dsn: &str, instance: &str, publication: &str) -> PgReader {
         publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: STATUS_INTERVAL,
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION")

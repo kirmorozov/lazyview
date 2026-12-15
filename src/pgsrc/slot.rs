@@ -50,6 +50,18 @@
 //! server, including that the verdict path never moves
 //! [`Metrics::full_rebuilds`](crate::metrics::Metrics::full_rebuilds).
 //!
+//! The fourth answer is the one no column shows, and it belongs here too rather than in the stream
+//! that would otherwise rediscover it wrong: a slot that is there, ours and usable, but **restored
+//! ahead of the cursor lazyview saved** (recreated, or advanced, behind its back). Starting such a
+//! stream skips every change in between and leaves the views wrong while they report themselves
+//! fresh, because PostgreSQL resumes a logical stream at the slot's own point and ignores the
+//! position in `START_REPLICATION` ([`crate::pgsrc::transport`]). [`admission`] is the ONE answer to
+//! "may this stream start from the saved cursor?" — the only place the saved cursor and the slot's
+//! position are compared, with one call site in [`crate::pgsrc::stream::PgReader::connect`]. It is
+//! the gate that protects the engine's save-then-ack ordering (save the position durably, only then
+//! let the server discard WAL), which the enum's doc quotes from `src/engine/flush.rs` and
+//! `src/engine/state.rs`; the live legs of both are named there.
+//!
 //! [`pg_replication_slots.invalidation_reason`]: https://www.postgresql.org/docs/current/view-pg-replication-slots.html
 //!
 //! [`pg_create_logical_replication_slot`]: https://www.postgresql.org/docs/19/functions-admin.html
@@ -249,6 +261,54 @@ pub struct SlotState {
 /// again on their own and a recreated slot does not bring them back.
 /// [`crate::metrics::Metrics::full_rebuilds`] is the counter such a thing would move, and the leg
 /// `tests/pgsrc_slot.rs` names holds it still while the verdict is what a live server answered.
+///
+/// # The fourth answer: a slot restored AHEAD of the saved cursor
+///
+/// [`admission`] adds one case that no server column can tell us, and it is the reason this enum is
+/// the one place the question is answered. The row is there, ours and usable, and its
+/// `confirmed_flush_lsn` is **ahead** of the cursor lazyview saved. Nothing in the catalog looks
+/// wrong — which is exactly what makes it dangerous. `START_REPLICATION` carries no position the
+/// server honours for a logical slot (see [`crate::pgsrc::transport`]'s arm: PostgreSQL resumes at
+/// the slot's own restored point, and 17 and up refuse a start point *below* `confirmed_flush_lsn`
+/// rather than rewinding to it), so starting now delivers the WAL from the slot's point and silently
+/// skips every transaction between the saved cursor and it. Those transactions never reach the
+/// views, and the run reports itself fresh — a wrong answer given silently, so a stop.
+///
+/// The state arrives from outside: a DBA who "fixed" a lost slot by dropping and re-creating it, a
+/// slot restored from another node, a hand-run `pg_replication_slot_advance`. In every one of those
+/// the WAL is present and a rebuild is the only honest way forward — and lazyview still does not
+/// take it itself, see [`ResumeVerdict::message`]. The live leg that pins it on a server that really
+/// moved the slot is `tests/pgsrc_stream.rs`'s
+/// `pgsrc_stream_an_older_cursor_than_the_slot_stops`.
+///
+/// # The ordering these four answers guard: save, then ack
+///
+/// A stream may ask the server to discard WAL only for transactions whose position is **already in
+/// the meta store**. Acking ahead of the saved cursor and crashing in between leaves a hole the WAL
+/// cannot fill any more: the restart reads from what was saved, and the events in the gap were
+/// discarded by the ack. Saving first and acking second therefore is not a style choice, and the
+/// engine's flush already has that shape — `src/engine/flush.rs`'s `flush()`, step (6):
+///
+/// ```text
+///             // (6) Save state.
+///             if let Err(e) = self.persist_state().await {
+/// ```
+///
+/// and inside it `src/engine/state.rs`'s `persist_position` moves the two fields an ack may never
+/// pass, and only after the write itself succeeded:
+///
+/// ```text
+///         self.persisted = pos.clone();
+///         self.persisted_at = pos.clone();
+/// ```
+///
+/// with its own words for what that buys: "A failed write therefore leaves both at the previous
+/// boundary, which is what we want: the restart re-reads events from a position that was really
+/// saved." So the PostgreSQL ack moves to `persisted_at` and nowhere further, the client pins that
+/// position into [`crate::pgsrc::stream::Config::resume_from`], and [`admission`] refuses to start a
+/// stream whose slot is restored past it. The live proof of the ordering — a flush whose save fails
+/// costs a retry, never an ack — is `tests/pgsrc_stream.rs`'s
+/// `pgsrc_stream_save_then_ack_never_acks_past_a_saved_position`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeVerdict {
     /// The row is there and the server marks nothing wrong with it: resume from its
@@ -273,11 +333,36 @@ pub enum ResumeVerdict {
     /// No row at all: someone dropped the slot (or this server never had it), so there is neither a
     /// position to resume from nor a cause to name.
     Gone,
+    /// The row is there, ours and usable, but the server would restore the stream **past** the cursor
+    /// lazyview saved: `flushed_at` is ahead of it, and everything in between is skipped without a
+    /// word from the server. A stop, never a resume (the views would end up wrong and report
+    /// themselves fresh) and never a rebuild of lazyview's own choosing. Built only by [`admission`],
+    /// which is the one place the saved cursor is compared with the slot — [`Slot::resume_verdict`]
+    /// cannot know the saved cursor and answers [`ResumeVerdict::Usable`] for this row.
+    Recreated {
+        /// Where the slot would really restore the stream: its `confirmed_flush_lsn`.
+        flushed_at: u64,
+        /// Where lazyview saved the stream: the cursor it asked to resume at. The line prints both,
+        /// because the distance between them is what the operator has to judge, and a message that
+        /// named one position made them go and ask the server for the other.
+        saved: u64,
+    },
 }
 
 impl ResumeVerdict {
+    /// Whether this verdict means "do not start this stream from this slot" — the three stops
+    /// together. Every one of them is a clean stop, never a rebuild.
+    pub fn is_stop(&self) -> bool {
+        matches!(
+            self,
+            Self::Lost { .. } | Self::Gone | Self::Recreated { .. }
+        )
+    }
+
     /// Whether this verdict means "do not resume from this slot" — the two lost shapes together.
-    /// Both are a clean stop, never a rebuild.
+    /// Both are a clean stop, never a rebuild. A slot that is merely ahead of the saved cursor is
+    /// not one of them: its WAL is there, which is why [`Self::is_stop`] is the question a stream
+    /// asks before it starts.
     pub fn is_lost(&self) -> bool {
         matches!(self, Self::Lost { .. } | Self::Gone)
     }
@@ -324,6 +409,23 @@ impl ResumeVerdict {
                  then create the slot again and start ONCE with LAZYVIEW_START_MODE=rebuild, which \
                  rebuilds the views from a new snapshot; lazyview never does that by itself"
             ),
+            ResumeVerdict::Recreated { flushed_at, saved } => format!(
+                "replication slot {slot} is restored ahead of the position lazyview saved: the \
+                 server would resume the stream at {} while the saved cursor is at {}, so every \
+                 change between the two would be skipped and the views would keep it wrong while \
+                 reporting themselves fresh. lazyview stops here rather than start such a stream, \
+                 and it does not rebuild the view from scratch around a slot it did not make: it \
+                 never creates, advances or drops a slot of this name. The operator's play: find \
+                 out what recreated or advanced the slot behind lazyview's back (a hand-run \
+                 pg_replication_slot_advance, a slot restored from another node, a drop-and-recreate \
+                 that followed an earlier loss) so it does not happen again; the slot cannot be \
+                 moved back to the saved position — PostgreSQL only ever moves a slot forward — so \
+                 when the stream cannot simply be started from where the views are, the one way \
+                 forward is to start ONCE with LAZYVIEW_START_MODE=rebuild, which rebuilds the views \
+                 from a new snapshot; lazyview never does that by itself",
+                cursor_text(*flushed_at),
+                cursor_text(*saved)
+            ),
         }
     }
 }
@@ -344,6 +446,59 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
             flushed_at: st.confirmed_flush_lsn,
         },
         Some(_) => ResumeVerdict::Usable,
+    }
+}
+
+/// **The one answer to "may this stream start from the saved cursor?"** — the whole of PR S3c's
+/// contract, and the only place the two positions are ever compared.
+///
+/// `state` is the row [`Slot::current`] read for the slot of our name and kind (`None`: no row),
+/// `saved` the cursor the meta store holds — the position the views durably applied, which is what
+/// [`crate::pgsrc::stream::Config::resume_from`] carries. `None` means the caller claims no saved
+/// position at all and asks to start at the slot's own restored point (what a build's first stream
+/// does with the position [`super::build::resume_from`] returned): nothing can then be ahead of it,
+/// so the fourth case cannot fire and only what the server reports decides. `Some(0)` is **not** the
+/// same claim — it says a position was saved and it was `0/0`, which no PostgreSQL stream ever is;
+/// the gate treats it as a saved cursor and stops, which is what makes "someone deleted the meta
+/// store's row" a refusal instead of a run that rebuilds nothing and reports itself fresh.
+///
+/// The caller starts nothing unless this answers [`ResumeVerdict::Usable`]; every other answer is a
+/// clean stop that prints [`ResumeVerdict::message`] and leaves the views and the saved cursor
+/// exactly as they were.
+///
+/// Four cases, and the fourth is the one the server cannot see:
+///
+/// 1. **usable, restored at the saved cursor** — resume;
+/// 2. **lost** (the server killed it: WAL removed, vacuumed away, `wal_level` changed) — stop;
+/// 3. **gone** (no row: dropped, or never made) — stop. The reader never creates a slot of this name
+///    itself: silently making a missing slot would start the stream at the server's *current*
+///    position and lose every change in between without a word, which is what "gone" means here;
+/// 4. **recreated** — usable, but its `confirmed_flush_lsn` is ahead of `saved`. PostgreSQL restores
+///    a logical stream at the slot's own point and ignores the position in `START_REPLICATION` (see
+///    [`crate::pgsrc::transport`]), so a resume now silently skips the transactions in between and
+///    the views end up wrong while reporting themselves fresh. Stop.
+///
+/// No answer rebuilds anything: see the enum's "**There is no rebuild arm**" above, and the
+/// save-then-ack ordering this fourth case exists to protect. lv-super's ruling of 2026-12-15 asks
+/// that a later server-identity check (another cluster, a diverged timeline, PR H3's) be put IN FRONT
+/// of this function rather than beside it: one gate, one call site, so the two can never disagree.
+pub fn admission(state: Option<&SlotState>, saved: Option<u64>) -> ResumeVerdict {
+    let verdict = verdict_of(state);
+    // The stops the server itself reports come first: their line names the gone position and the
+    // cause, and a slot that is both lost and ahead of the cursor has lost its WAL — the worse of
+    // the two things to tell the operator, and the one with a cause to fix.
+    if verdict.is_lost() {
+        return verdict;
+    }
+    // Usable: the one comparison this function exists for. A slot that has never flushed answers
+    // NULL, and the restored point is then the one its create took — the position a build's own
+    // `resume_from` returns — so there is nothing to compare and nothing to skip.
+    match (state.and_then(|st| st.confirmed_flush_lsn), saved) {
+        (Some(at), Some(saved)) if at > saved => ResumeVerdict::Recreated {
+            flushed_at: at,
+            saved,
+        },
+        _ => ResumeVerdict::Usable,
     }
 }
 
@@ -1454,14 +1609,16 @@ mod tests {
             "{line}: the gone arm names the same one start the lost arm names"
         );
 
-        // The guarantee is structural, not a string: the enum has exactly these three arms, so a
+        // The guarantee is structural, not a string: the enum has exactly these four arms, so a
         // future "or just rebuild it" has nowhere to go but a compile error here. (The match below
-        // is exhaustive, which is the assertion; the tags only make which three arms visible.)
+        // is exhaustive, which is the assertion; the tags only make which four arms visible.) None
+        // of the four is a rebuild, and PR S3c's fourth arm is the stop that keeps it that way.
         fn arm(v: &ResumeVerdict) -> &'static str {
             match v {
                 ResumeVerdict::Usable => "usable",
                 ResumeVerdict::Lost { .. } => "lost",
                 ResumeVerdict::Gone => "gone",
+                ResumeVerdict::Recreated { .. } => "recreated",
             }
         }
         let arms: Vec<&str> = [&ok, &whyless, &fresh, &gone]
@@ -1491,6 +1648,179 @@ mod tests {
             m.snapshot().full_rebuilds,
             before + 1,
             "the counter this test reads is live"
+        );
+    }
+
+    /// PR S3c's case (b): the slot of our name is **not there**, and that is a clean stop — one line,
+    /// nothing made, nothing rebuilt.
+    ///
+    /// What the gate answers is only half of this; the other half is what it refuses to be clever
+    /// about. The reader used to make a missing slot (S2c's "caller's half"), and on a run that has a
+    /// saved cursor that is the worst possible recovery: a slot created now starts at the server's
+    /// CURRENT point, so every change since the saved cursor is skipped, the views keep the hole, and
+    /// the run reports itself fresh. `tests/pgsrc_stream.rs`'s
+    /// `pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made` proves the server-side half
+    /// (no row afterwards, the views and the cursor untouched); this pins the decision and the line.
+    #[test]
+    fn missing_slot_stops_not_rebuilds() {
+        let saved = 0x1C29_8628u64;
+        let v = admission(None, Some(saved));
+        assert_eq!(v, ResumeVerdict::Gone, "no row is no position to resume from");
+        assert!(v.is_stop(), "and that is a stop");
+        assert!(v.is_lost(), "with nothing left to read, it is also a lost slot");
+        let line = v.message("lv_orders_eu_1");
+        for want in [
+            "lv_orders_eu_1",
+            "does not exist",
+            "lazyview stops here",
+            "does not rebuild the view from scratch",
+            "cannot be replayed",
+            "does not bring them back",
+            "LAZYVIEW_START_MODE=rebuild",
+            "lazyview never does that by itself",
+        ] {
+            assert!(line.contains(want), "the operator's line must carry {want}:\n{line}");
+        }
+        assert!(
+            !line.contains("0/0"),
+            "a slot that is not there has no position to print as a place to resume from:\n{line}"
+        );
+        // And the claim the contract makes for the whole stop: the rebuild arm does not exist to be
+        // reached. The counter such a thing would move is read here with the control that makes the
+        // zero mean something (the same pattern `a_lost_slot_is_a_stop_that_names_its_position` uses).
+        let m = crate::metrics::Metrics::default();
+        let before = m.snapshot().full_rebuilds;
+        for at in [saved, 0, u64::MAX] {
+            let stop = admission(None, Some(at));
+            assert_eq!(stop, ResumeVerdict::Gone, "no row is a stop at any position");
+            let _ = stop.is_stop();
+            let _ = stop.message("lv_orders_eu_1");
+        }
+        assert_eq!(
+            m.snapshot().full_rebuilds,
+            before,
+            "a missing slot stops the stream; it never rebuilds a view"
+        );
+        crate::metrics::Metrics::add(&m.full_rebuilds, 1);
+        assert_eq!(m.snapshot().full_rebuilds, before + 1, "the counter read is live");
+    }
+
+    /// PR S3c's case (c), the one no server column shows: the row is there, ours and usable, and its
+    /// `confirmed_flush_lsn` is **ahead of the cursor the client saved** — a slot someone recreated or
+    /// advanced behind lazyview's back. A stop, never a resume.
+    ///
+    /// The first assert below is the whole reason this test exists: `verdict_of`, which reads only
+    /// what the server printed, calls this row `Usable`. A stream started on it delivers the WAL from
+    /// the slot's point (the position in `START_REPLICATION` is not what PostgreSQL resumes at) and
+    /// silently skips the transactions between it and the saved cursor — views wrong, freshness
+    /// claimed, no error anywhere. Only the comparison with the saved cursor sees it, so the
+    /// comparison lives in this module, in the one gate the stream asks.
+    #[test]
+    fn an_older_cursor_than_the_slot_stops() {
+        let at = 0x1C29_8628u64;
+        let saved = at - 4_096;
+        let row = |flushed: Option<u64>| SlotState {
+            name: "lv_orders_eu_1".into(),
+            active: false,
+            restart_lsn: flushed,
+            confirmed_flush_lsn: flushed,
+            failover: true,
+            wal_status: Some("reserved".into()),
+            invalidation_reason: None,
+        };
+        let ahead = row(Some(at));
+
+        // The server's own read of this row: nothing wrong with it at all.
+        assert_eq!(verdict_of(Some(&ahead)), ResumeVerdict::Usable);
+        // The gate, asked with the saved cursor: the fourth stop.
+        let v = admission(Some(&ahead), Some(saved));
+        assert_eq!(
+            v,
+            ResumeVerdict::Recreated {
+                flushed_at: at,
+                saved
+            }
+        );
+        assert!(v.is_stop(), "a stream that would skip changes does not start");
+        assert!(
+            !v.is_lost(),
+            "its WAL is there: this is not a lost slot, it is a slot moved past the saved cursor"
+        );
+        let line = v.message("lv_orders_eu_1");
+        for want in [
+            "lv_orders_eu_1",
+            &cursor_text(at),
+            &cursor_text(saved),
+            "lazyview stops here",
+            "does not rebuild the view from scratch",
+            "LAZYVIEW_START_MODE=rebuild",
+            "lazyview never does that by itself",
+        ] {
+            assert!(line.contains(want), "the operator's line must carry {want}:\n{line}");
+        }
+        // The play must not promise what PostgreSQL cannot do: a slot's position only ever moves
+        // forward, so "put it back to the saved position" is advice nobody can follow, and the line
+        // says why the only way on is the operator's one rebuild.
+        assert!(
+            line.contains("only ever moves a slot forward"),
+            "the line tells the operator the slot cannot be rewound:\n{line}"
+        );
+        assert!(
+            !line.contains("put it back"),
+            "and does not send them to do the impossible:\n{line}"
+        );
+
+        // The three shapes that are NOT this stop, each for its own reason:
+        // - equal: the ordinary restart, the acked position IS the slot's restored point;
+        // - the slot behind the cursor: the stream repeats what was applied (dedup's business), and
+        //   repeating is safe while skipping is not — which is why save-before-ack is what makes it so;
+        // - no saved position: nothing can be ahead of a claim the caller never made, so only what the
+        //   server reports decides (that is [`ResumeFrom::FirstStream`]'s question).
+        assert_eq!(admission(Some(&ahead), Some(at)), ResumeVerdict::Usable);
+        assert_eq!(admission(Some(&ahead), Some(at + 1)), ResumeVerdict::Usable);
+        assert_eq!(admission(Some(&ahead), None), ResumeVerdict::Usable);
+        // A slot that never confirmed anything (NULL — the state right after its create) is restored
+        // at its own create point, which the build's `resume_from` returned as the cursor: no
+        // comparison to make, so no stop to invent.
+        assert_eq!(admission(Some(&row(None)), Some(9)), ResumeVerdict::Usable);
+        // `Some(0)` is NOT "nothing saved": `0/0` is no PostgreSQL stream's position, so a meta store
+        // whose row was wiped while the slot kept its place stops here instead of streaming from the
+        // slot and reporting empty views as fresh.
+        assert_eq!(
+            admission(Some(&ahead), Some(0)),
+            ResumeVerdict::Recreated {
+                flushed_at: at,
+                saved: 0
+            }
+        );
+        // What the server itself reports outranks the comparison: a row that is both lost and ahead of
+        // the cursor has lost the WAL, which is the thing with a cause to fix and a position to name.
+        let lost = SlotState {
+            wal_status: Some("lost".into()),
+            invalidation_reason: Some("wal_removed".into()),
+            ..row(Some(at))
+        };
+        assert_eq!(
+            admission(Some(&lost), Some(saved)),
+            ResumeVerdict::Lost {
+                reason: "wal_removed".into(),
+                flushed_at: Some(at)
+            }
+        );
+        // No row is the same stop whichever arm asked, including the one that may make a slot: the
+        // gate has no opinion about creating, the caller's arm does (`connect` asks it before create
+        // for a saved cursor and after create for a first stream).
+        assert_eq!(admission(None, Some(saved)), ResumeVerdict::Gone);
+        assert_eq!(admission(None, None), ResumeVerdict::Gone);
+
+        // The structural half of lv-super's ruling of 2026-12-15: the stream asks ONE gate, at ONE
+        // place. A second call site would be a second copy of the comparison, and two copies of this
+        // one is how a resume starts agreeing with the operator's line again.
+        let stream = include_str!("stream.rs");
+        assert_eq!(
+            stream.matches("slot::admission(").count(),
+            1,
+            "`connect` is the gate's only call site, so a server-identity check has one place to go"
         );
     }
 
