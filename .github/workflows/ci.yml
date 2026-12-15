@@ -2018,6 +2018,25 @@ jobs:
             exit 1
           fi
           echo "no service dependency in the library closure"
+      - name: the default tree carries no second rustls provider (aws-lc-free)
+        # pg-parity row 10 (T3), the CI pin of the 2026-12-02 ruling. rustls 0.23's default feature
+        # set is `aws_lc_rs`, and a second CryptoProvider in the tree broke MySQL-family TLS in CI
+        # run 46887816894 (#482): `mysql_async` picks the process default and rustls refuses to pick
+        # between two, while the PostgreSQL halves build an explicit ring config and stay up. The
+        # feature-resolved view is what answers the question — Cargo.lock cannot, it lists
+        # aws-lc-rs as rustls's optional dependency whatever the features resolve to — so this is
+        # `cargo tree -e normal`, the exact command Cargo.toml's own pgwire-replication comment
+        # names as the row gate. The lib test `the_dependency_shape_keeps_exactly_one_rustls_provider`
+        # (src/tls.rs) pins the manifest shape this resolves from; this step pins the resolution.
+        run: |
+          set -o pipefail
+          hit=$(cargo tree --locked -p lazyview -e normal --prefix none | awk 'NF {print $1}' | grep -E '^aws-lc-(rs|sys)$') || true
+          if [ -n "$hit" ]; then
+            echo "$hit"
+            echo "::error::the default tree carries the aws-lc rustls provider: keep every rustls consumer on default-features = false with ring, and pgwire-replication without tls-rustls (Cargo.toml, the comment on that line)"
+            exit 1
+          fi
+          echo "cargo tree -e normal: no aws-lc provider in the tree (one rustls CryptoProvider)"
 
   build-tests:
     # "Build once, fan out the runs" (owner 2026-11-26: "fan out via docker or with github actions
@@ -3411,19 +3430,55 @@ jobs:
             --test-threads=1 --color never --nocapture harness_pg_tls_ harness_mysql_ 2>&1 \
             | tee "$LV_TEST_LOGS/harness-tls.log"
           log="$LV_TEST_LOGS/harness-tls.log"
-          # Every case by name, in this step's own log: the zero-SKIP proof of the leg is these six
-          # lines, not a "6 passed" count that a filtered run could also print.
-          for t in harness_pg_tls_connect_negotiates_tls_on_the_server \
-                   harness_pg_tls_connect_refuses_a_host_the_certificate_does_not_name \
-                   harness_pg_tls_connect_refuses_verify_ca_like_the_engine_does \
-                   harness_pg_tls_connect_leaves_a_dsn_without_sslmode_in_plaintext \
-                   harness_mysql_tls_dsn_negotiates_tls_on_the_server \
-                   harness_mysql_plain_dsn_is_refused_by_a_server_that_requires_tls; do
+          # Every case of the leg, by name, in this step's own log — the zero-SKIP proof of the leg is
+          # these six running, not a "6 passed" a filtered run could also print — and the run's count
+          # pinned to that list the way the otel-off and public_surface steps pin theirs: a case renamed
+          # out of the list, or one a `--skip` moved out of the run (which libtest reports as
+          # "filtered out"), is red here instead of shrinking the proof.
+          tests=(harness_pg_tls_connect_negotiates_tls_on_the_server
+                 harness_pg_tls_connect_refuses_a_host_the_certificate_does_not_name
+                 harness_pg_tls_connect_refuses_verify_ca_like_the_engine_does
+                 harness_pg_tls_connect_leaves_a_dsn_without_sslmode_in_plaintext
+                 harness_mysql_tls_dsn_negotiates_tls_on_the_server
+                 harness_mysql_plain_dsn_is_refused_by_a_server_that_requires_tls)
+          # HOW a case is judged, and why not by one line per case. This step wears `--nocapture`, and
+          # the three-endpoint case PRINTS on its way to green — its `[tls-endpoints]` lines plus the
+          # two `PG-LEG` lines tests/common/pg.rs `leg_ran` writes to stderr — so libtest's own line is
+          # cut in half by that output and the case reads as several lines ending in a bare `ok`:
+          #     test harness_mysql_tls_dsn_negotiates_tls_on_the_server ... [tls-endpoints] MySQL: ...
+          #     PG-LEG harness_mysql_tls_dsn_negotiates_tls_on_the_server pg-target-tls: ran on pg-tls
+          #     ok
+          # A `grep "^test NAME ... ok$"` calls that PASSING case missing: measured locally at
+          # d084fec0, this step read six greens in its own log as one case that "did not run and pass".
+          # The TLS steps above keep their one-line greps because their cases print only when they
+          # SKIP, which their SKIP gate refuses first; here the case prints while passing, so the pass
+          # belongs to the run's own verdict line and the NAME only has to have STARTED. The two halves
+          # are the whole proof, and neither is enough alone: that line cannot be printed unless every
+          # case of the run passed, none ignored and none of these six missing from the count, and an
+          # aborted or lost binary prints another line or none; a case that never started leaves no
+          # `test NAME ` line, which is what a lost filter or a renamed case looks like.
+          grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in " "$log" \
+            || { echo "::error::harness TLS leg: this step must run exactly these ${#tests[@]} cases, none failing, ignored or filtered out — what the run said: [$(grep -E '^test result' "$log" | tail -1 | cut -c1-140)] (see $log)"; exit 1; }
+          for t in "${tests[@]}"; do
             grep -qF "SKIP $t:" "$log" \
               && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG_TLS=1 / LAZYVIEW_TEST_STRICT=harness_ must fail, not skip (see $log)"; exit 1; }
-            grep -q "^test $t \.\.\. ok$" "$log" \
-              || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
+            grep -qE "^test ${t}( |\$)" "$log" \
+              || { echo "::error::$t did not run (no 'test $t ...' line in the log, see $log)"; exit 1; }
           done
+          # pg-parity row 10 (T3): one process, one provider. The MySQL TLS case is also the case
+          # that dials BOTH PostgreSQL TLS endpoints — the target and the walsender — in its own
+          # process (tests/tls_harness.rs); each half that ran printed one `PG-LEG` line past
+          # libtest's capture (tests/common/pg.rs `leg_ran`, the same pin the indexes step below
+          # counts). Two lines or this step is red: a lost TLS pair can never leave the case a
+          # green that dialled MySQL only, and the by-name gates above already refuse the SKIP the
+          # require switches would otherwise turn into a failure.
+          legs=$(grep -oE 'PG-LEG harness_mysql_tls_dsn_negotiates_tls_on_the_server [A-Za-z0-9_-]+: ran on [a-z0-9-]+' "$log" | sort -u) || true
+          nlegs=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### harness TLS leg: ${nlegs} PostgreSQL TLS endpoint(s) dialled from the MySQL TLS case"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "harness TLS leg: ${nlegs} PostgreSQL TLS endpoint(s) dialled from the MySQL TLS case"
+          [ "${nlegs:-0}" -ge 2 ] || { echo "::error::harness TLS leg: the three-endpoint case dialled ${nlegs} PostgreSQL TLS endpoint(s) — both the target and the walsender are required (LAZYVIEW_TEST_PG_TLS_DSN lost? see $log)"; exit 1; }
       - name: chaos scenarios (postgres target)
         # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran these suites
         # against a server or a proxy that never started (run 46880663529). See the up-check step.
