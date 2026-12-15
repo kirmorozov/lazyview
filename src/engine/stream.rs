@@ -868,6 +868,12 @@ impl Engine {
                             live.proved();
                             read = Some(item);
                         }
+                        // A target's own retry ended: folded by the `lag_service` of this round,
+                        // so a target that answered is back in the flush at once and not at the
+                        // next poll of `lag_wake` (#785). After the reader on purpose: while the
+                        // stream delivers this arm is not even polled, and each of those rounds
+                        // drains the channel through `lag_service` anyway.
+                        Some(m) = self.lag_rx.recv() => self.lag_held.push_back(m),
                         // Polled last: fires only while the stream has nothing to deliver.
                         _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
                         _ = tokio::time::sleep_until(silent_at.into()) => {
@@ -1178,6 +1184,9 @@ impl Engine {
             }
         }
         if let Some(sup) = &self.sup {
+            // A write the last flushes lost and parked is fenced before the lock goes (#785): the next
+            // instance writes the same rows, and ours must not land after them.
+            sup.fence_parked_writes().await;
             sup.disconnect().await;
         }
         for s in &self.slots {
