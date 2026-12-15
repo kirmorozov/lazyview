@@ -11979,20 +11979,39 @@ async fn aic_kept(
     let got = rows(
         sc,
         &format!(
-            "SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
-             AND TABLE_NAME = {} AND COLUMN_NAME = 'code'",
+            "SELECT CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {} AND COLUMN_NAME = 'code'",
             q(view),
         ),
     )
     .await?;
+    let row = got.first();
+    let (got_cs, got_coll) = (
+        row.and_then(|r| r.first()).and_then(|x| x.as_deref()),
+        row.and_then(|r| r.get(1)).and_then(|x| x.as_deref()),
+    );
+    // Compare the COLLATION, not its spelling. MariaDB 10.10/10.11 list a collation under its short
+    // name in `information_schema.COLLATIONS` (what [`ai_collation`] probes and the corpus is built
+    // with, `uca1400_ai_ci`) yet report that same column under the full, charset-prefixed name in
+    // `information_schema.COLUMNS` (`utf8mb4_uca1400_ai_ci`); 11.4+ and MySQL use the short name in
+    // both. One collation, two spellings: a bare string equality would fail a leg the server DOES
+    // compare accent-insensitively. Accept either spelling of the corpus's collation for the column's
+    // OWN charset (never a different collation, never a mismatched charset) — the same rule the product
+    // reads, whose `is_accent_insensitive` and `collate::rule` answer the same for both (pinned in
+    // `src/mv/collate.rs`'s tests).
+    let same_collation = match (got_cs, got_coll) {
+        (Some(cs), Some(got_coll)) => {
+            got_coll == coll
+                || got_coll == format!("{cs}_{coll}")
+                || coll == format!("{cs}_{got_coll}")
+        }
+        _ => false,
+    };
     ensure!(
-        got.first()
-            .and_then(|r| r.first())
-            .and_then(|x| x.as_deref())
-            == Some(coll),
-        "{id} (a): `{view}`.code is compared under {:?}, not under the corpus's `{coll}`: the \
-         declared UNIQUE would then compare bytes and this leg would prove nothing",
-        got.first().and_then(|r| r.first()),
+        same_collation,
+        "{id} (a): `{view}`.code is compared under {got_coll:?} (charset {got_cs:?}), not under the \
+         corpus's `{coll}`: the declared UNIQUE would then compare bytes and this leg would prove \
+         nothing",
     );
     aic_converged(eng, sc, case).await?;
     let snap = eng.snapshot();
