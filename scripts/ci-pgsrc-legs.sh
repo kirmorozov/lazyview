@@ -129,7 +129,7 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 # directory was already refused below; this is that rule one level finer, per leg.
 #
 # ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN $PGSRC_DIR. scripts/ci-cells.sh --self-test
-# holds the same twenty-eight names as its own data, so a new leg edits two lists and writes one file, and
+# holds the same thirty-one names as its own data, so a new leg edits two lists and writes one file, and
 # its rule 3a reddens lint when the two lists drift from each other or from the directory -- no leg can
 # be dropped by editing one of them. Keep this list sorted; that is all that makes a review of a
 # changed leg set readable.
@@ -139,8 +139,9 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 # switch the pin off, it makes every real leg an unexpected one.
 PGSRC_LEGS_PINNED='build-read boundaries cursor ddl-check export-snapshot fence flags
   generic items metrics pg-source-tests pgsrc-catalog pgsrc-fn-vocab pgsrc-group-scope
-  pgsrc-jsonb-units pgsrc-walsender-tests preflight publication-truncate quiet-source ready row-decode
-  row-image-layout slot slot-lost smoke stream-admission transport transport-tls-pg17-tls truncation'
+  pgsrc-jsonb-units pgsrc-walsender-tests preflight publication-truncate quiet-source ready
+  resume-identity resume-verdict-code row-decode row-image-layout slot slot-lost smoke
+  stream-admission transport transport-tls-pg17-tls truncation'
 
 
 die() { echo "::error::$*" >&2; exit 1; }
@@ -485,7 +486,7 @@ STUB
     args=("$@")
     # `|| rc=$?` and not `rc=$?` on the next line: this script runs under errexit, as the CI step
     # does, and a red fixture run would otherwise end the SELF-TEST instead of being reported.
-    # PGSRC_LEGS_EXPECTED is the fixture's own four legs (PGSRC_LEGS_PINNED is the tree's twenty-eight):
+    # PGSRC_LEGS_EXPECTED is the fixture's own four legs (PGSRC_LEGS_PINNED is the tree's thirty-one):
     # the fixture tree is not the real leg directory, and a case below overrides it again to ask what
     # happens when a fixture leg goes missing. It is written across a line break ON PURPOSE: the real
     # list is, and a name at the end of a line is the shape the comparison must still see (a version
@@ -596,7 +597,7 @@ WANT
   #     carry EXACTLY the names the script pins, because a leg file that is gone takes its map row in
   #     scripts/ci-cells.sh and its by-name gate in scripts/named-flakes-check.sh with it -- every
   #     reader reads the directory, so all three agree the leg never existed and lint stays green. The
-  #     fixture's expected set is the four legs above (PGSRC_LEGS_PINNED is the real tree's twenty-eight).
+  #     fixture's expected set is the four legs above (PGSRC_LEGS_PINNED is the real tree's thirty-one).
   build_fixture
   run_fix ok "every field valid" -- --check
   build_fixture
