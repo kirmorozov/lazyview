@@ -15,7 +15,7 @@
 //!   else, so an unauthenticated or half-open session fails the read rather than the verdict.
 //! * `TIMELINE_HISTORY <timeline>` → the history file of the current timeline, the server's own
 //!   words for *when* it branched off which older timeline: one line per hop,
-//!   `<child> <parent> <LSN> <reason...>`, the file `pg_wal/0000000T.history` that a real promote
+//!   `<left> <LSN> <reason...>`, the file `pg_wal/0000000T.history` that a real promote
 //!   writes. Timeline 1 has no history and gets no query.
 //!
 //! The saved side is the `[g=…]` carried field of the cursor text (PR H1's grammar,
@@ -49,7 +49,7 @@
 //! The name is deliberately *not* a second `ResumeVerdict`: [`super::slot::ResumeVerdict`]
 //! answers "is this slot alive", which is a different question asked of a different row.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
 use crate::pgsrc::{transport, walsender};
 use crate::source::Cursor;
@@ -95,7 +95,9 @@ pub fn saved(cursor: &Cursor) -> Option<Saved> {
     let carried = cursor.gtid().map(str::trim).filter(|s| !s.is_empty());
     let (system_identifier, database, timeline) = match carried {
         Some(text) => match text.split_once(':') {
-            Some((sysid, rest)) if !sysid.is_empty() && sysid.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((sysid, rest))
+                if !sysid.is_empty() && sysid.bytes().all(|b| b.is_ascii_digit()) =>
+            {
                 let (database, timeline) = split_timeline(rest);
                 (Some(sysid.to_string()), Some(database), timeline)
             }
@@ -134,24 +136,28 @@ fn split_timeline(rest: &str) -> (String, Option<u32>) {
 /// `pg_wal/0000000T.history` behind it) is exactly these lines, written by a real promote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryLine {
-    /// The timeline that branched off.
-    pub child: u32,
-    /// The timeline it branched from.
-    pub parent: u32,
-    /// The LSN where it branched: WAL below this is the same history on both timelines, WAL at or
-    /// after it on the parent exists on the parent only.
+    /// The timeline that was left at this hop (the file's first field).
+    pub from: u32,
+    /// The timeline the fork created: PostgreSQL's own numbering, `from + 1` — a promote steps
+    /// up by one and never reuses a number.
+    pub to: u32,
+    /// The LSN where it branched (the file's second field): WAL below this is the same history
+    /// on both timelines, WAL at or after it on `from` exists on `from` only.
     pub at: u64,
-    /// Why it branched, the server's own words (`no-recovery-target-state` on a promote) — kept
-    /// for the operator's line; the verdict does not read it.
+    /// Why it branched, the server's own words (a promote to an immediate target writes
+    /// `reached consistency`) — kept for the operator's line; the verdict does not read it.
     pub reason: String,
 }
 
-/// Parse the text a `TIMELINE_HISTORY` answered with, the file's own grammar: one line per hop,
-/// whitespace-separated `<child> <parent> <lsn> <reason...>`, empty and blank lines ignored (the
-/// file ends with a newline). Every line that is not whole is an error rather than a skipped
-/// line: a half-parsed history is a guessed branch point, and a guard that guesses is the thing
-/// the whole failover plan is written against. The LSN half goes through the crate's one LSN
-/// codec ([`super::slot::parse_cursor`]), the same refusal `pg_lsn` itself makes.
+/// Parse the text a `TIMELINE_HISTORY` answered with, the file's own grammar — recorded
+/// byte-for-byte from a promoted pg17.12 (the lib test embeds that file): one line per hop,
+/// whitespace-separated `<left> <lsn> <reason...>`, empty and blank lines ignored (the file ends
+/// with a newline). The timeline a hop FORKS INTO is `left + 1` (PostgreSQL numbers promotes up
+/// by one), so the file needs no parent column — the chain to the server's current timeline T is
+/// `1 → 2 → … → T`, oldest hop first. Every line that is not whole is an error rather than a
+/// skipped line: a half-parsed history is a guessed branch point, and a guard that guesses is the
+/// thing the whole failover plan is written against. The LSN half goes through the crate's one
+/// LSN codec ([`super::slot::parse_cursor`]), the same refusal `pg_lsn` itself makes.
 #[allow(dead_code)] // the live leg reads real files through it; the wiring follows (ruling point 6)
 pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
     let mut lines = Vec::new();
@@ -164,30 +170,26 @@ pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
         let missing = |what: &str| {
             anyhow::anyhow!(
                 "history line {}: `{line}` has no {what} (the file's lines are \
-                 `<child> <parent> <lsn> <reason>`)",
+                 `<left> <lsn> <reason>` — the recorded pg17.12 file says so)",
                 no + 1
             )
         };
-        let child: u32 = fields
+        let from: u32 = fields
             .next()
-            .ok_or_else(|| missing("child timeline"))?
+            .ok_or_else(|| missing("left timeline"))?
             .parse()
-            .with_context(|| format!("history line {}: the child timeline is not a number", no + 1))?;
-        let parent: u32 = fields
-            .next()
-            .ok_or_else(|| missing("parent timeline"))?
-            .parse()
-            .with_context(|| format!("history line {}: the parent timeline is not a number", no + 1))?;
-        let at = super::slot::parse_cursor(
-            fields
-                .next()
-                .ok_or_else(|| missing("branch LSN"))?,
-        )
-        .with_context(|| format!("history line {}", no + 1))?;
+            .with_context(|| {
+                format!(
+                    "history line {}: the left timeline is not a number",
+                    no + 1
+                )
+            })?;
+        let at = super::slot::parse_cursor(fields.next().ok_or_else(|| missing("branch LSN"))?)
+            .with_context(|| format!("history line {}", no + 1))?;
         let reason = fields.collect::<Vec<_>>().join(" ");
         lines.push(HistoryLine {
-            child,
-            parent,
+            from,
+            to: from + 1,
             at,
             reason,
         });
@@ -286,7 +288,7 @@ fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(String, u32
     let cell = |col: usize, what: &str| -> Result<String> {
         let raw = rows
             .first()
-            .and_then(|row| row.get(col))
+            .and_then(|row| row.iter().nth(col))
             .and_then(|c| c.as_ref())
             .ok_or_else(|| {
                 anyhow::anyhow!(
@@ -320,7 +322,7 @@ fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(String, u32
 fn history_text(rows: &[pgwire_replication::QueryRow]) -> Result<String> {
     let raw = rows
         .first()
-        .and_then(|row| row.get(1))
+        .and_then(|row| row.iter().nth(1))
         .and_then(|c| c.as_ref())
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -399,7 +401,11 @@ impl ServerIdentity {
     pub fn message(&self) -> String {
         match self {
             ServerIdentity::GoOn => "the server is the one the saved position names".to_string(),
-            ServerIdentity::AnotherCluster { saved, answered, at } => format!(
+            ServerIdentity::AnotherCluster {
+                saved,
+                answered,
+                at,
+            } => format!(
                 "the source answered as cluster {answered}, but the saved cursor was written on \
                  cluster {saved}: this is a different cluster (a standby, a restored copy, a \
                  connection string moved since the last run), and the WAL holding the changes \
@@ -472,7 +478,7 @@ impl ServerIdentity {
 ///   carry yet (module doc), and inventing one would fail every promoted server on a same-server
 ///   restart;
 /// * same cluster, saved timeline equal to the answer's: [`ServerIdentity::GoOn`];
-/// * newer timeline: the branch point is the line of the answer's history whose **parent** is the
+/// * newer timeline: the branch point is the line of the answer's history that **left** the
 ///   saved timeline — that is the hop where the saved timeline split into this server's chain —
 ///   and the saved position at or before it `GoOn`s, after it [`ServerIdentity::BranchBeyond`];
 /// * a saved timeline the history chain never forked from (a sibling branch), or one *ahead* of
@@ -539,21 +545,22 @@ pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
 }
 
 /// Where the chain of timelines leading to `facts.timeline` forked away from `saved_timeline`, as
-/// the history file says: follow `child → parent` from the server's timeline down and return the
-/// branch LSN of the line whose parent is the saved timeline. `None` when the chain never stood
-/// on that timeline (a sibling branch: no shared point exists in the file).
+/// the history file says: follow the hops from the server's timeline down (each hop's `to` is the
+/// timeline it created) and return the branch LSN of the line that LEFT the saved timeline.
+/// `None` when the file's chain does not descend through it hop by hop — a file like that is no
+/// proof of anything, and stopping is the honest answer.
 fn branch_off(facts: &ServerFacts, saved_timeline: u32) -> Option<u64> {
     let mut current = facts.timeline;
-    loop {
-        let hop = facts.history.iter().find(|l| l.child == current)?;
-        if hop.parent == saved_timeline {
-            return Some(hop.at);
-        }
-        if hop.parent >= current {
-            // The file claims a chain that does not descend (a cycle or a self-fork): there is
-            // no trustworthy branch point in a file like this, and `None` stops the stream.
+    let mut branch: Option<u64> = None;
+    while current > saved_timeline {
+        let hop = facts.history.iter().find(|l| l.to == current)?;
+        if hop.from != current - 1 {
+            // The file's chain skips a timeline: no trustworthy branch point exists in a file
+            // like this, and `None` stops the stream.
             return None;
         }
-        current = hop.parent;
+        branch = Some(hop.at);
+        current = hop.from;
     }
+    branch
 }
