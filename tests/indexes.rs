@@ -7006,12 +7006,12 @@ pub async fn pg_index_ident(
 /// What parks a `CREATE INDEX CONCURRENTLY` is a lock on *that table* strong enough that the build's
 /// own first phase waits it out. The server names that phase — `pg_stat_progress_create_index.phase`
 /// reads `waiting for writers before build`, with `lockers_total = 1`, `lockers_done = 0` and
-/// `current_locker_pid` = the gate's backend (`tmp/out/lv-worker-pgt-ra/exp-phase.sh`, pg17) — and
-/// the process list shows the same backend as `Lock/virtualxid`. It waits out the transactions
-/// holding a lock on the table that CONFLICTS WITH `SHARE`, which is exactly what separates the six
-/// shapes measured for this helper (`exp-gate.sh`; every build carried its own session
+/// `current_locker_pid` = the gate's backend — measured on pg17, and pg18 and pg19 print the same
+/// row from this case's own green log. The process list shows the same backend as `Lock/virtualxid`.
+/// It waits out the transactions holding a lock on the table that CONFLICTS WITH `SHARE`, which is
+/// exactly what separates the six shapes measured for this helper, each build carrying its own session
 /// `lock_timeout`, so a parked one ends as a `55P03` cancellation with the INVALID index left, which
-/// is how each row tells "parked" from "finished"):
+/// is how each row tells "parked" from "finished":
 ///
 /// * an idle-in-transaction session that wrote only some OTHER (scratch) table — the shape this
 ///   helper had until the measurement — does **not** park it (0.47 s, no wait event ever sampled;
