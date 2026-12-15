@@ -6902,21 +6902,21 @@ fn idx_pg_concurrently_invalid_swept() {
 
 // ---------------------------------------------------------------------------------------------
 // TEMPORARY COPY of the shared PostgreSQL witnesses lv-super assigned to `lv-worker-pgt-ra`
-// (pg-parity row 2, row R-A) in `tests/common/pg.rs` (its msg_feff20089c22, 2026-12-14): this
+// (pg-parity row 2, row R-A) in `tests/common/pg.rs`, where they were assigned on 2026-12-14: this
 // branch needs them today, so they are carried here byte-identical to that branch's shared module
 // — the ten names of the block (`PgDdlRow`, `pg_ddl_in_flight`, `pg_index_ident`, `pg_park_gate`,
 // `pg_build_is_waiting`, `pg_index_ddl_any`, `pg_build_phase`, `pg_wait_build_parked`,
 // `pg_release_gate`, `pg_count`), re-synced to its head 7b1e55ca (the block as of its `ToSql` fix at
-// 7f371781; lv-super's msg_cce6b30f72a2 and msg_2345cc0ce1b6, pgt-ra's msg_83624bdd9a5d and
-// msg_fce33694b79f; their branch was force-pushed once, so the head is not trusted from memory) —
+// 7f371781, on lv-super's ruling that the witnesses belong to the R-A PR and that a shared gate
+// takes the zero-row UPDATE form; their branch was force-pushed once, so the head is not trusted
+// from memory) —
 // delete this block and take them from `tests/common/pg.rs` when row R-A lands in main; the texts
 // are identical, so that merge deletes this with it. The identity is machine-checked, not asserted by
-// hand: `tmp/lvs-pgt-rb-resync.py` copies the span verbatim from their head and
-// `tmp/lvs-pgt-rb-synccheck.py <ref>` compares the whole span against that ref and fails on any
-// difference beyond the one marker below — a `#[allow(dead_code)]` on `pg_index_ident`, dead here
+// hand: the copy is taken verbatim from their head, and a check script re-compares the whole span
+// against that ref and fails on any difference beyond the one marker below — a `#[allow(dead_code)]` on `pg_index_ident`, dead here
 // until R-A's case uses it, which pgt-ra asked me to keep until then. Their fix of the one thing
 // that did not compile in the block (tokio-postgres 0.7.19 keeps `ToSql` out of the crate root, so
-// the parameter line needed the public `types::` path — my msg_43d90fdb2fb1, their 7f371781) is in
+// the parameter line needed the public `types::` path, reported here and fixed in 7f371781) is in
 // this copy now, so no deviation of mine is recorded anywhere in it.
 //
 // They are the family's equivalents of what the MySQL cases read off
@@ -7247,7 +7247,8 @@ pub async fn pg_count(client: &Client, sql: &str) -> Result<i64> {
 }
 
 // ── What THIS file adds to the blessed gate: the settings that keep a gate session alive ───────
-// The gate itself is the blessed `pg_park_gate` (lv-super msg_cce6b30f72a2, pgt-ra 7eddb32f): an
+// The gate itself is the blessed `pg_park_gate` (lv-super's ruling on the shared gate, pgt-ra
+// 7eddb32f): an
 // open transaction that has WRITTEN the built table and never finishes, `WHERE 1 = 0` so it holds a
 // `ROW EXCLUSIVE` relation lock and ZERO tuple locks — the shape measured to park a
 // `CREATE INDEX CONCURRENTLY` on `Lock/virtualxid` while a new row still lands in 0.15 s and an
@@ -7258,7 +7259,7 @@ pub async fn pg_count(client: &Client, sql: &str) -> Result<i64> {
 // build leaves — `pg_ddl_in_flight` matches CREATE only, and after the first build is cancelled
 // that DROP is the statement the pass is really on (it too parks behind the gate), so a
 // CREATE-only witness calls a healthy, cycling pass dead. pgt-ra added it to the shared module for
-// exactly that reason (their msg_83624bdd9a5d), which is why my earlier copy is gone.
+// exactly that reason, which is why my earlier copy is gone.
 // ---------------------------------------------------------------------------------------------
 
 /// The `application_name` the gate of this case sets on its own session, so the case can ask
@@ -7386,21 +7387,19 @@ where
 /// serialization:
 ///
 /// * one turn task per **target**, and one `ddl_conn` per target, shared by every view of it
-///   (`Engine::decl_conn`, src/engine/indexes.rs:200-242; `Engine::idx_dispatch`,
-///   src/engine/reconcile.rs:502-560, which runs one turn per target at a time and queues the
-///   rest);
-/// * `while_answering` (src/target/mod.rs:369) deliberately does **not** cut a statement that is
+///   (`Engine::decl_conn`; `Engine::idx_dispatch`, which runs one turn per target at a time and
+///   queues the rest);
+/// * `while_answering` deliberately does **not** cut a statement that is
 ///   merely slow — "a slow target is waited for, because an online index on a large table takes as
 ///   long as it takes" — so while the server keeps answering probes, the only thing between one
 ///   parked `CREATE INDEX CONCURRENTLY` and a whole target's index service being stopped forever
 ///   is the session `lock_timeout` `session_setup` puts on every target connection
-///   (src/target/postgres.rs:485, applied by `PgConn::connect`, src/target/postgres.rs
-///   connect.rs:71, the declared-index connection included: `decl_connect` passes
-///   `cfg.lock_wait_s`, src/engine/indexes.rs:1042);
+///   (`session_setup`, applied by `PgConn::connect` to every session the target opens, from the
+///   target config's `lock_wait_s`);
 /// * the resulting `LOCK_NOT_AVAILABLE` (55P03) is a wait and not a verdict: `is_refusal` excludes
-///   it (src/target/decls.rs:1643-1659) so the declaration is retried instead of recorded and
-///   forgotten, and `is_mdl_wait` (src/target/decls.rs:1634) routes it to `MDL_PARK`, the prompt
-///   retry (src/engine/reconcile.rs:745,837).
+///   it (`is_refusal`) so the declaration is retried instead of recorded and forgotten, and
+///   `is_mdl_wait` routes it to `MDL_PARK`, the prompt retry the reconciler keeps armed while a
+///   statement is waiting on a lock.
 ///
 /// The gate is the blessed [`pg_park_gate`] (its own doc carries the measurement that chose its
 /// shape): an open transaction that has written the gated table with `WHERE 1 = 0` and never
@@ -7414,8 +7413,8 @@ where
 ///
 /// What it does **not** claim: that a parked `CREATE INDEX CONCURRENTLY` queues the target's later
 /// DML behind it the way MySQL's pending exclusive metadata lock does. It does not — measured on
-/// pg17 of this host (`tmp/lvs-pgt-rb-waitexp.sh`, 300k rows, and the 3 M/8 M run of
-/// `tmp/out/lv-worker-pgt-ra/exp-lock3.sh`): beside a build parked in `Lock:virtualxid` a fresh
+/// pg17 of this host, at 300k and again at 3 M and 8 M rows: beside a build parked in
+/// `Lock:virtualxid` a fresh
 /// `INSERT` landed in 0.14 s, an `UPDATE` of an existing row in 0.14 s and a `SELECT` in 0.16 s. The
 /// three rows written during the park are exactly the MySQL case's `301/302/303` probe: they must
 /// land on BOTH view tables while the first view's build is provably still waiting. That is why this
@@ -7424,7 +7423,7 @@ where
 /// gate stays up) rather than about a queue PostgreSQL does not form here. Note also #763, which
 /// bounds the target's **write** sessions: the DDL session's bound is the family default this case
 /// pins by name, and a short pass-owned bound of the MySQL kind (`MDL_WAIT_S`, 2 s) is NOT the
-/// answer here — lv-super ruled on it (msg_2345cc0ce1b6): MySQL's metadata wait comes BEFORE the
+/// answer here — lv-super ruled on it: MySQL's metadata wait comes BEFORE the
 /// work, while `CREATE INDEX CONCURRENTLY` waits again AFTER the build, for every older snapshot in
 /// the database, so a 2 s bound would throw a finished build away every time a long query or a
 /// `pg_dump` happens to run. The general `lock_timeout` stays the bound of the live pass, which is
@@ -7441,13 +7440,13 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
     const SEL_ITEMS: &str = "SELECT id, amount FROM items";
     const BUILD: &str = "CREATE INDEX CONCURRENTLY";
     // The engine's own bound, shortened so the case measures it instead of waiting out a default:
-    // `LAZYVIEW_TEST_LOCK_WAIT_S` is what `session_setup` puts in `lock_timeout` (src/config.rs:379,
-    // src/target/postgres.rs:485). Every bound below is a multiple of it plus a pass's cadence, and
+    // `LAZYVIEW_TEST_LOCK_WAIT_S` is what `session_setup` puts in `lock_timeout`, from the target
+    // config's `lock_wait_s`. Every bound below is a multiple of it plus a pass's cadence, and
     // no wait in the case is a fixed pause.
     const LOCK_WAIT_S: u64 = 4;
     // What (d) gives the parked statement to give its wait up and come back as a NEW one, on the
     // {LOCK_WAIT_S} s bound plus the pass's own cadence (`MDL_PARK` re-arms in 2 s,
-    // src/engine/reconcile.rs:55); a statement with no bound at all sits out this window — which
+    // the `MDL_PARK` prompt retry); a statement with no bound at all sits out this window — which
     // is exactly what the teeth control measures red.
     const WINDOW_S: u64 = 90;
     scenario(FN, |ctx| async move {
@@ -7532,13 +7531,13 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         let p_phase = pg_build_phase(&cl, &pgdb.schema, VA)
             .await?
             .unwrap_or_else(|| "-".to_string());
-        println!(
-            "MEASURED {CASE} (c) [{}]: the engine's {BUILD} for `i_parked` is parked on backend \
+        engineproc::measured(format!(
+            "{CASE} (c) [{}]: the engine's {BUILD} for `i_parked` is parked on backend \
              {p_pid} (query_start {p_start}) at {p_secs:.2} s in, waiting on {p_type}:{p_event}, \
              the server's own phase `{p_phase}`, with the gate provably an open transaction that \
              wrote {rel_a}",
             server.flavor,
-        );
+        ));
         let mut sends: Vec<(i32, String)> = vec![(*p_pid, p_start.clone())];
         let mut longest = p_secs;
         let mut waits: Vec<String> = vec![format!("{p_secs:.2}s {p_type}:{p_event}")];
@@ -7558,7 +7557,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // stalled the flush loop behind its own DDL fails right here. (PostgreSQL forms no queue of
         // later DML behind a pending build — measured, in the doc of `pg_park_gate` and of this
         // case: 0.14 s for a fresh INSERT, 0.14 s for an UPDATE of an existing row and 0.16 s for a
-        // SELECT beside a build parked in `Lock:virtualxid`, `tmp/lvs-pgt-rb-waitexp.sh`. MySQL's
+        // SELECT beside a build parked in `Lock:virtualxid`, measured on pg17. MySQL's
         // pending exclusive metadata lock is what queues them; nothing here does.)
         let flowed = pg_wait_scalar(
             &cl,
@@ -7581,7 +7580,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // window, which the target's one `ddl_conn` only allows once the parked statement is off it.
         // A statement with no bound at all sits out the window and takes the whole target's index
         // service with it: that is the failure this waits for, and the teeth control
-        // (`tmp/lvs-pgt-rb-teeth.sh`, the same tree with `session_setup`'s `SET lock_timeout`
+        // (the same tree with `session_setup`'s `SET lock_timeout`
         // removed) is measured red exactly there.
         let (got_b, left_at_polls) = {
             let deadline = std::time::Instant::now() + Duration::from_secs(WINDOW_S);
@@ -7619,13 +7618,13 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
                     left = false; // it is back on the server: a NEW wait, counted below
                 } else if !left {
                     left = true;
-                    println!(
-                        "MEASURED {CASE} (d) [{}]: the parked {BUILD} of backend {p_pid} left the \
+                    engineproc::measured(format!(
+                        "{CASE} (d) [{}]: the parked {BUILD} of backend {p_pid} left the \
                          target's process list at poll {polls} with the gate still parked; longest \
                          single wait seen so far {longest:.2} s against the {LOCK_WAIT_S} s \
                          `lock_timeout` of `session_setup`",
                         server.flavor,
-                    );
+                    ));
                 }
                 let got = pg_idx(&cl, &pgdb.schema, VB).await?;
                 let flowing = got.iter().any(|(n, cols, uniq, kind)| {
@@ -7640,10 +7639,10 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
                      had converged: {flowing}, and the parked statement of backend {p_pid} had left \
                      the process list: {left} — the parked {BUILD} was supposed to leave the target's \
                      one `ddl_conn` on `session_setup`'s `lock_timeout` = {LOCK_WAIT_S} s \
-                     (src/target/postgres.rs:485), so the pass could serve the other view from the \
+                     (`session_setup` puts it there), so the pass could serve the other view \
                      same connection while the gate stayed up (`is_refusal` keeps 55P03 out of the \
-                     verdicts, src/target/decls.rs:1656, and `is_mdl_wait` re-arms `MDL_PARK`, \
-                     src/engine/reconcile.rs:745). It had been sent {} time(s) (CREATE or DROP, \
+                     verdicts, and `is_mdl_wait` re-arms `MDL_PARK` for the retry. It had been sent \
+                     {} time(s) (CREATE or DROP, \
                      `pg_index_ddl_any`). Samples: {}",
                     sends.len(),
                     sample_view(&waits),
@@ -7681,11 +7680,11 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             "{CASE} (d): ONE {BUILD} waited {longest:.2} s for a lock while an idle transaction \
              held it, against the {LOCK_WAIT_S} s the case set in `LAZYVIEW_TEST_LOCK_WAIT_S`: \
              the DDL session is not carrying the bound its connection is supposed to have \
-             (src/target/postgres.rs:485); samples: {}",
+             (`session_setup` puts that bound on the session); samples: {}",
             sample_view(&waits),
         );
-        println!(
-            "MEASURED {CASE} (d) [{}]: the parked statement left on the session's own bound, the \
+        engineproc::measured(format!(
+            "{CASE} (d) [{}]: the parked statement left on the session's own bound, the \
              target's index DDL was sent {} distinct time(s) in the window (CREATE and DROP, \
              `pg_index_ddl_any`), longest single wait {longest:.2} s (session lock_timeout \
              {LOCK_WAIT_S} s), {} samples over {} polls, and the other view's `i_flowing` converged \
@@ -7694,7 +7693,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             sends.len(),
             waits.len(),
             left_at_polls,
-        );
+        ));
         eng.check_alive()
             .with_context(|| format!("{CASE} (d): the engine died on the parked index DDL"))?;
         let invalid_b = pg_invalid(&cl, &pgdb.schema, VB).await?;
@@ -7706,12 +7705,12 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
 
         // (e) and when the lock is finally free, the parked declaration converges too — the wait
         // was retried, not forgotten (`is_refusal` keeps 55P03 out of the verdicts,
-        // src/target/decls.rs:1656, so the declaration is still owed). And it is owed WITH its
+        // `is_refusal`, so the declaration is still owed). And it is owed WITH its
         // aftermath: the statement `lock_timeout` cancelled left an `INVALID` index on the table
-        // (`valid=false ready=false`, measured in `tmp/lvs-pgt-rb-waitexp.sh`), which the reconcile
+        // (`valid=false ready=false`, measured on pg17), which the reconcile
         // owes the drop and re-create of — `Actual::matches` refuses to call an INVALID index a
-        // match (src/target/decls.rs:126), because `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would
-        // have kept it forever (src/target/postgres.rs:1016). So this is the half of the case that
+        // match (`Actual::matches`), because `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would
+        // have kept it forever (`create_index_concurrently`). So this is the half of the case that
         // no amount of "the pass is alive" reasoning can fake: the parked view ends up with its
         // index, VALID, with nothing INVALID left on the table. (`idx_pg_concurrently_invalid_swept`
         // covers the aftermath of a build the SERVER refused; the aftermath of one whose engine
@@ -7756,13 +7755,13 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             );
         }
         let n_sends = sends.len();
-        println!(
-            "MEASURED {CASE} (e) [{}]: after the release the owed declaration converged — \
+        engineproc::measured(format!(
+            "{CASE} (e) [{}]: after the release the owed declaration converged — \
              `i_parked` VALID, no INVALID left, both view tables at the 8 rows the source has \
              taken ({n_sends} index DDL statement(s) of `parked` seen in the window, longest single \
              wait {longest:.2} s)",
             server.flavor,
-        );
+        ));
         drop(cl);
         eng.stop().await?;
         pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
@@ -7786,7 +7785,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
 /// `ALTER … ALGORITHM=INPLACE, LOCK=NONE`, which PostgreSQL does not have. `CREATE INDEX
 /// CONCURRENTLY` asks for `SHARE UPDATE EXCLUSIVE`, which neither writers nor readers queue behind,
 /// so the queue that stalls MySQL's writers does not form there at all — measured twice on pg17 of
-/// this host (3 M and 8 M row tables, `tmp/out/lv-worker-pgt-ra/exp-lock3.sh`): an `INSERT` landed
+/// this host (3 M and 8 M row tables): an `INSERT` landed
 /// in ~0.1 s beside a build parked on `Lock:virtualxid`, and a `SELECT` never waited. A leg here
 /// would answer a different product question, and that question is asked, with this case's own
 /// device (the open write transaction on the gated table, `pg_park_gate_held`,
