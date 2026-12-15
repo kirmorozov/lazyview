@@ -3144,6 +3144,9 @@ fn idx_declared_during_inflight_build() {
 /// rebuild)", which is MySQL's replication stream (`engineproc::scrape`'s `full_rebuilds` against
 /// it). What this case is *about* — an index pass interrupted midway still converges on the next
 /// start — has its PostgreSQL proof in the two cases that can pin it without a window:
+/// `idx_pg_interrupted_index_build_converges_after_restart`, the twin of THIS case (the engine's own
+/// process is `kill -9`'d while its `CREATE INDEX CONCURRENTLY` waits, and the next start must sweep
+/// the `INVALID` aftermath and build the declared key ONCE while the view keeps serving);
 /// `idx_pg_concurrently_invalid_swept`, where a `CREATE INDEX CONCURRENTLY` that the server
 /// refuses leaves the `INVALID` index a real interruption leaves, and the next start must sweep and
 /// re-create it; and `idx_hand_made_survives_recheck_start_and_rebuild_pg_target`, where the pass
@@ -6945,7 +6948,9 @@ async fn pg_ddl_in_flight(
             &[&format!("%\"{schema}\".\"{table}\"%")],
         )
         .await
-        .with_context(|| format!("the in-flight index DDL of {schema}.{table} (pg_stat_activity)"))?;
+        .with_context(|| {
+            format!("the in-flight index DDL of {schema}.{table} (pg_stat_activity)")
+        })?;
     Ok(rows
         .iter()
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
@@ -7089,7 +7094,6 @@ async fn pg_end_builds(client: &Client, schema: &str, table: &str) -> Result<usi
     }
     Ok(ended)
 }
-
 
 /// Waits for a scalar the case reads off **its own** target table to satisfy `have`: 50 ms polls, a
 /// bound, and a timeout that names the question. The probe is the case's own hands on the table —
@@ -7246,7 +7250,10 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             "LAZYVIEW_TEST_LOCK_WAIT_S".to_string(),
             LOCK_WAIT_S.to_string(),
         ));
-        env.push(("LAZYVIEW_POSITION_PERSIST_MS".to_string(), "200".to_string()));
+        env.push((
+            "LAZYVIEW_POSITION_PERSIST_MS".to_string(),
+            "200".to_string(),
+        ));
         let ov = ov_refs(&env);
 
         // (a) the view on the target, both declarations converged, the table live and carrying rows.
@@ -7284,7 +7291,11 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             &[decl(KEEP, &["amount"]), decl(KILL, &["id"])],
         )?;
         // rows to build over: the interrupted build must be a build of a table the view serves.
-        exec(&mut sc, "INSERT INTO items VALUES (201,1,1.25),(202,2,2.50),(203,3,3.75)").await?;
+        exec(
+            &mut sc,
+            "INSERT INTO items VALUES (201,1,1.25),(202,2,2.50),(203,3,3.75)",
+        )
+        .await?;
         let rows = pg_wait_scalar(
             &cl,
             CASE,
@@ -7340,17 +7351,16 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
         // `SIGKILL`ed there, which is the whole case: nothing rolls the committed catalog entry
         // back, and nothing is left alive to finish the build.
         let mut proc = engineproc::EngineProc::start(&ctx, &db, &ov).await?;
-        let mut parked: Vec<(i32, String, f64, String, String)> = Vec::new();
-        {
+        let parked = {
             let deadline = std::time::Instant::now() + Duration::from_secs(25);
             loop {
-                parked = pg_ddl_in_flight(&cl, &pgdb.schema, VIEW).await?;
-                if !parked.is_empty() || std::time::Instant::now() > deadline {
-                    break;
+                let rows = pg_ddl_in_flight(&cl, &pgdb.schema, VIEW).await?;
+                if !rows.is_empty() || std::time::Instant::now() > deadline {
+                    break rows;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }
+        };
         proc.kill_now()
             .with_context(|| format!("{CASE} (c): killing the engine while its build waits"))?;
         let st = proc
@@ -7372,7 +7382,9 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             KILL,
             parked
                 .iter()
-                .map(|(pid, started, secs, wet, we)| format!("pid {pid} since {started} ({secs:.2} s) {wet}:{we}"))
+                .map(|(pid, started, secs, wet, we)| format!(
+                    "pid {pid} since {started} ({secs:.2} s) {wet}:{we}"
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -7418,6 +7430,15 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             "{CASE} (d): the backend the kill orphaned is still running the killed engine's \
              {BUILD} for {KILL} after `pg_terminate_backend` — what follows would measure that \
              session and not the restart",
+        );
+        // The table itself is untouched by the death: everything the engine had applied before the
+        // kill is still there. The comparison is at a settled moment — no engine is alive and no
+        // source row is in flight — which is the only moment an exact compare proves anything.
+        let rows_after = pg_count(&cl, &format!("SELECT count(*) FROM {rel}")).await?;
+        ensure!(
+            rows_after == 8,
+            "{CASE} (d): {rel} carries {rows_after} rows where the engine had left 8 before the \
+             kill: an interrupted index build must cost the view nothing but the index",
         );
         let invalid = pg_invalid(&cl, &pgdb.schema, VIEW).await?;
         let still_dead = pg_index_ident(&cl, &pgdb.schema, VIEW, KILL).await?;
@@ -7493,7 +7514,11 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
         // is three of them — enough passes that a sweep which re-drops what it built would have to
         // show it — during which the index must stay the SAME relation (oid and relfilenode), no
         // `INVALID` index may come back, and the rows written now must reach the table.
-        exec(&mut sc, "INSERT INTO items VALUES (301,1,1.25),(302,2,2.50),(303,3,3.75)").await?;
+        exec(
+            &mut sc,
+            "INSERT INTO items VALUES (301,1,1.25),(302,2,2.50),(303,3,3.75)",
+        )
+        .await?;
         let hold = 3 * RECHECK + Duration::from_secs(2);
         let t0 = std::time::Instant::now();
         let mut polls = 0usize;
@@ -7524,7 +7549,8 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
         }
         println!(
             "MEASURED {CASE} (f) [{}]: {KILL} {fresh:?} unchanged over {polls} polls in {:?} \
-             (>3 RECHECK periods) while rows kept landing",
+             (>3 RECHECK periods) while the rows written during the restart and after it kept \
+             landing",
             server.flavor,
             t0.elapsed()
         );
@@ -7542,7 +7568,7 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
             "{CASE} (f): `{VIEW}` carries {rows} rows after the rebuild instead of 11: the \
              restarted engine swept the interrupted build and stopped serving the view"
         );
-        settle_proc_target(&mut proc2, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
+        settle_proc_target(&proc2, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
         drop(cl);
         proc2
             .stop()
@@ -7669,15 +7695,13 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         append_statement(&mut sc, VA, "CREATE INDEX i_parked ON parked (amount)").await?;
         let parked = {
             let deadline = std::time::Instant::now() + Duration::from_secs(25);
-            let mut seen: Vec<(i32, String, f64, String, String)> = Vec::new();
             loop {
-                seen = pg_ddl_in_flight(&cl, &pgdb.schema, VA).await?;
-                if !seen.is_empty() || std::time::Instant::now() > deadline {
-                    break;
+                let rows = pg_ddl_in_flight(&cl, &pgdb.schema, VA).await?;
+                if !rows.is_empty() || std::time::Instant::now() > deadline {
+                    break rows;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            seen
         };
         ensure!(
             !parked.is_empty(),
@@ -7720,18 +7744,24 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // can only come round when the parked statement leaves the target's connection, so this is
         // the bound being measured — and the same poll counts how many TIMES the pass sent the
         // parked statement in the meantime, which is the "give the wait up and retry it" half.
-        let mut sends: Vec<(i32, String)> = parked.iter().map(|(pid, started, ..)| (*pid, started.clone())).collect();
-        let mut longest = parked.iter().map(|(_, _, secs, ..)| *secs).fold(0f64, f64::max);
+        let mut sends: Vec<(i32, String)> = parked
+            .iter()
+            .map(|(pid, started, ..)| (*pid, started.clone()))
+            .collect();
+        let mut longest = parked
+            .iter()
+            .map(|(_, _, secs, ..)| *secs)
+            .fold(0f64, f64::max);
         let mut waits: Vec<String> = parked
             .iter()
             .map(|(_, _, secs, wet, we)| format!("{secs:.2}s {wet}:{we}"))
             .collect();
-        let mut got_b = Vec::new();
-        {
+        let got_b = {
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             loop {
-                eng.check_alive()
-                    .with_context(|| format!("{CASE} (d): the engine died on the parked index DDL"))?;
+                eng.check_alive().with_context(|| {
+                    format!("{CASE} (d): the engine died on the parked index DDL")
+                })?;
                 for s in pg_ddl_in_flight(&cl, &pgdb.schema, VA).await? {
                     let key = (s.0, s.1.clone());
                     if !sends.contains(&key) {
@@ -7742,12 +7772,11 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
                     }
                     waits.push(format!("{}: {:.2}s {}:{}", s.0, s.2, s.3, s.4));
                 }
-                got_b = pg_idx(&cl, &pgdb.schema, VB).await?;
-                let have = got_b.iter().any(|(n, cols, uniq, kind)| {
+                let got = pg_idx(&cl, &pgdb.schema, VB).await?;
+                if got.iter().any(|(n, cols, uniq, kind)| {
                     n == "i_flowing" && kind == "BTREE" && !uniq && eq_strs(cols, &["amount"])
-                });
-                if have {
-                    break;
+                }) {
+                    break got;
                 }
                 ensure!(
                     std::time::Instant::now() <= deadline,
@@ -7761,8 +7790,25 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }
+        };
         expect_idx(CASE, VB, &got_b, &[decl("i_flowing", &["amount"])])?;
+        // And the other view's table took the same writes, while the first view's build was still
+        // parked: the pass's wait is its own, not the target's.
+        let flowed_b = pg_wait_scalar(
+            &cl,
+            CASE,
+            "the three rows written while the pass was parked, on the OTHER view's table",
+            &format!("SELECT count(*) FROM {rel_b} WHERE amount IN (1.25, 2.50, 3.75)"),
+            |n| n >= 3,
+            Duration::from_secs(30),
+        )
+        .await?;
+        ensure!(
+            flowed_b == 3,
+            "{CASE} (d): {rel_b} carries {flowed_b} of the three rows written while the index pass \
+             was parked on the other view's table — both views of the target keep serving writes \
+             behind a parked build",
+        );
         ensure!(
             pg_gate_parked(&cl).await?,
             "{CASE} (d): `i_flowing` converged while the gate had already gone — the pass was \
@@ -7843,26 +7889,24 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
 /// itself. This case parks an idle transaction on the view table while the declaration arrives and
 /// asserts the ingestion keeps flowing, the engine stays alive, and the set still converges.
 ///
-/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** every observable here is
-/// MySQL's.
-/// The hazard is a queued **exclusive metadata lock** blocking later DML on the table, and the
-/// guard is
-/// the pass's session `lock_wait_timeout` (`MDL_WAIT_S`); `prepare_session`'s `Conn::Postgres` arm
-/// (src/target/decls.rs) says the PostgreSQL side has no such variable to lower, because `CREATE
-/// INDEX CONCURRENTLY` never
-/// asks for the ACCESS EXCLUSIVE lock that queues writers behind it — the statement this case
-/// parks is a
-/// MySQL `ALTER … ALGORITHM=INPLACE, LOCK=NONE`, which PostgreSQL does not have. A leg could only
-/// park a
-/// target transaction and time a wait that has no bound to measure. The two things a PostgreSQL
-/// pass can
-/// be hurt by instead are each pinned where they are observable: the `INVALID` aftermath of a
-/// concurrent
-/// build that could not finish (`idx_pg_concurrently_invalid_swept`), and a pass that cannot
-/// finish while
-/// the view keeps serving (H5 (c) PG and `idx_fulltext_declared_later_never_blocks_writes` (c)
-/// PG, both
-/// of which keep writing rows to the target while the index pass runs).
+/// **Its own PostgreSQL twin, not a leg of this case (pg-parity row 2, 2026-12-13; the twin added
+/// 2026-12-14):** every observable here is MySQL's. The hazard is a queued **exclusive metadata
+/// lock** blocking later DML on the table, and the guard is the pass's session
+/// `lock_wait_timeout` (`MDL_WAIT_S`); the statement this case parks is a MySQL
+/// `ALTER … ALGORITHM=INPLACE, LOCK=NONE`, which PostgreSQL does not have. `CREATE INDEX
+/// CONCURRENTLY` asks for `SHARE UPDATE EXCLUSIVE`, which neither writers nor readers queue behind,
+/// so the queue that stalls MySQL's writers does not form there at all — measured twice on pg17 of
+/// this host (3 M and 8 M row tables, `tmp/out/lv-worker-pgt-ra/exp-lock3.sh`): an `INSERT` landed
+/// in ~0.1 s beside a build parked on `Lock:virtualxid`, and a `SELECT` never waited. A leg here
+/// would answer a different product question, and that question is asked, with this case's own
+/// device (the parked idle transaction, `LAZYVIEW_TEST_LOCK_WAIT_S`, the process list of the
+/// family — `pg_stat_activity`), by `idx_pg_index_ddl_lock_wait_does_not_stall_writes`: what is
+/// unbounded on PostgreSQL is the statement's own wait, and the one thing that bounds it is
+/// `session_setup`'s `lock_timeout`. The other half of what a PostgreSQL pass can be hurt by is
+/// pinned by `idx_pg_interrupted_index_build_converges_after_restart` (the `INVALID` aftermath of a
+/// concurrent build whose session died, swept and rebuilt ONCE at the next start); the aftermath
+/// without a crash is `idx_pg_concurrently_invalid_swept`, and a pass that cannot finish while the
+/// view keeps serving is H5 (c) PG and `idx_fulltext_declared_later_never_blocks_writes` (c) PG.
 #[test]
 fn idx_mdl_wait_does_not_stall_writes() {
     scenario("idx_mdl_wait_does_not_stall_writes", |ctx| async move {
@@ -8093,12 +8137,13 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 /// whose `ALTER` is provably stuck behind it (`alter_in_flight`, from MySQL's own process list),
 /// and the
 /// config's `MDL_WAIT_S` / `LAZYVIEW_TEST_LOCK_WAIT_S` numbers that make the wait bounded.
-/// `prepare_session`'s `Conn::Postgres` arm (src/target/decls.rs) records that PostgreSQL has no
-/// `lock_wait_timeout` to lower, precisely because `CREATE INDEX CONCURRENTLY` neither takes the
-/// lock
-/// that queues writers nor waits a bounded time
-/// for one; on that family there is nothing to park, no in-flight `ALTER` to count, and no second
-/// number
+/// PostgreSQL has no `lock_wait_timeout` for the pass to lower (`prepare_session`'s
+/// `Conn::Postgres` arm, src/target/decls.rs), and it forms no pending-exclusive-lock queue: what a
+/// concurrent build does instead is wait inside its own statement. That wait IS parkable (the
+/// idle-in-transaction gate `pg_park_gate` of the two row 2 twins of 2026-12-14) and IS visible from
+/// the server (`pg_ddl_in_flight`, the family's own process list), but exactly one number bounds it —
+/// `session_setup`'s `lock_timeout`, which the twin case `idx_pg_index_ddl_lock_wait_does_not_stall_writes`
+/// measures — so there is no second number
 /// to hold the service's resume against. What the case *concludes* is proven on PostgreSQL where
 /// it is
 /// observable: a start with an index it owes and cannot build keeps the view out of `error` and
@@ -8574,10 +8619,13 @@ async fn lpr_read(
 /// bookkeeping in the one pass that asks the target (`Slot::decl_owed`, src/engine/mod.rs), and
 /// the same path
 /// serves both drivers — while its device is the MySQL-family's: an idle
-/// transaction holding a metadata lock until `lock_wait_timeout` (MySQL/Percona/MariaDB), which
-/// PostgreSQL has no equivalent of it (`prepare_session`'s `Conn::Postgres` arm,
-/// src/target/decls.rs), so the park that makes all three readouts non-empty cannot be built
-/// there. It is the same hazard `idx_mdl_wait_does_not_stall_writes`
+/// transaction holding a metadata lock until `lock_wait_timeout` (MySQL/Percona/MariaDB), a
+/// variable PostgreSQL has no equivalent of (`prepare_session`'s `Conn::Postgres` arm,
+/// src/target/decls.rs). A park IS buildable on that family — the two row 2 twins of 2026-12-14 hold
+/// a `CREATE INDEX CONCURRENTLY` inside its own wait with `pg_park_gate`, which is why they can
+/// measure it — but there the wait is bounded by `session_setup`'s `lock_timeout` and its own two
+/// cases pin it; this case's subject is the engine's three readouts of a parked pass.
+/// It is the same hazard `idx_mdl_wait_does_not_stall_writes`
 /// documents for the same reason. What a PostgreSQL target DOES change about a parked pass — that
 /// the
 /// live pass converges on the relation's real OID after an autovacuum rewrite, and that a build is
