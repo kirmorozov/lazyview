@@ -140,7 +140,7 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 PGSRC_LEGS_PINNED='build-read boundaries cursor ddl-check export-snapshot fence flags
   generic items metrics pg-source-tests pgsrc-catalog pgsrc-fn-vocab pgsrc-group-scope
   pgsrc-jsonb-units pgsrc-walsender-tests preflight publication-truncate ready row-decode
-  row-image-layout slot smoke transport transport-tls-pg17-tls truncation'
+  row-image-layout slot slot-lost smoke transport transport-tls-pg17-tls truncation'
 
 die() { echo "::error::$*" >&2; exit 1; }
 
