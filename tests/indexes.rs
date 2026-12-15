@@ -7187,7 +7187,7 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     // one `CREATE` seen in 90 s while the pass was in fact cycling on the DROP). A pass between two
     // attempts, on its backoff, shows nothing here and that is healthy too, so this is a number and
     // not a gate.
-    let pass_ddl = pg::pg_index_ddl_any(&cl, &schema, VIEW, &[dead_name.clone()]).await?;
+    let pass_ddl = pg::pg_index_ddl_any(&cl, &schema, VIEW, std::slice::from_ref(&dead_name)).await?;
     // The harness's own channel for measured facts: it writes past the test's captured output, so
     // the numbers are in the log of a GREEN run and not only in a failure message. The serve time
     // against `lock_wait_s` is the finding this case leaves behind: on this family the pass pays the

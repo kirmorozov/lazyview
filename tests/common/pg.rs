@@ -774,7 +774,10 @@ pub async fn pg_index_ddl_any(
                    AND (query LIKE $1{by_name}) \
                  ORDER BY pid"
             ),
-            &params.iter().map(|p| p as &(dyn tokio_postgres::ToSql + Sync)).collect::<Vec<_>>(),
+            &params
+                .iter()
+                .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+                .collect::<Vec<_>>(),
         )
         .await
         .with_context(|| format!("the engine's index DDL (either kind) on {schema}.{table}"))?;
