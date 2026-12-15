@@ -1110,7 +1110,7 @@ async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies)
     }
     let mut seen = 0;
     let mut tries = Vec::new();
-    for seq in 2..6 {
+    for seq in 2..8 {
         let mut pending = None;
         wait_until("a new connect to the dead target", t_ready(), || {
             pending = dead.newest().filter(|n| *n > seen);
@@ -1155,12 +1155,15 @@ async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies)
         "{leg} {dies:?}: {flushes} flush(es) until connect {seen} ran out"
     ));
     ensure!(
-        flushes < 500,
+        flushes < 100,
         "{leg} {dies:?}: {flushes} flushes while one connect was pending"
     );
     eng.check_alive()?;
 
     dead.switch(&upstream);
+    // A target the view has no table on does not hold the reported position: its row says when the
+    // table is there.
+    wait_ready_tolerant(&mut c, &mut eng, &["s_full"], t_ready()).await?;
     let what = format!("{leg}: the dead target answers again");
     verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
     c.disconnect().await.ok();
