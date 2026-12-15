@@ -1227,11 +1227,17 @@ fn reg_rebuild_while_a_target_lags_owes_it_the_view() {
 /// same failure reporting, and it still comes back exact when its gate opens.
 #[test]
 fn reg_fast_failing_target_lets_the_flush_sleep() {
-    scenario("reg_fail_spin", |ctx| async move {
+    scenario("reg_fast_failing_target_lets_the_flush_sleep", |ctx| async move {
         use std::collections::HashMap;
-        let db = ctx.new_db("reg_fail_spin").await?;
-        let tbad = ctx.new_db("reg_fail_spin_tbad").await?;
-        let tgood = ctx.new_db("reg_fail_spin_tgood").await?;
+        let db = ctx
+            .new_db("reg_fast_failing_target_lets_the_flush_sleep")
+            .await?;
+        let tbad = ctx
+            .new_db("reg_fast_failing_target_lets_the_flush_sleep_tbad")
+            .await?;
+        let tgood = ctx
+            .new_db("reg_fast_failing_target_lets_the_flush_sleep_tgood")
+            .await?;
         let mut c = db.conn().await?;
         exec_all(&mut c, DDL).await?;
         ensure_lazyview_table(&mut c).await?;
@@ -1402,11 +1408,15 @@ fn reg_fast_failing_target_lets_the_flush_sleep() {
 /// `reg_one_lag_retry_per_target_at_a_time` does.
 #[test]
 fn reg_retry_in_flight_lets_the_flush_sleep() {
-    scenario("reg_retry_sleep", |ctx| async move {
+    scenario("reg_retry_in_flight_lets_the_flush_sleep", |ctx| async move {
         use std::collections::HashMap;
-        let db = ctx.new_db("reg_retry_sleep").await?;
-        let theld = ctx.new_db("reg_retry_sleep_theld").await?;
-        let tgood = ctx.new_db("reg_retry_sleep_tgood").await?;
+        let db = ctx.new_db("reg_retry_in_flight_lets_the_flush_sleep").await?;
+        let theld = ctx
+            .new_db("reg_retry_in_flight_lets_the_flush_sleep_theld")
+            .await?;
+        let tgood = ctx
+            .new_db("reg_retry_in_flight_lets_the_flush_sleep_tgood")
+            .await?;
         let mut c = db.conn().await?;
         exec_all(&mut c, DDL).await?;
         ensure_lazyview_table(&mut c).await?;
