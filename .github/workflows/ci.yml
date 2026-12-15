@@ -1928,11 +1928,13 @@ jobs:
         # `the_build_without_the_transport_refuses_the_file_that_asks_for_it`, runs HERE and nowhere
         # else — it is the proof that a build with no transport refuses an operator's OTLP file with
         # one `WARN` instead of pretending to export.
+        # `scale_check::core_scale` is the nightly's release benchmark (nightly.yml, job `scale`), skipped
+        # here for the reason `unit` gives: in this debug build it took 16-25 of the job's 25 minutes.
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           cargo test --locked --no-default-features --features roaring,testkit --lib \
-            -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
+            -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations --skip scale_check::core_scale 2>&1 \
             | tee "$LV_TEST_LOGS/nodefault-lib.log"
       - name: cargo test --test public_surface (the surface, in the library shape)
         # The same suite the `unit tests` job runs from the artifact, built and run HERE with the
