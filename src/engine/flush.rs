@@ -8,7 +8,7 @@ use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::*;
-use crate::engine::{BuildDone, Drained};
+use crate::engine::{BuildReport, Drained};
 use crate::lookback::Lookback;
 use crate::meta;
 use crate::metrics::Metrics;
@@ -510,7 +510,7 @@ impl Engine {
         reader: &mut Reader,
         drained: &mut Drained,
         live: &mut Liveness,
-        build_rx: &mut mpsc::UnboundedReceiver<Report>,
+        build_rx: &mut mpsc::UnboundedReceiver<BuildReport>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<bool> {
         Metrics::add(&self.metrics.binlog_backpressure, 1);

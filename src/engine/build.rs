@@ -14,7 +14,7 @@ use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
 use crate::engine::{
-    BuildDone, BuildKind, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier, Report, Slot,
+    BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier, Slot,
     Version,
 };
 use crate::lookback::Lookback;
@@ -506,10 +506,10 @@ impl Engine {
     /// report dirty, so the swap that report authorises runs at once. A target's answer to a
     /// connect ([`Self::ask_target`]) is kept in its slot the same way, for that round's
     /// [`Self::take_answers`].
-    pub(super) fn on_report(&mut self, report: Report) {
+    pub(super) fn on_report(&mut self, report: BuildReport) {
         let taken = match report {
-            Report::Done(done) => Self::apply_build_report(&mut self.slots, &self.metrics, *done),
-            Report::Answer {
+            BuildReport::Done(done) => Self::apply_build_report(&mut self.slots, &self.metrics, *done),
+            BuildReport::Answer {
                 def_id,
                 target,
                 answer,
@@ -1900,7 +1900,7 @@ impl Engine {
                     None,
                 ),
             };
-            let _ = tx.send(Report::Answer {
+            let _ = tx.send(BuildReport::Answer {
                 def_id,
                 target,
                 answer,
@@ -2150,7 +2150,7 @@ pub(super) async fn swap_task(
     targets: Vec<(String, target::Opts, String, target::Kind, Option<String>)>,
     name: String,
     layout: Layout,
-    tx: mpsc::UnboundedSender<Report>,
+    tx: mpsc::UnboundedSender<BuildReport>,
     (def_id, generation): (u64, u64),
     lock_wait_s: u64,
     swap_lock_wait_s: u64,
@@ -2236,7 +2236,7 @@ pub(super) async fn swap_task(
     for (t, e) in &failed {
         warn!(view = %name, target = %t, "swap failed on this target: {e:#}");
     }
-    let _ = tx.send(Report::Done(Box::new(BuildDone {
+    let _ = tx.send(BuildReport::Done(Box::new(BuildDone {
         def_id,
         generation,
         result: Ok(Built {
@@ -2461,7 +2461,7 @@ pub(super) async fn build_task(
     // #416: the row-lock bound the build's target write sessions carry.
     target_lock_wait: Duration,
     metrics: Arc<Metrics>,
-    tx: mpsc::UnboundedSender<Report>,
+    tx: mpsc::UnboundedSender<BuildReport>,
     slots: Arc<tokio::sync::Semaphore>,
     (def_id, generation): (u64, u64),
     swap: bool,
@@ -2845,7 +2845,7 @@ pub(super) async fn build_task(
         generation,
         result,
     });
-    if let Err(e) = tx.send(Report::Done(done)) {
+    if let Err(e) = tx.send(BuildReport::Done(done)) {
         warn!(view = %name, def_id, generation, error = %e,
             "build report lost: nothing will read it (the engine's build loop is over), so the \
              version is left to the round that finds its task finished without a report");
@@ -2856,6 +2856,7 @@ pub(super) async fn build_task(
 pub(super) mod tests {
     use super::*;
     use crate::datum::Datum;
+    use crate::engine::lag::tests::lag;
     use crate::engine::lag::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;

@@ -20,6 +20,9 @@
 //! `tests/indexes.rs:1221` and `:1250` — so the two legs of a case cannot drift apart, and a leg
 //! that cannot reach its PostgreSQL server FAILS instead of quietly running nothing
 //! (`pg_target_or_note` below, the owner's rule of pg-parity row 2).
+//!
+//! Two more cases run over both families (#789, [`dead_target_case`]): a target that is down while it
+//! owes a full-mode view must not hold up that view's rebuild for the healthy targets.
 
 mod common;
 

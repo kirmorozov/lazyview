@@ -1100,7 +1100,7 @@ enum BuildKind {
 }
 
 /// What the tasks of the slots' builds send back to the loop.
-enum Report {
+enum BuildReport {
     /// The build, the swap or the catch-up of a version in flight is over.
     Done(Box<BuildDone>),
     /// What became of a connect to `target`, asked before its catch-up build
@@ -1508,8 +1508,8 @@ struct Engine {
     /// The commit fence's WARN (order not enforced, or the write failed) was logged.
     fence_warned: bool,
     generation: u64,
-    build_tx: mpsc::UnboundedSender<Report>,
-    build_rx: Option<mpsc::UnboundedReceiver<Report>>,
+    build_tx: mpsc::UnboundedSender<BuildReport>,
+    build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
     build_slots: Arc<tokio::sync::Semaphore>,
     leader: coord::Leadership,
     /// What the leadership lock's own task publishes (review A-06): `Fenced` means another
