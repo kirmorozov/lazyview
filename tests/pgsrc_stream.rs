@@ -350,7 +350,7 @@ async fn pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made() {
     let e = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
         .await
         .err()
-        .expect("no slot of our name is no stream");
+        .unwrap_or_else(|| panic!("no slot of our name is no stream"));
     let line = format!("{e:#}");
     for want in [
         src.slot.as_str(),
@@ -423,7 +423,9 @@ async fn pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_posi
     let e = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
         .await
         .err()
-        .expect("a stream that would skip the changes in between does not start");
+        .unwrap_or_else(|| {
+            panic!("a stream that would skip the changes in between does not start")
+        });
     let line = format!("{e:#}");
     for want in [
         src.slot.as_str(),
@@ -509,7 +511,7 @@ async fn pgsrc_stream_save_then_ack_never_acks_past_a_saved_position() {
         })
         .await
         .err()
-        .expect("the caller's save error is handed back");
+        .unwrap_or_else(|| panic!("the caller's save error is handed back"));
     assert!(
         format!("{e:#}").contains("the meta store is on fire"),
         "the save's own error keeps its chain: {e:#}"
