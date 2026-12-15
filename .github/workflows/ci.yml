@@ -2567,12 +2567,10 @@ jobs:
         # passed or did not run (the entry is stale: its fix deletes the line). No continue-on-error,
         # no retry — the step is required. This cell has no PostgreSQL target: the PG legs of the
         # MySQL-family cases log a skip note, and every one of them runs for real in the integration-pg
-        # job's step `indexes (postgres target)`. The three cases whose ONLY subject is a PostgreSQL
-        # target -- idx_pg_concurrently_invalid_swept and the two pg-parity row 2 twins of 2026-12-14,
-        # idx_pg_interrupted_index_build_converges_after_restart (a CREATE INDEX CONCURRENTLY the
-        # engine's own process loses to kill -9 while it waits for older snapshots) and
-        # idx_pg_index_ddl_lock_wait_does_not_stall_writes (the pass's index DDL parked behind another
-        # session's lock) -- are filtered out here by test NAME (a subject filter, not an
+        # job's step `indexes (postgres target)`. The two cases whose ONLY subject is a PostgreSQL
+        # target -- idx_pg_concurrently_invalid_swept and the pg-parity row 2 case of 2026-12-14,
+        # idx_pg_index_ddl_lock_wait_does_not_stall_writes (the pass's index DDL parked behind
+        # another session's lock) -- are filtered out here by test NAME (a subject filter, not an
         # allowlist: the A1+A3+C1 rule of the catch-all above, lv-super msg_4f3de6bdd7a4); strict
         # would otherwise turn its skip into a red that says nothing about the feature. The log goes
         # to $LV_TEST_LOGS too, so the skip guard below reads it. NOT `if: always()`: if the group's
@@ -2599,7 +2597,6 @@ jobs:
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv indexes -- \
             --test-threads=1 --color never --skip idx_pg_concurrently_invalid_swept \
-            --skip idx_pg_interrupted_index_build_converges_after_restart \
             --skip idx_pg_index_ddl_lock_wait_does_not_stall_writes 2>&1 \
             | tee indexes-tests.log "$LV_TEST_LOGS/indexes-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} indexes" \
