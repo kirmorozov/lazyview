@@ -781,6 +781,19 @@ async fn invalidate_by_wal_removal(
              past the WAL it holds"
         )
     })?;
+    // Both positions exist while the slot is usable, and a logical slot keeps them in this order:
+    // the WAL it holds for us sits at or below the point a resume would start from. Pinned HERE,
+    // where the pair is real — after the loss the server has released the held one (see the asserts
+    // in pgsrc_slot_lost_stops_cleanly), so this is the only moment the ordering can be checked.
+    if held > advanced_at {
+        bail!(
+            "`{name}` held WAL from {} but had flushed to {}: a slot whose reservation runs past its \
+             own resume point is not the slot this leg bounded, and nothing after this line is worth \
+             reading",
+            cursor_text(held),
+            cursor_text(advanced_at),
+        );
+    }
     let driven = wal.drive_past(held).await?;
 
     set_keep_size(admin, base, "0").await?;
@@ -1023,23 +1036,22 @@ async fn pgsrc_slot_lost_stops_cleanly() {
          the loss and compared only with itself",
         cursor_text(loss.advanced),
     );
-    // The row keeps BOTH of the slot's positions after the loss — which is the whole difference from
-    // a dropped slot — and they are ordered the way the server keeps them for a logical slot:
-    // `restart_lsn` is the WAL the slot still held for us (the WAL this leg made the server want to
-    // recycle), `confirmed_flush_lsn` the position a resume would have started from. An inverted or
-    // missing pair here means the row is not the slot this leg bounded, so the proof would be about
-    // something else.
-    let held = parse_cursor(
-        row.restart_lsn
-            .as_deref()
-            .expect("an invalidated slot keeps the WAL it held, not only the position it lost"),
-    )
-    .expect("this module's own LSN grammar reads the server's restart_lsn too");
+    // What the loss does to the slot's two positions is the difference between a lost slot and a
+    // merely stalled one, and the server does NOT treat them alike: `confirmed_flush_lsn` — the
+    // position a resume would have started from, and the one this verdict exists to name — SURVIVES
+    // (asserted above, against the value the leg set), while `restart_lsn` becomes NULL because
+    // releasing the WAL the slot was reserving is the entire point of invalidating it. pg17 is what
+    // taught this leg that: it printed the cause and the flush point and no restart point at all.
+    //
+    // Requiring NULL is the strict reading, not a loosened one: a "lost" slot that still reserved WAL
+    // would be a slot the server had not finished with, and a leg that accepted that would be
+    // reporting a release that did not happen. The ordering of the pair is pinned before the loss,
+    // where both halves exist.
     assert!(
-        held <= flushed,
-        "the server's pair is ordered (restart {} at or below the flush point {}): the leg is \
-         reading the row of the slot it bounded, whose WAL was behind what a resume needed",
-        cursor_text(held),
+        row.restart_lsn.is_none(),
+        "the server released the WAL this slot held: its row keeps the position it lost ({}) and \
+         stops reserving the WAL behind it — a lost slot that still held WAL is a slot the server \
+         has not finished with: {row:?}",
         cursor_text(flushed),
     );
     // And this module's read of that row is the server's row, not a story of its own: `current()`
@@ -1062,6 +1074,11 @@ async fn pgsrc_slot_lost_stops_cleanly() {
         ours.confirmed_flush_lsn,
         Some(loss.advanced),
         "the position this module parsed out of the server's text is the position the leg set"
+    );
+    assert_eq!(
+        ours.restart_lsn, None,
+        "this module's read mirrors the server's release of the held WAL, column for column, rather \
+         than holding on to a reservation the server gave up: {ours:?}"
     );
     assert_eq!(
         loss.verdict,

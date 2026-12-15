@@ -186,7 +186,12 @@ pub struct SlotState {
     /// Whether a walsender holds it open. An active slot cannot be dropped, and a second reader of
     /// the same slot is refused: this is the flag that says "another instance is streaming this".
     pub active: bool,
-    /// The oldest WAL the slot still needs. `None` before the server has decided (a fresh slot).
+    /// The oldest WAL the slot still needs. `None` before the server has decided (a fresh slot), and
+    /// `None` again after it invalidates one: releasing the reservation is what invalidation is FOR,
+    /// so a lost slot's row stops printing a restart point while it keeps printing its
+    /// `confirmed_flush_lsn` — the position the operator needs. Both shapes are read by
+    /// [`Slot::current`], and `tests/pgsrc_slot.rs` pins each one against the server's own row rather
+    /// than against this module's belief.
     pub restart_lsn: Option<u64>,
     /// What the server believes is durable on our side: the last position a
     /// [`ReplicationStream::acknowledge`] carried ([crate::pgsrc::transport]).
