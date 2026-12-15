@@ -1,28 +1,47 @@
-//! PostgreSQL as a SOURCE across a REAL promotion (H3 / H5 of the pgsrc-HA plan,
+//! PostgreSQL as a SOURCE across a REAL promotion (H3 / H5 of the pgsrc failover plan,
 //! `tmp/out/lvs-pgsrc/ha-plan/breakdown.md`). This is the leg no single server can run: a PG17+
-//! failover logical slot is created on a primary, advanced to a known position, mirrored to a
-//! streaming physical standby, and then the standby is **promoted for real** with `pg_promote`. The
-//! claim proven is the one a simulated failover cannot: that the failover slot survives onto the new
-//! primary, still `failover = true`, still at the position we confirmed (so the WAL of the gap is
-//! readable on the new primary — ruling 3, the silent-gap class finding A-01 exists to catch), and
-//! that the promoted node took a fresh server identity (timeline id grew by exactly one and wrote a
-//! parseable history file).
+//! failover logical slot is created on a primary, mirrored to a streaming physical standby, and then
+//! the standby is **promoted for real** with `pg_promote`.
 //!
-//! No engine: this exercises the SERVER's failover-slot promotion contract, which is what the later
-//! reader legs will resume on. Every wait is a bounded condition on a value this file controls (the
-//! shared 50 ms `wait_until` in the harness) — promotion is confirmed by `pg_is_in_recovery()` going
-//! false and hand-off by the standby's own `pg_replication_slots` row, never by a `pg_stat_*` count
-//! and never by a fixed sleep. The gate that the failover slot reached the standby is the STANDBY's
-//! `synced` (the primary's `synced` is documented to render false even when correct — see
-//! `tests/common/pg_ha.rs`).
+//! The claim proven is the one a simulated failover cannot make. Rows are written in two batches: one
+//! consumed on the primary, one NEVER consumed — the gap. After the promotion the gap must still
+//! decode out of the resumed slot on the NEW primary, at or past the position the old primary had
+//! confirmed (ruling 3: this is the silent-gap class finding A-01 exists to catch), and the promoted
+//! node must have taken a fresh server identity (its timeline id grows by exactly one and its history
+//! file parses). No engine here: this pins the SERVER's failover-slot promotion contract, which is
+//! what the later reader legs resume on.
+//!
+//! Four things the server made this leg do, each measured on the pair rather than assumed:
+//! * the failover slot has to synchronize BEFORE any catalog churn, or the standby refuses it forever;
+//! * hand-off is gated on the STANDBY's own row, never on the primary's `synced` column (which renders
+//!   false even beside a perfect copy — docs 17 §52.19, and `tests/common/pg_ha.rs`);
+//! * the gap's WAL has to be DELIVERED before the promotion, so `received_lsn` is waited on too;
+//! * a promoted node keeps naming the vanished standby in `synchronized_standby_slots`, and PG17 then
+//!   makes logical decoding wait for a confirmation that can never arrive — so the leg pins that wait
+//!   (bounded by a `statement_timeout`, never left to hang) and then applies the operator's
+//!   restart-free fix, which is only restart-free because the pair's config came from a file and not
+//!   from the command line.
+//!
+//! Every wait is a bounded condition on a value this file controls (the shared 50 ms `wait_until` in
+//! the harness); nothing here counts rows through `pg_stat_*` and nothing sleeps a fixed window.
 //!
 //! The pair comes from `LAZYVIEW_TEST_PG_HA_PRIMARY_DSN` / `..._STANDBY_DSN` (the `pg<major>-ha`
-//! services of `docker-compose.test.yml`); `LAZYVIEW_TEST_REQUIRE_PG_HA=1` turns a missing pair into
-//! a failure so the CI leg required by name cannot be left green by a skip.
+//! services of `docker-compose.test.yml`, started by `scripts/pg-ha-pair.sh`);
+//! `LAZYVIEW_TEST_REQUIRE_PG_HA=1` turns a missing pair into a failure, so the leg required by name
+//! cannot be left green by a skip.
 
 mod common;
 
 use common::pg_ha;
+
+/// Rows written and fully consumed on the primary before the promotion.
+const BATCH_A: i64 = 400;
+/// Rows written on the primary and NEVER consumed: the gap the new primary has to deliver.
+const BATCH_B: i64 = 600;
+/// A read that must not hang is bounded by the server, not by the test: long enough for a loaded
+/// host, short enough that "it waits forever" is a verdict in seconds.
+const READ_TIMEOUT: &str = "90s";
+const STALE_READ_TIMEOUT: &str = "8s";
 
 #[tokio::test]
 async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
@@ -31,16 +50,21 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
         return;
     };
 
-    // Unique names so a re-run on a reused pair (and any shared server) never collides.
+    // Names unique per run, so a reused pair and any other tenant of a server cannot collide.
     let sfx: u32 = rand::random();
     let slot = format!("lvsrc_fail_slot_{sfx}");
     let tbl = format!("lvsrc_fail_t_{sfx}");
     let publication = format!("lvsrc_fail_pub_{sfx}");
 
-    // 1. the object under test: a PG17+ failover logical slot on the PRIMARY. The 5-argument form
-    //    (name, plugin, temporary, twophase, failover) is what marks it failover; the flag is read
-    //    back from the catalog so the leg cannot pass by a typo in that fifth `true`.
     let primary = pair.primary().await.expect("connect the HA primary");
+    primary
+        .batch_execute(&format!("SET statement_timeout = '{READ_TIMEOUT}'"))
+        .await
+        .expect("bound the primary's reads");
+
+    // 1. the object under test: a PG17+ failover logical slot on the PRIMARY. The five-argument form
+    //    is (name, plugin, temporary, twophase, failover), and the flag is read BACK from the catalog
+    //    so the leg cannot pass on a typo in that fifth `true`.
     primary
         .query(
             "SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)",
@@ -54,37 +78,43 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
             &[&slot],
         )
         .await
-        .expect("read back the failover flag")
+        .expect("read the failover flag back")
         .get(0);
     assert!(failover, "the slot was not created with failover = true");
 
-    // 2. data to decode: a published table + rows, all written AFTER the slot was created so every
-    //    change is inside the slot's decoding window.
+    // 2. the standby has to take the copy NOW, while its catalog horizon is still behind the slot's:
+    //    after that the sync worker refuses the slot forever ("Synchronization could lead to data
+    //    loss"), which is what a table/publication/insert made first silently used to break.
+    pair.wait_failover_slot_synced(&slot)
+        .await
+        .expect("the failover slot never synchronized to the standby before catalog churn");
+
+    // 3. batch A: a published table and rows, all written after the slot exists so every change is
+    //    inside its decoding window.
     primary
         .batch_execute(&format!(
             "CREATE TABLE {tbl}(id int primary key, v text); \
              CREATE PUBLICATION {publication} FOR ALL TABLES; \
-             INSERT INTO {tbl} SELECT g, 'v' || g FROM generate_series(1, 1000) g"
+             INSERT INTO {tbl} SELECT g, 'a' || g FROM generate_series(1, {BATCH_A}) g"
         ))
         .await
-        .expect("create the published table and write rows");
+        .expect("create the published table and write batch A");
 
-    // 3. consume the stream to advance confirmed_flush_lsn to a known X the standby must reach.
-    //    pgoutput emits BINARY output, so this is the binary getter (the text getter refuses it).
+    // 4. consume batch A, so confirmed_flush_lsn reaches a position X the standby must carry. pgoutput
+    //    emits BINARY output: the binary getter takes it, the text getter refuses it (and would leave
+    //    the position behind).
     let decoded: i64 = primary
         .query_one(
-            &format!(
-                "SELECT count(*) FROM pg_logical_slot_get_binary_changes(\
-                   '{slot}', NULL, NULL, 'proto_version', '1', 'publication_names', '{publication}')"
-            ),
-            &[],
+            "SELECT count(*) FROM pg_logical_slot_get_binary_changes( \
+               $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
+            &[&slot, &publication],
         )
         .await
-        .expect("consume the failover slot to advance confirmed_flush_lsn")
+        .expect("consume batch A out of the failover slot")
         .get(0);
     assert!(
-        decoded > 0,
-        "the failover slot decoded no rows for the published table"
+        decoded >= BATCH_A,
+        "the failover slot decoded {decoded} records for {BATCH_A} published rows"
     );
     let x: String = primary
         .query_one(
@@ -94,25 +124,47 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
         .await
         .expect("read the advanced confirmed_flush_lsn")
         .get(0);
-    drop(primary);
 
-    // 4. the standby must actually RECEIVE the failover slot at X. Without this the promotion would
-    //    only prove a slot that never crossed the wire; with it, survival after promote is the real
-    //    H5 claim.
-    pair.wait_failover_slot_synced(&slot, &x)
+    // 5. batch B is written and deliberately NOT consumed: it is the gap. Its WAL has to be on the
+    //    node about to be promoted, and the standby's copy of the slot has to carry X.
+    primary
+        .execute(
+            &format!(
+                "INSERT INTO {tbl} SELECT g, 'b' || g FROM generate_series({}, {}) g",
+                BATCH_A + 1,
+                BATCH_A + BATCH_B
+            ),
+            &[],
+        )
         .await
-        .expect("the failover slot never synchronized to the standby at the advanced position");
+        .expect("write the gap batch (never consumed)");
+    drop(primary);
+    let gap_lsn = pair
+        .primary_wal_lsn()
+        .await
+        .expect("the primary's position after the gap batch");
+    pair.wait_standby_received(&gap_lsn)
+        .await
+        .expect("the standby never received the gap's WAL");
+    pair.wait_failover_slot_at(&slot, &x)
+        .await
+        .expect("the standby's synced copy never carried the confirmed position");
 
-    // 5. remember the pre-promote timeline (a scalar state read), then a REAL promotion.
+    // 6. a REAL promotion, from the pre-promote timeline the standby itself reports.
     let tli_before = pair
         .standby_received_tli()
         .await
         .expect("read the standby's received timeline before promote");
     pair.promote().await.expect("promote the standby");
 
-    // 6. the NEW primary (the promoted standby, same DSN) must still hold the failover slot, usable,
-    //    at or past the position we confirmed on the old primary.
+    // 7. the resumed slot: still there, still a failover slot, still at or past the position the old
+    //    primary confirmed, and its WAL still reservable (a `lost` wal_status is the silent-gap shape
+    //    this leg exists to catch, and it would make the gap unreadable rather than merely old).
     let new_primary = pair.standby().await.expect("connect the new primary");
+    new_primary
+        .batch_execute(&format!("SET statement_timeout = '{READ_TIMEOUT}'"))
+        .await
+        .expect("bound the new primary's reads");
     let row = new_primary
         .query_opt(
             "SELECT failover, confirmed_flush_lsn >= $1::pg_lsn, coalesce(wal_status, '') \
@@ -128,35 +180,90 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
     assert!(still_failover, "the resumed slot lost failover = true");
     assert!(
         at_or_past_x,
-        "the resumed slot's confirmed_flush_lsn is behind the position ({x}) confirmed on the old primary"
+        "the resumed slot's confirmed_flush_lsn is behind the position {x} confirmed on the old primary"
     );
     assert!(
         wal_status == "reserved" || wal_status == "extended",
         "the resumed slot's WAL is not reservable on the new primary (wal_status = {wal_status:?})"
     );
+    drop(new_primary);
 
-    // usable: peeking the stream is the same call a reader would make; it must not error and must
-    // read as a live logical slot on the new primary.
-    let peeked: i64 = new_primary
+    // 8. the wait that a promotion leaves behind, pinned rather than worked around. The promoted node
+    //    still lists the physical slot of the standby it used to be, which lives on the OLD primary;
+    //    while that entry stands, PG17 will not hand out the slot's changes until the (vanished)
+    //    standby confirms them. Bounded by the server's own statement_timeout, so "it waits forever"
+    //    arrives as a verdict in seconds instead of as a stalled leg.
+    let stuck = pair.standby().await.expect("a session on the new primary");
+    stuck
+        .batch_execute(&format!("SET statement_timeout = '{STALE_READ_TIMEOUT}'"))
+        .await
+        .expect("bound the stale-entry read");
+    let blocked = stuck
         .query_one(
-            &format!(
-                "SELECT count(*) FROM pg_logical_slot_peek_binary_changes(\
-                   '{slot}', NULL, NULL, 'proto_version', '1', 'publication_names', '{publication}')"
-            ),
-            &[],
+            "SELECT count(*) FROM pg_logical_slot_peek_binary_changes( \
+               $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
+            &[&slot, &publication],
+        )
+        .await;
+    let waited = blocked.expect_err(
+        "with synchronized_standby_slots still naming the vanished standby, decoding the resumed \
+         slot must WAIT for that standby's confirmation (which is why the operator's fix below is \
+         part of the promotion, not an optimization)",
+    );
+    assert!(
+        waited.to_string().contains("statement timeout"),
+        "the resumed slot's first read failed for a reason other than waiting: {waited}"
+    );
+    drop(stuck);
+
+    // 9. the operator's fix, and the reason it costs no restart: the value has to come from a FILE.
+    //    A command-line `-c` beats postgresql.auto.conf, so the promoted node would sit waiting until
+    //    someone restarted it; docker-compose.test.yml writes the pair with ALTER SYSTEM on the
+    //    primary before pg_basebackup, which is what makes `source` a file and the GUC context sighup.
+    let source = pair
+        .clear_synchronized_standby_slots()
+        .await
+        .expect("clear the promoted node's stale synchronized_standby_slots");
+    assert_eq!(
+        source, "configuration file",
+        "the promoted node's synchronized_standby_slots came from {source:?}: only a value that \
+         came from a file can be cleared by ALTER SYSTEM + pg_reload_conf, so a promoted node whose \
+         pair config came from the command line cannot resume its failover slot without a restart"
+    );
+
+    // 10. THE claim: the gap decodes on the new primary. These are rows the old primary never handed
+    //     out, whose WAL the promoted node received as a standby — the resume is real, not a replay of
+    //     what was already read. (The count also carries the Begin/Commit records of the batch, so the
+    //     assertion is a floor and not an equality.)
+    let reader = pair.standby().await.expect("the reader's session on the new primary");
+    reader
+        .batch_execute(&format!("SET statement_timeout = '{READ_TIMEOUT}'"))
+        .await
+        .expect("bound the gap read");
+    let gap: i64 = reader
+        .query_one(
+            "SELECT count(*) FROM pg_logical_slot_get_binary_changes( \
+               $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
+            &[&slot, &publication],
         )
         .await
-        .expect("peek the resumed failover slot on the new primary")
+        .expect("decode the gap out of the resumed slot on the new primary")
         .get(0);
-    assert!(peeked >= 0, "peek on the resumed slot returned a negative count");
+    assert!(
+        gap >= BATCH_B,
+        "the gap was not readable on the new primary: {gap} records out of {BATCH_B} rows written \
+         on the old primary and never consumed there"
+    );
+    drop(reader);
 
-    // 7. server identity (H3): the promoted node started a NEW timeline. The highest 8-hex .history
-    //    file in pg_wal is the timeline id; it must be exactly one more than the pre-promote id.
+    // 11. server identity (H3): the promoted node started a NEW timeline. The highest 8-hex .history
+    //     file in pg_wal is its timeline id, and it must be exactly one past the pre-promote id.
+    let new_primary = pair.standby().await.expect("the new primary, again");
     let tli_after: i64 = new_primary
         .query_one(
-            "SELECT coalesce(max(('x' || substring(name, 1, 8))::bit(32)::bigint), -1) \
-             FROM pg_ls_dir('pg_wal') AS t(name) \
-             WHERE name ~ '^[0-9A-F]{8}\.history$'",
+            r"SELECT coalesce(max(('x' || substring(name, 1, 8))::bit(32)::bigint), -1)
+                FROM pg_ls_dir('pg_wal') AS t(name)
+                WHERE name ~ '^[0-9A-F]{8}\.history$'",
             &[],
         )
         .await
@@ -169,9 +276,10 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
          (before = {tli_before}, after = {tli_after})"
     );
 
-    // the history file for the new timeline parses: its first whitespace field names the timeline it
-    // branched FROM (tli_before) and the second is the switch-point LSN (`hex/hex`).
-    let hist_file = format!("{:08X}.history", tli_after);
+    // and that timeline's history file parses: its first field names the timeline it branched FROM and
+    // its second is the switch-point LSN (`hex/hex`) — the two things a follower needs to place the
+    // branch. pg_read_file is a superuser function, and `lv` is this cluster's initdb superuser.
+    let hist_file = format!("{tli_after:08X}.history");
     let hist: String = new_primary
         .query_one(
             "SELECT pg_read_file('pg_wal/' || name) FROM pg_ls_dir('pg_wal') AS t(name) WHERE name = $1",
@@ -188,16 +296,22 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
         "history file {hist_file} does not name the timeline it branched from ({tli_before}): {hist:?}"
     );
     assert!(
-        second.contains('/')
+        !second.is_empty()
+            && second.contains('/')
             && second
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() || c == '/'),
-        "history file {hist_file} second field is not a switch-point LSN: {second:?}"
+        "history file {hist_file} has no switch-point LSN as its second field: {second:?}"
     );
 
-    // best-effort cleanup: a reused pair must start clean. Ignore failures — a promoted node may
-    // refuse the drop and the leg recreates the pair regardless.
+    // Best-effort cleanup: a reused pair must start clean, and a promoted node may refuse some of it,
+    // so failures here are not the leg's verdict (the leg recreates the pair regardless).
     let _ = new_primary
         .query("SELECT pg_drop_replication_slot($1)", &[&slot])
+        .await;
+    let _ = new_primary
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl}"
+        ))
         .await;
 }
