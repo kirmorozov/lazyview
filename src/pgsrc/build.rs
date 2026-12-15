@@ -691,7 +691,7 @@ mod tests {
     /// join (it is the target's), and these four may never move without this test failing.
     #[test]
     fn the_read_asks_the_session_for_the_targets_own_text_forms() {
-        let target = crate::target::postgres::session_setup(30);
+        let target = crate::target::postgres::session_setup(30, None);
         let want: Vec<&str> = target[..4].iter().map(String::as_str).collect();
         assert_eq!(
             &READ_GUCS[..],
