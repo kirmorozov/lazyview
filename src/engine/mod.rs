@@ -151,7 +151,18 @@ struct Lag {
     /// Global views: the single row must be recomputed on this target.
     all: bool,
     since: Position,
+    /// Writes that did not answer, the counter that reports the target down at
+    /// [`LAG_MAX_FAILURES`](lag::LAG_MAX_FAILURES): a target that keeps failing is excluded from
+    /// the refresh's targets, its state row shows the error, and `lazyview_target_down` says the
+    /// database is not answering.
     failures: u32,
+    /// Writes that the **row-lock bound** of
+    /// [`Config::target_lock_wait`](crate::config::Config::target_lock_wait) refused (#416): the
+    /// target answered the statement and refused it because a foreign transaction holds the rows,
+    /// so this is not counted in [`failures`](Self::failures) — a target that is busy is not a
+    /// target that is down. It paces the retry at the same capped connect backoff instead (see
+    /// [`lag::met_row_lock_bound`]), so a hold of minutes costs a few attempts, not a hot loop.
+    lock_waits: u32,
     retry_at: Instant,
     /// When this target started being behind: the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
@@ -632,6 +643,26 @@ type XaRow = (
     binlog::RowsKind,
     Option<BinlogRow>,
     Option<BinlogRow>,
+);
+
+/// One table of the current transaction as [`Engine::table_ids`] remembers it: the plan key, the
+/// column count the resolver used, its routes, the core's view of it, and what its row images must
+/// carry. The count is in the entry because a row must not re-derive it: a binlog rows event brings
+/// its own, and a pgoutput record brings none (its published width is the image's, not the
+/// catalog's), so the row's arm reads this entry instead of asking the catalog per row. Named
+/// because the row feed's cache seam ([`Engine::cached_row_entry`]) and the field agree on it.
+///
+/// The two shared handles are `Arc`s and the row's arm takes one refcount bump each rather than a
+/// copy: the route list is a `Vec<RouteT>` every transaction of the table would otherwise rebuild
+/// its read of, and a [`crate::dedup::Source`] copy is up to three `Vec<usize>`s (its mismatch
+/// lists), which is an allocation on a row's path. An `Arc` bump is the minimum that keeps the
+/// entry alive across the feeds, which take the engine by `&mut self` and so cannot borrow it.
+type TableEntry = (
+    TableRef,
+    u64,
+    Option<Arc<Vec<RouteT>>>,
+    Option<Arc<crate::dedup::Source>>,
+    Option<Arc<TableNeed>>,
 );
 
 /// An XA transaction read from the binlog; its rows are applied at XA COMMIT.
@@ -1214,15 +1245,15 @@ struct Engine {
     core_reads: HashMap<TableRef, Vec<(usize, bool)>>,
     /// TABLE_MAP ids of the current transaction (re-sent for every transaction; cleared at
     /// each boundary so table id churn cannot grow it).
-    table_ids: HashMap<
-        u64,
-        (
-            TableRef,
-            Option<Arc<Vec<RouteT>>>,
-            Option<crate::dedup::Source>,
-            Option<Arc<TableNeed>>,
-        ),
-    >,
+    ///
+    /// The column count the resolver used is part of the entry, not something a row re-derives:
+    /// a binlog rows event compares it against the event's own count, and a pgoutput record has
+    /// no count to compare (its published width is the image's, not the catalog's — a STORED
+    /// generated column is in the catalog and in no tuple), so the row's arm reads it from here
+    /// instead of asking the reader's catalog again per row. The name and the two numbers a
+    /// refusal is keyed on live in the entry for the same reason: a row that hits this cache
+    /// allocates nothing, and asks the catalog only when the entry is missing.
+    table_ids: HashMap<u64, TableEntry>,
     /// (table, binlog column count) → column count of the table's current definition.
     shapes: HashMap<(TableRef, u64), Option<usize>>,
     /// Tables an in-place plan swap read the definition of from a catalog ahead of the DDL's
@@ -1291,6 +1322,13 @@ struct Engine {
     defs_recheck: Option<Instant>,
     /// Freshness: what the reader knows of the source's clock (review O-01, see [`SourceClock`]).
     clock: SourceClock,
+    /// The source's clock as `Begin` read it, for the transaction being read — the PostgreSQL
+    /// family's answer to a binlog event's header timestamp, which its stream does not have
+    /// ([`SourceClock::lag`] names the fact). [`Engine::postgres_row_feed`] stamps every row of the
+    /// transaction with this one reading, so freshness costs one clock read per transaction and none
+    /// per row; 0 outside a transaction (and for the binlog family, which never reads it), where the
+    /// row falls back to asking the clock itself.
+    pg_txn_ts: u64,
     /// Last `SELECT UNIX_TIMESTAMP()` of the source (the offset refresh), and the last time the
     /// per-view statistics were handed to the aggregator outside a flush.
     last_clock: Instant,

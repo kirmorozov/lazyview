@@ -161,7 +161,10 @@ impl Sweep {
                 // Pass T: the units each target holds, one target at a time, so one cursor
                 // connection serves the whole pass.
                 for p in passes {
-                    let mut c = connect_target(&p.opts, p.kind, lock_wait_s, &metrics).await?;
+                    // A read session (`mv::target_units` selects): the #416 row-lock bound is
+                    // for the sessions that carry target WRITES, so `None` here.
+                    let mut c =
+                        connect_target(&p.opts, p.kind, lock_wait_s, None, &metrics).await?;
                     let target::Conn::Mysql(mc) = &mut c else {
                         continue; // (a PostgreSQL target never gets here: [`WholeReason::NonMysqlTarget`])
                     };

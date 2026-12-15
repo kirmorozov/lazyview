@@ -793,6 +793,7 @@ impl Engine {
                 head_ts: crate::metrics::unix_now(),
                 ..Default::default()
             },
+            pg_txn_ts: 0,
             last_clock: Instant::now(),
             last_publish: Instant::now(),
             boundary: Cursor::none(info.flavor),

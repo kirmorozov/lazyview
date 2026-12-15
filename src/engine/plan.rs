@@ -11,7 +11,6 @@ use crate::source;
 use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::binlog::row::BinlogRow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,12 +27,13 @@ use tracing::{debug, info, warn};
 /// entry, so it does not compare such a column through its base columns: on a release measured
 /// to write base-only images, an UPDATE of a table whose read STORED column is in no slot costs
 /// the full view its refresh, as it does on main (where that image is short).
-pub(super) fn columns_changed(
-    before: &BinlogRow,
-    after: &BinlogRow,
+pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
+    before: R,
+    after: R,
     cols: &[bool],
     image: Option<&ImageMap>,
 ) -> bool {
+    let (before, after) = (before.image(), after.image());
     let width = image.map_or(cols.len(), ImageMap::len);
     before.len() != width
         || after.len() != width
@@ -686,7 +686,9 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::*;
+    // Only the tests below build images by hand; the planner itself is neutral over both families
+    // (PR S2j), so this is not a top-level import.
+    use mysql_async::binlog::row::BinlogRow;
 
     /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
     /// the view reads changed. With no map (every MySQL-family table, every MariaDB release
