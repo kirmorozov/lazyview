@@ -151,7 +151,18 @@ struct Lag {
     /// Global views: the single row must be recomputed on this target.
     all: bool,
     since: Position,
+    /// Writes that did not answer, the counter that reports the target down at
+    /// [`LAG_MAX_FAILURES`](lag::LAG_MAX_FAILURES): a target that keeps failing is excluded from
+    /// the refresh's targets, its state row shows the error, and `lazyview_target_down` says the
+    /// database is not answering.
     failures: u32,
+    /// Writes that the **row-lock bound** of
+    /// [`Config::target_lock_wait`](crate::config::Config::target_lock_wait) refused (#416): the
+    /// target answered the statement and refused it because a foreign transaction holds the rows,
+    /// so this is not counted in [`failures`](Self::failures) — a target that is busy is not a
+    /// target that is down. It paces the retry at the same capped connect backoff instead (see
+    /// [`lag::met_row_lock_bound`]), so a hold of minutes costs a few attempts, not a hot loop.
+    lock_waits: u32,
     retry_at: Instant,
     /// When this target started being behind: the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the

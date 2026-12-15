@@ -190,6 +190,7 @@ impl Engine {
             self.cfg.lock_wait_s,
             self.cfg.swap_lock_wait_s,
             self.cfg.target_timeout,
+            self.cfg.target_lock_wait,
             self.metrics.clone(),
             self.build_tx.clone(),
             self.build_slots.clone(),
@@ -2015,7 +2016,10 @@ pub(super) async fn swap_task(
             }
             let mut c = match tokio::time::timeout(
                 TARGET_CONNECT_TIMEOUT * 3,
-                connect_target(&opts, kind, lock_wait_s, &metrics),
+                // The swap's DDL waits are its own bounded ones (`swap_lock_wait_s`, the
+                // `SET LOCAL` inside its block, and `lock_wait_s` outside it): the #416
+                // row-lock bound is for the write sessions, so `None` here.
+                connect_target(&opts, kind, lock_wait_s, None, &metrics),
             )
             .await
             {
@@ -2113,6 +2117,7 @@ pub(super) async fn prepare_target(
     layout: &Layout,
     (batch_rows, batch_bytes): (usize, usize),
     bound: Duration,
+    row_lock_wait: Option<Duration>,
     metrics: &Metrics,
 ) -> Result<(target::Conn, mv::WriteOpts, target::ServerInfo)> {
     let (t, ts) = (&spec.target, &spec.schema);
@@ -2122,6 +2127,8 @@ pub(super) async fn prepare_target(
             &spec.opts,
             spec.kind,
             crate::config::DEFAULT_LOCK_WAIT_S,
+            // #416: this session carries the build's writes into the shadow table.
+            row_lock_wait,
             metrics,
         ),
     )
@@ -2279,6 +2286,8 @@ pub(super) async fn build_task(
     lock_wait_s: u64,
     swap_lock_wait_s: u64,
     target_timeout: Duration,
+    // #416: the row-lock bound the build's target write sessions carry.
+    target_lock_wait: Duration,
     metrics: Arc<Metrics>,
     tx: mpsc::UnboundedSender<BuildDone>,
     slots: Arc<tokio::sync::Semaphore>,
@@ -2408,7 +2417,7 @@ pub(super) async fn build_task(
                 ));
                 continue;
             }
-            match prepare_target(spec, &name, &layout, batch, target_timeout, &metrics).await {
+            match prepare_target(spec, &name, &layout, batch, target_timeout, Some(target_lock_wait), &metrics).await {
                 Ok((c, w, srv)) => conns.push((c, spec.schema.clone(), w, spec, srv)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }

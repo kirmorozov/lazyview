@@ -1803,3 +1803,57 @@ fn a_test_image_refuses_the_ordinals_of_a_different_table() {
         "and the full image of a wide table is still the map's own run"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Connect-time session settings (#567): the seam that puts `SET SESSION` on the replication
+// connection before the dump is requested. The server-side half — the dump thread really dies at
+// the session value, and only at it — is the integration test
+// `stream_stalled_dump_dies_at_its_session_net_write_timeout` (tests/binlog_stream.rs).
+
+#[test]
+fn no_session_settings_issue_no_statement_at_all() {
+    // The bar this seam has to clear: unset is today's behaviour byte for byte, so a reader that
+    // asks for nothing cannot be the reason a connect changed its shape.
+    assert_eq!(apply_session_vars(&[]), None);
+}
+
+#[test]
+fn session_settings_are_their_arms_in_one_statement() {
+    let one = SessionVar::new("net_write_timeout", 120).unwrap();
+    assert_eq!(
+        apply_session_vars(std::slice::from_ref(&one)).as_deref(),
+        Some("SET SESSION net_write_timeout = 120"),
+        "the caller's variable, set for this session alone"
+    );
+    let two = SessionVar::new("write_timeout", 30).unwrap();
+    assert_eq!(
+        apply_session_vars(&[one, two]).as_deref(),
+        Some("SET SESSION net_write_timeout = 120, write_timeout = 30"),
+        "every setting rides the one statement: one round-trip per connect, whatever their number"
+    );
+}
+
+#[test]
+fn a_session_var_refuses_a_name_that_is_not_one() {
+    // The seam sets a variable; it must never run a statement of the caller's choosing, so nothing
+    // that is not a server identifier gets past the constructor.
+    for bad in [
+        "",
+        "net write",
+        "net-write",
+        "net.write",
+        "net_write_timeout; DROP USER x",
+        "net_write_timeout = 1, x = 2",
+        "`net_write_timeout`",
+        "net_write_timeout--",
+    ] {
+        assert!(
+            SessionVar::new(bad, 1).is_err(),
+            "accepted as a variable name: {bad:?}"
+        );
+    }
+    assert!(SessionVar::new("net_write_timeout", -1).is_err());
+    // A name of digits and underscores is the server's own shape, and so is zero (the server's
+    // floor is its question, not this constructor's).
+    assert!(SessionVar::new("_net9_write_timeout", 0).is_ok());
+}
