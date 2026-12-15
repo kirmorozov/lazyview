@@ -560,6 +560,9 @@ mod tests {
         let e = match PgConn::connect(
             &format!("postgres://lv:lv@127.0.0.1:{port}/db?sslmode=disable"),
             0,
+            // Bare session: this fake never reaches the write path, and #416's row-lock bound
+            // belongs to a target-write session only (see `connect`'s doc), so it passes `None`.
+            None,
             Duration::from_millis(250),
         )
         .await
