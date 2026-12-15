@@ -133,9 +133,9 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   types are taken from the SELECT itself: lazyview creates a temporary view `_lv_probe_<hash>` on
   the source and reads its columns.
 * The table gets a real `PRIMARY KEY` only in the two shapes listed under
-  [which view tables get a PRIMARY KEY](#which-view-tables-get-a-primary-key). A view with **any
-  join has none, also a one-to-one join**: the first table's key columns of a join can repeat
-  when the join multiplies rows.
+  [which view tables get a PRIMARY KEY](#which-view-tables-get-a-primary-key). A select/join
+  view (no `GROUP BY`, no `DISTINCT`) that **joins tables has none, also a one-to-one join**:
+  its first table's key columns can repeat when the join multiplies rows.
 * Only the `PRIMARY KEY` columns are declared `NOT NULL`; every other column is declared `NULL`,
   whatever the source column says.
 * A unit (see below) that is not selected is stored in hidden `INVISIBLE` columns `_lv_u0`,
@@ -154,24 +154,43 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 Whether the table carries a real `PRIMARY KEY` is decided once, when `CREATE TABLE` runs: nothing
 adds it later, lazyview never sends `ALTER … ADD/DROP PRIMARY KEY`, and a `PRIMARY KEY` declared
 for a view that cannot carry one is refused
-([the declared `PRIMARY KEY`](#the-declared-primary-key)). Only two shapes of view get one, and
-only when every unit column (see below) is selected, `NOT NULL`, not `TEXT`, `BLOB` or `JSON`,
-and the whole key fits the index budget of the view's targets:
+([the declared `PRIMARY KEY`](#the-declared-primary-key)). A `GROUP BY` (or `DISTINCT`) view gets
+its `PRIMARY KEY` **with or without joins**: what it joins does not matter for a grouped view. A
+select/join view (no `GROUP BY`, no `DISTINCT`) gets one only over exactly one table that has a
+key. Only these two shapes get a `PRIMARY KEY`, only a view lazyview maintains incrementally
+(never a [full rebuild](#incremental-or-full), a single-row aggregate, a top-N or a window
+without `PARTITION BY`), and only when every unit column (see below) is selected, `NOT NULL`,
+not `TEXT`, `BLOB` or `JSON`, and the whole key fits the index budget of the view's targets:
 
 | the view | its `PRIMARY KEY` (the unit) is |
 |---|---|
 | `GROUP BY` (or `DISTINCT`), without window functions | the `GROUP BY` columns — for `DISTINCT`, the selected columns |
-| a select view over **one** table that has a key | that table's key — its primary key or a `UNIQUE` `NOT NULL` key, possibly reduced by another unique key |
+| a select/join view over **one** table that has a key | that table's key — its primary key or a `UNIQUE` `NOT NULL` key, possibly reduced by another unique key |
 
-Every other view — **any view with a join, also a one-to-one join**, a view with a window
-function, a view whose first table has no key — has no `PRIMARY KEY`. What identifies and indexes
-its rows is then the unique index `_lv_row` over the columns no two rows agree on: the unit
-columns, plus for a select/join view the hidden lineage columns `_lv_a<i>_pk<j>` (above) — so the
-first table's key columns of a join are **not** a key, they repeat when the join multiplies rows.
-When `_lv_row` cannot be built (for example the key is too long, wider than 16 columns, or holds
-a column indexable only by a prefix), the table gets the plain index `_lv_unit` over a leading
-part of the unit instead; a view whose rows have no identity at all (a window function, or a
-first table without a key) gets only `_lv_unit`.
+Every other view — a **select/join view (no `GROUP BY`, no `DISTINCT`) that joins tables, also
+a one-to-one join**, a view with a window function, a select/join view whose table has no key —
+has no `PRIMARY KEY`. What identifies and indexes its rows is then the unique index `_lv_row` over
+the columns no two rows agree on: the unit columns, plus for such a join view the hidden lineage
+columns `_lv_a<i>_pk<j>` (above) — so the first table's key columns of the join are **not** a
+key, they repeat when the join multiplies rows. A grouped view (`DISTINCT` included) whose unit
+columns are nullable gets no `PRIMARY KEY` either — the common hit of the `NOT NULL` condition,
+for example a nullable `GROUP BY` column — but one row per unit still holds there, so `_lv_row`
+covers exactly its unit columns; a grouped view never needs the lineage columns to identify a
+row. When `_lv_row` cannot be built (for example the key is too long, wider than 16 columns, or
+holds a column indexable only by a prefix), the table gets the plain index `_lv_unit` over a
+leading part of the unit instead; a view whose rows have no identity at all (a window function,
+or a select/join view over a table without a key) gets only `_lv_unit`.
+
+```sql
+-- grouped over a join: PRIMARY KEY (region); the join is no obstacle, region is NOT NULL
+CREATE VIEW v_region AS SELECT o.region, SUM(o.amount) AS total FROM orders o
+  JOIN customers c ON c.id = o.cust_id GROUP BY o.region;
+
+-- select over a join: no PRIMARY KEY, o.id repeats when the join multiplies rows;
+-- the unique _lv_row (id, _lv_a1_pk0) takes its place
+CREATE VIEW v_orders AS SELECT o.id, c.name FROM orders o
+  JOIN customers c ON c.id = o.cust_id;
+```
 
 For a tool that looks for the key of a view's table: take the `PRIMARY KEY` where the table has
 one, else `_lv_row`, else `_lv_unit`, and ignore the other `_lv_*` columns; a key that is not
