@@ -691,7 +691,9 @@ async fn invalidate_by_wal_removal(
             &[&name.to_string()],
         )
         .await
-        .with_context(|| format!("giving `{name}` a resume position (pg_replication_slot_advance)"))?
+        .with_context(|| {
+            format!("giving `{name}` a resume position (pg_replication_slot_advance)")
+        })?
         .is_some();
     if !called {
         bail!(
@@ -709,7 +711,9 @@ async fn invalidate_by_wal_removal(
         .current()
         .await
         .context("the slot's own row, to pin the position this leg loses")?
-        .ok_or_else(|| anyhow!("`{name}` disappeared between creating it and pinning its position"))?;
+        .ok_or_else(|| {
+            anyhow!("`{name}` disappeared between creating it and pinning its position")
+        })?;
     let advanced_at = st.confirmed_flush_lsn.ok_or_else(|| {
         anyhow!(
             "`{name}` has no confirmed_flush_lsn after the advance, so the leg has no position it \
@@ -735,7 +739,7 @@ async fn invalidate_by_wal_removal(
              past the WAL it holds"
         )
     })?;
-    drive_wal_past(admin, tbl, held).await?;
+    let driven = drive_wal_past(admin, tbl, held).await?;
 
     set_keep_size(admin, base, "0").await?;
     admin
@@ -770,7 +774,17 @@ async fn invalidate_by_wal_removal(
     let ours = slot.current().await?;
     let verdict = slot.resume_verdict().await?;
     if let Err(e) = waited {
-        bail!("the server never lost the slot: {e}\nadvanced to {advanced}\nrow: {row:?}\nverdict: {verdict:?}");
+        // All the leg's own numbers, because this is the message the next reader diagnoses from:
+        // "the checkpoint never invalidated it" and "the WAL never actually got past the slot" look
+        // identical without them.
+        bail!(
+            "the server never lost the slot: {e}\n\
+             the leg gave it {} and it held WAL from {}; the WAL reached {} bytes past that before \
+             the CHECKPOINT\nrow: {row:?}\nverdict: {verdict:?}",
+            cursor_text(advanced_at),
+            cursor_text(held),
+            driven,
+        );
     }
     Ok(Loss {
         row,
