@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use common::pg;
 use lazyview::pgsrc::ddl_check::{Moved, Verdict};
 use lazyview::pgsrc::slot::{slot_name, Slot};
-use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader, ResumeFrom};
 use tokio_postgres::GenericClient;
 
 /// How long one `next_item` may take before the leg calls the session dead. The keepalives, at the
@@ -280,6 +280,7 @@ async fn pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_ser
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the stream: catalog session, slot, walsender session, START_REPLICATION");

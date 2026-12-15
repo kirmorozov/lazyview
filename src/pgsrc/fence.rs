@@ -134,6 +134,16 @@ impl Batch {
         self.txns.is_empty() && !self.unsure
     }
 
+    /// Whether the batch has become one the snapshot cannot answer as a whole — a `Begin` carried a
+    /// `0` xid, or [`MAX_UNACKED`] transactions piled up without a promise in between. The fence
+    /// answers `Unknown` for such a batch and [`super::stream::PgReader::flush_and_ack`] asks this to
+    /// decide what to tell its caller to do about it: a batch that grew past the bound is not a
+    /// transient failure to wait out, it means the stream and the saved cursor have drifted apart and
+    /// the stream has to be re-opened at the cursor.
+    pub fn is_unsure(&self) -> bool {
+        self.unsure
+    }
+
     /// The records, oldest first: what [`super::stream::PgReader::unacked`] hands the live leg to
     /// check against the stream it fed.
     pub fn as_slice(&self) -> &[Unacked] {
