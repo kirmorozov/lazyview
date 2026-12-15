@@ -240,6 +240,26 @@ pub fn source_select(
     }
 }
 
+/// The build read a [`Layout`](crate::mv::Layout) runs: the same rewrite as
+/// [`source_select`], with every output column labelled by the layout's own column name —
+/// quoted and exact, so the result-set names equal the layout's on a server that would fold an
+/// unquoted alias (the rule and its proof are `postgres::source_select_labeled`; the read maps
+/// cells by position, so the labels are what the operator sees, never what the read reads by).
+/// The MySQL arm ignores `labels`: its columns are named by the probe on the source itself, so
+/// the plan's aliases already *are* the layout's names there — this arm exists to keep the one
+/// family-taking call `crate::mv::Layout::source_sql_family` makes, not to relabel MySQL rows.
+pub fn source_select_labeled(
+    family: Family,
+    sql: &str,
+    epoch: &[(usize, String)],
+    labels: &[String],
+) -> anyhow::Result<String> {
+    match family {
+        Family::Mysql => Ok(mysql::source_select(sql, epoch)),
+        Family::Postgres => postgres::source_select_labeled(sql, epoch, labels),
+    }
+}
+
 /// Which statement and scoping extensions a family's server accepts, as one bundle the analyzer
 /// asks the family about instead of assuming MySQL's. Read once per plan, never per row.
 ///

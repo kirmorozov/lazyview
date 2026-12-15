@@ -66,6 +66,12 @@ counters!(
     // Of mv_rows_inserted: rows upserted by their row key (INSERT ... ON DUPLICATE KEY UPDATE).
     mv_rows_upserted,
     mv_rows_deleted,
+    // #661 (`src/mv/defer.rs`): the statements a deferral cost — one for each row of a statement
+    // the target refused for a value another row holds (the refused statement is rolled back as a
+    // whole, so its rows go one at a time), and one for each write the flush ran again after the
+    // chunk's other statements. ZERO for every chunk the target accepts, which is what makes the
+    // deferral free on the normal path: the counter that is not moving says no row paid for it.
+    mv_writes_deferred,
     full_rebuilds,
     // Targets brought up to date from the changes kept for them (`retry_lag`).
     target_catchups,

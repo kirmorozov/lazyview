@@ -40,7 +40,6 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
-mod liveness;
 mod plan;
 mod read;
 mod reconcile;
@@ -95,6 +94,8 @@ struct Target {
     /// period without touching the write connection's fail-fast state.
     ddl_retry_at: Option<Instant>,
     ddl_failures: u32,
+    /// What the log says about this target not answering (#785).
+    outage: lag::Outage,
 }
 
 struct Version {
@@ -1304,8 +1305,10 @@ struct Engine {
     idx_rx: mpsc::UnboundedReceiver<reconcile::IdxMsg>,
     /// …the jobs that wait for their target's turn (one turn per target at a time)…
     idx_queue: BTreeMap<String, Vec<reconcile::IdxJob>>,
-    /// …and the turn each target runs now, with the (definition, round) of every job it holds.
-    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>)>,
+    /// …and the turn each target runs now, with the (definition, round) of every job it holds and the
+    /// tables those jobs cover (a task that ends without a report leaves no per-view answer to say
+    /// which tables to distrust, so its whole table list loses its cached read).
+    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>, Vec<String>)>,
     /// The id of the last round started.
     idx_seq: u64,
     /// Counts [`Engine::forget_index_set`] calls made while a turn was out, and `idx_forgot` says

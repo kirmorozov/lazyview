@@ -3427,6 +3427,66 @@ mod tests {
         assert_eq!(own, ["i_old", "orders_i_total"]);
     }
 
+    /// What the reconcile's cache invalidation after a no-answer
+    /// ([`crate::engine::reconcile::unanswered_tables`]) buys: a FRESH read tells the two shapes of
+    /// an interrupted `CREATE INDEX CONCURRENTLY` apart, and each goes to the rule that fits it.
+    /// Under the name the declaration owns, the table holds either the INVALID leftover of the
+    /// build this very pass sent before its link died — then the plan owes a DROP and a CREATE
+    /// (D7, the sweep `PgConn::converge_declarations` documents) — or the index that build in fact
+    /// COMPLETED — then it owes nothing at all. Answered from the period's cache instead, both
+    /// shapes reach the server as a bare CREATE and answer 42P07, and the declaration is recorded
+    /// refused for a build that was never tried: which is how a black-holed PostgreSQL target lost
+    /// a declared index forever (`chaos_tgt_pg_blackhole_mid_index_pass`, lv-super's ruling of
+    /// 2026-12-14). The MySQL family reads the same two shapes and lands in the same two places;
+    /// it simply never has an orphan to be blind to, because its DDL is transactional.
+    #[test]
+    fn a_fresh_read_tells_an_invalid_orphan_from_a_completed_build() {
+        let l = layout(&[col("id", "int"), col("total", "decimal(10,2)")]);
+        let decls = [decl("i_total", &["total"])];
+        let under = |invalid: bool| Actual {
+            name: "i_total".to_string(),
+            cols: vec!["total".to_string()],
+            unique: false,
+            fulltext: false,
+            invalid,
+            primary: false,
+        };
+        let s = srv(POSTGRES);
+        let plan = |have: [Actual; 1]| {
+            online_plan(
+                "orders",
+                "orders",
+                &l,
+                &decls,
+                &s,
+                &naming(),
+                &["i_total".to_string()],
+                &have,
+                &[],
+            )
+        };
+        // (a) the aftermath of the interrupted build: sweep the orphan, then build the declaration.
+        let (drops, adds, _, refused) = plan([under(true)]);
+        assert_eq!(drops, ["i_total"], "the INVALID leftover goes first");
+        assert_eq!(
+            adds.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            ["i_total"],
+            "and the declaration is owed its build"
+        );
+        assert!(
+            refused.is_empty(),
+            "nothing here is a verdict on the declaration"
+        );
+        // (b) the build completed: the name is there, valid, right shape — converged, no statement,
+        // and above all no refusal for a relation that exists.
+        let (drops, adds, _, refused) = plan([under(false)]);
+        assert!(
+            drops.is_empty() && adds.is_empty() && refused.is_empty(),
+            "a completed build is converged, not refused: drops {drops:?}, adds {adds:?}, refused \
+             {refused:?}"
+        );
+    }
+
     /// The MySQL read folds one `STATISTICS` row per key part: the parts list has to stay **one entry
     /// per column**, or the key of the first index of a table renders empty (see
     /// [`a_carried_index_renders_the_key_the_catalog_read`]).

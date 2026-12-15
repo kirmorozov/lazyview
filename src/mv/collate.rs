@@ -400,6 +400,51 @@ mod tests {
         v
     }
 
+    /// #661: one accent-insensitive collation, two spellings, the product's rules answer the same.
+    ///
+    /// MariaDB 10.10/10.11 list a collation under its short name (`uca1400_ai_ci`) in
+    /// `information_schema.COLLATIONS` — the table `tests/indexes.rs`'s `ai_collation` probes and the
+    /// corpus is built with — but report that same column under the full, charset-prefixed name
+    /// (`utf8mb4_uca1400_ai_ci`) in `information_schema.COLUMNS`; 11.4+ and MySQL use the short name in
+    /// both. lazyview reads both facts out of the one string it is handed — `is_accent_insensitive` for
+    /// the equality a declared UNIQUE makes, [`rule`] for the order of a chunk's sorts — so a column
+    /// whose spelling came back prefixed must order and refuse a hand-over EXACTLY as the same collation
+    /// spelled short. If this test is red, a `utf8mb4_…` column and a `uca1400…` column of the same
+    /// index are ordered by different rules: that is a product bug, not a test one.
+    #[test]
+    fn accent_insensitive_spellings_answer_the_same() {
+        // The `_ci` name and its `_as_cs` sibling, each in the two spellings one MariaDB version uses.
+        for (short, full) in [
+            ("uca1400_ai_ci", "utf8mb4_uca1400_ai_ci"),
+            ("uca1400_ai_as_cs", "utf8mb4_uca1400_ai_as_cs"),
+        ] {
+            // The equality the plan claims: both spellings say accents do not matter, as the servers
+            // answer under them (the leg in `tests/indexes.rs` holds each name to that on the server).
+            assert!(crate::mv::is_accent_insensitive(Some(short)), "{short}");
+            assert!(crate::mv::is_accent_insensitive(Some(full)), "{full}");
+            // The order [`rule`] reads out of the same name: the accented value and its plain letter are
+            // ONE entry under both spellings (`Equal`), so a chunk handed `'cafe'` while another row still
+            // holds `'café'` is ordered the same whichever spelling COLUMNS gave the column.
+            let (c_short, c_full) = (
+                col("varchar", "varchar(16)", Some(short)),
+                col("varchar", "varchar(16)", Some(full)),
+            );
+            let (cafe, cafe_accent) = (text("cafe"), text("café"));
+            assert_eq!(
+                cmp(&c_short, &cafe, &cafe_accent),
+                cmp(&c_full, &cafe, &cafe_accent),
+                "{short} vs {full}: the accent-equal pair must order the same",
+            );
+            // And the whole sort — weights and the PAD rule together — is identical for the two spellings.
+            let probe = [text("b"), text("A_"), text("cafe"), text("a"), text("café")];
+            assert_eq!(
+                sorted(&c_short, &probe),
+                sorted(&c_full, &probe),
+                "{short} vs {full}: a chunk's order must not depend on the spelling",
+            );
+        }
+    }
+
     /// The four classes `Datum`'s order puts the other way round, each in the index's order.
     #[test]
     fn values_sort_as_the_index_compares_them() {

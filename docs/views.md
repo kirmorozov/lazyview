@@ -132,8 +132,13 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * A real InnoDB table with the view's name, in `LAZYVIEW_DATABASE` (and on each target). Column
   types are taken from the SELECT itself: lazyview creates a temporary view `_lv_probe_<hash>` on
   the source and reads its columns.
-* When the unit (see below) identifies one row and is part of the SELECT, it becomes the
-  `PRIMARY KEY`. A unit that is not selected is stored in hidden `INVISIBLE` columns `_lv_u0`,
+* The table gets a real `PRIMARY KEY` only in the two shapes listed under
+  [which view tables get a PRIMARY KEY](#which-view-tables-get-a-primary-key). A select/join
+  view (no `GROUP BY`, no `DISTINCT`) that **joins tables has none, also a one-to-one join**:
+  its first table's key columns can repeat when the join multiplies rows.
+* Only the `PRIMARY KEY` columns are declared `NOT NULL`; every other column is declared `NULL`,
+  whatever the source column says.
+* A unit (see below) that is not selected is stored in hidden `INVISIBLE` columns `_lv_u0`,
   `_lv_u1`, … with an index. `SELECT *` does not return them.
 * Select/join views also keep the lineage of their rows: for each joined table whose rows map to
   units only through a lookup, its primary key (or, for a table without one, the whole row) in
@@ -143,6 +148,74 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * lazyview never replaces or drops a table it did not create. If a table of that name already
   exists, the view goes into error: `refusing to replace existing base table … that lazyview does
   not manage`. Ownership is recorded in `_lazyview_state.managed`.
+
+### Which view tables get a PRIMARY KEY
+
+Whether the table carries a real `PRIMARY KEY` is decided once, when `CREATE TABLE` runs: nothing
+adds it later, lazyview never sends `ALTER … ADD/DROP PRIMARY KEY`, and a `PRIMARY KEY` declared
+for a view that cannot carry one is refused
+([the declared `PRIMARY KEY`](#the-declared-primary-key)). A `GROUP BY` (or `DISTINCT`) view gets
+its `PRIMARY KEY` **with or without joins**: what it joins does not matter for a grouped view. A
+select/join view (no `GROUP BY`, no `DISTINCT`) gets one only over exactly one table that has a
+key. Only these two shapes get a `PRIMARY KEY`, only a view lazyview maintains incrementally
+(never a [full rebuild](#incremental-or-full), a single-row aggregate, a top-N or a window
+without `PARTITION BY`), and only when every unit column (see below) is selected, `NOT NULL`,
+not `TEXT`, `BLOB` or `JSON`, and the whole key fits the index budget of the view's targets:
+
+| the view | its `PRIMARY KEY` (the unit) is |
+|---|---|
+| `GROUP BY` (or `DISTINCT`), without window functions | the `GROUP BY` columns — for `DISTINCT`, the selected columns — **reduced** to a source key among them that determines the rest (below) |
+| a select/join view over **one** table that has a key | that table's key — its primary key or a `UNIQUE` `NOT NULL` key, possibly reduced by another unique key |
+
+The unit of a grouped view is the `GROUP BY` list with a column dropped whenever the rest of the
+list already determines it — through the query's own equalities and a whole `PRIMARY KEY` or
+`UNIQUE` `NOT NULL` key of a source table, which is the "source key that determines them" of [what
+makes a view incremental](#what-makes-a-view-incremental). So the key is the reduced unit and can
+be narrower than the `GROUP BY` (or, for `DISTINCT`, the selected) list: over `customers` with
+`PRIMARY KEY (id)`, `GROUP BY c.id, c.name` gives `PRIMARY KEY (id)`, and
+`SELECT DISTINCT code, note, s FROM skus` over a `skus` whose unique key is `code` gives
+`PRIMARY KEY (code)` — `note` and `s` add nothing, `code` identifies their rows. And when the
+reduced key is not one of the selected columns — a `GROUP BY` column the SELECT list never names, as
+in `SELECT COUNT(*) AS n FROM items GROUP BY cat_id` — the table has no `PRIMARY KEY` at all (every
+unit column has to be selected for one): the key is kept in the hidden `_lv_u*` columns and
+`_lv_row` is the unique index over them.
+
+Every other view — a **select/join view (no `GROUP BY`, no `DISTINCT`) that joins tables, also
+a one-to-one join**, a view with a window function, a select/join view whose table has no key —
+has no `PRIMARY KEY`. What identifies and indexes its rows is then the unique index `_lv_row` over
+the columns no two rows agree on: the unit columns, plus for such a join view the hidden lineage
+columns `_lv_a<i>_pk<j>` (above) — so the first table's key columns of the join are **not** a
+key, they repeat when the join multiplies rows. A grouped view (`DISTINCT` included) whose unit
+columns are nullable gets no `PRIMARY KEY` either — the common hit of the `NOT NULL` condition,
+for example a nullable `GROUP BY` column — but one row per unit still holds there, so `_lv_row`
+covers exactly its unit columns; a grouped view never needs the lineage columns to identify a
+row. When `_lv_row` cannot be built (for example the key is too long, wider than 16 columns, or
+holds a column indexable only by a prefix), the table gets the plain index `_lv_unit` over a
+leading part of the unit instead; a view whose rows have no identity at all (a window function,
+or a select/join view over a table without a key) gets only `_lv_unit`.
+
+```sql
+-- grouped over a join: PRIMARY KEY (id). The join is no obstacle, id is NOT NULL, and the key is
+-- the REDUCED unit: GROUP BY c.id, c.name, where c.id (customers' key) already determines c.name
+CREATE VIEW v_cust AS SELECT c.id, c.name, COUNT(*) AS n FROM orders o
+  JOIN customers c ON c.id = o.customer_id GROUP BY c.id, c.name;
+
+-- select over a join: no PRIMARY KEY — a join can multiply rows, so the first table's key is
+-- never treated as one; the unique _lv_row (id, _lv_a1_pk0) identifies a row instead
+CREATE VIEW v_orders AS SELECT o.id, c.name FROM orders o
+  JOIN customers c ON c.id = o.cust_id;
+```
+
+For a tool that looks for the key of a view's table: take the `PRIMARY KEY` where the table has
+one, else `_lv_row`, else `_lv_unit`, and ignore the other `_lv_*` columns; a key that is not
+selected lives in the hidden `_lv_u*` columns. Read that key off the table itself —
+`information_schema.STATISTICS` is where the engine's own tests read it — and never derive it from
+the `GROUP BY` or `DISTINCT` list of the definition: the key is a reduced subset of that list, and
+it can sit in hidden columns the list never mentions. The same rule decides a PostgreSQL target's
+table, with the same `NOT NULL` placement; there the engine indexes are separate statements and
+carry the view's name in front, because index names are schema-wide: `{view}_pkey`, `{view}_lv_row`,
+`{view}_lv_unit` (the MySQL family omits the unit index when `_lv_row` was built, the PostgreSQL
+one keeps both).
 
 ### JSON values
 
@@ -1014,7 +1087,12 @@ in a key), or the key does not fit the index budget of the view's targets (decla
 or shorter columns: lazyview never adds a prefix a declaration did not write). Every refusal is
 inert like a failed index: one `ERROR`, one record, the view stays `ready` and keeps its rows, and
 nothing is retried until the text changes (the clause's own, or the view's statement) — a later
-build never re-attempts what the operator was already told no to.
+build never re-attempts what the operator was already told no to. The set a declaration has to
+name is the **reduced** unit, not the `GROUP BY` as written: a `GROUP BY` the view is unique by can
+be wider than the unit the analyzer kept, so over `customers` with `PRIMARY KEY (id)` a view
+grouped by `c.id, c.name` accepts `PRIMARY KEY (id)`, while the two-column list is the refusal
+above — another set of columns ([`plan_pk`](../src/target/decls.rs); [which view tables get a
+`PRIMARY KEY`](#which-view-tables-get-a-primary-key) says how the unit is reduced).
 
 What *changes which key* a clause declares is skipped, not refused, exactly as an index lazyview
 cannot mean is: an expression (functional) part, a prefix length `col(4)`, a per-column

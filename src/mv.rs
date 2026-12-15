@@ -23,6 +23,9 @@ pub use crate::dialect::mysql::json_canonical;
 
 mod collate;
 mod order;
+// #661: the writes an ordered chunk was refused for a duplicate key, which its writer runs again.
+// `pub(crate)` because both families' flush writers run the same rules (`crate::target::postgres`).
+pub(crate) mod defer;
 
 /// Maximum placeholders per statement (server limit is 65535). `Kind::Postgres` has a hard
 /// ceiling of 65535; this cap is below it for both families.
@@ -233,6 +236,47 @@ impl Layout {
         crate::dialect::mysql::source_select(&sql, &self.epoch)
     }
 
+    /// The SELECT a build read runs on a source of `family` — the family branch this layout's
+    /// MySQL-only [`Layout::source_sql`] predates (PR S3b). The MySQL arm is that answer exactly;
+    /// the PostgreSQL one is the plan's text requoted and every item cast to `text` and named by
+    /// **this layout's own column names** ([`crate::dialect::source_select_labeled`]: an item
+    /// written without `AS` is named from the layout, every label is quoted so a mixed-case name
+    /// survives the server's fold, and the read maps cells by position). A PostgreSQL layout
+    /// carries no epochs (D1), so none is read; `self.epoch` is passed for the shared call and
+    /// the PostgreSQL answer ignores it.
+    ///
+    /// A `Result` because the PostgreSQL answer refuses a plan it cannot render as text rather
+    /// than handing back the plan's own (the other family's quoting on its way to this family's
+    /// server); the caller names the view in its context. One call per build read, never per
+    /// chunk or event — see [`crate::pgsrc::build`] for the once-per-build rule that keeps the
+    /// requote off every hot path.
+    pub fn source_sql_family(
+        &self,
+        family: crate::dialect::Family,
+        plan: &ViewPlan,
+        filter: Option<&str>,
+    ) -> Result<String> {
+        let sql = plan.select_sql(&self.hidden, filter);
+        match family {
+            crate::dialect::Family::Mysql => {
+                Ok(crate::dialect::mysql::source_select(&sql, &self.epoch))
+            }
+            crate::dialect::Family::Postgres => crate::dialect::source_select_labeled(
+                family,
+                &sql,
+                &self.epoch,
+                &self.column_labels(),
+            ),
+        }
+    }
+
+    /// Every column's own name, in column order: the labels [`Layout::source_sql_family`] puts
+    /// on the PostgreSQL read, and the order the read's cells are mapped by (position — the
+    /// read never reads by name, so two items may share a label).
+    pub fn column_labels(&self) -> Vec<String> {
+        self.cols.iter().map(|c| c.name.clone()).collect()
+    }
+
     /// Column list that reads a materialized table (TIMESTAMP columns as epochs,
     /// [`crate::dialect::mysql::read_list`]).
     fn read_list(&self) -> String {
@@ -293,6 +337,67 @@ impl Layout {
 
     pub fn unit_key(&self, row: &[Datum]) -> Key {
         self.unit_pos.iter().map(|&p| row[p].clone()).collect()
+    }
+}
+
+/// Whether a collation this [`MvCol`] carries makes accents irrelevant — `'café'` and `'cafe'` are
+/// ONE value for a UNIQUE of a column that has it.
+///
+/// It answers for the names whose meaning is written INTO the name (`utf8mb4_0900_ai_ci` of MySQL
+/// 8.0.1+, `uca1400_ai_ci` of MariaDB 11.4+, and their `as_cs`/`as_cs` variants: `ai` is the
+/// server's own word for accent-insensitive), and for two names whose accent folding the servers
+/// have been asked to confirm (`tests/indexes.rs`'s probe compares `'café' = 'cafe'` under every
+/// name this fn accepts, on every flavor a run uses, so a name that stopped folding accents fails
+/// there rather than here). Anything else — a binary, a Japanese, a `_as_cs` accent-SENSITIVE name,
+/// or no name at all — is answered `false`, and a hand-over of values that are equal only under it
+/// is left to the refusal and the wait of [`defer`]. Guessing the other way would be the worse
+/// error: a folding the server does not make can order a chunk against an equality that does not
+/// exist and report a swap that is not one.
+pub fn is_accent_insensitive(collation: Option<&str>) -> bool {
+    // A collation's name is a catalog VALUE naming the comparison rule the server implements, which
+    // is why reading it is what this crate already does for the other collation fact it needs:
+    // `collate::rule` (merged, #331) reads `_0900_`, `_520_`, `_bin` and `_cs` out of the same
+    // string to order a chunk's rows as the index keeps them. S3b keeps behavior from the text of an
+    // OBJECT's name — a table, a column, an alias, which are the user's words; a collation name is
+    // the server's, and the two names below are additionally confirmed by the servers themselves in
+    // `tests/indexes.rs`, on every flavor a run uses.
+    let Some(c) = collation else {
+        return false;
+    };
+    // `_ai_` in a MySQL/MariaDB name: `utf8mb4_0900_ai_ci`, `utf8mb4_0900_ai_as_cs`,
+    // `uca1400_ai_ci`, `uca1400_ai_as_cs`. `_ai` at the end is not a name either family gives, and
+    // a name that ends in it is not one this claims to know.
+    if c.contains("_ai_") {
+        return true;
+    }
+    // Verified by the servers themselves in `tests/indexes.rs`: both are the UCA-based default of
+    // an older MySQL/MariaDB, and both deem an accented letter and its plain letter one value.
+    c == "utf8mb4_unicode_ci" || c == "utf8mb4_general_ci"
+}
+
+/// The letter `c` is written as when the marks over and under it are not written at all — `é` → `e`,
+/// `Ñ` → `n`, `ё` → `e`, and a letter with no marks over it as itself.
+///
+/// Exactly the letters whose Unicode canonical decomposition is a base letter plus combining marks
+/// are mapped, which is the case a collation that ignores marks treats as one value: a combining
+/// mark carries no primary weight, so `é` and `e` are the same key. A letter that is NOT of that
+/// shape is left alone even when a collation may still compare it to something else, because those
+/// equalities are the collation's own and not the character's: `ø`, `đ` and `ł` are letters of their
+/// own (no decomposition), `æ` and `ß` are written as one character for two letters (an expansion,
+/// which `utf8mb4_german2_ci` does and `utf8mb4_general_ci` does not), and mapping those from a name
+/// would be a guess.
+const fn base_letter(c: char) -> char {
+    match c {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'Ç' | 'ç' => 'c',
+        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => 'e',
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => 'i',
+        'Ñ' | 'ñ' => 'n',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'Û' | 'Ü' | 'û' | 'ü' => 'u',
+        'Ý' | 'ý' | 'ÿ' => 'y',
+        'Ё' | 'ё' => 'e',
+        c => c,
     }
 }
 
@@ -412,8 +517,12 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
 }
 
 /// The pure layout computation of [`probe`]: derive the [`Layout`] from the columns
-/// [`probe_columns`] read back, unit-testable without a server.
-fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
+/// [`probe_columns`] read back, unit-testable without a server. A PostgreSQL source reaches the
+/// same function from its own catalog read — its columns come from `pg_catalog`, not from the
+/// MySQL probe view, and its epoch list is empty (D1) — which is what makes the first PostgreSQL
+/// build (PR S3b, [`crate::pgsrc::build`]) share every layout rule with the MySQL family rather
+/// than carry a second copy of them.
+pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
     let hidden: Vec<usize> = (0..plan.unit_exprs.len())
         .filter(|&u| plan.unit_in_projection[u].is_none())
         .collect();
@@ -646,8 +755,62 @@ pub async fn insert_rows<C: Queryable>(
     upsert: bool,
     metrics: &Metrics,
 ) -> Result<()> {
+    insert_rows_each(conn, schema, table, layout, rows, w, upsert, metrics, None).await
+}
+
+/// [`insert_rows`], with the writes a refused statement answers to (#661, see [`defer`]). The
+/// statements are the same and so is their number while the target accepts them; a statement the
+/// target refuses for a value another row holds is written again one row at a time (the statement
+/// rolled back as a whole, so every row of THAT statement goes, and no row of one it had already
+/// written — a keyless chunk has no row key to recognize a duplicate by), and each row it refuses
+/// again waits for the chunk's later statements. `None` is the shape of every write that has no
+/// declared UNIQUE to refuse it: one statement per batch, the failure returned as it came.
+#[allow(clippy::too_many_arguments)]
+async fn insert_rows_each<C: Queryable>(
+    conn: &mut C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    rows: &[Vec<Value>],
+    w: &WriteOpts,
+    upsert: bool,
+    metrics: &Metrics,
+    mut park: Option<&mut defer::Parked<'_>>,
+) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
-        insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics).await?;
+        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics).await
+        else {
+            continue;
+        };
+        let Some(park) = park.as_deref_mut() else {
+            return Err(e);
+        };
+        if !park.is_refusal(layout, &e) {
+            return Err(e);
+        }
+        for r in chunk {
+            if let Err(e) = insert_batch(
+                conn,
+                schema,
+                table,
+                layout,
+                std::slice::from_ref(r),
+                w,
+                upsert,
+                metrics,
+            )
+            .await
+            {
+                let write = if upsert {
+                    defer::Write::Upsert(r.clone())
+                } else {
+                    defer::Write::Insert(r.clone())
+                };
+                if let Some(e) = park.wait(layout, write, e) {
+                    return Err(e);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -704,9 +867,9 @@ async fn insert_batch<C: Queryable>(
 /// at a time, and each row the server refuses on its own key (the index the server names, see
 /// [`crate::target::mysql::row_key_collision`]) goes back to the upsert, which updates the row
 /// in place, its key taking the new bytes (`target::mysql::insert_sql`). Bounded: once per
-/// row, no loop, nothing recorded or rebuilt. A 1062 that names a declared UNIQUE (and any other
-/// failure) fails the write as before, and the engine drops and records the index
-/// (`Engine::declared_collision`).
+/// row, no loop, nothing recorded or rebuilt. A 1062 that names a declared UNIQUE is #661's
+/// refusal instead: the row waits for the chunk's later statements ([`defer`]), and any other
+/// failure fails the write as before.
 ///
 /// The server checks its unique indexes in table order and names the first it hits: the row
 /// key first (`PRIMARY` is the clustered index; `_lv_row` is created with the table, the
@@ -720,13 +883,14 @@ async fn insert_new_rows<C: Queryable>(
     rows: &[Vec<Value>],
     w: &WriteOpts,
     metrics: &Metrics,
+    park: &mut defer::Parked<'_>,
 ) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
         let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, false, metrics).await
         else {
             continue;
         };
-        if !crate::target::mysql::row_key_collision(layout, &e) {
+        if !crate::target::mysql::row_key_collision(layout, &e) && !park.is_refusal(layout, &e) {
             return Err(e);
         }
         // Each row once. InnoDB rolled the refused statement back; a row it had written would
@@ -749,7 +913,11 @@ async fn insert_new_rows<C: Queryable>(
                 Err(e) if crate::target::mysql::row_key_collision(layout, &e) => {
                     held.push(r.clone())
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Some(e) = park.wait(layout, defer::Write::Insert(r.clone()), e) {
+                        return Err(e);
+                    }
+                }
             }
         }
         tracing::debug!(
@@ -758,7 +926,18 @@ async fn insert_new_rows<C: Queryable>(
             upserted = held.len(),
             "new-key rows the table holds under a collation-equal key: upserted in place"
         );
-        insert_rows(conn, schema, table, layout, &held, w, true, metrics).await?;
+        insert_rows_each(
+            conn,
+            schema,
+            table,
+            layout,
+            &held,
+            w,
+            true,
+            metrics,
+            Some(park),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1862,6 +2041,13 @@ pub struct Diff {
     /// applies while the index stands. The writers attach it to the server's refusal, so the ERROR
     /// that retires the index names it.
     pub cycle: Option<UniqueCycle>,
+    /// With a declared UNIQUE only (#661, see [`order`] and [`defer`]): the units of the chunk that
+    /// one of its writes deletes a row of. A new row the target refuses for a duplicate key waits
+    /// for the chunk's later statements only when its unit is none of these: writing it last would
+    /// leave a unit this chunk empties without rows until the flush (#399), so such a take meets the
+    /// refusal as before — the same case the plan already names a cycle for a value its own
+    /// comparison sees. Every other refused new row, upsert and move waits ([`defer`]).
+    pub(crate) locked_units: HashSet<Key>,
 }
 
 /// One changed row of a table with a declared UNIQUE (#650, see [`order`]): the old row, found by
@@ -2451,6 +2637,9 @@ async fn write_tx_mysql(
     // missing from the view (#399): the replay resolves the chunk's units through the
     // materialized rows and the source, and a unit neither holds is lost for good.
     let tx = conn;
+    // #661 (see [`defer`]): the writes this chunk was refused for a value another of its rows
+    // holds. Empty unless a statement of an ordered write meets such a refusal.
+    let mut park = defer::Parked::new(layout, d, w.kind, metrics);
     Metrics::add(&metrics.mv_rows_deleted, d.deleted_rows);
     if d.by_unit {
         // A keyless unit is written as a multiset and is never absent in between (the #399
@@ -2462,7 +2651,7 @@ async fn write_tx_mysql(
         // that keeps a unique value is moved in place between the two, and a value one unit gives
         // up is taken in a later group; without one there is one group and no moves.
         for g in d.groups() {
-            write_rows_mysql(tx, schema, table, layout, d, &g, w, metrics)
+            write_rows_mysql(tx, schema, table, layout, d, &g, w, metrics, &mut park)
                 .await
                 .map_err(|e| d.explain(e))?;
         }
@@ -2481,10 +2670,21 @@ async fn write_tx_mysql(
             .row_key_for(w.kind)
             .expect("internal: rows of a by-row diff have no row key");
         for g in d.groups() {
-            write_group_mysql(tx, schema, table, layout, key, &g, w, metrics)
+            write_group_mysql(tx, schema, table, layout, key, &g, w, metrics, &mut park)
                 .await
                 .map_err(|e| d.explain(e))?;
         }
+    }
+    // #661 (see [`defer`]): the writes the target refused for a value another row of this chunk
+    // holds, run again now that every statement that could free such a value has run. Nothing
+    // waits for a chunk whose every statement was accepted, so this is one branch and no
+    // statement. What the target still refuses after the chunk is its own answer: the same refusal
+    // the write met before #661, with the cycle the plan named attached to it (#650).
+    if !park.empty() {
+        let key = (!d.by_unit).then(|| layout.row_key_for(w.kind)).flatten();
+        flush_parked_mysql(tx, schema, table, layout, key, w, metrics, &mut park)
+            .await
+            .map_err(|e| d.explain(e))?;
     }
     Metrics::add(&metrics.units_changed, out.units_changed);
     Ok(out)
@@ -2502,9 +2702,21 @@ async fn write_rows_mysql(
     g: &Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
+    park: &mut defer::Parked<'_>,
 ) -> Result<()> {
-    insert_rows(tx, schema, table, layout, g.inserts, w, false, metrics).await?;
-    move_rows_exact(tx, schema, table, layout, g.moves, metrics).await?;
+    insert_rows_each(
+        tx,
+        schema,
+        table,
+        layout,
+        g.inserts,
+        w,
+        false,
+        metrics,
+        Some(park),
+    )
+    .await?;
+    move_rows_exact(tx, schema, table, layout, g.moves, metrics, park).await?;
     if !g.delete_rows.is_empty() {
         let plan = row_deletes(layout, w, g.delete_rows);
         // The cost line per chunk: the row-value deletes are the price of the order, and
@@ -2528,6 +2740,9 @@ async fn write_rows_mysql(
 /// whole-row match — and capped at that one row (`LIMIT 1`). One statement per moved row (cost
 /// line: changed rows of a keyless table with a declared UNIQUE only, bounded by the chunk; each
 /// replaces its row's share of an INSERT and a DELETE).
+///
+/// #661: a move the target refuses for a value another row holds waits ([`defer`]) and is counted
+/// as not written; the count is what a pass of the flush runs again to know whether it progressed.
 async fn move_rows_exact(
     tx: &mut Conn,
     schema: &str,
@@ -2535,9 +2750,11 @@ async fn move_rows_exact(
     layout: &Layout,
     moves: &[Move],
     metrics: &Metrics,
-) -> Result<()> {
+    park: &mut defer::Parked<'_>,
+) -> Result<usize> {
+    let mut wrote = 0;
     if moves.is_empty() {
-        return Ok(());
+        return Ok(wrote);
     }
     let all: Vec<usize> = (0..layout.cols.len()).collect();
     let set = layout
@@ -2557,7 +2774,9 @@ async fn move_rows_exact(
         let mut params: Vec<Value> = m.row.clone();
         params.extend(fp);
         params.extend(ep);
-        exec_write(
+        // #751's `exec_write`: a lock conflict this statement meets names it. The error stays a
+        // value rather than a `?`, because #661 gets to ask it what it was before the chunk gives up.
+        let r = exec_write(
             tx,
             format!(
                 "UPDATE {}.{} SET {set} WHERE ({assist}) AND ({e}) LIMIT 1",
@@ -2566,11 +2785,18 @@ async fn move_rows_exact(
             ),
             params,
         )
-        .await?;
+        .await;
         Metrics::add(&metrics.mv_queries, 1);
+        if let Err(e) = r {
+            if let Some(e) = park.wait(layout, defer::Write::Move(m.clone()), e) {
+                return Err(e);
+            }
+            continue;
+        }
         Metrics::add(&metrics.mv_rows_inserted, 1);
+        wrote += 1;
     }
-    Ok(())
+    Ok(wrote)
 }
 
 /// The statements of one keyed group (see [`write_tx_mysql`], [`Group`]), in their order.
@@ -2584,6 +2810,7 @@ async fn write_group_mysql(
     g: &Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
+    park: &mut defer::Parked<'_>,
 ) -> Result<()> {
     delete_keys(
         tx,
@@ -2597,7 +2824,18 @@ async fn write_group_mysql(
         metrics,
     )
     .await?;
-    insert_rows(tx, schema, table, layout, g.inserts, w, true, metrics).await?;
+    insert_rows_each(
+        tx,
+        schema,
+        table,
+        layout,
+        g.inserts,
+        w,
+        true,
+        metrics,
+        Some(park),
+    )
+    .await?;
     // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): a row whose key the
     // table does not hold can only collide through a declared index, where the upsert's `ON
     // DUPLICATE KEY UPDATE` would overwrite the other row, keys included. A plain INSERT makes
@@ -2609,9 +2847,9 @@ async fn write_group_mysql(
     // was freed by an earlier group ([`order`], #650). A key new only by its bytes, which the
     // table holds under a collation-equal spelling, is refused on the row's own key and goes back
     // to the upsert ([`insert_new_rows`], #469).
-    insert_new_rows(tx, schema, table, layout, g.inserts_new, w, metrics).await?;
+    insert_new_rows(tx, schema, table, layout, g.inserts_new, w, metrics, park).await?;
     // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
-    move_rows(tx, schema, table, layout, key, g.moves, w, metrics).await?;
+    move_rows(tx, schema, table, layout, key, g.moves, w, metrics, park).await?;
     delete_vanished_keys(
         tx,
         schema,
@@ -2635,6 +2873,10 @@ async fn write_group_mysql(
 /// table holds a collation-equal spelling of it under another old row (#469). That row vanishes
 /// in the same chunk, and the write falls back to the one order there: the new row upserted
 /// (taking the other row's key bytes in place), then the moved row's old key deleted.
+///
+/// #661: a move the target refuses for a value another row holds waits ([`defer`], and see
+/// [`defer::Parked::may_wait`] for the one move shape that keeps meeting the refusal). The count
+/// is the rows it wrote, which is what tells a pass of the flush whether it progressed.
 #[allow(clippy::too_many_arguments)]
 async fn move_rows(
     tx: &mut Conn,
@@ -2645,9 +2887,11 @@ async fn move_rows(
     moves: &[Move],
     w: &WriteOpts,
     metrics: &Metrics,
-) -> Result<()> {
+    park: &mut defer::Parked<'_>,
+) -> Result<usize> {
+    let mut wrote = 0;
     if moves.is_empty() {
-        return Ok(());
+        return Ok(wrote);
     }
     let cols: Vec<String> = key.iter().map(|&p| q(&layout.cols[p].name)).collect();
     let kinds = layout.write_kinds(key);
@@ -2680,9 +2924,13 @@ async fn move_rows(
         .await;
         Metrics::add(&metrics.mv_queries, 1);
         match r {
-            Ok(()) => Metrics::add(&metrics.mv_rows_inserted, 1),
+            Ok(()) => {
+                Metrics::add(&metrics.mv_rows_inserted, 1);
+                // The count is what tells a pass of the flush that this write progressed (#661).
+                wrote += 1;
+            }
             Err(e) if crate::target::mysql::row_key_collision(layout, &e) => {
-                insert_rows(
+                insert_rows_each(
                     tx,
                     schema,
                     table,
@@ -2691,6 +2939,7 @@ async fn move_rows(
                     w,
                     true,
                     metrics,
+                    Some(park),
                 )
                 .await?;
                 delete_vanished_keys(
@@ -2705,8 +2954,126 @@ async fn move_rows(
                     metrics,
                 )
                 .await?;
+                wrote += 1;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if let Some(e) = park.wait(layout, defer::Write::Move(m.clone()), e) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(wrote)
+}
+
+/// One pass over the writes the chunk was refused (#661, see [`defer`]): every one of them its own
+/// statement, in the order the chunk would have written them, and the pass runs again while it
+/// still writes a row — each pass is one more set of values freed by the statements that ran since
+/// the row was refused. A pass that writes nothing means nothing left in the chunk frees these
+/// values: the target's own refusal answers, as it did before #661, and the engine retires the
+/// index with the one ERROR ([`Diff::explain`]).
+async fn flush_parked_mysql(
+    tx: &mut Conn,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    key: Option<&[usize]>,
+    w: &WriteOpts,
+    metrics: &Metrics,
+    park: &mut defer::Parked<'_>,
+) -> Result<()> {
+    while !park.empty() {
+        let mut wrote = 0usize;
+        for wt in park.pass() {
+            // One pass runs every write that waits with the statement its own writer would have
+            // used for it, in the order the chunk would have written it.
+            let r = match &wt.write {
+                defer::Write::Upsert(r) => insert_batch(
+                    tx,
+                    schema,
+                    table,
+                    layout,
+                    std::slice::from_ref(r),
+                    w,
+                    true,
+                    metrics,
+                )
+                .await
+                .map(|()| true),
+                defer::Write::Insert(r) => {
+                    match insert_batch(
+                        tx,
+                        schema,
+                        table,
+                        layout,
+                        std::slice::from_ref(r),
+                        w,
+                        false,
+                        metrics,
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(true),
+                        // The key turned out to be one the table holds under a collation-equal
+                        // spelling after all: the same answer `insert_new_rows` gives it (#469).
+                        Err(e) if crate::target::mysql::row_key_collision(layout, &e) => {
+                            insert_rows_each(
+                                tx,
+                                schema,
+                                table,
+                                layout,
+                                std::slice::from_ref(r),
+                                w,
+                                true,
+                                metrics,
+                                Some(park),
+                            )
+                            .await
+                            .map(|()| true)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                defer::Write::Move(m) => match key {
+                    Some(key) => move_rows(
+                        tx,
+                        schema,
+                        table,
+                        layout,
+                        key,
+                        std::slice::from_ref(m),
+                        w,
+                        metrics,
+                        park,
+                    )
+                    .await
+                    .map(|n| n > 0),
+                    None => move_rows_exact(
+                        tx,
+                        schema,
+                        table,
+                        layout,
+                        std::slice::from_ref(m),
+                        metrics,
+                        park,
+                    )
+                    .await
+                    .map(|n| n > 0),
+                },
+            };
+            match r {
+                Ok(true) => wrote += 1,
+                // Already put back for the next pass (a refused row, or a move the writer parked).
+                Ok(false) => {}
+                Err(e) => {
+                    if let Some(e) = park.wait(layout, wt.write, e) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if wrote == 0 {
+            return Err(defer::Parked::first(park.pass()));
         }
     }
     Ok(())
@@ -2988,6 +3355,68 @@ mod tests {
             col("_lv_a1_pk0", "timestamp", "timestamp", None),
         ];
         assert!(epoch_exprs(&p, &cols, 2, &[]).is_empty());
+    }
+
+    /// The family branch of the first build read (PR S3b): the MySQL arm is `source_sql`
+    /// byte for byte — epochs and quoting and all — and the PostgreSQL arm is the plan's text
+    /// requoted with every item cast to `text` and named by **this layout's own column names**:
+    /// the labels are quoted (the server folds an unquoted alias, the layout keeps the case),
+    /// and an item written without `AS` — which the unlabeled read refuses — takes its name from
+    /// the layout. Epochs belong to the MySQL arm alone: a PostgreSQL source has no counterpart
+    /// to read them through (D1).
+    #[test]
+    fn source_sql_family_labels_the_postgres_read_and_keeps_the_mysql_one() {
+        // The MySQL arm: byte-identical to `source_sql`, epochs included.
+        let p =
+            ev_plan("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) AS n FROM ev GROUP BY g");
+        let cols = vec![
+            col("g", "int", "int", None),
+            col("mx", "timestamp", "timestamp(6)", None),
+            col("n", "bigint", "bigint", None),
+        ];
+        let mut l = layout(cols, 3, vec![0], true);
+        l.epoch = epoch_exprs(&p, &l.cols, 3, &[]);
+        assert!(!l.epoch.is_empty(), "the fixture carries epochs");
+        assert_eq!(
+            l.source_sql_family(crate::dialect::Family::Mysql, &p, Some("(g) IN (1)"))
+                .unwrap(),
+            l.source_sql(&p, Some("(g) IN (1)"))
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
+            .unwrap();
+        assert!(
+            !pg.contains("UNIX_TIMESTAMP"),
+            "no epochs on the PostgreSQL read: {pg}"
+        );
+        for name in ["\"g\"", "\"mx\"", "\"n\""] {
+            assert!(pg.contains(&format!("AS {name}")), "{pg}");
+        }
+        // The layout labels: a view whose second item is written without `AS` (its probe names
+        // it from the source server). The unlabeled read refuses that item — the shape has no
+        // name in the text — and the build read names it with the layout's column, quoted.
+        let p = ev_plan("CREATE VIEW v AS SELECT id, g+1 FROM ev");
+        let cols = vec![
+            col("id", "int", "int", None),
+            col("expr", "int", "int", None),
+        ];
+        let l = layout(cols, 2, vec![0], true);
+        assert!(
+            crate::dialect::source_select(
+                crate::dialect::Family::Postgres,
+                &p.select_sql(&[], None),
+                &[]
+            )
+            .is_err(),
+            "the plan's text carries an item with no name of its own"
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        assert!(
+            pg.contains(&format!("({})::text AS \"expr\"", p.projection[1])),
+            "the layout names the item the plan left nameless: {pg}"
+        );
     }
 
     #[test]
