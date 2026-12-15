@@ -371,8 +371,9 @@ is the only job that runs them, since a group cell has no PostgreSQL source to c
 `src/pgsrc/slot.rs` route that. The lost-slot case (row 11 of the PostgreSQL-as-source parity
 inventory) makes PostgreSQL kill the slot for real rather than simulate the row that says so: the
 case puts `max_slot_wal_keep_size` on the SERVER (`ALTER SYSTEM` + `pg_reload_conf`, waited for on
-a fresh session, the setting being postmaster-level and no session route carrying it), writes WAL
-past the slot's `restart_lsn` on both sides of giving it a resume position
+a fresh session: the setting is `sighup` in `pg_settings` — server-wide, applied by the reload with
+no restart, and a session `SET` is the one route that cannot change it), writes WAL past the slot's
+`restart_lsn` on both sides of giving it a resume position
 (`pg_replication_slot_advance`, so there IS a position to lose) and issues the `CHECKPOINT` that
 recycles that WAL — the statement PostgreSQL's own `CreateCheckPoint()` invalidates slots from, so
 the trigger is the server's code path and nothing in the case sleeps or hopes. The row must then
@@ -386,9 +387,8 @@ untouched atomic. Only this module reads the verdict — a running engine consul
 nothing here is documented as an operator recovery an engine performs. CI runs that case by name
 per major in `integration-pgsrc`'s leg "slot lost (pg17 + pg18 + pg19, blocking)"
 (`scripts/pgsrc-legs.d/09b-slot-lost.sh`) — the only job that runs it, on the same `pgsrc` route as
-the cases above. It is a leg file of its own although it is the same binary as the lifecycle leg,
-because
-it bounds WAL retention for the whole SERVER: reserved WAL is counted against the server's
+the cases above. It is a leg file of its own, although it is the same binary as the lifecycle leg,
+because it bounds WAL retention for the whole SERVER: reserved WAL is counted against the server's
 position, so the WAL it writes and the checkpoint it forces decide the fate of every slot on the
 box; one file per leg means its own invocation of the binary, so no other test is streaming while
 the bound is on (every test of the binary also takes its turn on the server under the `SERVER`
