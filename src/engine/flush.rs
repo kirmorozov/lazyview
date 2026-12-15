@@ -510,7 +510,7 @@ impl Engine {
         reader: &mut Reader,
         drained: &mut Drained,
         live: &mut Liveness,
-        build_rx: &mut mpsc::UnboundedReceiver<BuildDone>,
+        build_rx: &mut mpsc::UnboundedReceiver<Report>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<bool> {
         Metrics::add(&self.metrics.binlog_backpressure, 1);
@@ -527,7 +527,7 @@ impl Engine {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => if *shutdown.borrow() { return Ok(false); },
-                Some(done) = build_rx.recv() => self.on_build_done(done),
+                Some(report) = build_rx.recv() => self.on_report(report),
                 _ = tokio::time::sleep_until(wake.into()) => {}
             }
             self.metrics.beat();
@@ -589,11 +589,13 @@ impl Engine {
                 // per-flush-round one. It is one pass over `s.down` per call: two borrowed set
                 // reads per entry (`s.targets`, then the slot's `lag` map), no allocation, over
                 // the slot's target list fixed at plan time — O(the slot's targets) per item.
+                // A third read for a target whose connect is out (#789): its answer wakes the loop.
                 due.extend(
                     s.down
                         .iter()
                         .filter(|(t, _)| {
                             s.targets.contains(t)
+                                && !s.asked.contains_key(t.as_str())
                                 && !s
                                     .live
                                     .as_ref()
@@ -785,7 +787,7 @@ impl Engine {
                     })
                     .unwrap_or(false)
                     || s.next.as_ref().map(|n| n.done.is_some()).unwrap_or(false)
-                    || (s.next.is_none() && s.down.values().any(|d| d.retry_at <= now))
+                    || (s.next.is_none() && s.asked.values().any(Option::is_some))
             });
         if has_reads && !self.fence().await? {
             // Not visible yet: everything stays buffered for the next flush.
@@ -797,7 +799,7 @@ impl Engine {
                     self.replan_slot(i, freeze).await;
                 }
             }
-            self.retry_down().await;
+            self.retry_down();
             let _now = Instant::now();
             // Supervised: the live views refresh together (below), each after its swap.
             let together = self.sup.is_some();
@@ -826,6 +828,8 @@ impl Engine {
                     self.finish_next(i).await;
                     slow.push((t0.elapsed(), "swap", i));
                 }
+                // Before the view's next regular rebuild can take the slot (#789).
+                self.take_answers(i).await;
                 if !together {
                     let t1 = Instant::now();
                     self.refresh_live(i).await;

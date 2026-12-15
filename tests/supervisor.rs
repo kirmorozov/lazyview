@@ -1029,7 +1029,8 @@ enum Dies {
 /// pass, however fast it is. The engine's own connect bound ends a connect after 10 s; on a host
 /// where one tiny rebuild takes longer than that, the next connect is the next try.
 ///
-/// Then `dead` answers again and all three targets must be exact: what it is owed was kept.
+/// Then the connect runs out, `dead` answers again, and all three targets must be exact: what it is
+/// owed was kept.
 async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies) -> Result<()> {
     let leg = family.label();
     let (far, pgdb, base) = match family {
@@ -1062,8 +1063,10 @@ async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies)
     let ov = ov_refs(&env);
     let mut tmap: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
     tmap.extend(far.map(|db| ("dead".to_string(), db)));
-    let pgmap: HashMap<String, pg::PgDb> =
-        pgdb.map(|db| ("dead".to_string(), db)).into_iter().collect();
+    let pgmap: HashMap<String, pg::PgDb> = pgdb
+        .map(|db| ("dead".to_string(), db))
+        .into_iter()
+        .collect();
 
     let (mut eng, _) = start_with_views(ctx, &src, &specs, &ov).await?;
     let what = format!("{leg}: built on all three targets");
@@ -1135,6 +1138,22 @@ async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies)
         "{leg} {dies:?}: {} changes in a row reached the healthy targets only after the connect to \
          the dead target had ended: its catch-up build held the view's build slot while it connected",
         tries.len()
+    );
+    // A connect that is out schedules nothing (the spins of #405 and #419, thousands of empty
+    // flushes a second): what is left of its 10 s costs the idle engine next to no flush.
+    let before = eng.snapshot();
+    wait_until("the pending connect to run out", t_ready(), || {
+        let over = !dead.waits(seen);
+        async move { Ok(over) }
+    })
+    .await?;
+    let flushes = eng.snapshot().since(&before).flushes;
+    ctx.log(format!(
+        "{leg} {dies:?}: {flushes} flush(es) until connect {seen} ran out"
+    ));
+    ensure!(
+        flushes < 500,
+        "{leg} {dies:?}: {flushes} flushes while one connect was pending"
     );
     eng.check_alive()?;
 

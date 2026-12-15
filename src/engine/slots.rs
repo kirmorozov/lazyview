@@ -413,6 +413,7 @@ pub(super) mod tests {
             blocked: None,
             retry_at: None,
             down: BTreeMap::new(),
+            asked: BTreeMap::new(),
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,

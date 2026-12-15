@@ -208,7 +208,7 @@ counters!(
     // abandoned (replaced by the rebuild a source DDL asked for, failed, or dropped for its byte
     // budget) or its slot was retired before its report was read. An expected event, never a fault
     // — the version that owed those changes had already given them back, and no version still in
-    // flight can be named by such a report (#429). One count per report; `on_build_done` says it at
+    // flight can be named by such a report (#429). One count per report; `on_report` says it at
     // debug, and the soak's no-WARN oracle is what an operator compares this counter with.
     late_build_reports,
     // Times the engine's own query session (the one the reads, the lookups and the state rows

@@ -617,14 +617,17 @@ pub(super) fn holds_at_read(live: Option<&Version>, n: &Next) -> bool {
 /// `next` behind it), and a build whose report went missing — a task that is over with `done`
 /// still `None` has stopped making progress, which is the state [`Engine::lost_build_report`]
 /// escalates. What a running build still has to do is bounded by its own statement timeouts and
-/// by the byte budget that drops a catch-up attempt, and each of those reports itself. Only the
+/// by the byte budget that drops a catch-up attempt, and each of those reports itself. A catch-up
+/// build whose target is still asked for a connect is coming too, under the connect's bound (#789).
+/// Only the
 /// pinned view's own slot is asked: a build of another view explains nothing about this one.
 pub(super) fn a_build_is_coming(slots: &[Slot], def_id: u64) -> bool {
-    slots
-        .iter()
-        .find(|s| s.def_id == def_id)
-        .and_then(|s| s.next.as_ref())
-        .is_some_and(|n| n.done.is_none() && !n.task.is_finished())
+    slots.iter().find(|s| s.def_id == def_id).is_some_and(|s| {
+        !s.asked.is_empty()
+            || s.next
+                .as_ref()
+                .is_some_and(|n| n.done.is_none() && !n.task.is_finished())
+    })
 }
 
 /// Pins a slot's `stale_since` (`stale`) at `since`: the live table misses a change from there on
@@ -1264,6 +1267,7 @@ impl Engine {
                 l.lag.entry(t).or_insert(seed);
             }
         }
+        let asked = &self.slots[i].asked;
         let due: Vec<String> = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
             Some(l) => l
                 .lag
@@ -1272,7 +1276,8 @@ impl Engine {
                 // to apply, and a build of the live view is never the answer to a dropped key set
                 // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
                 // `hand_kept_keys` hands it nothing in the meantime.
-                .filter(|(_, g)| !g.shed && g.retry_at <= now)
+                // One asked for a connect has its attempt under way (#789).
+                .filter(|(t, g)| !g.shed && g.retry_at <= now && !asked.contains_key(t.as_str()))
                 .map(|(t, _)| t.clone())
                 .collect(),
             None => return Vec::new(),
@@ -2011,16 +2016,19 @@ impl Engine {
     /// long-passed `retry_at` would return `now` and spin the loop for the rest of the run), and
     /// `false` for one whose retry is running: that entry keeps the `retry_at` of the backoff
     /// that scheduled the task, already in the past for the task's whole life (only the fold
-    /// moves it), while the task's own result message is what must wake the loop. The two
+    /// moves it), while the task's own result message is what must wake the loop. `false` for the
+    /// same reason for an entry whose target is asked for a connect ([`Slot::asked`]). The two
     /// schedulers that walk these entries — [`Engine::flush_deadline`] and [`Self::lag_wake`] —
     /// ask this one question instead of each keeping its own copy of the rule.
     ///
     /// Cost (guard R3): both callers walk a slot's `lag` map, bounded by the slot's targets
-    /// (fixed at plan time), and this reads the claim map with a borrowed `&str`, so an entry
+    /// (fixed at plan time), and this reads two maps with a borrowed `&str`, so an entry
     /// costs no allocation. `flush_deadline` runs at every item boundary, not per flush round;
     /// `lag_wake` once per idle wake.
     pub(super) fn lag_schedules(&self, i: usize, t: &str, g: &Lag) -> bool {
-        !g.shed && !self.lag_retries.get(i).is_some_and(|m| m.contains_key(t))
+        !g.shed
+            && !self.slots[i].asked.contains_key(t)
+            && !self.lag_retries.get(i).is_some_and(|m| m.contains_key(t))
     }
 
     /// Says which targets stopped answering during the flush that ends here: one WARN per target and

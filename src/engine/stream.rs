@@ -863,7 +863,7 @@ impl Engine {
                                 break 'reconnect;
                             }
                         }
-                        Some(done) = build_rx.recv() => self.on_build_done(done),
+                        Some(report) = build_rx.recv() => self.on_report(report),
                         item = live.read(reader.next()) => {
                             live.proved();
                             read = Some(item);
@@ -974,8 +974,8 @@ impl Engine {
                 // — never asks, and a build that finished in the meantime is not applied: the slot
                 // keeps its `next`, `live_begin` defers every later rebuild to it, and the targets
                 // that answer every write freeze at the rows of the last swap (#214).
-                while let Ok(done) = build_rx.try_recv() {
-                    self.on_build_done(done);
+                while let Ok(report) = build_rx.try_recv() {
+                    self.on_report(report);
                 }
                 // A due flush runs once the stream is drained. While a backlog keeps delivering
                 // (catch-up), it runs only every CATCH_UP_BATCH past its deadline (or at
