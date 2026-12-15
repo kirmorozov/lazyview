@@ -909,8 +909,9 @@ async fn pgsrc_stream_a_long_backlog_passes_without_a_restart() {
 /// A save that does not return — a target that is down, a build that holds the floor — stops neither
 /// the reader nor the proof: the batch is emptied by what the server's snapshot shows, not by the ack.
 ///
-/// The gate is a row lock on the row the save writes, so the save is a real statement the server holds
-/// up. Three batches' worth of transactions arrive while it waits.
+/// The gate is an advisory lock the save's session asks for first, so the server itself holds the save
+/// up. Three batches' worth of transactions arrive while it waits, and no transaction is open that
+/// long: creating a slot waits for every one of them, the slots of the legs beside this one included.
 #[tokio::test]
 async fn pgsrc_stream_a_flush_held_open_does_not_stop_the_reader() {
     const TEST: &str = "pgsrc_stream_a_flush_held_open_does_not_stop_the_reader";
@@ -933,13 +934,18 @@ async fn pgsrc_stream_a_flush_held_open_does_not_stop_the_reader() {
         .await
         .expect("a session to hold the gate");
     gate.batch_execute(&format!(
-        "BEGIN; SELECT n FROM {other} WHERE id = 0 FOR UPDATE;"
+        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtext('{other}'))"
     ))
     .await
     .expect("the gate closes");
     let saver = pg::connect(&src.dsn).await.expect("the save's session");
     let save = tokio::spawn(async move {
         let at = i64::try_from(through).expect("an LSN below 2^63");
+        saver
+            .batch_execute(&format!(
+                "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtext('{other}'))"
+            ))
+            .await?;
         saver
             .execute(&format!("UPDATE {other} SET n = $1 WHERE id = 0"), &[&at])
             .await
@@ -966,7 +972,7 @@ async fn pgsrc_stream_a_flush_held_open_does_not_stop_the_reader() {
     assert!(!save.is_finished(), "all of it arrived behind the gate");
     assert_eq!(src.confirmed().await, before, "and nothing was acked");
 
-    gate.batch_execute("ROLLBACK")
+    gate.batch_execute("SELECT pg_catalog.pg_advisory_unlock_all()")
         .await
         .expect("the gate opens");
     let saved = save.await.expect("the save's task").expect("the save");
@@ -1146,8 +1152,8 @@ async fn pgsrc_stream_an_open_transaction_survives_the_idle_position_passing_it(
 /// Every save here is a committed write on the source, as it is when lazyview's own tables are there,
 /// so each one moves the server's next beat. Counted, not timed: 200 beats that all stand ahead of the
 /// saved position, and at most one save for each whole segment the server wrote meanwhile. Alone on the
-/// server that is none; the legs beside this one write segments of their own. A save that feeds the next
-/// one shows as a save per beat over a few KiB.
+/// server that is none; the legs beside this one write segments of their own. Without the one-segment
+/// step the saves feed each other: 16 to 22 of them in these 200 beats, over one or two segments.
 #[tokio::test]
 async fn pgsrc_stream_a_save_does_not_feed_the_next_one() {
     const TEST: &str = "pgsrc_stream_a_save_does_not_feed_the_next_one";
