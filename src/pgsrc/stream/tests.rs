@@ -9,7 +9,7 @@
 
 use bytes::Bytes;
 
-use super::{gap_bytes, rel_id_of, Open, PgItem, PgOp};
+use super::{gap_bytes, is_already_there, rel_id_of, Open, PgItem, PgOp};
 use crate::pgsrc::transport::Event;
 
 /// A pgoutput row record: the tag, the relation OID, and whatever the test wants after them. The
@@ -380,5 +380,61 @@ fn the_slot_lag_is_the_servers_position_minus_what_this_instance_acked() {
         gap_bytes(0, 150),
         None,
         "nor is one that acked before the server's next beat caught up"
+    );
+}
+
+/// The reuse branch of [`PgReader::connect`]: a slot that is already there is what a restart
+/// wants, not a failure.
+///
+/// This is the first build's restart shape — the exported slot exists by definition, because
+/// [`crate::pgsrc::build`]'s `ExportSession` made it — and the version this replaces could never
+/// take the branch. [`super::Slot::create`] wraps the server's answer in two sentences of its own,
+/// `Display` on an `anyhow::Error` prints the OUTERMOST one only, and the match asked that sentence
+/// for the server's words: it read `creating the replication slot \`x\``, found no `already exists`,
+/// and let the run die on the slot it wanted. So the three levels are the test, not decoration —
+/// the top line is ours and the answer is at the bottom of the chain.
+///
+/// The other arm of the decision is the server's own category (42710 `duplicate_object`) read off
+/// the driver's error type rather than its wording. `tokio_postgres::Error` cannot be built here
+/// (its constructor is `pub(crate)`), so that arm's proof is the first leg of
+/// `tests/pgsrc_build.rs`, which meets the real answer on a real server.
+#[test]
+fn an_existing_slot_is_reuse_however_many_sentences_wrap_the_answer() {
+    /// A cause with the server's words and no type the reuse check knows: the chain, not the type,
+    /// has to carry the decision.
+    #[derive(Debug)]
+    struct Server(&'static str);
+
+    impl std::fmt::Display for Server {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Server {}
+
+    // `Slot::create`'s shape exactly: our sentence, the driver's, the server's.
+    let e = anyhow::Error::new(Server(
+        "ERROR: replication slot \"lv_src_1\" already exists",
+    ))
+    .context("db error")
+    .context("creating the replication slot `lv_src_1`");
+    assert!(
+        !e.to_string().contains("already exists"),
+        "the trap this test exists for: the top line is our sentence, and it is all `to_string()` prints"
+    );
+    assert!(
+        is_already_there(&e),
+        "the answer is in the chain, not on top: {e:#}"
+    );
+
+    // A refusal of the same slot is still a refusal: the words are the server's whole answer, not
+    // any sentence about a slot.
+    let e = anyhow::Error::new(Server("ERROR: replication slot \"lv_src_1\" is invalid"))
+        .context("db error")
+        .context("creating the replication slot `lv_src_1`");
+    assert!(
+        !is_already_there(&e),
+        "an invalid slot is not a reusable one: {e:#}"
     );
 }

@@ -466,7 +466,7 @@ impl Engine {
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "-".to_string()),
             s.next.as_ref().is_some_and(|n| n.done.is_some()),
-            self.lag_retries.keys().filter(|(j, _)| *j == i).count(),
+            self.lag_retries.get(i).map_or(0, |m| m.len()),
         )
     }
 

@@ -10,7 +10,6 @@ use crate::datum::{Datum, Key};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
-use crate::engine::liveness::Liveness;
 use crate::engine::plan::columns_changed;
 use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
@@ -22,6 +21,7 @@ use crate::engine::{
 use crate::meta;
 use crate::metrics::Metrics;
 use crate::pgsrc::stream::PgItem;
+use crate::source::liveness::Liveness;
 use crate::source::{self, mysql, Cursor, Reader, SourceItem};
 use crate::supervisor;
 use anyhow::{anyhow, bail, Result};
