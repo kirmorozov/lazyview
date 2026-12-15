@@ -3,11 +3,15 @@
 Status: phases A and B done and wired (`analyze::plan` delegates to `analyzer::plan`; the old
 planner body is the block planner `analyze::plan_block`); JSON columns are plain
 group keys since the engine's typed unit filters and JSON-aware comparison. Internal views are
-**shelved by owner decision** (anything that adds work to the refresh hot path is out, §4); UNION
+**shelved by owner decision** (their design made every refresh of the parent wait on one more MV —
+a second hop per event, §4); UNION
 ALL branch plans wait for the engine. Views that would need either are Full with a reason naming
 the construct (§3.3). Owner rule: **a view is maintained incrementally unless it is
 mathematically impossible to trace a source change to the output rows it affects.** Every Full
-fallback names the construct and states why no trace exists.
+fallback names the construct and states why no trace exists. The owner's hot-path rule is that
+**the hot path (binlog event → view refresh) does the minimal necessary work, ideally close to
+O(1) per event** — it is NOT "nothing may add work to the hot path": a construct that needs
+per-event work is admissible when that work is the minimum and near O(1).
 
 ## 1. Tracing model
 
@@ -237,9 +241,13 @@ S. With S's key unique (`k` = PK of S), `P` is an inner join and S an ordinary a
 
 ## 4. Internal views (`_lv_int_<hash16>`): shelved
 
-**Not planned (owner decision, 2026-10-19).** An internal view is one more MV that every refresh
-of its parent waits on, so it adds work to the refresh hot path, and the owner rules out anything
-that does. The views of §3.3 that would need one stay Full with their reason. The analysis below is
+**Not planned (owner decision, 2026-10-19; reason restated by the owner 2026-12-13).** An internal
+view is one more MV that every refresh of its parent waits on: a second hop per event. The owner's
+rule is that the hot path (binlog event → view refresh) does the minimal necessary work, ideally
+close to O(1) per event — NOT that nothing may add work to it, so a construct that needs per-event
+work is admissible when that work is the minimum and near O(1). What this design put on the path
+was not that minimum, so it is shelved. The views of §3.3 that would need one stay Full with their
+reason. The analysis below is
 kept as the record of how those constructs could be traced. The analyzer side
 (`src/analyzer/internal.rs`, `Outcome::NeedsInternal`) is kept but never enabled: `analyzer::plan`
 runs with `internal_views: false`.

@@ -284,6 +284,10 @@ Counters (`lazyview_<name>_total`): `events` (binlog events), `rows_seen`, `rows
 no view needed), `flushes`, `units_refreshed`, `units_changed`, `lookup_queries`,
 `source_queries`, `mv_queries`, `mv_rows_inserted` (rows written by `INSERT`, upserts
 included), `mv_rows_upserted` (of those, rows upserted by their row key), `mv_rows_deleted`,
+`mv_writes_deferred` (writes of a chunk that the target refused for a value another row of the same
+chunk holds, and that waited for the chunk's other statements — [views](views.md#declared-indexes)
+has what that costs; it does not move on a view that converges, and it is the number to read next to
+`mv_queries` when a declared UNIQUE is being retired),
 `full_rebuilds` (every table build: first builds, changed definitions and full-mode refreshes),
 `definition_reloads`, `plans_timed_out` (definitions whose planning took longer than
 `LAZYVIEW_PLAN_TIMEOUT_MS`), `stats_batches_dropped` (flush batches of per-view statistics dropped
@@ -329,6 +333,32 @@ caught up` only once that build has been swapped in. Failed writes to PostgreSQL
 counted per error class in `target_write_err_reset`, `_closed`, `_terminated`, `_server`, `_connect`
 and `_other` (per failed write attempt, never per row); `lazyview_target_down` below says whether
 the target is down now.
+
+A PostgreSQL *source* keeps a replication slot per instance, and the slot is what lets this instance
+come back where it left off. Its two numbers are `lazyview_pg_flush_lsn` (where the instance is) and
+`lazyview_pg_slot_lag_bytes` (how much WAL that leaves behind); the flush pass writes both from the
+one measurement, and both go back to 0 when the stream's round ends, because a dead stream must not
+show a stale lag (the same rule `lazyview_streaming` follows). To say it plainly first: a
+PostgreSQL source cannot be configured yet (#57) — its DSN is refused at startup ([server
+setup](server-setup.md#supported-servers)) — so these two gauges exist for it before anyone can
+switch it on, and every running instance today reads 0 on both. When the slot does run: when the lag
+passes the server's `max_slot_wal_keep_size` the engine logs one WARN naming the slot, the gap it
+measured and the bound, and one INFO when the gap comes back under it — never one line per
+measurement, because a busy source measures many times a second. Read that line as what this
+instance owns: the gap is counted from the position the instance acknowledged, so a number that
+grows is a consumer that is not keeping up (a slow target, a stalled write, a paused process), and
+the fix is here rather than in `postgresql.conf`. The server's own decision is counted from the
+slot's `restart_lsn`, which sits at or below that acknowledged position, so PostgreSQL may drop the
+slot — and with it the resume point, which forces a whole rebuild — at or before that warning, not
+only after it. Raise the parameter only when the source must keep WAL for longer for its own
+reasons: lazyview never changes a server setting. It is a server-level one (`pg_settings.context`
+says `sighup`), so changing it means `ALTER SYSTEM` plus a reload, and lazyview reads it once, when
+the stream connects — a running instance picks up a new bound on its next connect, not mid-stream.
+`lazyview setup`'s connect preflight already prints the same setting among the headroom numbers of
+its report (with `max_replication_slots` and `max_wal_senders`, which this run costs one of each);
+these two gauges are how an operator sees the bound being reached while the instance is still
+running (`observe_slot`, [`src/pgsrc/stream.rs`](../src/pgsrc/stream.rs); `KeepSize`,
+[`src/pgsrc/slot.rs`](../src/pgsrc/slot.rs)).
 
 The leadership lock ([duplicate instances](#duplicate-instances-and-hot-standby)) keeps its own
 counters: `leader_beat_failures` (beats of the lock's own session that were not answered: the
@@ -412,6 +442,8 @@ Gauges:
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
 | `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied, always in the binlog of the server lazyview reads (after a resume on another server, that server's own file and position) |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
+| `lazyview_pg_flush_lsn` | the WAL position this instance last told its PostgreSQL *source* is durable — the `flush` of its walsender status update, which the server records as the slot's `confirmed_flush_lsn` and what a restart resumes from; it moves only when a flush lands. 0 until the first commit is acknowledged, and on a MySQL source, which has no slot — so 0 for every run until the PostgreSQL source (#57) can be configured at all (see below) |
+| `lazyview_pg_slot_lag_bytes` | how far that position trails the server's own WAL position, as the last message on the stream carried it: the WAL this instance has not drained. A number that only grows says this stream is the slow part (`lazyview_supervisor_*` and `lazyview_inflight_rows` say whether the writes are). PostgreSQL bounds a slot's reserved WAL with `max_slot_wal_keep_size` and invalidates the slot — and the resume point with it — when that bound is exceeded; the engine warns once on the way past it and once on the way back under, naming the size, so compare this number with the size the warning names. 0 until **both** positions are known — this instance's first acknowledged commit and the server's first reported position — and on a MySQL source (0 for every run today, as the row above says) |
 | `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kinds are `cascade` — the child rows the in-memory cascade caches keep, summed over every live version of every view, and that sum IS the budget, because the pot is one for the process — and `xa`: the rows the unresolved XA transactions keep, together with the share each whole-view read holds while it reads, one pot for both. The `whole_*` kinds hold no bytes: their rows are the register of why a whole refresh is not a chunked sweep (below). Sizes and rules: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |

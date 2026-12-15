@@ -121,7 +121,17 @@
   table with a declared UNIQUE the writes of a chunk are ordered so that no statement takes a
   unique value another row of the chunk still holds: frees before takes, and a changed row that
   keeps a unique value moved in place by one `UPDATE`, keyed and keyless chunks alike
-  (`src/mv/order.rs`, #650; [views](views.md#declared-indexes) has what that costs a swap).
+  (`src/mv/order.rs`, #650; [views](views.md#declared-indexes) has what that costs a swap). Two
+  comparisons live here, deliberately apart: the key order of
+  [`src/mv/collate.rs`](../src/mv/collate.rs) above is how the
+  target's index compares values, so two writers of one table queue instead of deadlocking, and
+  `order.rs`'s fold decides when two values are ONE value for the UNIQUE. That second comparison is
+  the collation's own as far as its name states it — case, trailing spaces, and the marks over the
+  letters for a name that says accents do not matter (#661). A write the target refuses for a value
+  another row of the chunk holds waits for the chunk's remaining statements and runs again after
+  them, in rounds that stop when a round writes nothing (`src/mv/defer.rs`): the target is the
+  authority on equality, and an equality the name does not state is one the plan learns only from
+  the refusal. A refusal of a row's own key (#469) is answered by the upsert, never by waiting.
 * **Values as stored.** lazyview's sessions drop `STRICT_*`, `NO_ZERO_DATE` and `NO_ZERO_IN_DATE`
   from the server's `sql_mode`, and the parser flags `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
   `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES` and `IGNORE_SPACE` (definitions are read and SQL
