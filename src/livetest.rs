@@ -68,7 +68,7 @@ impl Db {
     pub(crate) async fn new(server: &Server, tag: &str) -> Result<Db> {
         let (client, conn) = tokio_postgres::connect(&server.dsn, tokio_postgres::NoTls)
             .await
-            .with_context(|| format!("connecting to {}", server.dsn))?;
+            .with_context(|| format!("connecting to {}", crate::config::safe_dsn(&server.dsn)))?;
         let driver = tokio::spawn(async move {
             let _ = conn.await;
         });

@@ -122,7 +122,7 @@ impl PgConn {
         let conn = Self::connect(dsn, lock_wait_s, row_lock_wait, connect_timeout).await?;
         check_target_version(conn.server_version_num)?;
         tracing::debug!(
-            dsn = %conn.dsn,
+            dsn = %crate::config::safe_dsn(&conn.dsn),
             server_version_num = conn.server_version_num,
             "connected to a PostgreSQL target"
         );
