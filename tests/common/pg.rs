@@ -579,6 +579,12 @@ pub fn align(
 // guard asks of harness helpers. R-B's lock_timeout case (`tests/indexes.rs`, lv-worker-pgt-rb)
 // uses these same names and signatures, so the two PRs cannot drift apart.
 
+/// One row of the server's process list describing an index build the engine has in flight:
+/// `pid`, `query_start`, the seconds that ONE statement has been running, `wait_event_type` and
+/// `wait_event` (both `-` when the backend is not waiting at all). Named because three helpers
+/// speak it, and because a five-tuple written out twice is how a field order stops being obvious.
+pub type PgDdlRow = (i32, String, f64, String, String);
+
 /// The engine's own index DDL for `table`, as the target's process list shows it: one row per
 /// session running a `CREATE INDEX CONCURRENTLY` against this table right now, with how long that
 /// ONE statement has been running and what its backend is waiting for. The PostgreSQL twin of the
@@ -597,7 +603,7 @@ pub async fn pg_ddl_in_flight(
     client: &Client,
     schema: &str,
     table: &str,
-) -> Result<Vec<(i32, String, f64, String, String)>> {
+) -> Result<Vec<PgDdlRow>> {
     let rows = client
         .query(
             "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
@@ -727,11 +733,12 @@ pub async fn pg_wait_build_parked(
     schema: &str,
     table: &str,
     timeout: std::time::Duration,
-) -> Result<(i32, String, f64, String, String)> {
-    // A cell, not a plain `mut`: the poll's future only borrows the closure's state immutably, so
-    // the samples survive between polls without the async-closure mutable-borrow problem.
-    let seen: std::cell::RefCell<Vec<(i32, String, f64, String, String)>> =
-        std::cell::RefCell::new(Vec::new());
+) -> Result<PgDdlRow> {
+    // A Mutex, not a RefCell: the poll's future has to stay `Send` (the harness runs cases on a
+    // multi-threaded runtime), and this is the harness's own idiom for state a test thread updates
+    // (`Ctx::note`). The guard never crosses an `await` — it is taken, written and dropped in one
+    // statement after the query has returned.
+    let seen: std::sync::Mutex<Vec<PgDdlRow>> = std::sync::Mutex::new(Vec::new());
     let parked = wait_until(
         "the engine's CREATE INDEX CONCURRENTLY to be WAITING behind the gate",
         timeout,
@@ -740,12 +747,14 @@ pub async fn pg_wait_build_parked(
             let parked = rows
                 .iter()
                 .any(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev));
-            *seen.borrow_mut() = rows;
+            *seen.lock().unwrap() = rows;
             Ok(parked)
         },
     )
     .await;
-    let rows = seen.into_inner();
+    let rows = seen
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match parked {
         Ok(()) => rows
             .into_iter()
