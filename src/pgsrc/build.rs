@@ -1,0 +1,702 @@
+//! The first build of a PostgreSQL source: the exported snapshot (issue #57, PR S3b).
+//!
+//! MySQL's first build is one transaction: `START TRANSACTION WITH CONSISTENT SNAPSHOT`, a read
+//! of the tables, and the binlog position the snapshot was taken at, read from the same moment —
+//! the pair the engine streams from afterwards, with nothing missed and nothing doubled. This
+//! module is that moment for PostgreSQL, which has no status variable that pairs a snapshot with
+//! a WAL position. It gets the pair from the slot instead, in the one statement that makes both
+//! atomically:
+//!
+//! ```text
+//! CREATE_REPLICATION_SLOT <slot> LOGICAL pgoutput (SNAPSHOT 'export', FAILOVER true)
+//! ```
+//!
+//! The statement creates the failover-ready slot and answers, in its single row, the position
+//! the slot starts from (`consistent_point`) and the name of a snapshot of the database as of
+//! that very position. That snapshot is the read's: the session that will read the tables opens
+//! a plain `REPEATABLE READ` transaction and makes it *be* the exported snapshot with
+//! `SET TRANSACTION SNAPSHOT '<name>'` as the transaction's first statement, and every row the
+//! build read then returns is exactly the committed state at `consistent_point` — the fact the
+//! live legs of `tests/pgsrc_build.rs` prove against the servers, by committing a write behind
+//! the snapshot and showing the read not see it and the stream from the position then deliver it.
+//! The same number is where the stream starts: [`resume_from`] is the ordering rule that makes
+//! the read and the stream one coverage with no gap and no unprovable overlap.
+//!
+//! Three rules this module keeps, each one lv-super's for the S-series:
+//!
+//! - **The export is all-or-nothing.** An exported snapshot belongs to the session that ran the
+//!   create, and the protocol retires it at that session's next command or when the session
+//!   closes ([`ExportSession`]) — and a slot can only be created once, so there is no "create it
+//!   again without the export" path to fall back to, and this module does not pretend there is
+//!   one: every failure of the create, of the answer's shape, or of the snapshot setup is an
+//!   `Err` the caller reports, never a rebuild that quietly proceeds without a snapshot (which
+//!   would read tables at a state the slot's position says nothing about — the silent wrong build
+//!   the owner rule forbids).
+//! - **No per-event cost anywhere.** The read's statement is rendered exactly once per build
+//!   ([`BuildRead::start`] — one `Layout::source_sql_family` requote, one `DECLARE CURSOR`), and
+//!   every chunk afterwards is the same fixed `FETCH FORWARD <n>` over the server-side cursor;
+//!   the requote's per-token byte scan is therefore paid once per build, never per chunk, per
+//!   refresh statement, and never per event (the stream itself is [`super::stream`], and this
+//!   module adds nothing to what it does per message).
+//! - **Every cell is read with `try_get`** (lv-super's rule for the PostgreSQL source): the read
+//!   asks for `Option<&str>` of each column — the exact type the read's `::text` casts produce
+//!   and the exact nullability a cast keeps — and a mismatch is an `Err` naming the column, not
+//!   the panic `Row::get` takes down the run with.
+//!
+//! The value codec is the target's own: each text cell becomes the row value through
+//! [`crate::target::postgres::cell_value`] — no second decoder beside the one the PostgreSQL
+//! target's diff read already proves live. The session runs the four text-form GUCs that make
+//! those texts the forms `cell_value` is written for ([`READ_GUCS`], the first four of
+//! `crate::target::postgres::session_setup`, pinned equal by a test below so the two cannot
+//! drift), and a PostgreSQL layout carries no epoch columns (D1), so the read casts every
+//! projection item to `text` instead.
+//!
+//! The statement here is deliberately *not* [`super::transport`]'s `create_slot_sql`: that one
+//! is the streaming path's `SNAPSHOT 'nothing'` — a slot whose snapshot nobody would ever read
+//! (a snapshot pinned to a slot that only streams is WAL vacuum held for nothing). Both run on a
+//! walsender session — `CREATE_REPLICATION_SLOT` is a walsender *command*, which an ordinary SQL
+//! session answers `syntax error` (42601, [`super::slot`]'s doc, proven live by
+//! [`super::transport`]) — and the difference is the option and what the session does after: the
+//! streaming session goes on to `START_REPLICATION`, the export session [`ExportSession`] opens
+//! answers the pair and then goes *quiet*, holding the snapshot open for the read. And this is
+//! the first build's slot or the whole first build is refused: an existing slot answers `already
+//! exists`, which is the *resume* path's answer ([`super::slot`], `super::ha`), not this one's.
+
+use anyhow::{Context, Result};
+use mysql_async::Value;
+
+use crate::analyze::ViewPlan;
+use crate::dialect::Family;
+use crate::mv::Layout;
+use crate::target::postgres::cell_value;
+
+use super::slot::parse_cursor;
+use super::transport::{check_slot_name, Options};
+use super::walsender::Walsender;
+
+/// The pair the first build is built on: the slot's start position and the snapshot of the
+/// database as of that position, as the one `CREATE_REPLICATION_SLOT … SNAPSHOT 'export'`
+/// statement answered them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSnapshot {
+    /// The slot this snapshot belongs to: the name [`ExportSession::export`] was asked to
+    /// create, echoed back by the server (the echo is checked — see [`parse_export_row`]).
+    pub slot: String,
+    /// The slot's `consistent_point`, as a number: the LSN below which everything the snapshot
+    /// shows is delivered, and the point the stream starts from ([`resume_from`]). Persisted as
+    /// the cursor text of [`super::slot::cursor_text`], the one form [`super::super::meta`]
+    /// writes and [`super::ha`] reads.
+    pub consistent_point: u64,
+    /// The exported snapshot's identifier, as the server spelled it (`pg_export_snapshot`'s
+    /// text: hex groups separated by dashes). Sent back verbatim, and only if it is still
+    /// spelled that way ([`set_snapshot_sql`]).
+    pub snapshot: String,
+}
+
+/// The one statement that makes a first build's slot: the same failover-ready slot of
+/// [`Slot::create`] (the owner's HA fold of 2026-12-03: `FAILOVER true` is what survives a
+/// promotion), and the difference the whole module exists for — `SNAPSHOT 'export'`, which
+/// makes the server take a snapshot at the slot's `consistent_point` and answer its name.
+///
+/// The options form (not the legacy `EXPORT_SNAPSHOT` keyword) is the one both of the floor's
+/// majors answer with all four columns; `super::transport`'s comment on its own `'nothing'`
+/// spells out why the option form is the family's. The name is a validated slot name already
+/// ([`ExportSession::open`] ran the same [`check_slot_name`] the transport's own create
+/// applies), which is what lets it stand unquoted.
+fn export_create_sql(slot: &str) -> String {
+    format!("CREATE_REPLICATION_SLOT {slot} LOGICAL pgoutput (SNAPSHOT 'export', FAILOVER true)")
+}
+
+/// The four text-form GUCs the session runs before its snapshot transaction: the first four of
+/// [`crate::target::postgres::session_setup`], which is the crate's one statement of what the
+/// forms [`cell_value`] decodes are (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
+/// `extra_float_digits=1`). The fifth — the swap's `lock_timeout` — belongs to a target session
+/// doing DDL and has no meaning for a read. The test below pins the four equal to the target's,
+/// so the read cannot quietly decode forms the session never asked for.
+pub(crate) const READ_GUCS: [&str; 4] = [
+    "SET TimeZone = 'UTC'",
+    "SET DateStyle = 'ISO'",
+    "SET bytea_output = 'hex'",
+    "SET extra_float_digits = 1",
+];
+
+/// The transaction the snapshot is set into. Plain `REPEATABLE READ`, as the plan names it:
+/// `SET TRANSACTION SNAPSHOT` must be the transaction's first statement and its isolation level
+/// must be one that keeps a single snapshot for the whole transaction, and anything weaker would
+/// let the read advance into later commits between statements.
+pub(crate) const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+
+/// `SET TRANSACTION SNAPSHOT '<name>'`, with the name the server printed.
+///
+/// The name is embedded as a literal, and it is *checked* rather than escaped: the snapshot name
+/// is server-issued text of a fixed shape (hex groups and dashes), and anything else is not a
+/// snapshot name at all — accepting a name outside that shape and dressing it in quotes would
+/// put whatever the answer carried into the session's statement. A refusal here means the export
+/// row was read wrong or the server is not the one this module speaks to; either way the answer
+/// is an `Err` naming the text, never a guess.
+fn set_snapshot_sql(snapshot: &str) -> Result<String> {
+    let ok = !snapshot.is_empty() && snapshot.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    anyhow::ensure!(
+        ok,
+        "the exported snapshot name `{snapshot}` is not the hex-and-dashes form the server \
+         prints: a name this shape cannot be a snapshot, and the read refuses to send it into \
+         the session as one",
+    );
+    Ok(format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))
+}
+
+/// The four cells of a `CREATE_REPLICATION_SLOT … (SNAPSHOT 'export')` answer, column names as
+/// the server's own documentation names them; each is read as `Option<&str>` (the all-`::text`
+/// rule of this crate's PostgreSQL reads — see [`super::slot`]'s `CURRENT_SQL`) and each carries
+/// its own nullability, which the checks below are written against.
+const EXPORT_COLUMNS: [&str; 4] = [
+    "slot_name (name, NOT NULL)",
+    "consistent_point (pg_lsn, NOT NULL)",
+    "snapshot_name (text, NULL only when nothing was exported)",
+    "output_plugin (name, NOT NULL)",
+];
+
+/// The pure reading of a create answer (the statement itself is [`export`], and this is what a
+/// lib test can hold). Every failure is an `Err`, and none of them is a fallback: an export that
+/// did not happen is a *failed first build*, reported, not a build to continue without the
+/// snapshot — the read that proceeds without the exported snapshot sees a table state the
+/// slot's position makes no promise about, and rows silently missing from a view is the failure
+/// this whole PR exists to make impossible.
+///
+/// `cols` is the answer's four cells in order, each as the server's text or `None` for NULL.
+pub(crate) fn parse_export_row(slot: &str, cols: [Option<&str>; 4]) -> Result<ExportedSnapshot> {
+    // The echo: the statement named this slot, and the answer must be about it. A different name
+    // means the rows were read off the wrong statement or the session is shared — either way
+    // nothing below this point can be trusted.
+    anyhow::ensure!(
+        cols[0] == Some(slot),
+        "CREATE_REPLICATION_SLOT answered about slot {:?} while `{slot}` was created: the \
+         snapshot and the position must belong to this slot, and they do not",
+        cols[0]
+    );
+    let at = cols[1].ok_or_else(|| {
+        anyhow::anyhow!(
+            "CREATE_REPLICATION_SLOT {slot}: the answer carries no consistent_point: a slot \
+             without a position cannot pair a read with a stream, so the first build cannot \
+             start (an export that did not happen is an error, not a rebuild)"
+        )
+    })?;
+    let consistent_point = parse_cursor(at)
+        .with_context(|| format!("CREATE_REPLICATION_SLOT {slot}: consistent_point `{at}`"))?;
+    // The whole point of this statement: a slot created `SNAPSHOT 'export'` that answers no
+    // snapshot name did not export one (NULL is what `SNAPSHOT 'nothing'` answers — seeing it
+    // here means the server took the options differently than asked, which no caller may paper
+    // over by creating the slot again without the export: the name is taken, and the promise
+    // was made at a position nobody has a snapshot of).
+    let snapshot = cols[2].ok_or_else(|| {
+        anyhow::anyhow!(
+            "CREATE_REPLICATION_SLOT {slot} with (SNAPSHOT 'export') answered no snapshot name: \
+             the export did not happen, and the first build stops here — reading the tables \
+             without the exported snapshot would be reading a state the slot's position says \
+             nothing about (fix the cause the server printed, or drop the slot and retry the \
+             export, never fall back to a read without a snapshot)"
+        )
+    })?;
+    if let Some(plugin) = cols[3] {
+        anyhow::ensure!(
+            plugin == "pgoutput",
+            "CREATE_REPLICATION_SLOT {slot}: the answer names output plugin `{plugin}`, and \
+             this reader speaks pgoutput — a slot of another plugin streams messages this stream \
+             would decode into garbage",
+        );
+    }
+    Ok(ExportedSnapshot {
+        slot: slot.to_string(),
+        consistent_point,
+        snapshot: snapshot.to_string(),
+    })
+}
+
+/// The session the export runs on — its own, dedicated, and quiet after the one statement.
+///
+/// `CREATE_REPLICATION_SLOT` is a walsender **command**: an ordinary SQL session answers it
+/// `syntax error at or near "CREATE_REPLICATION_SLOT"` (42601 — [`super::slot`]'s module doc, and
+/// [`super::transport`] proves it live on the servers), and a walsender answers only the
+/// simple-query protocol. So this is a `replication=database` session opened through the crate's
+/// own [`Walsender`] — the same dial-in, TLS reading and startup grammar the stream uses, not a
+/// second one — and [`ExportSession::export`] runs the statement over its `simple_query`.
+///
+/// The session then goes quiet, and that is a server rule, not a style choice: the replication
+/// protocol makes the exported snapshot valid only *"until a new command is executed on this
+/// connection or the replication connection is closed"* (`protocol-replication.html`). The caller
+/// keeps this value alive and runs **nothing** on it until the build's last read has finished;
+/// the read's sessions are elsewhere (plain sessions, [`BuildRead::start`]). Dropping it ends
+/// the session and with it the snapshot — which is what a finished build wants, and nothing
+/// else: the slot itself is persistent the moment the statement answered, and outlives this
+/// session like every other slot of the instance ([`super::slot`]).
+pub struct ExportSession {
+    ws: Walsender,
+    slot: String,
+}
+
+impl ExportSession {
+    /// Opens the export session for `slot` on `dsn`. `publication` and `options` are the ones
+    /// this instance's stream will use — the export statement reads neither, but the session is
+    /// configured exactly as a streaming one ([`super::transport::replication_config`], the same
+    /// DSN reading, TLS decision and startup parameters), so the server sees one kind of
+    /// lazyview session and the caller passes one pair of settings. The name goes through the
+    /// transport's own [`check_slot_name`] — the rule that lets it stand unquoted in the
+    /// statement — before the session is even opened.
+    pub async fn open(dsn: &str, slot: &str, publication: &str, options: &Options) -> Result<Self> {
+        check_slot_name(slot)
+            .with_context(|| format!("the export session's slot name `{slot}`"))?;
+        let (cfg, tls) = super::transport::replication_config(dsn, slot, publication, options)?;
+        let ws = Walsender::connect(cfg, tls)
+            .await
+            .with_context(|| format!("opening the export session for slot `{slot}`"))?;
+        Ok(Self {
+            ws,
+            slot: slot.to_string(),
+        })
+    }
+
+    /// The slot this session exists to export.
+    pub fn name(&self) -> &str {
+        &self.slot
+    }
+
+    /// The one statement, and its one row: the failover-ready slot `SNAPSHOT 'export'`, and the
+    /// pair read out of the answer by [`parse_export_row`] — every failure an `Err`, never a
+    /// fallback (the module doc's first rule). Runs once per session: this statement, like any
+    /// second command here, retires the snapshot the first produced ([`ExportSession`]'s doc).
+    ///
+    /// Not idempotent, and deliberately so: an existing name answers `already exists`, and *that*
+    /// is an error here too — the snapshot can only be taken while the slot is created, so a
+    /// first build whose slot already exists has no snapshot to read at, and the caller decides
+    /// between resume ([`super::slot::Slot::current`], the position a restart stops at) and the
+    /// re-baseline [`super::ha`] prints. There is no path in this module that creates a slot
+    /// without the export "so that something can proceed".
+    pub async fn export(&self) -> Result<ExportedSnapshot> {
+        let sql = export_create_sql(&self.slot);
+        let rows = self.ws.simple_query(&sql).await.with_context(|| {
+            format!(
+                "creating the first build's slot `{}` with its snapshot",
+                self.slot
+            )
+        })?;
+        // The statement answers exactly one row of the four documented columns; anything else
+        // is the session answering something other than this statement, and nothing below a
+        // misread row can be trusted.
+        anyhow::ensure!(
+            rows.len() == 1,
+            "CREATE_REPLICATION_SLOT {} answered {} rows: the statement answers exactly one, so \
+             more means this session is answering something other than this statement",
+            self.slot,
+            rows.len(),
+        );
+        let cells = rows.first().expect("checked to be exactly one row above");
+        anyhow::ensure!(
+            cells.len() == EXPORT_COLUMNS.len(),
+            "CREATE_REPLICATION_SLOT {} answered {} columns and not the four documented ones \
+             ({})",
+            self.slot,
+            cells.len(),
+            EXPORT_COLUMNS.join(", "),
+        );
+        // Simple-query cells are raw text bytes, read exactly as documented (only the snapshot
+        // name may be NULL) and never pasted onward unexamined: the UTF-8 check keeps even a
+        // hostile answer to a named column's error, in the same shape `try_get` gives the
+        // extended-protocol reads elsewhere. This is not a tokio_postgres row read: `cells` is
+        // the walsender's `QueryRow`, a `Vec<Option<Bytes>>` (pgwire-replication 0.5.0), so
+        // `cells.get(i)` is a slice lookup returning an `Option` and cannot panic.
+        let mut cols = [None; 4];
+        for (i, what) in EXPORT_COLUMNS.iter().enumerate() {
+            cols[i] = match cells.get(i).and_then(|c| c.as_deref()) {
+                None => None,
+                Some(bytes) => Some(std::str::from_utf8(bytes).with_context(|| {
+                    format!("CREATE_REPLICATION_SLOT column {i} ({what}) is not valid UTF-8")
+                })?),
+            };
+        }
+        parse_export_row(&self.slot, cols)
+    }
+}
+
+/// Where the stream that carries this build's later changes starts: the ordering rule that
+/// makes the snapshot read and the stream one coverage of the timeline.
+///
+/// - `saved`: the cursor the instance has for this view (its `Cursor` row). There is none for a
+///   first build, and the answer is then exactly the slot's `consistent_point`: every committed
+///   transaction at or below it is already in the read, and every one above it arrives from the
+///   stream. The resume cursor *equals* the slot's position, which `tests/pgsrc_build.rs` pins
+///   against real servers by the round trip the spec names.
+/// - A `saved` position at or above the point: a resume, and the saved position wins — it is
+///   where this instance actually stopped, past what the read covered. (`Some` above the export
+///   point means the caller has a position this slot never carried the WAL of before this
+///   statement ran; that is the resume shape [`super::stream`] builds its start from, and the
+///   caller persists whichever number this returns.)
+/// - A `saved` position *below* the point is refused, and the refusal is the ordering assertion:
+///   the rows between the two positions are already inside the snapshot the read took, and a
+///   stream started below them would replay transactions into a view whose read never had a
+///   chance to miss them — the pair has no gap only when the stream starts at or above the
+///   point. Below it, the two answers belong to different moments and the build is wrong at its
+///   base, so it is redone, not continued.
+pub fn resume_from(exported: &ExportedSnapshot, saved: Option<u64>) -> Result<u64> {
+    match saved {
+        None => Ok(exported.consistent_point),
+        Some(at) if at >= exported.consistent_point => Ok(at),
+        Some(at) => Err(anyhow::anyhow!(
+            "the saved position {} is below the snapshot's consistent_point {}: the read already \
+             covers everything up to the point, so a stream from the saved position would replay \
+             transactions the view's own read accounted for — the pair is only gap-free starting \
+             at the point, which means this build is redone, not resumed",
+            super::slot::cursor_text(at),
+            super::slot::cursor_text(exported.consistent_point),
+        )),
+    }
+}
+
+/// The cursor the build read declares into its snapshot transaction. One per read; the plan's
+/// hash makes it distinctive in `pg_stat_activity` (where an abandoned read shows up) without
+/// making the name depend on anything that has to be re-parsed.
+fn cursor_name(plan: &ViewPlan) -> String {
+    format!("lv_build_{}", plan.hash)
+}
+
+/// The `DECLARE` that binds the rendered read to the cursor — the read's statement, rendered by
+/// [`Layout::source_sql_family`] exactly once per build and then never re-read: every chunk
+/// afterwards is [`fetch_sql`]. `read` is the output of the requote, which has already refused
+/// what it could not render; this function adds no SQL of its own around it beyond the cursor.
+fn declare_sql(cursor: &str, read: &str) -> String {
+    format!("DECLARE {cursor} CURSOR FOR {read}")
+}
+
+/// The one statement every chunk of the read takes: `FETCH FORWARD <n> FROM <cursor>`. `rows` is
+/// this module's own `usize` (digits, by construction) and `cursor` comes from [`cursor_name`],
+/// so neither carries text that came in from a plan or a parameter; and because the statement is
+/// fixed, the read pays no rendering per chunk — the cost line PR S3b owes lv-super's addendum.
+fn fetch_sql(cursor: &str, rows: usize) -> String {
+    format!("FETCH FORWARD {rows} FROM {cursor}")
+}
+
+/// The build's read itself: the snapshot transaction, the rendered plan as its server-side
+/// cursor, and rows in chunks — each cell arriving as the `text` the requote cast it to, read
+/// with `try_get` and turned into a row value by the target's own [`cell_value`].
+///
+/// The read lives on the session it opened its transaction on, and the transaction is the
+/// snapshot: whoever starts a [`BuildRead`] on a client owns that client until [`BuildRead::finish`]
+/// (or the client itself goes, which ends the transaction with it). A read that is left unfinished
+/// pins the exported snapshot exactly as surely as an unclosed cursor pins nothing being vacuumed:
+/// it is a read-only transaction, so what it holds is the slot's `catalog_xmin` and the rows the
+/// snapshot still needs, and [`BuildRead::finish`] is how a build gives them back.
+pub struct BuildRead<'c> {
+    client: &'c tokio_postgres::Client,
+    layout: &'c Layout,
+    cursor: String,
+    /// The one rendering of the plan's read, kept for the context of every failure after this
+    /// point: a `FETCH` that fails is this statement failing, and the operator should see it.
+    read: String,
+    /// Whether a `FETCH` has already answered no rows: past the end, a cursor answers empty
+    /// forever, and the flag is only so `next_chunk` can say so without a round trip.
+    exhausted: bool,
+}
+
+impl<'c> BuildRead<'c> {
+    /// Opens the build's read on `client`: the four [`READ_GUCS`], [`BEGIN_SQL`], the snapshot
+    /// as the transaction's first real statement ([`set_snapshot_sql`] — the name the export
+    /// answered, checked on the way), and the plan rendered **once**
+    /// ([`Layout::source_sql_family`], the layout's own names on every column) bound as a
+    /// server-side cursor. From here, everything is [`fetch_sql`].
+    ///
+    /// The exported snapshot is another session's: it lives on the [`ExportSession`] that ran
+    /// the create, is retired by that session's next command, and dies when it closes — so the
+    /// caller keeps that session alive and untouched for the read's whole life (the same
+    /// fragility [`super::ha`] documents for a lost slot), and any *other* session may set the
+    /// snapshot as its transaction's first statement. A snapshot whose exporter went answers
+    /// `snapshot "…" does not exist`, in the error this call surfaces verbatim rather than
+    /// retrying: a read that started after its snapshot died must not quietly continue on a
+    /// later state.
+    pub async fn start(
+        client: &'c tokio_postgres::Client,
+        layout: &'c Layout,
+        plan: &ViewPlan,
+        exported: &ExportedSnapshot,
+    ) -> Result<Self> {
+        for guc in READ_GUCS {
+            client
+                .batch_execute(guc)
+                .await
+                .with_context(|| format!("the build read's session form: {guc}"))?;
+        }
+        client
+            .batch_execute(BEGIN_SQL)
+            .await
+            .context("the build read's snapshot transaction")?;
+        let set = set_snapshot_sql(&exported.snapshot)
+            .with_context(|| format!("the snapshot `{}` the export answered", exported.snapshot))?;
+        client
+            .batch_execute(&set)
+            .await
+            .with_context(|| format!("setting the exported snapshot `{}`", exported.snapshot))?;
+        // The one rendering per build — see the module doc's cost rule. `filter` is `None`: the
+        // first build reads the whole view; a filtered read is an incremental lookup's, and this
+        // module has none.
+        let read = layout
+            .source_sql_family(Family::Postgres, plan, None)
+            .with_context(|| format!("the PostgreSQL build read of view `{}`", plan.name))?;
+        let cursor = cursor_name(plan);
+        client
+            .batch_execute(&declare_sql(&cursor, &read))
+            .await
+            .with_context(|| format!("declaring the build read's cursor: {read}"))?;
+        Ok(Self {
+            client,
+            layout,
+            cursor,
+            read,
+            exhausted: false,
+        })
+    }
+
+    /// The next `rows` rows of the read, in layout order: every cell is the `text` the requote
+    /// cast (asked for as `Option<&str>`, the exact type and nullability — never `Row::get`),
+    /// and every cell becomes its row value through the target's own [`cell_value`], which the
+    /// PostgreSQL target's diff read already proves against the same forms. The row's cells are
+    /// taken **by position**, the rule the read was built on: the labels the requote wrote are
+    /// the layout's names for the operator's benefit, never the key anything is looked up by
+    /// (two projection items may share a label).
+    ///
+    /// Empty means the read is over (and stays empty).
+    pub async fn next_chunk(&mut self, rows: usize) -> Result<Vec<Vec<Value>>> {
+        if self.exhausted || rows == 0 {
+            return Ok(Vec::new());
+        }
+        let fetched = self
+            .client
+            .query(&fetch_sql(&self.cursor, rows), &[])
+            .await
+            .with_context(|| {
+                format!(
+                    "the build read stopped after its cursor opened: {}",
+                    self.read
+                )
+            })?;
+        if fetched.is_empty() {
+            self.exhausted = true;
+            return Ok(Vec::new());
+        }
+        let cols = &self.layout.cols;
+        let mut out = Vec::with_capacity(fetched.len());
+        for row in &fetched {
+            anyhow::ensure!(
+                row.len() == cols.len(),
+                "the build read returned {} columns and the layout names {}: the read and the \
+                 layout are rendered from one plan, so they cannot disagree — one of them is \
+                 not the plan's: {}",
+                row.len(),
+                cols.len(),
+                self.read,
+            );
+            let mut values = Vec::with_capacity(cols.len());
+            for (i, col) in cols.iter().enumerate() {
+                let cell: Option<&str> = row.try_get(i).with_context(|| {
+                    format!(
+                        "the build read's column {i} (`{}`, text from the requote's `::text`, \
+                         NULL-able: {})",
+                        col.name, col.nullable,
+                    )
+                })?;
+                values.push(cell_value(cell, col, col.nullable));
+            }
+            out.push(values);
+        }
+        Ok(out)
+    }
+
+    /// Closes the cursor and ends the snapshot transaction, releasing what the read pinned
+    /// ([`BuildRead`]'s doc on what leaving it open costs). Read-only throughout, so `COMMIT`
+    /// and `ROLLBACK` are the same release; `COMMIT` is what a finished read's transaction
+    /// should say about itself.
+    pub async fn finish(self) -> Result<()> {
+        self.client
+            .batch_execute(&format!("CLOSE {}; COMMIT", self.cursor))
+            .await
+            .with_context(|| format!("closing the build read's cursor {}", self.cursor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer row of a real export, as the four text cells arrive from `try_get`.
+    fn row<'a>(
+        name: &'a str,
+        at: &'a str,
+        snap: Option<&'a str>,
+        plugin: &'a str,
+    ) -> [Option<&'a str>; 4] {
+        [Some(name), Some(at), snap, Some(plugin)]
+    }
+
+    /// The export's statement: the option spelling of `SNAPSHOT 'export'` (the form the floor's
+    /// majors answer with all four columns), `FAILOVER true` (the HA flag `Slot::create` and
+    /// `super::transport`'s own create carry — the first build's slot is the instance's slot,
+    /// it survives a promotion like every other), and the validated name unquoted.
+    #[test]
+    fn the_export_statement_is_the_one_the_server_answers_a_snapshot_with() {
+        let sql = export_create_sql("lv_orders_eu_1");
+        assert_eq!(
+            sql,
+            "CREATE_REPLICATION_SLOT lv_orders_eu_1 LOGICAL pgoutput \
+             (SNAPSHOT 'export', FAILOVER true)"
+        );
+        // The two statements of the transaction that reads by the snapshot: plain
+        // `REPEATABLE READ` (the plan's word for it), and nothing implicit about either.
+        assert_eq!(BEGIN_SQL, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        // The chunk statement is fixed text: what varies per chunk is the count this module
+        // chose, never anything the plan or a parameter wrote — the once-per-build render rule.
+        assert_eq!(
+            fetch_sql("lv_build_aab11", 256),
+            "FETCH FORWARD 256 FROM lv_build_aab11"
+        );
+        assert_eq!(
+            declare_sql("lv_build_aab11", "SELECT (id)::text AS \"id\" FROM t"),
+            "DECLARE lv_build_aab11 CURSOR FOR SELECT (id)::text AS \"id\" FROM t"
+        );
+    }
+
+    /// The row that is not an export is an error, and the error is not a rebuild: the NULL of a
+    /// slot that exported nothing (what `SNAPSHOT 'nothing'` answers — a create that did not do
+    /// what this module asked) is refused with the reason, and no fallback to a slot without a
+    /// snapshot exists to reach. The other unreadable answers fail the same way: no position,
+    /// a foreign slot echo, another plugin.
+    #[test]
+    fn a_failed_export_is_an_error_not_a_rebuild() {
+        // The shape `SNAPSHOT 'nothing'` answers: NULL where the snapshot name belongs.
+        let e = parse_export_row("lv_s", row("lv_s", "1/C298450", None, "pgoutput")).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("export") && msg.contains("snapshot"), "{msg}");
+        assert!(
+            msg.contains("never fall back"),
+            "the message must close the door this module has no fallback behind: {msg}"
+        );
+        // No position: a slot whose answer carries no `consistent_point` cannot pair the read
+        // with the stream — a silent 0 would read as a slot at the start of the WAL.
+        let e = parse_export_row(
+            "lv_s",
+            [
+                Some("lv_s"),
+                None,
+                Some("00000003-00000042-00000001"),
+                Some("pgoutput"),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("consistent_point"), "{e}");
+        // A malformed position names what it could not read (the same parse `Cursor` round-
+        // trips, so the number the build persists is the number the stream starts at).
+        let e = parse_export_row("lv_s", row("lv_s", "not-an-lsn", Some("A-B"), "pgoutput"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`not-an-lsn`"), "{e}");
+        // The echo: a row about another slot is not an answer about ours.
+        let e = parse_export_row("lv_s", row("lv_other", "1/1", Some("A-B"), "pgoutput"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("lv_other"), "{e}");
+        // Another plugin is not a stream this reader speaks.
+        let e = parse_export_row("lv_s", row("lv_s", "1/1", Some("A-B"), "test_decoding"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("test_decoding"), "{e}");
+    }
+
+    /// The happy row reads exactly: the position is the number `Cursor` persists
+    /// (`slot::cursor_text`'s and `slot::parse_cursor`'s pair), and the snapshot keeps the
+    /// server's own spelling.
+    #[test]
+    fn the_exported_row_reads_to_the_pair_the_build_is_built_on() {
+        let got = parse_export_row(
+            "lv_s",
+            row(
+                "lv_s",
+                "1/C298450",
+                Some("00000003-00000042-00000001"),
+                "pgoutput",
+            ),
+        )
+        .unwrap();
+        assert_eq!(got.slot, "lv_s");
+        assert_eq!(got.consistent_point, (1 << 32) | 0x0C29_8450);
+        assert_eq!(got.snapshot, "00000003-00000042-00000001");
+    }
+
+    /// The ordering assertion, lib side: the stream starts **at** the snapshot's position (the
+    /// resume cursor equals the slot's LSN — the number `pg_replication_slots.restart_lsn`
+    /// agrees with, live-proven on pg17/18/19 in `tests/pgsrc_build.rs`), a saved position at
+    /// or above it is kept (a resume past what the read covered), and one below it is refused:
+    /// below the point the read already covers what the stream would replay, and the pair stops
+    /// being one coverage.
+    #[test]
+    fn the_stream_starts_at_the_snapshot_and_never_below_it() {
+        let exported = ExportedSnapshot {
+            slot: "lv_s".into(),
+            consistent_point: (1 << 32) | 0x0C29_8450,
+            snapshot: "00000003-00000042-00000001".into(),
+        };
+        // The first build: the resume cursor is the slot's own position, to the bit.
+        assert_eq!(
+            resume_from(&exported, None).unwrap(),
+            exported.consistent_point
+        );
+        // At it, or past it: the saved position is the instance's own stop, and wins.
+        assert_eq!(
+            resume_from(&exported, Some(exported.consistent_point)).unwrap(),
+            exported.consistent_point
+        );
+        let past = exported.consistent_point + 1;
+        assert_eq!(resume_from(&exported, Some(past)).unwrap(), past);
+        // Below it: refused, and the message prints both positions so the operator sees the
+        // pair that cannot be true at once.
+        let below = exported.consistent_point - 1;
+        let e = resume_from(&exported, Some(below)).unwrap_err().to_string();
+        assert!(e.contains("below the snapshot's consistent_point"), "{e}");
+        assert!(e.contains(&super::super::slot::cursor_text(below)), "{e}");
+    }
+
+    /// The snapshot name is sent only as the shape the server prints — checked, not escaped: a
+    /// name with a quote, a space, or anything outside hex-and-dashes is refused outright,
+    /// because no `SET TRANSACTION SNAPSHOT` needs one to run and accepting one would put the
+    /// answer's text into the session's statement.
+    #[test]
+    fn the_snapshot_name_is_sent_as_checked_text_never_as_raw_answer() {
+        assert_eq!(
+            set_snapshot_sql("0000000A-00000001-1").unwrap(),
+            "SET TRANSACTION SNAPSHOT '0000000A-00000001-1'"
+        );
+        for bad in [
+            "",
+            "x",
+            "00000003-'; DROP TABLE x; --",
+            "00000003 -0000",
+            "a b-c",
+        ] {
+            let e = set_snapshot_sql(bad).unwrap_err().to_string();
+            assert!(
+                e.contains("does not") || e.contains("not the hex"),
+                "{bad}: {e}"
+            );
+        }
+    }
+
+    /// The drift guard: the four forms this read asks its session for are the target's own
+    /// first four — the forms [`cell_value`] decodes. A fifth `SET` on the target's list may
+    /// join (it is the target's), and these four may never move without this test failing.
+    #[test]
+    fn the_read_asks_the_session_for_the_targets_own_text_forms() {
+        let target = crate::target::postgres::session_setup(30, None);
+        let want: Vec<&str> = target[..4].iter().map(String::as_str).collect();
+        assert_eq!(
+            &READ_GUCS[..],
+            &want[..],
+            "the build read and the target decode the same forms"
+        );
+    }
+}
