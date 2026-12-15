@@ -4269,21 +4269,219 @@ pub(super) mod tests {
     /// and the two differ exactly by the generated columns pgoutput leaves out of a publication.
     /// Getting this backwards would latch a table that merely has a generated column as though its
     /// layout had changed, and re-read its views on every row.
+    ///
+    /// Everything it reads is production code: the [`crate::pgsrc::relation::RelationMaps`] cache
+    /// installs a `Relation` message through the real parser — three published columns against a
+    /// four-column catalog whose fourth is a STORED `total`, the shape captured live on pg17.12
+    /// (`pgsrc::relation`'s fixtures) — a `U` record without a whole old image comes back
+    /// [`crate::pgsrc::relation::RowAnswer::Fenced`] from [`crate::pgsrc::relation::RelationMaps::row`]
+    /// (the decision that makes `decoded_row` a [`crate::pgsrc::stream::DecodedRow::Fenced`], the
+    /// fenced arm's input), the row's width comes from [`Engine::cached_row_entry`] (what the arm
+    /// hands the latch), and the latch is [`answer_refusal`] — the exact body of
+    /// [`Engine::answer_unreadable`], driven directly as the C-01 sibling above does, because an
+    /// `Engine` needs a live source and is not constructible in a unit test.
     #[test]
     fn an_unreadable_postgresql_row_is_latched_by_the_catalog_shape() {
+        use crate::pgoutput::{self, Message};
+        use crate::pgsrc::catalog::{attribute_row, columns_from_pg_rows};
+        use crate::pgsrc::relation::{RelationMaps, RowAnswer};
+        use std::collections::HashMap;
+
+        // The wire pieces, assembled as the server sends them (the pgoutput parser is production
+        // code, so a malformed one here fails at `parse`, never silently).
+        fn attr(name: &str, key: bool) -> Vec<u8> {
+            let mut v = vec![u8::from(key)];
+            v.extend_from_slice(name.as_bytes());
+            v.push(0);
+            v.extend_from_slice(&23u32.to_be_bytes()); // int4
+            v.extend_from_slice(&(-1i32).to_be_bytes()); // no type modifier
+            v
+        }
+        fn cell(v: &str) -> Vec<u8> {
+            let mut b = vec![b't']; // text format
+            b.extend_from_slice(&(v.len() as i32).to_be_bytes());
+            b.extend_from_slice(v.as_bytes());
+            b
+        }
+        fn relation(rel_id: u32, schema: &str, table: &str, cols: &[&str]) -> Vec<u8> {
+            let mut b = vec![b'R'];
+            b.extend_from_slice(&rel_id.to_be_bytes());
+            b.extend_from_slice(schema.as_bytes());
+            b.push(0);
+            b.extend_from_slice(table.as_bytes());
+            b.push(0);
+            b.push(b'f'); // REPLICA IDENTITY FULL, as the preflight requires
+            b.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+            for c in cols {
+                b.extend_from_slice(&attr(c, *c == "id"));
+            }
+            b
+        }
+        fn update(rel_id: u32, with_old: bool, cells: &[&str]) -> Vec<u8> {
+            let mut b = vec![b'U'];
+            b.extend_from_slice(&rel_id.to_be_bytes());
+            if with_old {
+                b.push(b'O');
+                b.extend_from_slice(&(cells.len() as i16).to_be_bytes());
+                for c in cells {
+                    b.extend_from_slice(&cell(c));
+                }
+            }
+            b.push(b'N');
+            b.extend_from_slice(&(cells.len() as i16).to_be_bytes());
+            for c in cells {
+                b.extend_from_slice(&cell(c));
+            }
+            b
+        }
+
+        // The catalog the reader's `Relation` resolution answers with: id, name, kind_id and a
+        // STORED generated `total` that pgoutput publishes in neither the message nor the tuples.
         let rel_id = 16385u32;
-        // Catalog: id, name, kind_id, and a STORED generated `total` pgoutput does not publish.
-        let catalog_columns = 4usize;
-        let shape = (u64::from(rel_id), catalog_columns as u64);
+        let key: TableRef = ("db".into(), "items".to_string());
+        let info = Arc::new(crate::catalog::TableInfo {
+            schema: key.0.clone(),
+            name: key.1.clone(),
+            columns: columns_from_pg_rows(vec![
+                attribute_row("id", "integer", true, "", "", None),
+                attribute_row("name", "text", false, "", "", None),
+                attribute_row("kind_id", "integer", false, "", "", None),
+                attribute_row("total", "integer", false, "", "s", Some("(kind_id * 2)")),
+            ]),
+            pk: vec![0],
+            unique_keys: Vec::new(),
+            cascades: Vec::new(),
+            is_view: false,
+            view_bases: Vec::new(),
+        });
+        let mut maps = RelationMaps::default();
+        let rel_bytes = relation(rel_id, "db", "items", &["id", "name", "kind_id"]);
+        match pgoutput::parse(&rel_bytes).expect("the Relation message parses") {
+            Message::Relation(r) => maps
+                .install(&r, info)
+                .expect("three published columns against a four-column catalog reconcile: the gap is the generated one"),
+            m => panic!("expected a Relation message, got {m:?}"),
+        }
+
+        // The entry's width, through the accessors the row's miss path uses (`Reader::relation` →
+        // `PgReader::table` → this): the catalog's count, the STORED column included.
+        let catalog_width = u64::try_from(
+            maps.table(rel_id)
+                .expect("the message described this relation")
+                .columns
+                .len(),
+        )
+        .expect("a column count that fits");
         assert_eq!(
-            shape,
-            (16385, 4),
-            "the shape is the relation's oid and the catalog's column count"
+            catalog_width, 4,
+            "id, name, kind_id and the generated total"
         );
+
+        // The record the fenced arm receives: a `U` whose old image is not a whole row. Its new
+        // tuple carries the three published cells — the record's width is the image's.
+        let rec = update(rel_id, false, &["1", "hello", "20"]);
+        let (new, old) = match pgoutput::parse(&rec).expect("the update record parses") {
+            Message::Update { new, old, .. } => (Some(new), old),
+            m => panic!("expected an Update message, got {m:?}"),
+        };
+        let tuple_width = u64::try_from(new.map(|t| t.len()).unwrap_or(0)).expect("a width");
+        assert_eq!(tuple_width, 3, "the generated column is in no tuple");
         assert_ne!(
-            shape.1, 3,
-            "the record's published width (three cells: the generated column is absent) is not the \
-             shape a refusal is latched under — that number reconciles through the image map"
+            tuple_width, catalog_width,
+            "the relation really is wider in the catalog than in its tuples — the distinction \
+             the latch key turns on"
+        );
+        assert!(
+            matches!(maps.row(rel_id, true, new, old), Ok(RowAnswer::Fenced(_))),
+            "the production cache fences this record: this is the record the arm handles"
+        );
+        // The same table read by a whole-row `U` is not fenced — what fences here is the record,
+        // not a poisoned relation, so the refusal below is the shape question and nothing else.
+        let rec_full = update(rel_id, true, &["1", "hello", "20"]);
+        match pgoutput::parse(&rec_full).expect("the whole-image update parses") {
+            Message::Update { new, old, .. } => assert!(matches!(
+                maps.row(rel_id, true, Some(new), old),
+                Ok(RowAnswer::Readable(_))
+            )),
+            m => panic!("expected an Update message, got {m:?}"),
+        }
+
+        // The entry the transaction's first row made: `key` and `width` exactly as the miss arm
+        // takes them (`(t.schema, t.name)`, `t.columns.len()`) — and the row reads the width back
+        // out of here, never off the record.
+        let mut table_ids: HashMap<u64, TableEntry> = HashMap::new();
+        table_ids.insert(
+            u64::from(rel_id),
+            (key.clone(), catalog_width, None, None, None),
+        );
+        let (width, _, _) =
+            Engine::cached_row_entry(&table_ids, u64::from(rel_id)).expect("the row's cache hit");
+        assert_eq!(
+            (width, width == catalog_width, width != tuple_width),
+            (4, true, true),
+            "the row's width is the catalog's, which is the shape the arm must latch under"
+        );
+
+        // The latch — the same code `Engine::answer_unreadable` runs, as the C-01 sibling drives
+        // it. Three fenced records of this one relation under this one shape are ONE decision,
+        // and the latched shape is (oid, the catalog's width) the row handed over.
+        let reads_items = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut slots = vec![slot(Some(live(&reads_items, false, None)), None)];
+        let m = Metrics::default();
+        let mut refusals = ImageRefusals::default();
+        let mut first_dirty = None;
+        let since = pos("0/1", 4242);
+        let why = "a Update record of this relation is not readable: no whole old image";
+        let ask = |shape: (u64, u64),
+                   refusals: &mut ImageRefusals,
+                   slots: &mut [Slot],
+                   first_dirty: &mut Option<Instant>| {
+            answer_refusal(
+                refusals,
+                slots,
+                &m,
+                first_dirty,
+                &key,
+                shape,
+                why,
+                Level::WARN,
+                &since,
+            )
+        };
+        let shape = (u64::from(rel_id), width);
+        assert!(ask(shape, &mut refusals, &mut slots, &mut first_dirty));
+        assert!(
+            !ask(shape, &mut refusals, &mut slots, &mut first_dirty)
+                && !ask(shape, &mut refusals, &mut slots, &mut first_dirty),
+            "one decision per (table, shape): the fenced rows after it are dropped and cost nothing"
+        );
+        assert_eq!(
+            m.snapshot().image_refusals,
+            1,
+            "counted once, never per record"
+        );
+        assert_eq!(
+            refusals.latched(&key),
+            Some((u64::from(rel_id), catalog_width)),
+            "latched under (oid, the catalog's column count) — never the record's published width"
+        );
+        assert!(
+            first_dirty.is_some(),
+            "the decision owes its readers the one re-read"
+        );
+        // The width is visible in the key: a row that handed the latch the record's width would
+        // not match the shape this table's refusals are latched under, and would ask again — the
+        // per-row re-marking the miss arm's comment says the catalog width prevents.
+        assert!(
+            ask(
+                (u64::from(rel_id), tuple_width),
+                &mut refusals,
+                &mut slots,
+                &mut first_dirty
+            ),
+            "(oid, tuple width) is a different shape from (oid, catalog width): the two widths \
+             key distinct decisions, so the arm handing over the wrong one never rests on the \
+             answer already given"
         );
     }
 
