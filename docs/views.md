@@ -132,8 +132,13 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * A real InnoDB table with the view's name, in `LAZYVIEW_DATABASE` (and on each target). Column
   types are taken from the SELECT itself: lazyview creates a temporary view `_lv_probe_<hash>` on
   the source and reads its columns.
-* When the unit (see below) identifies one row and is part of the SELECT, it becomes the
-  `PRIMARY KEY`. A unit that is not selected is stored in hidden `INVISIBLE` columns `_lv_u0`,
+* The table gets a real `PRIMARY KEY` only in the two shapes listed under
+  [which view tables get a PRIMARY KEY](#which-view-tables-get-a-primary-key). A view with **any
+  join has none, also a one-to-one join**: the first table's key columns of a join can repeat
+  when the join multiplies rows.
+* Only the `PRIMARY KEY` columns are declared `NOT NULL`; every other column is declared `NULL`,
+  whatever the source column says.
+* A unit (see below) that is not selected is stored in hidden `INVISIBLE` columns `_lv_u0`,
   `_lv_u1`, … with an index. `SELECT *` does not return them.
 * Select/join views also keep the lineage of their rows: for each joined table whose rows map to
   units only through a lookup, its primary key (or, for a table without one, the whole row) in
@@ -143,6 +148,38 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * lazyview never replaces or drops a table it did not create. If a table of that name already
   exists, the view goes into error: `refusing to replace existing base table … that lazyview does
   not manage`. Ownership is recorded in `_lazyview_state.managed`.
+
+### Which view tables get a PRIMARY KEY
+
+Whether the table carries a real `PRIMARY KEY` is decided once, when `CREATE TABLE` runs: nothing
+adds it later, lazyview never sends `ALTER … ADD/DROP PRIMARY KEY`, and a `PRIMARY KEY` declared
+for a view that cannot carry one is refused
+([the declared `PRIMARY KEY`](#the-declared-primary-key)). Only two shapes of view get one, and
+only when every unit column (see below) is selected, `NOT NULL`, not `TEXT`, `BLOB` or `JSON`,
+and the whole key fits the index budget of the view's targets:
+
+| the view | its `PRIMARY KEY` (the unit) is |
+|---|---|
+| `GROUP BY` (or `DISTINCT`), without window functions | the `GROUP BY` columns — for `DISTINCT`, the selected columns |
+| a select view over **one** table that has a key | that table's key — its primary key or a `UNIQUE` `NOT NULL` key, possibly reduced by another unique key |
+
+Every other view — **any view with a join, also a one-to-one join**, a view with a window
+function, a view whose first table has no key — has no `PRIMARY KEY`. What identifies and indexes
+its rows is then the unique index `_lv_row` over the columns no two rows agree on: the unit
+columns, plus for a select/join view the hidden lineage columns `_lv_a<i>_pk<j>` (above) — so the
+first table's key columns of a join are **not** a key, they repeat when the join multiplies rows.
+When `_lv_row` cannot be built (for example the key is too long, wider than 16 columns, or holds
+a column indexable only by a prefix), the table gets the plain index `_lv_unit` over a leading
+part of the unit instead; a view whose rows have no identity at all (a window function, or a
+first table without a key) gets only `_lv_unit`.
+
+For a tool that looks for the key of a view's table: take the `PRIMARY KEY` where the table has
+one, else `_lv_row`, else `_lv_unit`, and ignore the other `_lv_*` columns; a key that is not
+selected lives in the hidden `_lv_u*` columns. The same rule decides a PostgreSQL target's table,
+with the same `NOT NULL` placement; there the engine indexes are separate statements and carry the
+view's name in front, because index names are schema-wide: `{view}_pkey`, `{view}_lv_row`,
+`{view}_lv_unit` (the MySQL family omits the unit index when `_lv_row` was built, the PostgreSQL
+one keeps both).
 
 ### JSON values
 
