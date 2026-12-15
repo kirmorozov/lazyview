@@ -14,8 +14,8 @@ use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
 use crate::engine::{
-    BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier, Slot,
-    Version,
+    BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier,
+    Slot, Version,
 };
 use crate::lookback::Lookback;
 use crate::meta::{self, SOURCE_TARGET};
@@ -508,7 +508,9 @@ impl Engine {
     /// [`Self::take_answers`].
     pub(super) fn on_report(&mut self, report: BuildReport) {
         let taken = match report {
-            BuildReport::Done(done) => Self::apply_build_report(&mut self.slots, &self.metrics, *done),
+            BuildReport::Done(done) => {
+                Self::apply_build_report(&mut self.slots, &self.metrics, *done)
+            }
             BuildReport::Answer {
                 def_id,
                 target,
