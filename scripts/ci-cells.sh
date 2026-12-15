@@ -1273,10 +1273,13 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
   CI_REF=$2 jobs_of $u | grep -v ', advisory)$' | sort -u
 }
 
-# Every run of a test binary in the CI files: "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one
-# line per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...`
-# command (continuation lines joined; names held in shell variables, like the cells' own shard list, are
-# not read: the cells are checked through --binaries and --skips instead).
+# Every run of a test binary in the CI files:
+# "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>\t<step label>", one line per binary of each
+# `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...` command (continuation
+# lines joined; names held in shell variables, like the cells' own shard list, are not read: the cells
+# are checked through --binaries and --skips instead). The filters are libtest's substring filters,
+# whether they sit before or after `--`; the step label is the step's `name:` (a script's own path for a
+# step body that lives in scripts/), so a rule that refuses a step can NAME it and not only its job.
 #
 # Two kinds of file hold a step's commands. The workflow files, and the scripts a step CALLS: a run:
 # block that contains an interpolation is parsed by GitHub as one expression with a length cap (quoted
@@ -1305,6 +1308,10 @@ invocations() {
       if (l ~ /ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/) { sub(/.*ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/, "", l); mode = "run" }
       else if (l ~ /cargo test / && l !~ /--no-run/) { sub(/.*cargo test /, "", l); mode = "cargo" }
       else return
+      # A step body may wrap its whole command in quotes (the copy-set run of the lint job does), so take
+      # both quote kinds off before tokenizing: a quote glued to the last token would otherwise be read as
+      # part of a filter name. An interpolation is not a name and stays out of the record below.
+      gsub(/["\047]/, "", l)
       n = split(l, w, /[[:space:]]+/); nb = 0; args = 0; exact = 0; filt = ""; skip = ""
       for (i = 1; i <= n; i++) {
         tok = w[i]
@@ -1316,17 +1323,29 @@ invocations() {
           if (tok == "--test") { bins[++nb] = w[++i]; continue }
           if (tok == "--lib") { bins[++nb] = "lib"; continue }
           if (tok == "--bins") { bins[++nb] = "lazyview"; continue }
-          continue }
+          # cargo takes its libtest filters BEFORE `--` as well (`cargo test --lib otel::`, the copy-set
+          # guard of the lint job), and a filter is the difference between running a binary and running
+          # one module of it: read here, or one filtered run would stand in the rules below for the whole
+          # binary. A flag that takes a value eats that value instead -- all of it when the value is a
+          # `${{ ... }}` expression, which is a token per word.
+          if (tok ~ /^--(features|package|bin|jobs|target|profile|color|format|logfile|manifest-path)$/) {
+            if (i < n) { i++; if (w[i] ~ /^\$\{\{/) while (i < n && w[i] !~ /\}\}/) i++ }
+            continue }
+          if (tok ~ /^-/) continue
+          if (tok ~ /[$]/) continue
+          filt = filt (filt == "" ? "" : " ") tok; continue }
         if (tok ~ /[$"]/) continue
         if (tok == "--skip") { skip = skip (skip == "" ? "" : " ") w[++i]; continue }
         if (tok == "--color" || tok == "--format" || tok == "--logfile") { i++; continue }
         if (tok == "--exact") { exact = 1; continue }
         if (tok ~ /^-/) continue
         filt = filt (filt == "" ? "" : " ") tok }
-      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\n", id, bins[k], exact, filt, skip }
-    FNR == 1 { j = 0; id = ""; cont = 0 }        # each file starts outside jobs:
+      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\t%s\n", id, bins[k], exact, filt, skip, stp }
+    FNR == 1 { j = 0; id = ""; cont = 0; stp = FILENAME }   # each file starts outside jobs; a script IS one step
     /^jobs:/ { j = 1; next }
-    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); stp = ""; next }
+    /^[[:space:]]*-?[[:space:]]*name:[[:space:]]/ { stp = $0
+      sub(/^[[:space:]]*-?[[:space:]]*name:[[:space:]]*/, "", stp); sub(/^"/, "", stp); sub(/"$/, "", stp); next }
     /^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+/ { id = $3; next }   # a step body that lives in a script
     { line = (cont ? line " " : "") $0
       if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
@@ -1769,6 +1788,39 @@ self_test() {
       *)         err "soak.yml's soak-proved guard's verdict could not be read ('$gv'): the step that decides whether the smoke ran is not a shape the map can check, and an unchecked guard is an absent one (#717)";;
     esac
   fi
+  # 6b. no run of ci.yml pays for the nightly's benchmark of the dedup core. 'scale_check::core_scale'
+  #     (src/scale_check.rs) is the sweep .github/workflows/nightly.yml's 'scale' job exists to MEASURE,
+  #     in release and on the schedule; its leg in this file is 'none', so rule 5 never asks a pull
+  #     request to run it, and the three debug steps that take the whole lib binary -- unit, features and
+  #     nodefault -- each carry '--skip scale_check::core_scale'. It came back once: the library-shape job
+  #     was written without that skip, and one debug run of the sweep is 823 s of an 841 s lib run locally
+  #     and 15-22 min of that job's 25-minute cap in CI -- two runs died at the cap and turned two green
+  #     PRs red (runs 49325750656 of #773 and 49474327750 of #778, measured 2026-12-14/15). Rule 6 keeps
+  #     the 30-minute SOAK off a pull request the same way; this keeps the benchmark off. A step that runs
+  #     the lib binary without --exact runs everything its filters select, so it has to skip the
+  #     benchmark; a step that pins its tests with --exact states on its own line what it runs (that is
+  #     the shape of nightly.yml's 'scale' run, on the benchmark itself), and a filter that cannot match
+  #     the name never reaches it. What is refused here is exactly the shape that cost those two PRs: an
+  #     unfiltered lib run whose skip list forgot the benchmark. invocations() reads the step bodies that
+  #     live under scripts/ as well, so moving a step out of ci.yml does not move it out of this rule.
+  # The judgement is awk over the same record rules 3 and 5 read: a filter or a skip is a SUBSTRING of
+  # the test name to libtest, so "does this step reach the benchmark" and "does its skip stop it" are both
+  # substring questions, and a step with no filters and no skip is the one that costs a pull request 15
+  # minutes. awk emits the (job, step) of each offender, joined by a tab that cannot collapse in `read`.
+  local lbad lb lstp
+  lbad=$(invocations | awk -F'\t' -v T=scale_check::core_scale '
+      $2 != "lib" || $3 == 1 { next }                                        # --exact: it names what it runs
+      { sel = 0
+        if ($4 == "") sel = 1                                                 # no filter: the whole binary
+        else { n = split($4, F, " "); for (i = 1; i <= n; i++) if (index(T, F[i])) sel = 1 }
+        if (!sel) next
+        hit = 0; m = split($5, S, " "); for (i = 1; i <= m; i++) if (index(T, S[i])) hit = 1
+        if (hit) next
+        printf "%s\t%s\n", $1, ($6 == "" ? $1 : $6) }')
+  while IFS=$'\t' read -r lb lstp; do
+    [ -n "$lb" ] || continue
+    err "the '$lb' job's step '$lstp' runs the lib test binary without --exact and with nothing filtering scale_check::core_scale out, so every pull request pays for the nightly's benchmark of the dedup core: src/scale_check.rs is measured in release by .github/workflows/nightly.yml's 'scale' job, its leg in this file is 'none', and one debug run of it is 15-22 min of a 25-minute job -- it timed the nodefault job out twice on 2026-12-14/15 (runs 49325750656 of #773, 49474327750 of #778). Add '--skip scale_check::core_scale' to the step, as unit, features and nodefault do, or pin what it runs with --exact"
+  done <<<"$lbad"
   # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
   #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
   #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the
