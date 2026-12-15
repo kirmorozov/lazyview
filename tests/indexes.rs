@@ -7308,6 +7308,35 @@ async fn pg_gate_parked(client: &Client) -> Result<bool> {
     Ok(n >= 1)
 }
 
+/// A refusal has to name the wait it refused without burying the case under its own evidence.
+/// `waits` is one entry per sample of the target's process list — a poll every 50 ms, so hundreds in
+/// a bounded window, and a 90 s window of them is tens of kilobytes of log that says the same thing
+/// fifty times. The shape that matters at a failure is the head (how the wait began), the tail (how
+/// it stood when the budget ran out) and the count between them, so that is what a message gets.
+fn sample_view(samples: &[String]) -> String {
+    const HEAD: usize = 3;
+    const TAIL: usize = 5;
+    if samples.len() <= HEAD + TAIL {
+        return format!("{samples:?}");
+    }
+    let mut shown = String::from("[");
+    for (i, w) in samples.iter().enumerate() {
+        if i < HEAD || i >= samples.len() - TAIL {
+            if shown.len() > 1 {
+                shown.push_str(", ");
+            }
+            shown.push_str(w);
+        } else if i == HEAD {
+            shown.push_str(&format!(
+                ", … {} sample(s) elided … ",
+                samples.len() - HEAD - TAIL
+            ));
+        }
+    }
+    shown.push(']');
+    shown
+}
+
 /// Waits for a scalar the case reads off **its own** target table to satisfy `have`: 50 ms polls, a
 /// bound, and a timeout that names the question. The probe is the case's own hands on the table —
 /// the shape of `idx_mdl_wait_does_not_stall_writes`' `SELECT COUNT(*) … WHERE owner_id = 3 AND
@@ -7615,8 +7644,9 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
                      same connection while the gate stayed up (`is_refusal` keeps 55P03 out of the \
                      verdicts, src/target/decls.rs:1656, and `is_mdl_wait` re-arms `MDL_PARK`, \
                      src/engine/reconcile.rs:745). It had been sent {} time(s) (CREATE or DROP, \
-                     `pg_index_ddl_any`). Samples: {waits:?}",
+                     `pg_index_ddl_any`). Samples: {}",
                     sends.len(),
+                    sample_view(&waits),
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -7651,7 +7681,8 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             "{CASE} (d): ONE {BUILD} waited {longest:.2} s for a lock while an idle transaction \
              held it, against the {LOCK_WAIT_S} s the case set in `LAZYVIEW_TEST_LOCK_WAIT_S`: \
              the DDL session is not carrying the bound its connection is supposed to have \
-             (src/target/postgres.rs:485); samples: {waits:?}",
+             (src/target/postgres.rs:485); samples: {}",
+            sample_view(&waits),
         );
         println!(
             "MEASURED {CASE} (d) [{}]: the parked statement left on the session's own bound, the \
@@ -7708,7 +7739,8 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             "{CASE} (e): the gated table still carries an INVALID `i_parked` after the release — \
              the pass cancelled the build on its bound, owed the orphan's drop and re-create, and \
              never finished it. The view's index set is {got_a:?} and the whole DDL stream the case \
-             saw was {waits:?}"
+             saw was {}",
+            sample_view(&waits),
         );
         eng.check_alive()
             .with_context(|| format!("{CASE} (e): the engine died on the metadata-lock wait"))?;
