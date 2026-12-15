@@ -6903,7 +6903,10 @@ fn idx_pg_concurrently_invalid_swept() {
 // ---------------------------------------------------------------------------------------------
 // TEMPORARY COPY of the shared PostgreSQL witnesses lv-super assigned to `lv-worker-pgt-ra`
 // (pg-parity row 2, row R-A) in `tests/common/pg.rs` (its msg_feff20089c22, 2026-12-14): this
-// branch needs them today, so the five are carried here byte-identical to that branch's shared
+// branch needs them today, so they are carried here byte-identical to that branch's shared
+// module — the eight names of the block (`PgDdlRow`, `pg_ddl_in_flight`, `pg_index_ident`,
+// `pg_park_gate`, `pg_build_is_waiting`, `pg_wait_build_parked`, `pg_release_gate`,
+// `pg_count`), re-synced to its head 3c6a18c8 by lv-super's msg_cce6b30f72a2:
 // module (lv-super's msg_9097e0732f5d) — delete this block and take them from `tests/common/pg.rs`
 // when row R-A lands in main; the texts are identical, so that merge deletes this with it.
 //
@@ -6913,6 +6916,12 @@ fn idx_pg_concurrently_invalid_swept() {
 // target's own table. What THIS file adds on top of them — the settings and the table write that
 // make the gate actually park a build — is `pg_park_gate_held` below, and belongs to the test.
 // ---------------------------------------------------------------------------------------------
+
+/// One row of the server's process list describing an index build the engine has in flight:
+/// `pid`, `query_start`, the seconds that ONE statement has been running, `wait_event_type` and
+/// `wait_event` (both `-` when the backend is not waiting at all). Named because three helpers
+/// speak it, and because a five-tuple written out twice is how a field order stops being obvious.
+pub type PgDdlRow = (i32, String, f64, String, String);
 
 /// The engine's own index DDL for `table`, as the target's process list shows it: one row per
 /// session running a `CREATE INDEX CONCURRENTLY` against this table right now, with how long that
@@ -6932,7 +6941,7 @@ pub async fn pg_ddl_in_flight(
     client: &Client,
     schema: &str,
     table: &str,
-) -> Result<Vec<(i32, String, f64, String, String)>> {
+) -> Result<Vec<PgDdlRow>> {
     let rows = client
         .query(
             "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
@@ -6983,43 +6992,128 @@ pub async fn pg_index_ident(
     Ok(row.map(|r| (r.get(0), r.get(1))))
 }
 
-/// The parked idle transaction a case gates a concurrent index build on. It writes its OWN scratch
-/// table rather than a row of the view table on purpose: an idle `UPDATE` of a view row would put the
-/// engine's own flush behind a row lock, which is a stall no such case means to measure (and
-/// an `ACCESS EXCLUSIVE` gate would block the writes a lock case has to keep flowing). What the
-/// concurrent build waits for is the parked session's snapshot and its assigned XID
-/// (`CREATE INDEX CONCURRENTLY`'s "waiting for writers" phase), and an idle-in-transaction writer
-/// holds both — measured on pg17: the build parks there indefinitely, bounded only by the session's
-/// `lock_timeout`.
+/// The parked idle transaction a case gates a concurrent index build on: an open transaction that
+/// **writes the table the build is building**, in a form that locks NO row. The caller must confirm
+/// the park with [`pg_wait_build_parked`] before believing it.
+///
+/// What parks a `CREATE INDEX CONCURRENTLY` is a lock on *that table* held by another open
+/// transaction, and specifically one its "wait for older snapshots" phase waits out; measured on
+/// pg17 (`tmp/out/lv-worker-pgt-ra/exp-gate.sh`, 2026-12-14, every build bounded by its own session
+/// `lock_timeout` so a parked one shows up as a `55P03` cancellation with the INVALID index left):
+///
+/// * an idle-in-transaction session that wrote only some OTHER (scratch) table — the shape this
+///   helper had until the measurement — does **not** park it: the build walked past it in 0.47 s
+///   with no wait event ever sampled (pgt-rb measured the same shape at 0.04 s `IO/WalSync`, and an
+///   earlier run of this file's own case killed a build that had waited 0.0 s on `IO/WalSync`, i.e.
+///   the table scan, not a wait). It holds nothing on the built table, so the build waits for nothing.
+/// * `SELECT ... FOR NO KEY UPDATE` and `LOCK TABLE ... IN ROW SHARE` do **not** park it either
+///   (0.44 s and 0.50 s, no `Lock` sample): `ROW SHARE` is not a lock that phase waits out.
+/// * A WRITE on the built table parks it: `UPDATE ... SET col = col` on one existing row, an `INSERT`
+///   of a new row, and the shape used here all reached `Lock/virtualxid` and stayed there until the
+///   statement's `lock_timeout` cancelled it, leaving the INVALID index behind.
+///
+/// The write deliberately matches ZERO rows (`WHERE 1 = 0`, one `ROW EXCLUSIVE` relation lock and
+/// `0` tuple locks on the server's own lock list), which is what keeps this gate honest for the
+/// cases that use it: they all have to keep the engine's own flush flowing while the build is parked,
+/// and a gate holding a row lock could stall a write on that row. Measured with this shape: a new
+/// row landed in 0.15 s and an `UPDATE` of an existing row in 0.21 s while the build sat in
+/// `Lock/virtualxid`. A parked `DROP INDEX CONCURRENTLY` (what a restarted engine's pass sends
+/// first) waits too — `Lock/relation` — so a service that comes up behind it is coming up behind a
+/// real DDL wait, not behind a wait that was never there.
 ///
 /// No `pg_sleep` and no timer: the session simply stays `idle in transaction` until the caller rolls
-/// it back.
-pub async fn pg_park_gate(client: &Client) -> Result<()> {
-    client
-        .batch_execute("CREATE TABLE IF NOT EXISTS gate_lock (id int PRIMARY KEY, v int)")
+/// it back. The column is whatever the table's first user column is — the assignment writes it back
+/// to itself, so the statement could not change a value even if its `WHERE` matched.
+pub async fn pg_park_gate(client: &Client, schema: &str, table: &str) -> Result<()> {
+    let col: String = client
+        .query_opt(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = ($1 || '.' || $2)::regclass AND attnum > 0 AND NOT attisdropped \
+             ORDER BY attnum LIMIT 1",
+            &[&schema.to_string(), &table.to_string()],
+        )
         .await
-        .context("pg gate: the scratch table")?;
+        .with_context(|| format!("pg gate: a column of {schema}.{table} to write"))?
+        .with_context(|| format!("pg gate: {schema}.{table} has no column to write"))?
+        .get(0);
     client
         .batch_execute("BEGIN")
         .await
         .context("pg gate: BEGIN")?;
     client
-        .batch_execute("INSERT INTO gate_lock VALUES (1, 1)")
+        .batch_execute(&format!(
+            "UPDATE \"{schema}\".\"{table}\" SET \"{col}\" = \"{col}\" WHERE 1 = 0"
+        ))
         .await
-        .context("pg gate: the parked write")?;
+        .with_context(|| format!("pg gate: the parked write on {schema}.{table}"))?;
     Ok(())
 }
 
-/// Releases the gate (the parked row is the test's own, so nothing else has to wait for it).
+/// Whether a process-list row of a build (`pg_ddl_in_flight`'s shape) says the build is **waiting**
+/// rather than working: `CREATE INDEX CONCURRENTLY`'s wait-for-older-snapshots phase parks on the
+/// server's `Lock` wait event, on the virtual/real transaction id of a session it must not miss.
+/// Anything else — `IO/WalSync` in particular — is the build doing its own work (the table scan),
+/// which is not a park and not what a gated case means to interrupt.
+pub fn pg_build_is_waiting(wait_event_type: &str, wait_event: &str) -> bool {
+    wait_event_type == "Lock"
+        || wait_event.contains("virtualxid")
+        || wait_event.contains("transactionid")
+}
+
+/// Waits until the engine's build on `schema`.`table` is provably PARKED behind [`pg_park_gate`],
+/// and returns that process-list row (`pid`, `query_start`, seconds running, wait type, wait event)
+/// so the caller can name the backend it is about to orphan and how long the wait had already been.
+///
+/// This is the half of a gated case that makes the gate mean something: a build that merely APPEARS
+/// on the process list proves only that a statement arrived, and on a small table it is on that list
+/// for milliseconds, so a case that kills (or measures) at that moment interrupts the table scan
+/// while believing it interrupted a lock wait. Nothing believes "parked" without a `Lock` sample.
+pub async fn pg_wait_build_parked(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    timeout: std::time::Duration,
+) -> Result<PgDdlRow> {
+    // A Mutex, not a RefCell: the poll's future has to stay `Send` (the harness runs cases on a
+    // multi-threaded runtime), and this is the harness's own idiom for state a test thread updates
+    // (`Ctx::note`). The guard never crosses an `await` — it is taken, written and dropped in one
+    // statement after the query has returned.
+    let seen: std::sync::Mutex<Vec<PgDdlRow>> = std::sync::Mutex::new(Vec::new());
+    let parked = wait_until(
+        "the engine's CREATE INDEX CONCURRENTLY to be WAITING behind the gate",
+        timeout,
+        || async {
+            let rows = pg_ddl_in_flight(client, schema, table).await?;
+            let parked = rows
+                .iter()
+                .any(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev));
+            *seen.lock().unwrap() = rows;
+            Ok(parked)
+        },
+    )
+    .await;
+    let rows = seen
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match parked {
+        Ok(()) => rows
+            .into_iter()
+            .find(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev))
+            .context("the parked build left the process list between polls"),
+        Err(e) => bail!(
+            "the build of {schema}.{table} was never parked (the gate held nothing, or the pass \
+             never ran): last process-list rows {rows:?} (want wait_event_type Lock, e.g. \
+             Lock/virtualxid): {e}"
+        ),
+    }
+}
+
+/// Releases the gate (it locked no row, so nothing has been waiting on it but index DDL).
 pub async fn pg_release_gate(client: &Client) -> Result<()> {
     client
         .batch_execute("ROLLBACK")
         .await
         .context("pg gate: ROLLBACK")?;
-    client
-        .batch_execute("DROP TABLE IF EXISTS gate_lock")
-        .await
-        .context("pg gate: cleanup")?;
     Ok(())
 }
 
@@ -7034,32 +7128,28 @@ pub async fn pg_count(client: &Client, sql: &str) -> Result<i64> {
     Ok(v)
 }
 
-// ── What THIS file adds to the blessed gate: `pg_park_gate` alone is not yet a park ────────────
-// Measured by the first run of `idx_pg_index_ddl_lock_wait_does_not_stall_writes` (pg17): the
-// engine's `CREATE INDEX CONCURRENTLY` walked straight past the scratch-table writer — 0.04 s of
-// `IO:WalSync`, no lock wait at all. An idle-in-transaction session that has written only ANOTHER
-// table holds no lock the build's first phase ("wait for all transactions that have locks on the
-// table") waits behind, and registers no snapshot its validation waits on. lv-super's ruling
-// (msg_9097e0732f5d): the five shared witnesses stay byte-identical to `tests/common/pg.rs`, and
-// everything that makes the gate fit THIS case lives here — the three session settings that keep a
-// server default from ending the gate mid-case, the `application_name` `pg_gate_parked` reads back,
-// and the write ON THE GATED TABLE that is the actual blocker. `UPDATE … SET amount = amount` takes
-// the existing rows' row locks and the table's `ROW EXCLUSIVE` without changing a value, which is
-// the device lv-super measured on pg17 with `BEGIN; UPDATE t …; SELECT pg_sleep(45)`
-// (`tmp/out/lv-worker-pgt-ra/exp-lock3.sh`); a no-value-change UPDATE locks the rows that exist and
-// locks no FUTURE row, so the engine keeps INSERTing new rows into the view's table behind the
-// gate — which is what keeps the case's "writes keep flowing" half a question, not a tautology.
+// ── What THIS file adds to the blessed gate: the session settings and the case's own witness ──
+// The gate itself is the blessed `pg_park_gate` (lv-super msg_cce6b30f72a2, pgt-ra 3c6a18c8): an
+// open transaction that has WRITTEN the built table and never finishes, `WHERE 1 = 0` so it holds a
+// `ROW EXCLUSIVE` relation lock and ZERO tuple locks — the shape measured to park a
+// `CREATE INDEX CONCURRENTLY` on `Lock/virtualxid` while a new row still lands in 0.15 s and an
+// `UPDATE` of an existing row in 0.21 s. What is this file's own: the three session settings that
+// keep a server default from ending the gate mid-case, the `application_name` `pg_gate_parked`
+// reads back, and `pg_index_ddl_any`, the witness that also sees the `DROP INDEX CONCURRENTLY` the
+// pass sends for the INVALID orphan a cancelled build leaves (`pg_ddl_in_flight` matches CREATE
+// only, and after the first build is cancelled that DROP is the statement the pass is really on).
 // ---------------------------------------------------------------------------------------------
 
 /// The `application_name` the gate of this case sets on its own session, so the case can ask
 /// whether its gate is still parked without naming a pid (which the gate never reports).
 const PG_GATE_APP: &str = "lazyview-pg-park-gate";
 
-/// The gate of `idx_pg_index_ddl_lock_wait_does_not_stall_writes`: the blessed
-/// [`pg_park_gate`], then the settings that make the gate survive the case, then the lock that
-/// makes it a park. See the block comment above [`PG_GATE_APP`].
-async fn pg_park_gate_held(client: &Client, gated_table: &str) -> Result<()> {
-    pg_park_gate(client).await?;
+/// The gate of `idx_pg_index_ddl_lock_wait_does_not_stall_writes`: the settings that make a gate
+/// session survive the case (no server default may end the open transaction out from under it), then
+/// the blessed [`pg_park_gate`] write on `{schema}`.`{table}` that is the actual blocker. The gate
+/// locks no row, so the writes this case takes on the source during the park are the case's probe
+/// and not something the gate could have queued: `pg_park_gate`'s own doc carries that measurement.
+async fn pg_park_gate_held(client: &Client, schema: &str, table: &str) -> Result<()> {
     client
         .batch_execute(&format!("SET application_name = '{PG_GATE_APP}'"))
         .await
@@ -7074,11 +7164,7 @@ async fn pg_park_gate_held(client: &Client, gated_table: &str) -> Result<()> {
             .await
             .with_context(|| format!("pg gate: its own session setting ({set})"))?;
     }
-    client
-        .batch_execute(&format!("UPDATE {gated_table} SET amount = amount"))
-        .await
-        .with_context(|| format!("pg gate: the write on {gated_table} that parks the build"))?;
-    Ok(())
+    pg_park_gate(client, schema, table).await
 }
 
 /// Whether the gate a case planted is still doing its job: the session that ran
@@ -7099,6 +7185,52 @@ async fn pg_gate_parked(client: &Client) -> Result<bool> {
         .context("is the parked gate still parked? (pg_stat_activity)")?
         .get(0);
     Ok(n >= 1)
+}
+
+/// The engine's index DDL for `table`, whichever statement of the pair it is: the blessed
+/// [`pg_ddl_in_flight`] matches `CREATE` only (its own doc says why), and this case's shape reaches
+/// the statement it does not match. A `CREATE INDEX CONCURRENTLY` cancelled by the session's
+/// `lock_timeout` leaves an `INVALID` index behind (measured: `valid=false ready=false`,
+/// `tmp/lvs-pgt-rb-waitexp.sh`), the reconcile owes its drop and re-create, and the
+/// `DROP INDEX CONCURRENTLY` of that orphan parks behind the SAME gate (it waits for the lockers of
+/// the table too) — so from the CREATE-only witness a healthy pass looks like a pass that stopped
+/// sending anything. This reads both statements, matched by the table or by one of `names`, which is
+/// the same thing the pass's own `target::postgres::converge_declarations` sends.
+async fn pg_index_ddl_any(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    names: &[&str],
+) -> Result<Vec<PgDdlRow>> {
+    let mut likes = vec![format!("%\"{schema}\".\"{table}\"%")];
+    likes.extend(names.iter().map(|n| format!("%\"{n}\"%")));
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+    let mut ors = Vec::new();
+    for (i, l) in likes.iter().enumerate() {
+        ors.push(format!("query LIKE ${}", i + 1));
+        params.push(l);
+    }
+    let rows = client
+        .query(
+            &format!(
+                "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
+                        EXTRACT(EPOCH FROM (now() - query_start))::float8, \
+                        coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
+                 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' \
+                   AND query ~* '^[[:space:]]*(CREATE|DROP)[[:space:]]+INDEX[[:space:]]+CONCURRENTLY' \
+                   AND ({}) \
+                 ORDER BY pid",
+                ors.join(" OR ")
+            ),
+            &params,
+        )
+        .await
+        .with_context(|| format!("any in-flight index DDL of {schema}.{table} (pg_stat_activity)"))?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect())
 }
 
 /// Waits for a scalar the case reads off **its own** target table to satisfy `have`: 50 ms polls, a
@@ -7166,28 +7298,30 @@ where
 ///   forgotten, and `is_mdl_wait` (src/target/decls.rs:1634) routes it to `MDL_PARK`, the prompt
 ///   retry (src/engine/reconcile.rs:745,837).
 ///
-/// The gate is [`pg_park_gate_held`]: an open transaction that has WRITTEN on the gated table and
-/// never finishes — the device lv-super's pg17 measurement used (`tmp/out/lv-worker-pgt-ra/
-/// exp-lock3.sh`: `BEGIN; UPDATE t …; SELECT pg_sleep(45)`). A concurrent build's first phase
-/// waits for exactly such a session (PostgreSQL's own "wait for all transactions that have locks
-/// on the table" step), so (c) SEES the build waiting at the lock manager — `pg_ddl_in_flight`,
-/// the family's process list — instead of inferring a park from a timer; a build that was never
-/// held would make every bound below vacuous, and one that only waits on a scratch-table writer
-/// would too (measured by this case's first run, see [`pg_park_gate_held`]).
+/// The gate is the blessed [`pg_park_gate`] (its own doc carries the measurement that chose its
+/// shape): an open transaction that has written the gated table with `WHERE 1 = 0` and never
+/// finishes — a `ROW EXCLUSIVE` relation lock and zero tuple locks, enough for the build's
+/// wait-for-lockers phase to park on (`Lock/virtualxid`) and none for it to queue a writer behind.
+/// So (c) SEES the build waiting at the lock manager — [`pg_wait_build_parked`], the family's process
+/// list, which refuses to call a build parked without a `Lock` sample — instead of inferring a park
+/// from a timer; a build that was never held would make every bound below vacuous, and one that only
+/// waits on a scratch-table writer would too (this case's first run measured the engine walking past
+/// that shape in 0.04 s with no wait event at all).
 ///
 /// What it does **not** claim: that a parked `CREATE INDEX CONCURRENTLY` queues the target's later
-/// DML behind it the way MySQL's pending exclusive metadata lock does. It does not — measured twice
-/// on pg17 of this host (3 M and 8 M row tables, same `exp-lock3.sh`): an `INSERT` landed in
-/// ~0.1 s beside a build parked in its lock wait, and a `SELECT` never waited. The gate locks the
-/// rows that existed when it opened and no future one, so the three rows written during the park
-/// are exactly the MySQL case's `301/302/303` probe: they must land on BOTH view tables while the
-/// first view's build is provably still waiting. That is why this case is its own and not a leg of
-/// the MySQL one, and why its assertions are about the statement's own wait
-/// (`pg_ddl_in_flight`'s seconds and the number of DISTINCT sends of it) rather than about a queue
-/// PostgreSQL does not form here. Note also #763, which bounds the target's **write** sessions:
-/// the DDL session's bound is still the family default this case pins by name, and whether the
-/// index pass should carry a short bound of its own (MySQL's `MDL_WAIT_S`) instead is an open
-/// engine question, recorded in the PR body — no assertion here presupposes its answer.
+/// DML behind it the way MySQL's pending exclusive metadata lock does. It does not — measured on
+/// pg17 of this host (`tmp/lvs-pgt-rb-waitexp.sh`, 300k rows, and the 3 M/8 M run of
+/// `tmp/out/lv-worker-pgt-ra/exp-lock3.sh`): beside a build parked in `Lock:virtualxid` a fresh
+/// `INSERT` landed in 0.14 s, an `UPDATE` of an existing row in 0.14 s and a `SELECT` in 0.16 s. The
+/// three rows written during the park are exactly the MySQL case's `301/302/303` probe: they must
+/// land on BOTH view tables while the first view's build is provably still waiting. That is why this
+/// case is its own and not a leg of the MySQL one, and why its assertions are about the statement's
+/// own wait (the process list's seconds, and the fact that the parked statement LEAVES while the
+/// gate stays up) rather than about a queue PostgreSQL does not form here. Note also #763, which
+/// bounds the target's **write** sessions: the DDL session's bound is still the family default this
+/// case pins by name, and whether the index pass should carry a short bound of its own (MySQL's
+/// `MDL_WAIT_S`) instead is an open engine question, recorded in the PR body — no assertion here
+/// presupposes its answer.
 #[test]
 fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
     const FN: &str = "idx_pg_index_ddl_lock_wait_does_not_stall_writes";
@@ -7249,7 +7383,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // already exist, and the target takes new INSERTs beside it — which is what makes
         // "writes keep flowing" the case's question and not a tautology.
         let gate = pg::connect(&pgdb.dsn).await?;
-        pg_park_gate_held(&gate, &rel_a)
+        pg_park_gate_held(&gate, &pgdb.schema, VA)
             .await
             .with_context(|| format!("{CASE} (b): parking the gate's transaction on {rel_a}"))?;
         ensure!(
@@ -7259,42 +7393,33 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         );
 
         // (c) the declaration arrives behind the gate, and the pass parks on it — observed AT the
-        // lock manager (the engine's own statement sitting on a `Lock` wait event), not inferred
-        // from a timer.
+        // lock manager, not inferred from a timer. The blessed waiter is the unskippable form of
+        // that: it returns the process-list row only when a sample said `Lock` (a build that merely
+        // appeared on the list was in its table scan — this case's first run measured one at 0.04 s
+        // `IO:WalSync` with no wait at all), and it fails with the rows it saw when the gate held
+        // nothing. Everything the bounds below rest on is behind that.
         append_statement(&mut sc, VA, "CREATE INDEX i_parked ON parked (amount)").await?;
-        let parked = {
-            let deadline = std::time::Instant::now() + Duration::from_secs(40);
-            loop {
-                let rows = pg_ddl_in_flight(&cl, &pgdb.schema, VA).await?;
-                if rows.iter().any(|(_, _, _, wet, _)| wet == "Lock")
-                    || std::time::Instant::now() > deadline
-                {
-                    break rows;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
-        ensure!(
-            parked.iter().any(|(_, _, _, wet, _)| wet == "Lock"),
-            "{CASE} (c): the engine's {BUILD} for `i_parked` was never seen WAITING on a lock \
-             behind the gate (last samples {parked:?}, gate parked: {:?}, the gated table \
-             carries {:?}): the hazard this case is about never became real, so its bounds would \
-             prove nothing",
-            pg_gate_parked(&cl).await?,
-            pg_idx(&cl, &pgdb.schema, VA).await?,
+        let parked = pg_wait_build_parked(&cl, &pgdb.schema, VA, Duration::from_secs(40))
+            .await
+            .with_context(|| {
+                format!(
+                    "{CASE} (c): the engine's {BUILD} for `i_parked` was never seen WAITING on a \
+                     lock behind the gate (gate parked: {:?}, the gated table carries {:?}): the \
+                     hazard this case is about never became real, so its bounds would prove nothing",
+                    pg_gate_parked(&cl).await?,
+                    pg_idx(&cl, &pgdb.schema, VA).await?,
+                )
+            })?;
+        let (p_pid, p_start, p_secs, p_type, p_event) = (&parked.0, &parked.1, parked.2, &parked.3, &parked.4);
+        println!(
+            "MEASURED {CASE} (c) [{}]: the engine's {BUILD} for `i_parked` is parked on backend \
+             {p_pid} (query_start {p_start}) at {p_secs:.2} s in, waiting on {p_type}:{p_event}, \
+             with the gate provably an open transaction that wrote {rel_a}",
+            server.flavor,
         );
-        let mut sends: Vec<(i32, String)> = parked
-            .iter()
-            .map(|(pid, started, ..)| (*pid, started.clone()))
-            .collect();
-        let mut longest = parked
-            .iter()
-            .map(|(_, _, secs, ..)| *secs)
-            .fold(0f64, f64::max);
-        let mut waits: Vec<String> = parked
-            .iter()
-            .map(|(_, _, secs, wet, we)| format!("{secs:.2}s {wet}:{we}"))
-            .collect();
+        let mut sends: Vec<(i32, String)> = vec![(p_pid.clone(), p_start.clone())];
+        let mut longest = p_secs;
+        let mut waits: Vec<String> = vec![format!("{p_secs:.2}s {p_type}:{p_event}")];
 
         // (d) the other half of the target, while that statement is still held: the second view
         // declares its own index, and the target keeps taking writes. Both are things the shared
@@ -7308,7 +7433,11 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         )
         .await?;
         // The writes reach the GATED table — the view whose build the gate holds up. A pass that
-        // stalled the flush loop behind its own DDL fails right here.
+        // stalled the flush loop behind its own DDL fails right here. (PostgreSQL forms no queue of
+        // later DML behind a pending build — measured, in the doc of `pg_park_gate` and of this
+        // case: 0.14 s for a fresh INSERT, 0.14 s for an UPDATE of an existing row and 0.16 s for a
+        // SELECT beside a build parked in `Lock:virtualxid`, `tmp/lvs-pgt-rb-waitexp.sh`. MySQL's
+        // pending exclusive metadata lock is what queues them; nothing here does.)
         let flowed = pg_wait_scalar(
             &cl,
             CASE,
@@ -7323,24 +7452,34 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             "{CASE} (d): {rel_a} carries {flowed} of the three rows written while the index pass \
              was parked — writes must keep reaching the view its pass cannot finish"
         );
-        // Then the wait for the OTHER view's index, sampled all the while: `i_flowing` can only
-        // converge once the parked statement left the target's connection on its own
-        // `lock_timeout` ({LOCK_WAIT_S} s), and every send that left on that bound and came back
-        // is one more DISTINCT (pid, query_start) — the give-up and the retry, counted, not
-        // promised.
-        let got_b = {
+        // Then the wait for two things that are each other's proof, sampled all the while: the
+        // parked statement has to LEAVE while the gate is still up — nothing but the session's own
+        // `lock_timeout` ({LOCK_WAIT_S} s, `LAZYVIEW_TEST_LOCK_WAIT_S`) can free it, because the
+        // gate is not going anywhere — and the OTHER view's `i_flowing` has to converge in the same
+        // window, which the target's one `ddl_conn` only allows once the parked statement is off it.
+        // A statement with no bound at all sits out the window and takes the whole target's index
+        // service with it: that is the failure this waits for, and the teeth control
+        // (`tmp/lvs-pgt-rb-teeth.sh`, the same tree with `session_setup`'s `SET lock_timeout`
+        // removed) is measured red exactly there.
+        let (got_b, left_at_polls) = {
             let deadline = std::time::Instant::now() + Duration::from_secs(WINDOW_S);
+            let mut left = false;
+            let mut polls = 0usize;
             loop {
+                polls += 1;
                 eng.check_alive().with_context(|| {
                     format!("{CASE} (d): the engine died on the parked index DDL")
                 })?;
                 ensure!(
                     pg_gate_parked(&cl).await?,
-                    "{CASE} (d): the gate stopped being an open transaction mid-window — the park \
-                     ended because the gate let go, not because the pass gave its wait up on the \
-                     {LOCK_WAIT_S} s `lock_timeout`, which is the guard this case exists to pin",
+                    "{CASE} (d): the gate stopped being an open transaction mid-window, after {} \
+                     polls — the parked statement left because the gate let go, not because the pass \
+                     gave its wait up on the {LOCK_WAIT_S} s `lock_timeout`, which is the guard this \
+                     case exists to pin",
+                    polls,
                 );
-                for s in pg_ddl_in_flight(&cl, &pgdb.schema, VA).await? {
+                let in_flight = pg_index_ddl_any(&cl, &pgdb.schema, VA, &["i_parked"]).await?;
+                for s in &in_flight {
                     let key = (s.0, s.1.clone());
                     if !sends.contains(&key) {
                         sends.push(key);
@@ -7350,22 +7489,39 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
                     }
                     waits.push(format!("{}: {:.2}s {}:{}", s.0, s.2, s.3, s.4));
                 }
+                if in_flight
+                    .iter()
+                    .any(|(pid, started, ..)| *pid == *p_pid && started == p_start)
+                {
+                    left = false; // it is back on the server: a NEW wait, counted below
+                } else if !left {
+                    left = true;
+                    println!(
+                        "MEASURED {CASE} (d) [{}]: the parked {BUILD} of backend {p_pid} left the \
+                         target's process list at poll {polls} with the gate still parked; longest \
+                         single wait seen so far {longest:.2} s against the {LOCK_WAIT_S} s \
+                         `lock_timeout` of `session_setup`",
+                        server.flavor,
+                    );
+                }
                 let got = pg_idx(&cl, &pgdb.schema, VB).await?;
                 let flowing = got.iter().any(|(n, cols, uniq, kind)| {
                     n == "i_flowing" && kind == "BTREE" && !uniq && eq_strs(cols, &["amount"])
                 });
-                if flowing && sends.len() >= 2 {
-                    break got;
+                if left && flowing {
+                    break (got, polls);
                 }
                 ensure!(
                     std::time::Instant::now() <= deadline,
-                    "{CASE} (d): after {WINDOW_S} s, the other view's `i_flowing` had converged: \
-                     {flowing}, and the pass had sent `i_parked` {} distinct time(s) — the parked \
-                     statement was supposed to leave the target's one `ddl_conn` on \
-                     `session_setup`'s `lock_timeout` = {LOCK_WAIT_S} s \
-                     (src/target/postgres.rs:485) and come back as a NEW statement (`is_refusal` \
-                     keeps 55P03 out of the verdicts, src/target/decls.rs:1656, and `is_mdl_wait` \
-                     re-arms `MDL_PARK`, src/engine/reconcile.rs:745). Samples: {waits:?}",
+                    "{CASE} (d): after {WINDOW_S} s and {polls} polls, the other view's `i_flowing` \
+                     had converged: {flowing}, and the parked statement of backend {p_pid} had left \
+                     the process list: {left} — the parked {BUILD} was supposed to leave the target's \
+                     one `ddl_conn` on `session_setup`'s `lock_timeout` = {LOCK_WAIT_S} s \
+                     (src/target/postgres.rs:485), so the pass could serve the other view from the \
+                     same connection while the gate stayed up (`is_refusal` keeps 55P03 out of the \
+                     verdicts, src/target/decls.rs:1656, and `is_mdl_wait` re-arms `MDL_PARK`, \
+                     src/engine/reconcile.rs:745). It had been sent {} time(s) (CREATE or DROP, \
+                     `pg_index_ddl_any`). Samples: {waits:?}",
                     sends.len(),
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -7387,7 +7543,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             flowed_b == 3,
             "{CASE} (d): {rel_b} carries {flowed_b} of the three rows written while the index \
              pass was parked on the other view's table — both views of the target keep serving \
-             writes behind a parked build",
+             writes behind a parked build"
         );
         ensure!(
             pg_gate_parked(&cl).await?,
@@ -7397,13 +7553,6 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
             pg_idx(&cl, &pgdb.schema, VA).await?,
         );
         ensure!(
-            sends.len() >= 2,
-            "{CASE} (d): while the gate stayed parked the pass sent `i_parked` exactly once, so \
-             it sat on ONE wait rather than giving it up and coming back as a new statement — and \
-             a view whose declaration is never re-sent is a view that never converges its index; \
-             samples: {waits:?}",
-        );
-        ensure!(
             longest <= LOCK_WAIT_S as f64 + 4.0,
             "{CASE} (d): ONE {BUILD} waited {longest:.2} s for a lock while an idle transaction \
              held it, against the {LOCK_WAIT_S} s the case set in `LAZYVIEW_TEST_LOCK_WAIT_S`: \
@@ -7411,13 +7560,15 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
              (src/target/postgres.rs:485); samples: {waits:?}",
         );
         println!(
-            "MEASURED {CASE} (d) [{}]: {} distinct send(s) of `i_parked` while the gate stayed \
-             parked, longest single wait {longest:.2} s (session lock_timeout {LOCK_WAIT_S} s), \
-             {} samples, the other view's `i_flowing` converged meanwhile with both view tables \
-             taking the writes",
+            "MEASURED {CASE} (d) [{}]: the parked statement left on the session's own bound, the \
+             target's index DDL was sent {} distinct time(s) in the window (CREATE and DROP, \
+             `pg_index_ddl_any`), longest single wait {longest:.2} s (session lock_timeout \
+             {LOCK_WAIT_S} s), {} samples over {} polls, and the other view's `i_flowing` converged \
+             meanwhile with both view tables taking the writes",
             server.flavor,
             sends.len(),
             waits.len(),
+            left_at_polls,
         );
         eng.check_alive()
             .with_context(|| format!("{CASE} (d): the engine died on the parked index DDL"))?;
@@ -7430,9 +7581,16 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
 
         // (e) and when the lock is finally free, the parked declaration converges too — the wait
         // was retried, not forgotten (`is_refusal` keeps 55P03 out of the verdicts,
-        // src/target/decls.rs:1656, so the declaration is still owed). A build held in its FIRST
-        // phase never committed a catalog entry, so no INVALID is owed here; the INVALID aftermath
-        // of a build whose session DIED is not this case's subject.
+        // src/target/decls.rs:1656, so the declaration is still owed). And it is owed WITH its
+        // aftermath: the statement `lock_timeout` cancelled left an `INVALID` index on the table
+        // (`valid=false ready=false`, measured in `tmp/lvs-pgt-rb-waitexp.sh`), which the reconcile
+        // owes the drop and re-create of — `Actual::matches` refuses to call an INVALID index a
+        // match (src/target/decls.rs:126), because `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would
+        // have kept it forever (src/target/postgres.rs:1016). So this is the half of the case that
+        // no amount of "the pass is alive" reasoning can fake: the parked view ends up with its
+        // index, VALID, with nothing INVALID left on the table. (`idx_pg_concurrently_invalid_swept`
+        // covers the aftermath of a build the SERVER refused; the aftermath of one whose engine
+        // process was killed is the row's other PR's case.)
         pg_release_gate(&gate)
             .await
             .with_context(|| format!("{CASE} (e): releasing the gate"))?;
@@ -7453,7 +7611,10 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         expect_idx(CASE, VA, &got_a, &[decl("i_parked", &["amount"])])?;
         ensure!(
             pg_invalid(&cl, &pgdb.schema, VA).await?.is_empty(),
-            "{CASE} (e): the retried build left an INVALID `i_parked` behind",
+            "{CASE} (e): the gated table still carries an INVALID `i_parked` after the release — \
+             the pass cancelled the build on its bound, owed the orphan's drop and re-create, and \
+             never finished it. The view's index set is {got_a:?} and the whole DDL stream the case \
+             saw was {waits:?}"
         );
         eng.check_alive()
             .with_context(|| format!("{CASE} (e): the engine died on the metadata-lock wait"))?;
@@ -7470,8 +7631,10 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         }
         let n_sends = sends.len();
         println!(
-            "MEASURED {CASE} (e) [{}]: after the release the retried declaration converged \
-             ({n_sends} send(s) of `i_parked` in all) and both view tables stand at 8 rows",
+            "MEASURED {CASE} (e) [{}]: after the release the owed declaration converged — \
+             `i_parked` VALID, no INVALID left, both view tables at the 8 rows the source has \
+             taken ({n_sends} index DDL statement(s) of `parked` seen in the window, longest single \
+             wait {longest:.2} s)",
             server.flavor,
         );
         drop(cl);
