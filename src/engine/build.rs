@@ -1916,10 +1916,9 @@ impl Engine {
     /// Acts on what the asked targets of slot `i` answered ([`Self::ask_target`]): a silent one has
     /// failed its attempt, and one that answered gets its build as soon as the slot is free. Called
     /// from the flush, behind its fence, because the build's read must see every change read so far.
-    /// Returns whether a build was started.
-    pub(super) async fn take_answers(&mut self, i: usize) -> bool {
+    pub(super) async fn take_answers(&mut self, i: usize) {
         if self.slots[i].asked.is_empty() {
-            return false;
+            return;
         }
         let s = &mut self.slots[i];
         let mut silent = Vec::new();
@@ -1931,7 +1930,7 @@ impl Engine {
             _ => true,
         });
         let Some((plan, name)) = s.live.as_ref().map(|l| (l.plan.clone(), l.name.clone())) else {
-            return false;
+            return;
         };
         for (t, e) in silent {
             warn!(view = %name, target = %t, "build failed on this target: {e:#}");
@@ -1941,10 +1940,10 @@ impl Engine {
             }
         }
         if self.replan.contains_key(&self.slots[i].def_id) {
-            return false;
+            return;
         }
         let Some((kind, targets)) = next_answered(&mut self.slots[i]) else {
-            return false;
+            return;
         };
         if matches!(kind, BuildKind::LagCatchUp) {
             // The fill's read starts here, so everything owed now IS in what it reads: clear the
@@ -1966,26 +1965,25 @@ impl Engine {
             }
         }
         self.start_next(i, plan, name, targets, kind).await;
-        true
     }
 
     /// `once` mode: waits for all builds and swaps them in.
     pub(super) async fn wait_builds(&mut self) -> Result<()> {
         let mut rx = self.build_rx.take().expect("wait_builds runs once");
         // A version reports on one channel for each of its off-loop phases: its build, the
-        // apply of what it buffered during the build (N-03), its swap; and before a build onto a
-        // live version, the target's answer to a connect (#789). So this is rounds of
+        // apply of what it buffered during the build (N-03), its swap. So this is rounds of
         // the same two steps — read the channel until every version in flight holds its
         // report, then let `finish_next` take each version one phase further — instead of one
         // pass per phase named in advance. The bound is the number of phases a version can
-        // be through (answer, build, apply, swap, serve), so a version whose task ends without a
+        // be through (build, apply, swap, serve), so a version whose task ends without a
         // report cannot spin here: it is left, and the check at the end of this function is
         // what answers for it.
-        for _ in 0..5 {
-            while self.slots.iter().any(|s| {
-                s.next.as_ref().is_some_and(|n| n.done.is_none())
-                    || s.asked.values().any(Option::is_none)
-            }) {
+        for _ in 0..4 {
+            while self
+                .slots
+                .iter()
+                .any(|s| s.next.as_ref().map(|n| n.done.is_none()).unwrap_or(false))
+            {
                 match rx.recv().await {
                     Some(report) => self.on_report(report),
                     None => break,
@@ -2001,7 +1999,6 @@ impl Engine {
                     self.finish_next(i).await;
                     advanced = true;
                 }
-                advanced |= self.take_answers(i).await;
             }
             if !advanced {
                 break;
