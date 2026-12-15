@@ -336,11 +336,14 @@ pub fn backoff_max(attempt: u32, base: Duration, cap: Duration, jitter: bool) ->
     }
 }
 
-/// The connections behind an [`Endpoint`], one variant per family: `conn()` and
+/// The connections behind an [`Endpoint`], one variant per family: `conn()`, `recycle` and
 /// `disconnect()` match on it (once per call, never per row).
 enum Pool {
     Mysql(mysql_async::Pool),
-    /// The thin dedicated-backend pool of PR T5.1 (`target::postgres::PgPool`, D10).
+    /// The write pool of issue #786 (`target::postgres::PgPool`): up to `max` backends, a healthy
+    /// one handed to the next write, one that timed out / was fenced / died never handed out
+    /// again. It replaces the "a fresh backend per write" of decision D10 (2026-11-13): what the
+    /// fence needs is a backend no other operation SHARES while the write runs, not a new one.
     Postgres(Arc<crate::target::postgres::PgPool>),
 }
 
@@ -349,8 +352,9 @@ enum Pool {
 /// same match, over there.
 enum WriteConn {
     Mysql(Conn),
-    /// The dedicated backend of the thin pool (T5.1): dropped when the op is done.
-    Postgres(crate::target::postgres::PgConn),
+    /// The backend of the write pool, held exclusively by this op (#786). `fenced` decides what
+    /// becomes of it: back to the pool after a clean write, closed after anything else.
+    Postgres(crate::target::postgres::Pooled),
 }
 
 /// What a new write op has to pass before it is issued (review A-06 condition 3, lv-super ruling
@@ -439,6 +443,11 @@ impl Endpoint {
     /// #416 bound the write pools carry, `None` on the read pool) and never
     /// reset between uses, closing when idle for [`INACTIVE_TTL`]. `metric_kind` is the pool's
     /// gauge label (`read` / `write`); `kind` is the target family its connections speak.
+    ///
+    /// Both families own the same rule, and each gets it from its own pool: `mysql_async`'s
+    /// `PoolConstraints::new(0, max)` with `reset_connection(false)` and the
+    /// [`INACTIVE_TTL`] sweep, and for PostgreSQL the write pool's own `max` slots and
+    /// `idle_ttl` (#786 — it owns its backends, so it also maintains the two gauges that say so).
     pub fn new(
         metric_kind: &str,
         name: &str,
@@ -448,7 +457,7 @@ impl Endpoint {
         sql_mode: &str,
         lock_wait_s: u64,
         row_lock_wait: Option<Duration>,
-        metrics: &Metrics,
+        metrics: &Arc<Metrics>,
     ) -> Arc<Endpoint> {
         let max = max.max(1);
         let pool_opts = PoolOpts::default()
@@ -456,6 +465,12 @@ impl Endpoint {
             .with_reset_connection(false)
             .with_inactive_connection_ttl(INACTIVE_TTL)
             .with_ttl_check_interval(Duration::from_secs(5));
+        // The gauges exist before the pool: the PostgreSQL one publishes into them, and only a
+        // pool that owns its backends maintains `connections` / `idle` (`PoolGauges::values`).
+        let gauges = Arc::new(
+            PoolGauges::new(metric_kind, name)
+                .owns_connections_if(matches!(kind, crate::target::Kind::Postgres)),
+        );
         let pool = match (kind, opts) {
             (crate::target::Kind::Mysql, crate::target::Opts::Mysql(o)) => {
                 Pool::Mysql(mysql_async::Pool::new(
@@ -470,17 +485,21 @@ impl Endpoint {
                 ))
             }
             (crate::target::Kind::Postgres, crate::target::Opts::Postgres(dsn)) => {
-                // The PostgreSQL write pool (its own dedicated backends, D10): the session
-                // setup runs at connect (T1.4), the analogue of `.setup(..)` above.
-                Pool::Postgres(crate::target::postgres::PgPool::new(
+                // The write pool of #786: `max` backends in total, a healthy one reused by the
+                // next write, an idle one closed after the same TTL the MySQL pool uses. The
+                // session setup runs at connect (T1.4), the analogue of `.setup(..)` above.
+                Pool::Postgres(crate::target::postgres::PgPool::bounded(
                     dsn.clone(),
                     lock_wait_s,
                     row_lock_wait,
+                    max,
+                    INACTIVE_TTL,
+                    metrics.clone(),
+                    gauges.clone(),
                 ))
             }
             _ => unreachable!("internal: target family and parsed DSN disagree"),
         };
-        let gauges = Arc::new(PoolGauges::new(metric_kind, name));
         Metrics::set(&gauges.max, max as u64);
         Metrics::set_f64(&gauges.limit, max as f64);
         metrics.register_pool(gauges.clone());
@@ -530,6 +549,18 @@ impl Endpoint {
             }
         };
         c.with_context(|| format!("connecting to {}", self.name))
+    }
+
+    /// What becomes of a PostgreSQL write connection when its op is over: back to the pool for the
+    /// next write when the write finished, closed in every other case (see
+    /// [`PgPool::recycle`](crate::target::postgres::PgPool::recycle) for the list, and
+    /// [`fenced`] for who decides it). The MySQL arm needs no such call: `mysql_async`'s `Conn`
+    /// returns itself to its pool on `Drop`, which is how the MySQL path has always been fed.
+    fn recycle_pg(&self, c: crate::target::postgres::Pooled, clean: bool) {
+        match &self.pool {
+            Pool::Postgres(p) => p.recycle(c, clean),
+            _ => unreachable!("internal: a PostgreSQL connection from a MySQL pool"),
+        }
     }
 
     /// Kills connection `id` (a write op that may still commit) and waits until the server no
@@ -1835,11 +1866,39 @@ async fn write_once(
     }
 }
 
+/// What becomes of a write connection at the end of its operation (`fenced`), one arm per
+/// family: the PostgreSQL pool takes back the backend of a write that FINISHED and closes
+/// anything else; `mysql_async`'s `Conn` returns itself to its pool on drop, dirty or not, which
+/// is how the MySQL path has always been fed and what #786 leaves alone.
+trait WriteConnEnd {
+    /// `clean` says the operation's statements answered inside its timeout; an operation that was
+    /// cancelled or dropped never reaches this call at all — its wrapper closes on `Drop`, because
+    /// "back to the pool" is a decision only an operation that finished gets to make.
+    fn end(self, endpoint: &Endpoint, clean: bool);
+}
+
+impl WriteConnEnd for Conn {
+    fn end(self, _endpoint: &Endpoint, _clean: bool) {
+        drop(self);
+    }
+}
+
+impl WriteConnEnd for crate::target::postgres::Pooled {
+    fn end(self, endpoint: &Endpoint, clean: bool) {
+        endpoint.recycle_pg(self, clean);
+    }
+}
+
 /// The shared tail of one write op: the timeout's `Err` becomes [`Timeout`], then §4.3 —
 /// a write that lost its connection or timed out after its transaction began may still
-/// commit, so the connection is dropped and the backend `id` fenced before the error
+/// commit, so the connection is closed and the backend `id` fenced before the error
 /// surfaces (`settle_zombies` then blocks further writes until the fence completes).
-async fn fenced<T>(
+///
+/// The connection leaves first, and where it goes is the question #786 asks: an operation that
+/// FINISHED hands its backend to the pool for the next write; one that did not (a timeout, an
+/// error, a fence) closes it before the fence runs, so our own socket is gone before the server
+/// is asked to end the backend.
+async fn fenced<T: WriteConnEnd>(
     run: &Run,
     target: &TargetJob,
     id: u32,
@@ -1847,7 +1906,11 @@ async fn fenced<T>(
     r: std::result::Result<anyhow::Result<Applied>, tokio::time::error::Elapsed>,
     conn: T,
 ) -> Result<Applied> {
-    drop(conn);
+    // `Ok(Ok(_))` is the only end that earned reuse. Everything else is closed, and the
+    // connection-level kind of "else" is classified by type, never by message text
+    // ([`is_conn_lost`]).
+    let clean = matches!(&r, Ok(Ok(_)));
+    conn.end(target.endpoint, clean);
     let r = match r {
         Ok(r) => r,
         Err(_) => Err(anyhow::Error::new(Timeout(run.job.timeout))),
