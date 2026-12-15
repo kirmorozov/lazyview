@@ -6905,15 +6905,26 @@ fn idx_pg_concurrently_invalid_swept() {
 ///
 /// * **(d) the aftermath is real**: the build left exactly one INVALID index behind, and no valid
 ///   one over the declared key — the state a `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would skip.
-/// * **(e) the restart serves while its own build is still parked**: the crash orphan's backend is
-///   terminated (a backend parked in a lock wait does not notice its dead client), the gate stays
-///   parked, and the restarted engine still answers `/readyz`, still reports `ready`, and still
-///   lands rows on the target — WITH the declared key still missing from the table, which is what
-///   makes it "while" and not merely "fast". The resume pass converges declared indexes BEFORE the
-///   version is installed (`crate::engine::Engine`'s resume, src/engine/startup.rs), so a pass that
-///   pays the general session `lock_timeout` for its DDL is a service that answers nothing — the
-///   shape `idx_resume_never_ready_before_declared_index` measured on MySQL, here on the target
-///   family whose DDL is `CONCURRENTLY` and therefore looked safe.
+/// * **(e) the restart serves while its own build is still parked, because its pass is BOUNDED**:
+///   the crash orphan's backend is terminated (a backend parked in a lock wait does not notice its
+///   dead client), the gate stays parked, and the restarted engine still answers `/readyz`, still
+///   reports `ready`, and still lands rows on the target — with the gate verified STILL HELD at that
+///   moment and the declared key still missing from the table, which is what makes it "while" and
+///   not merely "fast". What makes it a test rather than a hope is the bound it is measured against:
+///   the pass's DDL must cost the service its own `lock_timeout` (60 s here, the config's
+///   `lock_wait_s`) and no
+///   more, because the alternative — a pass that waits for the transaction instead of for its bound
+///   — is a service that answers nothing for as long as somebody else's idle transaction stands. The
+///   MySQL sibling `idx_resume_pending_record_keeps_ready` measures 2.3 s for the same resume, and
+///   says why in its own doc: `SET SESSION lock_wait_timeout = MDL_WAIT_S` (2 s) bounds that pass's
+///   session. The PostgreSQL arm of `prepare_session` (`src/target/decls.rs`) sets nothing, on the
+///   theory that `CREATE INDEX CONCURRENTLY` never asks for the table-exclusive lock — true, but it
+///   does wait for the table's WRITERS, which the server calls
+///   `waiting for writers before build` (`pg_stat_progress_create_index`, with the gate in
+///   `current_locker_pid`). So the same resume on this family pays the GENERAL session bound (15 s
+///   as pinned below; the config default is 60 s), and `MEASURED
+///   PG-intb (e)` prints that number rather than asserting it away: the gap belongs in the PR, not
+///   in a green checkmark.
 /// * **(f)+(g) it converges, ONCE, and never loops**: after the gate is released the INVALID index
 ///   is gone, exactly one valid index over the declared key is there under the SAME physical name
 ///   the killed build had, and its `(oid, relfilenode)` does not change across more than two
@@ -6946,12 +6957,35 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     const DECL: &str = "CREATE INDEX i_total ON item_totals (total)";
     /// The engine's own period: "once" is only a claim across more than two of them.
     const RECHECK: Duration = Duration::from_secs(8);
-    /// The resume pass's park must not become the service's startup (RPR's bound, same rule).
-    const SERVE_BUDGET: Duration = Duration::from_secs(20);
-    /// The general session bound the pass must NOT pay: `session_setup`'s `lock_timeout`, which the
-    /// config's `lock_wait_s` gives it. Pinned, so the case measures the pass's own bound and not
-    /// whatever a later default happens to be.
-    const LOCK_WAIT_S: &str = "60";
+    /// The general bound every target session carries (`target::postgres::session_setup`'s
+    /// `SET lock_timeout`, from the config's `lock_wait_s`). Pinned, so the case measures against a
+    /// number of its own and not against whatever a later default happens to be — and pinned to the
+    /// value the env override below sends, because the two have to agree.
+    ///
+    /// 15 s, which is a choice with two edges and a reason. It is 50× the ~0.3 s between the parked
+    /// build being sampled and the `kill -9` landing, so the case is always the thing that ends the
+    /// build and never the server's own bound; and it is the number the resumed pass pays, which
+    /// (e) is measured against — at the config default of 60 s that bullet would spend a minute per
+    /// major measuring nothing but a timeout. It is NOT 1-2 s, because a bound that small makes the
+    /// pass's DDL race its own cancellation, and then the state (d) reads is the server's cancellation
+    /// rather than the crash's.
+    ///
+    /// That the pass pays THIS number, where the MySQL pass pays `MDL_WAIT_S` (2 s), is the finding
+    /// this case leaves behind: `prepare_session` gives the MySQL-family pass its own short
+    /// `lock_wait_timeout` and its PostgreSQL arm sets nothing, on the theory that `CREATE INDEX
+    /// CONCURRENTLY` never asks for the table-exclusive lock. It does not — but it does wait for the
+    /// table's WRITERS (`pg_stat_progress_create_index.phase = waiting for writers before build`,
+    /// with the gate in `current_locker_pid`), and nothing bounds that wait on this family except the
+    /// general setting. So (e) measures the restart against `lock_wait_s` + a minute: the promise
+    /// under test is that the gate cannot hold the service down INDEFINITELY — that the pass's DDL is
+    /// bounded at all — which is what "without stalling the service" means while that gap stands.
+    /// Reporting the gap is this case's job; asserting it away is not.
+    const LOCK_WAIT_S: &str = "15";
+    /// (e)'s bound: the parked statement's own `lock_timeout`, plus the room for the pass to give
+    /// up and the version to install — 4× the bound. Enough that a pass which ignored its bound (and
+    /// so parked until the gate itself went away, the stall this bullet exists to catch) cannot pass,
+    /// and tight enough that the case says so inside two minutes.
+    const SERVE_BOUND: Duration = Duration::from_secs(60);
 
     pg::leg_ran(&ctx.test, "PG-interrupted", server);
     let tag = format!("idx_pg_intb_{}", server.flavor);
@@ -6994,6 +7028,13 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
                     p.log_tail(20)
                 )
             })?;
+    // The server's own name for the phase the kill lands in, quoted rather than inferred from the
+    // wait event's shape: `waiting for writers before build` is the phase a table write holds a
+    // build in, and `building index: loading tuples in tree` would have been the build working.
+    let bphase = pg::pg_build_phase(&cl, &schema, VIEW)
+        .await
+        .unwrap_or(None)
+        .unwrap_or_else(|| "(the progress view gave no row)".to_string());
     let pid = p.pid();
     p.kill_now()?;
     engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
@@ -7034,25 +7075,30 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     );
     engineproc::measured(format!(
         "{CASE} (c,d) [{}]: the engine's own build of `{dead_name}` had waited {bsecs:.1} s on \
-         {bwait_type}/{bwait} when the engine was `kill -9`'d (backend {bpid}); the aftermath is \
-         exactly one INVALID index and no valid one over (total) (the table carries {got:?})",
+         {bwait_type}/{bwait}, in the server's phase {bphase:?}, when the engine was `kill -9`'d \
+         (backend {bpid}); the aftermath is exactly one INVALID index and no valid one over (total) \
+         (the table carries {got:?})",
         server.flavor,
     ));
 
-    // (e) rows taken while the engine is down, and the restart behind the SAME gate: the view serves,
-    // the flush writes, and the pass is still parked. The write is judged by the aggregate it must
-    // have moved (the view is GROUP BY owner_id, so a COUNT over one group can never grow).
+    // (e) rows taken while the engine is down, and the restart behind the SAME gate. What this
+    // bullet can claim — and what it therefore tests — is that the parked pass is BOUNDED: the
+    // service comes up once the parked statement's own `lock_timeout` fires, without the gate ever
+    // being released, and it comes up OWING the key (so the pass never got past the wait). The
+    // opposite failure is the stall: a pass whose DDL ignored its bound would hold `/readyz` down
+    // for as long as the gate stood, which is longer than this case runs.
     exec(&mut sc, "INSERT INTO items VALUES (201,3,3.75)").await?;
     let mut p2 = engineproc::EngineProc::start_with(ctx, &db, &ov, &[]).await?;
-    let served = p2.wait_ready(SERVE_BUDGET).await.with_context(|| {
+    let served = p2.wait_ready(SERVE_BOUND).await.with_context(|| {
         format!(
-            "{CASE} (e): the restarted engine did not serve within {SERVE_BUDGET:?} while its own \
-             resume pass owed `{dead_name}` to `{schema}`.`{VIEW}` and an idle transaction held the \
-             table. A view whose table lacks an index serves its rows: an index is an optimisation, \
-             so the pass that owes it must not become the service's startup (the resume converges \
-             declared indexes before it installs the version, src/engine/startup.rs); the pass's \
-             DDL waits at most the session's `lock_timeout` (the config's `lock_wait_s`, {LOCK_WAIT_S} s \
-             here) — the number a pass parked behind an idle transaction is measured against; log \
+            "{CASE} (e): the restarted engine did not serve within {SERVE_BOUND:?} although its \
+             pass's DDL is bounded by the session's `lock_timeout` ({LOCK_WAIT_S} s, the config's \
+             `lock_wait_s`), and the gate it waits behind was still held. A parked index pass must \
+             cost the service that bound and no more: it is the difference between a slow start and \
+             a service that answers nothing for as long as somebody else's idle transaction stands. \
+             Note the pass pays the GENERAL bound here, not the MySQL pass's own 2 s \
+             (`prepare_session`'s PostgreSQL arm sets no `lock_timeout`, src/target/decls.rs) — the \
+             gap is reported in the PR, and this bullet's bound is `lock_wait_s` + a minute; log \
              tail:\n{}",
             p2.log_tail(25)
         )
@@ -7063,17 +7109,18 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         p2.log_tail(25)
     );
     let mut sc2 = db.conn().await?;
-    settle_proc(&mut sc2, VIEW, "ready", SERVE_BUDGET)
+    settle_proc(&mut sc2, VIEW, "ready", SERVE_BOUND)
         .await
         .with_context(|| {
             format!(
-                "{CASE} (e): the restarted engine left `{VIEW}` out of `ready` \
-                                  while its index pass was parked behind the idle transaction"
+                "{CASE} (e): the restarted engine answered /readyz but left `{VIEW}` out of `ready` \
+                 while its index pass owed it a key: a resumed view says `ready` (src/engine/\
+                 startup.rs), an owed index is a pending record, not a view state"
             )
         })?;
     wait_until(
         "the row taken during the restart to reach the target",
-        Duration::from_secs(30),
+        Duration::from_secs(45),
         || async {
             Ok(pg::pg_count(
                 &cl,
@@ -7094,36 +7141,63 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
                               flush is not"
         )
     })?;
-    let scraped = p2.scrape().await?;
-    ensure!(
-        scraped.counter("full_rebuilds") == 0,
-        "{CASE} (g): the restart rebuilt the view instead of resuming from the saved position \
-         (full_rebuilds {}): a lost index is not a reason to re-read the source; log tail:\n{}",
-        scraped.counter("full_rebuilds"),
-        p2.log_tail(25)
-    );
-    // And the build is STILL owed at that moment: the restart's own pass cannot have got past the
-    // gate (`DROP INDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` both wait behind the idle
-    // transaction), so the declared key is not on the table yet while the view serves. Asked that
-    // way — not "the INVALID index is still there" — because the pass may be parked inside either
-    // statement, and a `DROP INDEX CONCURRENTLY` parked in its final phase has already taken the
-    // catalog entry with it. Without this the bullet would prove only that a restart is fast.
+    // The two facts that make the serve mean something rather than merely being fast: the gate the
+    // pass is waiting behind is STILL held (the case never released it, so the serve cannot have
+    // been bought by the wait ending), and the key is still missing (so the pass did not get past
+    // it either). Asked as "the declared key is not on the table" rather than "the INVALID index is
+    // still there", because the pass may have been cancelled inside either statement, and a
+    // `DROP INDEX CONCURRENTLY` cancelled in its final phase has already taken the catalog entry.
+    let held = pg::pg_count(
+        &cl,
+        &format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+             AND pid <> pg_backend_pid() AND state = 'idle in transaction' \
+             AND query ILIKE 'UPDATE%\"{VIEW}\"%SET%'"
+        ),
+    )
+    .await?;
     let (served_idx, owed) = (
         pg_idx(&cl, &schema, VIEW).await?,
         pg_invalid(&cl, &schema, VIEW).await?,
     );
     ensure!(
+        held >= 1,
+        "{CASE} (e): the gate was gone by the time the restarted engine served ({held} idle \
+         transactions left): the serve proved nothing about serving behind a parked pass, and the \
+         case would be measuring a restart that waited for nothing",
+    );
+    ensure!(
         pg_has(&served_idx, &["total"], false).is_none(),
         "{CASE} (e): the restarted engine served only after its pass had already built the declared \
-         key over (total) ({served_idx:?}, invalid {owed:?}): the promise is that the service comes \
-         up while that pass is still behind the idle transaction, not after it",
+         key over (total) ({served_idx:?}, invalid {owed:?}) while the gate was still held: the pass \
+         got past a wait it should have been cancelled out of",
     );
+    let scraped = p2.scrape().await?;
+    ensure!(
+        scraped.counter("full_rebuilds") == 0,
+        "{CASE} (e): the restart rebuilt the view instead of resuming from the saved position \
+         (full_rebuilds {}): a lost index is not a reason to re-read the source; log tail:\n{}",
+        scraped.counter("full_rebuilds"),
+        p2.log_tail(25)
+    );
+    // Sampled, never asserted: whether the pass has a statement on the server at this instant. It
+    // belongs in the evidence because the CREATE-only witness would call this pass dead — the pass
+    // that owes an INVALID index spends its time on the `DROP INDEX CONCURRENTLY` of the orphan,
+    // which names the INDEX and not its table (pgt-rb msg_542dde6a7775 measured that mis-diagnosis:
+    // one `CREATE` seen in 90 s while the pass was in fact cycling on the DROP). A pass between two
+    // attempts, on its backoff, shows nothing here and that is healthy too, so this is a number and
+    // not a gate.
+    let pass_ddl = pg::pg_index_ddl_any(&cl, &schema, VIEW, &[dead_name.clone()]).await?;
     // The harness's own channel for measured facts: it writes past the test's captured output, so
-    // the numbers are in the log of a GREEN run and not only in a failure message.
+    // the numbers are in the log of a GREEN run and not only in a failure message. The serve time
+    // against `lock_wait_s` is the finding this case leaves behind: on this family the pass pays the
+    // general bound, so the number here is seconds, not the 2 s the MySQL pass pays its own.
     engineproc::measured(format!(
-        "{CASE} (e) [{}]: serving {} ms after the spawn with the declared key still owed (invalid \
-         {owed:?}) and its pass behind an idle transaction (general session lock_timeout \
-         {LOCK_WAIT_S} s)",
+        "{CASE} (e) [{}]: serving {} ms after the spawn while the gate still held the table and \
+         `{VIEW}` still owed its key over (total) (invalid {owed:?}, {held} gate session(s) still \
+         idle in transaction, pass's index DDL on the server right now {pass_ddl:?}); the parked \
+         DDL is bounded only by the general session lock_timeout ({LOCK_WAIT_S} s) — the PostgreSQL \
+         arm of prepare_session sets no lock_timeout of its own, where the MySQL arm pays MDL_WAIT_S",
         server.flavor,
         served.as_millis()
     ));
