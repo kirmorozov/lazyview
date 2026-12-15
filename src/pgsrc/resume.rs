@@ -158,7 +158,10 @@ pub struct HistoryLine {
 /// skipped line: a half-parsed history is a guessed branch point, and a guard that guesses is the
 /// thing the whole failover plan is written against. The LSN half goes through the crate's one
 /// LSN codec ([`super::slot::parse_cursor`]), the same refusal `pg_lsn` itself makes.
-#[allow(dead_code)] // the live leg reads real files through it; the wiring follows (ruling point 6)
+#[allow(dead_code)] // the wiring follows (ruling point 6). Called today by the lib test on the
+                    // recorded two-hop file, and by the live leg on any server whose timeline is
+                    // above 1 — CI's three majors are all on timeline 1, so the multi-hop path is
+                    // pinned by the recorded bytes until a pg-ha flavor can promote (point 7).
 pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
     let mut lines = Vec::new();
     for (no, raw) in text.lines().enumerate() {
@@ -233,7 +236,9 @@ pub struct ServerFacts {
 /// The follow-up that wires the guard (module doc) already holds its resume session and may read
 /// the same facts on it through [`facts_of`] instead of opening a second one.
 #[allow(dead_code)] // no production caller yet: the follow-up of lv-super's ruling point 6 (2026-12-15)
-                    // puts this beside S3c's one function once S3c is on main — see the module doc
+                    // puts this beside S3c's one function once S3c is on main — see the module doc.
+                    // Today its caller is the live leg (tests/pgsrc_resume.rs), which reads the
+                    // facts off a real server and checks them against the catalog's own answers.
 pub async fn server_facts(
     dsn: &str,
     slot: &str,
