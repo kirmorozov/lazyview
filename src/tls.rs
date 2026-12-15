@@ -296,6 +296,76 @@ mod tests {
 
     use super::split_tls_params;
 
+    /// pg-parity row 10 (T3): the tree carries exactly ONE rustls crypto provider — the pin of
+    /// the 2026-12-02 ruling, which exists because a second one broke MySQL-family TLS in CI run
+    /// 46887816894 (#482): rustls 0.23's default feature set is `aws_lc_rs`, `mysql_async` picks
+    /// the provider through `CryptoProvider::get_default()`, and rustls refuses to choose between
+    /// two. The feature-resolved proof is `cargo tree -e normal` (CI's `nodefault` job runs that
+    /// grep as its own step); this pins the SOURCE shape that keeps it aws-lc-free — the exact
+    /// lines Cargo.toml's own comments name as the one place the request originates (the
+    /// `pgwire-replication` line): every rustls consumer asks `default-features = false`, the
+    /// provider crates name `ring` explicitly, and `pgwire-replication` is never taken with its
+    /// `tls-rustls` feature (whose `tokio-rustls` defaults are what pulled `aws_lc_rs` in). A
+    /// test and not a comment because a dependency bump that flips one of these lines is exactly
+    /// how this regressed the first time.
+    #[test]
+    fn the_dependency_shape_keeps_exactly_one_rustls_provider() {
+        let path = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+        let toml =
+            std::fs::read_to_string(&path).expect("the package manifest sits at the crate root");
+        let code = |l: &str| !l.trim_start().starts_with('#');
+        for line in toml.lines().filter(|l| code(l)) {
+            let low = line.to_ascii_lowercase();
+            assert!(
+                !(low.contains("aws-lc-rs") || low.contains("aws_lc_rs")),
+                "{path}: a dependency line names the aws-lc provider, which would put a second \
+                 rustls CryptoProvider in the tree: {line}"
+            );
+        }
+        let dep = |name: &str| {
+            toml.lines()
+                .filter(|l| code(l))
+                .find(|l| l.trim_start().starts_with(&format!("{name} =")))
+                .unwrap_or_else(|| panic!("{path}: the {name} dependency line is gone"))
+                .to_string()
+        };
+        for name in [
+            "mysql_async",
+            "tokio-postgres-rustls",
+            "rustls",
+            "tokio-rustls",
+            "pgwire-replication",
+        ] {
+            let line = dep(name);
+            assert!(
+                line.contains("default-features = false"),
+                "{path}: {name} must stay `default-features = false` — a defaulted rustls \
+                 consumer re-enables the aws-lc-rs feature: {line}"
+            );
+        }
+        for name in [
+            "mysql_async",
+            "tokio-postgres-rustls",
+            "rustls",
+            "tokio-rustls",
+        ] {
+            let line = dep(name);
+            assert!(
+                line.contains("\"ring\""),
+                "{path}: {name} must name the ring provider explicitly (this module's \
+                 `client_config` and `mysql_async`'s handshake both depend on there being \
+                 exactly one): {line}"
+            );
+        }
+        let pgwire = dep("pgwire-replication");
+        assert!(
+            !pgwire.contains("tls-rustls"),
+            "{path}: pgwire-replication must never be taken with `tls-rustls` — that feature's \
+             `tokio-rustls` defaults are the one source of the aws_lc_rs request (the Cargo.toml \
+             comment on that line tells the whole story): {pgwire}"
+        );
+    }
+
     /// What the DSN splitter must never do: lose a parameter the parse depends on, or leave a
     /// `verify-full` behind for tokio-postgres to choke on (#521, the target's open issue). Both
     /// libpq forms are checked, and a DSN with neither parameter comes back byte-identical.
