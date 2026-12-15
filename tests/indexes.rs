@@ -6896,8 +6896,11 @@ fn idx_pg_concurrently_invalid_swept() {
 /// it. That proves the sweep, not the interruption. Here the INVALID index is the aftermath of the
 /// ENGINE's own build, killed half-way: a parked idle transaction holds the build in its
 /// "waiting for writers" phase (where `target::postgres::converge_declarations`'s statement sits
-/// until the session's `lock_timeout` expires), and the engine process is `kill -9`'d while that
-/// statement is on the server. What the case then owes the operator is the answer to "did my index
+/// until the session's `lock_timeout` expires), and the engine process is `kill -9`'d while the
+/// server itself reports that statement WAITING on the transaction — `wait_event_type = 'Lock'`
+/// (`virtualxid`) on `pg_stat_activity`, asked for by name, so the kill lands in the wait and not in
+/// the table scan (which on a table this size is over in milliseconds). What each half saw is printed
+/// with `engineproc::measured`, so a GREEN run's log carries the numbers too. What the case then owes the operator is the answer to "did my index
 /// come back, or did the view silently stop needing one":
 ///
 /// * **(d) the aftermath is real**: the build left exactly one INVALID index behind, and no valid
@@ -6905,11 +6908,12 @@ fn idx_pg_concurrently_invalid_swept() {
 /// * **(e) the restart serves while its own build is still parked**: the crash orphan's backend is
 ///   terminated (a backend parked in a lock wait does not notice its dead client), the gate stays
 ///   parked, and the restarted engine still answers `/readyz`, still reports `ready`, and still
-///   lands rows on the target. The resume pass converges declared indexes BEFORE the version is
-///   installed (`crate::engine::Engine`'s resume, src/engine/startup.rs), so a pass that pays the
-///   general session `lock_timeout` for its DDL is a service that answers nothing — the shape
-///   `idx_resume_never_ready_before_declared_index` measured on MySQL, here on the target family
-///   whose DDL is `CONCURRENTLY` and therefore looked safe.
+///   lands rows on the target — WITH the declared key still missing from the table, which is what
+///   makes it "while" and not merely "fast". The resume pass converges declared indexes BEFORE the
+///   version is installed (`crate::engine::Engine`'s resume, src/engine/startup.rs), so a pass that
+///   pays the general session `lock_timeout` for its DDL is a service that answers nothing — the
+///   shape `idx_resume_never_ready_before_declared_index` measured on MySQL, here on the target
+///   family whose DDL is `CONCURRENTLY` and therefore looked safe.
 /// * **(f)+(g) it converges, ONCE, and never loops**: after the gate is released the INVALID index
 ///   is gone, exactly one valid index over the declared key is there under the SAME physical name
 ///   the killed build had, and its `(oid, relfilenode)` does not change across more than two
@@ -6936,6 +6940,17 @@ fn idx_pg_interrupted_index_build_converges_after_restart() {
 /// One PostgreSQL major of `idx_pg_interrupted_index_build_converges_after_restart`: the whole
 /// case against one target server (the step's `LAZYVIEW_TEST_PG_DSNS` lists the majors the grid
 /// blocks on, so one leg per published server is what "on pg17 + pg18 + pg19" means here).
+/// Whether a row of the engine's build on the server's process list is **waiting** rather than
+/// working: the second phase of `CREATE INDEX CONCURRENTLY` waits out every session whose snapshot
+/// the build must not miss, which the server reports as `Lock`/`virtualxid` (or `transactionid`).
+/// That is the phase an idle-in-transaction writer holds a build in, and the phase this case kills
+/// in — `pg_stat_activity` is the only place the difference is visible.
+fn pg_build_parked(wait_event_type: &str, wait_event: &str) -> bool {
+    wait_event_type == "Lock"
+        || wait_event.contains("virtualxid")
+        || wait_event.contains("transactionid")
+}
+
 async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     const CASE: &str = "PG-intb";
     const VIEW: &str = "item_totals";
@@ -6974,27 +6989,38 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
     pg::pg_park_gate(&gate).await?;
     append_statement(&mut sc, VIEW, DECL).await?;
     let schema = pgdb.schema.clone();
-    wait_until(
-        "the engine's CREATE INDEX CONCURRENTLY parked behind the idle transaction",
+    // WAITING, not merely running: a build that is still scanning its table would also be interrupted
+    // by the kill, but it is not the interruption this case is about (and on a table this small the
+    // scan is over in milliseconds, so a "is it there?" poll alone would usually kill the wrong
+    // phase). The wait the gate creates is the build waiting out the sessions whose snapshots it must
+    // not miss — `Lock`/`virtualxid` on the server's own process list.
+    let parked_build = wait_until(
+        "the engine's CREATE INDEX CONCURRENTLY WAITING on the idle transaction's snapshot",
         Duration::from_secs(120),
-        || async { Ok(!pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?.is_empty()) },
+        || async {
+            Ok(pg::pg_ddl_in_flight(&cl, &schema, VIEW)
+                .await?
+                .iter()
+                .any(|(_, _, _, ty, ev)| pg_build_parked(ty, ev)))
+        },
     )
-    .await
-    .with_context(|| {
-        format!(
-            "{CASE} (c): the declaration never reached the server as a parked \
-                             CREATE INDEX CONCURRENTLY (the gate did not hold, or the pass never \
-                             ran); engine log tail:\n{}",
+    .await;
+    if let Err(e) = parked_build {
+        let seen = pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?;
+        bail!(
+            "{CASE} (c): the declaration never reached the server as a build WAITING behind the \
+             idle transaction (the gate did not hold, or the pass never ran): last process-list \
+             rows {seen:?} (want wait_event_type Lock, e.g. Lock/virtualxid); engine log tail:\n{}",
             p.log_tail(20)
-        )
-    })?;
-    // What the process list said about the statement at the moment of the kill: the evidence that
-    // `kill -9` interrupted a build IN FLIGHT (a finished build leaves a VALID index, and (d) fails),
-    // and the backend the crash was about to orphan.
-    let parked = pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?;
-    let (bpid, _, bsecs, bwait_type, bwait) = parked
-        .first()
-        .cloned()
+        );
+    }
+    // What the process list says about the statement at the moment of the kill: the evidence that
+    // `kill -9` interrupted a build that was WAITING (a finished build leaves a VALID index, and (d)
+    // fails), and the backend the crash was about to orphan.
+    let (bpid, _, bsecs, bwait_type, bwait) = pg::pg_ddl_in_flight(&cl, &schema, VIEW)
+        .await?
+        .into_iter()
+        .find(|(_, _, _, ty, ev)| pg_build_parked(ty, ev))
         .with_context(|| format!("{CASE} (c): the parked build left the process list before the kill"))?;
     let pid = p.pid();
     p.kill_now()?;
@@ -7034,12 +7060,12 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
          although the only build of it was killed while it waited — the aftermath this case plants \
          is not there",
     );
-    eprintln!(
-        "MEASURED {CASE} (c,d) [{}]: the engine's own build of `{dead_name}` had waited {bsecs:.1} s \
-         on {bwait_type}/{bwait} when the engine was `kill -9`'d (backend {bpid}); the aftermath is \
+    engineproc::measured(format!(
+        "{CASE} (c,d) [{}]: the engine's own build of `{dead_name}` had waited {bsecs:.1} s on \
+         {bwait_type}/{bwait} when the engine was `kill -9`'d (backend {bpid}); the aftermath is \
          exactly one INVALID index and no valid one over (total) (the table carries {got:?})",
         server.flavor,
-    );
+    ));
 
     // (e) rows taken while the engine is down, and the restart behind the SAME gate: the view serves,
     // the flush writes, and the pass is still parked. The write is judged by the aggregate it must
@@ -7104,14 +7130,28 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         scraped.counter("full_rebuilds"),
         p2.log_tail(25)
     );
-    // stderr, like `PG-LEG` and `SKIP`: libtest throws a PASSING test's stdout away, and these
-    // numbers are the run's evidence, not only its failure message.
-    eprintln!(
-        "MEASURED {CASE} (e) [{}]: serving {} ms after the spawn, the resume pass's build parked \
-         behind an idle transaction (general session lock_timeout {LOCK_WAIT_S} s)",
+    // And the build is STILL owed at that moment: the restart's own pass cannot have got past the
+    // gate (`DROP INDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` both wait behind the idle
+    // transaction), so the declared key is not on the table yet while the view serves. Asked that
+    // way — not "the INVALID index is still there" — because the pass may be parked inside either
+    // statement, and a `DROP INDEX CONCURRENTLY` parked in its final phase has already taken the
+    // catalog entry with it. Without this the bullet would prove only that a restart is fast.
+    let (served_idx, owed) = (pg_idx(&cl, &schema, VIEW).await?, pg_invalid(&cl, &schema, VIEW).await?);
+    ensure!(
+        pg_has(&served_idx, &["total"], false).is_none(),
+        "{CASE} (e): the restarted engine served only after its pass had already built the declared \
+         key over (total) ({served_idx:?}, invalid {owed:?}): the promise is that the service comes \
+         up while that pass is still behind the idle transaction, not after it",
+    );
+    // The harness's own channel for measured facts: it writes past the test's captured output, so
+    // the numbers are in the log of a GREEN run and not only in a failure message.
+    engineproc::measured(format!(
+        "{CASE} (e) [{}]: serving {} ms after the spawn with the declared key still owed (invalid \
+         {owed:?}) and its pass behind an idle transaction (general session lock_timeout \
+         {LOCK_WAIT_S} s)",
         server.flavor,
         served.as_millis()
-    );
+    ));
 
     // (f) the gate goes, and the sweep runs: the INVALID index is dropped and the declared key is
     // built valid, under the SAME physical name the killed build had.
@@ -7147,12 +7187,12 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
          left `{dead_name}`: the same declaration must converge under one physical name, or every \
          interrupted build leaves a differently-named index behind ({got:?})",
     );
-    eprintln!(
-        "MEASURED {CASE} (f) [{}]: `{dead_name}` swept and `{name}` built valid {} ms after the \
-         gate was released",
+    engineproc::measured(format!(
+        "{CASE} (f) [{}]: `{dead_name}` swept and `{name}` built valid {} ms after the gate was \
+         released",
         server.flavor,
         t_sweep.elapsed().as_millis(),
-    );
+    ));
 
     // (g) ONCE, and not again: more than two RECHECK periods of the engine's own clock, during which
     // the physical build underneath the name must not change, nothing may turn INVALID, and rows must
@@ -7202,14 +7242,14 @@ async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> 
         "{CASE} (g): the engine died after converging the interrupted build; log tail:\n{}",
         p2.log_tail(25)
     );
-    eprintln!(
-        "MEASURED {CASE} (g) [{}]: `{name}` (oid {}, relfilenode {}) unchanged across {polls} polls \
-         over {:?}, rows still landing",
+    engineproc::measured(format!(
+        "{CASE} (g) [{}]: `{name}` (oid {}, relfilenode {}) unchanged across {polls} polls over \
+         {:?}, rows still landing",
         server.flavor,
         ident.0,
         ident.1,
         2 * RECHECK + Duration::from_secs(4)
-    );
+    ));
     p2.stop()?;
     drop(gate);
     drop(cl);
