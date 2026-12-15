@@ -480,7 +480,10 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
          that read it instead of guessing"
     );
     assert!(
-        between.len() >= 2 && between.iter().all(|i| matches!(i, PgItem::Heartbeat { .. })),
+        between.len() >= 2
+            && between
+                .iter()
+                .all(|i| matches!(i, PgItem::Heartbeat { .. })),
         "the idle session said nothing but {between:?}: it must have said only that it is alive, \
          at least twice (wal_sender_timeout=1s on a session with nothing to send)"
     );

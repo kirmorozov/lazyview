@@ -1067,7 +1067,11 @@ async fn pgsrc_stream_a_quiet_published_table_releases_the_servers_wal() {
         .unwrap_or_else(|e| panic!("an idle position resumes: {e:#}"));
     src.insert(1, "the table is not quiet any more").await;
     let (end, _, rows) = read_commit(&mut again).await;
-    assert!(rows == 1 && end > saved, "{rows} rows at {}", cursor_text(end));
+    assert!(
+        rows == 1 && end > saved,
+        "{rows} rows at {}",
+        cursor_text(end)
+    );
     again.close().await.expect("the session ends cleanly");
     assert!(src.drop_slot().await, "the leg's own slot is removed");
 }
@@ -1132,7 +1136,8 @@ async fn pgsrc_stream_an_open_transaction_survives_the_idle_position_passing_it(
             .expect("the transaction commits");
         let (end, _, rows) = read_commit(&mut reader).await;
         assert_eq!(
-            rows, 2,
+            rows,
+            2,
             "restart {restart}: the change below the saved position {} is part of the transaction",
             cursor_text(saved)
         );
@@ -1221,13 +1226,18 @@ async fn pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving() {
         .expect("the first stream of a slot of this instance's name");
     let waiting = "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
                    WHERE NOT granted AND relation = 'pg_catalog.pg_constraint'::pg_catalog.regclass";
-    let watcher = pg::connect(&src.dsn).await.expect("a session to watch from");
+    let watcher = pg::connect(&src.dsn)
+        .await
+        .expect("a session to watch from");
     // Once before the gate closes, so nothing this session still has to look up can wait behind it.
     watcher.query_one(waiting, &[]).await.expect("pg_locks");
-    src.insert(1, "a row of a relation nobody described yet").await;
+    src.insert(1, "a row of a relation nobody described yet")
+        .await;
     while !matches!(next(&mut reader).await, PgItem::Begin { .. }) {}
 
-    let gate = pg::connect(&src.dsn).await.expect("a session to hold the gate");
+    let gate = pg::connect(&src.dsn)
+        .await
+        .expect("a session to hold the gate");
     gate.batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE")
         .await
         .expect("the gate closes");
@@ -1240,7 +1250,9 @@ async fn pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving() {
         item = reader.next_item() => panic!("the gate is closed and yet: {item:?}"),
         seen = blocked => seen.expect("the read reaches the gate"),
     }
-    gate.batch_execute("ROLLBACK").await.expect("the gate opens");
+    gate.batch_execute("ROLLBACK")
+        .await
+        .expect("the gate opens");
 
     let row = loop {
         match next(&mut reader).await {

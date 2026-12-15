@@ -10,8 +10,8 @@
 use bytes::Bytes;
 
 use super::{follow, gap_bytes, is_already_there, position_at, rel_id_of, Open, PgItem, PgOp};
-use crate::source::{Cursor, Flavor, Position};
 use crate::pgsrc::transport::Event;
+use crate::source::{Cursor, Flavor, Position};
 
 /// A pgoutput row record: the tag, the relation OID, and whatever the test wants after them. The
 /// item layer reads only the first five bytes, so the rest stays as opaque as the socket's payload.
@@ -471,10 +471,22 @@ fn a_beat_moves_an_idle_stream_by_a_whole_segment_and_an_open_transaction_not_at
     const AT: u64 = 0x1_0000;
     for (what, events, want) in [
         ("just below one segment", vec![beat(AT + SEGMENT - 1)], AT),
-        ("exactly one segment", vec![beat(AT + SEGMENT)], AT + SEGMENT),
-        ("far above", vec![beat(AT + 9 * SEGMENT + 5)], AT + 9 * SEGMENT + 5),
+        (
+            "exactly one segment",
+            vec![beat(AT + SEGMENT)],
+            AT + SEGMENT,
+        ),
+        (
+            "far above",
+            vec![beat(AT + 9 * SEGMENT + 5)],
+            AT + 9 * SEGMENT + 5,
+        ),
         ("no position said", vec![beat(0)], AT),
-        ("behind: the server reads again after a connect", vec![beat(AT - 0x80)], AT),
+        (
+            "behind: the server reads again after a connect",
+            vec![beat(AT - 0x80)],
+            AT,
+        ),
         (
             "the step is measured from the last move, not from the last beat",
             vec![beat(AT + SEGMENT), beat(AT + 2 * SEGMENT - 1)],
@@ -537,8 +549,14 @@ fn a_beat_that_moves_nothing_allocates_nothing() {
     });
     crate::alloc_measure::report("a PostgreSQL beat that moves nothing", now, "2 or more");
     assert!(at_head && same, "both forms answer the same question");
-    assert_eq!(now, 0, "per beat: one comparison of two integers, and no String");
-    assert!(before >= 2, "the old form must cost, or this measures nothing: {before}");
+    assert_eq!(
+        now, 0,
+        "per beat: one comparison of two integers, and no String"
+    );
+    assert!(
+        before >= 2,
+        "the old form must cost, or this measures nothing: {before}"
+    );
 }
 
 /// What a transaction's end costs: the item's text (which becomes the core's boundary, moved) and the
@@ -555,7 +573,10 @@ fn a_commit_copies_its_position_into_the_buffer_the_reader_has() {
         follow(&mut pos, black_box(&commit), false, SEGMENT);
     });
     crate::alloc_measure::report("the reader's position at a commit", n, "1 or more");
-    assert_eq!(n, 0, "a commit's text fits the buffer of the position before it");
+    assert_eq!(
+        n, 0,
+        "a commit's text fits the buffer of the position before it"
+    );
     assert_eq!(
         pos,
         Position {
