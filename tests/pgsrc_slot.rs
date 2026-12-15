@@ -592,12 +592,14 @@ async fn pgsrc_slot_drop_refuses_a_foreign_slot_and_leaves_it() {
     // Every server round trip first, teardown before the asserts: the server is shared, so a failed
     // leg leaves no foreign slot behind. Each shape captures what our `drop` answered and whether
     // the foreign row survived it — both read *before* the raw clear, so the "still there" reading
-    // sees the product's own effect, not the cleanup's. The bound is slack for the extra legs.
+    // sees the product's own effect, not the cleanup's. The two foreign names are made here, before
+    // the block, so the asserts can name the row each leg refused. The bound is slack for the legs.
+    let phys_name = slot_of("slotdphys");
+    let dec_name = slot_of("slotddec");
     let out = tokio::time::timeout(8 * SERVER_DEADLINE, async {
         let here = this_database(&dsn).await;
 
         // --- shape 1: a PHYSICAL slot of our name (#689's fold) ---
-        let phys_name = slot_of("slotdphys");
         let phys_made = {
             let c = pg::connect(&dsn)
                 .await
@@ -621,7 +623,6 @@ async fn pgsrc_slot_drop_refuses_a_foreign_slot_and_leaves_it() {
         let phys_cleared = drop_raw(&dsn, &phys_name).await;
 
         // --- shape 2: a LOGICAL slot of another plugin (test_decoding) ---
-        let dec_name = slot_of("slotddec");
         let dec_made = {
             let c = pg::connect(&dsn)
                 .await
