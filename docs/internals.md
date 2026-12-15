@@ -123,10 +123,10 @@
   keeps a unique value moved in place by one `UPDATE`, keyed and keyless chunks alike
   (`src/mv/order.rs`, #650; [views](views.md#declared-indexes) has what that costs a swap). Two
   comparisons live here, deliberately apart: the key order of
-  [`src/mv/collate.rs`](../src/mv/collate.rs) above is how the
-  target's index compares values, so two writers of one table queue instead of deadlocking, and
-  `order.rs`'s fold decides when two values are ONE value for the UNIQUE. That second comparison is
-  the collation's own as far as its name states it — case, trailing spaces, and the marks over the
+  [`src/mv/collate.rs`](../src/mv/collate.rs) above is how the target's index compares values, so
+  two writers of one table queue instead of deadlocking, and `order.rs`'s fold decides when two
+  values are ONE value for the UNIQUE. That second comparison is the collation's own as far as its
+  name states it — case, trailing spaces, and the marks over the
   letters for a name that says accents do not matter (#661). A write the target refuses for a value
   another row of the chunk holds waits for the chunk's remaining statements and runs again after
   them, in rounds that stop when a round writes nothing (`src/mv/defer.rs`): the target is the
