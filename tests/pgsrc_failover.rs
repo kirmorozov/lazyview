@@ -196,7 +196,8 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
         .expect("bound the new primary's reads");
     let row = new_primary
         .query_opt(
-            "SELECT failover, confirmed_flush_lsn >= $1::pg_lsn, coalesce(wal_status, '') \
+            // $1 is the position as the server printed it, cast in SQL (see wait_standby_flushed).
+            "SELECT failover, confirmed_flush_lsn >= $1::text::pg_lsn, coalesce(wal_status, '') \
              FROM pg_replication_slots WHERE slot_name = $2",
             &[&x, &slot],
         )

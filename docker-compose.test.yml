@@ -22,6 +22,14 @@
 #   docker compose -f docker-compose.test.yml up -d --wait mysql84
 #   docker compose -f docker-compose.test.yml --profile prerelease up -d --wait
 #   docker compose -f docker-compose.test.yml --profile chaos up -d --wait toxiproxy
+#   scripts/pg-ha-pair.sh up pg17        # one HA pair (profile `pg-ha`): the primary + a standby built
+#                                        # from it by pg_basebackup. Use the SCRIPT, not a bare `up`:
+#                                        # the trio has an order (primary healthy -> init exits 0 ->
+#                                        # standby healthy) it waits for and names when one stage is
+#                                        # half, and `dsns` prints the two LAZYVIEW_TEST_PG_HA_*_DSN
+#                                        # assignments the promotion test reads. A pair is not a flavor
+#                                        # of test-servers.sh: that matrix is one service = one server,
+#                                        # while this standby's data directory is a COPY of the primary's.
 #   LAZYVIEW_TEST_DSNS=mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest cargo test --test '*' -- --test-threads=1
 #   docker compose -f docker-compose.test.yml --profile prerelease down -v
 #
@@ -420,9 +428,10 @@ services:
   #      so a REMOTE pg_basebackup / walreceiver is refused (FATAL: no pg_hba.conf entry for replication
   #      connection). The primary container is left a verbatim image server (nothing baked into it), so
   #      the rule is appended from here through a SECOND mount of the primary's own data volume
-  #      (/mnt/lv-primary) and picked up with pg_reload_conf(). pg_basebackup is retried until it connects
-  #      is provably allowed: the connect is the proof the ACTIVE ruleset is in effect (gating on
-   #      pg_hba_file_rules would falsely go green -- that view reads the FILE, already appended to).
+  #      (/mnt/lv-primary) and picked up with pg_reload_conf(). pg_basebackup is then RETRIED until
+  #      it CONNECTS: the connect itself is the proof that the ACTIVE ruleset allows replication
+  #      (gating on pg_hba_file_rules would falsely go green -- that view reads the FILE, already
+  #      appended to).
   #   3. creates the primary's physical slot (idempotent) the standby streams through, and writes the
   #      PRIMARY half of the slot-sync pair (`sync_replication_slots` + `synchronized_standby_slots`
   #      naming that slot) with ALTER SYSTEM, BEFORE the basebackup;

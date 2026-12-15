@@ -124,7 +124,9 @@ impl HaPair {
     pub async fn standby_received_tli(&self) -> Result<i64> {
         let c = self.standby().await?;
         let tli: Option<i64> = c
-            .query_opt("SELECT received_tli FROM pg_stat_wal_receiver", &[])
+            // `::bigint` because `pg_stat_wal_receiver.received_tli` is `integer` (int4), and asking
+            // for an i64 out of an int4 column is a deserialize ERROR, not a widening conversion.
+            .query_opt("SELECT received_tli::bigint FROM pg_stat_wal_receiver", &[])
             .await
             .context("read the standby's received_tli")?
             .map(|r| r.get(0));
@@ -273,20 +275,19 @@ impl HaPair {
         wait_until(
             &format!("the standby's copy of '{slot}' to reach confirmed_flush_lsn >= {x}"),
             WAIT,
-            || {
-                let (standby, slot, x) = (standby.clone(), slot, x);
-                async move {
-                    let at_or_past: Option<bool> = standby
-                        .query_opt(
-                            "SELECT coalesce(synced AND NOT temporary \
-                                        AND confirmed_flush_lsn >= $1::pg_lsn, false) \
-                             FROM pg_replication_slots WHERE slot_name = $2",
-                            &[&x, &slot],
-                        )
-                        .await?
-                        .map(|r| r.get(0));
-                    Ok(at_or_past == Some(true))
-                }
+            || async {
+                // The session is BORROWED across polls — `tokio_postgres::Client` is not `Clone`, and
+                // one connection for the whole wait is also the cheaper answer (no reconnect per poll).
+                let at_or_past: Option<bool> = standby
+                    .query_opt(
+                        "SELECT coalesce(synced AND NOT temporary \
+                                    AND confirmed_flush_lsn >= $1::text::pg_lsn, false) \
+                         FROM pg_replication_slots WHERE slot_name = $2",
+                        &[&x, &slot],
+                    )
+                    .await?
+                    .map(|r| r.get(0));
+                Ok(at_or_past == Some(true))
             },
         )
         .await
@@ -303,19 +304,21 @@ impl HaPair {
         wait_until(
             &format!("the standby to flush WAL up to {lsn}"),
             WAIT,
-            || {
-                let (standby, lsn) = (standby.clone(), lsn);
-                async move {
-                    let got: Option<bool> = standby
-                        .query_opt(
-                            "SELECT coalesce(flushed_lsn >= $1::pg_lsn, false) \
-                             FROM pg_stat_wal_receiver",
-                            &[&lsn],
-                        )
-                        .await?
-                        .map(|r| r.get(0));
-                    Ok(got == Some(true))
-                }
+            || async {
+                // `$1::text::pg_lsn`, not `$1::pg_lsn`: the position arrives as the TEXT the server
+                // printed (the repo's convention for LSNs — `src/pgsrc/slot.rs` reads every `pg_lsn`
+                // cell with `::text`), and tokio-postgres refuses to serialize a `&str` as `pg_lsn`.
+                // Saying the parameter is text and letting PostgreSQL do the cast is one round trip and
+                // no client-side codec.
+                let got: Option<bool> = standby
+                    .query_opt(
+                        "SELECT coalesce(flushed_lsn >= $1::text::pg_lsn, false) \
+                         FROM pg_stat_wal_receiver",
+                        &[&lsn],
+                    )
+                    .await?
+                    .map(|r| r.get(0));
+                Ok(got == Some(true))
             },
         )
         .await
@@ -337,9 +340,15 @@ impl HaPair {
         if !promoted {
             bail!("pg_promote returned false (the standby did not promote)");
         }
+        // ONE session for the whole wait (Client is not Clone, and a reconnect per 50 ms poll against a
+        // postmaster that is busy promoting itself is churn for nothing): a backend reads the recovery
+        // state from shared memory, so the same connection reports the change.
+        let probe = self.standby().await?;
         wait_until("the promoted standby to leave recovery", WAIT, || async {
-            let c = self.standby().await?;
-            let in_recovery: bool = c.query_one("SELECT pg_is_in_recovery()", &[]).await?.get(0);
+            let in_recovery: bool = probe
+                .query_one("SELECT pg_is_in_recovery()", &[])
+                .await?
+                .get(0);
             Ok(!in_recovery)
         })
         .await
@@ -380,19 +389,16 @@ impl HaPair {
         wait_until(
             "the promoted node to apply the cleared synchronized_standby_slots",
             WAIT,
-            || {
-                let probe = probe.clone();
-                async move {
-                    let setting: String = probe
-                        .query_one(
-                            "SELECT setting FROM pg_settings \
-                             WHERE name = 'synchronized_standby_slots'",
-                            &[],
-                        )
-                        .await?
-                        .get(0);
-                    Ok(setting.is_empty())
-                }
+            || async {
+                let setting: String = probe
+                    .query_one(
+                        "SELECT setting FROM pg_settings \
+                         WHERE name = 'synchronized_standby_slots'",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                Ok(setting.is_empty())
             },
         )
         .await?;

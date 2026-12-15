@@ -51,7 +51,10 @@ pgsrc_leg_env() { # the pair this row proves its claim on: brought up here, by t
                   # The standby's DSN is also the NEW primary's afterwards — promotion is in place, so
                   # the published port keeps hosting the same node out of recovery.
   local major=$1 out line
-  out=$(scripts/pg-ha-pair.sh reset "$major" 2>&1; scripts/pg-ha-pair.sh up "$major" 2>&1) || {
+  # `reset`, not `up`: a pair that already ran this row has a promoted node in it, and a promoted node
+  # cannot be promoted again — so the trio is brought back from scratch (volumes dropped, init redoes
+  # the basebackup) rather than reused. reset ends by bringing the trio up.
+  out=$(scripts/pg-ha-pair.sh reset "$major" 2>&1) || {
     printf '%s\n' "$out"
     echo "::error::$PGSRC_LEG: the $major HA pair did not come up (the stage that failed is named above)"
     exit 1
