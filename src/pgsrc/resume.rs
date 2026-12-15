@@ -14,9 +14,14 @@
 //!   answers and *where* its WAL stands; a replication session must answer this before anything
 //!   else, so an unauthenticated or half-open session fails the read rather than the verdict.
 //! * `TIMELINE_HISTORY <timeline>` → the history file of the current timeline, the server's own
-//!   words for *when* it branched off which older timeline: one line per hop,
-//!   `<left> <LSN> <reason...>`, the file `pg_wal/0000000T.history` that a real promote
-//!   writes. Timeline 1 has no history and gets no query.
+//!   words for *when* it branched off which older timeline: the file `pg_wal/0000000T.history`
+//!   that a real promote writes lists exactly timeline T's ancestors, each once, one line per
+//!   ancestor `<left> <LSN> <reason...>` — the LSN being the point where T's chain left that
+//!   ancestor. Ancestors are numbered in the order PostgreSQL allocated them (the next free id
+//!   above every file on disk), so the numbers name the ancestry rather than forming a
+//!   contiguous run: a single line `1 <lsn> …` in `00000003.history` is a real, complete file
+//!   (the promote that would have made 2 was abandoned, and 3 forked from 1). Timeline 1 has no
+//!   history and gets no query.
 //!
 //! The saved side is the `[g=…]` carried field of the cursor text (PR H1's grammar,
 //! [`crate::source::postgres::cursor`]): `system_identifier:database`, with the optional trailing
@@ -24,20 +29,21 @@
 //! identity and the database — the timeline is NOT saved yet (no PG cursor row has been written by
 //! a live engine at all; the config still refuses PostgreSQL sources until S5d-2, and the row that
 //! has to save it is `_lazyview_status.binlog_cursor`, the `TEXT` column
-//! [`crate::meta::postgres::save_position_sql` writes). Nothing here adds the timeline to the
-//! saved side (lv-super's ruling of 2026-12-15, `tmp/out/lvsuper/specs/pgsrc-h3-ruling.md` point
-//! 4): the [verdict] simply cannot fire its branch rule for a saved cursor that carries no
+//! [`crate::meta::postgres::save_position_sql`] writes). Nothing here adds the timeline to the
+//! saved side: the [verdict] simply cannot fire its branch rule for a saved cursor that carries no
 //! timeline, and says so rather than guessing one.
 //!
-//! The decision (the ruling's table, point 3 — each line has its own lib test):
+//! The decision (each line has its own lib test):
 //!
 //! * another cluster (`system_identifier` differs): **stop** — this server is not the one the
 //!   position came from, whatever its slot row looks like;
 //! * same cluster, same timeline: **go on** — [super::slot]'s slot check decides the rest;
-//! * same cluster, newer timeline, saved position at or before the point where that timeline
-//!   branched off the saved one: **go on** — that WAL is shared history, the promote inherited it;
-//! * same cluster, newer timeline, saved position *after* the branch point: **stop** — we applied
-//!   changes the new primary never had, and they cannot be replayed from here.
+//! * same cluster, saved timeline below the answer's, saved position at or before the point
+//!   where this server's history left that timeline (the file's line naming it): **go on** —
+//!   that WAL is shared history, the promote inherited it;
+//! * same cluster, saved position *after* that point — or on a timeline the file does not name
+//!   as an ancestor at all: **stop** — we applied changes this timeline never had, and they
+//!   cannot be replayed from here.
 //!
 //! A stop is a clean stop, in #781's shape: [ServerIdentity::message] says what happened, names
 //! the position and the point that makes it unreplayable, and points at the operator's one way
@@ -87,7 +93,7 @@ pub struct Saved {
 /// typo in some other field), and the trailing `timeline=<digits>` part counts as a timeline only
 /// spelled exactly that way — a `timeline=three` stays part of the database name, because
 /// inventing a timeline is exactly the guessing this module exists to refuse.
-#[allow(dead_code)] // the wiring follows (ruling point 6); the lib truth table and the live leg are its callers now
+#[allow(dead_code)] // the wiring follows; the lib truth table and the live leg are its callers now
 pub fn saved(cursor: &Cursor) -> Option<Saved> {
     if !cursor.is_some() {
         return None;
@@ -136,11 +142,10 @@ fn split_timeline(rest: &str) -> (String, Option<u32>) {
 /// `pg_wal/0000000T.history` behind it) is exactly these lines, written by a real promote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryLine {
-    /// The timeline that was left at this hop (the file's first field).
+    /// The timeline that was left at this entry (the file's first field). The file of timeline T
+    /// names exactly T's ancestors with this field, each once; a timeline the file does not name
+    /// is not an ancestor of T, whatever files elsewhere on the server's disk say.
     pub from: u32,
-    /// The timeline the fork created: PostgreSQL's own numbering, `from + 1` — a promote steps
-    /// up by one and never reuses a number.
-    pub to: u32,
     /// The LSN where it branched (the file's second field): WAL below this is the same history
     /// on both timelines, WAL at or after it on `from` exists on `from` only.
     pub at: u64,
@@ -150,18 +155,20 @@ pub struct HistoryLine {
 }
 
 /// Parse the text a `TIMELINE_HISTORY` answered with, the file's own grammar — recorded
-/// byte-for-byte from a promoted pg17.12 (the lib test embeds that file): one line per hop,
+/// byte-for-byte from a promoted pg17.12 (the lib test embeds that file): one line per ancestor,
 /// whitespace-separated `<left> <lsn> <reason...>`, empty and blank lines ignored (the file ends
-/// with a newline). The timeline a hop FORKS INTO is `left + 1` (PostgreSQL numbers promotes up
-/// by one), so the file needs no parent column — the chain to the server's current timeline T is
-/// `1 → 2 → … → T`, oldest hop first. Every line that is not whole is an error rather than a
-/// skipped line: a half-parsed history is a guessed branch point, and a guard that guesses is the
-/// thing the whole failover plan is written against. The LSN half goes through the crate's one
-/// LSN codec ([`super::slot::parse_cursor`]), the same refusal `pg_lsn` itself makes.
-#[allow(dead_code)] // the wiring follows (ruling point 6). Called today by the lib test on the
-                    // recorded two-hop file, and by the live leg on any server whose timeline is
-                    // above 1 — CI's three majors are all on timeline 1, so the multi-hop path is
-                    // pinned by the recorded bytes until a pg-ha flavor can promote (point 7).
+/// with a newline). The lines are the ancestors of the timeline the file belongs to, each once,
+/// oldest first, each with the point where that ancestor was left; the numbers name the ancestry
+/// without forming a contiguous run, because PostgreSQL allocates the next timeline id from the
+/// files on disk and an abandoned promote leaves its number behind. Every line that is not whole
+/// is an error rather than a skipped line: a half-parsed history is a guessed branch point, and a
+/// guard that guesses is the thing the whole failover plan is written against. The LSN half goes
+/// through the crate's one LSN codec ([`super::slot::parse_cursor`]), the same refusal
+/// `pg_lsn` itself makes.
+#[allow(dead_code)] // the wiring follows. Called today by the lib test on the recorded two-entry
+                    // file, and by the live leg on any server whose timeline is above 1 — CI's
+                    // three majors are all on timeline 1, so the multi-entry path is pinned by
+                    // the recorded bytes until a pg-ha flavor can promote.
 pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
     let mut lines = Vec::new();
     for (no, raw) in text.lines().enumerate() {
@@ -194,7 +201,6 @@ pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
         }
         lines.push(HistoryLine {
             from,
-            to: from + 1,
             at,
             reason: reason.join(" "),
         });
@@ -219,9 +225,10 @@ pub struct ServerFacts {
     /// saved position *ahead* of the live WAL end on the same timeline is the picture an
     /// operator wants to see named before anything else surprises them.
     pub xlogpos: u64,
-    /// `TIMELINE_HISTORY <timeline>`'s file parsed: the chain of branches that made the current
-    /// timeline, oldest hop first. Empty for timeline 1 — the original timeline has no history,
-    /// and the server is asked for none (no command is sent, not a failed one).
+    /// `TIMELINE_HISTORY <timeline>`'s file parsed: the ancestors of the server's current
+    /// timeline, each once with the point where it was left, oldest first. Empty for timeline 1 —
+    /// the original timeline has no history, and the server is asked for none (no command is
+    /// sent, not a failed one).
     pub history: Vec<HistoryLine>,
 }
 
@@ -235,10 +242,9 @@ pub struct ServerFacts {
 ///
 /// The follow-up that wires the guard (module doc) already holds its resume session and may read
 /// the same facts on it through [`facts_of`] instead of opening a second one.
-#[allow(dead_code)] // no production caller yet: the follow-up of lv-super's ruling point 6 (2026-12-15)
-                    // puts this beside S3c's one function once S3c is on main — see the module doc.
-                    // Today its caller is the live leg (tests/pgsrc_resume.rs), which reads the
-                    // facts off a real server and checks them against the catalog's own answers.
+#[allow(dead_code)] // no production caller yet: the wiring follows — see the module doc. Today
+                    // its caller is the live leg (tests/pgsrc_resume.rs), which reads the facts
+                    // off a real server and checks them against the catalog's own answers.
 pub async fn server_facts(
     dsn: &str,
     slot: &str,
@@ -350,7 +356,7 @@ fn history_text(rows: &[pgwire_replication::QueryRow]) -> Result<String> {
         .map(str::to_string)
 }
 
-/// The verdict of the identity half — the ruling's four answers (module doc), and nothing else.
+/// The verdict of the identity half — the four answers of the module doc, and nothing else.
 /// This type never says what happens to the slot or the views; it says whether the server that
 /// answered is allowed to have the WAL the saved position names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,10 +366,13 @@ pub enum ServerIdentity {
     /// ([`super::slot`]'s [`super::slot::ResumeVerdict`]) decides the rest, as it does whenever
     /// this module is quiet.
     GoOn,
-    /// The `system_identifier` we saved is not the one that answered: a different cluster — the
-    /// usual face of it is a connection string pointed at a standby or a restored copy while the
-    /// slot row says "mine". Whatever that row looks like, the WAL after the saved position was
-    /// written on the other cluster and never arrived here.
+    /// The `system_identifier` we saved is not the one that answered: a different cluster. The
+    /// id survives every copy of the same cluster — a physical standby, a base backup and a
+    /// point-in-time restore all KEEP it — so it differs after a fresh `initdb`, a dump restored
+    /// into a new cluster, a `pg_upgrade` (which starts the new cluster on its own WAL history,
+    /// so a saved position does not carry over), or a connection string that reaches another
+    /// server. Whatever the slot row looks like, the WAL after the saved position was written on
+    /// the other cluster and never arrived here.
     AnotherCluster {
         /// The digits the saved cursor carried.
         saved: String,
@@ -381,10 +390,11 @@ pub enum ServerIdentity {
         answered_timeline: u32,
         /// The saved LSN — the position that is beyond the branch.
         at: u64,
-        /// Where the saved timeline branched into this server's chain, when the history file says:
-        /// the position being *at or before* this point is what turns the same question into a
-        /// `GoOn`. `None` when the history never forked from the saved timeline at all (a sibling
-        /// or a future timeline) — then there is no shared point to name, only the absence.
+        /// Where this server's history left the saved timeline — the `at` of the history line
+        /// whose `from` is the saved timeline — when the file has such a line: the position being
+        /// *at or before* this point is what turns the same question into a `GoOn`. `None` when
+        /// the file never names the saved timeline as an ancestor (a sibling branch, a timeline
+        /// above the server's) — then there is no shared point to name, only the absence.
         branch_point: Option<u64>,
     },
     /// The saved cursor carries no cluster identity, so there is nothing to compare: this is
@@ -400,18 +410,18 @@ pub enum ServerIdentity {
 impl ServerIdentity {
     /// The one question the wiring asks: may the stream go on to the slot check. Anything else
     /// is a clean stop, and every stop's whole recovery path is in [`Self::message`].
-    #[allow(dead_code)] // the wiring's one question, until the follow-up of ruling point 6
+    #[allow(dead_code)] // the wiring's one question, until the guard is wired in
     pub fn is_go_on(&self) -> bool {
         matches!(self, ServerIdentity::GoOn)
     }
 
     /// The operator's whole line, in #781's shape (`super::slot::ResumeVerdict::message`): what
-    /// happened, what cannot be replayed and why recreating the slot does not bring it back, and
-    /// the one way out — start ONCE by hand with `LAZYVIEW_START_MODE=rebuild`. Nothing in these
-    /// lines touches the views or the saved cursor, and nothing here can: this module's only
-    /// statements are `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY`.
-    #[allow(dead_code)] // the wiring that prints it on a stop follows (ruling point 6); the
-                        // lib truth table pins these lines meanwhile
+    /// happened, what cannot be replayed and why, and the one way out — start ONCE by hand with
+    /// `LAZYVIEW_START_MODE=rebuild`. Each of the three once, so the line stays readable in a
+    /// log. Nothing in these lines touches the views or the saved cursor, and nothing here can:
+    /// this module's only statements are `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY`.
+    #[allow(dead_code)] // the wiring that prints it on a stop follows; the lib truth table pins
+                        // these lines meanwhile
     pub fn message(&self) -> String {
         match self {
             ServerIdentity::GoOn => "the server is the one the saved position names".to_string(),
@@ -421,15 +431,17 @@ impl ServerIdentity {
                 at,
             } => format!(
                 "the source answered as cluster {answered}, but the saved cursor was written on \
-                 cluster {saved}: this is a different cluster (a standby, a restored copy, a \
-                 connection string moved since the last run), and the WAL holding the changes \
-                 after {} does not exist here, so those changes cannot be replayed from this \
-                 server — a slot row that still looks usable does not change that. lazyview \
-                 stops here; it does not rebuild the views or move the saved cursor around a \
-                 cluster it cannot prove. The operator's play: confirm which cluster this stream \
-                 belongs on — if this one is right (the old one is gone), start ONCE with \
-                 LAZYVIEW_START_MODE=rebuild, which rebuilds the views from a new snapshot; \
-                 lazyview never does that by itself",
+                 cluster {saved}: a different cluster — a fresh initdb, a dump restored into a \
+                 new cluster, a pg_upgrade, or a connection string that reaches another server \
+                 (a physical standby, a base backup and a point-in-time restore of the same \
+                 cluster all keep this id, so they are not it). The WAL holding the changes \
+                 after {} was written on the other cluster, so those changes cannot be replayed \
+                 from here — a slot row that still looks usable does not change that, and a \
+                 pg_upgrade starts its new cluster on a new WAL history, so the saved position \
+                 does not carry over there either. lazyview stops here; it does not rebuild the \
+                 views or move the saved cursor. The operator's play: confirm which cluster this \
+                 stream belongs on, and if this one is right (the old one is gone), start ONCE \
+                 with LAZYVIEW_START_MODE=rebuild; lazyview never does that by itself",
                 super::slot::cursor_text(*at)
             ),
             ServerIdentity::BranchBeyond {
@@ -440,9 +452,9 @@ impl ServerIdentity {
             } => {
                 let where_it_split = match branch_point {
                     Some(point) => format!(
-                        "timeline {answered_timeline} branched off timeline {saved_timeline} at \
-                         {} — the WAL from that point up to {} was written on timeline \
-                         {saved_timeline} only",
+                        "the chain behind timeline {answered_timeline} left timeline \
+                         {saved_timeline} at {} — the WAL from that point up to {} was written \
+                         on timeline {saved_timeline} only",
                         super::slot::cursor_text(*point),
                         super::slot::cursor_text(*at)
                     ),
@@ -454,35 +466,32 @@ impl ServerIdentity {
                 };
                 format!(
                     "the saved position {} was applied on timeline {saved_timeline} of this \
-                     cluster, but the server answers as timeline {answered_timeline}: {where_it_split}. \
-                     The changes after the branch were consumed here and the new primary never \
-                     had them, so they cannot be replayed — recreating the slot does not bring \
-                     them back. lazyview stops here; it does not rebuild the views or move the \
-                     saved cursor around a timeline gap it cannot prove. The operator's play: \
-                     confirm the topology (the timeline history file is the evidence), and if \
-                     this timeline is the one to keep, start ONCE with \
-                     LAZYVIEW_START_MODE=rebuild, which rebuilds the views from a new snapshot; \
-                     lazyview never does that by itself",
+                     cluster, but the server answers as timeline {answered_timeline}: \
+                     {where_it_split}. Those changes were consumed here and the new primary \
+                     never had them, so they cannot be replayed — recreating the slot does not \
+                     bring them back. lazyview stops here and touches nothing. The operator's \
+                     play: confirm the topology (the timeline history file is the evidence), and \
+                     if this timeline is the one to keep, start ONCE with \
+                     LAZYVIEW_START_MODE=rebuild; lazyview never does that by itself",
                     super::slot::cursor_text(*at),
                 )
             }
             ServerIdentity::Unproven { why } => format!(
-                "the saved cursor carries no {why}, so this module cannot prove the position's \
-                 cluster matches the server that answered — and guessing would be resuming from \
-                 an unverifiable position, the exact failure the failover plan is written against. \
-                 The row that has to save it is _lazyview_status.binlog_cursor, the cursor text \
-                 crate::meta::postgres::save_position_sql writes (its [g=…] carried field is where \
-                 the identity lives; the timeline rides beside it as :timeline=N the same way). \
-                 lazyview stops here and touches nothing: not the views, not the saved cursor. \
-                 The operator's play: if the source is known-good (a fresh cluster this instance \
-                 built once upon), start ONCE with LAZYVIEW_START_MODE=rebuild, which rebuilds \
-                 the views from a new snapshot; lazyview never does that by itself"
+                "the saved cursor carries no {why}, so the guard cannot prove the position's \
+                 cluster matches the server that answered, and guessing would be resuming from \
+                 an unverifiable position. The row that has to save it is \
+                 _lazyview_status.binlog_cursor, the cursor text \
+                 crate::meta::postgres::save_position_sql writes (its [g=…] carried field is \
+                 where the identity lives; the timeline rides beside it as :timeline=N). \
+                 lazyview stops here and touches nothing. The operator's play: if the source is \
+                 known-good (a fresh cluster this instance built once upon), start ONCE with \
+                 LAZYVIEW_START_MODE=rebuild; lazyview never does that by itself"
             ),
         }
     }
 }
 
-/// The ruling's table, pure. `GoOn` means only what the module doc says it means — the identity
+/// The decision table, pure. `GoOn` means only what the module doc says it means — the identity
 /// half raised no objection — and the slot check beside it still has to answer for the position.
 ///
 /// * a saved identity that differs from the answer is [`ServerIdentity::AnotherCluster`], on any
@@ -492,15 +501,16 @@ impl ServerIdentity {
 ///   carry yet (module doc), and inventing one would fail every promoted server on a same-server
 ///   restart;
 /// * same cluster, saved timeline equal to the answer's: [`ServerIdentity::GoOn`];
-/// * newer timeline: the branch point is the line of the answer's history that **left** the
-///   saved timeline — that is the hop where the saved timeline split into this server's chain —
-///   and the saved position at or before it `GoOn`s, after it [`ServerIdentity::BranchBeyond`];
-/// * a saved timeline the history chain never forked from (a sibling branch), or one *ahead* of
-///   the server's own timeline (a server from before our branch): [`ServerIdentity::BranchBeyond`]
-///   with no point to name — the WAL is not here, and the history file is the server's proof of
-///   that.
-#[allow(dead_code)] // no production caller yet: the follow-up of lv-super's ruling point 6 (2026-12-15)
-                    // calls this in front of S3c's slot check at the one place S3c creates
+/// * different timeline: the file of the answer's timeline T names exactly T's ancestors, each
+///   once, so the branch point of the saved timeline S is **the line whose `from` is S** — the
+///   point where T's chain left S. The saved position at or before it `GoOn`s (shared history),
+///   after it [`ServerIdentity::BranchBeyond`];
+/// * a saved timeline the file never names (a sibling branch, one abandoned before its WAL
+///   mattered, or one *ahead* of the server's own timeline): no line, no ancestor, no branch
+///   point to name — [`ServerIdentity::BranchBeyond`]; the WAL is not here, and the history file
+///   is the server's proof of that.
+#[allow(dead_code)] // no production caller yet: the wiring will call this in front of S3c's slot
+                    // check at the one place S3c creates it
 pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
     let Some(saved_id) = saved.system_identifier.as_deref() else {
         return ServerIdentity::Unproven {
@@ -527,8 +537,9 @@ pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
         return ServerIdentity::GoOn;
     }
     if saved_timeline > facts.timeline {
-        // A timeline above the answer's cannot appear in the answer's history (that file ends
-        // at the server's own timeline): its WAL is by construction not here.
+        // A timeline above the answer's cannot be among the ancestors the answer's file lists
+        // (every ancestor was allocated before T was): its WAL is by construction not here, and
+        // a file that named such a line would be no proof to read a GoOn from.
         return ServerIdentity::BranchBeyond {
             saved_timeline,
             answered_timeline: facts.timeline,
@@ -536,18 +547,24 @@ pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
             branch_point: None,
         };
     }
-    // Older timeline: walk the history for the hop where the saved timeline forked into this
-    // server's chain. The chain is the file's hops followed from the server's own timeline
-    // downward (each hop's `to` is the timeline it created), so a line counts only when it LEAVES
-    // what the chain has reached — the line leaving saved_timeline is exactly the branch point the
-    // ruling names, never some other hop that happened to mention the number.
-    match branch_off(facts, saved_timeline) {
-        Some(point) if saved.at <= point => ServerIdentity::GoOn,
-        Some(point) => ServerIdentity::BranchBeyond {
+    // The answer's file is the server's own list of its ancestors. The line whose `from` is the
+    // saved timeline names exactly where this server's history left it — the one point that turns
+    // "the WAL after the saved position" into shared history or into a claim about a branch the
+    // server never carried. No such line is not a gap to walk around: the file lists ALL of T's
+    // ancestors, so an unlisted timeline is simply not one of them (timeline numbers may skip —
+    // PostgreSQL allocates the next free id and an abandoned promote leaves its number behind —
+    // and that must never read as a hole in the file).
+    match facts
+        .history
+        .iter()
+        .find(|line| line.from == saved_timeline)
+    {
+        Some(line) if saved.at <= line.at => ServerIdentity::GoOn,
+        Some(line) => ServerIdentity::BranchBeyond {
             saved_timeline,
             answered_timeline: facts.timeline,
             at: saved.at,
-            branch_point: Some(point),
+            branch_point: Some(line.at),
         },
         None => ServerIdentity::BranchBeyond {
             saved_timeline,
@@ -558,27 +575,6 @@ pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
     }
 }
 
-/// Where the chain of timelines leading to `facts.timeline` forked away from `saved_timeline`, as
-/// the history file says: follow the hops from the server's timeline down (each hop's `to` is the
-/// timeline it created) and return the branch LSN of the line that LEFT the saved timeline.
-/// `None` when the file's chain does not descend through it hop by hop — a file like that is no
-/// proof of anything, and stopping is the honest answer.
-fn branch_off(facts: &ServerFacts, saved_timeline: u32) -> Option<u64> {
-    let mut current = facts.timeline;
-    let mut branch: Option<u64> = None;
-    while current > saved_timeline {
-        let hop = facts.history.iter().find(|l| l.to == current)?;
-        if hop.from != current - 1 {
-            // The file's chain skips a timeline: no trustworthy branch point exists in a file
-            // like this, and `None` stops the stream.
-            return None;
-        }
-        branch = Some(hop.at);
-        current = hop.from;
-    }
-    branch
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,15 +583,17 @@ mod tests {
 
     /// The bytes of `00000003.history` recorded from a real promoted server — a `postgres:17.12`
     /// container of the very image `docker-compose.test.yml` pins for pg17 (digest
-    /// `sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9`), base-backupped,
-    /// recovered to an immediate target twice (two REAL promotes, `tmp/lvs-h3-record-history.sh`).
-    /// sha256 `25de7cadbe021f3259ca918e930f82350b6b5bf1b3f5403fc2d86d6890231b57`; the cluster that
-    /// wrote it reported `system_identifier` 7719574348750512156 and lives under
-    /// `tmp/out/lvs-pgsrc-h3/history/` with its provenance files. Embedded rather than loaded
-    /// because the fixture is the point: a promote has to be done once somewhere, and CI has no
-    /// HA flavor to do it in (lv-super's ruling point 7 — "a recorded real history file with more
-    /// than one entry"). Note the real file's quirks this parser must survive: tab separators and
-    /// a BLANK LINE between the two hops.
+    /// `sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9`), made once
+    /// outside the repo: initdb, write, `pg_basebackup`, restore with
+    /// `recovery_target=immediate, recovery_target_action=promote`, twice over — two REAL
+    /// promotes. sha256 of the file
+    /// `25de7cadbe021f3259ca918e930f82350b6b5bf1b3f5403fc2d86d6890231b57`; the cluster that wrote
+    /// it reported `system_identifier` 7719574348750512156. Embedded rather than loaded because
+    /// the fixture is the point: a promote has to be done once somewhere, and no flavor of
+    /// `docker-compose.test.yml` can promote a server, so the parser is pinned on bytes a real
+    /// promote wrote instead of on what the author believed the format to be. Note the real
+    /// file's quirks this parser must survive: tab separators and a BLANK LINE between the two
+    /// entries.
     const RECORDED_HISTORY: &str =
         "1\t0/2000190\treached consistency\n\n2\t0/3000120\treached consistency\n";
 
@@ -633,10 +631,10 @@ mod tests {
         saved(&cursor).expect("this cursor carries a position")
     }
 
-    // ---- the ruling's table, each line its own test (point 7: "lib truth table … each line,
-    // ---- and the exact branch point"), driven on the RECORDED history.
+    // ---- the decision table, each line its own test ("lib truth table … each line, and the
+    // ---- exact branch point"), driven on the RECORDED history.
 
-    /// Ruling line 1: another cluster (`system_identifier` differs) stops — on any timeline, and
+    /// Table line 1: another cluster (`system_identifier` differs) stops — on any timeline, and
     /// the message is #781's shape: what happened, what cannot be replayed, the rebuild-once way
     /// out. And nothing in it can be read as a `mark_unusable` instruction: a stop leaves views
     /// and the saved cursor as they were.
@@ -672,7 +670,7 @@ mod tests {
         );
     }
 
-    /// Ruling line 2: same cluster, same timeline — go on (the slot check decides the rest).
+    /// Table line 2: same cluster, same timeline — go on (the slot check decides the rest).
     #[test]
     fn same_cluster_same_timeline_goes_on() {
         let s = saved_on(0x0300_0400, Some(3));
@@ -680,9 +678,9 @@ mod tests {
         assert!(verdict(&s, &recorded_facts()).is_go_on());
     }
 
-    /// Ruling line 3, the boundary itself: the saved position AT the point where the server's
-    /// timeline branched off the saved one is still shared WAL — at goes on, and so does one
-    /// byte before it. (Timeline 2 → 3 forked at `0/3000120`, the recorded file's word.)
+    /// Table line 3, the boundary itself: the saved position AT the point where the server's
+    /// chain left the saved timeline is still shared WAL — at goes on, and so does one byte
+    /// before it. (The recorded file's line for timeline 2 puts that point at `0/3000120`.)
     #[test]
     fn at_or_before_the_branch_point_goes_on() {
         let at = saved_on(0x0300_0120, Some(2));
@@ -691,7 +689,7 @@ mod tests {
         assert_eq!(verdict(&before, &recorded_facts()), ServerIdentity::GoOn);
     }
 
-    /// Ruling line 4, the other side of the same line: one byte past the branch point is WAL the
+    /// Table line 4, the other side of the same line: one byte past the branch point is WAL the
     /// new primary never had — stop, and name both the branch point and the gone position.
     #[test]
     fn one_byte_past_the_branch_point_stops() {
@@ -720,10 +718,10 @@ mod tests {
         );
     }
 
-    /// The exact branch point per line: with a multi-hop recorded history (1 → 2 → 3), a position
-    /// saved on timeline 1 is judged against WHERE TIMELINE 1 LEFT the chain (`0/2000190`), not
-    /// the later fork into 3 — past the first fork stops, at it goes on, and the message names
-    /// the FIRST fork's point.
+    /// The exact branch point per entry: the recorded history names two ancestors (1 and 2), so
+    /// a position saved on timeline 1 is judged against WHERE TIMELINE 1 WAS LEFT (`0/2000190`),
+    /// not at the later fork into 3 — past the earlier point stops, at it goes on, and the
+    /// message names the earlier point.
     #[test]
     fn the_branch_point_is_the_saved_timelines_own_fork() {
         let facts = recorded_facts();
@@ -766,30 +764,66 @@ mod tests {
         assert!(msg.contains("LAZYVIEW_START_MODE=rebuild"), "{msg}");
     }
 
-    /// A history file whose chain skips a timeline is no proof of a branch point — the walk
-    /// returns `None` and the verdict stops (a corrupt history is not a licence to guess one).
+    /// Timeline numbers are allocated by `findNewestTimeLine` — the next free number above every
+    /// `*.history` file on disk — WITHOUT a history file of their own, so an abandoned promote
+    /// leaves its number behind: after a promote to 2 was abandoned, the next promote from
+    /// timeline 1 is timeline 3, and `00000003.history` is the SINGLE line `1 <lsn> <reason>`.
+    /// The file of timeline T lists exactly T's ancestors, each once, so this file must read as
+    /// the branch of 3 being where timeline 1 was left — at goes on, one byte past stops naming
+    /// `0/2000190` — and NOT as a hole in a `1 → 2 → 3` chain. A reader that assumes a promote
+    /// always steps up by one stops here and asks the operator for a full rebuild on a healthy
+    /// failover: this is the test that pins it not to.
     #[test]
-    fn a_history_chain_that_skips_a_timeline_stops_not_guesses() {
+    fn a_skipped_timeline_number_is_not_a_gap_in_the_history() {
         let facts = ServerFacts {
             history: parse_history("1\t0/2000190\treached consistency\n").expect("one whole line"),
-            ..recorded_facts() // timeline 3, but the file knows only the 1 → 2 hop
+            ..recorded_facts() // timeline 3: its chain left timeline 1 directly at 0/2000190
         };
-        let s = saved_on(0x0300_0121, Some(2));
-        let v = verdict(&s, &facts);
-        assert!(
-            matches!(
-                v,
-                ServerIdentity::BranchBeyond {
-                    branch_point: None,
-                    ..
-                }
-            ),
-            "a file missing the 2 → 3 hop proves nothing: {v:?}"
+        let at = saved_on(0x0200_0190, Some(1));
+        assert_eq!(
+            verdict(&at, &facts),
+            ServerIdentity::GoOn,
+            "at the fork is shared WAL"
+        );
+        let past = saved_on(0x0200_0191, Some(1));
+        assert_eq!(
+            verdict(&past, &facts),
+            ServerIdentity::BranchBeyond {
+                saved_timeline: 1,
+                answered_timeline: 3,
+                at: 0x0200_0191,
+                branch_point: Some(0x0200_0190),
+            },
+            "one byte past where timeline 1 was left is tl1-only WAL, whatever the number is",
         );
     }
 
-    // ---- what the saved side holds today (ruling point 4), and the honest verdicts when it
-    // ---- holds less than the branch rule would need.
+    /// The same single-line file, and a saved timeline it does not name: timeline 2 exists on
+    /// this server's disk (the abandoned promote wrote `00000002.history`), but `00000003.history`
+    /// lists only 1 — 3 branched from 1, not from 2 — so a position saved on 2 past the point
+    /// where 1 was left lies on WAL this timeline never had, and there is no branch point of 2 in
+    /// the file to name. Not listed as an ancestor = stop, never a guessed shared point.
+    #[test]
+    fn a_saved_timeline_the_history_does_not_name_stops() {
+        let facts = ServerFacts {
+            history: parse_history("1\t0/2000190\treached consistency\n").expect("one whole line"),
+            ..recorded_facts()
+        };
+        let s = saved_on(0x0300_0121, Some(2));
+        assert_eq!(
+            verdict(&s, &facts),
+            ServerIdentity::BranchBeyond {
+                saved_timeline: 2,
+                answered_timeline: 3,
+                at: 0x0300_0121,
+                branch_point: None,
+            },
+            "the file names 1 as the only ancestor of 3: 2 is not in this timeline's history",
+        );
+    }
+
+    // ---- what the saved side holds today, and the honest verdicts when it holds less than the
+    // ---- branch rule would need.
 
     /// A cursor with no `[g=…]` at all: no identity was ever recorded, so the module cannot say
     /// "another cluster" (the server said nothing about that — we did) and must not let the
@@ -878,11 +912,12 @@ mod tests {
         assert_eq!(saved(&Cursor::none(Flavor::Postgres)), None);
     }
 
-    // ---- the history file's grammar, on bytes a real server wrote (ruling point 7).
+    // ---- the history file's grammar, on bytes a real server wrote.
 
-    /// The recorded pg17.12 file, parsed to the digit: two hops from two REAL promotes, tab
-    /// separators, the blank line between them ignored, the reasons kept whole, and `to` derived
-    /// from PostgreSQL's own numbering (a promote steps up by one).
+    /// The recorded pg17.12 file, parsed to the digit: the two ancestors a two-promote history
+    /// names (1 and 2), tab separators, the blank line between them ignored, the reasons kept
+    /// whole — and nothing else: the line names the ancestor and the point where it was left,
+    /// which is all the file holds and all the guard may read from it.
     #[test]
     fn the_recorded_real_history_file_parses() {
         let h = parse_history(RECORDED_HISTORY).expect("a real file parses");
@@ -891,13 +926,11 @@ mod tests {
             vec![
                 HistoryLine {
                     from: 1,
-                    to: 2,
                     at: 0x0200_0190,
                     reason: "reached consistency".to_string(),
                 },
                 HistoryLine {
                     from: 2,
-                    to: 3,
                     at: 0x0300_0120,
                     reason: "reached consistency".to_string(),
                 },

@@ -52,7 +52,7 @@ pub(crate) mod relation;
 /// carries, and the clean stop (in #781's shape, rebuild-by-hand-once) when that server is another
 /// cluster or the saved position lies past the branch point of the timeline. Public like [`slot`]:
 /// the gated integration test (`tests/pgsrc_resume.rs`) drives it as the wiring will. No
-/// production caller yet — see the module doc and lv-super's ruling of 2026-12-15.
+/// production caller yet — the wiring follows; see the module doc.
 pub mod resume;
 /// The way the connect-time probes read a column out of a `tokio_postgres` row: `try_get`, so a type
 /// mismatch or an unexpected `NULL` is an `Err` and never a panic. `pub(crate)`, and no probe reads a
