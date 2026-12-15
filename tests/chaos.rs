@@ -4194,6 +4194,10 @@ fn chaos_tgt_pg_blackhole_mid_swap_incremental() {
 /// 3. The engine crashes there, with the write parked and not fenced. `t1` answers again and the lost
 ///    write goes through, late. The next run has to replay it from the saved position, and every
 ///    target is compared at convergence.
+///
+/// With `LAZYVIEW_SUPERVISOR=off` a target's retry runs inside the flush and nothing is fenced, so
+/// the flush does wait there and step 1 has no order to look at. That leg says so and checks the
+/// rest: the healthy targets still get the change, nothing owed is lost, and the replay is exact.
 async fn tgt_lost_write(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     let tag = "chaos_lostw";
     let db = ctx.new_db(tag).await?;
@@ -4289,8 +4293,15 @@ async fn tgt_lost_write(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
          ended by then: {fenced}",
         cut.elapsed().as_secs_f64()
     ));
+    let supervised = std::env::var("LAZYVIEW_SUPERVISOR").as_deref() != Ok("off");
+    if !supervised {
+        measured(format!(
+            "{tag}: the supervisor is off: no fence and no detached retry, so what the flush waits \
+             for is not asserted on this leg"
+        ));
+    }
     ensure!(
-        fenced == 0,
+        !supervised || fenced == 0,
         "{tag}: the change reached t2 only after {fenced} fence(s) of the dead t1 had run out: the \
          flush waited for them, and every healthy target with it"
     );
