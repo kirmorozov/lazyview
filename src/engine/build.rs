@@ -1428,6 +1428,10 @@ impl Engine {
             .cloned()
             .collect();
         for t in &swapped {
+            // Its new table is in place, so the target answers: the flush may write to it again.
+            if let Some(sup) = &self.sup {
+                sup.target_answered(t);
+            }
             if n.routine {
                 // The state row says `ready` already; only `refreshed_at` moves.
                 self.refreshed.insert(n.name.clone());

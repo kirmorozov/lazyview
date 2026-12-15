@@ -12,6 +12,7 @@ use crate::engine::{
 };
 use crate::lookback::Lookback;
 use crate::metrics::Metrics;
+use crate::supervisor;
 use crate::target;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -1930,7 +1931,7 @@ impl Engine {
                 self.lag_claim_seq += 1;
                 debug!(view = %g.name, target = %g.t, all = g.claimed_all, "lag refresh claimed");
                 // Prepared here: the lagging target's units are already resolved (its
-                // lookback is empty) and with `connect: false` nothing dials it — the
+                // lookback is empty) and with `detached: true` nothing dials it — the
                 // connect happens on the task, on the supervisor's pool.
                 g.p = Some(
                     self.prepare_refresh(
@@ -1941,7 +1942,7 @@ impl Engine {
                         &g.name,
                         &mut g.look,
                         None,
-                        false,
+                        true,
                     )
                     .await,
                 );
@@ -2193,6 +2194,28 @@ pub(super) fn met_row_lock_bound(e: &anyhow::Error, g: &mut Lag) -> bool {
     }
 }
 
+/// How a write the flush failed on target `t` enters the target's lag entry: the failures and the
+/// row-lock waits it starts with, and how long its first retry waits.
+///
+/// #416: a write the row-lock bound refused is the target ANSWERING at a bound we set, because a
+/// foreign transaction holds its rows. It paces the retry without starting `failures`, the counter
+/// that reports the target down at [`LAG_MAX_FAILURES`] — a busy target is not a down one (see
+/// [`met_row_lock_bound`], which decides the same thing for the target's own retries).
+///
+/// #785: a write the flush handed over ([`supervisor::TargetLost`]) is repeated by the target's own
+/// retry at once, in the place of the repeat the flush used to wait for. So nothing is counted yet:
+/// the retry that fails is the first failure, and the backoff and the down report after it run on
+/// the same clock as before.
+pub(super) fn first_failure(e: &anyhow::Error) -> (u32, u32, Duration) {
+    if supervisor::is_target_lost(e) {
+        (0, 0, Duration::ZERO)
+    } else if target::is_lock_wait_timeout(e) {
+        (0, 1, connect_retry_delay(1))
+    } else {
+        (1, 0, connect_retry_delay(1))
+    }
+}
+
 /// How long the reported position may stand still while the reader is ahead of it before the
 /// engine says *why* ([`Engine::report_floor_stall`]). Well past any bounded wait the engine
 /// itself takes — a connect cycle, a statement timeout — so the line means "something is owed and
@@ -2276,6 +2299,20 @@ pub(super) mod tests {
         assert!(!met_row_lock_bound(&gone, &mut g));
         assert_eq!(g.failures, 1);
         assert_eq!(g.lock_waits, 0);
+
+        // #785: how the write the flush itself failed on enters the entry. One it handed over is
+        // repeated at once and is no failure yet, so the down report does not come earlier than
+        // when the flush repeated it itself; the other two wait their backoff, as they did.
+        let lost = anyhow!("connection reset by peer")
+            .context(supervisor::TargetLost)
+            .context("target t1");
+        assert_eq!(first_failure(&lost), (0, 0, Duration::ZERO));
+        let (failures, lock_waits, wait) = first_failure(&held);
+        assert_eq!((failures, lock_waits), (0, 1));
+        assert!(wait > Duration::ZERO);
+        let (failures, lock_waits, wait) = first_failure(&collided);
+        assert_eq!((failures, lock_waits), (1, 0));
+        assert!(wait > Duration::ZERO);
     }
 
     /// The two directions the cursor's price has to get right, at the numbers the chaos legs

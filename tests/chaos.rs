@@ -4084,6 +4084,186 @@ fn chaos_tgt_blackhole_mid_swap_incremental() {
     });
 }
 
+/// #785: a target that dies while it holds a write of ours must cost the healthy targets nothing but
+/// the write that found out. A statement that was cut off may still be applied by the server, so
+/// nothing more may be written to that target until it is fenced, and a fence of a target that does
+/// not answer takes its whole bound (15 s). Main waited for that fence inside the flush, once for the
+/// lost write and again before the next view's write, and every target of every view waited with it.
+///
+/// The gate is the write's own wait: a transaction on `t1`, opened directly and not through the
+/// proxy, locks the rows of two views, so the engine's next write there parks at the server (the
+/// process list shows it). `t1` is then black-holed in both directions, and the test checks that the
+/// write is still parked: it is provably open when its link dies, and no fence can get through.
+///
+/// 1. A change committed after the cut must be on `t2` before any fence of `t1` has ended. That is
+///    an order of events and no measure of speed: on main the flush that carries the change starts
+///    only after the fence line, on any host.
+/// 2. What `t1` is owed is kept: its keys are on the lag buffer's gauge, and the reported position
+///    stays before the change whose write was lost.
+/// 3. The engine crashes there, with the write parked and not fenced. `t1` answers again and the lost
+///    write goes through, late. The next run has to replay it from the saved position, and every
+///    target is compared at convergence.
+async fn tgt_lost_write(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    let tag = "chaos_lostw";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    // Without the full-mode view: its rebuilds are builds, and what they wait for on a dead target
+    // is another question than what a flush waits for.
+    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+        .into_iter()
+        .filter(|s| s.kind == Kind::Incremental)
+        .collect();
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    // The server's own wait on the gate's row locks only has to outlast the arm and its read-back,
+    // which the check after the arm proves for this run.
+    ov.push(("LAZYVIEW_TARGET_LOCK_WAIT_MS".into(), "60000".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [
+        ("t1".to_string(), t1.clone()),
+        ("t2".to_string(), t2.clone()),
+    ]
+    .into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build on all three targets",
+    )
+    .await?;
+    let mut gate = t1.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    for view in ["w_items_direct", "w_item_entity_grp"] {
+        // Every row of the table and the gap behind the last one: an insert waits too.
+        let sql = format!("SELECT * FROM {} FOR UPDATE", ident(view));
+        let _: Vec<mysql_async::Row> = gate.query(sql).await?;
+    }
+    let mut c = db.conn().await?;
+    let (stmts, _) = items_txn(&ids, 5);
+    exec_all(&mut c, &stmts).await?;
+    let lost_at = server_position(&mut c).await?;
+    let filter = format!("DB = {} AND INFO LIKE 'INSERT%'", q(&t1.name));
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let parked = || {
+        let (poll, filter) = (&poll, &filter);
+        async move {
+            Ok(!session_ids(&mut *poll.lock().await, filter)
+                .await?
+                .is_empty())
+        }
+    };
+    wait_until(
+        "a write of t1 to park on the test's row lock",
+        FAULT_BUDGET,
+        parked,
+    )
+    .await?;
+    for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
+        toxi.arm(&p1, &Toxic::timeout(0).on(dir).named(name))
+            .await?;
+    }
+    ensure!(
+        parked().await?,
+        "{tag}: the write on t1 left the gate before the black hole was read back, so this run \
+         proves nothing"
+    );
+
+    // 1. The next change reaches t2 while the lost write is still unfenced.
+    let cut = Instant::now();
+    let (stmts, _) = items_txn(&ids, 5);
+    exec_all(&mut c, &stmts).await?;
+    wait_target_exact(
+        &db,
+        "t2",
+        &t2,
+        &specs,
+        "t2 to take the change committed after t1 died with a write open",
+        FAULT_BUDGET,
+    )
+    .await?;
+    let fenced = log_lines_about(&eng.log_path, "endpoint=t1", "could not confirm");
+    measured(format!(
+        "{tag}: t2 exact {:.1} s after t1 was cut off with a write open; fences of t1 that had \
+         ended by then: {fenced}",
+        cut.elapsed().as_secs_f64()
+    ));
+    ensure!(
+        fenced == 0,
+        "{tag}: the change reached t2 only after {fenced} fence(s) of the dead t1 had run out: the \
+         flush waited for them, and every healthy target with it"
+    );
+
+    // 2. t1 is owed what it missed, on the buffer the lag budget bounds, and the position says so.
+    let m = eng.metrics.clone();
+    wait_until(
+        "the keys t1 is owed to show on the lag buffer's gauge",
+        FAULT_BUDGET,
+        || {
+            let m = m.clone();
+            async move { Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) > 0) }
+        },
+    )
+    .await?;
+    let applied = eng.applied();
+    ensure!(
+        applied.as_ref().is_some_and(|a| a < &lost_at),
+        "{tag}: the reported position {applied:?} passed {lost_at:?}, the end of the change whose \
+         write t1 lost"
+    );
+
+    // 3. A crash with the write parked. The lost write lands late, and the next run replays.
+    eng.check_alive()?;
+    eng.crash().await?;
+    for name in ["bh_up", "bh_down"] {
+        toxi.remove_toxic(&p1, name).await?;
+    }
+    exec(&mut gate, "COMMIT").await?;
+    gate.disconnect().await.ok();
+    let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
+    let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    wait_ready(&mut c, &mut eng, &names, t_ready()).await?;
+    let before = eng.snapshot();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the crash, t1 answering again",
+    )
+    .await?;
+    assert_no_rebuilds(&eng, &db, &specs, &before, tag)?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_tgt_lost_write_holds_no_healthy_target() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_tgt_lost_write_holds_no_healthy_target",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_lost_write(&ctx, &toxi).await
+        },
+    );
+}
+
 /// #530: a target that stops answering while the declared-index pass has a statement in flight on
 /// it must cost that target's turn of the pass alone. Main ran the pass inside the binlog loop's
 /// flush, on its own connection to each target, so a statement there that never returned held every

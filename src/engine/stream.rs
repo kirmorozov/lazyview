@@ -1178,6 +1178,9 @@ impl Engine {
             }
         }
         if let Some(sup) = &self.sup {
+            // A write the last flushes lost and parked is fenced before the lock goes (#785): the next
+            // instance writes the same rows, and ours must not land after them.
+            sup.fence_parked_writes().await;
             sup.disconnect().await;
         }
         for s in &self.slots {
