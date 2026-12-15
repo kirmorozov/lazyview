@@ -30,10 +30,9 @@
 //! (`lvsrc_resume_*_<rand>`) and are never made, because the identity read is two commands that
 //! touch no state — and the leg asserts afterwards that no slot by the probe name exists, so a
 //! guard that quietly started creating one would fail here. The promotion itself (the timeline
-//! actually advancing) waits for the pg-ha flavors that can promote (lv-super's ruling of
-//! 2026-12-15, point 7): no flavor in `docker-compose.test.yml` today does, so the live history
-//! here is timeline 1's empty one and the multi-hop file is pinned in the lib truth table from a
-//! recorded real promote.
+//! actually advancing) waits for the pg-ha flavors that can promote: no flavor in
+//! `docker-compose.test.yml` today does, so the live history here is timeline 1's empty one and
+//! the multi-entry file is pinned in the lib truth table from a recorded real promote.
 //!
 //! Gated like every other PostgreSQL leg: `LAZYVIEW_TEST_PG_DSNS` lists the servers, and
 //! `LAZYVIEW_TEST_REQUIRE_PG=1` (which the CI `integration-pgsrc` job always sets) turns a missing
@@ -51,8 +50,9 @@ use lazyview::source::{Cursor, Flavor};
 use tokio_postgres::Client;
 
 /// One scalar from an ordinary SQL session, as text. `try_get` into an `Option<String>` on every
-/// read (lv-super's rule of 2026-12-09 for PostgreSQL rows: `get` PANICS on a type mismatch or an
-/// unexpected NULL, and a panic here would take the whole suite down instead of failing one leg).
+/// read: `get` PANICS on a type mismatch or an unexpected NULL, and a panic here would take the
+/// whole suite down instead of failing one leg (the two reads of #667 are why this crate bans
+/// `get` on PostgreSQL rows).
 async fn scalar(admin: &Client, sql: &str) -> Result<String> {
     let row = admin
         .query_one(sql, &[])
@@ -198,8 +198,11 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
             after
         );
         // The history file: timeline 1 has none and gets no command (the module sends none), and
-        // any file the server does answer with has to be the contiguous chain a promote writes —
-        // each hop leaves where the previous one arrived, oldest first.
+        // any file the server does answer with has to be the list a promote writes — the file of
+        // timeline T names exactly T's ancestors, each once, oldest first, each with the point
+        // where it was left. Timeline NUMBERS may skip (PostgreSQL allocates the next free id from
+        // the files on disk, so an abandoned promote leaves its number behind), so the assertions
+        // are the shape that holds for every real file, not a contiguous 1 → 2 → … chain.
         if facts.timeline == 1 {
             assert!(
                 facts.history.is_empty(),
@@ -208,40 +211,30 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
                 facts.history
             );
         } else {
-            for (i, hop) in facts.history.iter().enumerate() {
-                assert_eq!(
-                    hop.to,
-                    hop.from + 1,
-                    "{}: a promote steps the timeline up by one: {:?}",
-                    server.flavor,
-                    facts.history
-                );
-                assert_eq!(
-                    hop.from,
-                    i as u32 + 1,
-                    "{}: the hops list the chain to timeline {} in order, oldest first: {:?}",
-                    server.flavor,
-                    facts.timeline,
-                    facts.history
-                );
-                assert!(
-                    !hop.reason.is_empty(),
-                    "{}: every real history line ends with the server's own words: {:?}",
-                    server.flavor,
-                    hop
-                );
-            }
-            assert_eq!(
-                facts
-                    .history
-                    .last()
-                    .map(|h| h.to)
-                    .expect("a timeline above 1 has a history"),
-                facts.timeline,
-                "{}: the file's chain ends where the server stands: {:?}",
+            assert!(
+                !facts.history.is_empty(),
+                "{}: a timeline above 1 has a history file, and the server answered without one: \
+                 {:?}",
                 server.flavor,
                 facts.history
             );
+            let mut prev = 0u32; // timeline ids start at 1, so the first ancestor clears this
+            for entry in &facts.history {
+                assert!(
+                    entry.from > prev && entry.from < facts.timeline,
+                    "{}: the file lists T's ancestors once each, older than T and oldest first: \
+                     {:?}",
+                    server.flavor,
+                    facts.history
+                );
+                prev = entry.from;
+                assert!(
+                    !entry.reason.is_empty(),
+                    "{}: every real history line ends with the server's own words: {:?}",
+                    server.flavor,
+                    entry
+                );
+            }
         }
         // The read itself created nothing on a shared server.
         assert_no_slot(&admin, &slot)
@@ -297,8 +290,8 @@ async fn pgsrc_resume_verdict_against_the_server_that_answered() {
         "the server that printed this identity is the server the position names"
     );
 
-    // The same position on the same timeline: still GoOn (the branch rule fires on a *newer*
-    // timeline only, and the file's chain must carry the saved one).
+    // The same position on the same timeline: still GoOn (the branch rule fires only when the
+    // saved timeline differs from the answer, and even then only on a timeline the file names).
     let same_tl = resume::saved(&cursor(&format!(
         "{text}[g={}:lvsrc_resume:timeline={}]",
         facts.system_identifier, facts.timeline
@@ -337,8 +330,8 @@ async fn pgsrc_resume_verdict_against_the_server_that_answered() {
         "a stop never unusables: {msg}"
     );
 
-    // A saved timeline above the server's own: its WAL cannot be here, and the history file (which
-    // ends at the server's timeline) has no point to name.
+    // A saved timeline above the server's own: every ancestor in the answer's file was allocated
+    // before T, so the file cannot name this one and there is no point to name.
     let ahead = resume::saved(&cursor(&format!(
         "{text}[g={}:lvsrc_resume:timeline={}]",
         facts.system_identifier,

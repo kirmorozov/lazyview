@@ -22,14 +22,14 @@
 # branch rule has no live cursor to fire on yet, which the PR body states as today's gap).
 #
 # What this leg deliberately does NOT do is promote anything: no flavor of
-# docker-compose.test.yml is an HA flavor (lv-super's ruling of 2026-12-15, point 7), so no row of
-# this matrix can move a timeline, and the multi-hop history file the branch rule needs is pinned
-# in the lib truth table from bytes recorded off a real promoted pg17.12 (two real promotes; the
-# provenance files sit beside the recorder). What is provable here is that the two commands are
-# spoken on a real session, that their answers are the server's own, and that the read creates
-# nothing: the slot and publication names are per-run probes that are never created, and the leg
-# asserts afterwards that no slot by the probe name exists — a guard that quietly started creating
-# state it does not own turns this red.
+# docker-compose.test.yml is an HA flavor, so no row of this matrix can move a timeline, and the
+# multi-entry history file the branch rule needs is pinned in the lib truth table from bytes
+# recorded off a real promoted pg17.12 (two real promotes, recorded offline once outside the repo;
+# the fixture's provenance — image, version, sha256 — is in the test's doc comment). What is
+# provable here is that the two commands are spoken on a real session, that their answers are the
+# server's own, and that the read creates nothing: the slot and publication names are per-run probes
+# that are never created, and the leg asserts afterwards that no slot by the probe name exists — a
+# guard that quietly started creating state it does not own turns this red.
 #
 # REQUIRE_PG=1 (what the runner exports for a bound major) so a missing server fails, STRICT=pgsrc_
 # so a SKIP fails, and the by-name grep beside the runner's count gate. Both tests need a
