@@ -1369,6 +1369,9 @@ fn key() -> crate::catalog::TableRef {
 /// three layouts; every other measured release, every unmeasured one and the MySQL family log
 /// the full catalog (no reconciliation, no setup refusal). An unmeasured MariaDB release, and a
 /// measured full-catalog one, refuse a base-only image at the event; a compacting one maps it.
+/// PostgreSQL is the protocol's rule, not a release's (S2j): every version answers the identity
+/// and the base-only layout and refuses nothing, and the arm decides what the executor gate
+/// (`exec::Dedup::layout_refusal`) lets a plan take — so it is pinned here, where CI runs it.
 #[test]
 fn image_layouts_matrix() {
     use crate::source::{image_layouts, refused_layout, Skip};
@@ -1419,6 +1422,26 @@ fn image_layouts_matrix() {
             "the MySQL family logs generated columns in every image: {version}"
         );
         assert_eq!(refused_layout(flavor, version), None, "{version}");
+    }
+    // The PostgreSQL arm is not release-dependent, so one row per major the fixtures capture is
+    // enough to pin the whole arm: pgoutput publishes a relation's columns *except its generated
+    // ones* (probed live on 17.12, see `source::image_layouts`), so a table with no generated
+    // column is the identity layout and one with a generated column is the base-only one. This
+    // slice is what `exec::Dedup::layout_refusal` decides on: drop `Skip::Base` from the arm and
+    // a plan reading past the omitted column reaches the core with a compacted image to index by
+    // catalog position — this assert is what catches that before any suite could.
+    for version in ["17.12", "18.7", "19.0"] {
+        assert_eq!(
+            image_layouts(Flavor::Postgres, version),
+            vec![Skip::None, Skip::Base],
+            "pgoutput omits every generated column from the Relation message and the tuples: {version}"
+        );
+        assert_eq!(
+            refused_layout(Flavor::Postgres, version),
+            None,
+            "the two layouts above are the family's whole answer: a base-only image of it is \
+             believed, never refused ({version})"
+        );
     }
 }
 
