@@ -1087,7 +1087,12 @@ in a key), or the key does not fit the index budget of the view's targets (decla
 or shorter columns: lazyview never adds a prefix a declaration did not write). Every refusal is
 inert like a failed index: one `ERROR`, one record, the view stays `ready` and keeps its rows, and
 nothing is retried until the text changes (the clause's own, or the view's statement) — a later
-build never re-attempts what the operator was already told no to.
+build never re-attempts what the operator was already told no to. The set a declaration has to
+name is the **reduced** unit, not the `GROUP BY` as written: a `GROUP BY` the view is unique by can
+be wider than the unit the analyzer kept, so over `customers` with `PRIMARY KEY (id)` a view
+grouped by `c.id, c.name` accepts `PRIMARY KEY (id)`, while the two-column list is the refusal
+above — another set of columns ([`plan_pk`](../src/target/decls.rs); [which view tables get a
+`PRIMARY KEY`](#which-view-tables-get-a-primary-key) says how the unit is reduced).
 
 What *changes which key* a clause declares is skipped, not refused, exactly as an index lazyview
 cannot mean is: an expression (functional) part, a prefix length `col(4)`, a per-column
