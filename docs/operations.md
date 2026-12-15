@@ -230,6 +230,33 @@ that opens the new connection. The policy is public (`supervisor::Policy`, with
 `config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can compute the same bound instead of
 hard-coding a number.
 
+A lock conflict inside a chunk's writes is one of those overload errors on a MySQL target:
+1213 (a deadlock) and 1205 (a lock wait timeout) are in the transient list — the MySQL server's
+codes (`is_transient`, [`src/source/mod.rs`](../src/source/mod.rs)) — so the try is repeated under
+`Policy::STATEMENTS`, and since the write had begun its connection is dropped and its backend
+fenced before the next try (`fenced`, [`src/supervisor.rs`](../src/supervisor.rs)). Its WARN names
+the statement that met the conflict — the one question such a line has to answer (`mv::LockConflict`,
+[`src/mv.rs`](../src/mv.rs)) — as the statement's first 300 characters, the tail of a longer one
+replaced by `… (N bytes)`. Row values never appear in it, since they are bound; the key values an
+integer unit's filter inlines (`42,43`, or a `BETWEEN` range) do. The shape of the line:
+
+```text
+writing to target t1: ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction (lock conflict in the statement `DELETE FROM `db`.`v` WHERE (`k`) IN (?,?… (4113 bytes)`); retry 1 of 3
+```
+
+Two of lazyview's own writers are not meant to produce it: every writer of a chunk takes its row
+locks in the target's own index order ([internals](internals.md), #331). So such a line names
+someone else's transaction on the target table — your own writes to it, a bulk load, a DDL — or
+one of the cases where that order is only an approximation: text beyond Latin-1, a case-sensitive
+collation outside the UCA, a PostgreSQL target's database collation. On a MySQL target the retry
+absorbs it and the write converges, so a line on its own is not a failure; one that comes back on
+every flush, or names a statement you did not expect, is worth an issue. On a PostgreSQL target
+the same crossing is the server's own deadlock (SQLSTATE 40P01) or serialization failure (40001),
+and that transient list holds the MySQL codes only: there the statement is neither repeated nor
+named, the write fails where it stands and the next flush re-runs it (#772), so the sign to watch
+is the refresh's own failure line — `refresh failed: …; retrying in …` — coming back on every
+flush.
+
 ## Metrics
 
 `/metrics` in Prometheus format. With `LAZYVIEW_HEALTH_TOKEN` set, Prometheus needs the same token:
@@ -333,6 +360,23 @@ never re-plans or rebuilds, so the per-view streak is `lazyview_view_refresh_fai
 expected event, never a fault. `cascade_children_named` and `cascade_gap_mark_all` count gap-window
 parent changes whose vanished children the cascade cache could, respectively could not, name from
 the materialized table — the latter is the fallback that costs a whole-view refresh.
+
+The source can also end the dump thread while the run is only busy. The loop keeps reading the
+stream while a flush runs, but only until the read-ahead queue reaches its event and byte bounds
+([performance](performance.md#memory-what-is-bounded-and-by-what)); past them nothing is read from the
+binlog connection until that flush has written its batch, and the source's dump thread spends the
+whole pause blocked in a write to it. The source gives up on a blocked dump write after
+`net_write_timeout`, which it takes from the **session** of the connection that requested the dump —
+the global of both families is 60 s — so a run whose targets are slower than that loses the stream
+to nothing but its own pause: a reconnect round (`stream_reconnect_transient` or `_closed`) and a
+re-read from the saved boundary, with nothing wrong on the source and nothing lost by it. That is
+what [`LAZYVIEW_NET_WRITE_TIMEOUT_MS`](configuration.md#tuning) is for: it reaches the source as a
+session setting of the replication connection, in effect before the dump is asked for, so the source
+holds the blocked write open for as long as this run's own worst pause needs. It is per connection,
+so it changes nothing about any other session on that server, and unset it sends no statement at all.
+The pattern is recognizable in these counters: `binlog_backpressure` rising while
+`stream_reconnect_transient` or `_closed` rises with it is the stream waiting on a full queue and the
+source ending the write on the far side of it.
 
 Per connection pool of concurrent refreshes, labelled
 `{pool="read|write", endpoint="source|<target>"}`: `lazyview_supervisor_limit`, `_max` (pool
