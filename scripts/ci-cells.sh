@@ -661,6 +661,16 @@ src/lib.rs                               base lts
 # suite, and the nightly table (nightly.yml) stays the advisory report it is. The suite's own rule
 # gained `pg` (the shape of tests/indexes.rs and tests/xa.rs above) so rule 2 routes a change to
 # this suite to the job that runs its PostgreSQL leg.
+# idx_pg_interrupted_index_build_converges_after_restart (#278 pg-parity row 2, 2026-12-14) is the
+# twin of idx_pg_concurrently_invalid_swept two rows below and takes the same routing for the same
+# reason: its subject is a CREATE INDEX CONCURRENTLY on a PostgreSQL TARGET that the engine loses to
+# kill -9, so no cell has a server it could run against. A cell would only print a SKIP, and
+# STRICT=idx_ (the indexes step of shard D) turns a SKIP of an idx_ test into a FAILED one — a red
+# that says nothing about the feature, the run 47557707367 class of the xa leg above. It is a leg of
+# pg and pgall: the ci.yml step "indexes (postgres target)" of integration-pg runs it for real, on
+# the mysql84 next to pg17 (full tier) or pg19 (fast tier) pair that step already boots, and counts
+# its PG-LEG line with the rest (tests/common/pg.rs leg_ran, and the n > 0 refusal of that step).
+# Shard D filters it by name in its own step, where the comment at the step says why.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -693,6 +703,7 @@ read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
+indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
