@@ -61,7 +61,7 @@ mod common;
 use common::pg;
 use lazyview::pgoutput::{self, Column, Message, OldTuple};
 use lazyview::pgsrc::slot::{self, Slot};
-use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::source::{Flavor, SourceCaps};
 use std::time::{Duration, Instant};
 use tokio_postgres::Client;
@@ -512,6 +512,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on this run's publication: catalog session, slot, walsender session");

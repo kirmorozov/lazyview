@@ -171,6 +171,7 @@ PGSRC_LEGS_PINNED=(
   slot
   slot-lost
   smoke
+  stream-admission
   transport
   transport-tls-pg17-tls
   truncation

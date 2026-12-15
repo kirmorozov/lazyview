@@ -361,12 +361,47 @@ and dropped, with `drop` idempotent; its second test makes the same failover ass
 slot the walsender command `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput (SNAPSHOT 'nothing',
 FAILOVER true)` makes, and checks the text lazyview prints for an operator's slot that lacks the
 flag — `ALTER_REPLICATION_SLOT <slot> (FAILOVER true)`, run on a replication connection, never a
-write to `pg_replication_slots`, which is a view. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs both tests
-by name in `integration-pgsrc`'s leg "slot lifecycle (pg17 + pg18 + pg19, blocking)"
-(`scripts/pgsrc-legs.d/09-slot-lifecycle.sh`) — the only
-job that runs them, since a group cell has no PostgreSQL source to create a slot on:
+write to `pg_replication_slots`, which is a view. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs six cases
+of this binary by name in `integration-pgsrc`'s leg "slot lifecycle (pg17 + pg18 + pg19, blocking)"
+(`scripts/pgsrc-legs.d/09-slot-lifecycle.sh`) — the two above, and the four that make a foreign
+slot a refusal rather than a takeover: a slot of our name that is physical, that carries another
+plugin, or that belongs to another database, and dropping a slot this instance did not create. It
+is the only job that runs them, since a group cell has no PostgreSQL source to create a slot on:
 `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin on `tests/pgsrc_slot.rs` and
-`src/pgsrc/slot.rs` route that), `pgsrc_source_select` (the S3b build read of a PostgreSQL source
+`src/pgsrc/slot.rs` route that. The lost-slot case (row 11 of the PostgreSQL-as-source parity
+inventory) makes PostgreSQL kill the slot for real rather than simulate the row that says so: the
+case puts `max_slot_wal_keep_size` on the SERVER (`ALTER SYSTEM` + `pg_reload_conf`, waited for on
+a fresh session: the setting is `sighup` in `pg_settings` — server-wide, applied by the reload with
+no restart, and a session `SET` is the one route that cannot change it), writes WAL past the slot's
+`restart_lsn` on both sides of giving it a resume position
+(`pg_replication_slot_advance`, so there IS a position to lose) and issues the `CHECKPOINT` that
+recycles that WAL — the statement PostgreSQL's own `CreateCheckPoint()` invalidates slots from, so
+the trigger is the server's code path and nothing in the case sleeps or hopes. The row must then
+agree read two ways: the server's own columns (`wal_status` `lost` or `unreserved`,
+`invalidation_reason = wal_removed`, `confirmed_flush_lsn` still printed) and this module's
+(`Slot::resume_verdict` → `ResumeVerdict::Lost`, naming the slot, the cause and the gone position),
+beside the shape with no row at all — dropped, so no position to name (`ResumeVerdict::Gone`).
+Neither path moves `Metrics::full_rebuilds`, with the control that the counter does move when a
+build is recorded: no engine runs in this binary, so without the control a `0` would only say an
+untouched atomic. Only this module reads the verdict — a running engine consults nothing of it, so
+nothing here is documented as an operator recovery an engine performs. CI runs that case by name
+per major in `integration-pgsrc`'s leg "slot lost (pg17 + pg18 + pg19, blocking)"
+(`scripts/pgsrc-legs.d/09b-slot-lost.sh`) — the only job that runs it, on the same `pgsrc` route as
+the cases above. It is a leg file of its own, although it is the same binary as the lifecycle leg,
+because it bounds WAL retention for the whole SERVER: reserved WAL is counted against the server's
+position, so the WAL it writes and the checkpoint it forces decide the fate of every slot on the
+box; one file per leg means its own invocation of the binary, so no other test is streaming while
+the bound is on (every test of the binary also takes its turn on the server under the `SERVER`
+lock, for the runs that invoke it some other way), and a guard whose `Drop` takes the bound off on
+every exit path keeps a process that died mid-leg from leaving the bound standing for whoever runs
+next. A PostgreSQL position is read as a value and never compared as text:
+[`parse_cursor`](../src/pgsrc/slot.rs) accepts both spellings because pg17 and pg18 print
+`0/3246BD0` where pg19 prints `0/03246BD0` (19 pads the low half to eight digits), so a STRING
+compare of a position read out of a server row against our own rendering of it is a check whose
+verdict depends on how many significant digits the WAL happened to reach — which is how this case
+first showed, red on pg19 and green on pg17 and pg18, that green being luck of the position rather
+than any property of those majors, until the comparison went through the parse),
+`pgsrc_source_select` (the S3b build read of a PostgreSQL source
 (#57): each of its seven cases takes one view definition through the real pipeline —
 `parse_definition` / `referenced_tables` / `plan` over a catalog the test reads from `pg_catalog`
 (`pg_attribute`, `format_type`, `pg_index`) — renders the plan with `ViewPlan::select_sql`, hidden
@@ -1168,7 +1203,9 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   `pg14`–`pg16` are gone from `docker-compose.test.yml` as well: the target floor of 2026-12-06
   left them no target code either), with the
   logical-replication smoke, the `pgsrc_transport` walsender legs (stream + ack, transaction
-  boundaries + heartbeat, and a TLS leg against `pg17-tls`), the `pgsrc_slot` slot lifecycle, the
+  boundaries + heartbeat, and a TLS leg against `pg17-tls`), the `pgsrc_slot` slot lifecycle and its
+  lost-slot leg — that one its own file, because it bounds WAL retention for the whole server
+  (the `pgsrc_slot` entry above) — the
   `pgsrc_ha` failover-readiness verdict, the `pgsrc_items` item streams, the `pgsrc_preflight`
   connect probes, the `pgsrc_cursor` cursor
   grammar and the `pgsrc_source_select` build read as leg files — one per row of its matrix, in
