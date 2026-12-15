@@ -557,18 +557,35 @@ async fn the_pool_bounds_its_backends_publishes_them_and_ages_them_out() {
             "{}: and the pool says it holds nothing",
             server.flavor
         );
-        let listed = db
-            .rows(&format!(
-                "SELECT 'x' FROM pg_stat_activity WHERE pid = {pid}"
-            ))
-            .await
-            .unwrap();
+        // The server's own side of the same fact, asked until it is true. Our `Drop` ends OUR side of
+        // the socket; the server removes the backend from `pg_stat_activity` a moment later, and on a
+        // host at load 30 that moment is longer than one read, which is how this leg used to go red by
+        // itself with the gauges green. A poll on the event with the same deadline as the gauge above —
+        // nothing here sleeps to pass time. (A read that expects a pid to be THERE needs no loop: a
+        // live backend is listed before anything could remove it, which is why the `pid IN (…)` check
+        // of the bound leg above stays a single read.)
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let listed = db
+                    .rows(&format!(
+                        "SELECT 'x' FROM pg_stat_activity WHERE pid = {pid}"
+                    ))
+                    .await
+                    .unwrap();
+                if listed.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{}: the server never removed the aged-out backend (pid {pid}) within 20 s",
+                server.flavor
+            )
+        });
         db.cleanup().await;
-        assert!(
-            listed.is_empty(),
-            "{}: the server agrees the aged-out backend is gone (pid {pid})",
-            server.flavor
-        );
     }
 }
 
