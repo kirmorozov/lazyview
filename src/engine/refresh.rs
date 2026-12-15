@@ -626,7 +626,15 @@ impl Engine {
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
             note_target_write_err(&self.targets, &self.metrics, t, e);
-            warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
+            if supervisor::is_target_lost(e) {
+                // Said once for the target when this flush ends ([`Engine::report_outages`]).
+                debug!(view = %name, target = %t, "write failed: {e:#}; retrying");
+                if let Some(x) = self.targets.get_mut(t) {
+                    x.outage.lost(s.def_id, e);
+                }
+            } else {
+                warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
+            }
             l.behind.remove(t.as_str());
             let (failures, lock_waits, wait) = first_failure(e);
             l.lag.entry(t.clone()).or_insert(Lag {

@@ -95,6 +95,8 @@ struct Target {
     /// period without touching the write connection's fail-fast state.
     ddl_retry_at: Option<Instant>,
     ddl_failures: u32,
+    /// What the log says about this target not answering (#785).
+    outage: lag::Outage,
 }
 
 struct Version {

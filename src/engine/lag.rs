@@ -8,14 +8,15 @@ use crate::engine::flush::units_bytes;
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::INT_KEY_BYTES;
 use crate::engine::{
-    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, Refreshed, RoundDebt, Slot, Version,
+    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, Refreshed, RoundDebt, Slot, Target,
+    Version,
 };
 use crate::lookback::Lookback;
 use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -1564,6 +1565,13 @@ impl Engine {
         match r {
             Ok(r) if r.failed.is_empty() => {
                 s.idx_collided.retain(|(x, _)| *x != t);
+                let def_id = s.def_id;
+                let owed_any = !retry.claimed_units.is_empty()
+                    || retry.claimed_partial.iter().any(|s| !s.is_empty())
+                    || retry.claimed_all;
+                if owed_any {
+                    target_takes_writes(&mut self.targets, &t);
+                }
                 // Only the units this retry carried were written; what the flushes of the
                 // ticks it ran through added to the group stay owed, and the catch-up is
                 // counted when the group empties (#214).
@@ -1593,9 +1601,6 @@ impl Engine {
                 // exception: its recovery line is an operator event whatever this claim held —
                 // but only once a write of its own proved the peer answers, which an empty
                 // claim does not (#214, below).
-                let owed_any = !retry.claimed_units.is_empty()
-                    || retry.claimed_partial.iter().any(|s| !s.is_empty())
-                    || retry.claimed_all;
                 let was_down = g.down;
                 // #214 (target isolation): a target with failed writes behind it is NOT readmitted
                 // by a claim that carried nothing. Nothing was written, so nothing proves the peer
@@ -1617,12 +1622,20 @@ impl Engine {
                 }
                 if owed_any {
                     let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
+                    // A blip the first retry healed is one line per target, not one per view
+                    // ([`Outage`]).
+                    let blip = self
+                        .targets
+                        .get_mut(&t)
+                        .is_some_and(|x| x.outage.settles(def_id));
                     // The counter before the line, as at the other `target caught up` (#437).
-                    Metrics::add_and_report(
-                        &self.metrics.target_catchups,
-                        1,
-                        || info!(view = %name, target = %t, "target caught up"),
-                    );
+                    Metrics::add_and_report(&self.metrics.target_catchups, 1, || {
+                        if blip {
+                            debug!(view = %name, target = %t, "target caught up")
+                        } else {
+                            info!(view = %name, target = %t, "target caught up")
+                        }
+                    });
                     self.set_state(&name, &t, id, &hash, Some(&plan), "ready", None)
                         .await;
                 } else {
@@ -1666,6 +1679,10 @@ impl Engine {
                 // pass over one target's kept keys, at a site that already walks them, once per
                 // retry of that target; never per event.
                 let e = r.failed.into_iter().next().unwrap().1;
+                let def_id = s.def_id;
+                if let Some(x) = self.targets.get_mut(&t) {
+                    x.outage.settles(def_id); // no blip: its catch-up gets its own line
+                }
                 // #278 (owner 2026-12-01, lv-super ruling on #463): a declared UNIQUE that refused
                 // this target's write before, and refuses the retry that runs after the whole
                 // flush, is refused by the data itself: recorded as failed and forgotten, the pass
@@ -2006,6 +2023,18 @@ impl Engine {
         !g.shed && !self.lag_retries.get(i).is_some_and(|m| m.contains_key(t))
     }
 
+    /// Says which targets stopped answering during the flush that ends here: one WARN per target and
+    /// outage, with the first error and how many views' writes it parked by then ([`Outage`]).
+    ///
+    /// Cost (guard R3): once per flush, one `Option` per target. Nothing per event or flush check.
+    pub(super) fn report_outages(&mut self) {
+        for (t, x) in &mut self.targets {
+            if let Some((e, views)) = x.outage.unsaid() {
+                warn!(target = %t, views_waiting = views, "write failed: {e}");
+            }
+        }
+    }
+
     /// When [`Self::lag_service`] should run next, for the manager loop's idle wake: the
     /// earliest `retry_at` of an unclaimed entry (a claimed one is a task that will report
     /// through `lag_rx`, which wakes the loop by itself). Entries of a slot whose rebuild is
@@ -2194,6 +2223,54 @@ pub(super) fn met_row_lock_bound(e: &anyhow::Error, g: &mut Lag) -> bool {
     }
 }
 
+/// What the log says about a target that stopped answering (#785): one line when it stops and one
+/// when it takes writes again, however many views write to it. The lines per view are at debug level.
+#[derive(Default)]
+pub(super) struct Outage {
+    /// The error of the first write it lost, until the flush that lost it has ended and said so.
+    first: Option<String>,
+    /// The outage is said. The target's first answer ends it.
+    said: bool,
+    /// The views (`def_id`) whose write the flush handed over in this outage and no retry of the
+    /// target has failed on since. One that catches up from here was a blip, and no line of its own.
+    views: BTreeSet<u64>,
+}
+
+impl Outage {
+    /// The flush handed the write of view `def_id` to the target's own retry.
+    pub(super) fn lost(&mut self, def_id: u64, e: &anyhow::Error) {
+        if !self.said && self.first.is_none() {
+            self.first = Some(format!("{e:#}"));
+            self.views.clear();
+        }
+        self.views.insert(def_id);
+    }
+
+    /// The line the flush owes when it ends: the first error, and how many views' writes are parked.
+    fn unsaid(&mut self) -> Option<(String, usize)> {
+        let first = self.first.take()?;
+        self.said = true;
+        Some((first, self.views.len()))
+    }
+
+    /// A write reached the target. Whether that ends an outage the log has spoken of.
+    fn ends(&mut self) -> bool {
+        std::mem::take(&mut self.said)
+    }
+
+    /// View `def_id` is no longer waiting for the retry that follows its lost write. Whether it was.
+    fn settles(&mut self, def_id: u64) -> bool {
+        self.views.remove(&def_id)
+    }
+}
+
+/// Target `t` took a write: says so once if the log had said that it stopped answering.
+pub(super) fn target_takes_writes(targets: &mut BTreeMap<String, Target>, t: &str) {
+    if targets.get_mut(t).is_some_and(|x| x.outage.ends()) {
+        info!(target = %t, "the target takes writes again");
+    }
+}
+
 /// How a write the flush failed on target `t` enters the target's lag entry: the failures and the
 /// row-lock waits it starts with, and how long its first retry waits.
 ///
@@ -2299,6 +2376,24 @@ pub(super) mod tests {
         assert!(!met_row_lock_bound(&gone, &mut g));
         assert_eq!(g.failures, 1);
         assert_eq!(g.lock_waits, 0);
+
+        // #785: what the log says about one outage, whatever the number of views: the first error
+        // with the count of the views that wait, once, when the flush ends; nothing for a view that
+        // is lost later in the same outage; the answer, once. Then the next outage is said again.
+        let mut o = Outage::default();
+        assert!(o.unsaid().is_none() && !o.ends(), "a target that answers");
+        for outage in ["first", "second"] {
+            for def_id in [7, 8, 9] {
+                o.lost(def_id, &anyhow!("{outage}: lost under view {def_id}"));
+            }
+            let said = o.unsaid();
+            assert_eq!(said, Some((format!("{outage}: lost under view 7"), 3)));
+            o.lost(10, &anyhow!("refused in the next flush"));
+            assert!(o.unsaid().is_none(), "{outage}: the outage is said");
+            assert!(o.settles(7), "healed by its first retry: a blip");
+            assert!(!o.settles(7), "only once");
+            assert!(o.ends() && !o.ends(), "{outage}: answered, said once");
+        }
 
         // #785: how the write the flush itself failed on enters the entry. One it handed over is
         // repeated at once and is no failure yet, so the down report does not come earlier than

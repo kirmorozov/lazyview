@@ -439,6 +439,79 @@ fn sup_timed_out_writes_are_fenced() {
     });
 }
 
+/// #785: a target that stops answering is one line at the operator's level and one when it takes
+/// writes again, whatever the number of views that write to it. The rows of two views are locked
+/// for longer than the write's timeout, so the flush loses both writes and hands both to the
+/// target's own retry, which heals them once the locks go. Counted from the engine's own log: both
+/// views have their lines at debug level, and none of them at WARN or INFO.
+#[test]
+fn sup_a_lost_target_is_one_line_not_one_per_view() {
+    scenario("sup_lost_line", |ctx| async move {
+        let db = ctx.new_db("sup_lost_line").await?;
+        setup(&db).await?;
+        let views = ["s_ctr", "s_join"];
+        let specs: Vec<ViewSpec> = specs(None)
+            .into_iter()
+            .filter(|s| views.contains(&s.name.as_str()))
+            .collect();
+        let ov = [
+            ("LAZYVIEW_SUPERVISOR", "fixed"),
+            ("LAZYVIEW_TARGET_TIMEOUT_MS", "1000"),
+        ];
+        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov).await?;
+        verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        let path = eng.log_path.clone();
+        let lines = |level: &str, what: &str, view: Option<&str>| -> usize {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let view = view.map(|v| format!("view={v} "));
+            text.lines()
+                .filter(|l| l.contains(&format!(" {level} ")) && l.contains(what))
+                .filter(|l| view.as_ref().is_none_or(|v| l.contains(v.as_str())))
+                .count()
+        };
+        let mut lock = db.conn().await?;
+        exec(&mut lock, "START TRANSACTION").await?;
+        for v in views {
+            let sql = format!("SELECT id FROM {v} WHERE id <= 10 FOR UPDATE");
+            let _: Vec<mysql_async::Row> = lock.query(sql).await?;
+        }
+        let mut c = db.conn().await?;
+        exec(
+            &mut c,
+            "UPDATE ctr SET seq = seq + 1, v = v + 5 WHERE id <= 10",
+        )
+        .await?;
+        wait_until("both views' writes to be lost", t_ready(), || {
+            let n = views.map(|v| lines("DEBUG", "write failed", Some(v)));
+            async move { Ok(n.iter().all(|n| *n == 1)) }
+        })
+        .await?;
+        exec(&mut lock, "COMMIT").await?;
+        lock.disconnect().await.ok();
+        verify(&ctx, &mut eng, &db, &specs, "after the locks").await?;
+        wait_until("both views to catch up", t_ready(), || {
+            let n = views.map(|v| lines("DEBUG", "target caught up", Some(v)));
+            async move { Ok(n.iter().all(|n| *n == 1)) }
+        })
+        .await?;
+        let said = (
+            lines("WARN", "write failed", None),
+            lines("WARN", "views_waiting=2", None),
+            lines("INFO", "the target takes writes again", None),
+            lines("INFO", "target caught up", None),
+        );
+        ensure!(
+            said == (1, 1, 1, 0),
+            "one outage of one target under two views must be one WARN that counts both and one \
+             INFO when it is over; found {said:?} of (WARN write failed, of those with 2 views, \
+             INFO takes writes again, INFO caught up)"
+        );
+        c.disconnect().await.ok();
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
 /// #260 (readiness review N-02's defect class): an op stuck behind a degraded target lags for
 /// minutes with no line at the default level. Same shape as `sup_timed_out_writes_are_fenced`
 /// (the view table locked, a 1 s op timeout), but the proof is the operator's trace: every try

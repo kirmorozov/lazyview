@@ -855,6 +855,7 @@ impl Engine {
                 self.rebuild_routes();
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
+            self.report_outages();
         }
         // #278 (P7): the declared-index rounds start here, on the engine's own clock, after the
         // refreshes have been applied. Started, never waited for: each target's turn runs off the
