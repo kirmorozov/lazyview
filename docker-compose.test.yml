@@ -414,13 +414,22 @@ services:
     volumes:
       - pg17-ha-primary:/var/lib/postgresql/data
 
-  # One-shot: waits for the primary, creates its physical slot (idempotent), then pg_basebackup -R into
-  # the standby's empty data volume and chowns it to the container's postgres (uid 999) so the standby
-  # server (image entrypoint) can read it. Exits 0. ${PGHA_PRIMARY_HOST}/${PGHA_PRIMARY_PORT} default to
-  # the compose service name + 5432 (CI, compose network); a bridge-network run overrides them with the
-  # primary's bridge IP (tmp/lvs-suite.sh / a dev override), because Docker's default bridge has no
-  # service-name DNS. Absolute paths and no shell $() / $VAR anywhere: the only $-substitution compose
-  # must resolve is the ${PGHA_*} pair above.
+  # One-shot bootstrap for the pair. It runs BEFORE the standby and then exits 0:
+  #   1. waits for the primary to accept connections;
+  #   2. opens replication to the whole pod: the image's own pg_hba.conf has NO `host replication` line,
+  #      so a REMOTE pg_basebackup / walreceiver is refused (FATAL: no pg_hba.conf entry for replication
+  #      connection). The primary container is left a verbatim image server (nothing baked into it), so
+  #      the rule is appended from here through a SECOND mount of the primary's own data volume
+  #      (/mnt/lv-primary) and picked up with pg_reload_conf(). pg_hba_file_rules is polled so the rule
+  #      is provably LOADED before step 4 (the reload is async).
+  #   3. creates the primary's physical slot (idempotent) the standby streams through;
+  #   4. pg_basebackup -R into the standby's empty data volume (single -d conninfo — `pg_basebackup -d
+  #      <dbname>` together with -h/-p/-U mis-parses; a single full conninfo is the documented form),
+  #      then chowns it to uid 999 so the standby's own entrypoint can start on it.
+  # ${PGHA_PRIMARY_HOST}/${PGHA_PRIMARY_PORT} default to the compose service name + 5432 (CI, compose
+  # network); a bridge-network run overrides them with the primary's bridge IP, because Docker's default
+  # bridge has no service-name DNS. NOTE: every shell `$` in this command is written `$$` so compose's
+  # own `$VAR` interpolation leaves it for bash; the ONLY single-`$` substitutions are the ${PGHA_*} pair.
   pg17-ha-init:
     <<: *pg-common
     profiles: [pg-ha]
@@ -429,9 +438,15 @@ services:
     command:
       - >-
         set -e;
+        PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg17-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
         timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg17-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
-        psql "postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg17-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg17') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg17')";
-        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -h ${PGHA_PRIMARY_HOST:-pg17-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest -D /var/lib/postgresql/data -X stream -R -P;
+        H=/mnt/lv-primary;
+        HBA="$$H/pg_hba.conf";
+        [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
+        grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
+        i=0; while ! psql "$$PSQL" -Atc "select count(*) from pg_hba_file_rules where 'replication' = any(database) and type = 'host' and address = 'all' and error is null" | grep -qE '^[1-9]'; do psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; i=$$((i+1)); [ $$i -lt 120 ] || exit 1; sleep 0.5; done;
+        psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg17') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg17')";
+        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R;
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true
@@ -442,6 +457,7 @@ services:
         condition: service_healthy
     volumes:
       - pg17-ha-standby:/var/lib/postgresql/data
+      - pg17-ha-primary:/mnt/lv-primary
 
   pg17-ha-standby:
     <<: *pg-common
@@ -477,7 +493,7 @@ services:
     healthcheck:
       # "the standby streams": accepting reads (pg_isready on a hot standby) AND the walreceiver reports
       # `streaming`. Not the failover-slot sync (that slot is made by the test after startup) — see above.
-      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select receiver_status from pg_stat_wal_receiver\" | grep -q streaming"]
+      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select status from pg_stat_wal_receiver\" | grep -q streaming"]
       interval: 3s
       timeout: 5s
       retries: 60
@@ -522,9 +538,15 @@ services:
     command:
       - >-
         set -e;
+        PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg18-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
         timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg18-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
-        psql "postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg18-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg18') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg18')";
-        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -h ${PGHA_PRIMARY_HOST:-pg18-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest -D /var/lib/postgresql/data -X stream -R -P;
+        H=/mnt/lv-primary;
+        HBA="$$H/pg_hba.conf";
+        [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
+        grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
+        i=0; while ! psql "$$PSQL" -Atc "select count(*) from pg_hba_file_rules where 'replication' = any(database) and type = 'host' and address = 'all' and error is null" | grep -qE '^[1-9]'; do psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; i=$$((i+1)); [ $$i -lt 120 ] || exit 1; sleep 0.5; done;
+        psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg18') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg18')";
+        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R;
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true
@@ -535,6 +557,7 @@ services:
         condition: service_healthy
     volumes:
       - pg18-ha-standby:/var/lib/postgresql
+      - pg18-ha-primary:/mnt/lv-primary
 
   pg18-ha-standby:
     <<: *pg-common
@@ -564,7 +587,7 @@ services:
       - -c
       - max_worker_processes=16
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select receiver_status from pg_stat_wal_receiver\" | grep -q streaming"]
+      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select status from pg_stat_wal_receiver\" | grep -q streaming"]
       interval: 3s
       timeout: 5s
       retries: 60
@@ -608,9 +631,15 @@ services:
     command:
       - >-
         set -e;
+        PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg19-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
         timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg19-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
-        psql "postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg19-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg19') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg19')";
-        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -h ${PGHA_PRIMARY_HOST:-pg19-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest -D /var/lib/postgresql/data -X stream -R -P;
+        H=/mnt/lv-primary;
+        HBA="$$H/pg_hba.conf";
+        [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
+        grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
+        i=0; while ! psql "$$PSQL" -Atc "select count(*) from pg_hba_file_rules where 'replication' = any(database) and type = 'host' and address = 'all' and error is null" | grep -qE '^[1-9]'; do psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; i=$$((i+1)); [ $$i -lt 120 ] || exit 1; sleep 0.5; done;
+        psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg19') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg19')";
+        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R;
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true
@@ -621,6 +650,7 @@ services:
         condition: service_healthy
     volumes:
       - pg19-ha-standby:/var/lib/postgresql
+      - pg19-ha-primary:/mnt/lv-primary
 
   pg19-ha-standby:
     <<: *pg-common
@@ -650,7 +680,7 @@ services:
       - -c
       - max_worker_processes=16
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select receiver_status from pg_stat_wal_receiver\" | grep -q streaming"]
+      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select status from pg_stat_wal_receiver\" | grep -q streaming"]
       interval: 3s
       timeout: 5s
       retries: 60
