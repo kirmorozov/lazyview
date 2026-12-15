@@ -387,7 +387,7 @@ struct WalDrive<'a> {
 }
 
 impl WalDrive<'_> {
-    fn new(admin: &Client, tbl: &str) -> WalDrive<'_> {
+    fn new<'a>(admin: &'a Client, tbl: &'a str) -> WalDrive<'a> {
         WalDrive {
             admin,
             tbl,
@@ -421,7 +421,7 @@ impl WalDrive<'_> {
                     self.tbl
                 )
             })?;
-        if written != rows {
+        if written != rows as u64 {
             bail!(
                 "`{}`: asked for {rows} rows (ids {first}..={last}), the server answered {written}",
                 self.tbl
