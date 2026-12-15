@@ -790,7 +790,9 @@ impl PgPool {
         // and does nothing but republish, which is what tells "handed back by an operation that
         // finished" from "abandoned on the way to it".
         let (conn, slot, generation) = (
-            c.conn.take().expect("a live backend until its write has ended"),
+            c.conn
+                .take()
+                .expect("a live backend until its write has ended"),
             c.slot
                 .take()
                 .expect("the slot of a checked-out backend is there until its write has ended"),
@@ -3946,7 +3948,9 @@ mod live {
                 .get(0);
             let admin = Db::new(server, "tgt_sess").await.unwrap();
             // The fence's existence probe for exactly this pid (`LISTED_SQL`'s shape), and the
-            // pool's `disconnect` (the "all of them, which is none" close).
+            // pool's `disconnect` under a live checkout: it closes what is parked and moves the
+            // generation, so THIS backend — still held by the leg, not parked — is closed when the
+            // leg ends instead of being taken back for the next write (#786).
             let listed = admin
                 .rows(&format!(
                     "SELECT 'x' FROM pg_stat_activity WHERE pid = {}",
