@@ -420,8 +420,9 @@ services:
   #      so a REMOTE pg_basebackup / walreceiver is refused (FATAL: no pg_hba.conf entry for replication
   #      connection). The primary container is left a verbatim image server (nothing baked into it), so
   #      the rule is appended from here through a SECOND mount of the primary's own data volume
-  #      (/mnt/lv-primary) and picked up with pg_reload_conf(). pg_hba_file_rules is polled so the rule
-  #      is provably LOADED before step 4 (the reload is async).
+  #      (/mnt/lv-primary) and picked up with pg_reload_conf(). pg_basebackup is retried until it connects
+  #      is provably allowed: the connect is the proof the ACTIVE ruleset is in effect (gating on
+   #      pg_hba_file_rules would falsely go green -- that view reads the FILE, already appended to).
   #   3. creates the primary's physical slot (idempotent) the standby streams through;
   #   4. pg_basebackup -R into the standby's empty data volume (single -d conninfo — `pg_basebackup -d
   #      <dbname>` together with -h/-p/-U mis-parses; a single full conninfo is the documented form),
@@ -444,9 +445,9 @@ services:
         HBA="$$H/pg_hba.conf";
         [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
         grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
-        i=0; while ! psql "$$PSQL" -Atc "select count(*) from pg_hba_file_rules where 'replication' = any(database) and type = 'host' and address = 'all' and error is null" | grep -qE '^[1-9]'; do psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; i=$$((i+1)); [ $$i -lt 120 ] || exit 1; sleep 0.5; done;
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg17') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg17')";
-        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R;
+        b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true
@@ -544,9 +545,9 @@ services:
         HBA="$$H/pg_hba.conf";
         [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
         grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
-        i=0; while ! psql "$$PSQL" -Atc "select count(*) from pg_hba_file_rules where 'replication' = any(database) and type = 'host' and address = 'all' and error is null" | grep -qE '^[1-9]'; do psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; i=$$((i+1)); [ $$i -lt 120 ] || exit 1; sleep 0.5; done;
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg18') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg18')";
-        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R;
+        b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true
@@ -637,9 +638,9 @@ services:
         HBA="$$H/pg_hba.conf";
         [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
         grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
-        i=0; while ! psql "$$PSQL" -Atc "select count(*) from pg_hba_file_rules where 'replication' = any(database) and type = 'host' and address = 'all' and error is null" | grep -qE '^[1-9]'; do psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; i=$$((i+1)); [ $$i -lt 120 ] || exit 1; sleep 0.5; done;
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg19') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg19')";
-        test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R;
+        b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
         chown -R 999:999 /var/lib/postgresql/data
     healthcheck:
       disable: true

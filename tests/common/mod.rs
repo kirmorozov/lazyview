@@ -19,6 +19,7 @@ pub mod endpoint;
 pub mod engineproc;
 pub mod oracle;
 pub mod pg;
+pub mod pg_ha;
 // The kill-and-recover suite's machinery: kill-point waits, the recovery time table, the SQL-side
 // exactness check, the paced writer (plan tmp/out/lvs-perf/plan/breakdown.md §2, PR2).
 pub mod recovery;
