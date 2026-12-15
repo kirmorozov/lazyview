@@ -1438,6 +1438,9 @@ impl PgConn {
         };
         began.store(true, Ordering::SeqCst);
         let c = &self.client;
+        // #661 (see `crate::mv::defer`): the writes this chunk was refused for a value another of
+        // its rows holds, which run again after the chunk's other statements.
+        let mut park = crate::mv::defer::Parked::new(layout, d, Kind::Postgres, metrics);
         if d.by_unit {
             // A keyless unit is written as a multiset and is never absent in between (the #399
             // invariant, owner ruling 2026-11-26, the same order as `crate::mv::write_tx_mysql`):
@@ -1450,7 +1453,7 @@ impl PgConn {
             // value is moved in place between the two, and a value one unit gives up is taken in
             // a later group; without one there is one group and no moves.
             for g in d.groups() {
-                write_rows(c, schema, table, layout, d, &g, w, metrics)
+                write_rows(c, schema, table, layout, d, &g, w, metrics, &mut park)
                     .await
                     .map_err(|e| d.explain(e))?;
             }
@@ -1459,11 +1462,22 @@ impl PgConn {
             // One group after the other (a table without a declared UNIQUE has one group and no
             // moves; #650, see `crate::mv::order`), each in the order of `crate::mv::write_tx_mysql`.
             for g in d.groups() {
-                write_group(c, schema, table, layout, &g, w, metrics)
+                write_group(c, schema, table, layout, &g, w, metrics, &mut park)
                     .await
                     .map_err(|e| d.explain(e))?;
             }
             Metrics::add(&metrics.mv_rows_deleted, d.deleted_rows);
+        }
+        // #661: the writes the target refused for a value another row of this chunk holds, run
+        // again now that every statement that could free such a value has run. What it still
+        // refuses is its own answer, with the cycle the plan named attached to it (#650).
+        if !park.empty() {
+            let key = (!d.by_unit)
+                .then(|| layout.row_key_for(Kind::Postgres))
+                .flatten();
+            flush_parked(c, schema, table, layout, key, w, metrics, &mut park)
+                .await
+                .map_err(|e| d.explain(e))?;
         }
         Metrics::add(&metrics.units_changed, out.units_changed);
         Ok(out)
@@ -1602,9 +1616,21 @@ async fn write_rows<C: GenericClient>(
     g: &crate::mv::Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
+    park: &mut crate::mv::defer::Parked<'_>,
 ) -> Result<()> {
-    insert_rows_on(c, schema, table, layout, g.inserts, w, false, metrics).await?;
-    move_rows_exact_on(c, schema, table, layout, g.moves, metrics).await?;
+    insert_rows_each_on(
+        c,
+        schema,
+        table,
+        layout,
+        g.inserts,
+        w,
+        false,
+        metrics,
+        Some(park),
+    )
+    .await?;
+    move_rows_exact_on(c, schema, table, layout, g.moves, metrics, park).await?;
     if !g.delete_rows.is_empty() {
         let plan = crate::mv::row_deletes(layout, w, g.delete_rows);
         // The cost line per chunk: the row-value deletes are the price of the order.
@@ -1628,6 +1654,10 @@ async fn write_rows<C: GenericClient>(
 /// no `LIMIT`). One statement per moved row (cost line: changed rows of a keyless table with a
 /// declared UNIQUE only, bounded by the chunk; each replaces its row's share of an INSERT and a
 /// DELETE).
+///
+/// #661: a move the target refuses for a value another row holds waits
+/// (`crate::mv::defer`); the count is the rows it wrote, which is what tells a pass of the flush
+/// whether it progressed.
 async fn move_rows_exact_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -1635,9 +1665,11 @@ async fn move_rows_exact_on<C: GenericClient>(
     layout: &Layout,
     moves: &[crate::mv::Move],
     metrics: &Metrics,
-) -> Result<()> {
+    park: &mut crate::mv::defer::Parked<'_>,
+) -> Result<usize> {
+    let mut wrote = 0;
     if moves.is_empty() {
-        return Ok(());
+        return Ok(wrote);
     }
     let mut all_cols: Vec<String> = Vec::with_capacity(layout.cols.len());
     let mut all_types: Vec<&MvCol> = Vec::with_capacity(layout.cols.len());
@@ -1694,11 +1726,21 @@ async fn move_rows_exact_on<C: GenericClient>(
             quote_ident(schema),
             quote_ident(table),
         );
-        exec(c, &sql, bound).await?;
+        let r = exec(c, &sql, bound).await;
+        if let Err(e) = r {
+            // #661: the target refused the value, not the row — it goes back to the flush unless
+            // it is a write that may not wait. `mv_queries` counts the statements the target
+            // answered, as it did before #661; what a refusal cost is `mv_writes_deferred`.
+            if let Some(e) = park.wait(layout, crate::mv::defer::Write::Move(m.clone()), e) {
+                return Err(e);
+            }
+            continue;
+        }
         Metrics::add(&metrics.mv_queries, 1);
         Metrics::add(&metrics.mv_rows_inserted, 1);
+        wrote += 1;
     }
-    Ok(())
+    Ok(wrote)
 }
 
 /// The statements of one keyed group of [`PgConn::write_tx`] (see `crate::mv::Group`).
@@ -1710,6 +1752,7 @@ async fn write_group<C: GenericClient>(
     g: &crate::mv::Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
+    park: &mut crate::mv::defer::Parked<'_>,
 ) -> Result<()> {
     // Sorted by row key; the order is only for lock consistency across chunks.
     let sorted_rows;
@@ -1741,15 +1784,30 @@ async fn write_group<C: GenericClient>(
     let mut replaced = g.delete_keys.to_vec();
     replaced.sort_unstable();
     delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
-    insert_rows_on(c, schema, table, layout, rows, w, true, metrics).await?;
+    // #661: a statement the target refuses for a value another row holds goes one row at a time
+    // and each row it refuses again waits for the rest of the chunk (`crate::mv::defer`). The
+    // statements are the same ones while the target accepts them, so an accepted chunk pays
+    // nothing for the possibility of a refusal.
+    insert_rows_each_on(c, schema, table, layout, rows, w, true, metrics, Some(park)).await?;
     // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): the rows whose key is
     // new to the table, which the MySQL family writes as plain INSERTs
     // ([`crate::mv::Diff::inserts_new`], already in row-key order). The upsert serves here: its
     // `ON CONFLICT` names the row key alone, so a collision through a declared index is the
     // server's 23505 naming it, never an overwrite of the other row.
-    insert_rows_on(c, schema, table, layout, g.inserts_new, w, true, metrics).await?;
+    insert_rows_each_on(
+        c,
+        schema,
+        table,
+        layout,
+        g.inserts_new,
+        w,
+        true,
+        metrics,
+        Some(park),
+    )
+    .await?;
     // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
-    move_rows_on(c, schema, table, layout, g.moves, metrics).await?;
+    move_rows_on(c, schema, table, layout, g.moves, metrics, park).await?;
     let mut gone = g.delete_vanished.to_vec();
     gone.sort_unstable();
     delete_keys_on(c, schema, table, layout, &gone, w, metrics).await
@@ -1759,6 +1817,10 @@ async fn write_group<C: GenericClient>(
 /// column to the new row's value, its old row found by the exact row key (PostgreSQL compares
 /// keys by their bytes, so no other row can match). One statement per moved row (cost line:
 /// re-keyed rows of a table with a declared UNIQUE only, bounded by the chunk).
+///
+/// #661: a move the target refuses for a value another row holds waits (`crate::mv::defer`, and
+/// see its module docs for the one move shape that keeps meeting the refusal); the count is the
+/// rows it wrote.
 async fn move_rows_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -1766,9 +1828,11 @@ async fn move_rows_on<C: GenericClient>(
     layout: &Layout,
     moves: &[crate::mv::Move],
     metrics: &Metrics,
-) -> Result<()> {
+    park: &mut crate::mv::defer::Parked<'_>,
+) -> Result<usize> {
+    let mut wrote = 0;
     if moves.is_empty() {
-        return Ok(());
+        return Ok(wrote);
     }
     let Some(key) = layout.row_key_for(Kind::Postgres) else {
         bail!("internal: rows of `{table}` have no row key");
@@ -1800,9 +1864,110 @@ async fn move_rows_on<C: GenericClient>(
             quote_ident(schema),
             quote_ident(table)
         );
-        exec(c, &sql, bound).await?;
+        let r = exec(c, &sql, bound).await;
+        if let Err(e) = r {
+            // #661: the target refused the value, not the row — it goes back to the flush unless
+            // it is a write that may not wait. `mv_queries` counts the statements the target
+            // answered, as it did before #661; what a refusal cost is `mv_writes_deferred`.
+            if let Some(e) = park.wait(layout, crate::mv::defer::Write::Move(m.clone()), e) {
+                return Err(e);
+            }
+            continue;
+        }
         Metrics::add(&metrics.mv_queries, 1);
         Metrics::add(&metrics.mv_rows_inserted, 1);
+        wrote += 1;
+    }
+    Ok(wrote)
+}
+
+/// One pass over the writes the chunk was refused (#661, see `crate::mv::defer`): every one of
+/// them its own statement, in the order the chunk would have written them, and the pass runs again
+/// while it still writes a row — each pass is one more set of values freed by the statements that
+/// ran since the row was refused. A pass that writes nothing means nothing left in the chunk frees
+/// these values: the target's own refusal answers, as it did before #661, and the engine retires
+/// the index with the one ERROR (`crate::mv::Diff::explain`).
+async fn flush_parked<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    key: Option<&[usize]>,
+    w: &WriteOpts,
+    metrics: &Metrics,
+    park: &mut crate::mv::defer::Parked<'_>,
+) -> Result<()> {
+    while !park.empty() {
+        let mut wrote = 0usize;
+        for wt in park.pass() {
+            let r = match &wt.write {
+                // The write's own statement shape, which is what `insert_rows_on` and the two
+                // kinds of move send for it in the chunk.
+                crate::mv::defer::Write::Upsert(r) => insert_rows_on(
+                    c,
+                    schema,
+                    table,
+                    layout,
+                    std::slice::from_ref(r),
+                    w,
+                    true,
+                    metrics,
+                )
+                .await
+                .map(|()| true),
+                crate::mv::defer::Write::Insert(r) => insert_rows_on(
+                    c,
+                    schema,
+                    table,
+                    layout,
+                    std::slice::from_ref(r),
+                    w,
+                    false,
+                    metrics,
+                )
+                .await
+                .map(|()| true),
+                crate::mv::defer::Write::Move(m) => match key {
+                    // A keyed move finds its row by its row key, a keyless one by its values:
+                    // which of the two it is, the flush never needs the key itself.
+                    Some(_) => move_rows_on(
+                        c,
+                        schema,
+                        table,
+                        layout,
+                        std::slice::from_ref(m),
+                        metrics,
+                        park,
+                    )
+                    .await
+                    .map(|n| n > 0),
+                    None => move_rows_exact_on(
+                        c,
+                        schema,
+                        table,
+                        layout,
+                        std::slice::from_ref(m),
+                        metrics,
+                        park,
+                    )
+                    .await
+                    .map(|n| n > 0),
+                },
+            };
+            match r {
+                Ok(true) => wrote += 1,
+                // Put back for the next pass: a move the writer parked, its row still held.
+                Ok(false) => {}
+                Err(e) => {
+                    if let Some(e) = park.wait(layout, wt.write, e) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if wrote == 0 {
+            return Err(crate::mv::defer::Parked::first(park.pass()));
+        }
     }
     Ok(())
 }
@@ -1821,27 +1986,102 @@ async fn insert_rows_on<C: GenericClient>(
     upsert: bool,
     metrics: &Metrics,
 ) -> Result<()> {
+    insert_rows_each_on(c, schema, table, layout, rows, w, upsert, metrics, None).await
+}
+
+/// [`insert_rows_on`], with the writes a refused statement answers to (#661, see
+/// `crate::mv::defer`). The statements are the same and so is their number while the target
+/// accepts them; a statement the target refuses for a value another row holds is written again
+/// one row at a time (every PostgreSQL statement is its own transaction, so the refused one left
+/// nothing behind and every row of THAT statement goes — and no row of one it had already
+/// written, which a keyless chunk has no row key to recognize a duplicate by), and each row it
+/// refuses again waits for the chunk's later statements. `None` is the shape of every write that
+/// has no declared UNIQUE to refuse it: one statement per batch, the failure returned as it came.
+#[allow(clippy::too_many_arguments)]
+async fn insert_rows_each_on<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    rows: &[Vec<Value>],
+    w: &WriteOpts,
+    upsert: bool,
+    metrics: &Metrics,
+    mut park: Option<&mut crate::mv::defer::Parked<'_>>,
+) -> Result<()> {
     let per = crate::mv::rows_per_insert(layout, w.batch_rows);
     let text = 3 + 2 * layout.cols.len();
     let row_bytes = |r: &Vec<Value>| text + r.iter().map(crate::mv::value_bytes).sum::<usize>();
     let key = upsert.then(|| layout.row_key_for(Kind::Postgres)).flatten();
     for chunk in crate::mv::batches(rows, per, w.batch_bytes, row_bytes) {
-        let sql = insert_sql(schema, table, layout, chunk.len(), key);
-        let mut bound: Vec<Option<String>> = Vec::with_capacity(chunk.len() * layout.cols.len());
+        let Err(e) = insert_batch_on(c, schema, table, layout, chunk, key, upsert, metrics).await
+        else {
+            continue;
+        };
+        let Some(park) = park.as_deref_mut() else {
+            return Err(e);
+        };
+        if !park.is_refusal(layout, &e) {
+            return Err(e);
+        }
         for r in chunk {
-            for (i, col) in layout.cols.iter().enumerate() {
-                bound.push(
-                    r.get(i)
-                        .and_then(|v| param_text(v, col).map(Cow::into_owned)),
-                );
+            if let Err(e) = insert_batch_on(
+                c,
+                schema,
+                table,
+                layout,
+                std::slice::from_ref(r),
+                key,
+                upsert,
+                metrics,
+            )
+            .await
+            {
+                let write = if upsert {
+                    crate::mv::defer::Write::Upsert(r.clone())
+                } else {
+                    crate::mv::defer::Write::Insert(r.clone())
+                };
+                if let Some(e) = park.wait(layout, write, e) {
+                    return Err(e);
+                }
             }
         }
-        exec(c, &sql, bound).await?;
-        Metrics::add(&metrics.mv_queries, 1);
-        Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
-        if upsert {
-            Metrics::add(&metrics.mv_rows_upserted, chunk.len() as u64);
+    }
+    Ok(())
+}
+
+/// One multi-row INSERT (upsert with `key`) of [`insert_rows_each_on`]: its statement and its
+/// parameters, sent as one autocommit. `upsert` is what the counters call it, as it was before #661
+/// refactored this out of `insert_rows_on`: the rows of an upsert-shaped write are counted as
+/// upserted whether or not this target had a row key to upsert them by.
+async fn insert_batch_on<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    chunk: &[Vec<Value>],
+    key: Option<&[usize]>,
+    upsert: bool,
+    metrics: &Metrics,
+) -> Result<()> {
+    let sql = insert_sql(schema, table, layout, chunk.len(), key);
+    let mut bound: Vec<Option<String>> = Vec::with_capacity(chunk.len() * layout.cols.len());
+    // `vals`, not `row`: these are the statement's bound parameters (one `Vec<Value>` per row of the
+    // batch, in column order), values lazyview made — nothing here reads a row the target returned.
+    for vals in chunk {
+        for (i, col) in layout.cols.iter().enumerate() {
+            bound.push(
+                vals.get(i)
+                    .and_then(|v| param_text(v, col).map(Cow::into_owned)),
+            );
         }
+    }
+    exec(c, &sql, bound).await?;
+    Metrics::add(&metrics.mv_queries, 1);
+    Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
+    if upsert {
+        Metrics::add(&metrics.mv_rows_upserted, chunk.len() as u64);
     }
     Ok(())
 }
@@ -3839,6 +4079,244 @@ mod live {
             );
             assert_eq!(dropped, None, "{f}: drop_table removed the table");
         }
+    }
+
+    /// #661 on a PostgreSQL target: the hand-over of a value the write layer cannot see, on the
+    /// only table that can show it. A target table lazyview creates itself carries the database's
+    /// default (deterministic) collation, so `'cafe'` and `'café'` are two values there and the
+    /// chunk never meets a refusal — the leg belongs here, where the table is hand-made: `code`
+    /// under a NONDETERMINISTIC ICU collation (`und-u-ks-level1`: `'café'`, `'cafe'` and `'CAFE'`
+    /// are one value), a UNIQUE index over it, and the UNIQUE index the rows are upserted by.
+    ///
+    /// Two rows change in one chunk and the taker is written first, which is what no order the
+    /// client computes can prevent: an accent-insensitive equality is not one it can see. The
+    /// seam is `crate::metrics::Metrics::mv_writes_deferred` beside `mv_queries`: the chunk the
+    /// target accepts is ONE statement and costs no deferral at all; the refused one completes in
+    /// TWO statements (the accepted row of the refused batch, then the flush's re-send of the row
+    /// that waited) and parks ONE write; a value nothing in the chunk frees answers with the
+    /// server's own refusal and writes nothing. RED before #661: the 23505 of the first leg is the
+    /// chunk's error, its table keeps the old rows, and the second leg counts a deferral that
+    /// could not exist.
+    #[tokio::test]
+    async fn write_tx_defers_a_23505_and_keeps_the_chunk() {
+        let Some(servers) =
+            servers("target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "tgt_d").await.unwrap();
+            let s = db.schema.clone();
+            let f = &server.flavor;
+            // The collation of the issue's PostgreSQL side. A server that cannot make one has no
+            // shape left for this leg (its UNIQUE would never refuse an accent-only change), and
+            // the leg says so instead of passing on nothing.
+            let nd = db
+                .exec(&[&format!(
+                    "CREATE COLLATION {s}.nd (provider = icu, locale = 'und-u-ks-level1', \
+                     deterministic = false)"
+                )])
+                .await;
+            if let Err(e) = nd {
+                // The harness shape of a skip (`SKIP <full test name>: <why>`, what `servers` above
+                // writes for a missing server): the CI step that runs this leg by name refuses that
+                // line, so a server without a nondeterministic collation is a RED leg and never a
+                // green that ran no statement (.github/workflows/ci.yml, "target-side live SQL leg").
+                println!(
+                    "SKIP target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk: \
+                     {f} — no nondeterministic collation on this server: {e:#}"
+                );
+                db.cleanup().await;
+                continue;
+            }
+            let mut c = conn(server).await;
+            let w = c.write_opts(Kind::Postgres, 1000, 1 << 20).await.unwrap();
+            let keyed = Layout {
+                cols: vec![
+                    mvc_nn("id", "integer", "int"),
+                    mvc_nn("code", "text", "text"),
+                ],
+                n_visible: 2,
+                hidden: vec![],
+                unit_pos: vec![0],
+                primary: false,
+                lineage: vec![],
+                epoch: vec![],
+                identity: vec![0],
+                partial: vec![],
+                key_budget: PG_KEY_BYTES,
+                // The declared UNIQUE, as `diff` and the writers see it: the row whose value moves
+                // is written by the upsert, and the refusal names this index.
+                declared_unique: vec![crate::mv::UniqueCols {
+                    name: "wd_u_code".into(),
+                    pos: vec![1],
+                }],
+                decl_pk: None,
+            };
+            for t in ["wd", "we"] {
+                db.exec(&[
+                    &format!(
+                        "CREATE TABLE {s}.{t} (id integer NOT NULL, code text COLLATE {s}.nd NOT \
+                         NULL)"
+                    ),
+                    &format!("CREATE UNIQUE INDEX {t}_pkey ON {s}.{t} (id)"),
+                    &format!("CREATE UNIQUE INDEX {t}_u_code ON {s}.{t} (code)"),
+                ])
+                .await
+                .unwrap();
+            }
+            db.exec(&[
+                &format!("INSERT INTO {s}.wd VALUES (1,'x'),(2,'caf\u{e9}')"),
+                &format!("INSERT INTO {s}.we VALUES (1,'x'),(2,'zulu')"),
+            ])
+            .await
+            .unwrap();
+
+            // One chunk, two changed rows, the taker first: row 1 takes `'cafe'`, the value row 2
+            // gives up for `'tea'`. The plan writes them in this order because its own comparison
+            // of `'caf\u{e9}'` and `'cafe'` says they are different values.
+            let hand_over = || Diff {
+                changed: vec![k([Datum::Int(1)]), k([Datum::Int(2)])],
+                by_unit: false,
+                delete_keys: vec![],
+                delete_vanished: vec![],
+                delete_rows: vec![],
+                deleted_rows: 0,
+                updated_rows: 0,
+                unchanged_rows: 0,
+                inserts: vec![
+                    vec![Value::Int(1), Value::Bytes(b"cafe".to_vec())],
+                    vec![Value::Int(2), Value::Bytes(b"tea".to_vec())],
+                ],
+                inserts_new: vec![],
+                compared: 2,
+                ..Default::default()
+            };
+
+            // (a) the refused chunk: it converges, and it costs one write that waited.
+            let m = Metrics::default();
+            let began = AtomicBool::new(false);
+            let d0 = m.snapshot();
+            let applied = c
+                .write_tx(&s, "wd", &keyed, &hand_over(), &w, &m, &began)
+                .await
+                .unwrap();
+            assert_eq!(
+                applied.inserted, 2,
+                "{f}: the chunk reports the rows it declares written — the table's own rows below \
+                 are the proof that both of them were"
+            );
+            let d = m.snapshot().since(&d0);
+            assert_eq!(
+                d.mv_writes_deferred, 1,
+                "{f}: exactly the row the target refused waited, once"
+            );
+            assert_eq!(
+                d.mv_queries, 2,
+                "{f}: the accepted row of the refused batch and the flush's re-send of the row \
+                 that waited; the refused statements are not counted"
+            );
+            assert_eq!(
+                view_rows(&db, &s, "wd").await.unwrap(),
+                vec![
+                    vec!["1".to_string(), "cafe".to_string()],
+                    vec!["2".to_string(), "tea".to_string()],
+                ],
+                "{f}: the accent-equal value moved from row 2 to row 1",
+            );
+
+            // (b) the same chunk where nothing is equal but bytes: the target accepts the batch,
+            // and the deferral is not in the bill at all (owner rule: nothing per row).
+            let m = Metrics::default();
+            let d0 = m.snapshot();
+            c.write_tx(&s, "we", &keyed, &hand_over(), &w, &m, &began)
+                .await
+                .unwrap();
+            let d = m.snapshot().since(&d0);
+            assert_eq!(
+                d.mv_queries, 1,
+                "{f}: one upsert statement for the accepted chunk"
+            );
+            assert_eq!(
+                d.mv_writes_deferred, 0,
+                "{f}: a chunk the target accepts pays nothing for the possibility of a refusal"
+            );
+            assert_eq!(
+                view_rows(&db, &s, "we").await.unwrap(),
+                vec![
+                    vec!["1".to_string(), "cafe".to_string()],
+                    vec!["2".to_string(), "tea".to_string()],
+                ],
+                "{f}: the accepted chunk wrote both rows",
+            );
+
+            // (c) a value NOTHING in the chunk frees: the write waits, the flush writes nothing,
+            // and the target's own refusal answers, as it did before #661 (the engine retires the
+            // index with the one ERROR; `Diff::explain` attaches the cycle the plan named).
+            db.exec(&[
+                &format!("TRUNCATE {s}.wd"),
+                &format!("INSERT INTO {s}.wd VALUES (1,'x'),(2,'caf\u{e9}')"),
+            ])
+            .await
+            .unwrap();
+            let m = Metrics::default();
+            let d0 = m.snapshot();
+            let takes_only = Diff {
+                inserts: vec![vec![Value::Int(1), Value::Bytes(b"cafe".to_vec())]],
+                changed: vec![k([Datum::Int(1)])],
+                compared: 1,
+                ..Default::default()
+            };
+            let e = c
+                .write_tx(&s, "wd", &keyed, &takes_only, &w, &m, &began)
+                .await
+                .expect_err("the server must keep refusing a value no write frees");
+            let e = format!("{e:#}");
+            assert!(
+                e.contains("wd_u_code") && e.contains("duplicate key"),
+                "{f}: the chunk must answer with the target's own refusal, it says {e}"
+            );
+            let d = m.snapshot().since(&d0);
+            assert_eq!(
+                d.mv_queries, 0,
+                "{f}: no statement of the refused chunk completed"
+            );
+            assert_eq!(
+                d.mv_writes_deferred, 2,
+                "{f}: the write waited once in the chunk and once in the pass that gave up"
+            );
+            assert_eq!(
+                view_rows(&db, &s, "wd").await.unwrap(),
+                vec![
+                    vec!["1".to_string(), "x".to_string()],
+                    vec!["2".to_string(), "caf\u{e9}".to_string()],
+                ],
+                "{f}: the chunk that failed wrote nothing (each PostgreSQL statement is its own \
+                 transaction)",
+            );
+            drop(c);
+            db.cleanup().await;
+        }
+    }
+
+    /// The table's rows as text, by `id` — read through the harness's own connection, so a wrong
+    /// column type is an assertion line and never a panic.
+    async fn view_rows(db: &Db, schema: &str, table: &str) -> Result<Vec<Vec<String>>> {
+        let rows = db
+            .client
+            .query(
+                &format!("SELECT id::text, code FROM {schema}.{table} ORDER BY id"),
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (0..2)
+                    .map(|i| r.get::<_, Option<String>>(i).unwrap_or_default())
+                    .collect()
+            })
+            .collect())
     }
 
     /// The rebuild's carry read ([`PgConn::hand_made`]): everything on the table that is neither

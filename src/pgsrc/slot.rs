@@ -279,7 +279,7 @@ pub struct SlotState {
 /// the WAL is present and a rebuild is the only honest way forward — and lazyview still does not
 /// take it itself, see [`ResumeVerdict::message`]. The live leg that pins it on a server that really
 /// moved the slot is `tests/pgsrc_stream.rs`'s
-/// `pgsrc_stream_an_older_cursor_than_the_slot_stops`.
+/// `pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions`.
 ///
 /// # The ordering these four answers guard: save, then ack
 ///
