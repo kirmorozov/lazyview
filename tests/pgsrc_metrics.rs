@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use common::{pg, wait_until};
 use lazyview::pgsrc::slot::Slot;
-use lazyview::pgsrc::stream::{Config, PgItem, PgReader, SlotLag, ResumeFrom};
+use lazyview::pgsrc::stream::{Config, PgItem, PgReader, ResumeFrom, SlotLag};
 use tokio_postgres::Client;
 
 /// The reader reports an acked position within this interval, and the legs wait on it to see

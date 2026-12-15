@@ -1665,9 +1665,16 @@ mod tests {
     fn missing_slot_stops_not_rebuilds() {
         let saved = 0x1C29_8628u64;
         let v = admission(None, Some(saved));
-        assert_eq!(v, ResumeVerdict::Gone, "no row is no position to resume from");
+        assert_eq!(
+            v,
+            ResumeVerdict::Gone,
+            "no row is no position to resume from"
+        );
         assert!(v.is_stop(), "and that is a stop");
-        assert!(v.is_lost(), "with nothing left to read, it is also a lost slot");
+        assert!(
+            v.is_lost(),
+            "with nothing left to read, it is also a lost slot"
+        );
         let line = v.message("lv_orders_eu_1");
         for want in [
             "lv_orders_eu_1",
@@ -1679,7 +1686,10 @@ mod tests {
             "LAZYVIEW_START_MODE=rebuild",
             "lazyview never does that by itself",
         ] {
-            assert!(line.contains(want), "the operator's line must carry {want}:\n{line}");
+            assert!(
+                line.contains(want),
+                "the operator's line must carry {want}:\n{line}"
+            );
         }
         assert!(
             !line.contains("0/0"),
@@ -1692,7 +1702,11 @@ mod tests {
         let before = m.snapshot().full_rebuilds;
         for at in [saved, 0, u64::MAX] {
             let stop = admission(None, Some(at));
-            assert_eq!(stop, ResumeVerdict::Gone, "no row is a stop at any position");
+            assert_eq!(
+                stop,
+                ResumeVerdict::Gone,
+                "no row is a stop at any position"
+            );
             let _ = stop.is_stop();
             let _ = stop.message("lv_orders_eu_1");
         }
@@ -1702,7 +1716,11 @@ mod tests {
             "a missing slot stops the stream; it never rebuilds a view"
         );
         crate::metrics::Metrics::add(&m.full_rebuilds, 1);
-        assert_eq!(m.snapshot().full_rebuilds, before + 1, "the counter read is live");
+        assert_eq!(
+            m.snapshot().full_rebuilds,
+            before + 1,
+            "the counter read is live"
+        );
     }
 
     /// PR S3c's case (c), the one no server column shows: the row is there, ours and usable, and its
@@ -1741,7 +1759,10 @@ mod tests {
                 saved
             }
         );
-        assert!(v.is_stop(), "a stream that would skip changes does not start");
+        assert!(
+            v.is_stop(),
+            "a stream that would skip changes does not start"
+        );
         assert!(
             !v.is_lost(),
             "its WAL is there: this is not a lost slot, it is a slot moved past the saved cursor"
@@ -1756,7 +1777,10 @@ mod tests {
             "LAZYVIEW_START_MODE=rebuild",
             "lazyview never does that by itself",
         ] {
-            assert!(line.contains(want), "the operator's line must carry {want}:\n{line}");
+            assert!(
+                line.contains(want),
+                "the operator's line must carry {want}:\n{line}"
+            );
         }
         // The play must not promise what PostgreSQL cannot do: a slot's position only ever moves
         // forward, so "put it back to the saved position" is advice nobody can follow, and the line

@@ -2039,7 +2039,10 @@ mod tests {
             "…and the family it refuses it for: {w}"
         );
         assert!(w.contains("binlog"), "…and why: {w}");
-        assert!(w.contains("slot"), "…what the PostgreSQL source has instead: {w}");
+        assert!(
+            w.contains("slot"),
+            "…what the PostgreSQL source has instead: {w}"
+        );
         assert!(
             w.contains("LAZYVIEW_START_MODE=rebuild"),
             "…and the explicit route that stays allowed: {w}"
@@ -2058,12 +2061,11 @@ mod tests {
             ("postgres://a@b/d", "rebuild"),
             ("postgresql://a@b/d", "rebuild"),
         ] {
-            let e = cfg(&[
-                ("LAZYVIEW_DSN", dsn),
-                ("LAZYVIEW_ON_MISSING_BINLOG", mode),
-            ])
-            .err()
-            .unwrap_or_else(|| panic!("{dsn} is no source yet, with the knob set or without it"));
+            let e = cfg(&[("LAZYVIEW_DSN", dsn), ("LAZYVIEW_ON_MISSING_BINLOG", mode)])
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{dsn} is no source yet, with the knob set or without it")
+                });
             assert!(
                 e.to_string()
                     .contains("PostgreSQL sources are not supported yet"),

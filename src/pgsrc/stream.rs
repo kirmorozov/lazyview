@@ -575,23 +575,20 @@ impl PgReader {
             // server's CURRENT point — the silent gap this arm exists to refuse. `None` here is the
             // row that is not there, which the gate answers as [`super::slot::ResumeVerdict::Gone`].
             // One read of the catalog per stream start, never per event.
-            ResumeFrom::Saved(_) => slot.current().await.with_context(|| {
-                format!("reading the replication slot `{}`", slot.name())
-            })?,
+            ResumeFrom::Saved(_) => slot
+                .current()
+                .await
+                .with_context(|| format!("reading the replication slot `{}`", slot.name()))?,
             ResumeFrom::FirstStream => match slot.create().await {
                 Ok(at) => {
                     created_at = Some(at);
-                    Some(
-                        slot.current()
-                            .await?
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "the server created the slot `{}` and then did not name it in \
+                    Some(slot.current().await?.ok_or_else(|| {
+                        anyhow!(
+                            "the server created the slot `{}` and then did not name it in \
                                      pg_replication_slots",
-                                    slot.name()
-                                )
-                            })?,
-                    )
+                            slot.name()
+                        )
+                    })?)
                 }
                 // The restart case: the slot of this instance's name is already there, and it is the
                 // one this stream wants. Asked of the same gate as every other row, so a slot the
@@ -600,7 +597,9 @@ impl PgReader {
                 Err(e) if is_already_there(&e) => Some(
                     slot.current()
                         .await
-                        .with_context(|| format!("reading back the existing slot `{}`", slot.name()))?
+                        .with_context(|| {
+                            format!("reading back the existing slot `{}`", slot.name())
+                        })?
                         .ok_or_else(|| {
                             anyhow!(
                                 "the slot `{}` answered `already exists` and then was not there to \
@@ -968,11 +967,7 @@ impl PgReader {
     /// have drifted too far apart for one question to answer for, and the answer is to stop reading and
     /// re-open the stream at the saved cursor, which is what [`Flushed::restart`] tells the caller to
     /// do. Nothing here retries or waits: the one retry policy is the supervisor's (S3a's ruling).
-    pub async fn flush_and_ack<F, Fut>(
-        &mut self,
-        through: u64,
-        persist: F,
-    ) -> Result<Flushed>
+    pub async fn flush_and_ack<F, Fut>(&mut self, through: u64, persist: F) -> Result<Flushed>
     where
         F: FnOnce(u64) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,

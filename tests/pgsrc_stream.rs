@@ -49,11 +49,11 @@ use std::future::Ready;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use common::{pg, wait_until};
 use lazyview::metrics::Metrics;
 use lazyview::pgsrc::fence::MAX_UNACKED;
-use lazyview::pgsrc::slot::{Slot, SlotState, cursor_text, parse_cursor, slot_name};
+use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot, SlotState};
 use lazyview::pgsrc::stream::{Config, PgItem, PgReader, ResumeFrom};
 use lazyview::source::FenceVerdict;
 use tokio_postgres::Client;
@@ -91,7 +91,10 @@ impl Src {
     /// about, so each one says which arm of the reader may reach it.
     async fn new(test: &str, tag: &str) -> Option<Self> {
         let servers = pg::servers_or_skip(test)?;
-        let dsn = format!("{}?options=-c%20wal_sender_timeout%3D1s", servers[0].base_dsn);
+        let dsn = format!(
+            "{}?options=-c%20wal_sender_timeout%3D1s",
+            servers[0].base_dsn
+        );
         let admin = pg::connect(&dsn)
             .await
             .expect("an ordinary session on the PostgreSQL source");
@@ -276,13 +279,18 @@ impl Saves {
         Self(Arc::new(Mutex::new(Vec::new())))
     }
     fn taken(&self) -> Vec<u64> {
-        self.0.lock().expect("the save log is never poisoned").clone()
+        self.0
+            .lock()
+            .expect("the save log is never poisoned")
+            .clone()
     }
     /// The seam [`PgReader::flush_and_ack`] calls instead of the meta store.
     fn seal(&self) -> impl FnOnce(u64) -> Ready<Result<()>> {
         let cell = Arc::clone(&self.0);
         move |at| {
-            cell.lock().expect("the save log is never poisoned").push(at);
+            cell.lock()
+                .expect("the save log is never poisoned")
+                .push(at);
             std::future::ready(Ok(()))
         }
     }
@@ -381,7 +389,8 @@ async fn pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made() {
 /// has to judge.
 #[tokio::test]
 async fn pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions() {
-    const TEST: &str = "pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions";
+    const TEST: &str =
+        "pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions";
     let Some(src) = Src::new(TEST, "ahead").await else {
         return;
     };
@@ -439,7 +448,11 @@ async fn pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_posi
         .await
         .expect("our own slot is readable")
         .expect("the slot is still there");
-    assert_eq!(after.confirmed_flush_lsn, Some(ahead), "the stop acked nothing");
+    assert_eq!(
+        after.confirmed_flush_lsn,
+        Some(ahead),
+        "the stop acked nothing"
+    );
     assert!(!after.active, "the stop opened no stream on the slot");
 
     // And the resume the same reader DOES allow, at the position the slot is really at: the stop is
@@ -520,8 +533,15 @@ async fn pgsrc_stream_save_then_ack_never_acks_past_a_saved_position() {
         .await
         .expect("the flush of a committed, visible transaction");
     assert_eq!(out.verdict, FenceVerdict::Exact, "the fence answered");
-    assert_eq!(out.acked, Some(end), "the ack names the position the save covered");
-    assert!(!out.restart, "one transaction is nowhere near the batch bound");
+    assert_eq!(
+        out.acked,
+        Some(end),
+        "the ack names the position the save covered"
+    );
+    assert!(
+        !out.restart,
+        "one transaction is nowhere near the batch bound"
+    );
     assert_eq!(
         saves.taken(),
         vec![end],
@@ -598,7 +618,10 @@ async fn pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor() {
         cursor_text(end),
         cursor_text(end2)
     );
-    again.close().await.expect("the second session ends cleanly");
+    again
+        .close()
+        .await
+        .expect("the second session ends cleanly");
 
     assert!(src.drop_slot().await, "the leg's own slot is removed");
     no_rebuild.assert_still_zero(TEST);
@@ -655,7 +678,10 @@ async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
     }
     let delivered = reader.unacked().len();
     assert!(
-        reader.unacked().windows(2).all(|w| w[0].final_lsn <= w[1].final_lsn),
+        reader
+            .unacked()
+            .windows(2)
+            .all(|w| w[0].final_lsn <= w[1].final_lsn),
         "the batch is in stream order, oldest first ({delivered} transactions)"
     );
     let boundary = boundary.expect("the stream delivered a committed transaction");
@@ -703,7 +729,10 @@ async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
         cursor_text(end),
         cursor_text(boundary)
     );
-    again.close().await.expect("the re-opened session ends cleanly");
+    again
+        .close()
+        .await
+        .expect("the re-opened session ends cleanly");
 
     assert!(src.drop_slot().await, "the leg's own slot is removed");
     no_rebuild.assert_still_zero(TEST);
