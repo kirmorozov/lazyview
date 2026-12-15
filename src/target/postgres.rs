@@ -564,17 +564,6 @@ pub(crate) async fn write_opts(
 // permits, gauges and zombie list stay `Endpoint`'s (`src/supervisor.rs`).
 // ---------------------------------------------------------------------------
 
-/// How many backends a pool built without an `Endpoint` may hold: the default of
-/// [`PgPool::new`], which the legs of `mod live` get. An `Endpoint` never uses it — it passes
-/// its own concurrency limit to [`PgPool::bounded`], the way it passes one to
-/// `PoolConstraints::new(0, max)` for the MySQL pool.
-pub(crate) const DEFAULT_POOL_MAX: usize = 4;
-
-/// How long a backend of a pool built without an `Endpoint` may sit idle before it is closed:
-/// the same rule the MySQL pool's [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL) is, which is
-/// what an `Endpoint`'s pool is actually built with.
-pub(crate) const DEFAULT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// One backend the pool holds and nobody is using: what [`PgPool::conn`] hands out again before
 /// it connects a new one, and what [`PgPool::disconnect`] closes.
 struct Parked {
@@ -663,9 +652,12 @@ pub(crate) struct PgPool {
 }
 
 impl PgPool {
-    /// The pool of an `Endpoint` (`Endpoint::new`): its `max` and its
-    /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL), publishing into its gauges.
-    pub(crate) fn bounded(
+    /// The pool of one write [`Endpoint`](crate::supervisor::Endpoint): `Endpoint::new` hands it
+    /// the same `max` it gives `PoolConstraints::new(0, max)` on the MySQL side and the same
+    /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL) it gives `with_inactive_connection_ttl`,
+    /// and publishes into the `gauges` it registered. A leg that builds a pool for itself
+    /// (`mod live`, the two `pool_*` modules) passes its own numbers to this one constructor.
+    pub(crate) fn new(
         dsn: String,
         lock_wait_s: u64,
         row_lock_wait: Option<std::time::Duration>,
@@ -688,30 +680,6 @@ impl PgPool {
             metrics,
             gauges,
         })
-    }
-
-    /// A pool with the defaults of [`DEFAULT_POOL_MAX`] and [`DEFAULT_IDLE_TTL`], for a caller
-    /// that has no `Endpoint` to take them from (the legs of `mod live`).
-    pub(crate) fn new(
-        dsn: String,
-        lock_wait_s: u64,
-        row_lock_wait: Option<std::time::Duration>,
-    ) -> Arc<PgPool> {
-        Self::bounded(
-            dsn,
-            lock_wait_s,
-            row_lock_wait,
-            DEFAULT_POOL_MAX,
-            DEFAULT_IDLE_TTL,
-            Arc::new(Metrics::default()),
-            Arc::new(PoolGauges::new("write", "postgres").owns_connections()),
-        )
-    }
-
-    /// The gauges this pool maintains (`connections` = open, `idle`); the `Endpoint` publishes
-    /// them under its own `pool`/`endpoint` labels.
-    pub(crate) fn gauges(&self) -> &Arc<PoolGauges> {
-        &self.gauges
     }
 
     /// One backend for a write op: a parked one when the pool has a healthy one, a fresh connect
@@ -3895,6 +3863,22 @@ mod live {
             .unwrap()
     }
 
+    /// A write pool for a leg: `Endpoint::new`'s shape with the two numbers a leg has no reason to
+    /// argue with — 4 backends (no leg here holds more than two at once) and the MySQL pool's own
+    /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL), 30 s. The gauges are the leg's own: these
+    /// legs prove sessions and pids, not `/metrics`.
+    fn pool_for(server: &Server, row_lock_wait: Option<Duration>) -> Arc<PgPool> {
+        PgPool::new(
+            server.dsn.clone(),
+            0,
+            row_lock_wait,
+            4,
+            Duration::from_secs(30),
+            Arc::new(Metrics::default()),
+            Arc::new(PoolGauges::new("write", "postgres").owns_connections()),
+        )
+    }
+
     /// Every dedicated backend the pool hands out really carries the session of
     /// [`session_setup`] and its own `pg_backend_pid()` (T1.4/T5.1): the settings answer from
     /// the backend itself, and the pid names exactly that backend in `pg_stat_activity`.
@@ -3906,7 +3890,7 @@ mod live {
             return;
         };
         for server in &servers {
-            let pool = PgPool::new(server.dsn.clone(), 0, None);
+            let pool = pool_for(server, None);
             let p = pool.conn().await.unwrap();
             let tz: String = p
                 .client
@@ -3952,7 +3936,7 @@ mod live {
             // server's display formatting cannot move the assertion. `lock_wait_s` was 0 here, so
             // without the second `SET` of `session_setup` this session would answer 1000 ms (the
             // `max(1)` seconds bound above): the row-lock bound has to WIN for this session.
-            let bound_pool = PgPool::new(server.dsn.clone(), 0, Some(Duration::from_millis(5_000)));
+            let bound_pool = pool_for(server, Some(Duration::from_millis(5_000)));
             let bound_conn = bound_pool.conn().await.unwrap();
             let row = bound_conn
                 .client
@@ -4014,7 +3998,7 @@ mod live {
             .unwrap();
             // The holder: a real transaction that has the row locked and stays open — the premise
             // the MySQL leg of `reg_one_lag_retry_per_target_at_a_time` sets the same way.
-            let holders = PgPool::new(server.dsn.clone(), 0, None);
+            let holders = pool_for(server, None);
             let h = holders.conn().await.unwrap();
             // Two statements, never one: a simple query of several statements commits its implicit
             // transaction when it ends, which would release the row before the write arrives.
@@ -4024,7 +4008,7 @@ mod live {
                 .await
                 .unwrap();
             // The writer: a backend of the pool that carries the bound.
-            let pool = PgPool::new(server.dsn.clone(), 0, Some(Duration::from_millis(1_000)));
+            let pool = pool_for(server, Some(Duration::from_millis(1_000)));
             let w = pool.conn().await.unwrap();
             let r = w
                 .client

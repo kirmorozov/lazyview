@@ -1,11 +1,13 @@
 //! The part of the issue #786 proof that a build of `origin/main` can run TOO: the legs here are
-//! written only in terms of the API both trees have (`PgPool::new`, `PgPool::conn`, `PgConn::pid`,
-//! `PgConn::insert_rows`), with the ONE call that hands a finished write's backend back isolated
-//! in [`hand_back`]. `tmp/lvs-red-786.sh` exports main, copies this file in and rewrites exactly
-//! that function's body to `drop(c)` — main's only end for a connection, since main's pool holds
-//! nothing — so the assertions below are the same text on both trees and the count below is
-//! genuinely red on main: fifty writes there mean fifty backends, because nothing can hand one
-//! back.
+//! written only in terms of what both trees have (`PgPool::conn`, `PgConn::pid`,
+//! `PgConn::insert_rows`), with the two calls that cannot be the same on both isolated in
+//! [`pool_for`] (this build's constructor takes a `max`, a TTL and the gauges) and [`hand_back`]
+//! (the call that hands a finished write's backend back). `tmp/lvs-red-786.sh` exports main,
+//! copies this file in and rewrites exactly those two bodies — `pool_for` to main's three-argument
+//! `PgPool::new`, `hand_back` to `drop(c)`, main's only end for a connection, since main's pool
+//! holds nothing — and refuses to run if either rewrite does not apply. So the assertions below are
+//! the same text on both trees and the count below is genuinely red on main: fifty writes there
+//! mean fifty backends, because nothing can hand one back.
 //!
 //! Gated like `mod live` (the servers of `LAZYVIEW_TEST_PG_DSNS`, skip-quietly without them,
 //! panic with `LAZYVIEW_TEST_REQUIRE_PG=1`).
@@ -22,13 +24,13 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::livetest::{servers, Db};
+use crate::livetest::{servers, Db, Server};
 
 /// Gives the backend of a write that FINISHED back to the pool — the end every successful write
 /// reaches through `supervisor::fenced` on this build. The red tree (`origin/main`, where the pool
 /// holds no connection at all) replaces this one body with `drop(c)`, the only end main has; see
 /// the module's header. Everything above this function is identical on the two trees.
-fn hand_back(pool: &PgPool, c: Pooled) {
+fn hand_back(pool: &Arc<PgPool>, c: Pooled) {
     pool.recycle(c, true);
 }
 
@@ -52,7 +54,7 @@ async fn fifty_writes_run_on_the_backends_the_pool_holds() {
         db.exec(&[&create_table_sql(&layout, &s, "t", None)])
             .await
             .unwrap();
-        let pool = PgPool::new(server.dsn.clone(), 0, None);
+        let pool = pool_for(server);
         let m = Metrics::default();
         let w = {
             let c = pool.conn().await.unwrap();
@@ -143,7 +145,7 @@ async fn two_writes_never_stand_on_the_same_backend() {
         db.exec(&[&create_table_sql(&layout, &s, "t", None)])
             .await
             .unwrap();
-        let pool = PgPool::new(server.dsn.clone(), 0, None);
+        let pool = pool_for(server);
         let m = Metrics::default();
         let w = {
             let c = pool.conn().await.unwrap();
@@ -158,28 +160,30 @@ async fn two_writes_never_stand_on_the_same_backend() {
         let b = pool.conn().await.unwrap();
         let b_pid = b.pid;
 
-        let (ra, rb) = tokio::join!(
-            a.insert_rows(
-                &s,
-                "t",
-                &layout,
-                &[vec![Value::Int(1), Value::Bytes(b"a".to_vec())]],
-                &w,
-                false,
-                &m
-            ),
-            b.insert_rows(
-                &s,
-                "t",
-                &layout,
-                &[vec![Value::Int(2), Value::Bytes(b"b".to_vec())]],
-                &w,
-                false,
-                &m
-            )
-        );
-        ra.unwrap();
-        rb.unwrap();
+        // Both writes run while BOTH backends are checked out, so they cannot have been handed the
+        // same session: a pool that reused one would have two operations on it here.
+        a.insert_rows(
+            &s,
+            "t",
+            &layout,
+            &[vec![Value::Int(1), Value::Bytes(b"a".to_vec())]],
+            &w,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+        b.insert_rows(
+            &s,
+            "t",
+            &layout,
+            &[vec![Value::Int(2), Value::Bytes(b"b".to_vec())]],
+            &w,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
         let rows = db.rows("SELECT id::text FROM t ORDER BY id").await.unwrap();
         let ids: Vec<String> = rows.iter().map(|r| r[0].clone().unwrap()).collect();
         hand_back(&pool, a);
@@ -221,7 +225,19 @@ fn mvc_nn(name: &str, data_type: &str, column_type: &str) -> MvCol {
     }
 }
 
-/// The servers of these legs all speak the same DSN shape; the legs need no server-specific
-/// setup, so the loop keeps no `Server` field of its own.
-#[allow(dead_code)]
-fn _server_kept(_: &Server) {}
+/// A pool for these legs: what `Endpoint::new` builds for a target, with the two numbers a leg has
+/// no reason to argue with (4 backends, the MySQL pool's 30 s idle TTL) and gauges of its own. The
+/// red tree rewrites this one body to main's three-argument `PgPool::new` — main's pool holds no
+/// backend, so there is nothing to size and no gauge to publish — and `hand_back` to `drop`, main's
+/// only end for a connection. Nothing else in the two trees differs.
+fn pool_for(server: &Server) -> Arc<PgPool> {
+    PgPool::new(
+        server.dsn.clone(),
+        0,
+        None,
+        4,
+        std::time::Duration::from_secs(30),
+        Arc::new(Metrics::default()),
+        Arc::new(PoolGauges::new("write", "postgres").owns_connections()),
+    )
+}

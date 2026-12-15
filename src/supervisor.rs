@@ -355,6 +355,11 @@ enum Pool {
 /// One connection a write op runs on: the statement arms of `write_once` and the id its
 /// fence must kill (`conn.id()` for MySQL, `PgConn::pid` for PostgreSQL) come from the
 /// same match, over there.
+#[allow(clippy::large_enum_variant)] // the PostgreSQL arm is the `PgConn` it always held (#786
+                                     // wraps it, it does not add a second one); boxing it here would
+                                     // buy 200 bytes of enum with an allocation on every write op,
+                                     // and moving a value this size once per operation is nothing
+                                     // next to the statements it exists to run
 enum WriteConn {
     Mysql(Conn),
     /// The backend of the write pool, held exclusively by this op (#786). `fenced` decides what
@@ -493,7 +498,7 @@ impl Endpoint {
                 // The write pool of #786: `max` backends in total, a healthy one reused by the
                 // next write, an idle one closed after the same TTL the MySQL pool uses. The
                 // session setup runs at connect (T1.4), the analogue of `.setup(..)` above.
-                Pool::Postgres(crate::target::postgres::PgPool::bounded(
+                Pool::Postgres(crate::target::postgres::PgPool::new(
                     dsn.clone(),
                     lock_wait_s,
                     row_lock_wait,
@@ -1918,7 +1923,7 @@ async fn fenced<T: WriteConnEnd>(
     // connection-level kind of "else" is classified by type, never by message text
     // ([`is_conn_lost`]).
     let clean = matches!(&r, Ok(Ok(_)));
-    conn.end(target.endpoint, clean);
+    conn.end(&target.endpoint, clean);
     let r = match r {
         Ok(r) => r,
         Err(_) => Err(anyhow::Error::new(Timeout(run.job.timeout))),

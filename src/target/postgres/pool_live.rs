@@ -39,7 +39,7 @@ async fn a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write() 
             .unwrap();
         let m = Arc::new(Metrics::default());
         let gauges = Arc::new(PoolGauges::new("write", "postgres").owns_connections());
-        let pool = PgPool::bounded(
+        let pool = PgPool::new(
             server.dsn.clone(),
             0,
             None,
@@ -189,7 +189,7 @@ async fn a_backend_that_is_not_known_good_is_never_handed_out_again() {
             .unwrap();
         let m = Arc::new(Metrics::default());
         let gauges = Arc::new(PoolGauges::new("write", "postgres").owns_connections());
-        let pool = PgPool::bounded(
+        let pool = PgPool::new(
             server.dsn.clone(),
             0,
             None,
@@ -397,7 +397,7 @@ async fn the_pool_bounds_its_backends_publishes_them_and_ages_them_out() {
 
         // -- the bound and the gauges, with a TTL long enough not to interfere ------------------
         let gauges = Arc::new(PoolGauges::new("write", "postgres").owns_connections());
-        let pool = PgPool::bounded(
+        let pool = PgPool::new(
             server.dsn.clone(),
             0,
             None,
@@ -455,7 +455,8 @@ async fn the_pool_bounds_its_backends_publishes_them_and_ages_them_out() {
         );
         let c = tokio::time::timeout(Duration::from_secs(20), pool.conn())
             .await
-            .expect("the slot freed by the recycled backend reaches the waiter within 20 s");
+            .expect("the slot freed by the recycled backend reaches the waiter within 20 s")
+            .expect("a checkout on a live server succeeds");
         assert_eq!(
             c.pid, b_pid,
             "{}: the waiter took back the backend that had just come in",
@@ -505,7 +506,7 @@ async fn the_pool_bounds_its_backends_publishes_them_and_ages_them_out() {
 
         // -- the TTL, with a pool built to age out fast -----------------------------------------
         let gauges = Arc::new(PoolGauges::new("write", "postgres").owns_connections());
-        let pool = PgPool::bounded(
+        let pool = PgPool::new(
             server.dsn.clone(),
             0,
             None,
