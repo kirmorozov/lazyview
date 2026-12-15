@@ -237,6 +237,15 @@ impl Datum {
             // the `text` of uuid, interval, PostgreSQL's own enum, `bit` and anything unknown: the
             // bytes as PostgreSQL printed them, which is what `normalize` compares for those
             // columns and what the target's read answers for them too.
+            //
+            // `json` covers both PostgreSQL JSON types: the catalog loader maps `json` and `jsonb`
+            // to it, and jsonb is TEXT on the wire — the server's own canonical form (keys sorted,
+            // whitespace gone), printed by the same output function in the stream and in the build
+            // read. That canonical text is the counterpart of the MySQL-family reader's
+            // `crate::mv::json_canonical`, which is why `Datum` gained no variant when PR S4e
+            // turned on `Scoping::jsonb_units`: a jsonb unit key needs only these bytes, and the
+            // target's filter compares them by jsonb value
+            // (`crate::target::postgres`'s `filter_bind`, `crate::pgsrc::jsonb_units`).
             _ => Datum::Bytes(text.as_bytes().to_vec()),
         }
     }

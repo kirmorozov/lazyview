@@ -19,6 +19,20 @@ pub fn plan_block(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
+    plan_block_for(def, default_schema, tables, PLAN_FAMILY)
+}
+
+/// [`plan_block`] for one family's server: the rules whose answers differ between the servers —
+/// today the JSON unit-key rules, which ask [`crate::dialect::Scoping::jsonb_units`] (PR S4e) —
+/// are asked of `for_family` instead of assumed to be MySQL's. The analyzer carries its plan
+/// family here; every other caller plans the MySQL family through [`plan_block`] until the S5d-2
+/// lift hands a definition its own family (the one seam that replaces `PLAN_FAMILY`).
+pub(crate) fn plan_block_for(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    for_family: crate::dialect::Family,
+) -> Result<ViewPlan> {
     let schema = def
         .schema
         .clone()
@@ -716,30 +730,57 @@ pub fn plan_block(
             lookup_where = Some(kept);
         }
     }
-    // JSON unit keys: a JSON column is a plain unit (the engine binds it as `CAST(? AS JSON)`,
-    // typed by the materialized column, on MySQL; MariaDB JSON is text). A JSON value computed by
-    // a function is not: MariaDB compares it as JSON (`JSON_EXTRACT(d, '$.a') = '"x"'` is false
-    // for "x") while its unit filter binds the text, so its groups would be refreshed empty.
-    if let Some(u) = unit_refs.iter().find(|u| json_computed(u)) {
-        return Ok(full(&format!(
-            "group key `{u}` is a JSON value computed by a function (MariaDB compares it as JSON, its unit filter as text): group by the column, or by its text with ->> / JSON_UNQUOTE"
-        )));
-    }
-    // A JSON value in a composite unit (G5): MySQL compares JSON by value in `doc = ?` and in a
-    // one-row `(g, doc) IN ((?, ?))`, but by representation in a row IN list of two or more
-    // tuples, the engine's filter for several units, so a refresh would miss JSON-equal rows.
-    // (MariaDB JSON is LONGTEXT: its columns are not of type json.)
-    if unit_refs.len() > 1 {
-        let json_col = |x: &Expr| {
-            scope
-                .resolve(x)
-                .is_some_and(|(a, c)| aliases[a].1.columns[c].data_type == "json")
-        };
-        if let Some(u) = unit_refs.iter().find(|u| json_valued(u, &json_col)) {
+    // JSON unit keys, asked of the family this block is planned for (PR S4e). The two refusals
+    // below are the MySQL family's asymmetries, not PostgreSQL's:
+    //
+    // * a JSON column is a plain unit (the engine binds it as `CAST(? AS JSON)`, typed by the
+    //   materialized column, on MySQL; MariaDB JSON is text). A JSON value computed by a function
+    //   is not: MariaDB compares it as JSON (`JSON_EXTRACT(d, '$.a') = '"x"'` is false for "x")
+    //   while its unit filter binds the text, so its groups would be refreshed empty;
+    // * a JSON value in a composite unit (G5): MySQL compares JSON by value in `doc = ?` and in a
+    //   one-row `(g, doc) IN ((?, ?))`, but by representation in a row IN list of two or more
+    //   tuples, the engine's filter for several units, so a refresh would miss JSON-equal rows
+    //   (MariaDB JSON is LONGTEXT: its columns are not of type json).
+    //
+    // The PostgreSQL family answers `Scoping::jsonb_units` on: its unit filter binds every key as
+    // an untyped text parameter, which the server types as `jsonb` in the comparison and compares
+    // by value in both filter shapes — no `CAST(? AS JSON)` to differ from, and no IN-list that
+    // reads bytes (`crate::target::postgres`'s `filter_bind`, measured live on pg17/pg18/pg19 by
+    // `crate::pgsrc::jsonb_units`); `->>` unquotes to text and is a plain unit on every family
+    // (`json_computed` answers false for it, so it never reaches either refusal). So the whole
+    // change is this flag and these two reads: no rendering change, no new seam.
+    //
+    // Two honest edges of it. (1) The flag is read of the plan family, which is also the family the
+    // unit filter runs on: `src/target/mod.rs` still refuses a `postgres://` source, so a plan's
+    // family and its target's family are one family and the pairing is the S5d-2 lift's row to own
+    // (a `jsonb` unit on a MySQL-*target* would meet MySQL's IN-list asymmetry again, and the flag
+    // is the row that will be asked there). (2) The two questions inside the guard — which functions
+    // compute a JSON value, and which choices carry one — are the definition's family's vocabulary
+    // (`crate::analyze::expr`, read from `crate::dialect`), which is the same family while (1) holds.
+    // Neither question is consulted on a family whose flag is on, so the PostgreSQL lists stay the
+    // S4c tables until the lift reads them.
+    if !crate::dialect::scoping(for_family).jsonb_units {
+        if let Some(u) = unit_refs.iter().find(|u| json_computed(u, for_family)) {
             return Ok(full(&format!(
-                "JSON value `{}` in a composite group key: MySQL compares JSON by representation in multi-row IN lists",
-                u.to_string().replace('`', "")
+                "group key `{u}` is a JSON value computed by a function (MariaDB compares it as JSON, its unit filter as text): group by the column, or by its text with ->> / JSON_UNQUOTE"
             )));
+        }
+        // A JSON value in a composite unit (G5).
+        if unit_refs.len() > 1 {
+            let json_col = |x: &Expr| {
+                scope
+                    .resolve(x)
+                    .is_some_and(|(a, c)| aliases[a].1.columns[c].data_type == "json")
+            };
+            if let Some(u) = unit_refs
+                .iter()
+                .find(|u| json_valued(u, &json_col, for_family))
+            {
+                return Ok(full(&format!(
+                    "JSON value `{}` in a composite group key: MySQL compares JSON by representation in multi-row IN lists",
+                    u.to_string().replace('`', "")
+                )));
+            }
         }
     }
     // (BIT unit keys: binlog values become unsigned integers and are bound as such; both sides

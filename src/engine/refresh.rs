@@ -628,13 +628,24 @@ impl Engine {
             note_target_write_err(&self.targets, &self.metrics, t, e);
             warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
             l.behind.remove(t.as_str());
+            // #416: a write the row-lock bound refused is the target ANSWERING at a bound we set,
+            // because a foreign transaction holds its rows. Such a write seeds the entry's retry
+            // pacing without starting `failures`, the counter that reports the target down at
+            // LAG_MAX_FAILURES — a busy target is not a down one (see lag::met_row_lock_bound,
+            // which decides the same thing for the target's own retries).
+            let (failures, lock_waits) = if target::is_lock_wait_timeout(e) {
+                (0, 1)
+            } else {
+                (1, 0)
+            };
             l.lag.entry(t.clone()).or_insert(Lag {
                 units: UnitSet::default(),
                 partial: Vec::new(),
                 all: false,
                 since: floor.clone(),
-                failures: 1,
-                retry_at: Instant::now() + connect_retry_delay(1),
+                failures,
+                lock_waits,
+                retry_at: Instant::now() + connect_retry_delay(failures.max(lock_waits)),
                 down: false,
                 held_since: Instant::now(),
                 shed: false,
@@ -683,6 +694,7 @@ impl Engine {
                     all: false,
                     since: floor.clone(),
                     failures: 0,
+                    lock_waits: 0,
                     // No backoff: this target answered every write it was given, it was only
                     // excluded from this round. The connect delay belongs to the failed path
                     // above (a target that did not answer must not be hammered); a healthy
@@ -1433,7 +1445,14 @@ impl Engine {
                 .sup
                 .as_ref()
                 .expect("supervised refresh")
-                .write_endpoint(t, target.kind, &opts, &mode, self.cfg.lock_wait_s);
+                .write_endpoint(
+                    t,
+                    target.kind,
+                    &opts,
+                    &mode,
+                    self.cfg.lock_wait_s,
+                    self.cfg.target_lock_wait,
+                );
             jobs.push(supervisor::TargetJob {
                 name: t.clone(),
                 kind: target.kind,

@@ -17,6 +17,7 @@ mod expr_keys;
 mod group_scope;
 mod internal_views;
 mod json_units;
+mod jsonb_units;
 mod naming;
 mod semi_joins;
 mod virtuals;

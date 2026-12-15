@@ -235,15 +235,18 @@ pub fn stream_silence(heartbeat: Duration) -> Duration {
 }
 
 /// Opens a connection with the service's session settings of the target family `kind` (at most
-/// `lock_wait_s` for a table lock, see [`target::init_session`]).
+/// `lock_wait_s` for a table lock, at most `row_lock_wait` for a row lock — the #416 bound the
+/// sessions that carry target writes pass, see [`target::init_session`]).
 pub(super) async fn connect_target(
     opts: &target::Opts,
     kind: target::Kind,
     lock_wait_s: u64,
+    row_lock_wait: Option<Duration>,
     metrics: &Metrics,
 ) -> Result<target::Conn> {
     // One dispatch per connection: the family is chosen there, once.
-    kind.connect(opts, lock_wait_s, metrics).await
+    kind.connect(opts, lock_wait_s, row_lock_wait, metrics)
+        .await
 }
 
 /// The Opts of one source role (`LAZYVIEW_TEST_{BINLOG,QUERY,META}_DSN` of `Config`): the
@@ -275,7 +278,8 @@ pub(super) async fn connect_source(
 ) -> Result<Conn> {
     let connect = async {
         let mut c = Conn::new(opts.clone()).await?;
-        target::init_session(&mut c, target::Kind::Mysql, lock_wait_s, metrics).await?;
+        // A source session carries no target writes: no #416 row-lock bound (None).
+        target::init_session(&mut c, target::Kind::Mysql, lock_wait_s, None, metrics).await?;
         Ok::<_, anyhow::Error>(c)
     };
     match tokio::time::timeout(supervisor::CONNECT_TIMEOUT, connect).await {
@@ -602,9 +606,14 @@ impl Engine {
             let (rows, bytes) = (self.cfg.write_batch_rows, self.cfg.write_batch_bytes);
             let declared = target.srv.claimed();
             let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
-                let mut c =
-                    connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
-                        .await?;
+                let mut c = connect_target(
+                    &target.opts,
+                    target.kind,
+                    self.cfg.lock_wait_s,
+                    Some(self.cfg.target_lock_wait),
+                    &metrics,
+                )
+                .await?;
                 let (w, srv) = match &mut c {
                     target::Conn::Mysql(c) => {
                         target::write_opts_with(c, target.kind, rows, bytes, &metrics, declared)

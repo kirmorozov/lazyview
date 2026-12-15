@@ -121,6 +121,9 @@ pub(super) struct BufferedCtx {
     metrics: Arc<Metrics>,
     query_chunk: usize,
     target_timeout: Duration,
+    /// #416: the row-lock bound the run's target write sessions carry (direct dials and pool
+    /// backends alike).
+    target_lock_wait: Duration,
     lock_wait_s: u64,
     caps: SourceCaps,
     /// The stream position the engine had consumed when the task was spawned: the lookups
@@ -297,6 +300,7 @@ impl Engine {
             metrics: self.metrics.clone(),
             query_chunk: self.cfg.query_chunk,
             target_timeout: self.cfg.target_timeout,
+            target_lock_wait: self.cfg.target_lock_wait,
             lock_wait_s: self.cfg.lock_wait_s,
             caps: self.caps,
             boundary: self.boundary.to_position(),
@@ -528,9 +532,14 @@ impl BufferedCtx {
                 ));
                 continue;
             };
-            let endpoint =
-                self.sup
-                    .write_endpoint(&t.name, t.kind, &t.opts, &mode, self.lock_wait_s);
+            let endpoint = self.sup.write_endpoint(
+                &t.name,
+                t.kind,
+                &t.opts,
+                &mode,
+                self.lock_wait_s,
+                self.target_lock_wait,
+            );
             jobs.push(supervisor::TargetJob {
                 name: t.name.clone(),
                 kind: t.kind,
@@ -631,7 +640,13 @@ impl BufferedCtx {
         let (opts, kind) = (self.targets[k].opts.clone(), self.targets[k].kind);
         let dialed = tokio::time::timeout(
             self.target_timeout,
-            connect_target(&opts, kind, self.lock_wait_s, &self.metrics),
+            connect_target(
+                &opts,
+                kind,
+                self.lock_wait_s,
+                Some(self.target_lock_wait),
+                &self.metrics,
+            ),
         )
         .await;
         match dialed {
