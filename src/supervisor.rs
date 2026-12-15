@@ -2013,7 +2013,16 @@ async fn write_once(
                 .await
             })
             .await;
-            fenced(ep, (job.detached, job.timeout), &run.metrics, id, &began, r, conn).await
+            fenced(
+                ep,
+                (job.detached, job.timeout),
+                &run.metrics,
+                id,
+                &began,
+                r,
+                conn,
+            )
+            .await
         }
         WriteConn::Postgres(mut conn) => {
             // Same timeout, same `lost && began` rule, same fence (T5.2 dispatches it to
@@ -2047,7 +2056,16 @@ async fn write_once(
             .await;
             // The backend goes to `fenced`, which is where #786 decides its fate: back to the pool
             // when the write finished, closed (before the fence, as the MySQL arm above) otherwise.
-            fenced(ep, (job.detached, job.timeout), &run.metrics, id, &began, r, conn).await
+            fenced(
+                ep,
+                (job.detached, job.timeout),
+                &run.metrics,
+                id,
+                &began,
+                r,
+                conn,
+            )
+            .await
         }
     }
 }
@@ -2677,10 +2695,18 @@ mod tests {
         let flush = (false, Duration::from_secs(60));
         let _fence_running = ep.fencing.lock().await;
         let ends = Ends::default();
-        let e = fenced(&ep, flush, &m, 41, &AtomicBool::new(true), cut(), ends.clone())
-            .now_or_never()
-            .expect("the flush waited for the fence of its own lost write")
-            .unwrap_err();
+        let e = fenced(
+            &ep,
+            flush,
+            &m,
+            41,
+            &AtomicBool::new(true),
+            cut(),
+            ends.clone(),
+        )
+        .now_or_never()
+        .expect("the flush waited for the fence of its own lost write")
+        .unwrap_err();
         assert!(is_target_lost(&e), "handed to the target's retry: {e:#}");
         assert!(is_overload(&e), "the cause stays underneath: {e:#}");
         assert_eq!(parked(&ep), vec![41], "it may still be applied: listed");
@@ -2700,9 +2726,17 @@ mod tests {
         // Lost before its first statement: there is nothing to fence, and the target is as dead.
         let ep = write_endpoint();
         let ends = Ends::default();
-        let _ = fenced(&ep, flush, &m, 42, &AtomicBool::new(false), cut(), ends.clone())
-            .await
-            .unwrap_err();
+        let _ = fenced(
+            &ep,
+            flush,
+            &m,
+            42,
+            &AtomicBool::new(false),
+            cut(),
+            ends.clone(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             *metrics::lock(&ends.0),
             vec![false],
@@ -2729,7 +2763,16 @@ mod tests {
             Policy::STATEMENTS,
             || async {
                 tries.fetch_add(1, Ordering::SeqCst);
-                fenced(&ep, flush, &m, 43, &AtomicBool::new(true), cut(), Ends::default()).await
+                fenced(
+                    &ep,
+                    flush,
+                    &m,
+                    43,
+                    &AtomicBool::new(true),
+                    cut(),
+                    Ends::default(),
+                )
+                .await
             },
         )
         .await;
