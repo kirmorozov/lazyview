@@ -467,6 +467,7 @@ impl PgReader {
         let conn = crate::target::postgres::PgConn::connect(
             cfg.dsn,
             CATALOG_LOCK_WAIT_S,
+            None,
             cfg.connect_timeout,
         )
         .await

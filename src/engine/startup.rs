@@ -1260,6 +1260,9 @@ impl Engine {
                         Some(&set),
                         self.cfg.heartbeat,
                         Some(&self.stream_server),
+                        // The same session settings the binlog loop's connect carries: two readers
+                        // of one run must not differ in what the server holds their dump open for.
+                        &super::stream::binlog_session(&self.cfg),
                     ),
                 )
                 .await

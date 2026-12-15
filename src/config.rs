@@ -114,6 +114,38 @@ pub const DEFAULT_SWAP_LOCK_WAIT_S: u64 = 5;
 /// [`Config::target_timeout`]: Config::target_timeout
 pub const DEFAULT_TARGET_TIMEOUT_MS: u64 = 60_000;
 
+/// `LAZYVIEW_TARGET_LOCK_WAIT_MS` ([`Config::target_lock_wait`]) when the operator sets nothing:
+/// the bound on one row-lock wait of a target write session (#416), far below the servers' own
+/// defaults (MySQL-family `innodb_lock_wait_timeout` 50 s, PostgreSQL waits indefinitely), so one
+/// target whose rows a foreign transaction holds costs a bounded attempt and the lag backoff's
+/// retry, never a frozen flush.
+///
+/// Where 5 s comes from (owner rule 2026-11-15: no unmeasured durations). It is not a new number:
+/// it is [`DEFAULT_SWAP_LOCK_WAIT_S`], the patience the engine already gives ONE try of a *table*
+/// lock, read at the row lock — the same question ("is this a queue, or a lock someone is holding
+/// on purpose?") gets the same answer, from the same operator-facing family of knobs. Three
+/// existing bounds say the size is right:
+///
+/// - **below it is what a queue costs.** A write that is merely queued behind a transaction doing
+///   its work resolves when that transaction commits, and every lock wait this service waits on
+///   *by design* is far shorter than 5 s — the first backoff between two attempts is
+///   `Policy::CONNECT`'s base of 1 s, so a real queue gets its retry before the bound is even
+///   noticed. What the bound answers for is a hold: the 50 s wait the scenario measured
+///   (`refresh r_lag_units 50005ms, refresh r_lag_hold 50004ms … elapsed=100.011s`), where no
+///   commit is coming.
+/// - **above it are the two waits #416 replaces**: the 50 s `innodb_lock_wait_timeout` default
+///   (10× the bound) and PostgreSQL, which bounds a row-lock wait at nothing at all.
+/// - **and below [`DEFAULT_TARGET_TIMEOUT_MS`]**, the client's own bound on the statement (12×
+///   that), so the wait is ended by the SERVER's answer — 1205 / 55P03, the transient contention
+///   of [`crate::target::is_lock_wait_timeout`] — and never by a client cancel the engine cannot
+///   classify.
+///
+/// The 1 s floor is `target_timeout`'s floor: the MySQL variable is whole seconds (the rendering
+/// rounds up, never to 0), so a bound under a second could not be expressed on that family at all.
+///
+/// [`Config::target_lock_wait`]: Config::target_lock_wait
+pub const DEFAULT_TARGET_LOCK_WAIT_MS: u64 = 5_000;
+
 /// Whether this build honours the `LAZYVIEW_TEST_*` hooks. They belong to the integration
 /// suites, which cargo always builds in the dev profile (`debug_assertions` on), so the tests
 /// keep every hook; a shipped binary has no test that could set one and reads none of them
@@ -194,6 +226,21 @@ pub struct Config {
     pub drop_removed: bool,
     pub on_missing_binlog: MissingBinlog,
     pub heartbeat: Duration,
+    /// `LAZYVIEW_NET_WRITE_TIMEOUT_MS` (unset by default): how long the server waits on a **blocked
+    /// write to the binlog dump connection** before it ends the dump thread. The server takes that
+    /// timeout from the *session* of the connection the dump was requested on, so an operator whose
+    /// targets are slow enough to hold the binlog loop up for minutes — the loop stops polling while
+    /// a write batch is in flight, and the server's dump thread sits blocked in its write all that
+    /// time — sets this above the worst pause and keeps the connection instead of losing it at the
+    /// server's global (both families default to 60 s) and reconnecting. It is carried to the server
+    /// as a connect-time session setting of the replication connection
+    /// ([`SessionVar`](crate::binlog::SessionVar), issued by
+    /// [`BinlogReader::connect_session`](crate::binlog::BinlogReader::connect_session)) before the
+    /// dump is requested. Unset or `0` issues no statement at all: the connect is exactly what it
+    /// was. A set value is at least 1000 ms, and the server's own unit is the second, so what the
+    /// server is told is that many milliseconds **rounded up** to whole seconds — never fewer, since
+    /// the timeout that can cost anything is the one that ends a dump too early.
+    pub net_write_timeout: Option<Duration>,
     /// `LAZYVIEW_LOCK_HEARTBEAT_MS` (default 5000, floor 1000): how often the leadership lock's
     /// own session is beaten, and so how fast a lost lock is noticed. Nothing to do with
     /// `heartbeat` (the binlog heartbeat) but the name, which is kept clear on purpose.
@@ -211,6 +258,31 @@ pub struct Config {
     /// Upper bound for one write round-trip to a target (an unresponsive target must not stall
     /// the binlog loop).
     pub target_timeout: Duration,
+    /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (default [`DEFAULT_TARGET_LOCK_WAIT_MS`], floor 1000): the
+    /// bound on one **row-lock wait** of a target write session (#416). A target whose rows another
+    /// transaction holds must cost one bounded attempt plus the lag backoff's retry, not the
+    /// server's own lock wait (MySQL-family `innodb_lock_wait_timeout`, default 50 s) with the whole
+    /// sequential flush frozen behind it. Set per connection at its session setup (`SET SESSION
+    /// innodb_lock_wait_timeout`, the MySQL family; `SET lock_timeout`, PostgreSQL), never per
+    /// statement, and only on the sessions that carry target WRITES — a source, a target's read
+    /// pool, the liveness probe, a sweep's unit cursors, the declared-index DDL and the swap keep
+    /// the family's own bounds (`lock_wait_s`, `swap_lock_wait_s`).
+    ///
+    /// On PostgreSQL this is a deliberate **narrowing** of [`Config::lock_wait_s`] for those
+    /// sessions alone: the family has one `lock_timeout` for row and table waits alike, so a write
+    /// session that used the general 60 s of `lock_wait_s` would still wait 60 s for a row. It is
+    /// the last `SET lock_timeout` of the session, so the swap's own `SET LOCAL` inside its block
+    /// still wins there.
+    ///
+    /// What a write that meets the bound DOES: the peer answers with 1205 (MySQL family) / 55P03
+    /// (PostgreSQL), which [`crate::target::is_lock_wait_timeout`] calls transient contention. The
+    /// statement is not applied, the target keeps every owed unit in `lag` / `behind` (#214), the
+    /// state row stays `building` rather than `error`, and the same capped backoff retries it on the
+    /// next flush — `failures`, the counter that reports a target down at `LAG_MAX_FAILURES`
+    /// (engine::lag), does not grow for it: a target whose rows are held is busy, not down
+    /// (`lag::met_row_lock_bound`). The client-side bound stays
+    /// [`Config::target_timeout`].
+    pub target_lock_wait: Duration,
     /// Upper bound for planning one definition (`LAZYVIEW_PLAN_TIMEOUT_MS`). Planning runs off
     /// the binlog loop; a definition that takes longer goes into error and is not planned again
     /// until it changes.
@@ -883,6 +955,9 @@ impl Config {
             target_timeout: Duration::from_millis(
                 num("LAZYVIEW_TARGET_TIMEOUT_MS", DEFAULT_TARGET_TIMEOUT_MS)?.max(1_000),
             ),
+            target_lock_wait: Duration::from_millis(
+                num("LAZYVIEW_TARGET_LOCK_WAIT_MS", DEFAULT_TARGET_LOCK_WAIT_MS)?.max(1_000),
+            ),
             plan_timeout: Duration::from_millis(num("LAZYVIEW_PLAN_TIMEOUT_MS", 10_000)?.max(1)),
             test_plan_delay: marker_delay("LAZYVIEW_TEST_PLAN_DELAY")?,
             test_build_delay: marker_delay("LAZYVIEW_TEST_BUILD_DELAY")?,
@@ -922,6 +997,12 @@ impl Config {
             lock_wait_s: num("LAZYVIEW_TEST_LOCK_WAIT_S", DEFAULT_LOCK_WAIT_S)?.max(1),
             swap_lock_wait_s: num("LAZYVIEW_SWAP_LOCK_WAIT_S", DEFAULT_SWAP_LOCK_WAIT_S)?.max(1),
             heartbeat: Duration::from_millis(num("LAZYVIEW_HEARTBEAT_MS", 5_000)?.max(100)),
+            // Unset (or 0) is no statement at all on the replication connection; a set value is
+            // carried as a session setting of the dump connection (#567, see Config).
+            net_write_timeout: match num("LAZYVIEW_NET_WRITE_TIMEOUT_MS", 0)? {
+                0 => None,
+                ms => Some(Duration::from_millis(ms.max(1_000))),
+            },
             lock_heartbeat,
             lock_lease,
             visibility_delay: Duration::from_millis(num("LAZYVIEW_VISIBILITY_DELAY_MS", 20)?),
@@ -1464,6 +1545,10 @@ mod tests {
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         assert_eq!(c.swap_lock_wait_s, DEFAULT_SWAP_LOCK_WAIT_S);
         assert_eq!(
+            c.target_lock_wait,
+            Duration::from_millis(DEFAULT_TARGET_LOCK_WAIT_MS)
+        );
+        assert_eq!(
             (
                 c.test_build_delay.clone(),
                 c.test_build_hold_bytes,
@@ -1489,11 +1574,22 @@ mod tests {
             ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1500"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3"),
+            ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "9000"),
         ])
         .unwrap();
         assert_eq!(c.plan_timeout, Duration::from_millis(1500));
         assert_eq!(c.lock_wait_s, 2);
         assert_eq!(c.swap_lock_wait_s, 3);
+        assert_eq!(c.target_lock_wait, Duration::from_millis(9000));
+        // The floor, like `target_timeout`'s: a bound below 1 s would fail a write before the
+        // server's whole-second `innodb_lock_wait_timeout` can even mean anything (#416). A
+        // separate binding: the asserts below read the hooks' config, not this one.
+        let floored = cfg(&[
+            ("LAZYVIEW_DSN", "x"),
+            ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "500"),
+        ])
+        .unwrap();
+        assert_eq!(floored.target_lock_wait, Duration::from_millis(1_000));
         assert_eq!(
             c.test_plan_delay,
             Some(("/*slow:x*/".to_string(), Duration::from_millis(250)))

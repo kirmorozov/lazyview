@@ -29,9 +29,13 @@ use super::{session_setup, PgConn};
 
 impl PgConn {
     /// Connects and applies the session settings of [`session_setup`] on the new connection.
+    /// `row_lock_wait` is the #416 row-lock bound of a session that carries TARGET WRITES
+    /// (see [`session_setup`]); the bare session — the fence's connect, the control store's
+    /// lock, the source's catalog — passes `None`.
     pub(crate) async fn connect(
         dsn: &str,
         lock_wait_s: u64,
+        row_lock_wait: Option<Duration>,
         connect_timeout: Duration,
     ) -> Result<PgConn> {
         // `sslrootcert` is a libpq parameter tokio-postgres does not parse (config.rs maps
@@ -68,7 +72,7 @@ impl PgConn {
             .await
             .context("reading pg_backend_pid()")?
             .get(0);
-        for stmt in session_setup(lock_wait_s) {
+        for stmt in session_setup(lock_wait_s, row_lock_wait) {
             client
                 .execute(&stmt, &[])
                 .await
@@ -102,9 +106,10 @@ impl PgConn {
     pub(crate) async fn connect_target(
         dsn: &str,
         lock_wait_s: u64,
+        row_lock_wait: Option<Duration>,
         connect_timeout: Duration,
     ) -> Result<PgConn> {
-        let conn = Self::connect(dsn, lock_wait_s, connect_timeout).await?;
+        let conn = Self::connect(dsn, lock_wait_s, row_lock_wait, connect_timeout).await?;
         check_target_version(conn.server_version_num)?;
         tracing::debug!(
             dsn = %conn.dsn,
@@ -475,7 +480,7 @@ mod tests {
             "{base}?sslmode=verify-full&sslrootcert={}",
             encode_simple(&ca)
         );
-        let conn = PgConn::connect_target(&dsn, 0, Duration::from_secs(10))
+        let conn = PgConn::connect_target(&dsn, 0, None, Duration::from_secs(10))
             .await
             .expect(
                 "LAZYVIEW_TLS=verify-full must connect to a TLS server whose CA is trusted and \
@@ -497,7 +502,7 @@ mod tests {
             "{bad}?sslmode=verify-full&sslrootcert={}",
             encode_simple(&ca)
         );
-        let e = match PgConn::connect(&dsn, 0, Duration::from_secs(10)).await {
+        let e = match PgConn::connect(&dsn, 0, None, Duration::from_secs(10)).await {
             Ok(_) => panic!(
                 "verify-full must refuse a host the certificate does not name, but it connected"
             ),
