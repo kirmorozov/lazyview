@@ -1382,9 +1382,9 @@ fn resolve_dsn_password(dsn: &str, var: &str) -> Result<String> {
 }
 
 fn cleartext_reference_hint(dsn: &str, var: &str) -> String {
-    let dsn = safe_dsn(dsn);
+    let shown = safe_dsn(dsn);
     format!(
-        "{var}: {dsn} has a secret reference in its password that is not percent-encoded, so its \
+        "{var}: {shown} has a secret reference in its password that is not percent-encoded, so its \
          `://` or `#` cannot be told apart from the host; write it as \
          {var}=…:file%3A%2F%2F… / …:aws-secret%3A%2F%2F… (or put the password in \
          <PREFIX>_PASSWORD / <PREFIX>_PASSWORD_FILE, which needs no encoding)"
