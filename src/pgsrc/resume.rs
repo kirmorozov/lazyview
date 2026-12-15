@@ -179,10 +179,7 @@ pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
             .ok_or_else(|| missing("left timeline"))?
             .parse()
             .with_context(|| {
-                format!(
-                    "history line {}: the left timeline is not a number",
-                    no + 1
-                )
+                format!("history line {}: the left timeline is not a number", no + 1)
             })?;
         let at = super::slot::parse_cursor(fields.next().ok_or_else(|| missing("branch LSN"))?)
             .with_context(|| format!("history line {}", no + 1))?;
@@ -290,10 +287,15 @@ pub(crate) async fn facts_of(ws: &mut walsender::Walsender) -> Result<ServerFact
 /// numbers actually are. A row that answers less than that is an error naming the command, never
 /// a fact filled in by hand.
 fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(String, u32, u64)> {
+    // `QueryRow` is pgwire-replication's alias for `Vec<Option<Bytes>>`, so the reads below are
+    // `Vec::get` — an `Option` for a column out of range, and an inner `None` for a NULL cell. That
+    // is why they are written on `cells`: the same expression on a `tokio_postgres::Row` would be the
+    // panicking `Row::get` guard PGR exists to stop (#667's two reads), and here neither a missing
+    // column nor a NULL can panic — both are named as the error the reader makes.
+    let cells = rows.first();
     let cell = |col: usize, what: &str| -> Result<String> {
-        let raw = rows
-            .first()
-            .and_then(|row| row.iter().nth(col))
+        let raw = cells
+            .and_then(|cells| cells.get(col))
             .and_then(|c| c.as_ref())
             .ok_or_else(|| {
                 anyhow::anyhow!(
@@ -325,9 +327,11 @@ fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(String, u32
 /// file (the promote that created the timeline wrote it), and an answer without one is a server
 /// that lost a file, which is the last thing to resume a stream past.
 fn history_text(rows: &[pgwire_replication::QueryRow]) -> Result<String> {
+    // The same `Vec::get` as [`identify_system`]'s reads, for the same reason: no panic path, and a
+    // missing or NULL cell becomes the error below rather than a fact filled in by hand.
     let raw = rows
         .first()
-        .and_then(|row| row.iter().nth(1))
+        .and_then(|cells| cells.get(1))
         .and_then(|c| c.as_ref())
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -616,7 +620,9 @@ mod tests {
     fn saved_on(at: u64, timeline: Option<u32>) -> Saved {
         let carried = format!(
             "7719574348750512156:lvsrc{}",
-            timeline.map(|t| format!(":timeline={t}")).unwrap_or_default()
+            timeline
+                .map(|t| format!(":timeline={t}"))
+                .unwrap_or_default()
         );
         let cursor = saved_cursor(&slot::cursor_text(at), Some(&carried));
         saved(&cursor).expect("this cursor carries a position")
@@ -646,16 +652,19 @@ mod tests {
         );
         let msg = verdict(&s, &facts).message();
         for want in [
-            "7719574348750512156",                 // the cluster the cursor names
-            "9999999999999999999",                 // the cluster that answered
-            "0/1000000",                            // the position whose WAL is not here
-            "cannot be replayed",                   // #781's honest words
-            "LAZYVIEW_START_MODE=rebuild",          // the operator's one way out
-            "does not rebuild the views",           // the clean stop, not a rebuild
+            "7719574348750512156",         // the cluster the cursor names
+            "9999999999999999999",         // the cluster that answered
+            "0/1000000",                   // the position whose WAL is not here
+            "cannot be replayed",          // #781's honest words
+            "LAZYVIEW_START_MODE=rebuild", // the operator's one way out
+            "does not rebuild the views",  // the clean stop, not a rebuild
         ] {
             assert!(msg.contains(want), "the line must contain `{want}`: {msg}");
         }
-        assert!(!msg.contains("mark_unusable"), "a stop never unusables: {msg}");
+        assert!(
+            !msg.contains("mark_unusable"),
+            "a stop never unusables: {msg}"
+        );
     }
 
     /// Ruling line 2: same cluster, same timeline — go on (the slot check decides the rest).
@@ -693,14 +702,17 @@ mod tests {
         );
         let msg = verdict(&past, &recorded_facts()).message();
         for want in [
-            "0/3000121",                   // the gone position
-            "0/3000120",                   // the branch the new timeline took
+            "0/3000121", // the gone position
+            "0/3000120", // the branch the new timeline took
             "cannot be replayed",
             "LAZYVIEW_START_MODE=rebuild",
         ] {
             assert!(msg.contains(want), "the line must contain `{want}`: {msg}");
         }
-        assert!(!msg.contains("mark_unusable"), "a stop never unusables: {msg}");
+        assert!(
+            !msg.contains("mark_unusable"),
+            "a stop never unusables: {msg}"
+        );
     }
 
     /// The exact branch point per line: with a multi-hop recorded history (1 → 2 → 3), a position
@@ -723,7 +735,10 @@ mod tests {
         let at = saved_on(0x0200_0190, Some(1));
         assert_eq!(verdict(&at, &facts), ServerIdentity::GoOn);
         let msg = verdict(&past, &facts).message();
-        assert!(msg.contains("0/2000190"), "the named branch is tl1's own fork: {msg}");
+        assert!(
+            msg.contains("0/2000190"),
+            "the named branch is tl1's own fork: {msg}"
+        );
     }
 
     /// A saved timeline *ahead* of the server's (we streamed a timeline this server predates):
@@ -757,7 +772,13 @@ mod tests {
         let s = saved_on(0x0300_0121, Some(2));
         let v = verdict(&s, &facts);
         assert!(
-            matches!(v, ServerIdentity::BranchBeyond { branch_point: None, .. }),
+            matches!(
+                v,
+                ServerIdentity::BranchBeyond {
+                    branch_point: None,
+                    ..
+                }
+            ),
             "a file missing the 2 → 3 hop proves nothing: {v:?}"
         );
     }
@@ -777,7 +798,10 @@ mod tests {
         assert_eq!(s.system_identifier, None);
         let v = verdict(&s, &recorded_facts());
         assert!(matches!(v, ServerIdentity::Unproven { .. }), "{v:?}");
-        assert!(!v.is_go_on(), "an unverifiable position never passes the guard");
+        assert!(
+            !v.is_go_on(),
+            "an unverifiable position never passes the guard"
+        );
         let msg = v.message();
         for want in [
             "_lazyview_status.binlog_cursor",
@@ -787,7 +811,10 @@ mod tests {
         ] {
             assert!(msg.contains(want), "the line must contain `{want}`: {msg}");
         }
-        assert!(!msg.contains("mark_unusable"), "a stop never unusables: {msg}");
+        assert!(
+            !msg.contains("mark_unusable"),
+            "a stop never unusables: {msg}"
+        );
     }
 
     /// A carried identity with a non-digit where the `system_identifier` must be is not an
@@ -798,7 +825,11 @@ mod tests {
         let cursor = saved_cursor("0/9", Some("abc123:lvsrc"));
         let s = saved(&cursor).expect("a position");
         assert_eq!(s.system_identifier, None, "digits only, or nothing");
-        assert_eq!(s.database.as_deref(), Some("abc123:lvsrc"), "printed as carried");
+        assert_eq!(
+            s.database.as_deref(),
+            Some("abc123:lvsrc"),
+            "printed as carried"
+        );
         assert!(matches!(
             verdict(&s, &recorded_facts()),
             ServerIdentity::Unproven { .. }
@@ -821,16 +852,10 @@ mod tests {
     /// are not digits stays part of the database name rather than becoming a guessed timeline.
     #[test]
     fn the_saved_side_reads_the_h1_carried_field() {
-        let cursor = saved_cursor(
-            "0/1C298628",
-            Some("7719574348750512156:lv:test:timeline=3"),
-        );
+        let cursor = saved_cursor("0/1C298628", Some("7719574348750512156:lv:test:timeline=3"));
         let s = saved(&cursor).expect("a position");
         assert_eq!(s.at, 0x1C29_8628, "the position is the cursor's LSN number");
-        assert_eq!(
-            s.system_identifier.as_deref(),
-            Some("7719574348750512156")
-        );
+        assert_eq!(s.system_identifier.as_deref(), Some("7719574348750512156"));
         assert_eq!(s.database.as_deref(), Some("lv:test"));
         assert_eq!(s.timeline, Some(3));
 
@@ -894,7 +919,8 @@ mod tests {
             assert!(err.contains("history line 1"), "{err}");
         }
         // A reason with spaces in it is one reason, and a file may end without a newline.
-        let h = parse_history("1\t0/9\tsome promoted for a reason").expect("whole line, no newline");
+        let h =
+            parse_history("1\t0/9\tsome promoted for a reason").expect("whole line, no newline");
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].reason, "some promoted for a reason");
     }

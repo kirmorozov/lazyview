@@ -96,12 +96,9 @@ async fn catalog_facts(admin: &Client) -> Result<(String, u32, u64)> {
     )
     .await
     .context("reading the cluster id from pg_control_system()")?;
-    let file = scalar(
-        admin,
-        "select pg_walfile_name(pg_current_wal_lsn())",
-    )
-    .await
-    .context("reading the current WAL file name")?;
+    let file = scalar(admin, "select pg_walfile_name(pg_current_wal_lsn())")
+        .await
+        .context("reading the current WAL file name")?;
     let timeline = u32::from_str_radix(
         file.get(..8)
             .with_context(|| format!("the WAL file name `{file}` is shorter than a timeline"))?,
@@ -176,10 +173,7 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
             server.flavor
         );
         assert!(
-            facts
-                .system_identifier
-                .bytes()
-                .all(|b| b.is_ascii_digit()),
+            facts.system_identifier.bytes().all(|b| b.is_ascii_digit()),
             "{}: the cluster id is a run of digits (H1's grammar reads it as an identity only \
              then): `{}`",
             server.flavor,
@@ -238,7 +232,8 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
                 );
             }
             assert_eq!(
-                facts.history
+                facts
+                    .history
                     .last()
                     .map(|h| h.to)
                     .expect("a timeline above 1 has a history"),
@@ -252,7 +247,11 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
         assert_no_slot(&admin, &slot)
             .await
             .expect("the identity read leaves no slot behind");
-        pg::leg_ran(TEST, "identity", server);
+        // No `pg::leg_ran` line here on purpose: scripts/ci-pgsrc-legs.sh gates this leg on the whole
+        // line `test <name> ... ok`, and a print from inside the test lands between the dots and the
+        // `ok`, which would read as a test that never passed. The runner already proves the flavor
+        // ran — it pins LAZYVIEW_TEST_PG_DSNS to it, exports REQUIRE_PG, and the leg's
+        // PGSRC_STRICT=pgsrc_ turns a skip into a failure.
     }
 }
 
@@ -282,9 +281,15 @@ async fn pgsrc_resume_verdict_against_the_server_that_answered() {
 
     // The cursor the engine saves today: the cluster id and the database, no timeline. The guard's
     // answer on the same server is GoOn — the slot check (#781's question) decides the position.
-    let same = resume::saved(&cursor(&format!("{text}[g={}:lvsrc_resume]", facts.system_identifier)))
-        .expect("a position");
-    assert_eq!(same.at, at, "the LSN codec round-trips the server's own position");
+    let same = resume::saved(&cursor(&format!(
+        "{text}[g={}:lvsrc_resume]",
+        facts.system_identifier
+    )))
+    .expect("a position");
+    assert_eq!(
+        same.at, at,
+        "the LSN codec round-trips the server's own position"
+    );
     assert_eq!(same.timeline, None, "nothing saves a timeline today");
     assert_eq!(
         resume::verdict(&same, &facts),
@@ -305,7 +310,8 @@ async fn pgsrc_resume_verdict_against_the_server_that_answered() {
     // A cluster id with one digit added is another cluster: the guard stops, and the operator's
     // line names both sides and the one way out. A slot row that looks usable changes nothing.
     let wrong = format!("{}0", facts.system_identifier);
-    let other = resume::saved(&cursor(&format!("{text}[g={wrong}:lvsrc_resume]"))).expect("a position");
+    let other =
+        resume::saved(&cursor(&format!("{text}[g={wrong}:lvsrc_resume]"))).expect("a position");
     let v = resume::verdict(&other, &facts);
     assert_eq!(
         v,
@@ -326,7 +332,10 @@ async fn pgsrc_resume_verdict_against_the_server_that_answered() {
     ] {
         assert!(msg.contains(want), "the line must contain `{want}`: {msg}");
     }
-    assert!(!msg.contains("mark_unusable"), "a stop never unusables: {msg}");
+    assert!(
+        !msg.contains("mark_unusable"),
+        "a stop never unusables: {msg}"
+    );
 
     // A saved timeline above the server's own: its WAL cannot be here, and the history file (which
     // ends at the server's timeline) has no point to name.
@@ -360,7 +369,10 @@ async fn pgsrc_resume_verdict_against_the_server_that_answered() {
     assert_eq!(bare.system_identifier, None);
     let v = resume::verdict(&bare, &facts);
     assert!(matches!(v, ServerIdentity::Unproven { .. }), "{v:?}");
-    assert!(!v.is_go_on(), "an unverified position never passes the guard");
+    assert!(
+        !v.is_go_on(),
+        "an unverified position never passes the guard"
+    );
     let msg = v.message();
     for want in [
         "_lazyview_status.binlog_cursor",
@@ -374,7 +386,6 @@ async fn pgsrc_resume_verdict_against_the_server_that_answered() {
     assert_no_slot(&admin, &slot)
         .await
         .expect("the identity read leaves no slot behind");
-    pg::leg_ran(TEST, "verdict", server);
 }
 
 /// A cursor's text as `slot::cursor_text` spells it (the shape `meta::postgres::save_position_sql`
