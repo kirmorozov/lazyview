@@ -164,8 +164,21 @@ not `TEXT`, `BLOB` or `JSON`, and the whole key fits the index budget of the vie
 
 | the view | its `PRIMARY KEY` (the unit) is |
 |---|---|
-| `GROUP BY` (or `DISTINCT`), without window functions | the `GROUP BY` columns — for `DISTINCT`, the selected columns |
+| `GROUP BY` (or `DISTINCT`), without window functions | the `GROUP BY` columns — for `DISTINCT`, the selected columns — **reduced** to a source key among them that determines the rest (below) |
 | a select/join view over **one** table that has a key | that table's key — its primary key or a `UNIQUE` `NOT NULL` key, possibly reduced by another unique key |
+
+The unit of a grouped view is the `GROUP BY` list with a column dropped whenever the rest of the
+list already determines it — through the query's own equalities and a whole `PRIMARY KEY` or
+`UNIQUE` `NOT NULL` key of a source table, which is the "source key that determines them" of [what
+makes a view incremental](#what-makes-a-view-incremental). So the key is the reduced unit and can
+be narrower than the `GROUP BY` (or, for `DISTINCT`, the selected) list: over `customers` with
+`PRIMARY KEY (id)`, `GROUP BY c.id, c.name` gives `PRIMARY KEY (id)`, and
+`SELECT DISTINCT code, note, s FROM skus` over a `skus` whose unique key is `code` gives
+`PRIMARY KEY (code)` — `note` and `s` add nothing, `code` identifies their rows. And when the
+reduced key is not one of the selected columns — a `GROUP BY` column the SELECT list never names, as
+in `SELECT COUNT(*) AS n FROM items GROUP BY cat_id` — the table has no `PRIMARY KEY` at all (every
+unit column has to be selected for one): the key is kept in the hidden `_lv_u*` columns and
+`_lv_row` is the unique index over them.
 
 Every other view — a **select/join view (no `GROUP BY`, no `DISTINCT`) that joins tables, also
 a one-to-one join**, a view with a window function, a select/join view whose table has no key —
@@ -182,21 +195,25 @@ leading part of the unit instead; a view whose rows have no identity at all (a w
 or a select/join view over a table without a key) gets only `_lv_unit`.
 
 ```sql
--- grouped over a join: PRIMARY KEY (region); the join is no obstacle, region is NOT NULL
-CREATE VIEW v_region AS SELECT o.region, SUM(o.amount) AS total FROM orders o
-  JOIN customers c ON c.id = o.cust_id GROUP BY o.region;
+-- grouped over a join: PRIMARY KEY (id). The join is no obstacle, id is NOT NULL, and the key is
+-- the REDUCED unit: GROUP BY c.id, c.name, where c.id (customers' key) already determines c.name
+CREATE VIEW v_cust AS SELECT c.id, c.name, COUNT(*) AS n FROM orders o
+  JOIN customers c ON c.id = o.customer_id GROUP BY c.id, c.name;
 
--- select over a join: no PRIMARY KEY, o.id repeats when the join multiplies rows;
--- the unique _lv_row (id, _lv_a1_pk0) takes its place
+-- select over a join: no PRIMARY KEY — a join can multiply rows, so the first table's key is
+-- never treated as one; the unique _lv_row (id, _lv_a1_pk0) identifies a row instead
 CREATE VIEW v_orders AS SELECT o.id, c.name FROM orders o
   JOIN customers c ON c.id = o.cust_id;
 ```
 
 For a tool that looks for the key of a view's table: take the `PRIMARY KEY` where the table has
 one, else `_lv_row`, else `_lv_unit`, and ignore the other `_lv_*` columns; a key that is not
-selected lives in the hidden `_lv_u*` columns. The same rule decides a PostgreSQL target's table,
-with the same `NOT NULL` placement; there the engine indexes are separate statements and carry the
-view's name in front, because index names are schema-wide: `{view}_pkey`, `{view}_lv_row`,
+selected lives in the hidden `_lv_u*` columns. Read that key off the table itself —
+`information_schema.STATISTICS` is where the engine's own tests read it — and never derive it from
+the `GROUP BY` or `DISTINCT` list of the definition: the key is a reduced subset of that list, and
+it can sit in hidden columns the list never mentions. The same rule decides a PostgreSQL target's
+table, with the same `NOT NULL` placement; there the engine indexes are separate statements and
+carry the view's name in front, because index names are schema-wide: `{view}_pkey`, `{view}_lv_row`,
 `{view}_lv_unit` (the MySQL family omits the unit index when `_lv_row` was built, the PostgreSQL
 one keeps both).
 
