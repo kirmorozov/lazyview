@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::{session_setup, PgConn};
@@ -58,8 +58,18 @@ impl PgConn {
             tokio::time::timeout(connect_timeout, tokio_postgres::connect(&dsn, tls))
                 .await
                 .map_err(|_| {
-                    anyhow!(
+                    // The typed Timeout the liveness rule walks (the MySQL arm of
+                    // `crate::target::Kind::connect` answers the same): `supervisor::while_answering`
+                    // gives up on a statement only when its probe's failure IS a Timeout, so a plain
+                    // error here reads as "the peer answered" and a black-holed target would own the
+                    // swap/build forever — the parity defect the chaos twin
+                    // `chaos_tgt_pg_blackhole_mid_swap_full` is the live proof of (lv-super's ruling
+                    // 2026-12-14: PostgreSQL gets the same hardening as MySQL). Pinned by
+                    // `connect_timeout_is_a_classified_timeout` below.
+                    anyhow::Error::new(crate::supervisor::Timeout(connect_timeout)).context(
+                        format!(
                         "connecting to the PostgreSQL target: timed out after {connect_timeout:?}"
+                    ),
                     )
                 })?
                 .context("connecting to the PostgreSQL target")?;
@@ -515,6 +525,55 @@ mod tests {
                 || chain.contains("not valid for")
                 || chain.contains("certificate"),
             "expected a certificate / host-name refusal, got: {chain}"
+        );
+    }
+
+    /// The MySQL arm of `crate::target::Kind::connect` answers a connect that outlived
+    /// `CONNECT_TIMEOUT` with the typed [`crate::supervisor::Timeout`], because
+    /// [`crate::supervisor::while_answering`] gives up on a long statement only when its probe's
+    /// failure IS that type — any other error is "a peer that refuses something is still
+    /// answering". A PostgreSQL connect timeout that stayed a plain error therefore made a
+    /// black-holed PostgreSQL target own the swap/build forever instead of failing it at the
+    /// liveness bound: the engine parity defect lv-super ruled on 2026-12-14 ("PostgreSQL gets the
+    /// same hardening as MySQL"), whose live proof is the chaos twin
+    /// `chaos_tgt_pg_blackhole_mid_swap_full` (red before this typing, green after).
+    #[tokio::test]
+    async fn connect_timeout_is_a_classified_timeout() {
+        // The silent server: accept the TCP connection and never answer the startup message. A
+        // refused connect or a reset would classify as some other error, so the black hole is a
+        // listener that only holds the socket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port to fake a silent server on");
+        let port = listener.local_addr().expect("the bound address").port();
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.expect("the test connection");
+                // Hold the session open (the socket moves in) without ever reading or answering:
+                // the startup message sits unanswered and the handshake runs into its bound.
+                tokio::spawn(async move {
+                    let _sock = sock;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let e = match PgConn::connect(
+            &format!("postgres://lv:lv@127.0.0.1:{port}/db?sslmode=disable"),
+            0,
+            // Bare session: this fake never reaches the write path, and #416's row-lock bound
+            // belongs to a target-write session only (see `connect`'s doc), so it passes `None`.
+            None,
+            Duration::from_millis(250),
+        )
+        .await
+        {
+            Ok(_) => panic!("a server that never answers the startup message must time out"),
+            Err(e) => e,
+        };
+        assert!(
+            crate::supervisor::timed_out(&e),
+            "a PostgreSQL connect timeout must classify as supervisor::Timeout (the type \
+             while_answering walks, by chain, never by message text): {e:#}"
         );
     }
 }

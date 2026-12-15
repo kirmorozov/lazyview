@@ -199,6 +199,7 @@ impl Engine {
             test_delay,
             rb,
             self.leader_state.clone(),
+            self.cfg.source_family,
         ));
         if routine {
             debug!(view = %name, "rebuilding");
@@ -2276,6 +2277,32 @@ pub(super) async fn on_source<T>(
 /// the cascade seed and the fill's read each run under the same rule ([`on_source`]). A silent
 /// source fails the whole build, since every target needs its rows, and the closing `disconnect`s
 /// are capped at `target_timeout` like the targets' ones.
+/// Refuses a PostgreSQL source at the MySQL family's build: the guard that makes `build_task`'s
+/// read a real refusal, compiled into every profile, not a comment that a future wiring may miss.
+///
+/// `build_task` is the MySQL family's build — the probe on a `mysql_async::Conn`, `mv::fill`'s
+/// one big `SELECT` through it, and the epoch read of `Layout::source_sql`. None is an answer a
+/// PostgreSQL source has: this family's first build is the exported-snapshot read
+/// ([`crate::pgsrc::build`], PR S3b — `CREATE_REPLICATION_SLOT … SNAPSHOT 'export'`, the
+/// `REPEATABLE READ` transaction that reads by that snapshot, the chunked cursor, the stream
+/// from the slot's `consistent_point`), and the engine that calls it is S5d-2's wiring of a
+/// PostgreSQL reader. Until then `Config` refuses a `postgres://` source DSN outright
+/// ([`crate::dialect::Family::from_source_dsn`]), which makes this arm compiled-and-unreachable —
+/// exactly the posture S3a's `refuse_postgres_at_fence` set: a misrouting reaches a named error
+/// in every profile rather than MySQL-family work speaking to a server that cannot answer it.
+/// The check costs one enum compare per build, never per row or event.
+fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()> {
+    if source_family == crate::dialect::Family::Postgres {
+        return Err(anyhow!(
+            "a PostgreSQL source reached the MySQL family's build: this family's first build is \
+             the exported-snapshot read of `src/pgsrc/build.rs` (PR S3b), the engine's own \
+             PostgreSQL wiring is S5d-2, and until that lifts no `postgres://` source is \
+             accepted at config (issue #57)"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -2296,8 +2323,12 @@ pub(super) async fn build_task(
     test_delay: Option<Duration>,
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
+    source_family: crate::dialect::Family,
 ) {
     let result = async {
+        // A PostgreSQL source does not reach the MySQL read (see [`refuse_postgres_at_build`]:
+        // named, compiled in every profile, unreachable while config refuses `postgres://`).
+        refuse_postgres_at_build(source_family)?;
         let _permit = slots.acquire_owned().await?;
         if let Some(d) = test_delay {
             tokio::time::sleep(d).await;
@@ -2682,6 +2713,24 @@ pub(super) mod tests {
     use crate::engine::lag::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
+
+    /// The PostgreSQL source's named refusal at the MySQL family's build (the posture S3a set at
+    /// the fence): the refusal fires on the family alone, names where this family's first build
+    /// actually lives (`src/pgsrc/build.rs`, PR S3b) and whose wiring lifts it (S5d-2), and the
+    /// MySQL family passes through untouched. It is unreachable in production only because
+    /// `Config` refuses a `postgres://` source DSN first — and that is exactly why it must be a
+    /// real `Err` compiled into every profile rather than an assumption: a release build has no
+    /// `debug_assert` to catch a misrouting, and `mv::fill` would otherwise speak MySQL to a
+    /// server that cannot answer it.
+    #[test]
+    fn postgres_source_is_refused_at_the_build_by_name() {
+        let e = refuse_postgres_at_build(crate::dialect::Family::Postgres).unwrap_err();
+        let msg = e.to_string();
+        for what in ["src/pgsrc/build.rs", "PR S3b", "S5d-2", "postgres://"] {
+            assert!(msg.contains(what), "the refusal must name {what}: {msg}");
+        }
+        refuse_postgres_at_build(crate::dialect::Family::Mysql).unwrap();
+    }
 
     /// #677: a `DROP TABLE` or `TRUNCATE` of a view's own name is a loss of its table only when it
     /// is logged after the table the live version runs on dates from ([`Version::table_from`]).
