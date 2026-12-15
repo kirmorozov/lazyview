@@ -581,30 +581,34 @@ impl PgReader {
             ResumeFrom::FirstStream => match slot.create().await {
                 Ok(at) => {
                     created_at = Some(at);
-                    slot.current()
-                        .await?
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "the server created the slot `{}` and then did not name it in \
-                                 pg_replication_slots",
-                                slot.name()
-                            )
-                        })?
+                    Some(
+                        slot.current()
+                            .await?
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "the server created the slot `{}` and then did not name it in \
+                                     pg_replication_slots",
+                                    slot.name()
+                                )
+                            })?,
+                    )
                 }
                 // The restart case: the slot of this instance's name is already there, and it is the
                 // one this stream wants. Asked of the same gate as every other row, so a slot the
                 // server killed is a stop with the operator's line rather than a `START_REPLICATION`
                 // that dies on the server's own words.
-                Err(e) if is_already_there(&e) => slot
-                    .current()
-                    .await
-                    .with_context(|| format!("reading back the existing slot `{}`", slot.name()))?
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "the slot `{}` answered `already exists` and then was not there to read",
-                            slot.name()
-                        )
-                    })?,
+                Err(e) if is_already_there(&e) => Some(
+                    slot.current()
+                        .await
+                        .with_context(|| format!("reading back the existing slot `{}`", slot.name()))?
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "the slot `{}` answered `already exists` and then was not there to \
+                                 read",
+                                slot.name()
+                            )
+                        })?,
+                ),
                 Err(e) => {
                     return Err(e).with_context(|| format!("creating the slot `{}`", slot.name()))
                 }
