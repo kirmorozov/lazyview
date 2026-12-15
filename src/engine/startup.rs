@@ -603,6 +603,7 @@ impl Engine {
                 failures: 0,
                 ddl_retry_at: None,
                 ddl_failures: 0,
+                outage: Default::default(),
             },
         );
         for (name, dsn) in &cfg.targets {
@@ -629,6 +630,7 @@ impl Engine {
                     failures: 0,
                     ddl_retry_at: None,
                     ddl_failures: 0,
+                    outage: Default::default(),
                 },
             );
         }

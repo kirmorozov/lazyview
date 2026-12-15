@@ -9,7 +9,7 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{lag_entry_held, lower_since, LAG_MAX_FAILURES};
+use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -1429,6 +1429,11 @@ impl Engine {
             .cloned()
             .collect();
         for t in &swapped {
+            // Its new table is in place, so the target answers: the flush may write to it again.
+            if let Some(sup) = &self.sup {
+                sup.target_answered(t);
+            }
+            target_takes_writes(&mut self.targets, t);
             if n.routine {
                 // The state row says `ready` already; only `refreshed_at` moves.
                 self.refreshed.insert(n.name.clone());
