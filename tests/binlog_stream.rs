@@ -2541,8 +2541,8 @@ async fn nwt_read(
 ///   stream still delivers every id it had not polled: two identically paused readers, one dead and
 ///   one alive, is the SESSION-not-GLOBAL half of the proof (a global timeout takes both);
 /// * the dead one reconnects from the position it saved before the pause and reads the backlog
-///   through the sentinel: its ids before the pause and its ids after the resume are one contiguous
-///   run with nothing lost and nothing repeated.
+///   through a row written after its death: its ids before the pause and its ids after the resume
+///   are one contiguous run with nothing lost and nothing repeated.
 ///
 /// What each family's dump thread is caught doing while it blocks is printed, not assumed — the
 /// states differ (MySQL's `Sending to client` against MariaDB's queue thread) and the measured
