@@ -345,7 +345,9 @@ longer than that to arrive is not silence: a row with a large BLOB or TEXT value
 transaction that `binlog_transaction_compression=ON` writes as one `Transaction_payload` event,
 over a slow link. The server sends no heartbeat in the middle of an event, but the event's bytes
 keep arriving — the bound asks what the socket received
-([`Liveness::receiving`](../src/source/liveness.rs)) — so the engine keeps reading. Once per bound
+([`Liveness::receiving`](../src/source/liveness.rs), the shared detector of the library half: a
+host reading a replication stream with its own loop drives this same one) — so the engine keeps
+reading. Once per bound
 it logs at INFO `no complete binlog event for <bound>, but the binlog socket is still receiving:
 one large event is arriving over a slow link; reading on`. If the connection dies in the middle of
 such an event, the engine notices within two bounds of the last byte it received.
