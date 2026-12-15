@@ -415,6 +415,10 @@ pub struct PgReader {
     ddl: DdlCheck,
     /// The transaction whose `Begin` has been delivered and whose `Commit` has not.
     open: Option<Open>,
+    /// The event taken off the stream whose answer waits for the ordinary session: a `Relation`
+    /// message, until its catalog read is applied. On the reader and not in the future that awaits it,
+    /// because that future may be dropped ([`PgReader::next_item`]). `None` on every other item.
+    held: Option<Event>,
     /// Where the stream started, from the slot: the baseline a resume decision is measured against.
     start: u64,
     /// Where the stream has got to: the last commit's end, or the position an idle beat moved it to
@@ -703,6 +707,7 @@ impl PgReader {
             maps: RelationMaps::default(),
             ddl: DdlCheck::new(),
             open: None,
+            held: None,
             start,
             pos: position_at(start),
             wal_segment,
@@ -714,38 +719,26 @@ impl PgReader {
     /// The next item, waiting for it. `Ok(None)` means the session ended — the server closed it, or
     /// [`PgReader::close`] asked it to.
     ///
+    /// **Cancel-safe**: the engine polls this in a `select!` and drops it whenever another arm is
+    /// ready first (a finished flush, a build's report). An event whose answer needs a round trip on
+    /// the ordinary session is therefore put aside in [`Self::held`] and leaves it only when the
+    /// answer is in hand, so a dropped call loses nothing and the next one asks again.
+    ///
     /// One event is held at a time: a `Relation` message is applied to the cache and the loop takes
     /// the next event, so a description never surfaces as an item and nothing is buffered ahead.
     pub async fn next_item(&mut self) -> Result<Option<PgItem>> {
         loop {
+            if let Some(Event::Data { payload, .. }) = &self.held {
+                let described = describe(&mut self.maps, self.slot.client(), payload).await;
+                self.held = None;
+                described?;
+            }
             let Some(event) = self.stream.next().await? else {
                 return Ok(None);
             };
-            if let Event::Data { payload, .. } = &event {
-                if payload.first() == Some(&b'R') {
-                    let msg = pgoutput::parse(payload).map_err(|e| {
-                        anyhow!("a Relation message pgoutput's parser refused: {e}")
-                    })?;
-                    let pgoutput::Message::Relation(r) = msg else {
-                        return Err(anyhow!(
-                            "the stream said a record was a Relation message and pgoutput's parser \
-                             read it as something else"
-                        ));
-                    };
-                    // The only place this layer reaches the catalog, and the only reason the ordinary
-                    // session exists. A definition the cache has costs a probe
-                    // (`RelationMaps::needs`), so a steady stream leaves that connection alone.
-                    self.maps
-                        .on_relation(self.slot.client(), &r)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "the Relation message of `{}`.`{}` (oid {})",
-                                r.namespace, r.name, r.rel_id
-                            )
-                        })?;
-                    continue;
-                }
+            if matches!(&event, Event::Data { payload, .. } if payload.first() == Some(&b'R')) {
+                self.held = Some(event);
+                continue;
             }
             if let Some(item) = PgItem::from_event(event, &mut self.open)? {
                 // The fence's batch (S3a): the Begin's xid is recorded here, once per
@@ -1125,6 +1118,30 @@ fn gap_bytes(server_wal_end: u64, flush_lsn: u64) -> Option<u64> {
     (server_wal_end != 0 && flush_lsn != 0).then(|| server_wal_end.saturating_sub(flush_lsn))
 }
 
+/// Applies one `Relation` message to the cache: the only place this layer reaches the catalog, and the
+/// only reason the ordinary session exists. A definition the cache has costs a probe
+/// ([`RelationMaps::needs`]), so a steady stream leaves that connection alone.
+async fn describe(
+    maps: &mut RelationMaps,
+    client: &tokio_postgres::Client,
+    payload: &[u8],
+) -> Result<()> {
+    let msg = pgoutput::parse(payload)
+        .map_err(|e| anyhow!("a Relation message pgoutput's parser refused: {e}"))?;
+    let pgoutput::Message::Relation(r) = msg else {
+        return Err(anyhow!(
+            "the stream said a record was a Relation message and pgoutput's parser read it as \
+             something else"
+        ));
+    };
+    maps.on_relation(client, &r).await.with_context(|| {
+        format!(
+            "the Relation message of `{}`.`{}` (oid {})",
+            r.namespace, r.name, r.rel_id
+        )
+    })
+}
+
 /// Moves the stream's position `pos` over one item: to the end of a commit, and to where an idle
 /// beat says the server has read. Every other item leaves it: a row is inside a transaction the
 /// consumer has not finished.
@@ -1158,9 +1175,7 @@ fn follow(pos: &mut crate::source::Position, item: &PgItem, in_txn: bool, segmen
             pos.file.clone_from(cursor);
             pos.pos = *end;
         }
-        PgItem::Heartbeat { wal_end }
-            if !in_txn && wal_end.saturating_sub(pos.pos) >= segment =>
-        {
+        PgItem::Heartbeat { wal_end } if !in_txn && wal_end.saturating_sub(pos.pos) >= segment => {
             *pos = position_at(*wal_end);
         }
         _ => {}

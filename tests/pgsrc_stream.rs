@@ -1203,3 +1203,58 @@ async fn pgsrc_stream_a_save_does_not_feed_the_next_one() {
     reader.close().await.expect("the session ends cleanly");
     assert!(src.drop_slot().await, "the leg's own slot is removed");
 }
+
+/// `next_item` dropped while it reads the catalog for a `Relation` message: the description is not
+/// lost, and the rows behind it resolve.
+///
+/// The engine drops that call whenever a flush or a build report is ready first. The gate is a lock on
+/// `pg_constraint`, the last catalog the description reads and one the walsender does not need: the
+/// drop happens when the server itself reports the read waiting, not after a guessed time.
+#[tokio::test]
+async fn pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving() {
+    const TEST: &str = "pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving";
+    let Some(src) = Src::new(TEST, "drop").await else {
+        return;
+    };
+    let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
+        .await
+        .expect("the first stream of a slot of this instance's name");
+    let waiting = "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
+                   WHERE NOT granted AND relation = 'pg_catalog.pg_constraint'::pg_catalog.regclass";
+    let watcher = pg::connect(&src.dsn).await.expect("a session to watch from");
+    // Once before the gate closes, so nothing this session still has to look up can wait behind it.
+    watcher.query_one(waiting, &[]).await.expect("pg_locks");
+    src.insert(1, "a row of a relation nobody described yet").await;
+    while !matches!(next(&mut reader).await, PgItem::Begin { .. }) {}
+
+    let gate = pg::connect(&src.dsn).await.expect("a session to hold the gate");
+    gate.batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the gate closes");
+    let blocked = wait_until("the description's read waits", SERVER_WAIT, || async {
+        let n: i64 = watcher.query_one(waiting, &[]).await?.try_get(0)?;
+        Ok(n > 0)
+    });
+    tokio::select! {
+        biased;
+        item = reader.next_item() => panic!("the gate is closed and yet: {item:?}"),
+        seen = blocked => seen.expect("the read reaches the gate"),
+    }
+    gate.batch_execute("ROLLBACK").await.expect("the gate opens");
+
+    let row = loop {
+        match next(&mut reader).await {
+            PgItem::Heartbeat { .. } => {}
+            item => break item,
+        }
+    };
+    let PgItem::Row { rel_id, .. } = &row else {
+        panic!("the transaction's row comes next: {row:?}");
+    };
+    let table = reader
+        .table(*rel_id)
+        .unwrap_or_else(|e| panic!("the dropped call took the description with it: {e:#}"));
+    assert_eq!(table.name, src.table);
+    reader.close().await.expect("the session ends cleanly");
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+}
