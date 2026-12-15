@@ -344,6 +344,16 @@ tests/xa.rs                              base lts slow pg
 # base lts slow, because a change to this suite would then stop running the leg while the cells
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/bench_throughput.rs                base lts slow pg
+# the exclusive suite (pg-parity inventory row 5, R9): one leg of it,
+# exclusive_tgt_pg_target_server_restart_is_not_fatal, restarts a PostgreSQL TARGET container,
+# and the only job with the pair for it (mysql84 next to pg17) is integration-pg: the LEGS line
+# below hands the name there and the ci.yml step "exclusive suite (postgres target)" runs it
+# by name with a PG-LEG count pin (the tests/common/pg.rs leg_ran line, the indexes/bench
+# shape). The rest of the binary stays in the cells excl shard (its per-flavor loop) exactly as
+# before, and the rule is widened past the tests/* line because rule 2 fails a rule narrowed
+# back to base lts slow: a change to the suite would then stop running the leg while the cells
+# stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
+tests/exclusive.rs                       base lts slow pgall
 # the efficiency budgets (pg-parity inventory row 7, P4, 2026-12-14): each of the six cases now
 # measures the same work over BOTH target families, so the route is the one tests/indexes.rs,
 # tests/xa.rs and tests/bench_throughput.rs above use. The LEGS line below keeps the six names in
@@ -700,6 +710,17 @@ src/lib.rs                               base lts
 # suite, and the nightly table (nightly.yml) stays the advisory report it is. The suite's own rule
 # gained `pg` (the shape of tests/indexes.rs and tests/xa.rs above) so rule 2 routes a change to
 # this suite to the job that runs its PostgreSQL leg.
+# exclusive_tgt_pg_target_server_restart_is_not_fatal (pg-parity inventory row 5, R9) is the same
+# shape one step further: the PostgreSQL TARGET server restart, proven where the pair exists —
+# mysql84 next to pg17 in integration-pg, the ci.yml step "exclusive suite (postgres target)",
+# require-by-name plus a PG-LEG count pin (the shape of the indexes, XA and bench legs above) and a
+# refusal of any SKIP line for the test. The excl shard loop of the cells keeps the rest of
+# tests/exclusive.rs exactly as it was and runs this name with it skipped, because a cell has no
+# PostgreSQL server at all: tests/exclusive.rs gates the leg on
+# LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container> and, in a run that claims a PostgreSQL target
+# (LAZYVIEW_TEST_REQUIRE_PG=1), skipping is what strict turns into a failure — the leg cannot pass
+# vacuously. The file's rule above gained `pgall` for the same reason rule 2 asks it of
+# tests/indexes.rs.
 # efficiency_* (pg-parity inventory row 7, P4, 2026-12-14): the six statement-count and work-budget
 # cases of tests/efficiency.rs, measured over BOTH target families. Unlike every other row here the
 # SAME filter is a leg of two jobs, because each case body now runs twice: once with the views on the
@@ -805,6 +826,7 @@ tls_harness         common::                                        none tests/c
 tls_harness         *                                               -
 xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
 bench_throughput    bench_throughput_pg_target                                          pg
+exclusive             exclusive_tgt_pg_target_server_restart_is_not_fatal                 pgall
 efficiency          efficiency_                                                          cells pg
 supervisor          sup_                                                    cells pg
 health                lag_grows_while_the_reader_is_held                            cells pg

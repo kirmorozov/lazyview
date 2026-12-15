@@ -3457,6 +3457,97 @@ jobs:
             --test-threads=1 --color never chaos_tgt_pg_ 2>&1 \
             | tee chaos-pg-target-tests.log "$LV_TEST_LOGS/chaos-pg-target-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "postgres target" chaos-pg-target-tests.log
+      # R9 on the TARGET side (pg-parity inventory row 5): the exclusive suite's restart discipline,
+      # landed on the PostgreSQL server the views live on. No job ever restarted a PostgreSQL
+      # container: the source-side leg of tests/exclusive.rs proves the restart discipline against the
+      # SOURCE server, where the engine's position saving meets ER_SERVER_SHUTDOWN, and the family
+      # whose apply path is src/target/postgres had no such proof. This job is the only one with the
+      # pair (mysql84 next to pg17), so the name is a `pgall` leg of `exclusive` in
+      # scripts/ci-cells.sh (LEGS) and the excl shard loop of the cells runs the rest of the suite
+      # with this name skipped: a cell has no PostgreSQL server, where the test could only skip. The
+      # container goes in through the suite's own opt-in shape (tests/exclusive.rs
+      # pg_target_container, the twin of LAZYVIEW_TEST_EXCLUSIVE): without it the leg notes, and in a
+      # run that CLAIMS a PostgreSQL target (REQUIRE_PG=1) it skips -- which
+      # LAZYVIEW_TEST_STRICT=exclusive_tgt_pg_ turns into a failure. Three pins on this step's own
+      # log, so a green step always means three restarts really happened: the run's verdict line with
+      # its count pinned to the one name this step runs, plus that name's START line (the shape of PR
+      # #777's harness TLS gate, NOT the one-line `grep "^test <name> ... ok$"` the XA and plain TLS
+      # legs above use: this leg PRINTS while it passes, the `PG-LEG ...: ran on pg17` line
+      # tests/common/pg.rs leg_ran writes to stderr cuts libtest's verdict line in half, and run
+      # 49287872692 read a passing `test result: ok. 1 passed; 0 failed` as the name missing); at
+      # least one `PG-LEG` line (the count pin of the indexes and throughput legs,
+      # tests/common/pg.rs leg_ran); and no SKIP line for it at all.
+      - name: exclusive suite (postgres target)
+        # steps.servers-up.outcome == 'success' is the #489 gate (see the up-check step). Only the
+        # full tier boots pg17 -- the fast tier has pg19 alone -- so the leg follows the same gate the
+        # chaos_tgt_pg_ step above carries.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
+        # Three cold starts of the target (docker restart, a few seconds each) plus the drain of what
+        # the writes of each window owed the view, plus the first build on the target: the same bound
+        # the chaos step above carries, over the same servers.
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
+          # The target must be there: a lost service or a lost opt-in fails, it does not skip (the
+          # rule of every PostgreSQL step in this job, and the whole point of this one).
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          # One source server: the multi-server scenarios skip (visibly) instead of failing, as in the
+          # chaos step above. This leg needs only one.
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          # The container of the target server the DSN above names. The compose project of a CI run is
+          # the checkout directory, so pg17 of docker-compose.test.yml is this container -- the same
+          # naming the source-side exclusive loop uses (LAZYVIEW_TEST_EXCLUSIVE=$f=lazyview-$f-1).
+          LAZYVIEW_TEST_PG_EXCLUSIVE: pg17=lazyview-pg17-1
+          # A skip of this leg is a FAILED test, never a green step that restarted nothing.
+          LAZYVIEW_TEST_STRICT: "exclusive_tgt_pg_"
+          LAZYVIEW_HEALTH_ADDR: "off"
+        # --color never: the greps below read this log as plain text. --exact: only this test of the
+        # binary runs, so no other test of tests/exclusive.rs can put a line into the file the guard
+        # reads (the suite stays in the excl shard loop for everything else, minus this one name). The
+        # exit status of the runner (not of tee) is what the gate judges; the log joins
+        # $LV_TEST_LOGS, so the job's skip guard judges it too.
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv exclusive -- \
+            --test-threads=1 --color never --exact exclusive_tgt_pg_target_server_restart_is_not_fatal 2>&1 \
+            | tee exclusive-pg-target.log "$LV_TEST_LOGS/exclusive-pg-target.log"
+          rc=${PIPESTATUS[0]}
+          log="$LV_TEST_LOGS/exclusive-pg-target.log"
+          legs=$(grep -oE 'PG-LEG exclusive_tgt_pg_target_server_restart_is_not_fatal [^:]+: ran on [a-z0-9]+' "$log" | sort -u) || true
+          n=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### exclusive (postgres target): ${n} PostgreSQL leg(s) executed"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "exclusive (postgres target): ${n} PostgreSQL leg(s) executed"
+          gate=0
+          scripts/chaos-gate.sh --status "$rc" --label "postgres target exclusive" exclusive-pg-target.log || gate=$?
+          # HOW this step judges its one case, and why not by one grep for `test <name> ... ok`: the
+          # leg PRINTS while it passes -- tests/common/pg.rs leg_ran writes the `PG-LEG ...` line to
+          # stderr at the third restart, which lands between libtest's `test <name> ... ` prefix and
+          # its verdict and cuts the line in half:
+          #     test exclusive_tgt_pg_target_server_restart_is_not_fatal ... PG-LEG ...: ran on pg17
+          #     ok
+          # A one-line by-name grep called that PASSING run "did not run and pass" (run 49287872692,
+          # whose own log says `test result: ok. 1 passed; 0 failed`). The pass therefore belongs to
+          # the run's verdict line, with its count pinned to the one name this step runs (--exact),
+          # and the name only has to have STARTED -- the shape of PR #777's harness TLS gate. Neither
+          # half alone is enough: the verdict line cannot print unless that one case passed, none was
+          # ignored and none of these names was filtered out of the count, and an aborted or lost
+          # binary prints another line or none; a case that never started leaves no `test <name> `
+          # line, which is what a lost filter or a renamed case looks like.
+          tests=(exclusive_tgt_pg_target_server_restart_is_not_fatal)
+          grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in " "$log" \
+            || { echo "::error::exclusive (postgres target): this step must run exactly these ${#tests[@]} case(s) to green, none failing, ignored or filtered out — what the run said: [$(grep -E '^test result' "$log" | tail -1 | cut -c1-140)] (see $log)"; exit 1; }
+          for t in "${tests[@]}"; do
+            grep -q "SKIP $t:\|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
+              && { echo "::error::$t skipped instead of restarting the server: LAZYVIEW_TEST_PG_EXCLUSIVE / LAZYVIEW_TEST_STRICT must fail, not skip (see $log)"; exit 1; }
+            grep -qE "^test ${t}( |\$)" "$log" \
+              || { echo "::error::$t did not run (no 'test $t ...' line in the log, see $log)"; exit 1; }
+          done
+          [ "$n" -gt 0 ] || { echo "::error::exclusive (postgres target): no PostgreSQL leg ran (LAZYVIEW_TEST_PG_DSNS lost?)"; exit 1; }
+          exit "$gate"
       # PR #307: the same SIGKILL the chaos cells land on a MySQL-only view, landed while the join
       # view is materialized on a SECOND MySQL server AND on PostgreSQL: the kill mid-flush must
       # lose and duplicate nothing on either target. This job is that test's subject cell -- the
@@ -3772,7 +3863,7 @@ jobs:
       # (tests/targets.rs' targets_pg_unsupervised_refresh). tests/supervisor.rs now runs the two
       # cases whose subject is the write path over BOTH target families — the case_both / with_pg
       # shape of tests/indexes.rs, one case body for both — so this step runs those two names where a
-      # PostgreSQL target sits next to the mysql84 source, the pair the three steps above use (pg17 on
+      # PostgreSQL target sits next to the mysql84 source, the pair the four steps above use (pg17 on
       # the full tier, pg19 on the fast one). LEGS gives the sup_ filter to BOTH jobs
       # (scripts/ci-cells.sh: `supervisor sup_ cells pg`): the integration cells keep every sup_* name
       # for their MySQL-family legs, exactly as before row 9, and the same filter is a leg of this job
@@ -3798,7 +3889,7 @@ jobs:
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
           # The full tier has the floor's oldest major, the fast tier boots only the newest GA: the
-          # leg follows the choice the three steps above make.
+          # leg follows the choice the four steps above make.
           LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg17=postgres://lv:lv@127.0.0.1:35433/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
           # The target must be there: a lost service or a lost opt-in fails, it does not skip (the
           # rule of every PostgreSQL step in this job, and the whole point of this one).
