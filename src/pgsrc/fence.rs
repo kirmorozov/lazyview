@@ -61,94 +61,82 @@ use tokio_postgres::GenericClient;
 
 use crate::source::FenceVerdict;
 
-/// How many delivered-but-unacked transactions the batch holds before the fence stops answering.
-/// A flush fences and acks, so this many piled up means the flush path stopped promising positions:
-/// the honest answer is then `Unknown` (nothing may be acked past an unchecked xid), loud through
-/// [`Outcome::error`], not an unbounded `Vec` on a long-lived stream (the owner's bounded-memory
-/// rule; the transport's event queue is bounded the same way).
-pub const MAX_UNACKED: usize = 8192;
+/// How many transactions the batch holds at most. A batch that reaches it between two flushes is not
+/// an error and not a reason to stop: the reader asks for a snapshot itself and drops what it proves
+/// ([`super::stream::PgReader::next_item`]), one statement per this many transactions. So a backlog of
+/// any length passes through, and the memory stays at 32 KiB.
+pub const MAX_UNPROVEN: usize = 8192;
 
-/// One transaction the stream delivered and the consumer has not acked yet: the `u32` its `Begin`
-/// carried (the only place on the wire it exists, S2g) and where its changes end, which is what a
-/// later `acknowledge` drops it against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unacked {
-    /// The transaction id from the `Begin` record.
-    pub xid: u32,
-    /// `Begin.final_lsn`: where the transaction's changes end.
-    pub final_lsn: u64,
-}
-
-/// The xids the reader recorded per `Begin` since the last ack — what one fence call compares
-/// against the server's snapshot. Owned by [`super::stream::PgReader`]; the engine's flush drives
-/// it through [`super::stream::PgReader::fence`] once S3c wires the flush.
+/// The transactions the stream delivered that no snapshot has been seen to contain yet: what one fence
+/// call compares against the server's snapshot. Owned by [`super::stream::PgReader`].
+///
+/// **Emptied by proof, not by the ack.** A committed transaction that one snapshot sees is in every
+/// later snapshot of the same server, so once proven it never has to be asked about again — whatever
+/// becomes of the save and the ack. Those follow the saved position, which a running build or a target
+/// that is down holds still for as long as it lasts; a batch that waited for them would fill in
+/// minutes on a busy source, and neither restarting the stream nor holding it would empty it. The proof
+/// is about one server: a batch starts empty with each [`super::stream::PgReader`], so nothing proven
+/// on one connection is believed on the next, which may reach another server.
 #[derive(Debug, Default)]
 pub struct Batch {
-    /// Delivered transactions in stream order, oldest first: `acked_up_to` drains from the front.
-    txns: Vec<Unacked>,
-    /// A `Begin` whose record cannot be judged by the snapshot (a `0` xid, which pgoutput permits
-    /// for records not attributable to a top-level transaction) or a batch that passed
-    /// [`MAX_UNACKED`]: either way the fence cannot answer for the whole batch, and must say so.
+    /// The ids the `Begin`s carried — the only place on the wire they exist (S2g) — oldest first.
+    xids: Vec<u32>,
+    /// A `Begin` carried xid `0`, which names no transaction a snapshot can judge: the fence cannot
+    /// answer for the whole batch, and must say so.
     unsure: bool,
+    /// This full batch has been reported ([`Self::report_stuck`]).
+    reported: bool,
 }
 
 impl Batch {
-    /// The reader saw this transaction's `Begin`. Cost: one `u32`+`u64` push per transaction,
-    /// never per row (S2g's stated price for knowing the xid, unchanged).
-    pub fn record(&mut self, xid: u32, final_lsn: u64) {
-        // A `0` is not a transaction the snapshot can judge: `pg_visible_in_snapshot` answers for
-        // real ids. Mark the batch unanswerable rather than drop the record — dropping is how a
-        // wrong `Exact` would be earned.
+    /// The reader saw this transaction's `Begin`, and made room first when the batch was full. Cost:
+    /// one `u32` push per transaction, never per row (S2g's stated price for knowing the xid).
+    pub fn record(&mut self, xid: u32) {
+        debug_assert!(!self.is_full(), "the reader makes room before it records");
         if xid == 0 {
+            // Unanswerable from here on, rather than the record dropped — dropping is how a wrong
+            // `Exact` would be earned. No verdict can follow, so the rest need not be kept either.
             self.unsure = true;
+            self.xids = Vec::new();
         }
-        if self.txns.len() >= MAX_UNACKED {
-            self.unsure = true;
-            return;
+        if !self.unsure {
+            self.xids.push(xid);
         }
-        self.txns.push(Unacked { xid, final_lsn });
     }
 
-    /// The consumer acked up to `durable` (a `Commit`'s `end`): every transaction whose changes
-    /// end at or below it is now the server's problem (its `confirmed_flush_lsn`), not the
-    /// fence's. Stream order makes this a front drain — a later transaction cannot end below an
-    /// earlier one's `final_lsn` (S2g's commit-order rule) — and the drain runs only from
-    /// `acknowledge`, the one call that makes the promise.
-    pub fn acked_up_to(&mut self, durable: u64) {
-        let keep = self
-            .txns
-            .iter()
-            .position(|t| t.final_lsn > durable)
-            .unwrap_or(self.txns.len());
-        self.txns.drain(..keep);
+    /// Drops every transaction `snapshot` sees; those it does not see yet stay for the next question.
+    fn prove(&mut self, snapshot: &Snapshot) {
+        self.xids.retain(|x| !snapshot.sees(*x));
+        self.reported &= self.is_full();
     }
 
-    /// Whether anything is still owed a verdict. An unanswerable batch owes one even with its
-    /// front drained: the part that cannot be judged was never checked.
+    /// Whether the next `Begin` has to wait for a proof.
+    pub fn is_full(&self) -> bool {
+        self.xids.len() >= MAX_UNPROVEN
+    }
+
+    /// Whether nothing is owed a verdict.
     pub fn is_empty(&self) -> bool {
-        self.txns.is_empty() && !self.unsure
+        self.xids.is_empty() && !self.unsure
     }
 
-    /// Whether the batch has become one the snapshot cannot answer as a whole — a `Begin` carried a
-    /// `0` xid, or [`MAX_UNACKED`] transactions piled up without a promise in between. The fence
-    /// answers `Unknown` for such a batch and [`super::stream::PgReader::flush_and_ack`] asks this to
-    /// decide what to tell its caller to do about it: a batch that grew past the bound is not a
-    /// transient failure to wait out, it means the stream and the saved cursor have drifted apart and
-    /// the stream has to be re-opened at the cursor.
+    /// Whether a `Begin` carried xid `0`, so that the snapshot cannot answer for the batch as a whole.
+    /// [`super::stream::PgReader::flush_and_ack`] asks this to tell its caller that the stream has to
+    /// be re-opened at the saved cursor: waiting would not change the answer.
     pub fn is_unsure(&self) -> bool {
         self.unsure
     }
 
-    /// The records, oldest first: what [`super::stream::PgReader::unacked`] hands the live leg to
-    /// check against the stream it fed.
-    pub fn as_slice(&self) -> &[Unacked] {
-        &self.txns
+    /// The ids still owed a verdict, oldest first: what [`super::stream::PgReader::unproven`] hands
+    /// the live legs to check against the stream.
+    pub fn as_slice(&self) -> &[u32] {
+        &self.xids
     }
 
-    /// Whether `snapshot` sees every transaction of the batch. (A `0` xid never gets here — `record`
-    /// marked the batch unsure for it, and an unsure batch is refused before any question is asked.)
-    fn all_seen(&self, snapshot: &Snapshot) -> bool {
-        self.txns.iter().all(|t| snapshot.sees(t.xid))
+    /// Whether a batch that is full after a proof still has to be reported: `true` once, until room
+    /// was made again.
+    pub(crate) fn report_stuck(&mut self) -> bool {
+        !std::mem::replace(&mut self.reported, true)
     }
 }
 
@@ -268,7 +256,7 @@ pub(crate) trait FenceServer {
 
 /// The [`FenceServer`] the product runs: [`SNAPSHOT_SQL`] on one [`GenericClient`] session.
 pub(crate) struct PgSession<'a, C> {
-    client: &'a C,
+    pub(crate) client: &'a C,
 }
 
 impl<C: GenericClient + Sync> FenceServer for PgSession<'_, C> {
@@ -291,43 +279,49 @@ impl<C: GenericClient + Sync> FenceServer for PgSession<'_, C> {
 /// the batch owes no verdict: a stream that delivered nothing costs this module nothing (that
 /// `Exact` is vacuous and cannot advance an ack past anything — [`super::slot::FlushPoint`] moves
 /// only on boundaries the caller passes with it).
-pub async fn visibility<C: GenericClient + Sync>(client: &C, batch: &Batch) -> Outcome {
+///
+/// What the snapshot proved leaves `batch`, with every verdict ([`Batch`] says why that is sound). The
+/// batch changes only once the answer is in hand, so a call dropped half-way is simply asked again.
+pub async fn visibility<C: GenericClient + Sync>(client: &C, batch: &mut Batch) -> Outcome {
     verdict_from(&mut PgSession { client }, batch).await
 }
 
 /// The only place a verdict is made, and unit-testable without a server because the statement it needs
 /// arrives through the [`FenceServer`] seam. Every failure becomes an `Unknown` carrying its error — no
 /// panic, no retry, no delay.
-async fn verdict_from<S: FenceServer + ?Sized>(server: &mut S, batch: &Batch) -> Outcome {
+pub(crate) async fn verdict_from<S: FenceServer + ?Sized>(
+    server: &mut S,
+    batch: &mut Batch,
+) -> Outcome {
     if batch.unsure {
-        // A `0` xid or an overflow: the batch cannot be answered as a whole. Saying `Exact` on the
-        // part we could check would ack WAL for the part we could not. Checked first, so an
-        // unanswerable batch is never laundered into `Exact` by a drained front.
+        // Saying `Exact` on the part we could check would ack WAL for the part we could not.
         return unknown(
             anyhow!(
-                "the xid batch is not answerable as a whole (a Begin carried xid 0, or more than \
-                 {MAX_UNACKED} transactions went unacked): the fence answers for every delivered \
-                 transaction or for none"
+                "a Begin carried xid 0, which no snapshot can judge: the fence answers for every \
+                 delivered transaction or for none"
             ),
             "before any question was asked",
         );
     }
-    if batch.txns.is_empty() {
-        // Nothing delivered and nothing unsure: no query at all.
+    if batch.is_empty() {
+        // Nothing delivered since the last proof: no query at all.
         return Outcome {
             verdict: FenceVerdict::Exact,
             error: None,
         };
     }
     match server.snapshot().await.and_then(|t| Snapshot::parse(&t)) {
-        Ok(snapshot) => Outcome {
-            verdict: if batch.all_seen(&snapshot) {
-                FenceVerdict::Exact
-            } else {
-                FenceVerdict::NotYet
-            },
-            error: None,
-        },
+        Ok(snapshot) => {
+            batch.prove(&snapshot);
+            Outcome {
+                verdict: if batch.is_empty() {
+                    FenceVerdict::Exact
+                } else {
+                    FenceVerdict::NotYet
+                },
+                error: None,
+            }
+        }
         Err(e) => unknown(e, "reading the server's snapshot"),
     }
 }
@@ -376,9 +370,7 @@ mod tests {
 
     fn batch(xids: &[u32]) -> Batch {
         let mut b = Batch::default();
-        for (i, x) in xids.iter().enumerate() {
-            b.record(*x, (i as u64 + 1) * 100);
-        }
+        xids.iter().for_each(|x| b.record(*x));
         b
     }
 
@@ -433,70 +425,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_batch_holds_only_what_was_never_acked() {
-        let mut b = Batch::default();
-        b.record(7, 100);
-        b.record(8, 200);
-        b.record(9, 300);
-        assert_eq!(
-            b.as_slice(),
-            &[
-                Unacked {
-                    xid: 7,
-                    final_lsn: 100
-                },
-                Unacked {
-                    xid: 8,
-                    final_lsn: 200
-                },
-                Unacked {
-                    xid: 9,
-                    final_lsn: 300
-                }
-            ][..]
-        );
-        // The drain is by the acked position (a Commit's end), whole transactions only: 8's
-        // changes end at 200, so an ack at 200 releases 7 and 8 and keeps 9.
-        b.acked_up_to(200);
-        assert_eq!(
-            b.as_slice(),
-            &[Unacked {
-                xid: 9,
-                final_lsn: 300
-            }][..]
-        );
+    /// A transaction leaves the batch when a snapshot saw it, and only then; a question that failed or
+    /// was dropped takes nothing with it.
+    #[tokio::test]
+    async fn the_batch_holds_only_what_was_never_proven() {
+        let mut b = batch(&[7, 8, 9]);
+        let mut s = Scripted::says(&[Err("the connection is closed"), Ok("8:10:8"), Ok("10:10:")]);
+        verdict_from(&mut s, &mut b).await;
+        assert_eq!(b.as_slice(), [7, 8, 9], "an unanswered question proves nothing");
+        verdict_from(&mut s, &mut b).await;
+        assert_eq!(b.as_slice(), [8], "8 still runs; what is around it is proven");
         assert!(!b.is_empty());
-        b.acked_up_to(300);
-        assert!(b.is_empty());
-        // An ack below the oldest unacked changes nothing (it cannot un-ack), and an ack of 0 —
-        // the vacuous position — never releases anything.
-        b.acked_up_to(0);
-        assert!(b.is_empty());
-        // A `0` xid marks the batch unanswerable — it is never quietly dropped...
-        let mut z = Batch::default();
-        z.record(0, 100);
-        assert!(
-            !z.is_empty(),
-            "a batch with an unjudgable record owes a verdict"
-        );
-        z.acked_up_to(100);
-        assert!(
-            !z.is_empty(),
-            "draining the front does not launder an unanswerable batch"
-        );
-        // ...and so does passing the bound, which is what keeps the Vec bounded while a stalled
-        // flush stops promising positions.
-        let mut big = Batch::default();
-        for i in 0..MAX_UNACKED as u32 {
-            big.record(i + 1, u64::from(i) + 1);
+        let out = verdict_from(&mut s, &mut b).await;
+        assert!(out.verdict == FenceVerdict::Exact && b.is_empty());
+        // Proven is proven: the next flush of the same transactions has nothing to ask.
+        let out = verdict_from(&mut s, &mut b).await;
+        assert!(out.verdict == FenceVerdict::Exact && s.asked == 3);
+    }
+
+    /// Full is a state of its own, not a failure: it ends with the proof.
+    #[tokio::test]
+    async fn a_full_batch_has_room_again_once_it_is_proven() {
+        let mut b = Batch::default();
+        for xid in 1..=MAX_UNPROVEN as u32 {
+            assert!(!b.is_full());
+            b.record(xid);
         }
-        assert!(!big.unsure);
-        big.record(MAX_UNACKED as u32 + 1, MAX_UNACKED as u64 + 1);
-        assert!(
-            big.unsure,
-            "the MAX_UNACKED bound answers Unknown instead of growing"
-        );
+        assert!(b.is_full() && !b.is_unsure());
+        let mut s = Scripted::says(&[Ok("9000:9000:")]);
+        let out = verdict_from(&mut s, &mut b).await;
+        assert!(out.verdict == FenceVerdict::Exact && !b.is_full());
     }
 
     #[tokio::test]
@@ -510,7 +468,7 @@ mod tests {
             (&[5010], FenceVerdict::NotYet),
         ] {
             let mut s = Scripted::says(&[Ok("5000:5010:5000")]);
-            let out = verdict_from(&mut s, &batch(xids)).await;
+            let out = verdict_from(&mut s, &mut batch(xids)).await;
             assert_eq!(out.verdict, want, "{xids:?}");
             assert!(out.error.is_none(), "a verdict is an answer, not a failure");
             assert!(!out.transient());
@@ -523,7 +481,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_transaction_of_a_later_epoch_is_not_yet() {
         let mut s = Scripted::says(&[Ok("4294967400:4294967500:4294967450")]);
-        let out = verdict_from(&mut s, &batch(&[154])).await;
+        let out = verdict_from(&mut s, &mut batch(&[154])).await;
         assert_eq!(out.verdict, FenceVerdict::NotYet);
     }
 
@@ -536,7 +494,7 @@ mod tests {
             (Ok("not a snapshot"), "is not a snapshot"),
         ] {
             let mut s = Scripted::says(&[answer]);
-            let out = verdict_from(&mut s, &batch(&[100, 200])).await;
+            let out = verdict_from(&mut s, &mut batch(&[100, 200])).await;
             assert_eq!(out.verdict, FenceVerdict::Unknown);
             let err = format!("{:#}", out.error.expect("the reason is kept for the caller"));
             assert!(
@@ -550,17 +508,18 @@ mod tests {
     async fn a_batch_that_owes_nothing_asks_nothing() {
         // The idle stream: an empty batch is the vacuous `Exact` with no statement at all.
         let mut s = Scripted::says(&[]);
-        let out = verdict_from(&mut s, &Batch::default()).await;
+        let out = verdict_from(&mut s, &mut Batch::default()).await;
         assert_eq!(out.verdict, FenceVerdict::Exact);
         assert!(out.error.is_none() && s.asked == 0);
 
-        // An unanswerable batch is Unknown before any query — and it stays Unknown even after its
-        // judged front drained, because the unjudgable part was never checked.
-        let mut b = Batch::default();
-        b.record(0, 100);
-        assert_eq!(verdict_from(&mut s, &b).await.verdict, FenceVerdict::Unknown);
-        b.acked_up_to(100);
-        assert_eq!(verdict_from(&mut s, &b).await.verdict, FenceVerdict::Unknown);
+        // Xid 0 makes the batch unanswerable: Unknown before any question, for good, and whatever
+        // comes after it is not collected.
+        let mut b = batch(&[5, 0, 6]);
+        for _ in 0..2 {
+            let out = verdict_from(&mut s, &mut b).await;
+            assert_eq!(out.verdict, FenceVerdict::Unknown);
+        }
+        assert!(b.is_unsure() && !b.is_empty() && b.as_slice().is_empty());
         assert_eq!(s.asked, 0);
     }
 
@@ -614,9 +573,8 @@ mod tests {
         .await
         .expect("the canned handshake completes a real session");
         drop(conn); // nobody will ever serve this client: every request it sends comes back dead
-        let mut b = Batch::default();
-        b.record(1234, 100);
-        let out = tokio::time::timeout(Duration::from_secs(30), visibility(&client, &b))
+        let mut b = batch(&[1234]);
+        let out = tokio::time::timeout(Duration::from_secs(30), visibility(&client, &mut b))
             .await
             .expect("a dead session fails, it does not hang the flush");
         assert!(matches!(out.verdict, FenceVerdict::Unknown), "{out:?}");
@@ -628,7 +586,7 @@ mod tests {
         );
         let idle = tokio::time::timeout(
             Duration::from_secs(30),
-            visibility(&client, &Batch::default()),
+            visibility(&client, &mut Batch::default()),
         )
         .await
         .expect("nothing was owed, so nothing was asked of the dead session");

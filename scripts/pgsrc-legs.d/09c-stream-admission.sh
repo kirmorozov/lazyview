@@ -42,21 +42,18 @@
 #     FIRST transaction the re-opened stream carries is the one committed during the outage, not the
 #     transaction the views already have — with the catalog read on the way, because an un-acked slot is
 #     exactly where that replay would have been invisible.
-#   - `pgsrc_stream_an_unanswerable_batch_restarts_the_stream`: past fence::MAX_UNACKED no single
-#     snapshot question answers for every transaction the stream delivered, so the honest verdict is
-#     Unknown and the honest action is to re-open the stream rather than ack. The batch is filled with
-#     that many transactions of the SERVER's own (one CALL of a procedure that COMMITs per row — a
-#     client-side batch would be one transaction and one xid and would test nothing), and the leg proves
-#     the refusal cost nothing: the save seam was never called, the slot's position did not move, and
-#     re-opened at the position that was really saved (the slot's own point, since the refused flush
-#     saved nothing) the stream delivers ALL of the batch again, each transaction once, position for
-#     position the stream the flush had in hand.
-#
+#   - `pgsrc_stream_a_long_backlog_passes_without_a_restart`: three times fence::MAX_UNPROVEN
+#     transactions of the SERVER's own (one CALL of a procedure that COMMITs per row) were committed while
+#     no reader was connected, and the consumer flushes less often than the batch fills. Every row arrives
+#     once, in order, no flush asks for a restart, and the slot is never ahead of the saved cursor.
+#   - `pgsrc_stream_a_flush_held_open_does_not_stop_the_reader`: the same number of transactions arrives
+#     while a save waits on a row lock. The batch fills and never passes its bound, nothing is acked until
+#     the save returned, and then exactly what was saved.
 #   - `pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving`: the engine drops `next_item`
 #     when another arm of its select is ready first. Dropped while the catalog read of a Relation message
 #     waits on a held lock, the next call still resolves the rows behind it.
 #
-# The first six hold Metrics::full_rebuilds where they found it, with the control that makes the zero mean
+# The legs about a refused or repeated start hold Metrics::full_rebuilds where they found it, with the control that makes the zero mean
 # something (no engine runs in this binary, so without the control "0" would only say an untouched
 # atomic was never touched). REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip is never green;
 # every leg names its slot, table and publication from a per-run random instance id and drops its own
@@ -70,7 +67,7 @@
 PGSRC_LEG=stream-admission
 PGSRC_MAJORS=(pg17 pg18 pg19)
 PGSRC_STRICT=pgsrc_
-PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_stream -- --color never --exact pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc_stream_an_unanswerable_batch_restarts_the_stream pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving "
+PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_stream -- --color never --exact pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc_stream_a_long_backlog_passes_without_a_restart pgsrc_stream_a_flush_held_open_does_not_stop_the_reader pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving "
 PGSRC_UNITS="pgsrc"
 PGSRC_LEGS=(
   "pgsrc_stream pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc"
@@ -78,7 +75,8 @@ PGSRC_LEGS=(
   "pgsrc_stream pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc"
   "pgsrc_stream pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc"
   "pgsrc_stream pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc"
-  "pgsrc_stream pgsrc_stream_an_unanswerable_batch_restarts_the_stream pgsrc"
+  "pgsrc_stream pgsrc_stream_a_long_backlog_passes_without_a_restart pgsrc"
+  "pgsrc_stream pgsrc_stream_a_flush_held_open_does_not_stop_the_reader pgsrc"
   "pgsrc_stream pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving pgsrc"
 )
 PGSRC_PATHS=(tests/pgsrc_stream.rs)

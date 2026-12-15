@@ -26,12 +26,10 @@
 //! that row fine; only the comparison with the saved cursor sees it, so the leg drives the real
 //! advance and shows the stream refusing to start on the row a resume would have silently shortened.
 //!
-//! And the last is the batch the fence cannot answer for: past
-//! [`lazyview::pgsrc::fence::MAX_UNACKED`] the honest answer is `Unknown` and the honest action is to
-//! re-open the stream at the saved cursor, so the leg fills the batch with that many real committed
-//! transactions (one `CALL` of a procedure that commits per row — the transactions have to be the
-//! server's own), shows the flush refuse to ack, and then does the re-open the flag asks for to prove
-//! the WAL was still there to read because nothing had been acked away.
+//! Two legs are about a backlog: more transactions than the fence's batch holds
+//! ([`lazyview::pgsrc::fence::MAX_UNPROVEN`]) pass through one stream, with a consumer that flushes less
+//! often than that and with one whose save does not return at all. Three more are about the opposite, a
+//! stream that has nothing to deliver while its server writes WAL for others.
 //!
 //! The negative case runs beside all of them: an ordinary kill and restart — same slot, same saved
 //! position — resumes and keeps delivering. Every stop is a stop because of something specific; a
@@ -51,10 +49,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use common::{pg, wait_until};
+use lazyview::datum::Datum;
 use lazyview::metrics::Metrics;
-use lazyview::pgsrc::fence::MAX_UNACKED;
+use lazyview::pgsrc::fence::MAX_UNPROVEN;
 use lazyview::pgsrc::slot::{cursor_text, slot_name, Slot, SlotState};
-use lazyview::pgsrc::stream::{Config, PgItem, PgReader, ResumeFrom};
+use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgReader, ResumeFrom};
 use lazyview::source::FenceVerdict;
 use tokio_postgres::Client;
 
@@ -308,7 +307,7 @@ impl Src {
     /// They are the server's own transactions — each reaches the stream as its own `Begin`, which is
     /// the point (a client-side batch would be one transaction and one xid).
     ///
-    /// `synchronous_commit = off` for the session while they go in: this leg's subject is the size of
+    /// `synchronous_commit = off` for the session while they go in: the subject is the size of
     /// the fence's batch, not what a crash costs, and 8 192 commits that each wait for a WAL flush
     /// measured twenty minutes of leg on a shared box. They still commit, still get an xid and still
     /// reach the stream — the wait that is skipped is for the flush, not for the visibility. Reset
@@ -611,7 +610,7 @@ async fn pgsrc_stream_save_then_ack_never_acks_past_a_saved_position() {
     assert_eq!(rows, 1, "the INSERT the leg wrote reached the stream");
     assert_eq!(cursor, cursor_text(end), "one number in both forms");
     assert_eq!(
-        reader.unacked().len(),
+        reader.unproven().len(),
         1,
         "the transaction the stream delivered is owed a verdict"
     );
@@ -635,10 +634,9 @@ async fn pgsrc_stream_save_then_ack_never_acks_past_a_saved_position() {
         "a flush whose durable save failed never acks: the WAL of what the views do not have stays \
          where a restart can read it"
     );
-    assert_eq!(
-        reader.unacked().len(),
-        1,
-        "and the batch still owes its verdict: nothing was promised"
+    assert!(
+        reader.unproven().is_empty(),
+        "what the fence proved stays proven: the next flush saves and acks, and asks nothing twice"
     );
 
     // (2) The save SUCCEEDS: fence first, then the save, then the ack at the saved position.
@@ -653,19 +651,11 @@ async fn pgsrc_stream_save_then_ack_never_acks_past_a_saved_position() {
         Some(end),
         "the ack names the position the save covered"
     );
-    assert!(
-        !out.restart,
-        "one transaction is nowhere near the batch bound"
-    );
+    assert!(!out.restart);
     assert_eq!(
         saves.taken(),
         vec![end],
         "and the save was asked for exactly that position"
-    );
-    assert!(
-        reader.unacked().is_empty(),
-        "the ack drains what it covered: {:?}",
-        reader.unacked()
     );
     wait_until(
         "the slot reports the saved position as its confirmed_flush_lsn",
@@ -816,185 +806,160 @@ async fn pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing() {
     no_rebuild.assert_still_zero(TEST);
 }
 
-/// A batch the fence cannot answer for is a re-opened stream, not an ack.
+/// The `id` of a row this fixture wrote.
+fn row_id(reader: &PgReader, item: &PgItem) -> i64 {
+    let DecodedRow::Images(row) = reader.decoded_row(item).expect("a row record decodes") else {
+        panic!("the fixture's rows are readable: {item:?}");
+    };
+    let after = row.after().expect("an INSERT has a new row");
+    match after.datum(row.slot_of(0).expect("id is published"), &row.columns[0]) {
+        Datum::Int(id) => id,
+        other => panic!("id is a bigint: {other:?}"),
+    }
+}
+
+/// A backlog of any length passes through one stream.
 ///
-/// Past [`MAX_UNACKED`] the fence answers `Unknown` for the whole batch (judging the part it could
-/// check would ack WAL for the part it could not), and `flush_and_ack` turns that into
-/// `Flushed::restart`: stop reading, re-open the stream at the saved cursor. Two things are proven
-/// here that only a live stream can prove:
+/// Three batches' worth of transactions were committed while no reader was connected — what every
+/// instance meets that was down for a while on a busy source. The consumer flushes at an interval
+/// longer than the batch, so the batch fills between two flushes. It used to become unanswerable
+/// there: no save, no ack, and a restart at the saved cursor, where the same transactions came again,
+/// for ever. Now every row arrives once and in order, no flush asks for a restart, and the ack is never
+/// ahead of the save.
 ///
-/// - the flush that refused also refused to save and refused to ack (the save seam was never called,
-///   the slot's position did not move), so the WAL the re-open reads is still there;
-/// - and the re-open at the saved cursor really does deliver again, which is the whole point of the
-///   flag: the position was never promised away, so reading the stream again from it is safe rather
-///   than a hole.
-///
-/// The transactions are the server's own (a procedure committing per row, one round trip), because
-/// the bound counts delivered transactions, not rows.
+/// The transactions are the server's own (a procedure committing per row, one round trip), because the
+/// bound counts transactions, not rows.
 #[tokio::test]
-async fn pgsrc_stream_an_unanswerable_batch_restarts_the_stream() {
-    const TEST: &str = "pgsrc_stream_an_unanswerable_batch_restarts_the_stream";
-    let Some(src) = Src::new(TEST, "spill").await else {
+async fn pgsrc_stream_a_long_backlog_passes_without_a_restart() {
+    const TEST: &str = "pgsrc_stream_a_long_backlog_passes_without_a_restart";
+    const N: i64 = 3 * MAX_UNPROVEN as i64;
+    const INTERVAL: i64 = 10_000;
+    let Some(src) = Src::new(TEST, "backlog").await else {
         return;
     };
-    let no_rebuild = NoRebuild::start();
+    let began = src.create_slot().await;
+    src.commit_many(N).await;
+
+    let mut reader = PgReader::connect(&src.config(ResumeFrom::Saved(began)))
+        .await
+        .expect("the stream opens at the slot's own point");
+    let saves = Saves::new();
+    let (mut seen, mut restarts) = (0i64, 0);
+    while seen < N {
+        match next(&mut reader).await {
+            row @ PgItem::Row { .. } => {
+                seen += 1;
+                assert_eq!(row_id(&reader, &row), seen, "every row once, in commit order");
+            }
+            PgItem::Commit { end, .. } if seen % INTERVAL == 0 => {
+                let out = reader
+                    .flush_and_ack(end, saves.seal())
+                    .await
+                    .expect("a flush in the middle of a backlog");
+                restarts += usize::from(out.restart);
+                let confirmed = src.confirmed().await.expect("the slot has a position");
+                let saved = saves.taken().last().copied().unwrap_or(began);
+                assert!(
+                    confirmed <= saved,
+                    "the slot is at {} and only {} is saved",
+                    cursor_text(confirmed),
+                    cursor_text(saved)
+                );
+            }
+            _ => {}
+        }
+    }
+    let end = loop {
+        if let PgItem::Commit { end, .. } = next(&mut reader).await {
+            break end;
+        }
+    };
+    let out = reader
+        .flush_and_ack(end, saves.seal())
+        .await
+        .expect("the flush that ends the backlog");
+    restarts += usize::from(out.restart);
+    assert_eq!(restarts, 0, "a backlog is no reason to read it again");
+    assert_eq!(out.acked, Some(end), "and the whole of it is saved and acked");
+    assert_eq!(
+        saves.taken().len() as i64,
+        N / INTERVAL + 1,
+        "every flush saved"
+    );
+    reader.close().await.expect("the session ends cleanly");
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+}
+
+/// A save that does not return — a target that is down, a build that holds the floor — stops neither
+/// the reader nor the proof: the batch is emptied by what the server's snapshot shows, not by the ack.
+///
+/// The gate is a row lock on the row the save writes, so the save is a real statement the server holds
+/// up. Three batches' worth of transactions arrive while it waits.
+#[tokio::test]
+async fn pgsrc_stream_a_flush_held_open_does_not_stop_the_reader() {
+    const TEST: &str = "pgsrc_stream_a_flush_held_open_does_not_stop_the_reader";
+    const N: i64 = 3 * MAX_UNPROVEN as i64;
+    let Some(src) = Src::new(TEST, "held").await else {
+        return;
+    };
+    let other = src.other_table().await;
     let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
         .await
         .expect("the first stream of a slot of this instance's name");
-    // Where the server restored this stream — the slot's own point, which is also the last position
-    // anything was ever SAVED here, because the flush below refuses and so saved nothing. The re-open
-    // at the end of the leg goes back to exactly this number.
-    let slot_point = reader.position().pos;
-    // More transactions than the fence answers for, and the server's own transactions each one: a
-    // procedure that commits inside its loop (a client-side batch would be one transaction with one
-    // xid, and would test nothing).
-    const N: usize = MAX_UNACKED + 64;
-    src.commit_many(N as i64).await;
-
-    // Read until the fence's own bound bites. The bound is the thing under test, so the wait is written
-    // against what `Batch::record` actually does with it: past `MAX_UNACKED` it REFUSES the record (the
-    // bounded-memory rule, the same reason the transport's queue is bounded) and marks the batch one the
-    // snapshot cannot answer as a whole. So the length stops at exactly the bound while the stream goes
-    // on delivering — a leg that waited for `MAX_UNACKED + 1` recorded entries was waiting for a state
-    // this reader is built never to reach, and it timed out having seen 8 192 of them, which is the
-    // product being right and the leg being wrong.
-    let started = Instant::now();
-    let mut boundary: Option<u64> = None;
-    let mut delivered = 0usize;
-    while delivered <= MAX_UNACKED {
-        let item = tokio::time::timeout(RECV_WAIT * 3, reader.next_item())
-            .await
-            .expect("the stream answers")
-            .expect("the stream stays readable")
-            .expect("the server does not end the session");
-        if let PgItem::Commit { end, .. } = item {
-            boundary = Some(end);
-            delivered += 1;
-        }
-        let (took, recorded) = (started.elapsed(), reader.unacked().len());
-        assert!(
-            took < SERVER_WAIT * 8,
-            "the stream never delivered past the fence's bound: {delivered} transactions delivered \
-             and {recorded} recorded in {took:?}"
-        );
-    }
-    let refused = delivered - MAX_UNACKED;
-    assert_eq!(
-        reader.unacked().len(),
-        MAX_UNACKED,
-        "the batch holds the bound and nothing more: {delivered} transactions were delivered, so \
-         {refused} of them were refused a record — which is exactly why no single snapshot question \
-         can answer for the batch"
-    );
-    let recorded = reader.unacked().len();
-    assert!(
-        reader
-            .unacked()
-            .windows(2)
-            .all(|w| w[0].final_lsn <= w[1].final_lsn),
-        "the {recorded} recorded transactions are in stream order, oldest first"
-    );
-    let boundary = boundary.expect("the stream delivered a committed transaction");
     let before = src.confirmed().await;
+    src.insert(0, "the transaction of the flush that is held").await;
+    let (through, _, _) = read_commit(&mut reader).await;
 
-    // The flush of a boundary inside that batch: refused, nothing saved, nothing acked, restart.
-    let saves = Saves::new();
-    let out = reader
-        .flush_and_ack(boundary, saves.seal())
-        .await
-        .expect("an unanswerable batch is a verdict, never an Err that reads as a dead stream");
-    assert_eq!(
-        out.verdict,
-        FenceVerdict::Unknown,
-        "the fence answers for none of it"
-    );
-    assert_eq!(out.acked, None, "and an unanswerable batch is never acked");
-    assert!(
-        out.restart,
-        "the answer to a batch past the bound is to re-read the stream"
-    );
-    assert!(
-        saves.taken().is_empty(),
-        "the refused flush did not save either: {:?}",
-        saves.taken()
-    );
-    assert_eq!(
-        src.confirmed().await,
-        before,
-        "the slot kept the WAL the re-open is about to read"
-    );
+    // The flush's own three steps, taken apart so that the stream can go on during the second.
+    assert_eq!(reader.fence().await.verdict, FenceVerdict::Exact);
+    let gate = pg::connect(&src.dsn).await.expect("a session to hold the gate");
+    gate.batch_execute(&format!(
+        "BEGIN; SELECT n FROM {other} WHERE id = 0 FOR UPDATE;"
+    ))
+    .await
+    .expect("the gate closes");
+    let saver = pg::connect(&src.dsn).await.expect("the save's session");
+    let save = tokio::spawn(async move {
+        let at = i64::try_from(through).expect("an LSN below 2^63");
+        saver
+            .execute(&format!("UPDATE {other} SET n = $1 WHERE id = 0"), &[&at])
+            .await
+    });
 
-    // And the re-open the flag asks for works — at the position that was REALLY saved. In this leg that
-    // is the slot's own point: the refused flush saved nothing, so nothing past `slot_point` is durable
-    // and the stream has to be re-read from there. (Re-opening at `boundary` — the position the refused
-    // flush was *asked* for — would prove the opposite of what this leg is about: that position never
-    // reached the meta store, and asking the server for it, which PostgreSQL honours when it is ahead of
-    // the slot's, would skip the very batch whose WAL the leg is proving is still there.)
-    reader.close().await.expect("the session ends cleanly");
-    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(slot_point)))
-        .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "the stream re-opens at the position that was really saved ({}): {e:#}",
-                cursor_text(slot_point),
-            )
-        });
-    // ALL of the refused batch arrives again, each transaction once. That is what "nothing was promised
-    // away" costs to check: the WAL is still on the server because no ack ever told it to discard any of
-    // it, and a re-read that quietly lost the front of the batch would be the same bug the leg exists
-    // for, wearing the other hat.
-    let started = Instant::now();
-    let mut replayed: Vec<u64> = Vec::with_capacity(N);
-    while replayed.len() < N {
-        let (at, _, _) = read_commit(&mut again).await;
-        replayed.push(at);
-        let took = started.elapsed();
-        assert!(
-            took < SERVER_WAIT * 8,
-            "the re-open delivered {} of the batch's {N} transactions in {took:?}",
-            replayed.len(),
-        );
+    src.commit_many(N).await;
+    let (mut seen, mut fullest, mut last) = (0i64, 0, 0);
+    while last == 0 || seen < N {
+        match next(&mut reader).await {
+            PgItem::Begin { .. } => fullest = fullest.max(reader.unproven().len()),
+            row @ PgItem::Row { .. } => {
+                seen += 1;
+                assert_eq!(row_id(&reader, &row), seen, "every row once, in commit order");
+            }
+            PgItem::Commit { end, .. } if seen == N => last = end,
+            _ => {}
+        }
     }
-    let (first, last) = (replayed[0], replayed[replayed.len() - 1]);
-    assert!(
-        replayed.windows(2).all(|w| w[0] < w[1]),
-        "each of the batch's {N} transactions arrived once, oldest first: {} ends from {} to {}",
-        replayed.len(),
-        cursor_text(first),
-        cursor_text(last),
-    );
-    assert_eq!(
-        replayed[MAX_UNACKED], boundary,
-        "and it is the same stream the refused flush had in hand: the {}th transaction ends at {}, the \
-         position that flush was asked to promise",
-        MAX_UNACKED + 1,
-        cursor_text(boundary),
-    );
-    // Past the replayed batch the stream is an ordinary one: the next transaction arrives whole.
-    src.insert(999_999, "after the re-open").await;
-    let (end2, _, rows) = read_commit(&mut again).await;
-    assert_eq!(
-        rows, 1,
-        "the re-opened stream delivered one row of the new transaction"
-    );
-    assert!(
-        end2 > last,
-        "delivery continued past the replayed batch: {} -> {}",
-        cursor_text(last),
-        cursor_text(end2),
-    );
-    assert_eq!(
-        src.confirmed().await,
-        before,
-        "and a re-read stream still owes the server no promise: nothing was acked on either session"
-    );
-    again
-        .close()
-        .await
-        .expect("the re-opened session ends cleanly");
+    assert_eq!(fullest, MAX_UNPROVEN, "the batch filled, and never past it");
+    assert!(!save.is_finished(), "all of it arrived behind the gate");
+    assert_eq!(src.confirmed().await, before, "and nothing was acked");
 
+    gate.batch_execute("ROLLBACK").await.expect("the gate opens");
+    let saved = save.await.expect("the save's task").expect("the save");
+    assert_eq!(saved, 1, "the position is durable");
+    reader.acknowledge(through);
+    wait_until("the held flush's ack reaches the slot", SERVER_WAIT, || async {
+        Ok(src.confirmed().await == Some(through))
+    })
+    .await
+    .expect("the ack of what was saved, and of no more");
+
+    let out = reader
+        .flush_and_ack(last, Saves::new().seal())
+        .await
+        .expect("the next flush takes the rest");
+    assert_eq!((out.acked, out.restart), (Some(last), false));
+    reader.close().await.expect("the session ends cleanly");
     assert!(src.drop_slot().await, "the leg's own slot is removed");
-    no_rebuild.assert_still_zero(TEST);
 }
 
 /// A quiet published table on a busy server does not pin the server's WAL.

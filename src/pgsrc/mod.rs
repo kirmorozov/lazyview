@@ -23,7 +23,8 @@ pub(crate) mod catalog;
 /// drives against a real server (`tests/pgsrc_ddl_check.rs`), which is the only place its statement
 /// can be proven against `pg_catalog`.
 pub mod ddl_check;
-/// The xid visibility fence (PR S3a): the batch of delivered-but-unacked transactions the reader
+/// The xid visibility fence (PR S3a): the batch of delivered transactions no snapshot proved
+/// visible yet, which the reader
 /// keeps, the server's own snapshot that judges them, and the [`crate::source::FenceVerdict`] a
 /// flush waits on before it reads, persists the cursor and acks the slot. Public, not
 /// `pub(crate)`: the gated integration test (`tests/pgsrc_fence.rs`) drives it as a caller would,

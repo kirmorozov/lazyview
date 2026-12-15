@@ -9,7 +9,11 @@
 
 use bytes::Bytes;
 
-use super::{follow, gap_bytes, is_already_there, position_at, rel_id_of, Open, PgItem, PgOp};
+use super::{
+    follow, gap_bytes, is_already_there, make_room, position_at, rel_id_of, Open, PgItem, PgOp,
+    ASK_AGAIN,
+};
+use crate::pgsrc::fence::{Batch, FenceServer, MAX_UNPROVEN};
 use crate::pgsrc::transport::Event;
 use crate::source::{Cursor, Flavor, Position};
 
@@ -584,4 +588,77 @@ fn a_commit_copies_its_position_into_the_buffer_the_reader_has() {
             pos: 0x2_132f_f000
         }
     );
+}
+
+/// A server that answers with these snapshots, in order.
+struct Snapshots(std::collections::VecDeque<String>);
+
+impl FenceServer for Snapshots {
+    async fn snapshot(&mut self) -> anyhow::Result<String> {
+        self.0
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("the connection is closed"))
+    }
+}
+
+/// A full batch of commits nobody can see yet (a synchronous standby that does not answer): the reader
+/// waits a bounded moment and asks again. It never marks the batch unanswerable, never drops one of
+/// them, says so once, and says it again only for the next time it happens.
+#[tokio::test(start_paused = true)]
+async fn a_full_batch_of_invisible_commits_waits_and_is_reported_once() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Lines::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let warned = || {
+        let text = String::from_utf8(log.0.lock().expect("the log").clone()).expect("UTF-8");
+        text.matches("visible to nobody yet").count()
+    };
+
+    const N: u32 = MAX_UNPROVEN as u32;
+    let running: Vec<String> = (1..=N).map(|x| x.to_string()).collect();
+    let none_seen = format!("1:{}:{}", N + 1, running.join(","));
+    let three_left = format!("5:{}:5,6,7", N + 1);
+    let mut server = Snapshots(
+        [&none_seen, &none_seen, &three_left, &none_seen]
+            .map(String::clone)
+            .into(),
+    );
+    let mut batch = Batch::default();
+    (1..=N).for_each(|x| batch.record(x));
+
+    let asked = tokio::time::Instant::now();
+    for _ in 0..2 {
+        assert!(!make_room(&mut server, &mut batch).await.expect("an answer"));
+        assert_eq!(batch.as_slice().len(), MAX_UNPROVEN, "all of them are kept");
+        assert!(!batch.is_unsure(), "waiting is not a reason to restart");
+    }
+    assert_eq!(asked.elapsed(), 2 * ASK_AGAIN, "one bounded wait per question");
+    assert_eq!(warned(), 1, "one line, however long it lasts");
+
+    assert!(make_room(&mut server, &mut batch).await.expect("an answer"));
+    assert_eq!(batch.as_slice(), [5, 6, 7], "only the waiting ones stay");
+    (8..=N + 4).for_each(|x| batch.record(x));
+    assert!(batch.is_full());
+    assert!(!make_room(&mut server, &mut batch).await.expect("an answer"));
+    assert_eq!(warned(), 2, "the next time is a new line");
+
+    // A server that cannot be asked ends the stream; nothing is taken for proven.
+    assert!(make_room(&mut server, &mut batch).await.is_err());
+    assert!(batch.is_full());
 }

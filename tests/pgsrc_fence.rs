@@ -10,8 +10,8 @@
 //! a dead stream.
 //!
 //! The live leg also closes the loop the unit tests cannot: the xids the reader records per
-//! `Begin` are the ones the stream delivered — [`PgReader::unacked`] against the transaction that
-//! arrived — and the ack that releases WAL is the same ack that drops those xids from the batch.
+//! `Begin` are the ones the stream delivered — [`PgReader::unproven`] against the transaction that
+//! arrived — and the verdict that proves them is what drops them from the batch, before any ack.
 //!
 //! Gated like every other PostgreSQL-source leg: the server comes from `LAZYVIEW_TEST_PG_DSNS`
 //! and `LAZYVIEW_TEST_REQUIRE_PG=1` (which the CI `integration-pgsrc` job always sets) turns a
@@ -48,8 +48,8 @@ struct Evidence {
     xid: u32,
     final_lsn: u64,
     end: u64,
-    /// What `PgReader::unacked` held for it, before the first fence.
-    recorded: Vec<(u32, u64)>,
+    /// What `PgReader::unproven` held for it, before the first fence.
+    recorded: Vec<u32>,
     /// The reader's own fence on the committed batch.
     reader_verdict: Option<FenceVerdict>,
     reader_err: Option<String>,
@@ -63,8 +63,8 @@ struct Evidence {
     held_err: Option<String>,
     /// The same xid after its session committed: `Exact`.
     committed_verdict: Option<FenceVerdict>,
-    /// `PgReader::unacked` after the ack: empty, the batch released with the WAL.
-    unacked_after_ack: usize,
+    /// `PgReader::unproven` after that fence and before any ack.
+    left_after_proof: usize,
 }
 
 fn outcome_of(out: &Outcome) -> (FenceVerdict, Option<String>) {
@@ -148,14 +148,11 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     ev.xid = xid;
     ev.final_lsn = final_lsn;
     ev.end = end;
-    ev.recorded = reader
-        .unacked()
-        .iter()
-        .map(|u| (u.xid, u.final_lsn))
-        .collect();
+    ev.recorded = reader.unproven().to_vec();
     let (verdict, err) = outcome_of(&reader.fence().await);
     ev.reader_verdict = Some(verdict);
     ev.reader_err = err;
+    ev.left_after_proof = reader.unproven().len();
 
     // --- the held-open second session: a transaction the snapshot cannot see yet ---
     let held = pg::connect(&dsn)
@@ -181,8 +178,8 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     }) as u32;
 
     let mut batch = Batch::default();
-    batch.record(ev.held_xid, end + 1);
-    let held_out = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &batch))
+    batch.record(ev.held_xid);
+    let held_out = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &mut batch))
         .await
         .expect("asking the server does not hang: it answers or the session says it cannot");
     let (verdict, err) = outcome_of(&held_out);
@@ -204,7 +201,7 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     held.batch_execute("COMMIT")
         .await
         .expect("COMMIT of the held-open transaction");
-    let committed = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &batch))
+    let committed = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &mut batch))
         .await
         .expect("the fence answers after the commit too");
     ev.committed_verdict = Some(committed.verdict);
@@ -213,10 +210,6 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
         "an Exact is the server's answer: {:?}",
         committed.error
     );
-
-    // --- the ack releases both the WAL and the xids the fence owed a verdict for ---
-    reader.acknowledge(end);
-    ev.unacked_after_ack = reader.unacked().len();
 
     // --- teardown first, so a failure below leaves nothing behind ---
     let closed = reader.close().await;
@@ -235,14 +228,13 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     assert!(xid > 0 && final_lsn > 0 && end > final_lsn, "{ev:?}");
     assert_eq!(
         ev.recorded,
-        vec![(xid, final_lsn)],
-        "the fence's batch is the transaction the stream delivered: one Begin, its xid and where \
-         its changes end, and nothing else"
+        vec![xid],
+        "the fence's batch is the transaction the stream delivered: one Begin, and nothing else"
     );
     assert_eq!(
         ev.reader_verdict,
         Some(FenceVerdict::Exact),
-        "a committed, unacked transaction fences Exact on the real server: {:?}",
+        "a committed transaction fences Exact on the real server: {:?}",
         ev.reader_err
     );
     assert!(
@@ -275,8 +267,8 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
          the snapshot moved, and the fence moves with it"
     );
     assert_eq!(
-        ev.unacked_after_ack, 0,
-        "the ack that released the WAL released the batch: nothing is owed a verdict twice"
+        ev.left_after_proof, 0,
+        "proven once, with no ack sent: nothing is owed a verdict twice"
     );
     closed.expect("both sessions closed cleanly");
     dropped.expect("the slot is dropped");
@@ -300,8 +292,8 @@ async fn pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure() {
     drop(conn);
 
     let mut batch = Batch::default();
-    batch.record(1234, 100);
-    let out = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &batch))
+    batch.record(1234);
+    let out = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &mut batch))
         .await
         .expect("a dead session fails the asking, it does not hang the flush");
     assert!(
@@ -325,7 +317,7 @@ async fn pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure() {
 
     // The empty batch on the same dead session: no verdict owed, no query issued — proved on a
     // session where any query at all would have failed.
-    let idle = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &Batch::default()))
+    let idle = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &mut Batch::default()))
         .await
         .expect("nothing was owed, so nothing was asked of the dead session");
     assert!(
