@@ -711,8 +711,9 @@ impl PgPool {
     /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), as it wraps `get_conn`. This is
     /// the TARGET's connect, so every backend this pool hands out has already passed the
     /// target's version floor, and its session settings ran there — once per backend, not per
-    /// write (#786).
-    pub(crate) async fn conn(&self) -> Result<Pooled> {
+    /// write (#786). Takes the `Arc` because the wrapper it returns keeps one: the end nobody hands
+    /// back (`Pooled::drop`) still has to correct the pool's numbers.
+    pub(crate) async fn conn(self: &Arc<Self>) -> Result<Pooled> {
         let generation = self.generation.load(Ordering::Relaxed);
         // Every pass of this loop takes one backend OFF the list, so it ends: either one is
         // handed over, or the list ran out and the connect below follows.
