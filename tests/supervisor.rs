@@ -461,13 +461,19 @@ fn sup_a_lost_target_is_one_line_not_one_per_view() {
         let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov).await?;
         verify(&ctx, &mut eng, &db, &specs, "initial").await?;
         let path = eng.log_path.clone();
-        let lines = |level: &str, what: &str, view: Option<&str>| -> usize {
+        let lines = |level: &str, what: &str| -> usize {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let view = view.map(|v| format!("view={v} "));
             text.lines()
                 .filter(|l| l.contains(&format!(" {level} ")) && l.contains(what))
-                .filter(|l| view.as_ref().is_none_or(|v| l.contains(v.as_str())))
                 .count()
+        };
+        // At any level: what the run waits for must not depend on the level it is about to judge.
+        let every_view_has = |what: &str| -> bool {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            views.iter().all(|v| {
+                let view = format!("view={v} ");
+                text.lines().any(|l| l.contains(what) && l.contains(&view))
+            })
         };
         let mut lock = db.conn().await?;
         exec(&mut lock, "START TRANSACTION").await?;
@@ -482,23 +488,23 @@ fn sup_a_lost_target_is_one_line_not_one_per_view() {
         )
         .await?;
         wait_until("both views' writes to be lost", t_ready(), || {
-            let n = views.map(|v| lines("DEBUG", "write failed", Some(v)));
-            async move { Ok(n.iter().all(|n| *n == 1)) }
+            let lost = every_view_has("write failed");
+            async move { Ok(lost) }
         })
         .await?;
         exec(&mut lock, "COMMIT").await?;
         lock.disconnect().await.ok();
         verify(&ctx, &mut eng, &db, &specs, "after the locks").await?;
         wait_until("both views to catch up", t_ready(), || {
-            let n = views.map(|v| lines("DEBUG", "target caught up", Some(v)));
-            async move { Ok(n.iter().all(|n| *n == 1)) }
+            let healed = every_view_has("target caught up");
+            async move { Ok(healed) }
         })
         .await?;
         let said = (
-            lines("WARN", "write failed", None),
-            lines("WARN", "views_waiting=2", None),
-            lines("INFO", "the target takes writes again", None),
-            lines("INFO", "target caught up", None),
+            lines("WARN", "write failed"),
+            lines("WARN", "views_waiting=2"),
+            lines("INFO", "the target takes writes again"),
+            lines("INFO", "target caught up"),
         );
         ensure!(
             said == (1, 1, 1, 0),
