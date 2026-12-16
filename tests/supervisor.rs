@@ -1676,8 +1676,9 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
 /// 1. The engine starts while `far` refuses connects, so the view is maintained on the source alone
 ///    and `far` gets a build of its own once it answers. `grps` is locked, so that build waits with
 ///    its read. `ctr` row `k` moves to a group that does not exist: the build buffers row `k`.
-/// 2. `grps` is unlocked. The build ends, and the run that applies its buffer stands at its gate
-///    (`LAZYVIEW_TEST_CATCHUP_PARK`). The loop is made to stand at `l_after`.
+/// 2. `grps` is unlocked. The build waits to make its table on `far` until `l_none` is back there. Then
+///    it ends, and the run that applies its buffer stands at its gate (`LAZYVIEW_TEST_CATCHUP_PARK`).
+///    The loop is made to stand at `l_after`.
 /// 3. The group is inserted (row `k` enters) and the gate opens: the run reads row `k` and writes it
 ///    to `far`'s new table, where the case sees it.
 /// 4. The group is deleted (row `k` leaves) and the loop goes on: it applies both changes to the
@@ -1719,8 +1720,13 @@ async fn late_row_build(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()>
     // The loop has read the change once its own refresh waits beside the builds.
     wait_until("the flush of row k to wait too", t_ready(), || waiting(3)).await?;
     // 2.
+    // The run gets `far` from the engine when the build ends, and never asks again. `l_none` is back on
+    // `far` only once the engine is past the connect pause that step 1 left it.
+    run.far.hold("l_row__lv_new");
     exec(&mut lock, "UNLOCK TABLES").await?;
     lock.disconnect().await.ok();
+    wait_ready_tolerant(&mut run.c, &mut eng, &["l_none"], t_ready()).await?;
+    run.far.release();
     eng.wait_log_line(
         "the catch-up stands parked inside its lookup phase",
         t_ready(),

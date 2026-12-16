@@ -79,11 +79,19 @@ pub(crate) async fn prepare_session(conn: &mut Conn, metrics: &Metrics) -> Resul
         // No short bound on PostgreSQL, on purpose (#782). `CREATE INDEX CONCURRENTLY` blocks no
         // writer, but it WAITS: for the table's writers before the build, and for every older
         // snapshot in the database after it. A timeout in that second wait throws a finished build
-        // away: an INVALID index, its drop and a new build, again and again while the snapshot
-        // stands. The session's general `lock_timeout` (`lock_wait_s`) already costs that when a
-        // snapshot outlives it; a bound like `MDL_WAIT_S` would cost it for a query of a few
-        // seconds. Neither a start nor a write waits behind these statements: a start sends no
-        // index DDL here (`Engine::reconcile_target`), and a live turn runs on its own task.
+        // away. The session's general `lock_timeout` (`lock_wait_s`) already costs that when a
+        // snapshot outlives it, and the pause between attempts then doubles per index (#807,
+        // `crate::engine::reconcile::IdxWaits`); a bound like `MDL_WAIT_S` would cost it for a query
+        // of a few seconds.
+        //
+        // Waiting with no bound at all would need no second build, and is not done: the statement
+        // holds SHARE UPDATE EXCLUSIVE on the view's table until it ends, so for as long as a
+        // snapshot that may have nothing to do with the view stands, no rebuild of the view could
+        // swap its table in, a removed view's table could not be dropped, and every other view's
+        // index pass on this target would queue behind the one connection.
+        //
+        // Neither a start nor a write waits behind these statements: a start sends no index DDL
+        // (`Engine::record_owed_at_start`), and a live turn runs on its own task.
         Conn::Postgres(_) => Ok(()),
     }
 }
@@ -1633,6 +1641,25 @@ async fn mysql_apply(
     Ok(refused)
 }
 
+/// The statement of one wanted index gave up at the session's lock bound (#807): the context
+/// `PgConn::converge_declarations` puts on that error, so that the engine pauses THIS index before
+/// it is built again ([`crate::engine::reconcile::IdxWaits`]) and can say what it waits for.
+/// PostgreSQL only: a `CONCURRENTLY` statement waits for other sessions' transactions, and one that
+/// gives up after the build has thrown the build away. A MySQL-family `ALTER` waits before it works.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexWait {
+    /// The index as this pass wanted it: a changed declaration is another index, with no pause.
+    pub(crate) want: Wanted,
+    /// Whose transaction it waits for, as far as the server shows it to this session.
+    pub(crate) holder: String,
+}
+
+impl std::fmt::Display for IndexWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "index `{}` waits for {}", self.want.name, self.holder)
+    }
+}
+
 /// Whether a failed statement is a metadata-lock wait the caller should retry quietly rather
 /// than report (MDL, online-ddl-research.md item 5).
 pub(crate) fn is_mdl_wait(e: &anyhow::Error) -> bool {
@@ -1827,9 +1854,10 @@ pub(crate) fn owned_names(
 /// with the answer the engine needs for its own bookkeeping: the name of every declaration the
 /// table does not carry, so the view can say what it operates without (`/stats`,
 /// `crate::meta::set_pending_indexes`) while the `ALTER` that would add it waits for the table's
-/// metadata lock (#278, PR-4). Both index passes ask it BEFORE they send anything, which is the
-/// only moment "pending" means anything: once the statement is on the server, the engine cannot
-/// read the table to find out (its read queues behind the `ALTER`'s pending exclusive lock).
+/// metadata lock (#278, PR-4). A start asks it and sends nothing; the live pass asks it BEFORE it
+/// sends anything, which is the only moment "pending" means anything: once the statement is on the
+/// server, the engine cannot read the table to find out (its read queues behind the `ALTER`'s
+/// pending exclusive lock).
 ///
 /// `have` is the table's own index set as the caller read it: the periodic pass reads ONE target's
 /// whole set per round and asks every view of that target against it (owner, 2026-12-04: one catalog
@@ -1891,9 +1919,15 @@ pub(crate) fn owed_online(
 
 /// What [`converge`] will do to the live table `table`, decided without a round trip: the drops, the
 /// adds, whether only a rebuild can serve what is declared (a FULLTEXT the family will not add
-/// online), and the declarations refused by the checks. A pure function of the same inputs, so a
-/// caller that must do something BEFORE a statement goes out (the live pass records what the table
-/// lacks first) can ask whether one will.
+/// online), the declarations refused by the checks, and the names of the indexes the table owes that
+/// this pass leaves alone. A pure function of the same inputs, so a caller that must do something
+/// BEFORE a statement goes out (the live pass records what the table lacks first) can ask whether one
+/// will.
+///
+/// `held` are the indexes whose last attempt met the lock bound and whose pause has not ended
+/// ([`IndexWait`]): neither built nor dropped by this pass, so that the others of the view are not
+/// kept waiting. Only an index the view still wants in exactly that shape is held: a changed
+/// declaration is attempted at once, and one that is gone is dropped at once.
 pub(crate) fn online_plan(
     table: &str,
     view: &str,
@@ -1904,15 +1938,26 @@ pub(crate) fn online_plan(
     built: &[String],
     have: &[Actual],
     extra: &[Wanted],
-) -> (Vec<String>, Vec<Wanted>, bool, Vec<Refusal>) {
+    held: &[Wanted],
+) -> (Vec<String>, Vec<Wanted>, bool, Vec<Refusal>, Vec<String>) {
     let (want, refused) = desired(view, decls, layout, srv, naming);
     // What a rebuild deferred to this pass (the hand-made indexes PostgreSQL could not name while
     // the live table held them) rides the same plan as a declaration: one decision, one pass.
     let want = with_carry(want, extra, built);
     // `plan_changes` is the ONE decision of what a table must lose and gain; this is the pass that
     // sends it, so the family differs only in the statements, never in the rule.
-    let (drops, adds, shadow) = plan_changes(table, &want, have, built, true, srv);
-    (drops, adds, shadow, refused)
+    let (mut drops, mut adds, shadow) = plan_changes(table, &want, have, built, true, srv);
+    let mut waiting = Vec::new();
+    adds.retain(|w| {
+        let held = held.contains(w);
+        if held {
+            waiting.push(w.name.clone());
+        }
+        !held
+    });
+    // What a held index left on the table stays with it: its drop is the first half of its attempt.
+    drops.retain(|d| !waiting.iter().any(|w| w.eq_ignore_ascii_case(d)));
+    (drops, adds, shadow, refused, waiting)
 }
 
 /// Converges the index set of the live table `schema`.`table` to `E ∪ declared ∪ the record's
@@ -1943,9 +1988,11 @@ pub(crate) async fn converge(
     built: &[String],
     have: &[Actual],
     extra: &[Wanted],
+    held: &[Wanted],
 ) -> Result<(Outcome, Vec<Refusal>)> {
-    let (drops, adds, shadow, mut refused) =
-        online_plan(table, view, layout, decls, srv, naming, built, have, extra);
+    let (drops, adds, shadow, mut refused, _) = online_plan(
+        table, view, layout, decls, srv, naming, built, have, extra, held,
+    );
     // The declared key rides the same verdict as a live FULLTEXT: a rebuild, not a statement.
     let shadow = shadow || matches!(pk_state(layout, have), PkState::Rebuild { .. });
     let outcome = if shadow {
@@ -3357,7 +3404,7 @@ mod tests {
             // (a) the pass after the swap, on a table that carries none of them yet: each name once,
             // and the one sent under the declared name is the declaration (its statement is what a
             // refusal would be recorded by).
-            let (drops, adds, _, refused) = online_plan(
+            let (drops, adds, _, refused, _) = online_plan(
                 "orders",
                 "orders",
                 &l,
@@ -3367,6 +3414,7 @@ mod tests {
                 &[],
                 &[],
                 &carry,
+                &[],
             );
             let names: Vec<&str> = adds.iter().map(|w| w.name.as_str()).collect();
             assert_eq!(names, ["i_total", "hm_n"], "{dsn}: one name, one statement");
@@ -3382,7 +3430,7 @@ mod tests {
             // kind 2: the carry does not keep it, the plan drops it, the operator's own stays wanted.
             let have = [actual("i_total", &["total"])];
             let built = ["i_total".to_string()];
-            let (drops, adds, _, _) = online_plan(
+            let (drops, adds, _, _, _) = online_plan(
                 "orders",
                 "orders",
                 &l,
@@ -3392,6 +3440,7 @@ mod tests {
                 &built,
                 &have,
                 &carry,
+                &[],
             );
             assert_eq!(
                 drops,
@@ -3467,10 +3516,11 @@ mod tests {
                 &["i_total".to_string()],
                 &have,
                 &[],
+                &[],
             )
         };
         // (a) the aftermath of the interrupted build: sweep the orphan, then build the declaration.
-        let (drops, adds, _, refused) = plan([under(true)]);
+        let (drops, adds, _, refused, _) = plan([under(true)]);
         assert_eq!(drops, ["i_total"], "the INVALID leftover goes first");
         assert_eq!(
             adds.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
@@ -3483,7 +3533,7 @@ mod tests {
         );
         // (b) the build completed: the name is there, valid, right shape — converged, no statement,
         // and above all no refusal for a relation that exists.
-        let (drops, adds, _, refused) = plan([under(false)]);
+        let (drops, adds, _, refused, _) = plan([under(false)]);
         assert!(
             drops.is_empty() && adds.is_empty() && refused.is_empty(),
             "a completed build is converged, not refused: drops {drops:?}, adds {adds:?}, refused \

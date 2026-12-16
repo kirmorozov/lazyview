@@ -19,6 +19,7 @@ pub mod endpoint;
 pub mod engineproc;
 pub mod oracle;
 pub mod pg;
+pub mod pg_ha;
 // PostgreSQL as a SOURCE (issue #57, PR S5a): the endpoint list (`LAZYVIEW_TEST_SOURCE_PG_DSNS`
 // first, then the name main publishes), the per-server capability descriptor read from pg_catalog,
 // the per-test fixture (fresh `lvt_` schema, the neutral trio, REPLICA IDENTITY FULL on every table,

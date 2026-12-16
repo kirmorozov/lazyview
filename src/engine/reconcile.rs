@@ -4,10 +4,10 @@
 //! view to *what the engine owns ∪ what the definition declares ∪ what the engine built from a
 //! declaration*, with the family's online DDL, and it runs on four triggers (owner, 2026-12-04: one
 //! routine) — a declaration change (armed by the reload), a rebuild (armed by the swap), every start
-//! (the resume's own turn, [`Engine::reconcile_target`], which on a PostgreSQL target only records
-//! what this pass then sends, #782) and the `RECHECK` period, which is what
-//! brings back an index the operator dropped by hand and drops one the definition stopped
-//! declaring. An index the table carries that is neither one of the engine's keys nor named by the
+//! (which itself only records what this pass then sends, [`Engine::record_owed_at_start`]: #782,
+//! #806) and the `RECHECK` period, which is what brings back an index the operator dropped by hand
+//! and drops one the definition stopped declaring. This is the only place that sends index DDL to a
+//! live table. An index the table carries that is neither one of the engine's keys nor named by the
 //! view's built record is the OPERATOR'S and is left exactly where it is.
 //!
 //! Where it runs is the owner's rule, not a detail (#585 r3): **the reconcile never delays the
@@ -26,12 +26,14 @@
 //! has answered for it ([`Engine::idx_finish`]), with the verdicts the in-loop pass reached: a
 //! declaration the target refuses is recorded failed and forgotten (one ERROR, the view stays
 //! `ready`); a turn that got no answer is retried on a backoff and says nothing on the row; a
-//! metadata lock parks the view's next round briefly; a key or a FULLTEXT the family cannot serve
-//! online plans the one rebuild that does. What the table lacks is reported by the turn BEFORE its
-//! statement goes out ([`IdxMsg::Owed`]), and a turn that is about to add an index waits for the
-//! loop to have recorded it: the pending record names an index before the `ALTER` that adds it is on
-//! the server, as it did when the pass ran in line (#484, #530 — a target that goes silent under
-//! that statement leaves the record saying what the view runs without there).
+//! metadata lock parks the view's next round briefly; an index a PostgreSQL target gave up waiting
+//! for is paused, longer each time ([`IdxWaits`], #807), while the view's others go on; a key or a
+//! FULLTEXT the family cannot serve online plans the one rebuild that does. What the table lacks is
+//! reported by the turn BEFORE its statement goes out ([`IdxMsg::Owed`]), and a turn that is about
+//! to add an index waits for the loop to have recorded it: the pending record names an index before
+//! the `ALTER` that adds it is on the server, as it did when the pass ran in line (#484, #530 — a
+//! target that goes silent under that statement leaves the record saying what the view runs without
+//! there).
 use crate::analyze::{self, ViewPlan};
 use crate::engine::connect::{connect_retry_delay, server_code};
 use crate::engine::indexes::{covered_keys, decl_connect, RECHECK};
@@ -39,7 +41,7 @@ use crate::engine::*;
 use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
-use crate::target::decls::{Actual, HandMade, Outcome, Refusal};
+use crate::target::decls::{Actual, HandMade, IndexWait, Outcome, Refusal, Wanted};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -54,6 +56,93 @@ const IDX_POLL: Duration = Duration::from_millis(250);
 /// A metadata-lock wait is retried promptly: the writes must not wait behind it, and the reader
 /// that holds it is about to finish.
 const MDL_PARK: Duration = Duration::from_secs(2);
+
+/// The longest pause between two attempts at one index ([`IdxWaits`]).
+const WAIT_PAUSE_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// One index of one target that waits for other sessions' transactions: an **episode**, from the
+/// first attempt that met the lock bound until the index is there or is no longer wanted.
+struct IdxWait {
+    target: String,
+    want: Wanted,
+    since: Instant,
+    attempts: u32,
+    /// The pause that runs now, and when it ends: no attempt before that.
+    pause: Duration,
+    until: Instant,
+}
+
+/// The indexes of one view whose statement met the lock bound on a PostgreSQL target (#807).
+///
+/// `CREATE INDEX CONCURRENTLY` builds the index first and then waits for every older snapshot in the
+/// database. An attempt that gives up there (`lock_wait_s`) has built an index for nothing, so one
+/// long transaction anywhere in the database used to cost one build a minute. Each attempt that ends
+/// that way now doubles the pause before the next one, per index: the others of the view are not
+/// held back, and a changed declaration is another index, with no pause.
+///
+/// In memory only: a restart attempts the index once and starts a new episode.
+#[derive(Default)]
+pub(super) struct IdxWaits(Vec<IdxWait>);
+
+impl IdxWaits {
+    /// The indexes of `t` no attempt may be made at yet ([`target::decls::online_plan`]).
+    pub(super) fn held(&self, t: &str, now: Instant) -> Vec<Wanted> {
+        self.0
+            .iter()
+            .filter(|w| w.target == t && w.until > now)
+            .map(|w| w.want.clone())
+            .collect()
+    }
+
+    /// When the first pause of these indexes of `t` ends.
+    fn next(&self, t: &str, names: &[String]) -> Option<Instant> {
+        self.0
+            .iter()
+            .filter(|w| w.target == t && names.contains(&w.want.name))
+            .map(|w| w.until)
+            .min()
+    }
+
+    /// An attempt at `want` met the bound. The first pause is `first`, each later one twice the one
+    /// before it, up to [`WAIT_PAUSE_MAX`]. Answers the pause, and whether the episode began with it.
+    fn waited(
+        &mut self,
+        t: &str,
+        want: &Wanted,
+        first: Duration,
+        now: Instant,
+    ) -> (Duration, bool) {
+        // The name has one episode: that of the shape the view wants now.
+        self.0
+            .retain(|w| w.target != t || w.want.name != want.name || w.want == *want);
+        let known = self.0.iter_mut().find(|w| w.target == t && w.want == *want);
+        if let Some(w) = known {
+            w.attempts += 1;
+            w.pause = (w.pause * 2).min(WAIT_PAUSE_MAX);
+            w.until = now + w.pause;
+            return (w.pause, false);
+        }
+        let pause = first.min(WAIT_PAUSE_MAX);
+        self.0.push(IdxWait {
+            target: t.to_string(),
+            want: want.clone(),
+            since: now,
+            attempts: 1,
+            pause,
+            until: now + pause,
+        });
+        (pause, true)
+    }
+
+    /// A pass over `t` answered and left only `waiting` behind: every other episode of `t` is over.
+    fn over(&mut self, t: &str, waiting: &[String]) -> Vec<IdxWait> {
+        let (over, on) = std::mem::take(&mut self.0)
+            .into_iter()
+            .partition(|w| w.target == t && !waiting.contains(&w.want.name));
+        self.0 = on;
+        over
+    }
+}
 
 /// One view's share of one target's turn, taken from the slot when the view's round starts
 /// ([`Engine::idx_job`]): the task reads nothing of the engine, and the fold gets it back with the
@@ -70,6 +159,8 @@ pub(super) struct IdxJob {
     pub(super) naming: target::decls::Naming,
     pub(super) built: Vec<String>,
     pub(super) carry: Vec<HandMade>,
+    /// The indexes this pass leaves alone: their pause has not ended ([`IdxWaits::held`]).
+    pub(super) held: Vec<Wanted>,
     /// Whether the view has anything to converge here: nothing declared, no key, nothing refused,
     /// nothing built and nothing carried is a view the turn asks (the read is the witness that it
     /// looked) and sends nothing for.
@@ -127,9 +218,11 @@ pub(super) enum IdxResult {
     Asked,
     /// No answer for this view: the connect, the read, or a statement of the same turn before it.
     NoAnswer(String),
-    /// The converge ran: whether the table owed its KEY (read before the statement), and the verdict.
+    /// The converge ran: whether the table owed its KEY (read before the statement), the indexes it
+    /// owes that the pass left alone ([`IdxJob::held`]), and the verdict.
     Converged {
         key_owed: bool,
+        waiting: Vec<String>,
         r: Result<(Outcome, Vec<Refusal>)>,
     },
 }
@@ -192,6 +285,8 @@ pub(super) struct IdxRound {
     errs: Vec<(String, String)>,
     refused: Vec<(String, Vec<Refusal>)>,
     waits: Vec<String>,
+    /// When the first pause ends of the indexes the round left alone ([`IdxWaits`]).
+    held_until: Option<Instant>,
     shadow: bool,
     pk_rebuild: bool,
     fulltext_shadow: bool,
@@ -330,7 +425,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
         // A table the converge will send a statement to has its record written first, and only by
         // an instance whose leadership gate is open (see the module note and `Engine::idx_fold`). One
         // that gets no statement only has its record refreshed, and does not wait for that.
-        let (drops, adds, _, _) = target::decls::online_plan(
+        let (drops, adds, _, _, waiting) = target::decls::online_plan(
             &job.name,
             &job.name,
             &job.layout,
@@ -340,6 +435,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
             &job.built,
             have,
             &extra,
+            &job.held,
         );
         let (ack, acked) = if drops.is_empty() && adds.is_empty() {
             (None, None)
@@ -377,6 +473,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
             &job.built,
             have,
             &extra,
+            &job.held,
         );
         let r = target::while_answering(&opts, kind, every, &metrics, converge).await;
         if let Err(e) = &r {
@@ -384,7 +481,14 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
                 lost = Some(format!("{t}: {e:#}"));
             }
         }
-        turn.views.push((job, IdxResult::Converged { key_owed, r }));
+        turn.views.push((
+            job,
+            IdxResult::Converged {
+                key_owed,
+                waiting,
+                r,
+            },
+        ));
     }
     if lost.is_none() {
         turn.conn = Some(conn);
@@ -524,6 +628,7 @@ impl Engine {
                 errs: Vec::new(),
                 refused: Vec::new(),
                 waits: Vec::new(),
+                held_until: None,
                 shadow: false,
                 pk_rebuild: false,
                 fulltext_shadow: false,
@@ -770,9 +875,20 @@ impl Engine {
         match (res, job) {
             (IdxResult::Asked, _) => {}
             (IdxResult::NoAnswer(why), _) => rd.errs.push((t.to_string(), why)),
-            (IdxResult::Converged { key_owed, r }, Some(job)) => match r {
+            (
+                IdxResult::Converged {
+                    key_owed,
+                    waiting,
+                    r,
+                },
+                Some(job),
+            ) => match r {
                 Ok((outcome, refused)) => {
-                    self.fold_converged(idx, t, &job, outcome, &refused).await;
+                    self.fold_converged(idx, t, &job, outcome, &refused, &waiting)
+                        .await;
+                    self.idx_waits_over(idx, t, &refused, &waiting);
+                    let next = self.slots[idx].idx_waits.next(t, &waiting);
+                    rd.held_until = rd.held_until.into_iter().chain(next).min();
                     // The one rebuild this pass can plan for a key (a key change is always a
                     // rebuild), tracked beside the FULLTEXT that reaches the same path so the line
                     // at the end says which.
@@ -788,7 +904,11 @@ impl Engine {
                             }
                         }
                         Outcome::Changed => {
-                            info!(view = %job.name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
+                            if waiting.is_empty() {
+                                info!(view = %job.name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
+                            } else {
+                                info!(view = %job.name, target = %t, "changed the declared indexes online; still waiting for other transactions: {}", waiting.join(", "));
+                            }
                             rd.changed = true;
                             // A write a declared UNIQUE refused is retried now that the index is
                             // gone (`declared_collision`): its lag entry waited for this pass.
@@ -797,17 +917,22 @@ impl Engine {
                             {
                                 g.retry_at = Instant::now();
                             }
-                            // The table carries the declared set now: the pass owes it nothing.
-                            self.set_decl_owed(idx, t, &[]).await;
+                            // The table carries the declared set now: the pass owes it nothing but
+                            // what it left alone.
+                            self.set_decl_owed(idx, t, &waiting).await;
                         }
                         Outcome::Current => {
-                            // Nothing was owed: an old record of this target is cleared.
-                            self.set_decl_owed(idx, t, &[]).await;
+                            // Nothing was sent: an old record of this target keeps only what the pass
+                            // left alone.
+                            self.set_decl_owed(idx, t, &waiting).await;
                         }
                     }
                 }
                 Err(e) if target::decls::is_mdl_wait(&e) => {
                     debug!(view = %job.name, target = %t, "declared index reconcile waits on a metadata lock: {e:#}");
+                    if let Some(w) = e.downcast_ref::<IndexWait>() {
+                        self.idx_waited(idx, t, w).await;
+                    }
                     rd.waits.push(t.to_string());
                 }
                 Err(e) => rd.errs.push((t.to_string(), format!("{t}: {e:#}"))),
@@ -825,6 +950,55 @@ impl Engine {
         }
     }
 
+    /// An attempt at one index gave up waiting for other sessions' transactions (#807): its next one
+    /// waits for the pause, and the episode says once what the view runs without and why.
+    async fn idx_waited(&mut self, idx: usize, t: &str, w: &IndexWait) {
+        // As long as the wait that was just lost, so that the first retry already costs no more than
+        // half of the time.
+        let bound = Duration::from_secs(self.cfg.lock_wait_s.max(1));
+        let (pause, began) =
+            self.slots[idx]
+                .idx_waits
+                .waited(t, &w.want, bound.max(MDL_PARK), Instant::now());
+        let (view, index, holder) = (&self.slots[idx].name, &w.want.name, &w.holder);
+        if began {
+            warn!(view = %view, target = %t, index = %index,
+                  "index `{index}` of view `{view}` is not built on target {t}: its statement gave up \
+                   after waiting {bound:?} for {holder}. The view is maintained without the index. \
+                   lazyview tries again in {pause:?} and doubles the pause after every attempt, up to \
+                   {WAIT_PAUSE_MAX:?}; this is said once, until the index is built");
+        } else {
+            debug!(view = %view, target = %t, index = %index,
+                   "index `{index}` still waits for {holder}; next attempt in {pause:?}");
+        }
+        // lazyview's own from here on, as after a pass that built it: an attempt may have left it
+        // INVALID on the table, and once nobody declares it any more the record is all that tells it
+        // from the operator's. A UNIQUE one refuses writes until it is dropped.
+        let mut built = self.slots[idx].built_names(t);
+        if !w.want.stmts.is_empty() && !built.contains(index) {
+            built.push(index.clone());
+            self.set_built(idx, t, &built).await;
+        }
+    }
+
+    /// Ends the episodes a pass that answered has settled: an index the pass neither left alone nor
+    /// was refused is on its table.
+    fn idx_waits_over(&mut self, idx: usize, t: &str, refused: &[Refusal], waiting: &[String]) {
+        let s = &mut self.slots[idx];
+        for w in s.idx_waits.over(t, waiting) {
+            let (index, declared) = (&w.want.name, &w.want.declared);
+            let gone = !s.built.iter().any(|b| b.target == t && b.index == *index)
+                && !w.want.stmts.is_empty();
+            if gone || refused.iter().any(|r| r.name == *declared) {
+                continue;
+            }
+            info!(view = %s.name, target = %t, index = %index,
+                  "index `{index}` of view `{}` is built on target {t}, {:?} after its first attempt \
+                   gave up waiting ({} attempts did)",
+                  s.name, w.since.elapsed(), w.attempts);
+        }
+    }
+
     /// Ends one view's round with the verdicts of the pass: refusals recorded once and forgotten, a
     /// target with no answer retried on a backoff, a metadata lock parked briefly, the row back to
     /// `ready` once the declared set is served, and the one rebuild planned for what only a rebuild
@@ -839,6 +1013,7 @@ impl Engine {
             errs,
             refused,
             waits,
+            held_until,
             shadow,
             pk_rebuild,
             fulltext_shadow,
@@ -892,11 +1067,14 @@ impl Engine {
         }
         self.slots[idx].decl_fails = 0;
         // A verdict recorded just now re-arms the pass at once; a metadata lock is retried
-        // promptly; anything else waits for the next period, on the engine's grid.
+        // promptly (an index that met it is paused by itself: the prompt pass is for the others);
+        // anything else waits for the next period, on the engine's grid, or for a pause that ends
+        // before it.
         let due = if recorded {
             Instant::now()
         } else if waits.is_empty() {
-            self.idx_next_due(Instant::now() + RECHECK)
+            let grid = self.idx_next_due(Instant::now() + RECHECK);
+            held_until.map_or(grid, |h| h.min(grid))
         } else {
             Instant::now() + MDL_PARK
         };
@@ -948,6 +1126,9 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::slots::tests::layout;
+    use crate::target::postgres::{converge_indexes, IndexServer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     /// One table's job, in the shape a real turn carries: [`unanswered_tables`] reads the name and
     /// the result, and the rest is what makes the fixture a job rather than a new type.
@@ -964,6 +1145,7 @@ mod tests {
             },
             built: Vec::new(),
             carry: Vec::new(),
+            held: Vec::new(),
             converge: true,
         }
     }
@@ -981,6 +1163,7 @@ mod tests {
     fn unanswered_tables_names_only_the_ones_without_a_verdict() {
         let converged = |ok: bool| IdxResult::Converged {
             key_owed: false,
+            waiting: Vec::new(),
             r: if ok {
                 Ok((Outcome::Current, Vec::new()))
             } else {
@@ -1022,5 +1205,273 @@ mod tests {
             unanswered_tables(&answered).is_empty(),
             "a turn that answered owes no catalog read"
         );
+    }
+
+    /// A PostgreSQL target as the index pass meets it, with one long transaction open: every
+    /// statement it was sent, and the indexes of the one table. The shape of the fence's scripted
+    /// server (`crate::pgsrc::fence`), because how OFTEN an index is built is a claim about
+    /// statements, which the server's own statistics cannot prove.
+    #[derive(Default)]
+    struct LongSnapshot {
+        /// The transaction is open: a `CREATE INDEX CONCURRENTLY` gives up after the build.
+        open: AtomicBool,
+        /// ... and it has read the view's table, as `pg_dump` does: a `DROP` gives up too.
+        read_table: AtomicBool,
+        log: Mutex<Vec<String>>,
+        have: Mutex<Vec<Actual>>,
+    }
+
+    impl LongSnapshot {
+        /// What it was sent since the last call: `C` for a `CREATE`, `D` for a `DROP`.
+        fn sent(&self) -> Vec<String> {
+            std::mem::take(&mut *self.log.lock().unwrap())
+        }
+    }
+
+    impl IndexServer for LongSnapshot {
+        async fn index_ddl(&self, sql: &str) -> Result<()> {
+            let create = sql.starts_with("CREATE ");
+            let ident: Vec<&str> = sql.split('"').skip(1).step_by(2).collect();
+            // CREATE INDEX CONCURRENTLY "i" ON "s"."t" ("c") | DROP INDEX … IF EXISTS "s"."i"
+            let name = if create { ident[0] } else { ident[1] };
+            let kind = if create { "C" } else { "D" };
+            self.log.lock().unwrap().push(format!("{kind} {name}"));
+            let open = self.open.load(Ordering::Relaxed);
+            let gives_up = open && (create || self.read_table.load(Ordering::Relaxed));
+            let mut have = self.have.lock().unwrap();
+            if create {
+                have.push(Actual {
+                    name: name.to_string(),
+                    cols: vec![ident[3].to_string()],
+                    unique: sql.starts_with("CREATE UNIQUE"),
+                    fulltext: false,
+                    invalid: gives_up,
+                    primary: false,
+                });
+            } else if !gives_up {
+                have.retain(|h| h.name != name);
+            }
+            if gives_up {
+                // What `is_mdl_wait` reads as the server's 55P03 (`tokio_postgres` lets nobody
+                // else make its error).
+                return Err(target::SwapLockWait {
+                    per_try_s: LOCK_WAIT.as_secs(),
+                    tries: 1,
+                }
+                .into());
+            }
+            Ok(())
+        }
+
+        async fn invalid_index_on(&self, _: &str, _: &str, name: &str) -> Result<bool> {
+            let have = self.have.lock().unwrap();
+            Ok(have.iter().any(|h| h.name == name && h.invalid))
+        }
+
+        async fn index_wait_holder(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<Option<(i32, Option<i64>)>> {
+            Ok(Some((4711, Some(312))))
+        }
+    }
+
+    /// The default `lock_wait_s`: what one attempt waits before it gives up.
+    const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+    /// One view's pass over that target, on a clock the test owns: the plan, the statements and the
+    /// episodes are the product's, the time is not.
+    struct Passes {
+        server: LongSnapshot,
+        waits: IdxWaits,
+        decls: Vec<analyze::IndexDecl>,
+        built: Vec<String>,
+        now: Instant,
+        /// Episodes begun: one WARN each.
+        begun: usize,
+    }
+
+    impl Passes {
+        fn new(decls: &[(&str, &str)]) -> Self {
+            let server = LongSnapshot::default();
+            server.open.store(true, Ordering::Relaxed);
+            let mut p = Self {
+                server,
+                waits: IdxWaits::default(),
+                decls: Vec::new(),
+                built: Vec::new(),
+                now: Instant::now(),
+                begun: 0,
+            };
+            p.declare(decls);
+            p
+        }
+
+        fn declare(&mut self, decls: &[(&str, &str)]) {
+            self.decls = decls
+                .iter()
+                .map(|(name, col)| analyze::IndexDecl {
+                    name: name.to_string(),
+                    table: "w".to_string(),
+                    cols: vec![col.to_string()],
+                    unique: false,
+                    fulltext: false,
+                    stmt: format!("CREATE INDEX {name} ON w ({col})"),
+                })
+                .collect();
+        }
+
+        /// One pass, and the clock moved to the end of its wait, or of the pause that kept it from
+        /// sending anything: what was sent, the episodes it ended, and whether nothing is owed now.
+        async fn pass(&mut self) -> (Vec<String>, Vec<IdxWait>, bool) {
+            let srv = target::ServerInfo::Postgres;
+            let naming = job("w").naming;
+            let have = self.server.have.lock().unwrap().clone();
+            let held = self.waits.held("pg", self.now);
+            let (drops, adds, _, refused, waiting) = target::decls::online_plan(
+                "w",
+                "w",
+                &cols(),
+                &self.decls,
+                &srv,
+                &naming,
+                &self.built,
+                &have,
+                &[],
+                &held,
+            );
+            assert!(refused.is_empty(), "{refused:?}");
+            let r = converge_indexes(&self.server, "s", "w", &drops, &adds).await;
+            let mut over = Vec::new();
+            let mut done = false;
+            match r {
+                Ok(_) => {
+                    over = self.waits.over("pg", &waiting);
+                    match self.waits.next("pg", &waiting) {
+                        Some(at) => self.now = self.now.max(at),
+                        None => done = true,
+                    }
+                }
+                Err(e) => {
+                    assert!(target::decls::is_mdl_wait(&e), "{e:#}");
+                    let w = e.downcast_ref::<IndexWait>().expect("which index waits");
+                    assert_eq!(w.holder, "the transaction of pid 4711, open for 312 s");
+                    self.now += LOCK_WAIT;
+                    let (_, began) = self.waits.waited("pg", &w.want, LOCK_WAIT, self.now);
+                    self.begun += usize::from(began);
+                    self.built.push(w.want.name.clone());
+                }
+            }
+            (self.server.sent(), over, done)
+        }
+    }
+
+    /// A view of two visible columns an index can be declared on.
+    fn cols() -> crate::mv::Layout {
+        let col = |name: &str| crate::mv::MvCol {
+            name: name.to_string(),
+            src_name: name.to_string(),
+            column_type: "int".to_string(),
+            data_type: "int".to_string(),
+            charset: None,
+            collation: None,
+            nullable: false,
+        };
+        crate::mv::Layout {
+            cols: vec![col("a"), col("b")],
+            n_visible: 2,
+            ..layout()
+        }
+    }
+
+    /// #807: a transaction that keeps its snapshot for a day costs the doubling schedule, not a
+    /// build a minute (a constant pause of two seconds makes it 1394 builds).
+    #[tokio::test]
+    async fn a_snapshot_open_for_a_day_costs_the_doubling_schedule() {
+        let mut p = Passes::new(&[("i_a", "a")]);
+        let t0 = p.now;
+        let mut at = Vec::new();
+        while p.now - t0 < Duration::from_secs(24 * 3600) {
+            let start = (p.now - t0).as_secs();
+            let (sent, over, done) = p.pass().await;
+            assert!(over.is_empty() && !done, "nothing converges meanwhile");
+            if !sent.is_empty() {
+                assert_eq!(
+                    sent,
+                    ["C i_a", "D i_a"],
+                    "one build, and its leftover goes at once"
+                );
+                at.push(start);
+            }
+        }
+        // 60 s of waiting, then 1, 2, 4, 8, 16 and from there 30 minutes of pause.
+        assert_eq!(at[..8], [0, 120, 300, 600, 1140, 2160, 4020, 5880]);
+        assert!(at[6..].windows(2).all(|w| w[1] - w[0] == 1860), "{at:?}");
+        assert_eq!(at.len(), 51, "builds in a day");
+        assert_eq!(p.begun, 1, "one episode, one WARN");
+
+        // The transaction ends: the next attempt builds the index, and the episode is over.
+        p.server.open.store(false, Ordering::Relaxed);
+        let before = p.now;
+        let (mut sent, mut over, mut done) = p.pass().await;
+        if sent.is_empty() {
+            (sent, over, done) = p.pass().await;
+        }
+        assert!(
+            done && p.now - before <= WAIT_PAUSE_MAX,
+            "{:?}",
+            p.now - before
+        );
+        assert_eq!(sent, ["C i_a"]);
+        assert_eq!((over.len(), over[0].attempts), (1, 51));
+        assert!(p.waits.0.is_empty(), "and the next wait starts over");
+    }
+
+    /// The pause is the index's own: another index of the view, a changed declaration and one that is
+    /// gone are not held back by it.
+    #[tokio::test]
+    async fn only_the_index_that_waited_is_paused() {
+        let mut p = Passes::new(&[("i_a", "a")]);
+        assert_eq!(p.pass().await.0, ["C i_a", "D i_a"]);
+        // Another index, declared meanwhile: attempted, with an episode of its own.
+        p.declare(&[("i_a", "a"), ("i_b", "b")]);
+        assert_eq!(p.pass().await.0, ["C i_b", "D i_b"]);
+        assert_eq!(p.begun, 2);
+        // The same name over another column is another index.
+        p.declare(&[("i_a", "b"), ("i_b", "b")]);
+        assert_eq!(p.pass().await.0, ["C i_a", "D i_a"]);
+        assert_eq!(p.begun, 3);
+        assert_eq!(p.waits.0.len(), 2, "one episode per name");
+        // The other one's pause has ended by now, and its next is twice as long.
+        assert_eq!(p.pass().await.0, ["C i_b", "D i_b"]);
+        assert_eq!(p.begun, 3);
+        // One that nobody declares any more has no episode left.
+        p.declare(&[("i_b", "b")]);
+        let (sent, over, _) = p.pass().await;
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].want.name, "i_a");
+    }
+
+    /// A transaction that has read the view's table holds back the drop of the leftover too: the
+    /// index is built once, its drop follows the same schedule, and a declaration removed meanwhile
+    /// has its leftover dropped at once, whatever the pause says.
+    #[tokio::test]
+    async fn a_leftover_that_cannot_be_dropped_is_not_built_again() {
+        let mut p = Passes::new(&[("i_a", "a")]);
+        p.server.read_table.store(true, Ordering::Relaxed);
+        assert_eq!(p.pass().await.0, ["C i_a", "D i_a"]);
+        for _ in 0..4 {
+            assert!(p.pass().await.0.is_empty(), "paused");
+            assert_eq!(p.pass().await.0, ["D i_a"], "the first half of the attempt");
+        }
+        assert_eq!(p.begun, 1);
+        p.declare(&[]);
+        p.server.open.store(false, Ordering::Relaxed);
+        let (sent, _, done) = p.pass().await;
+        assert_eq!(sent, ["D i_a"]);
+        assert!(done && p.server.have.lock().unwrap().is_empty());
     }
 }

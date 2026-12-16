@@ -521,6 +521,9 @@ struct Slot {
     /// Consecutive failed reconcile passes: the bounded backoff of the next attempt (E12 (c):
     /// a refused declaration retries on a schedule, it does not put the view in a rebuild loop).
     decl_fails: u32,
+    /// The indexes of this view that wait for other sessions' transactions on a PostgreSQL target,
+    /// and when each is tried again (#807).
+    idx_waits: reconcile::IdxWaits,
     /// The view's tables are known NOT to carry its declared indexes yet: set when a declaration
     /// changes on a live view and when a build whose declarations have since moved is swapped in,
     /// cleared by the pass that finds the set current. It is what makes the pass write the row back
@@ -1345,13 +1348,13 @@ struct Engine {
     /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger
     /// than [`IDX_READ_TTL`](crate::engine::indexes::Engine::IDX_READ_TTL) — half the period, so a
     /// pass can never be answered forever out of one read — is answered from here, and
-    /// only the tables without a young entry go into the one batched read
-    /// ([`Engine::target_index_sets`]) owes. N views of one target come round on one tick of the grid
-    /// below, so they cost that target one read per period and not N, and the N passes a start runs
-    /// cost it one. A table's entry is dropped the moment the engine changes that table's index set or
-    /// swaps the table, so a pass never judges a table it just made against the set it had before; a
-    /// change made by someone else is seen within one period. Pruned to the live views on every
-    /// round, so it holds nothing for a view that no longer exists.
+    /// only the tables without a young entry go into the one batched read a turn makes
+    /// ([`crate::engine::reconcile`]). N views of one target come round on one tick of the grid
+    /// below, so they cost that target one read per period and not N. A table's entry is dropped the
+    /// moment the engine changes that table's index set or swaps the table, so a pass never judges a
+    /// table it just made against the set it had before; a change made by someone else is seen
+    /// within one period. Pruned to the live views on every round, so it holds nothing for a view
+    /// that no longer exists.
     idx_read: HashMap<(String, String), (Instant, Vec<target::decls::Actual>)>,
     /// The origin of the recheck grid [`Engine::idx_next_due`] arms converged passes on: one Instant
     /// for the run, so every view of every target comes round on the same tick.

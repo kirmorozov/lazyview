@@ -822,7 +822,9 @@ src/lib.rs                               base lts
 # its PG-LEG line with the rest (tests/common/pg.rs leg_ran, and the n > 0 refusal of that step).
 # Shard D filters it by name in its own step, where the comment at the step says why.
 # idx_pg_restart_serves_while_owed_builds_wait (#782) is routed the same way for the same reason: its
-# subject is the index DDL a restarted engine owes a PostgreSQL TARGET.
+# subject is the index DDL a restarted engine owes a PostgreSQL TARGET. So is
+# idx_pg_open_snapshot_doubles_the_pause (#807): its subject is a CREATE INDEX CONCURRENTLY on one that
+# waits for an older snapshot.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -857,6 +859,8 @@ public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
+indexes             idx_pg_open_snapshot_doubles_the_pause          pg pgall
+indexes             idx_pg_index_ddl_lock_wait_does_not_stall_writes  pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases

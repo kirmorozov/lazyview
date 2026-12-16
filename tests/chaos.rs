@@ -4711,25 +4711,20 @@ fn chaos_tgt_pg_blackhole_mid_index_pass() {
     });
 }
 
-/// #530 on the resume side (#542): the declared-index pass a START takes on the tables it resumes
-/// runs while its target answers, as the live pass does: this proves the resume one
-/// (`Engine::reconcile_target`), which a start reaches before the view is installed and before the
-/// loop runs. On a PostgreSQL target a start sends no index DDL (#782): it records the index as owed
-/// and the parked statement is the live pass's first one, so there the same body proves that the
-/// debt a START recorded survives a target that goes silent under it.
+/// #530 on the resume side (#542): the debt a START records survives a target that goes silent under
+/// the statement that pays it. A start sends no index DDL (#782, #806): it records the index as owed,
+/// and the parked statement is the live pass's first one, sent while the resumed view serves.
 ///
 /// The engine is stopped, a declaration is appended to the definition (a resume, not a rebuild,
 /// #471), and an open transaction on `t1`, opened directly and not through the proxy, reads the
-/// view's table there and holds its metadata lock. The next start resumes the view and sends its
-/// `CREATE INDEX` to every target; on `t1` it parks on the lock. Then, as in
+/// view's table there and holds its metadata lock. The next start resumes the view, and its live pass
+/// sends the `CREATE INDEX` to every target; on `t1` it parks on the lock. Then, as in
 /// [`tgt_blackhole_mid_index_pass`]: `t1` goes silent in both directions, the arm is read back, the
 /// statement is checked again to be still parked, and only then is the gate released.
 ///
-/// The start must go on without `t1`: the pass that sent the statement logs that `t1` gave no answer
-/// (the resume pass's own line, so the live pass cannot stand in for it; on PostgreSQL the live
-/// pass's, and the resume pass's must be absent), the view's new rows reach `t2` while
-/// `t1` is black-holed, and `t1`'s pending record names the index. Once `t1` answers again, it must
-/// catch up, carry the index, and its record must clear.
+/// The engine must go on without `t1`: the pass logs that `t1` gave no answer, the view's new rows
+/// reach `t2` while `t1` is black-holed, and `t1`'s pending record names the index. Once `t1` answers
+/// again, it must catch up, carry the index, and its record must clear.
 async fn tgt_blackhole_mid_resume_index_pass(
     ctx: &Ctx,
     toxi: &Toxi,
@@ -4787,14 +4782,14 @@ async fn tgt_blackhole_mid_resume_index_pass(
         ),
     )
     .await?;
-    // The gate opens before the start, so the first statement the resume pass sends to this target is
-    // the one that parks. On the PostgreSQL leg the gate session is the test's own connection to the
+    // The gate opens before the start, so the first index statement this engine sends to this target
+    // is the one that parks. On the PostgreSQL leg the gate session is the test's own connection to the
     // target's database, which an engine restart cannot reach or disturb.
     tgt.open_gate(VIEW, tag).await?;
     let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
     wait_until(
         &format!(
-            "the resume pass's build of {INDEX} on {tname} to park on the test's lock ({} target)",
+            "the build of {INDEX} the start owed on {tname} to park on the test's lock ({} target)",
             if tgt.pg_db().is_some() {
                 "PostgreSQL"
             } else {
@@ -4816,26 +4811,17 @@ async fn tgt_blackhole_mid_resume_index_pass(
     );
     tgt.release().await?;
     let log = eng.log_path.clone();
-    const AT_RESUME: &str = "declared index reconcile at resume got no answer";
-    let gave_up = if tgt.pg_db().is_some() {
-        "declared index reconcile got no answer, retrying"
-    } else {
-        AT_RESUME
-    };
+    const GAVE_UP: &str = "declared index reconcile got no answer, retrying";
     wait_until(
-        &format!("the pass to give up on the silent {tname} (its own `{gave_up}` line)"),
+        &format!("the pass to give up on the silent {tname} (its own `{GAVE_UP}` line)"),
         FAULT_BUDGET,
         || {
             let log = &log;
-            async move { Ok(log_lines_about(log, &format!("target={tname}"), gave_up) > 0) }
+            async move { Ok(log_lines_about(log, &format!("target={tname}"), GAVE_UP) > 0) }
         },
     )
     .await
-    .with_context(|| format!("{tag}: the start never got past {tname}'s index pass"))?;
-    ensure!(
-        tgt.pg_db().is_none() || log_lines_about(&log, &format!("target={tname}"), AT_RESUME) == 0,
-        "{tag}: the start itself sent index DDL to the PostgreSQL target {tname} (#782)"
-    );
+    .with_context(|| format!("{tag}: the index pass never gave up on {tname}"))?;
     // New rows, written after the pass's link died: the healthy targets owe them.
     let (stmts, _) = items_txn(&ids, 50);
     exec_all(&mut c, &stmts).await?;
@@ -4845,7 +4831,7 @@ async fn tgt_blackhole_mid_resume_index_pass(
         &t2,
         &specs,
         "the view's healthy targets to take the new rows while the proxied target is black-holed \
-         (the resume pass on it never returned)",
+         (the index pass on it never returned)",
         FAULT_BUDGET,
     )
     .await?;
@@ -4866,7 +4852,7 @@ async fn tgt_blackhole_mid_resume_index_pass(
     ensure!(
         pending().await?,
         "{tag}: {tname}'s pending record does not name {INDEX} while {tname} is black-holed: the \
-         index the resume pass owes a silent target must stay recorded (#484)"
+         index a silent target is owed must stay recorded (#484)"
     );
     for name in ["bh_up", "bh_down"] {
         toxi.remove_toxic(tgt.proxy(), name).await?;
