@@ -901,6 +901,7 @@ impl Engine {
         Metrics::add(&self.metrics.flushes, 1);
         self.update_gauges();
         self.after_boundary();
+        self.end_own_reads().await;
         let elapsed = started.elapsed();
         if elapsed >= SLOW_FLUSH {
             slow.sort_by_key(|x| std::cmp::Reverse(x.0));
