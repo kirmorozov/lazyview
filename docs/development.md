@@ -354,7 +354,32 @@ since a group cell has no PostgreSQL source to read: `scripts/ci-cells.sh`'s `pg
 rule 7 pin on `tests/pgsrc_ha.rs` route that; the seven server-free rule tests of
 `src/pgsrc/ha.rs` are named in the job's `postgres source code` leg
 (`scripts/pgsrc-legs.d/01-postgres-source-code.sh`)), `pgsrc_replication` (the
-PostgreSQL-as-source logical-replication smoke), `pgsrc_slot` (the S2c slot lifecycle on an
+PostgreSQL-as-source logical-replication smoke), `pgsrc_resume` (the resume guard's identity half,
+#57's H3: two legs that ask a running server the two questions
+[`src/pgsrc/resume.rs`](../src/pgsrc/resume.rs) asks — `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY` on a
+`replication=database` session opened by its own `server_facts`, on the transport's own path with the
+walsender client and the source-floor refusal included — and check each answer against a second,
+ordinary SQL reading of the same fact from the same server: `systemid` against `pg_control_system()`,
+`timeline` against the timeline prefix of `pg_walfile_name(pg_current_wal_lsn())`, and `xlogpos`
+bracketed by two `pg_current_wal_lsn()` readings around the session. The second leg then drives
+`verdict` on those live facts: the identity the server just printed goes on, one digit changed in it
+stops naming both clusters, a saved timeline above the server's stops with no branch point to name,
+and a cursor carrying no identity stops naming the row that has to save one
+(`_lazyview_status.binlog_cursor`, the column [`save_position_sql`](../src/meta/postgres.rs) writes —
+today's rows carry the cluster id and the database only, no timeline, so the branch rule has no live
+cursor to fire on yet). Nothing is created: the slot and publication names the session opens with are
+per-run probes that are never made, and the leg asserts afterwards that no slot by the probe name
+exists. No promote happens — no flavor of `docker-compose.test.yml` is an HA flavor — so the multi-hop
+history file the branch rule needs is pinned in the module's lib tests, from bytes recorded off a
+real promoted pg17.12, and the live promotion leg waits for the pg-ha flavors. Needs
+`LAZYVIEW_TEST_PG_DSNS`; CI runs both by name in `integration-pgsrc`'s legs "resume guard identity
+live leg (pg17 + pg18 + pg19, blocking)" (`scripts/pgsrc-legs.d/23-resume-identity.sh`) and "resume
+guard verdict code leg (offline, blocking)" (`scripts/pgsrc-legs.d/23b-resume-verdict-code.sh`, the
+module's sixteen lib tests, no server) — the only job that runs them, since a group cell has no
+PostgreSQL source to open a replication session on: `scripts/ci-cells.sh`'s `pgsrc` leg routes that,
+its map rows for the suite being this file's `PGSRC_LEGS` and `PGSRC_PATHS` lines, which rule 7 of
+its self-test pins. Nothing in a running engine calls the guard yet (#57 still owes the wiring), so
+what these two legs prove is the guard, not a recovery an operator sees), `pgsrc_slot` (the S2c slot lifecycle on an
 ordinary session: the slot of one `LAZYVIEW_INSTANCE_ID` — `slot_name` — is created by
 `pg_create_logical_replication_slot` with `failover => true`, read back from `pg_replication_slots`
 and dropped, with `drop` idempotent; its second test makes the same failover assertion about the
@@ -1208,7 +1233,10 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   (the `pgsrc_slot` entry above) — the
   `pgsrc_ha` failover-readiness verdict, the `pgsrc_items` item streams, the `pgsrc_preflight`
   connect probes, the `pgsrc_cursor` cursor
-  grammar and the `pgsrc_source_select` build read as leg files — one per row of its matrix, in
+  grammar, the `pgsrc_source_select` build read, the `pgsrc_stream` quiet-source leg (the published
+  tables idle on a busy server: the keepalive advances the slot, and the ack never runs ahead of the
+  save, #801) and the two `pgsrc_resume` resume-guard legs (its identity read back from a live
+  server, its truth table offline) as leg files — one per row of its matrix, in
   `scripts/pgsrc-legs.d/` — so the job has ONE test step, `run: scripts/ci-pgsrc-legs.sh`, the
   generic runner (the bullet below); each per-major leg run
   on all three pins with the test's own name grepped out of its log so a skip cannot be green.
@@ -1246,8 +1274,12 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   `docker-compose.test.yml`, never from the leg), tees each run into
   `$LV_TEST_LOGS/<leg>[-<major>].log`, and after it greps `^test <t> ... ok$` per named test: a leg
   whose suite runs nothing is red, never empty-green (#285's shape), and a `SKIP` in a leg that
-  sets `PGSRC_SKIP_REFUSE` is red too. `PGSRC_CMD`'s literal prefix
-  `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ` is **pinned**: the runner executes that
+  sets `PGSRC_SKIP_REFUSE` is red too. That gate is the WHOLE line, so a test a leg names prints
+  nothing of its own: libtest splits the line as soon as the test writes, so a print lands between
+  the dots and the `ok` and a leg whose test passed reads as one that never ran. `pg::leg_ran` (the
+  `PG-LEG` line, `tests/common/pg.rs`) is for the legs gated by the run's count, never for a
+  name-gated one — `tests/pgsrc_resume.rs` says so at the places it does not call it. `PGSRC_CMD`'s
+  literal prefix `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ` is **pinned**: the runner executes that
   line and both readers of that convention parse that same line — `scripts/ci-cells.sh`'s
   `step_scripts()` feeds `invocations()` and `legs()` from it (the map rows: one per name in the
   `--exact` list with the leg's units, or the exact `PGSRC_LEGS` rows when the leg states them) and
