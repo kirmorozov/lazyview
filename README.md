@@ -188,9 +188,12 @@ MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is refused at s
 PostgreSQL as a *source* is in development
 ([issue #57](https://github.com/kirmorozov/lazyview/issues/57)): the catalog read, the
 failover-ready slots, the walsender transport (items and cursor) and the SQL of the first build
-have landed and are proven against live servers, but a pgoutput row's values are not decoded yet
-and the engine refuses every PostgreSQL change that would touch a view, so that startup refusal
-stands until #57 lands the rest. Details
+have landed and are proven against live servers, and a pgoutput tuple now decodes to the same
+pair of row images a binlog row event becomes: from the point where a relation's oid names a table
+the two families share one streaming machinery, so a PostgreSQL change feeds a view through the
+same code a MySQL change does. A `postgres://` source DSN is still refused at startup, so none of this runs
+for an operator yet — the stream, a view's first build over a PostgreSQL source, and a whole-view
+rebuild of one all stand behind that refusal, which lasts until #57 lands the rest. Details
 and dates: [Server setup](docs/server-setup.md#supported-servers); for
 a view whose tables live in PostgreSQL, the target's user and grants:
 [Server setup](docs/server-setup.md#postgresql-as-a-target).
