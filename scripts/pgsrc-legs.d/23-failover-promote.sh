@@ -7,7 +7,7 @@
 # physical standby, and the standby is then PROMOTED FOR REAL with `pg_promote`. What is asserted is
 # the gap: rows written on the primary and NEVER consumed there must still decode out of the resumed
 # slot on the NEW primary, at or past the position the old primary confirmed, with `wal_status` still
-# reservable — the silent-gap class the resume gates exist to catch, and the reason the primary keeps its
+# reservable — the silent-gap class this row exists to catch, and the reason the primary keeps its
 # own half of `synchronized_standby_slots` (it is what retains the WAL the standby's synchronized copy
 # still needs). Server identity is proven with it: the promoted node's timeline id grows by exactly
 # one and its `NNNNNNNN.history` file names the timeline it branched from and the switch-point LSN.
@@ -15,7 +15,7 @@
 # Three server behaviors this row exists to pin, each measured on the pair (see the compose file's
 # pg-ha block and tests/common/pg_ha.rs): the failover slot has to synchronize BEFORE catalog churn,
 # or the standby's sync worker refuses it forever; hand-off is gated on the STANDBY's own row because
-# the primary's `synced` renders false even beside a perfect copy (docs 17 §52.19); and a promoted
+# the primary's `synced` renders false even beside a perfect copy; and a promoted
 # node keeps naming the vanished standby in `synchronized_standby_slots`, so PG17 makes logical
 # decoding wait for a confirmation that can never arrive — the leg pins that wait (bounded by the
 # server's own `statement_timeout`, never left to hang) and then applies the operator's fix, which is

@@ -2,7 +2,7 @@
 # Bring ONE PostgreSQL HA pair up, down, or back to a clean start, and print the DSNs that address
 # its two sides. The pair is the `pg-ha` profile of docker-compose.test.yml: one primary + one
 # streaming physical standby per major (pg17 / pg18 / pg19), the servers the promotion legs of
-# tests/pgsrc_failover.rs drive (H3 / H5 of the pgsrc failover plan).
+# tests/pgsrc_failover.rs drive.
 #
 #   scripts/pg-ha-pair.sh up    <pg17|pg18|pg19>     start the trio and wait for it
 #   scripts/pg-ha-pair.sh down  <pg17|pg18|pg19>     remove the trio's containers (volumes kept)
@@ -150,8 +150,6 @@ dsns() {
 pair_up() { # the staged bring-up: each stage on its own condition, so a half-built pair names
             # the stage that is half. Ends by printing the two DSN assignments — the contract a
             # caller (the promotion leg, a developer) runs the test against.
-            # stage is half. Ends with the two DSN assignments on stdout — the contract callers run.
-    # Stage by stage, each on its own condition, so a half-built pair says which stage is half.
     compose up -d "$PRIMARY" >/dev/null
     wait_healthy "$PRIMARY"
     echo "[$major] $PRIMARY healthy"

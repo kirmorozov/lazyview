@@ -183,7 +183,6 @@ PGSRC_LEGS_PINNED=(
   truncation
 )
 
-
 die() { echo "::error::$*" >&2; exit 1; }
 
 leg_files() { # every leg file, in the order they run (a file in the directory IS a leg)

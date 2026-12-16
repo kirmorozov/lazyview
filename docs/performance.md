@@ -96,12 +96,26 @@ Reading it:
 One total decides every byte budget, resolved once at startup
 ([`src/mem.rs`](../src/mem.rs)): `LAZYVIEW_MEMORY_BUDGET_BYTES` when set, else the
 cgroup v2 limit (`memory.max`), else the v1 limit, else the historical fallback of
-**1152 MiB** (`FALLBACK_TOTAL_BYTES` in [`src/mem.rs`](../src/mem.rs)). From the total, a reserve
-`R = clamp(total / 8, 32 MiB, 128 MiB)` is kept for everything the budgets do not
-police (pools, in-flight rows, the stats task, allocator slack), and `U = total − R`
-is what the budgets are cut from. The startup log names the total, where it came
-from and the budgets it gave. The setting and its syntax:
+**1152 MiB** (`FALLBACK_TOTAL_BYTES` in [`src/mem.rs`](../src/mem.rs)) **capped by the
+memory the host actually has** — the lesser of that and `MemTotal` of `/proc/meminfo`
+times **3/8**, read once at startup: a `min`, never a raise, so every host of **3 GiB
+and above still gets the 1152 MiB whole** and one with less RAM gets the smaller share.
+From the total, a reserve `R = clamp(total / 8, 32 MiB, 128 MiB)` is kept for everything
+the budgets do not police (pools, in-flight rows, the stats task, allocator slack), and
+`U = total − R` is what the budgets are cut from. The startup log names the total, where
+it came from and the budgets it gave; below 3 GiB it says so
+(`from fallback capped by host memory (3/8 of MemTotal)`). The setting and its syntax:
 [`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes).
+
+The share is 3/8 because the only place it applies is a host with no container limit,
+where lazyview is a guest of the database whose binlog or WAL it reads and that database
+is what the machine was bought for: it keeps at least half the RAM, the kernel and the
+rest of the box an eighth, lazyview what is left. It takes that as a **ceiling, not a
+claim** — the holds are reached only under a backlog, and a process that is keeping up
+sits far under the total.
+
+On such a host a 1 GiB machine budgets a **384 MiB** total (queue 10 MiB, each hold
+84 MiB, 48 MiB kept outside them), not the 1152 MiB a 3 GiB host gets.
 
 Two facts of the rule matter when you size the total: every budget has a floor of **1 MiB**,
 so a limit too small for the split still starts — with buffers a fraction of what the rule

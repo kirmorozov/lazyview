@@ -752,6 +752,28 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   a WARN naming the view and the target, and `target_catchups` counts it once that build is
   swapped in ([metrics](#metrics)). After the mark nothing changes: the targets hold the same rows
   again and one of them answers for all.
+* A target that comes back after it fell behind is read as well, for a short time. While a target of
+  a view is behind, lazyview writes what it owes from a source read of its own — the read of the
+  retry that brings its kept keys back, or the streamed catch-up build that brings the target back —
+  and that read is later than the one the flush wrote the view's other targets from. A row that
+  entered the view before that read and left it after stands on this target alone: no other target
+  ever held it. The change that takes it out again names the row by a key of another table, and only
+  the view's own rows say which unit that row is, so until a flush has read the binlog past that read
+  a change looked up in the view's table is looked up on this target too, and not only on the first
+  target that answers: the targets that still hold the same rows answer for each other, this one
+  answers for itself. The window usually closes one or two flushes after `target caught up`. It costs
+  one more read of the view's table on that target per chunk of keys a lookup runs — never one per
+  binlog event — and `mv_queries` counts those reads with the rest ([metrics](#metrics)). A target
+  that does not answer such a read (unreachable, or past `LAZYVIEW_TARGET_TIMEOUT_MS`) does not hold
+  the others up: they go on with their own rows, it is written nothing by that flush, it is owed the
+  keys the flush looked up without it, and its own retry takes over exactly as it does after a lost
+  write. Only a view whose changes can be looked up in its own rows opens such a window — a join view
+  with hidden [lineage columns](views.md#the-materialized-table), a pinned cascade's hidden mark
+  columns, or a mapped cascade whose children are named by a read of the view's own table — and a
+  view whose targets all hold the same rows pays nothing for the rule. Nothing to configure, no new
+  metric, nothing for the operator to rebuild
+  ([`tests/supervisor.rs`](../tests/supervisor.rs): `sup_a_row_only_a_retry_saw_is_taken_back`,
+  `sup_a_row_only_a_build_saw_is_taken_back`).
 * While idle, the position is saved every `LAZYVIEW_POSITION_PERSIST_MS` (5 s). It also moves on
   while nothing is written: after a binlog rotation (`FLUSH BINARY LOGS`, a server restart) the
   saved and reported position follow the server into the new file at the next heartbeat

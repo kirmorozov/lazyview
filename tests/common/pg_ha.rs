@@ -1,5 +1,5 @@
-//! The PostgreSQL HA pair the promotion legs drive (the pg-ha plan's honest H3/H5 proof: a PG17+
-//! failover logical slot resumes across a REAL `pg_promote`, not a simulated one).
+//! The PostgreSQL HA pair the promotion legs drive (the honest proof: a PG17+ failover logical slot
+//! resumes across a REAL `pg_promote`, not a simulated one).
 //!
 //! `pg.rs` points at a single server from `LAZYVIEW_TEST_PG_DSNS`; this points at the two sides of
 //! one streaming primary/standby pair — the `pg<major>-ha` services of `docker-compose.test.yml`.
@@ -182,8 +182,7 @@ impl HaPair {
     /// The gate is the STANDBY's own row and it must exclude `temporary`: while the copy cannot build a
     /// consistent snapshot the worker keeps it as a temporary slot that reports `synced` and then drops
     /// it, so `synced` alone would pass on a copy that is about to vanish. (The primary's `synced` is
-    /// no gate either — docs 17 §52.19 and `tests/pgsrc_ha.rs`: it renders `false` even beside a perfect
-    /// copy.)
+    /// no gate either — see `tests/pgsrc_ha.rs`: it renders `false` even beside a perfect copy.)
     pub async fn advance_until_synchronized(
         &self,
         slot: &str,
@@ -326,8 +325,7 @@ impl HaPair {
 
     /// Promote the standby to primary (a real `pg_promote`, not a rewrite), then wait until it
     /// reports it is out of recovery. The old primary is left alive: a switchover is enough to prove
-    /// the slot resumes on the new primary, and the later hard-failover step is
-    /// [`stop_primary`](Self::stop_primary).
+    /// the slot resumes on the new primary.
     pub async fn promote(&self) -> Result<()> {
         let c = self.standby().await?;
         // Ask the server to promote and to wait for it; the verdict below comes from fresh sessions.
@@ -403,35 +401,5 @@ impl HaPair {
         )
         .await?;
         Ok(source)
-    }
-
-    /// Stop the (old) primary so a following promotion is a true FAILOVER and not a switchover. The
-    /// command comes from the harness runner (`LAZYVIEW_TEST_PG_HA_STOP_PRIMARY_CMD`), so this file
-    /// stays free of container-runtime specifics; unset means "stop is unavailable" and the caller
-    /// falls back to [`promote`](Self::promote). Not used by the first (switchover) test.
-    #[allow(dead_code)]
-    pub fn stop_primary(&self) -> Result<Option<String>> {
-        match std::env::var("LAZYVIEW_TEST_PG_HA_STOP_PRIMARY_CMD")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            Some(cmd) => {
-                let out = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&cmd)
-                    .output()
-                    .with_context(|| format!("run LAZYVIEW_TEST_PG_HA_STOP_PRIMARY_CMD ({cmd})"))?;
-                if !out.status.success() {
-                    bail!(
-                        "stopping the HA primary failed ({}): {}",
-                        out.status,
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                }
-                Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
-            }
-            None => Ok(None),
-        }
     }
 }

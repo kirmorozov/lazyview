@@ -27,7 +27,7 @@
 //! [`crate::source::postgres::cursor`]): `system_identifier:database:timeline=<N>`. A stream writes
 //! all three: [`crate::pgsrc::stream::PgReader::connect`] reads them once per stream start on the
 //! session that will stream ([`facts_of`], so one `IDENTIFY_SYSTEM` round trip and no more), and
-//! [`ServerFacts::cursor_text`] renders every position that stream confirms into the text the meta
+//! [`ClusterIdentity::cursor_text`] renders every position that stream confirms into the text the meta
 //! store holds (`_lazyview_status.binlog_cursor`, the `TEXT` column
 //! [`crate::meta::postgres::save_position_sql`] writes). The first build's cursor is spelled the
 //! same way, from the facts of the session that exported its snapshot
@@ -1024,7 +1024,7 @@ mod tests {
     /// the identity check has been made, and the branch rule has no timeline to judge, so there is
     /// nothing left to compare and a restart of a promoted server must not stop for the absence of
     /// a fact the guard never needed. Streams write the timeline today
-    /// ([`ServerFacts::cursor_text`]); what this pins is the arm for a cursor written before any
+    /// ([`ClusterIdentity::cursor_text`]); what this pins is the arm for a cursor written before any
     /// did, or edited by hand.
     #[test]
     fn no_saved_timeline_goes_on_because_the_identity_was_checked() {
@@ -1035,7 +1035,7 @@ mod tests {
 
     /// The save side and the check side are the one text: the cursor a stream of the recorded
     /// server saves for a position is the cursor `saved` reads back as exactly the claim
-    /// [`ServerFacts::saved_at`] builds, and the verdict on it is `GoOn` on that same server. If
+    /// [`ClusterIdentity::saved_at`] builds, and the verdict on it is `GoOn` on that same server. If
     /// this ever breaks, a stream stops on its OWN last saved cursor at the next restart — the
     /// reason the render goes through [`Cursor`]'s `Display` and not through a format string here.
     #[test]

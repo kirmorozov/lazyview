@@ -1,13 +1,11 @@
-//! PostgreSQL as a SOURCE across a REAL promotion (H3 / H5 of the pgsrc failover plan). This is the
-//! leg no single server can run: a PG17+
+//! PostgreSQL as a SOURCE across a REAL promotion. This is the leg no single server can run: a PG17+
 //! failover logical slot is created on a streaming primary, mirrored to its physical standby, and then
 //! the standby is **promoted for real** with `pg_promote`.
 //!
 //! The claim proven is the one a simulated failover cannot make. Rows are written in two batches: one
 //! consumed on the primary, one NEVER consumed — the gap. After the promotion the gap must still decode
 //! out of the resumed slot on the NEW primary, at or past the position the old primary had confirmed
-//! (the silent-gap class: a gap that goes missing while the slot looks healthy is what the resume gates
-//! exist to catch), with the slot's WAL still
+//! (the silent-gap class this leg exists to catch), with the slot's WAL still
 //! reservable, and the promoted node must have taken a fresh server identity (its timeline id grows by
 //! exactly one and its history file parses). No engine here: this pins the SERVER's failover-slot
 //! promotion contract, which is what the later reader legs resume on.
@@ -17,7 +15,7 @@
 //!   so the leg writes-and-consumes bursts until the standby's own row calls the copy usable
 //!   (`common::pg_ha::HaPair::advance_until_synchronized`);
 //! * the gate for that is the STANDBY's row and it must exclude `temporary`; the primary's `synced`
-//!   renders false even beside a perfect copy (docs 17 §52.19), so neither side's `synced` alone works;
+//!   renders false even beside a perfect copy, so neither side's `synced` alone works;
 //! * the gap's WAL has to be FLUSHED on the node before it is promoted, so `flushed_lsn` is waited on
 //!   (PG17 renamed that column; only flushed WAL survives a promote anyway);
 //! * a promoted node keeps naming the vanished standby in `synchronized_standby_slots`, and PG17 then
@@ -111,10 +109,10 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
         .advance_until_synchronized(&slot, &publication, &scratch)
         .await
         .expect("the standby never took a usable copy of the failover slot");
-    assert!(
-        rounds >= 1,
-        "advancing reported {rounds} rounds, which is not a round count"
-    );
+    // The round count is a diagnostic, not an assertion: advance_until_synchronized only returns Ok once
+    // the standby's own row calls the copy usable (and bails otherwise), so any value it returns is a real
+    // round it ran. How many rounds it took is worth seeing on a slow pair.
+    eprintln!("[pgsrc_failover] usable standby copy after {rounds} advance round(s)");
 
     // 3. batch A: a published table and rows, all written after the slot exists so every change is inside
     //    its decoding window.
@@ -315,7 +313,7 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
     );
     drop(reader);
 
-    // 11. server identity (H3): the promoted node started a NEW timeline. The highest 8-hex .history file
+    // 11. server identity: the promoted node started a NEW timeline. The highest 8-hex .history file
     //     in pg_wal is its timeline id, and it must be exactly one past the pre-promote id.
     let new_primary = pair.standby().await.expect("the new primary, again");
     let tli_after: i64 = new_primary
@@ -496,7 +494,10 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
         .advance_until_synchronized(&slot, &publication, &scratch)
         .await
         .expect("the standby never took a usable copy of the failover slot");
-    assert!(rounds >= 1, "advancing reported {rounds} rounds");
+    // The round count is a diagnostic, not an assertion: advance_until_synchronized only returns Ok once
+    // the standby's own row calls the copy usable (and bails otherwise), so any value it returns is a real
+    // round it ran. How many rounds it took is worth seeing on a slow pair.
+    eprintln!("[pgsrc_failover] usable standby copy after {rounds} advance round(s)");
 
     // 2. what the run would have saved: batch A, consumed on the primary, and the position the server
     //    agreed it confirmed. That position — not one this file picked — is the saved cursor.

@@ -19,9 +19,6 @@ pub mod endpoint;
 pub mod engineproc;
 pub mod oracle;
 pub mod pg;
-// The PG17+ HA pair of the compose `pg-ha` profile, brought up by scripts/pg-ha-pair.sh: the two
-// DSNs, the replication and failover-slot waits, and the real `pg_promote` the promotion legs run
-// (tests/pgsrc_failover.rs).
 pub mod pg_ha;
 // PostgreSQL as a SOURCE (issue #57, PR S5a): the endpoint list (`LAZYVIEW_TEST_SOURCE_PG_DSNS`
 // first, then the name main publishes), the per-server capability descriptor read from pg_catalog,
