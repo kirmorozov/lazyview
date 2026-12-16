@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use common::pg;
 use lazyview::meta::postgres;
-use lazyview::meta::{self, MetaConn, StateUpdate, STATE, STATUS};
+use lazyview::meta::{self, MetaConn, StateRow, StateUpdate, STATE, STATUS};
 use lazyview::stats::{BuiltIndex, CarryIndex, FailedIndex, PendingIndex};
 use mysql_async::prelude::Queryable;
 use tokio_postgres::Client;
@@ -90,7 +90,7 @@ impl Fam<'_> {
             // The definitions and the control tables all live in this one fresh database; on a
             // single-schema install that is exactly how they are laid out.
             Fam::Mysql { conn, db } => {
-                meta::ensure(MetaConn::Mysql(&mut **conn), db, db)
+                meta::ensure(MetaConn::Mysql(conn), db, db)
                     .await
                     .context("ensuring the MySQL meta schema")?;
             }
@@ -144,7 +144,7 @@ impl Fam<'_> {
     async fn set_state(&mut self, u: StateUpdate<'_>) -> Result<()> {
         let label = u.name.to_string();
         match self {
-            Fam::Mysql { conn, .. } => meta::set_state(&mut **conn, u)
+            Fam::Mysql { conn, .. } => meta::set_state(conn, u)
                 .await
                 .with_context(|| format!("set_state {label}"))?,
             Fam::Pg { client, schema } => postgres::set_state(client, schema, u)
@@ -163,7 +163,7 @@ impl Fam<'_> {
     ) -> Result<()> {
         match self {
             Fam::Mysql { conn, .. } => {
-                meta::serve_rebuild(&mut **conn, definition_id, name, targets, served).await?
+                meta::serve_rebuild(conn, definition_id, name, targets, served).await?
             }
             Fam::Pg { client, schema } => {
                 postgres::serve_rebuild(client, schema, definition_id, name, targets, served)
@@ -175,7 +175,7 @@ impl Fam<'_> {
 
     async fn mark_all_error(&mut self, reason: &str) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::mark_all_error(&mut **conn, reason).await?,
+            Fam::Mysql { conn, .. } => meta::mark_all_error(conn, reason).await?,
             Fam::Pg { client, schema } => postgres::mark_all_error(client, schema, reason).await?,
         }
         Ok(())
@@ -188,9 +188,7 @@ impl Fam<'_> {
         error: Option<&str>,
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => {
-                meta::set_last_error(&mut **conn, name, target, error).await?
-            }
+            Fam::Mysql { conn, .. } => meta::set_last_error(conn, name, target, error).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_last_error(client, schema, name, target, error).await?
             }
@@ -205,9 +203,7 @@ impl Fam<'_> {
         list: &[PendingIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => {
-                meta::set_pending_indexes(&mut **conn, name, target, list).await?
-            }
+            Fam::Mysql { conn, .. } => meta::set_pending_indexes(conn, name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_pending_indexes(client, schema, name, target, list).await?
             }
@@ -222,9 +218,7 @@ impl Fam<'_> {
         list: &[BuiltIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => {
-                meta::set_built_indexes(&mut **conn, name, target, list).await?
-            }
+            Fam::Mysql { conn, .. } => meta::set_built_indexes(conn, name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_built_indexes(client, schema, name, target, list).await?
             }
@@ -239,9 +233,7 @@ impl Fam<'_> {
         list: &[CarryIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => {
-                meta::set_carry_indexes(&mut **conn, name, target, list).await?
-            }
+            Fam::Mysql { conn, .. } => meta::set_carry_indexes(conn, name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_carry_indexes(client, schema, name, target, list).await?
             }
@@ -256,9 +248,7 @@ impl Fam<'_> {
         list: &[FailedIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => {
-                meta::set_failed_indexes(&mut **conn, name, target, list).await?
-            }
+            Fam::Mysql { conn, .. } => meta::set_failed_indexes(conn, name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_failed_indexes(client, schema, name, target, list).await?
             }
@@ -268,9 +258,7 @@ impl Fam<'_> {
 
     async fn delete_stale_state(&mut self, definition_id: u64, keep: &str) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => {
-                meta::delete_stale_state(&mut **conn, definition_id, keep).await?
-            }
+            Fam::Mysql { conn, .. } => meta::delete_stale_state(conn, definition_id, keep).await?,
             Fam::Pg { client, schema } => {
                 postgres::delete_stale_state(client, schema, definition_id, keep).await?
             }
@@ -280,7 +268,7 @@ impl Fam<'_> {
 
     async fn touch_refreshed(&mut self, names: &[String]) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::touch_refreshed(&mut **conn, names).await?,
+            Fam::Mysql { conn, .. } => meta::touch_refreshed(conn, names).await?,
             Fam::Pg { client, schema } => postgres::touch_refreshed(client, schema, names).await?,
         }
         Ok(())
@@ -326,28 +314,34 @@ impl Fam<'_> {
 }
 
 /// A row of the snapshot: every field the twins agree on, rendered deterministically. The two
-/// families are compared by these strings being equal.
+/// families are compared by these strings being equal. `r` is the row the shared `load_state`
+/// mapper produced (identical code on both sides); the three probe booleans/text carry the columns
+/// `StateRow` does not hold (`refreshed_at`/`updated_at` set-ness and `last_error`).
 fn line(
     name: &str,
     target: &str,
-    state: &str,
-    managed: bool,
-    served: u64,
-    hash: &str,
-    definition_id: u64,
-    access: &Option<String>,
-    pending: &[PendingIndex],
-    built: &[BuiltIndex],
-    carry: &[CarryIndex],
-    failed: &[FailedIndex],
+    r: &StateRow,
     refreshed_set: bool,
     updated_set: bool,
     last_error: &Option<String>,
 ) -> String {
+    let StateRow {
+        definition_id,
+        hash,
+        state,
+        managed,
+        access,
+        rebuild_served,
+        failed_indexes,
+        pending_indexes,
+        built_indexes,
+        carry_indexes,
+    } = r;
     format!(
-        "{name}|{target}|state={state}|managed={managed}|served={served}|hash={hash}|def={definition_id}\
-         |access={access:?}|pending={pending:?}|built={built:?}|carry={carry:?}|failed={failed:?}\
-         |refreshed_set={refreshed_set}|updated_set={updated_set}|last_error={last_error:?}"
+        "{name}|{target}|state={state}|managed={managed}|served={rebuild_served}|hash={hash}\
+         |def={definition_id}|access={access:?}|pending={pending_indexes:?}|built={built_indexes:?}\
+         |carry={carry_indexes:?}|failed={failed_indexes:?}|refreshed_set={refreshed_set}\
+         |updated_set={updated_set}|last_error={last_error:?}"
     )
 }
 
@@ -444,7 +438,7 @@ async fn run_sequence(fam: &mut Fam<'_>) -> Result<String> {
 /// snapshot lines, so two families that did the same thing produce the same string.
 async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
     let rows = match fam {
-        Fam::Mysql { conn, .. } => meta::load_state(MetaConn::Mysql(&mut **conn)).await?,
+        Fam::Mysql { conn, .. } => meta::load_state(MetaConn::Mysql(conn)).await?,
         Fam::Pg { client, schema } => {
             meta::load_state(MetaConn::Postgres {
                 client,
@@ -458,23 +452,7 @@ async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
         let (refreshed_set, updated_set, last_error) = fam.probe(&name, &target).await?;
         lines.insert(
             format!("{name}\u{1}{target}"),
-            line(
-                &name,
-                &target,
-                &r.state,
-                r.managed,
-                r.rebuild_served,
-                &r.hash,
-                r.definition_id,
-                &r.access,
-                &r.pending_indexes,
-                &r.built_indexes,
-                &r.carry_indexes,
-                &r.failed_indexes,
-                refreshed_set,
-                updated_set,
-                &last_error,
-            ),
+            line(&name, &target, &r, refreshed_set, updated_set, &last_error),
         );
     }
     Ok(lines.into_values().collect::<Vec<_>>().join("\n"))
