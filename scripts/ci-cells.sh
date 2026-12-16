@@ -754,7 +754,8 @@ src/lib.rs                               base lts
 # PostgreSQL target, because nothing in tests/supervisor.rs named one. Two cases now run one shared
 # case body over BOTH families (the case_both / with_pg shape of tests/indexes.rs, its
 # pg_target_or_note included): the hot-unit convergence case the row names and the zombie-fence case.
-# The two dead-target cases of #789 joined them the same way.
+# The two dead-target cases of #789 and the row only a target's own retry saw (#811) joined them the
+# same way.
 # The ci.yml step "supervisor (postgres target)" of integration-pg runs them -- mysql84 next to pg17
 # on the full tier and pg19 on the fast one, the pair the throughput leg above uses -- with
 # LAZYVIEW_TEST_STRICT=sup_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is a FAILED test, the
