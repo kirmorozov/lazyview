@@ -13,7 +13,18 @@
 //! 2. else the cgroup v2 limit (`/sys/fs/cgroup/memory.max`, `max` = no limit),
 //!    else the cgroup v1 limit (`/sys/fs/cgroup/memory/memory.limit_in_bytes`,
 //!    the ~2^63 sentinel = no limit);
-//! 3. else [`FALLBACK_TOTAL_BYTES`], the total that reproduces the constants above exactly.
+//! 3. else [`FALLBACK_TOTAL_BYTES`], the total that reproduces the constants above exactly,
+//!    **capped at the memory the host has**: `min(FALLBACK_TOTAL_BYTES, MemTotal × 3/8)`, with
+//!    `MemTotal` read once from `/proc/meminfo`. A host with no container limit and less RAM than
+//!    the fallback — a 1 GB VM, a small VPS, a Raspberry Pi — is a correct, healthy configuration,
+//!    and cutting budgets out of 1152 MiB the machine does not have is how an ordinary backlog ends
+//!    in swap or in the OOM killer (the owner's rule: lazyview never gets the host killed). The cap
+//!    is a `min`, never a raise, so a host of 3 GiB and above is untouched by it. The share is the
+//!    policy and is argued at [`PHYS_MEM_SHARE_NUM`]; `MemAvailable` is never read, because a
+//!    budget that moved with it would make every start a different process.
+//!
+//! An explicit setting the host cannot hold is the operator's number: kept as set, and the host's
+//! one objection is said once at startup in a WARN naming both figures.
 //!
 //! The sizing rule (review item 19): keep `R = clamp(total / 8, 32 MiB, 128 MiB)` for everything
 //! outside the budgets (connection pools, the rows of refreshes in flight, the stats task,
@@ -75,8 +86,10 @@
 //! the pot sits at `U / 8` plus one entry's overshoot and never above it ([`crate::accumulate`]), and
 //! `lazyview_bytes_held{kind="cascade"}` is that one figure rather than a sum that outran the budget.
 //!
-//! All of this runs once, in `Config::from_lookup` at startup. The hot path only reads the
-//! numbers `Config` carries; nothing here is called per binlog event.
+//! All of this runs once, in `Config::from_lookup` at startup: at most the two cgroup files and
+//! the host's meminfo are opened, one read each, in the order above (a cgroup limit that answers
+//! means the host is never asked). The hot path only reads the numbers `Config` carries; nothing
+//! here is called per binlog event.
 
 use std::path::{Path, PathBuf};
 
@@ -98,8 +111,26 @@ const LAG_TARGET_SHARE: u64 = 4;
 /// The total that reproduces the constants the engine carried before this module existed:
 /// 32 MiB of queue plus 4 × 256 MiB of holds needs `U = 1 GiB`, plus the 128 MiB the rule keeps
 /// outside the budgets. Where there is no container limit (a host process, a systemd unit) the
-/// budgets are these.
+/// budgets are these — capped at the host's own memory, which is [`MemoryBudget::fallback_capped`].
 pub const FALLBACK_TOTAL_BYTES: u64 = 1152 * MIB;
+
+/// Where the host's physical memory is read from, once at startup, to cap the fallback total:
+/// [`read_memtotal`] is the only reader, and no such file means no cap — never a failed start.
+const MEMINFO_PATH: &str = "/proc/meminfo";
+
+/// The share of the host's physical memory the fallback total may claim when the machine has less
+/// RAM than [`FALLBACK_TOTAL_BYTES`] ([`PHYS_MEM_SHARE_DEN`] is the denominator) — the POLICY.
+///
+/// The cap is reached only where nothing else spoke: no setting, no cgroup limit. That is the
+/// deployment where lazyview shares the box with the database whose log it reads, and that database
+/// is what the machine was bought for: it keeps at least half, the kernel and the rest an eighth,
+/// lazyview the remaining 3/8 — a ceiling, not a claim (`R` is kept outside the holds, and a process
+/// that keeps up sits far below the total). The share is pinned by the constant it caps:
+/// `FALLBACK_TOTAL_BYTES ÷ (3/8)` is exactly 3 GiB, so the cap is invisible at or above 3 GiB and
+/// bites only where 1152 MiB could not have fitted anyway.
+pub const PHYS_MEM_SHARE_NUM: u64 = 3;
+/// The denominator of [`PHYS_MEM_SHARE_NUM`].
+pub const PHYS_MEM_SHARE_DEN: u64 = 8;
 
 /// cgroup v2 limit of the process's own cgroup (`max` when it has none).
 pub const CGROUP_V2_LIMIT: &str = "/sys/fs/cgroup/memory.max";
@@ -118,8 +149,13 @@ pub enum BudgetSource {
     CgroupV2,
     /// The cgroup v1 limit of the memory controller.
     CgroupV1,
-    /// No limit anywhere: [`FALLBACK_TOTAL_BYTES`], the historical constants.
+    /// No limit anywhere, and the host has at least [`FALLBACK_TOTAL_BYTES`] to give: the
+    /// historical constants unchanged. Also the answer when the host cannot say what it has.
     Fallback,
+    /// No setting and no limit, and the host has less memory than the historical constants: the
+    /// fallback capped at the host's share of its RAM ([`PHYS_MEM_SHARE_NUM`]), so an overflow
+    /// costs the engine a backpressure pause rather than the host a trip to the OOM killer.
+    HostCap,
 }
 
 impl BudgetSource {
@@ -130,6 +166,7 @@ impl BudgetSource {
             BudgetSource::CgroupV2 => "cgroup v2 memory.max",
             BudgetSource::CgroupV1 => "cgroup v1 memory.limit_in_bytes",
             BudgetSource::Fallback => "fallback (no limit)",
+            BudgetSource::HostCap => "fallback capped by host memory (3/8 of MemTotal)",
         }
     }
 }
@@ -278,27 +315,68 @@ impl MemoryBudget {
         }
     }
 
-    /// The budgets of a process that was given no limit: the constants the engine carried before
-    /// (32 / 256 / 256 / 256 / 256 MiB).
+    /// The budgets of a process that was given no limit and whose host cannot say what it has: the
+    /// constants the engine carried before (32 / 256 / 256 / 256 / 256 MiB).
     pub fn fallback() -> Self {
-        Self::from_total(FALLBACK_TOTAL_BYTES, BudgetSource::Fallback)
+        Self::fallback_capped(None)
+    }
+
+    /// The `min` of the whole module, in one place: the historical constants, or the share of a
+    /// smaller host that [`PHYS_MEM_SHARE_NUM`] allows — never a raise, so a host of 3 GiB and above
+    /// gets the historical total under [`BudgetSource::Fallback`]. `None` (no `/proc/meminfo`, an
+    /// unparsable one) is the uncapped fallback too: no cap, and never a failed start.
+    pub fn fallback_capped(mem_total_bytes: Option<u64>) -> Self {
+        let share = mem_total_bytes
+            .and_then(|m| m.checked_mul(PHYS_MEM_SHARE_NUM))
+            .map(|n| n / PHYS_MEM_SHARE_DEN);
+        match share.filter(|s| *s < FALLBACK_TOTAL_BYTES) {
+            Some(total) => Self::from_total(total, BudgetSource::HostCap),
+            None => Self::from_total(FALLBACK_TOTAL_BYTES, BudgetSource::Fallback),
+        }
     }
 
     /// Resolves the total on this machine: the explicit value, else the cgroup limit, else the
-    /// fallback (the order in the module docs). Reads the two cgroup files at most once each.
+    /// fallback capped at the host's memory (the order in the module docs). Opens each of the three
+    /// files at most once, and asks the host only when nothing before it answered.
     pub fn resolve(explicit: Option<u64>) -> Self {
-        Self::resolve_with(explicit, &CgroupPaths::default(), &mut read_limit)
+        Self::resolve_from(
+            explicit,
+            &CgroupPaths::default(),
+            &mut read_limit,
+            &mut read_memtotal,
+        )
     }
 
-    /// `resolve` with the cgroup files injected: `read` answers the limit of a path (`None` for
-    /// no file, `max`, the v1 sentinel or anything unparsable). The seam the unit tests and
-    /// `Config::from_lookup_with_mem_read` use, so no test needs a cgroup of its own.
+    /// `resolve` with the cgroup files injected: `read` answers the limit of a path (`None` for no
+    /// file, `max`, the v1 sentinel or anything unparsable). The host is NOT asked, so the total
+    /// does not follow the machine a test runs on; [`Self::resolve_from`] injects that answer too.
     pub fn resolve_with(
         explicit: Option<u64>,
         paths: &CgroupPaths,
         read: &mut dyn FnMut(&Path) -> Option<u64>,
     ) -> Self {
+        Self::resolve_from(explicit, paths, read, &mut || None)
+    }
+
+    /// `resolve` with every answer of the machine injected: `read` the limit of a cgroup path,
+    /// `read_memtotal` the host's `MemTotal` in bytes (asked at most once, and only when nothing
+    /// before it answered). The seam the unit tests and `Config::from_lookup_with_host_read` use,
+    /// so the cap, its source and its WARN are proven against a text, not against the runner.
+    pub fn resolve_from(
+        explicit: Option<u64>,
+        paths: &CgroupPaths,
+        read: &mut dyn FnMut(&Path) -> Option<u64>,
+        read_memtotal: &mut dyn FnMut() -> Option<u64>,
+    ) -> Self {
         if let Some(total) = explicit {
+            // The operator's number is the operator's: kept whole, never capped. The host is asked
+            // for one thing only — its objection, said once (owner rule: a deviation is
+            // documentation plus one log line, and lazyview carries on).
+            if let Some(mem_total) = read_memtotal() {
+                if total > mem_total {
+                    tracing::warn!("{}", explicit_over_host_warning(total, mem_total));
+                }
+            }
             return Self::from_total(total, BudgetSource::Env);
         }
         if let Some(total) = read(&paths.v2) {
@@ -307,7 +385,9 @@ impl MemoryBudget {
         if let Some(total) = read(&paths.v1) {
             return Self::from_total(total, BudgetSource::CgroupV1);
         }
-        Self::fallback()
+        // No setting and no limit (`max` and the v1 sentinel are `read`'s "no answer"). The host is
+        // the only authority left, and it decides whether the historical constants were affordable.
+        Self::fallback_capped(read_memtotal())
     }
 
     /// The startup log line: the total, where it came from, and the budgets it gave (MiB).
@@ -341,6 +421,41 @@ pub fn parse_limit(text: &str) -> Option<u64> {
     (bytes != 0 && bytes < NO_LIMIT).then_some(bytes)
 }
 
+/// Reads the host's physical memory: the `MemTotal` of `/proc/meminfo`, in bytes. Like
+/// [`read_limit`], no answer is never a failed start: it means only there is nothing to cap by.
+pub fn read_memtotal() -> Option<u64> {
+    parse_memtotal(&std::fs::read_to_string(MEMINFO_PATH).ok()?)
+}
+
+/// The `MemTotal` of a `/proc/meminfo` text, in bytes. Pure, so a test hands it the file's text the
+/// way `parse_vm_rss` of `tests/common/soakcheck.rs` is handed a `/proc/<pid>/status` text. The
+/// kernel writes every field as `Name: <value> kB`, so the unit is read rather than assumed, and a
+/// `MemTotal` of 0 says as little as a limit of 0 does ([`parse_limit`]): no answer, no cap.
+fn parse_memtotal(text: &str) -> Option<u64> {
+    let rest = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let mut fields = rest.split_whitespace();
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    // `checked_mul`: a MemTotal whose share would overflow is one far past the fallback, and `None`
+    // here means "do not cap" — the same answer by another road.
+    (kib != 0 && fields.next() == Some("kB")).then_some(kib.checked_mul(1024))?
+}
+
+/// The one WARN line for an explicit `LAZYVIEW_MEMORY_BUDGET_BYTES` the host cannot hold: both
+/// figures in bytes and in MiB, what lazyview does about it (nothing — the value stands) and what
+/// that costs. [`MemoryBudget::resolve_from`] says it once, at startup.
+fn explicit_over_host_warning(total: u64, mem_total: u64) -> String {
+    format!(
+        "LAZYVIEW_MEMORY_BUDGET_BYTES is {total} bytes ({} MiB) but this host's MemTotal is \
+         {mem_total} bytes ({} MiB): the setting is kept as the operator set it, and under a \
+         backlog the process may reach past the end of RAM (swap, or the OOM killer). Lower the \
+         setting, or give the host more memory.",
+        total >> 20,
+        mem_total >> 20,
+    )
+}
+
 /// Parses `LAZYVIEW_MEMORY_BUDGET_BYTES`: a byte count, optionally with a `k`/`m`/`g` (or `ki`/
 /// `mi`/`gi`, or `kb`/`mb`/`gb`) suffix, case-insensitive; `96Mi` = 100 663 296. `None` for
 /// anything else, so `Config` can report the setting the way it reports the others.
@@ -371,6 +486,7 @@ pub fn parse_total(text: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     /// The cgroup files of one scenario, keyed by path (a missing key is a missing file).
     fn reader(files: &[(&str, &str)]) -> impl FnMut(&Path) -> Option<u64> {
@@ -756,5 +872,312 @@ mod tests {
             line.contains("queue 28 MiB") && line.contains("224 MiB each"),
             "{line}"
         );
+    }
+
+    // ---- the host's physical memory: the cap, the source it names, its one WARN ----------------
+
+    /// A `/proc/meminfo` of a host with `kib` KiB of RAM, in the file's real shape. A TEXT, the way
+    /// `parse_vm_rss` of `tests/common/soakcheck.rs` is tested: no `/proc` to mount, and no test
+    /// depends on the memory of the machine running it.
+    fn meminfo(kib: u64) -> String {
+        format!(
+            "MemTotal:       {kib:>12} kB\n\
+             MemFree:           2823928 kB\n\
+             MemAvailable:     19020996 kB\n\
+             Cached:           13459768 kB\n"
+        )
+    }
+
+    /// The host side of a resolve: a meminfo text (`None` = no `/proc`), answering through
+    /// [`parse_memtotal`] and counting the reads, since "asked once per start" is a claim.
+    struct Host {
+        text: Option<String>,
+        asked: usize,
+    }
+
+    impl Host {
+        fn with(text: Option<&str>) -> Self {
+            Self {
+                text: text.map(str::to_string),
+                asked: 0,
+            }
+        }
+
+        fn reader(&mut self) -> impl FnMut() -> Option<u64> + '_ {
+            move || {
+                self.asked += 1;
+                self.text.as_deref().and_then(parse_memtotal)
+            }
+        }
+    }
+
+    /// A resolve with nothing injected but the host's text: no setting, no cgroup file anywhere.
+    fn resolve_on_a_host(host: &mut Host) -> MemoryBudget {
+        MemoryBudget::resolve_from(
+            None,
+            &CgroupPaths::default(),
+            &mut reader(&[]),
+            &mut host.reader(),
+        )
+    }
+
+    /// The `MemTotal` line and nothing else: the parser's rules, including every way of NOT saying
+    /// the size of the machine (which is never a cap, and never a failed start).
+    #[test]
+    fn parses_memtotal() {
+        assert_eq!(parse_memtotal(&meminfo(1024 * 1024)), Some(1024 * MIB));
+        // A real host's first two lines, verbatim (a 62 GiB box).
+        assert_eq!(
+            parse_memtotal("MemTotal:       65256788 kB\nMemFree:         2823928 kB\n"),
+            Some(65256788 * 1024),
+        );
+        // The field is found wherever it sits (1 048 576 kB is 1 GiB).
+        assert_eq!(
+            parse_memtotal("MemFree: 1024 kB\nBuffers: 0 kB\nMemTotal: 1048576 kB\n"),
+            Some(1024 * MIB),
+        );
+        for says_nothing in [
+            "",
+            "MemFree: 1048576 kB\n",
+            "MemTotal: 1048576\n",
+            "MemTotal: 1048576 MB\n",
+            "MemTotal:  lots kB\n",
+            "MemTotal: 0 kB\n",
+            "TotalMem: 1048576 kB\n",
+        ] {
+            assert_eq!(parse_memtotal(says_nothing), None, "{says_nothing:?}");
+        }
+        // A MemTotal so large that its share would overflow is no answer either.
+        assert_eq!(
+            parse_memtotal(&format!("MemTotal: {} kB\n", u64::MAX / 2)),
+            None
+        );
+    }
+
+    /// The case that found this bug: 1 GiB of RAM, no container limit, no setting — the budgets
+    /// used to be cut from 1152 MiB the machine did not have.
+    #[test]
+    fn a_small_host_caps_the_fallback_to_its_share() {
+        let mut host = Host::with(Some(&meminfo(1024 * 1024))); // MemTotal: 1 GiB
+        let m = resolve_on_a_host(&mut host);
+        assert_eq!(
+            m.source,
+            BudgetSource::HostCap,
+            "the startup line has to say the host capped the total"
+        );
+        assert_eq!(
+            m.total,
+            (1024 * MIB) * PHYS_MEM_SHARE_NUM / PHYS_MEM_SHARE_DEN,
+            "the share of the machine, not the historical constant"
+        );
+        assert_eq!(m.total, 384 * MIB, "a 1 GiB host gets 384 MiB");
+        let committed = m.drain_max_bytes
+            + m.build_hold_bytes
+            + m.xa_hold_bytes
+            + m.lag_hold_bytes
+            + m.dedup_max_bytes;
+        assert!(
+            committed <= m.total as usize,
+            "the queue and the holds commit {} MiB of the {} MiB the total is",
+            committed >> 20,
+            m.total >> 20,
+        );
+        let line = m.summary();
+        assert!(
+            line.contains("384 MiB") && line.contains("MemTotal"),
+            "what the operator reads at startup: {line}"
+        );
+        assert_eq!(host.asked, 1, "the host's file is opened once per start");
+    }
+
+    /// The cap is a `min`: every host of 3 GiB and above keeps the historical total and its source;
+    /// one MiB under the boundary it is already capped, floored toward less memory.
+    #[test]
+    fn a_big_host_keeps_the_historical_fallback() {
+        for mib in [3072u64, 4096, 8192, 65536] {
+            let mut host = Host::with(Some(&meminfo(mib * 1024)));
+            let m = resolve_on_a_host(&mut host);
+            assert_eq!(
+                (m.source, m.total),
+                (BudgetSource::Fallback, FALLBACK_TOTAL_BYTES),
+                "MemTotal {mib} MiB: nothing was capped"
+            );
+            assert_eq!(m, MemoryBudget::fallback());
+        }
+        let mut host = Host::with(Some(&meminfo(3071 * 1024)));
+        let m = resolve_on_a_host(&mut host);
+        assert_eq!(m.source, BudgetSource::HostCap);
+        assert_eq!(
+            m.total,
+            (3071 * MIB) * PHYS_MEM_SHARE_NUM / PHYS_MEM_SHARE_DEN,
+            "1151.625 MiB of a 3071 MiB host, floored and never rounded up"
+        );
+        assert_eq!(m.total, 1207566336);
+    }
+
+    /// A host that cannot say what it has gets what it got before the cap existed, as [`read_limit`]
+    /// decides for an unreadable cgroup file.
+    #[test]
+    fn a_host_that_cannot_answer_is_not_capped() {
+        let mut host = Host::with(None);
+        let m = resolve_on_a_host(&mut host);
+        assert_eq!(
+            (m.source, m.total),
+            (BudgetSource::Fallback, FALLBACK_TOTAL_BYTES),
+            "no answer is no cap"
+        );
+        assert_eq!(host.asked, 1, "asked once, and it said nothing");
+    }
+
+    /// A cgroup limit is the container's own word and it WINS, as before the cap — even one bigger
+    /// than the host's share, and then the host is not even asked.
+    #[test]
+    fn a_cgroup_limit_wins_and_the_host_is_not_asked() {
+        let on_a_1gib_host = |files: &[(&str, &str)]| {
+            let mut host = Host::with(Some(&meminfo(1024 * 1024)));
+            let m = MemoryBudget::resolve_from(
+                None,
+                &CgroupPaths::default(),
+                &mut reader(files),
+                &mut host.reader(),
+            );
+            (m.source, m.total, host.asked)
+        };
+        assert_eq!(
+            on_a_1gib_host(&[(CGROUP_V2_LIMIT, "536870912")]),
+            (BudgetSource::CgroupV2, 512 * MIB, 0),
+            "a 512 MiB container on a 1 GiB host: the limit is the total"
+        );
+        assert_eq!(
+            on_a_1gib_host(&[(CGROUP_V1_LIMIT, "268435456")]),
+            (BudgetSource::CgroupV1, 256 * MIB, 0),
+        );
+        assert_eq!(
+            on_a_1gib_host(&[
+                (CGROUP_V2_LIMIT, "max"),
+                (CGROUP_V1_LIMIT, "9223372036854771712"),
+            ]),
+            (BudgetSource::HostCap, 384 * MIB, 1),
+            "no limit after all, so the host decides",
+        );
+    }
+
+    /// An explicit total the host cannot hold is KEPT (the operator's number is the operator's) and
+    /// said ONCE, naming both figures; a value the host fits, or a silent host, says nothing.
+    #[test]
+    fn an_explicit_total_above_the_host_is_kept_and_said_once() {
+        let over = 4096 * MIB; // 4 GiB on a 1 GiB host
+        let host_text = meminfo(1024 * 1024);
+        let set_it = |explicit: u64, text: Option<&str>| {
+            captured_logs(|| {
+                let mut host = Host::with(text);
+                let m = MemoryBudget::resolve_from(
+                    Some(explicit),
+                    &CgroupPaths::default(),
+                    &mut reader(&[]),
+                    &mut host.reader(),
+                );
+                (m.source, m.total, host.asked)
+            })
+        };
+        let ((source, total, asked), log) = set_it(over, Some(&host_text));
+        assert_eq!(
+            (source, total, asked),
+            (BudgetSource::Env, over, 1),
+            "kept whole: the cap is never applied to an operator's value"
+        );
+        let warns: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("LAZYVIEW_MEMORY_BUDGET_BYTES"))
+            .collect();
+        assert_eq!(
+            warns.len(),
+            1,
+            "one line at startup, whatever follows: {log}"
+        );
+        let line = warns[0];
+        assert!(
+            line.contains("WARN") && line.contains(&over.to_string()) && line.contains("4096 MiB"),
+            "the setting, in bytes and in MiB: {line}"
+        );
+        assert!(
+            line.contains(&(1024 * MIB).to_string()) && line.contains("1024 MiB"),
+            "and the host's MemTotal, both figures named: {line}"
+        );
+        // Nothing to object to: a value the host has room for, or a host that cannot answer.
+        let (_, log) = set_it(512 * MIB, Some(&host_text));
+        assert!(!log.contains("LAZYVIEW_MEMORY_BUDGET_BYTES"), "{log}");
+        let ((source, total, _), log) = set_it(over, None);
+        assert_eq!((source, total), (BudgetSource::Env, over));
+        assert!(!log.contains("LAZYVIEW_MEMORY_BUDGET_BYTES"), "{log}");
+    }
+
+    /// The rule the cap exists for, for every size of host instead of the one Pi that found it: the
+    /// total never above the fallback (a cap never RAISES) nor above the RAM the host reported, and
+    /// every buffer still clearing the 1 MiB floor.
+    #[test]
+    fn the_total_never_exceeds_the_machine() {
+        for mib in [
+            16u64, 64, 256, 512, 1024, 2048, 3071, 3072, 4096, 8192, 65536,
+        ] {
+            let mut host = Host::with(Some(&meminfo(mib * 1024)));
+            let m = resolve_on_a_host(&mut host);
+            assert!(
+                m.total <= FALLBACK_TOTAL_BYTES && m.total <= mib * MIB,
+                "{mib} MiB host: a total of {} MiB is above the fallback or above the RAM",
+                m.total >> 20,
+            );
+            for bytes in [
+                m.drain_max_bytes,
+                m.build_hold_bytes,
+                m.xa_hold_bytes,
+                m.lag_hold_bytes,
+                m.dedup_max_bytes,
+                m.lag_build_hold_bytes,
+                m.cascade_hold_bytes,
+            ] {
+                assert!(
+                    bytes >= MIN_BYTES as usize,
+                    "{mib} MiB host: a buffer of {bytes} B is under the 1 MiB floor of a working one",
+                );
+            }
+            assert_eq!(
+                m.source == BudgetSource::HostCap,
+                m.total < FALLBACK_TOTAL_BYTES,
+                "{mib} MiB host: the source names the cap exactly when it binds",
+            );
+            assert_eq!(host.asked, 1, "{mib} MiB host: one read per start");
+        }
+    }
+
+    /// The lines `tracing` wrote while `run` ran (the helper of the same name in `src/otel/tests.rs`).
+    fn captured_logs<R>(run: impl FnOnce() -> R) -> (R, String) {
+        #[derive(Clone, Default)]
+        struct LogLines(Arc<Mutex<String>>);
+        impl std::io::Write for LogLines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&String::from_utf8_lossy(buf));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cap = LogLines::default();
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_ansi(false)
+            .with_writer({
+                let cap = cap.clone();
+                move || cap.clone()
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let out = run();
+        drop(_guard);
+        let log = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (out, log)
     }
 }
