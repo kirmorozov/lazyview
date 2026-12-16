@@ -505,6 +505,11 @@ pub(super) fn floor_pins_of<'a>(
                 );
             }
         }
+        if held {
+            if let Some(p) = s.next.as_ref().and_then(Next::images_floor) {
+                visit(FloorPin::Lookback { def_id: s.def_id }, p);
+            }
+        }
         if let Some(p) = building_floor(s) {
             visit(
                 FloorPin::Building {
@@ -681,7 +686,8 @@ pub(super) fn stale_from(stale: &mut Option<Position>, since: Option<Position>) 
 /// version's own position for the round (at or before the change), which the round then clears
 /// ([`since_after_round`]), so the slot is pinned there ([`stale_from`]): nothing else holds it.
 /// [`building_floor`] holds nothing for a routine or partial build, a new version's read can be
-/// past the change, and `n.since` is not a pin at all. Without the pin `applied()` and the saved
+/// past the change, and `n.since` holds only the save of a view that
+/// remembers images ([`Next::images_floor`]). Without the pin `applied()` and the saved
 /// position passed the change while the live table did not show it, and a crash in that window
 /// left the view without it for good (#507).
 ///
@@ -3816,6 +3822,56 @@ pub(super) mod tests {
             Some(&pos("binlog.000004", 400)),
         );
         assert_eq!(held, pos("binlog.000004", 400), "the XA hold still applies");
+    }
+
+    /// A build that brings one target back may look images up that the live version has forgotten
+    /// ([`Next::images_floor`]): the saved position waits for the oldest of them in every phase, from the
+    /// buffer over the run that applies it to the swap. The reported position does not: the target's row
+    /// says when it is there. A view that remembers no images holds nothing.
+    #[test]
+    pub(crate) fn the_saved_position_waits_for_the_images_a_build_may_still_look_up() {
+        let boundary = pos("binlog.000009", 9000);
+        let first = pos("binlog.000005", 500);
+        let later = pos("binlog.000007", 700);
+        let images = "CREATE VIEW v AS SELECT i.kind_id, COUNT(*) AS n FROM items i \
+                      JOIN owners o ON o.id = i.owner_id JOIN item_links l ON l.parent_id = o.id \
+                      GROUP BY i.kind_id";
+        let keys = "CREATE VIEW v AS SELECT i.id, o.name FROM items i \
+                    JOIN owners o ON o.id = i.owner_id";
+        for (sql, waits) in [(images, true), (keys, false)] {
+            let p = Arc::new(plan(sql));
+            let build = |since: Option<&Position>| {
+                let mut n = next(&p, pos("binlog.000002", 200), since.cloned());
+                n.partial = true;
+                n
+            };
+            let mut applying = build(Some(&later));
+            applying.buffering = true;
+            applying.catch = Some(Catch {
+                layout: layout(),
+                first_err: None,
+                since: Some(first.clone()),
+            });
+            let mut swapping = build(Some(&later));
+            swapping.swapping = true;
+            let image = KeySet::from_iter([vec![Datum::Int(1)].into()]);
+            let per_alias = vec![image; p.aliases.len()];
+            swapping
+                .recent
+                .remember(boundary.clone(), first.clone(), &[1], &per_alias);
+            for (phase, n) in [
+                ("buffering", build(Some(&first))),
+                ("applying", applying),
+                ("swapping", swapping),
+            ] {
+                let slots = [slot(Some(live(&p, false, None)), Some(n))];
+                let saved = save_floor_of(&boundary, &slots, |_| None, None);
+                let want = if waits { &first } else { &boundary };
+                assert_eq!(saved, *want, "{phase}: {sql}");
+                let reported = pending_floor_of(&boundary, &slots, |_| None, false);
+                assert_eq!(reported, boundary, "{phase}, reported: {sql}");
+            }
+        }
     }
 
     /// #57: an idle beat moves a PostgreSQL source's boundary over WAL no view reads, and the same

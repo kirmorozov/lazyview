@@ -918,7 +918,9 @@ impl Engine {
                 .as_ref()
                 .map(|l| Arc::ptr_eq(&l.plan, &n.plan))
                 .unwrap_or(false);
-            let recent = std::mem::take(&mut b.recent);
+            // Kept with the version across its swap: changes that arrive meanwhile are looked up
+            // together with these images ([`Lookback`]).
+            n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
             self.finish_serving(
@@ -931,7 +933,6 @@ impl Engine {
                 was_live_same_plan,
                 false,
                 true,
-                Some(recent),
             )
             .await;
             return;
@@ -1121,7 +1122,6 @@ impl Engine {
             was_live_same_plan,
             full_again,
             catch_up,
-            None,
         )
         .await;
     }
@@ -1147,7 +1147,6 @@ impl Engine {
         was_live_same_plan: bool,
         full_again: bool,
         dispatch_swap: bool,
-        recent: Option<Lookback>,
     ) {
         if dispatch_swap {
             // EVERY swap is done off the binlog loop (N-02): the DDL takes seconds on some
@@ -1621,8 +1620,7 @@ impl Engine {
             (a, b) => a.or(b),
         };
         let replan_after = std::mem::take(&mut self.slots[i].replan_after);
-        // The version's lookback, or the one the apply task kept up to date while it ran (N-03).
-        let recent = recent.unwrap_or_else(|| std::mem::take(&mut n.recent));
+        let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
         let mut carried = (pending_ids(&live_dirty, &n.plan), 0);
         match self.slots[i].live.as_mut().filter(|_| n.partial) {
