@@ -204,15 +204,29 @@ pub struct SlotState {
     /// Whether a walsender holds it open. An active slot cannot be dropped, and a second reader of
     /// the same slot is refused: this is the flag that says "another instance is streaming this".
     pub active: bool,
-    /// The oldest WAL the slot still needs. `None` before the server has decided (a fresh slot), and
-    /// `None` again after it invalidates one: releasing the reservation is what invalidation is FOR,
-    /// so a lost slot's row stops printing a restart point while it keeps printing its
-    /// `confirmed_flush_lsn` — the position the operator needs. Both shapes are read by
-    /// [`Slot::current`], and `tests/pgsrc_slot.rs` pins each one against the server's own row rather
-    /// than against this module's belief.
+    /// The oldest WAL the slot still needs. `None` is the server having printed nothing for the
+    /// column — which on the 17+ floor this crate requires is not the state of a fresh logical slot:
+    /// measured on pg17.12, `pg_create_logical_replication_slot` answers its consistent point
+    /// (`0/30D1840`) and the row carries both positions from that moment. `None` is therefore a row
+    /// this gate cannot read (a physical row, or a server that answers the column differently), and
+    /// [`admission`] stops on it for a saved cursor rather than resuming on an unseen position. A
+    /// lost slot prints it too, and there it means what invalidation is for: releasing the
+    /// reservation is the whole point of losing one, so the row stops printing a restart point while
+    /// it keeps printing its `confirmed_flush_lsn` — the position the operator needs. Both shapes are
+    /// read by [`Slot::current`], and `tests/pgsrc_slot.rs` pins each one against the server's own
+    /// row rather than against this module's belief.
     pub restart_lsn: Option<u64>,
     /// What the server believes is durable on our side: the last position a
-    /// [`ReplicationStream::acknowledge`] carried ([crate::pgsrc::transport]).
+    /// [`ReplicationStream::acknowledge`] carried ([crate::pgsrc::transport]). This is the slot's
+    /// restored point, and the number [`admission`] compares a saved cursor against.
+    ///
+    /// It is an `Option` because the column is nullable in the view, not because a fresh slot lacks
+    /// one: measured on pg17.12, `pg_create_logical_replication_slot` answers its consistent point
+    /// (`0/30D1840`) and `pg_replication_slots` prints that same value as this column the moment the
+    /// statement returns. A logical slot on this floor therefore always has one, so `None` here is a
+    /// row the gate cannot read — a physical row of the same name, or a server answering the column
+    /// differently — and a saved cursor meeting it is [`ResumeVerdict::NoFlushPosition`], never a
+    /// resume on a position nobody compared.
     ///
     /// The server keeps printing this after the slot is lost, so it is also THE position a lost
     /// slot's stop message names — the one that can never be streamed from again.
@@ -352,15 +366,33 @@ pub enum ResumeVerdict {
         /// named one position made them go and ask the server for the other.
         saved: u64,
     },
+    /// The row is there and ours, but it answers **no `confirmed_flush_lsn`** while the caller holds
+    /// a saved cursor — so the position the server would restore the stream at is unknown, and the
+    /// one comparison this gate exists to make cannot be made. A stop.
+    ///
+    /// Not the state of a new slot: on the 17+ floor this crate requires, a logical slot has a flush
+    /// position from the instant its create answered (measured on pg17.12: `0/30D1840`, the number
+    /// the statement itself returned). What prints none is a row this gate cannot read — a PHYSICAL
+    /// slot of the same name is the usual one (only logical slots have the column), and a server that
+    /// answers the column differently is the other. Resuming through either would be resuming from a
+    /// position nobody compared, which is the same class of silence as [`Self::Recreated`].
+    NoFlushPosition {
+        /// The cursor the caller asked to resume at, so the line can name the position that could not
+        /// be checked, beside the row that made the check impossible.
+        saved: u64,
+    },
 }
 
 impl ResumeVerdict {
-    /// Whether this verdict means "do not start this stream from this slot" — the three stops
-    /// together. Every one of them is a clean stop, never a rebuild.
+    /// Whether this verdict means "do not start this stream from this slot" — the stops together.
+    /// Every one of them is a clean stop, never a rebuild.
     pub fn is_stop(&self) -> bool {
         matches!(
             self,
-            Self::Lost { .. } | Self::Gone | Self::Recreated { .. }
+            Self::Lost { .. }
+                | Self::Gone
+                | Self::Recreated { .. }
+                | Self::NoFlushPosition { .. }
         )
     }
 
@@ -431,6 +463,24 @@ impl ResumeVerdict {
                 cursor_text(*flushed_at),
                 cursor_text(*saved)
             ),
+            ResumeVerdict::NoFlushPosition { saved } => format!(
+                "replication slot {slot} reports no confirmed_flush_lsn, so lazyview cannot see the \
+                 position the server would restore this stream at, and cannot compare it with the \
+                 saved cursor {}: resuming without that comparison is how a stream silently skips the \
+                 transactions below the slot's own point and leaves the views wrong while they report \
+                 themselves fresh. lazyview stops here and touches nothing: it never creates, \
+                 advances or drops a slot of this name, and the saved cursor stays where it is. A \
+                 logical slot on the 17+ floor this crate requires has had a flush position since the \
+                 moment pg_create_logical_replication_slot answered, so a row that prints none is a \
+                 row this gate cannot read rather than a new slot — look at what that name is with \
+                 SELECT slot_name, slot_type, plugin, confirmed_flush_lsn FROM pg_replication_slots \
+                 WHERE slot_name = '{slot}', where a PHYSICAL slot of the same name is the usual \
+                 answer (only logical slots have this column). When the stream cannot simply be \
+                 started from where the views are, the one way forward is to start ONCE with \
+                 LAZYVIEW_START_MODE=rebuild, which rebuilds the views from a new snapshot; lazyview \
+                 never does that by itself",
+                cursor_text(*saved)
+            ),
         }
     }
 }
@@ -471,7 +521,7 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
 /// clean stop that prints [`ResumeVerdict::message`] and leaves the views and the saved cursor
 /// exactly as they were.
 ///
-/// Four cases, and the fourth is the one the server cannot see:
+/// Four cases answer the server's row, and a fifth answers a row this gate cannot read:
 ///
 /// 1. **usable, restored at the saved cursor** — resume;
 /// 2. **lost** (the server killed it: WAL removed, vacuumed away, `wal_level` changed) — stop;
@@ -483,11 +533,17 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
 ///    [`crate::pgsrc::transport::ReplicationStream::open_at`]), so our saved cursor is moved forward
 ///    to the slot's and never back: a resume now silently skips the transactions in between and
 ///    the views end up wrong while reporting themselves fresh. Stop.
+/// 5. **no flush position** — a row that answers no `confirmed_flush_lsn` while a saved cursor is
+///    claimed. Nothing to compare the claim against, and the server's restored point is exactly what
+///    the comparison protects, so this is the same silence as the fourth case: stop. It is *not* the
+///    state of a new slot on this floor — see [`ResumeVerdict::NoFlushPosition`].
 ///
 /// No answer rebuilds anything: see the enum's "**There is no rebuild arm**" above, and the
-/// save-then-ack ordering this fourth case exists to protect. lv-super's ruling of 2026-12-15 asks
-/// that a later server-identity check (another cluster, a diverged timeline, PR H3's) be put IN FRONT
-/// of this function rather than beside it: one gate, one call site, so the two can never disagree.
+/// save-then-ack ordering this fourth case exists to protect. The server-identity check that asks
+/// the other half of the question (another cluster, a diverged timeline: [`super::resume::verdict`])
+/// runs IN FRONT of this function rather than beside it, at its one call site in
+/// [`crate::pgsrc::stream::PgReader::connect`], per lv-super's ruling of 2026-12-15: one gate, one
+/// call site, so the two can never disagree.
 pub fn admission(state: Option<&SlotState>, saved: Option<u64>) -> ResumeVerdict {
     let verdict = verdict_of(state);
     // The stops the server itself reports come first: their line names the gone position and the
@@ -496,14 +552,23 @@ pub fn admission(state: Option<&SlotState>, saved: Option<u64>) -> ResumeVerdict
     if verdict.is_lost() {
         return verdict;
     }
-    // Usable: the one comparison this function exists for. A slot that has never flushed answers
-    // NULL, and the restored point is then the one its create took — the position a build's own
-    // `resume_from` returns — so there is nothing to compare and nothing to skip.
+    // Usable: the one comparison this function exists for. A slot that reports NO flush position
+    // while we hold a saved cursor is a stop, not a pass: what this column would have said IS the
+    // position the server restores at, so with nothing in it there is nothing to compare the saved
+    // cursor against, and "compare nothing, resume anyway" is the silent gap this function exists to
+    // refuse. And it is not the state of a fresh slot — measured on pg17.12, `pg_create_logical_
+    // replication_slot` answers `0/30D1840` and the row prints that same `confirmed_flush_lsn` the
+    // moment the statement returns — so a logical slot of this floor always carries one, and a row
+    // with none is a row this gate cannot read (see [`SlotState::confirmed_flush_lsn`]).
+    //
+    // With no saved position (`FirstStream`) there is no claim to check and the server's own restored
+    // point decides, which is what that arm asks for: `None` there stays `Usable`.
     match (state.and_then(|st| st.confirmed_flush_lsn), saved) {
         (Some(at), Some(saved)) if at > saved => ResumeVerdict::Recreated {
             flushed_at: at,
             saved,
         },
+        (None, Some(saved)) => ResumeVerdict::NoFlushPosition { saved },
         _ => ResumeVerdict::Usable,
     }
 }
@@ -1018,10 +1083,20 @@ impl<C: GenericClient> Slot<C> {
         let active: bool = row
             .try_get(0)
             .context("pg_replication_slots.active (bool, NOT NULL for a slot that exists)")?;
-        let restart_lsn = read(1, "restart_lsn::text: pg_lsn cast, NULL for a fresh slot")?;
+        // Both positions are `Option` because the VIEW's columns are nullable — not because a fresh
+        // logical slot lacks them: measured on pg17.12, `pg_create_logical_replication_slot` answers
+        // its consistent point (`0/30D1840`) and the row carries both numbers from that instant
+        // (pinned live by `pgsrc_slot_leg_saved_resume_stops_where_the_slot_was_recreated`, which
+        // reads the row of a slot it just created). `None` is a physical row of the name, or a server
+        // that answers the column differently — which is why [`admission`] stops on it for a saved
+        // cursor instead of resuming on an unseen position.
+        let restart_lsn = read(
+            1,
+            "restart_lsn::text: pg_lsn cast, NULL only where the server has no answer",
+        )?;
         let confirmed_flush_lsn = read(
             2,
-            "confirmed_flush_lsn::text: pg_lsn cast, NULL for a fresh slot",
+            "confirmed_flush_lsn::text: pg_lsn cast, NULL only where the server has no answer",
         )?;
         // `failover` is the one column of this view that answers NULL for a row that is otherwise
         // real: it belongs to logical slots, so a slot this server carried across the 17 upgrade
@@ -1830,10 +1905,40 @@ mod tests {
         assert_eq!(admission(Some(&ahead), Some(at)), ResumeVerdict::Usable);
         assert_eq!(admission(Some(&ahead), Some(at + 1)), ResumeVerdict::Usable);
         assert_eq!(admission(Some(&ahead), None), ResumeVerdict::Usable);
-        // A slot that never confirmed anything (NULL — the state right after its create) is restored
-        // at its own create point, which the build's `resume_from` returned as the cursor: no
-        // comparison to make, so no stop to invent.
-        assert_eq!(admission(Some(&row(None)), Some(9)), ResumeVerdict::Usable);
+        // A slot that reports NO flush position is NOT "nothing to compare". Measured on the floor
+        // this crate accepts (pg17.12): `pg_create_logical_replication_slot` answers `0/30D1840` and
+        // `pg_replication_slots` prints that same `confirmed_flush_lsn` the moment the statement
+        // returns — so a logical slot of this floor always has one, and `None` is a row the gate
+        // cannot read (a physical slot of the name, a server answering the column differently).
+        // `Usable` there would be a resume on a position nobody compared, which is the silence the
+        // comparison above exists to refuse; the live twin of this line is
+        // `pgsrc_slot_leg_saved_resume_stops_where_the_slot_was_recreated`.
+        assert_eq!(
+            admission(Some(&row(None)), Some(9)),
+            ResumeVerdict::NoFlushPosition { saved: 9 }
+        );
+        let line = ResumeVerdict::NoFlushPosition { saved: 9 }.message("lv_orders_eu_1");
+        for want in [
+            "lv_orders_eu_1",
+            "confirmed_flush_lsn",
+            "0/9", // the saved cursor it could not check
+            "PHYSICAL", // the row this usually is
+            "lazyview stops here",
+            "LAZYVIEW_START_MODE=rebuild",
+            "lazyview never does that by itself",
+        ] {
+            assert!(
+                line.contains(want),
+                "the operator's line must carry {want}:\n{line}"
+            );
+        }
+        assert!(
+            !line.contains("mark_unusable"),
+            "a stop never unusables:\n{line}"
+        );
+        // With no saved position the same row is not a stop: nothing was claimed, so the server's own
+        // restored point decides — which is exactly what [`ResumeFrom::FirstStream`] asks it to do.
+        assert_eq!(admission(Some(&row(None)), None), ResumeVerdict::Usable);
         // `Some(0)` is NOT "nothing saved": `0/0` is no PostgreSQL stream's position, so a meta store
         // whose row was wiped while the slot kept its place stops here instead of streaming from the
         // slot and reporting empty views as fresh.

@@ -91,6 +91,27 @@ pub struct ExportedSnapshot {
     /// text: hex groups separated by dashes). Sent back verbatim, and only if it is still
     /// spelled that way ([`set_snapshot_sql`]).
     pub snapshot: String,
+    /// The cluster this position was read on, as THIS session's `IDENTIFY_SYSTEM` answered it
+    /// ([`ExportSession::open`], before the create): the save side of the first build's cursor, so
+    /// the position a first build persists names its server exactly like every position a stream
+    /// confirms does. A build's cursor that carried a bare LSN would be resumed as
+    /// [`super::resume::ServerIdentity::Unproven`] — a stopped first restart, on a run that did
+    /// nothing wrong.
+    pub identity: super::resume::ClusterIdentity,
+}
+
+impl ExportedSnapshot {
+    /// The cursor a first build persists for this position: the `consistent_point` in
+    /// [`super::slot`]'s one form, plus the `[g=…]` field this snapshot's own server answered with.
+    ///
+    /// This is the text [`super::super::meta`] writes to `binlog_cursor`, the text
+    /// [`super::resume::saved`] reads the claim back out of at the next start, and therefore the
+    /// reason the first restart is a resume rather than a stop: the guard can attribute a position a
+    /// build saved to the cluster that wrote it, in the same words a stream uses
+    /// ([`super::resume::ClusterIdentity::cursor_text`] is the one renderer of both).
+    pub fn cursor(&self) -> String {
+        self.identity.cursor_text(self.consistent_point)
+    }
 }
 
 /// The one statement that makes a first build's slot: the same failover-ready slot of
@@ -164,7 +185,14 @@ const EXPORT_COLUMNS: [&str; 4] = [
 /// this whole PR exists to make impossible.
 ///
 /// `cols` is the answer's four cells in order, each as the server's text or `None` for NULL.
-pub(crate) fn parse_export_row(slot: &str, cols: [Option<&str>; 4]) -> Result<ExportedSnapshot> {
+/// `identity` is the session's own [`super::resume::ClusterIdentity`] — read by
+/// [`ExportSession::open`] on this very session, which is what lets the cursor this build saves
+/// name the server its position came from ([`ExportedSnapshot::cursor`]).
+pub(crate) fn parse_export_row(
+    slot: &str,
+    cols: [Option<&str>; 4],
+    identity: super::resume::ClusterIdentity,
+) -> Result<ExportedSnapshot> {
     // The echo: the statement named this slot, and the answer must be about it. A different name
     // means the rows were read off the wrong statement or the session is shared — either way
     // nothing below this point can be trusted.
@@ -209,6 +237,7 @@ pub(crate) fn parse_export_row(slot: &str, cols: [Option<&str>; 4]) -> Result<Ex
         slot: slot.to_string(),
         consistent_point,
         snapshot: snapshot.to_string(),
+        identity,
     })
 }
 
@@ -232,6 +261,11 @@ pub(crate) fn parse_export_row(slot: &str, cols: [Option<&str>; 4]) -> Result<Ex
 pub struct ExportSession {
     ws: Walsender,
     slot: String,
+    /// What this session's `IDENTIFY_SYSTEM` answered, read at [`ExportSession::open`] before the
+    /// create (the same read the stream's own connect makes, through
+    /// [`super::resume::facts_of`]): the snapshot's save side, so the cursor a first build persists
+    /// is rendered from the facts of the server that made the slot.
+    identity: super::resume::ClusterIdentity,
 }
 
 impl ExportSession {
@@ -242,16 +276,33 @@ impl ExportSession {
     /// lazyview session and the caller passes one pair of settings. The name goes through the
     /// transport's own [`check_slot_name`] — the rule that lets it stand unquoted in the
     /// statement — before the session is even opened.
+    ///
+    /// Then it reads its server, on this session, before the create: the version floor (the same
+    /// [`super::transport::check_server_version`] the streaming connect applies, which here is the
+    /// proof before a statement `FAILOVER true` would fail on) and the cluster's identity
+    /// ([`super::resume::facts_of`], the one `IDENTIFY_SYSTEM` of this build). Both are read BEFORE
+    /// [`ExportSession::export`] and never after it: the snapshot this session exports is alive only
+    /// until the next command on this connection, so everything the session has to ask comes first
+    /// and everything after the create is quiet.
     pub async fn open(dsn: &str, slot: &str, publication: &str, options: &Options) -> Result<Self> {
         check_slot_name(slot)
             .with_context(|| format!("the export session's slot name `{slot}`"))?;
         let (cfg, tls) = super::transport::replication_config(dsn, slot, publication, options)?;
-        let ws = Walsender::connect(cfg, tls)
+        let mut ws = Walsender::connect(cfg, tls)
             .await
             .with_context(|| format!("opening the export session for slot `{slot}`"))?;
+        let version = super::transport::read_server_version(&mut ws)
+            .await
+            .context("reading the server version on the export session")?;
+        super::transport::check_server_version(version)?;
+        let identity = super::resume::facts_of(&mut ws)
+            .await
+            .with_context(|| format!("reading the identity of the export server for slot `{slot}`"))?
+            .identity();
         Ok(Self {
             ws,
             slot: slot.to_string(),
+            identity,
         })
     }
 
@@ -313,7 +364,7 @@ impl ExportSession {
                 })?),
             };
         }
-        parse_export_row(&self.slot, cols)
+        parse_export_row(&self.slot, cols, self.identity.clone())
     }
 }
 
@@ -534,6 +585,23 @@ mod tests {
         [Some(name), Some(at), snap, Some(plugin)]
     }
 
+    /// The cluster a scripted export session's `IDENTIFY_SYSTEM` answered. An `ExportedSnapshot`
+    /// always names its server — the create and the identity read are the same session
+    /// ([`ExportSession::open`]) — so every row this file parses is parsed with one, and the digits
+    /// are the sample identity `crate::source::postgres::cursor`'s tests use.
+    fn built_on() -> crate::pgsrc::resume::ClusterIdentity {
+        crate::pgsrc::resume::ClusterIdentity {
+            system_identifier: "7001234567890123456".to_string(),
+            database: "lvtest".to_string(),
+            timeline: 1,
+        }
+    }
+
+    /// [`parse_export_row`] as the session calls it: a row, and the identity this session read.
+    fn parsed(slot: &str, cols: [Option<&str>; 4]) -> Result<ExportedSnapshot> {
+        parse_export_row(slot, cols, built_on())
+    }
+
     /// The export's statement: the option spelling of `SNAPSHOT 'export'` (the form the floor's
     /// majors answer with all four columns), `FAILOVER true` (the HA flag `Slot::create` and
     /// `super::transport`'s own create carry — the first build's slot is the instance's slot,
@@ -569,7 +637,7 @@ mod tests {
     #[test]
     fn a_failed_export_is_an_error_not_a_rebuild() {
         // The shape `SNAPSHOT 'nothing'` answers: NULL where the snapshot name belongs.
-        let e = parse_export_row("lv_s", row("lv_s", "1/C298450", None, "pgoutput")).unwrap_err();
+        let e = parsed("lv_s", row("lv_s", "1/C298450", None, "pgoutput")).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("export") && msg.contains("snapshot"), "{msg}");
         assert!(
@@ -578,7 +646,7 @@ mod tests {
         );
         // No position: a slot whose answer carries no `consistent_point` cannot pair the read
         // with the stream — a silent 0 would read as a slot at the start of the WAL.
-        let e = parse_export_row(
+        let e = parsed(
             "lv_s",
             [
                 Some("lv_s"),
@@ -592,17 +660,17 @@ mod tests {
         assert!(e.contains("consistent_point"), "{e}");
         // A malformed position names what it could not read (the same parse `Cursor` round-
         // trips, so the number the build persists is the number the stream starts at).
-        let e = parse_export_row("lv_s", row("lv_s", "not-an-lsn", Some("A-B"), "pgoutput"))
+        let e = parsed("lv_s", row("lv_s", "not-an-lsn", Some("A-B"), "pgoutput"))
             .unwrap_err()
             .to_string();
         assert!(e.contains("`not-an-lsn`"), "{e}");
         // The echo: a row about another slot is not an answer about ours.
-        let e = parse_export_row("lv_s", row("lv_other", "1/1", Some("A-B"), "pgoutput"))
+        let e = parsed("lv_s", row("lv_other", "1/1", Some("A-B"), "pgoutput"))
             .unwrap_err()
             .to_string();
         assert!(e.contains("lv_other"), "{e}");
         // Another plugin is not a stream this reader speaks.
-        let e = parse_export_row("lv_s", row("lv_s", "1/1", Some("A-B"), "test_decoding"))
+        let e = parsed("lv_s", row("lv_s", "1/1", Some("A-B"), "test_decoding"))
             .unwrap_err()
             .to_string();
         assert!(e.contains("test_decoding"), "{e}");
@@ -613,7 +681,7 @@ mod tests {
     /// server's own spelling.
     #[test]
     fn the_exported_row_reads_to_the_pair_the_build_is_built_on() {
-        let got = parse_export_row(
+        let got = parsed(
             "lv_s",
             row(
                 "lv_s",
@@ -626,6 +694,20 @@ mod tests {
         assert_eq!(got.slot, "lv_s");
         assert_eq!(got.consistent_point, (1 << 32) | 0x0C29_8450);
         assert_eq!(got.snapshot, "00000003-00000042-00000001");
+        // And the cursor this build persists: the position AND the server that answered, so the
+        // resume after a first build has a claim to check instead of stopping as `Unproven`. The
+        // text is the flavor's own grammar (`crate::source::postgres::cursor`), read back by
+        // [`super::resume::saved`] in the test of the same name there.
+        assert_eq!(
+            got.cursor(),
+            "1/C298450[g=7001234567890123456:lvtest:timeline=1]",
+            "the first build's cursor names its cluster, in the one form the guard reads"
+        );
+        assert_eq!(
+            got.identity,
+            built_on(),
+            "the identity the session read is the one the snapshot carries"
+        );
     }
 
     /// The ordering assertion, lib side: the stream starts **at** the snapshot's position (the

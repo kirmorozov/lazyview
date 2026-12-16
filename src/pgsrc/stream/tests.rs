@@ -36,11 +36,24 @@ fn row_event(tag: u8, rel_id: u32, at: u64) -> Event {
     }
 }
 
+/// The cluster the scripted stream is reading — what its session's `IDENTIFY_SYSTEM` answered, and
+/// so what every commit's cursor this file expects is rendered with. The digits are
+/// `crate::source::postgres::cursor`'s own sample identity, and the timeline is the one CI's three
+/// majors are all on, so the asserted text is byte-for-byte the text a live engine stores in
+/// `binlog_cursor` and [`crate::pgsrc::resume::saved`] reads back at the next start.
+fn streamed_from() -> crate::pgsrc::resume::ClusterIdentity {
+    crate::pgsrc::resume::ClusterIdentity {
+        system_identifier: "7001234567890123456".to_string(),
+        database: "lvtest".to_string(),
+        timeline: 1,
+    }
+}
+
 /// Takes one event and says what item came out, with the reader's open-transaction state beside it
 /// (a test that ignores that state cannot tell a stream that forgot a transaction from one that
 /// closed it).
 fn item_of(event: Event, open: &mut Option<Open>) -> Option<PgItem> {
-    PgItem::from_event(event, open).expect("an event this layer accepts")
+    PgItem::from_event(event, open, &streamed_from()).expect("an event this layer accepts")
 }
 
 #[test]
@@ -130,14 +143,27 @@ fn a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_ord
         })
         .expect("the Commit");
     assert_eq!(end, 0x2_132f_e128, "the position to ack");
+    // The text is the position AND the cluster that wrote it: this is the string the meta store
+    // holds in `binlog_cursor`, and the one [`crate::pgsrc::resume::saved`] reads the claim out of
+    // at the next start. A cursor without it is a position no guard can attribute to a server, and
+    // the resume that follows stops as `Unproven`.
     assert_eq!(
         cursor,
-        crate::pgsrc::slot::cursor_text(end),
-        "the cursor is the one definition's text for that position, not a rendering of this file's"
+        streamed_from().cursor_text(end),
+        "the cursor is the one definition's text for that position plus the identity this session's \
+         server answered with, not a rendering of this file's"
     );
     assert_eq!(
-        cursor, "2/132FE128",
+        cursor, "2/132FE128[g=7001234567890123456:lvtest:timeline=1]",
         "in the form the metadata table stores"
+    );
+    assert_eq!(
+        crate::pgsrc::resume::saved(&Flavor::Postgres.parse_cursor(&cursor).expect("its own text"))
+            .expect("a position to check")
+            .system_identifier
+            .as_deref(),
+        Some("7001234567890123456"),
+        "what the item layer writes, the resume guard can read"
     );
     assert_eq!(
         open, None,
@@ -151,7 +177,7 @@ fn a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cu
     // reader never saw open is a stream whose records were cut, and a cursor built from a zero xid
     // would be a resume point nobody can check.
     let mut open = None;
-    let e = PgItem::from_event(Event::Commit { end: 100 }, &mut open)
+    let e = PgItem::from_event(Event::Commit { end: 100 }, &mut open, &streamed_from())
         .expect_err("a commit with no Begin is not an item");
     let why = e.to_string();
     assert!(why.contains("no Begin before it"), "{why}");
@@ -221,6 +247,7 @@ fn a_record_shorter_than_its_tag_and_relation_oid_is_refused() {
                 end: 0,
             },
             &mut None,
+            &streamed_from(),
         )
         .expect_err("a one-byte row record is not a row");
         assert!(e.to_string().contains("shorter than its tag"), "{e}");
@@ -232,6 +259,7 @@ fn a_record_shorter_than_its_tag_and_relation_oid_is_refused() {
             end: 0,
         },
         &mut None,
+        &streamed_from(),
     )
     .expect_err("a payload with no tag byte at all is not a record");
     assert!(e.to_string().contains("no tag byte"), "{e}");
@@ -292,6 +320,7 @@ fn a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row() {
             end: 0,
         },
         &mut None,
+        &streamed_from(),
     )
     .expect_err("a truncate shorter than its own count is not a record");
     assert!(

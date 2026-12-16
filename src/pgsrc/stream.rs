@@ -639,7 +639,7 @@ impl PgReader {
         //    thing: [`ResumeFrom::FirstStream`] may make the slot, [`ResumeFrom::Saved`] may not.
         //    Both end with the row, because both ask the same gate about it below.
         let mut created_at: Option<u64> = None;
-        let state = match cfg.resume_from {
+        let state = match &cfg.resume_from {
             // The resume path never reaches for `Slot::create`: a run with a position to return to
             // and no slot has lost the WAL that position lives in, and a slot made now starts at the
             // server's CURRENT point — the silent gap this arm exists to refuse. `None` here is the
@@ -683,36 +683,24 @@ impl PgReader {
                 }
             },
         };
-        // 2. THE gate. One function, one call site (lv-super's ruling of 2026-12-15, so PR H3's
-        //    server-identity check can be put in front of this call and beside nothing). A saved
-        //    cursor is what the caller claims the views durably applied; `FirstStream` claims none and
-        //    so asks only the questions the server can answer.
-        let saved = match cfg.resume_from {
-            ResumeFrom::Saved(at) => Some(at),
-            ResumeFrom::FirstStream => None,
-        };
-        let verdict = super::slot::admission(state.as_ref(), saved);
-        if verdict.is_stop() {
-            // One line, the operator's whole path, and nothing changed: no slot made or moved, no
-            // view touched, nothing rebuilt, the saved cursor where it was.
-            return Err(anyhow!("{}", verdict.message(slot.name())));
-        }
-        // The position to ask the server for, and the position the stream therefore delivers from.
-        // PostgreSQL restores a logical stream at the GREATER of the requested position and the slot's
-        // `confirmed_flush_lsn` (`protocol-replication`), so:
+        // 2. THE position to ask the server for, and the position the stream therefore delivers
+        //    from. PostgreSQL restores a logical stream at the GREATER of the requested position and
+        //    the slot's `confirmed_flush_lsn` (`protocol-replication`), so:
         //
-        //  - `Saved(at)`: the gate above proved `at >= confirmed`, so the ask is honoured exactly and
-        //    the first transaction the stream carries is the first one the views do not have. Ask for
-        //    nothing and the server sends everything since the slot's own point, and the core re-applies
-        //    transactions the saved cursor already covers: a crash between the durable save and the ack
-        //    would otherwise cost a full re-read of everything the views have.
-        //  - `FirstStream`: no position claimed, none asked for. The stream is restored at the slot's
-        //    own point, which for a slot made here is the consistent point `create_slot` answered with.
+        //    - `Saved(claim)`: the slot gate below proves the saved position is at or ahead of the
+        //      slot's, so the ask is honoured exactly and the first transaction the stream carries
+        //      is the first one the views do not have. Ask for nothing and the server sends
+        //      everything since the slot's own point, and the core re-applies transactions the saved
+        //      cursor already covers: a crash between the durable save and the ack would otherwise
+        //      cost a full re-read of everything the views have.
+        //    - `FirstStream`: no position claimed, none asked for. The stream is restored at the
+        //      slot's own point, which for a slot made here is the consistent point `create`
+        //      answered with.
         //
-        // The gate is what makes asking safe: a position behind the slot's would be moved forward
-        // silently, and that silent move is the gap `admission` refuses.
-        let (ask, start) = match cfg.resume_from {
-            ResumeFrom::Saved(at) => (Some(at), at),
+        //    Computing the ask is not a decision: the two gates below are what make asking safe, and
+        //    a stop before `START_REPLICATION` leaves the slot exactly as it was.
+        let (ask, start) = match &cfg.resume_from {
+            ResumeFrom::Saved(claim) => (Some(claim.at), claim.at),
             ResumeFrom::FirstStream => (
                 None,
                 state
@@ -726,6 +714,12 @@ impl PgReader {
             connect_timeout: cfg.connect_timeout,
             status_interval: cfg.status_interval,
         };
+        // One walsender session, opened before the gates and started after them. The startup packet
+        // names the slot to no one (pgwire-replication 0.5.0 sends `user`, `database` and
+        // `replication=database` only), and the server marks a slot `active` at `START_REPLICATION`,
+        // not here — so a session can be opened, asked `IDENTIFY_SYSTEM`, and abandoned without ever
+        // touching the slot: which is what a stop by either gate below does, and what lets the
+        // identity of a server be read for a slot the server has already lost.
         let mut stream =
             ReplicationStream::open_at(cfg.dsn, slot.name(), cfg.publication, &opts, ask)
                 .await
@@ -735,6 +729,42 @@ impl PgReader {
                         slot.name()
                     )
                 })?;
+        // 3. GATE ONE, and the only identity read of this stream: the facts of the server that
+        //    answered on the session this stream will stream on (`IDENTIFY_SYSTEM`, plus
+        //    `TIMELINE_HISTORY` above timeline 1) — taken from the transport, which read them inside
+        //    its own connect timeout. Asked of `Saved` only: `FirstStream` claims no position, so
+        //    there is nothing to attribute to a cluster. A stop here is one line, and the session
+        //    that never started is what `Drop` aborts: the slot was never acquired, the cursor was
+        //    never moved, nothing was created, dropped or marked.
+        let facts = stream
+            .take_facts()
+            .with_context(|| format!("reading the identity of the server behind `{}`", slot.name()))?;
+        if let ResumeFrom::Saved(claim) = &cfg.resume_from {
+            let verdict = super::resume::verdict(claim, &facts);
+            if !verdict.is_go_on() {
+                return Err(anyhow!(
+                    "cannot resume the slot `{}` from the saved cursor: {}",
+                    slot.name(),
+                    verdict.message()
+                ));
+            }
+        }
+        // 4. GATE TWO, one function and one call site: the slot's own answer about the position.
+        //    Second, because a slot row that looks usable is not proof about the server (a promoted
+        //    standby carries the slot, its name and its `confirmed_flush_lsn`), while the identity
+        //    alone says nothing about whether the WAL behind the position is still reservable.
+        let saved = match cfg.resume_from {
+            ResumeFrom::Saved(ref claim) => Some(claim.at),
+            ResumeFrom::FirstStream => None,
+        };
+        let verdict = super::slot::admission(state.as_ref(), saved);
+        if verdict.is_stop() {
+            // One line, the operator's whole path, and nothing changed: no slot made or moved, no
+            // view touched, nothing rebuilt, the saved cursor where it was.
+            return Err(anyhow!("{}", verdict.message(slot.name())));
+        }
+        // Both gates answered: the server is the one the saved cursor names, and the slot will
+        // deliver from the position asked for. Ask the server for the stream.
         stream
             .start()
             .await
@@ -770,6 +800,10 @@ impl PgReader {
             wal_segment,
             keep_size,
             unproven: super::fence::Batch::default(),
+            // The same facts the identity gate above judged, kept for the life of this stream: every
+            // cursor it confirms is rendered with them, so the position the meta store ends up
+            // holding is the claim this session's server made about itself.
+            identity: facts.identity(),
         })
     }
 
@@ -819,7 +853,7 @@ impl PgReader {
                 self.held = Some(event);
                 continue;
             }
-            if let Some(item) = PgItem::from_event(event, &mut self.open)? {
+            if let Some(item) = PgItem::from_event(event, &mut self.open, &self.identity)? {
                 // The fence's batch (S3a): the Begin's xid is recorded here, once per
                 // transaction — this is the whole of the per-event cost the fence adds, and it
                 // rides on a tag match the flush does anyway.
