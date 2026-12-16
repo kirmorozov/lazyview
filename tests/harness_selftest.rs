@@ -610,6 +610,7 @@ fn selftest_warns_of_a_source_outage() {
     let lost = "leadership lock: beat failed (ERROR 1053 (08S01): Server shutdown in progress)";
     let mut run = Attribution::default();
     run.source_outage_began(1_794_481_260); // 11:01:00
+    let still = "the reported position has not advanced for 30s: changes";
     let open = [
         line("0:59", " WARN", lost),
         line("1:00", " WARN", lost),
@@ -629,6 +630,7 @@ fn selftest_warns_of_a_source_outage() {
             " WARN",
             "the swap's lock wait timed out after 5 s per try",
         ),
+        line("1:33", " WARN", still),
     ];
     let warns = scan_warn_text(&open.join("\n"), "synthetic", run.outages()).unwrap();
     assert_eq!(
@@ -638,16 +640,20 @@ fn selftest_warns_of_a_source_outage() {
     );
     assert_eq!(
         warns.get("source outage: 2026-11-12T11:01:00"),
-        Some(&3),
+        Some(&4),
         "one bucket per outage, named after its beginning: {warns:?}"
     );
     run.source_outage_ended(1_794_481_260 + 40); // 11:01:40
-    let late = [line("1:40", " WARN", lost), line("1:41", " WARN", lost)];
+    let late = [
+        line("1:40", " WARN", lost),
+        line("1:41", " WARN", lost),
+        line("1:42", " WARN", still),
+    ];
     let warns = scan_warn_text(&late.join("\n"), "synthetic", run.outages()).unwrap();
     assert_eq!(
         unexpected_warns(&warns).len(),
-        1,
-        "one line is late: {warns:?}"
+        2,
+        "two lines are late: {warns:?}"
     );
     let error = line(
         "1:30",
