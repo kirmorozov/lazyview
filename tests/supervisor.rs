@@ -1737,16 +1737,23 @@ async fn late_row_build(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()>
     run.finish(eng).await
 }
 
-/// Runs the legs of one #811 case at once, each with its own schemas and engine. A red names them all.
+/// Runs the legs of one #811 case at once, each with its own schemas and engine, and each on a task of
+/// its own: a leg that blocks its thread (a log file on a busy disk) must not hold another leg's login
+/// past the server's `connect_timeout`, which MySQL 8.4 and later answer with a packet the driver can
+/// only call out of sync. A red names every leg that failed.
 async fn late_row_legs<F>(legs: impl IntoIterator<Item = F>) -> Result<()>
 where
-    F: std::future::Future<Output = Result<()>>,
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
 {
-    let red: Vec<String> = futures_util::future::join_all(legs)
-        .await
-        .into_iter()
-        .filter_map(|r| r.err().map(|e| format!("{e:#}")))
-        .collect();
+    let legs: Vec<_> = legs.into_iter().map(tokio::spawn).collect();
+    let mut red = Vec::new();
+    for leg in legs {
+        match leg.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => red.push(format!("{e:#}")),
+            Err(e) => red.push(format!("a leg panicked: {e}")),
+        }
+    }
     ensure!(red.is_empty(), "{}", red.join("\n"));
     Ok(())
 }
@@ -1757,7 +1764,10 @@ where
 fn sup_a_row_only_a_retry_saw_is_taken_back() {
     let name = "sup_a_row_only_a_retry_saw_is_taken_back";
     scenario(name, |ctx| async move {
-        let leg = |(family, late)| late_row_retry(&ctx, "sup_late_row", family, late);
+        let leg = |(family, late)| {
+            let ctx = ctx.clone();
+            async move { late_row_retry(&ctx, "sup_late_row", family, late).await }
+        };
         let orders = [Late::WriteFirst, Late::FlushFirst];
         let pairs = Family::ALL.map(|f| orders.map(|late| (f, late)));
         late_row_legs(pairs.into_iter().flatten().map(leg)).await?;
@@ -1771,7 +1781,11 @@ fn sup_a_row_only_a_retry_saw_is_taken_back() {
 fn sup_a_row_only_a_build_saw_is_taken_back() {
     let name = "sup_a_row_only_a_build_saw_is_taken_back";
     scenario(name, |ctx| async move {
-        late_row_legs(Family::ALL.map(|f| late_row_build(&ctx, "sup_late_row", f))).await
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { late_row_build(&ctx, "sup_late_row", family).await }
+        }))
+        .await
     });
 }
 
