@@ -4,7 +4,8 @@
 //! view to *what the engine owns ∪ what the definition declares ∪ what the engine built from a
 //! declaration*, with the family's online DDL, and it runs on four triggers (owner, 2026-12-04: one
 //! routine) — a declaration change (armed by the reload), a rebuild (armed by the swap), every start
-//! (the resume's own turn, [`Engine::reconcile_target`]) and the `RECHECK` period, which is what
+//! (the resume's own turn, [`Engine::reconcile_target`], which on a PostgreSQL target only records
+//! what this pass then sends, #782) and the `RECHECK` period, which is what
 //! brings back an index the operator dropped by hand and drops one the definition stopped
 //! declaring. An index the table carries that is neither one of the engine's keys nor named by the
 //! view's built record is the OPERATOR'S and is left exactly where it is.
