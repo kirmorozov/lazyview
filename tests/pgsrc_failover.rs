@@ -725,7 +725,7 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
                 .expect("the slot name is one lazyview accepts")
                 .current()
                 .await?
-                .map_or(true, |st| !st.active))
+                .is_none_or(|st| !st.active))
         },
     )
     .await
