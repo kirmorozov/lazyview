@@ -1680,6 +1680,7 @@ impl Engine {
             decl_due: Some(Instant::now()),
             decl_round: None,
             decl_fails: 0,
+            idx_waits: Default::default(),
             // A fresh build creates its declarations on the shadow table (`apply_shadow`), so the
             // table that is swapped in already carries them: nothing is owed yet.
             decl_pending: false,
