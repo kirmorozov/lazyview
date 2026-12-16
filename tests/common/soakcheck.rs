@@ -988,7 +988,7 @@ pub fn counters(eng: &Engine, since: &Snapshot) -> Vec<(&'static str, u64)> {
 /// The counters that must never rise in a soak. `full_rebuilds` has the documented cases of F5
 /// (first builds, `Full`/`Chained` refreshes, the XA line), and `target_catchups` / `lag_over_budget`
 /// are what a target-down event has to produce (`regressions.rs:3937`), so their own event asserts
-/// them; these four have no documented case at all.
+/// them; these four rise only where [`budget_problems`] finds the chaos event that owns the rise.
 pub const HARD_BUDGET: &[&str] = &[
     "refresh_errors",
     "plans_timed_out",
@@ -1119,8 +1119,12 @@ pub struct Budget {
 /// streaming and exact afterwards (unchanged, `soakchaos::run_event`), the decision is written into
 /// the check row so an auditor sees counter, window and event, and any rise with no such event in
 /// flight — at any level, on any engine — fails exactly as before. The production signal stands: an
-/// unattributed fence is still a hard failure. The other three counters have no documented case and
-/// are untouched.
+/// unattributed fence is still a hard failure.
+///
+/// The other case is the source outage ([`Attribution::source_outage_began`]): the refreshes due while
+/// the server is down fail and are retried (`refresh_errors`), and the write that was in flight is
+/// fenced (`supervisor_zombie_kills`). Both belong to the one check that ends the event, which still
+/// has to find every view exact. The other two counters have no documented case and are untouched.
 pub fn budget_problems(
     counters: &[(&'static str, u64)],
     attribution: &mut Attribution,
@@ -1133,6 +1137,15 @@ pub fn budget_problems(
         };
         if *v <= attribution.seen.get(*n).copied().unwrap_or(0) {
             continue; // not a rise: an earlier check accounted for this value already
+        }
+        let outage = attribution.outages.iter().find(|o| o.ended.is_none());
+        if let (Some(o), "refresh_errors" | "supervisor_zombie_kills") = (outage, *n) {
+            out.attributed.push(format!(
+                "counter {n} = {v}, owned by the source outage that began {}",
+                o.began
+            ));
+            attribution.seen.insert(*n, *v);
+            continue;
         }
         if *n == "supervisor_zombie_kills" {
             if let Some(f) = attribution.owner(now) {
@@ -1531,8 +1544,30 @@ mod tests {
         );
     }
 
-    /// The other three hard-budget counters have no documented case at all: a live stop window
-    /// owns nothing of them, and an unattributed rise is reported by every check that reads it.
+    /// A source outage owns the failed refreshes and the fence in the check that ends it, and nothing
+    /// else there; a rise after it is nobody's.
+    #[test]
+    fn budget_attribution_owns_a_source_outage_while_it_lasts() {
+        let mut t = smoke2(1);
+        t[1].1 = 23; // refresh_errors
+        let mut a = Attribution::default();
+        a.source_outage_began(1_000);
+        let b = budget_problems(&t, &mut a, 1_040);
+        assert!(b.problems.is_empty() && b.attributed.len() == 2, "{b:?}");
+        a.source_outage_ended(1_041);
+        let b = budget_problems(&t, &mut a, 1_100);
+        assert!(b.problems.is_empty() && b.attributed.is_empty(), "{b:?}");
+        t[1].1 = 24;
+        let b = budget_problems(&t, &mut a, 1_200);
+        assert_eq!(b.problems, ["counter refresh_errors rose to 24"]);
+        t[2].1 = 1; // plans_timed_out
+        a.source_outage_began(1_300);
+        let b = budget_problems(&t, &mut a, 1_310);
+        assert_eq!(b.problems, ["counter plans_timed_out rose to 1"]);
+    }
+
+    /// The other three hard-budget counters belong to no stop or crash: a live stop window owns
+    /// nothing of them, and an unattributed rise is reported by every check that reads it.
     #[test]
     fn budget_attribution_leaves_the_other_counters_hard() {
         let mut t = smoke2(0);
