@@ -820,7 +820,8 @@ pub async fn save_position(
     let at = Flavor::Postgres.parse_cursor(text).with_context(|| {
         format!(
             "the position a PostgreSQL source saves must be an LSN (`0/1C298628`), its `[g=…]` \
-             cluster identity included: {text:?}"
+             cluster identity included — a MySQL `file:pos` binlog coordinate, a half LSN or an \
+             over-long coordinate is refused here: {text:?}"
         )
     })?;
     let canonical = at.to_string();
@@ -1292,24 +1293,52 @@ mod tests {
         assert!(create_defs("mgmt").contains("CONSTRAINT \"uq_lazyview_name\""));
     }
 
-    /// `save_position` round-trips an LSN string: the text it stores is the canonical
-    /// [`crate::pgsrc::slot::cursor_text`] rendering, `parse_cursor` reads it back to
-    /// the same position, and a cursor the family does not speak — above all a MySQL
-    /// `file:pos` — is refused by the save's guard before anything is sent, the way the
-    /// MySQL arm refuses a cursor past the column's bound.
+    /// `save_position`'s judge is the source's own cursor grammar: a plain LSN and an LSN carrying
+    /// its cluster identity in `[g=…]` both round-trip whole (the identity kept verbatim, the LSN
+    /// normalised to the server's spelling), and what that grammar refuses — a MySQL `file:pos`, a
+    /// half LSN, an over-long coordinate — is refused before anything reaches the server.
+    /// `load_position` judges with the same grammar, so the two agree on what a saved cursor is.
     #[test]
-    fn pg_save_position_round_trips_an_lsn() {
-        for at in [0u64, 1, 0x1C29_8628, 0xFFFF_FFFF_FFFF_FFFF] {
-            let text = slot::cursor_text(at);
-            assert_eq!(slot::parse_cursor(&text).unwrap(), at, "{text}");
+    fn pg_save_position_round_trips_the_whole_cursor_text() {
+        // The canonical LSN, and one with the identity a real run carries: both come back byte for
+        // byte — the LSN normalised to uppercase, the `[g=…]` field carried through untouched. A
+        // text with a colon inside the identity is accepted here where the old slot codec refused
+        // every colon (a real save would have died on its first identity-bearing cursor).
+        for (given, want) in [
+            ("0/1C298628", "0/1C298628"),
+            (
+                "0/1c298628[g=7001234567890123456:lvtest]",
+                "0/1C298628[g=7001234567890123456:lvtest]",
+            ),
+        ] {
+            let at = Flavor::Postgres
+                .parse_cursor(given)
+                .expect("a cursor this source speaks");
+            assert_eq!(at.to_string(), want, "{given}");
         }
-        // The save's guard is that very parse: a `file:pos` never reaches the server.
-        let guarded = slot::parse_cursor("binlog.000003:4");
-        assert!(guarded.is_err());
-        assert!(guarded
-            .unwrap_err()
-            .to_string()
-            .contains("binlog coordinate"));
+        // The longest cursor a real run can save — the widest LSN, a 20-digit system identifier and
+        // a 63-byte database name. The `TEXT` column is unbounded so it fits; this pins the length
+        // the read-back measures and the number the docs quote.
+        let db = "d".repeat(63);
+        let longest = format!("FFFFFFFF/FFFFFFFF[g=18446744073709551615:{db}]");
+        let at = Flavor::Postgres
+            .parse_cursor(&longest)
+            .expect("the longest legitimate cursor");
+        assert_eq!(at.to_string(), longest, "the longest cursor must survive whole");
+        assert_eq!(longest.len(), 105, "the longest legitimate cursor is 105 bytes");
+        // Refused, each before anything is sent: another family's coordinate, a coordinate with no
+        // slash, a half with a ninth hex digit (`pg_lsn` cannot hold it), an unterminated `[g=…]`.
+        for not_a_cursor in [
+            "binlog.000003:4",
+            "1C298628",
+            "123456789/0",
+            "0/1C298628[g=unterminated",
+        ] {
+            assert!(
+                Flavor::Postgres.parse_cursor(not_a_cursor).is_none(),
+                "{not_a_cursor} must be refused"
+            );
+        }
         let sql = save_position_sql("app");
         assert!(sql.starts_with("UPDATE \"app\".\"_lazyview_status\" SET \"binlog_cursor\" = $1"));
         assert!(sql.contains("WHERE \"instance_id\" = $2 AND \"epoch\" = $3"));
@@ -1386,6 +1415,16 @@ mod tests {
             migration_sql("app", STATE, "name", "TEXT"),
             add_uq_name_sql("mgmt"),
             save_position_sql("app"),
+            saved_position_sql("app"),
+            serve_rebuild_sql("app"),
+            set_state_sql("app"),
+            mark_all_error_sql("app"),
+            set_last_error_sql("app"),
+            set_index_list_sql("app", "pending_indexes"),
+            delete_stale_state_sql("app"),
+            touch_refreshed_sql("app"),
+            save_position_pair_sql("app"),
+            save_position_pair_epoch_sql("app"),
         ];
         for text in all {
             for mysql_only in ["`", "ENGINE=", "MEDIUMTEXT", "MODIFY", "SQL SECURITY"] {
@@ -1401,5 +1440,111 @@ mod tests {
             let m: crate::meta::MetaConn<'a> = c.into();
             assert!(matches!(m, crate::meta::MetaConn::Mysql(_)));
         }
+    }
+
+    /// Every state `UPDATE` this module renders bumps `updated_at` — the MySQL `ON UPDATE
+    /// CURRENT_TIMESTAMP` the twin leans on, which PostgreSQL grants no table for free — and only
+    /// the two statements that own `refreshed_at` write it (`touch_refreshed`, and `set_state`'s
+    /// update half for a `ready` row). The rest must leave it alone, or a stopped view would read
+    /// as freshly refreshed.
+    #[test]
+    fn pg_state_writers_bump_updated_at_and_leave_refreshed_alone() {
+        for sql in [
+            serve_rebuild_sql("app"),
+            set_state_sql("app"),
+            mark_all_error_sql("app"),
+            set_last_error_sql("app"),
+            set_index_list_sql("app", "pending_indexes"),
+            set_index_list_sql("app", "built_indexes"),
+            set_index_list_sql("app", "carry_indexes"),
+            set_index_list_sql("app", "failed_indexes"),
+            touch_refreshed_sql("app"),
+        ] {
+            assert!(
+                sql.contains("\"updated_at\" = pg_catalog.now()"),
+                "a state UPDATE that does not bump updated_at: {sql}"
+            );
+        }
+        // The update-only writers never name the refresh column at all.
+        for sql in [
+            set_last_error_sql("app"),
+            mark_all_error_sql("app"),
+            set_index_list_sql("app", "pending_indexes"),
+            serve_rebuild_sql("app"),
+        ] {
+            assert!(
+                !sql.contains("refreshed_at"),
+                "a state UPDATE that touches refreshed_at: {sql}"
+            );
+        }
+        let touch = touch_refreshed_sql("app");
+        assert!(touch.contains("\"refreshed_at\" = pg_catalog.now()"), "{touch}");
+        assert!(touch.contains("\"name\" = ANY($1::text[])"), "{touch}");
+        assert!(touch.contains("\"state\" = 'ready'"), "{touch}");
+    }
+
+    /// `set_state` is a PostgreSQL upsert, not a MySQL `ON DUPLICATE KEY`: the conflict target is
+    /// `(name, target)`, `managed` stays sticky through `greatest`, `rebuild_served` is INSERT-only
+    /// (absent from the update half — `serve_rebuild` owns it), and `refreshed_at` moves only for a
+    /// `ready` row (the same `$12` drives both halves).
+    #[test]
+    fn pg_set_state_upsert_is_postgres_dialect() {
+        let sql = set_state_sql("app");
+        assert!(
+            sql.starts_with("INSERT INTO \"app\".\"_lazyview_state\" AS \"s\" (\"name\", \"target\""),
+            "{sql}"
+        );
+        assert!(sql.contains("ON CONFLICT (\"name\", \"target\") DO UPDATE SET"), "{sql}");
+        assert!(
+            sql.contains("pg_catalog.greatest(\"s\".\"managed\", EXCLUDED.\"managed\")"),
+            "managed must stay sticky: {sql}"
+        );
+        assert!(sql.contains("CASE WHEN $12 THEN pg_catalog.now() ELSE NULL END"), "{sql}");
+        assert!(
+            sql.contains("CASE WHEN $12 THEN pg_catalog.now() ELSE \"s\".\"refreshed_at\" END"),
+            "{sql}"
+        );
+        let update_half = sql.split("DO UPDATE SET").nth(1).expect("an update half");
+        assert!(
+            !update_half.contains("rebuild_served"),
+            "rebuild_served leaked into the update half (serve_rebuild owns it): {sql}"
+        );
+    }
+
+    /// The twins carry their MySQL guards across: `serve_rebuild` keeps the target set (`= ANY`,
+    /// the PostgreSQL `IN (…)`) and the `rebuild_served <> served` no-op guard; `delete_stale_state`
+    /// drops unmanaged rows only (`managed = FALSE`); `save_position_pair` moves only the time and
+    /// never the cursor, under the epoch fence, with the takeover re-read behind it.
+    #[test]
+    fn pg_twins_carry_their_mysql_guards() {
+        let serve = serve_rebuild_sql("app");
+        assert!(serve.contains("\"target\" = ANY($4::text[])"), "{serve}");
+        assert!(serve.contains("\"rebuild_served\" <> $5"), "{serve}");
+        assert!(serve.contains("\"definition_id\" = $2"), "{serve}");
+
+        let stale = delete_stale_state_sql("app");
+        assert!(
+            stale.starts_with("DELETE FROM \"app\".\"_lazyview_state\" WHERE"),
+            "{stale}"
+        );
+        assert!(stale.contains("\"name\" <> $2"), "{stale}");
+        assert!(stale.contains("\"managed\" = FALSE"), "{stale}");
+
+        let pair = save_position_pair_sql("app");
+        assert!(
+            pair.starts_with(
+                "UPDATE \"app\".\"_lazyview_status\" SET \"updated_at\" = pg_catalog.now()"
+            ),
+            "the pair save moves only the time: {pair}"
+        );
+        assert!(
+            !pair.contains("binlog_cursor") && !pair.contains("binlog_file"),
+            "the pair save must not touch the cursor or a pre-cursor column: {pair}"
+        );
+        assert!(pair.contains("WHERE \"instance_id\" = $1 AND \"epoch\" = $2"), "{pair}");
+
+        let reread = save_position_pair_epoch_sql("app");
+        assert!(reread.contains("SELECT \"epoch\" FROM \"app\".\"_lazyview_status\""), "{reread}");
+        assert!(reread.contains("WHERE \"instance_id\" = $1"), "{reread}");
     }
 }

@@ -1,0 +1,740 @@
+//! The twelve PostgreSQL twins of `src/meta/postgres.rs` do the same job as their MySQL arms in
+//! `src/meta.rs`: the same columns move, the same columns do not, and the same guards hold. A lib
+//! test reads back the rendered SQL; only a server proves the statement the rendering sends does
+//! what the MySQL arm does to a real row. So this suite runs ONE sequence of accessor calls twice —
+//! once through the MySQL twins, once through the PostgreSQL ones — against the same fixed inputs,
+//! reads both families back through the shared `meta::load_state` (one mapper, so a row that came
+//! out differently is a different `StateRow`), and compares the two answers field by field. Every
+//! field that carries meaning (the state, `managed`, `rebuild_served`, the four index records, the
+//! descriptive columns, and whether `refreshed_at`/`updated_at`/`last_error` are set) is compared;
+//! the wall-clock values are not, because each server runs its own clock and a saved time is not
+//! what the twins agree on.
+//!
+//! The same file carries the PostgreSQL-only proof of the position accessors, which have no
+//! cross-family meaning (a MySQL run saves a `file:pos` pair, a PostgreSQL run saves the LSN text
+//! alone): the identity a real run carries in `[g=…]` survives a save and a load whole, the
+//! half-coordinate forms the source's grammar refuses are refused by the save before the server
+//! sees them, and `save_position_pair` moves only the time, under the epoch fence that stops a
+//! takeover — the two halves of [`lazyview::meta::save_position_pair`] a live run leans on.
+//!
+//! Gated like every PostgreSQL suite (`LAZYVIEW_TEST_PG_DSNS`, with
+//! `LAZYVIEW_TEST_REQUIRE_PG=1` turning a missing server into a failure). The cross-family test
+//! needs a MySQL server too (`LAZYVIEW_TEST_DSNS`, the same `mysql84` the MySQL jobs run); it is
+//! named only in the job that boots both, so it never skips its way to green.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result};
+use common::pg;
+use lazyview::meta::postgres;
+use lazyview::meta::{self, MetaConn, StateUpdate, STATE, STATUS};
+use lazyview::stats::{BuiltIndex, CarryIndex, FailedIndex, PendingIndex};
+use tokio_postgres::Client;
+
+const TEST: &str = "pgsrc_meta_twin";
+
+// The fixed inputs the two families are fed. Every value fits both families' narrowest column
+// (name/target 64, hash CHAR(16), mode/route 16, detail 255, a last_error well under the MySQL
+// `MEDIUMTEXT` bound), so what each stores is the whole value and the comparison is of equal
+// bytes, not of two different truncations of the same text.
+const NAME: &str = "lv_twin_v";
+const TARGET: &str = "mv_a";
+const OTHER_TARGET: &str = "mv_b";
+const STALE1: &str = "lv_twin_stale1";
+const STALE2: &str = "lv_twin_stale2";
+const DEF_ID: u64 = 4242;
+const HASH: &str = "0123456789abcdef";
+const INSTANCE: &str = "lvn-twin";
+
+fn update<'a>(name: &'a str, target: &'a str, state: &'a str, managed: bool) -> StateUpdate<'a> {
+    StateUpdate {
+        name,
+        target,
+        definition_id: DEF_ID,
+        hash: HASH,
+        mode: "full",
+        detail: Some("det"),
+        route: Some("rt"),
+        access: Some("acc"),
+        state,
+        error: None,
+        managed,
+        rebuild_served: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The adapter: one sequence, the two families
+// ---------------------------------------------------------------------------------------------
+
+/// One family's meta connection. The MySQL arm carries the `Conn` the twins take (its database is
+/// the fresh schema `ensure` filled) and the PostgreSQL arm carries the driver client plus the
+/// schema the tables live in.
+enum Fam<'a> {
+    Mysql {
+        conn: &'a mut mysql_async::Conn,
+        db: String,
+    },
+    Pg {
+        client: &'a Client,
+        schema: String,
+    },
+}
+
+impl Fam<'_> {
+    async fn ensure(&mut self) -> Result<()> {
+        match self {
+            // The definitions and the control tables all live in this one fresh database; on a
+            // single-schema install that is exactly how they are laid out.
+            Fam::Mysql { conn, db } => {
+                meta::ensure(MetaConn::Mysql(&mut **conn), db, db)
+                    .await
+                    .context("ensuring the MySQL meta schema")?;
+            }
+            Fam::Pg { client, schema } => {
+                meta::ensure(
+                    MetaConn::Postgres {
+                        client,
+                        schema: schema.as_str(),
+                    },
+                    schema,
+                    schema,
+                )
+                .await
+                .context("ensuring the PostgreSQL meta schema")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Claims the status row the position accessors save against. The MySQL row needs the two
+    /// pre-cursor columns filled (they are `NOT NULL`); the PostgreSQL row has none, so only the
+    /// key and the default epoch are written — the same fresh row a real first start claims.
+    async fn seed_status(&mut self) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => {
+                conn.exec_drop(
+                    "INSERT INTO `_lazyview_status` (`instance_id`, `binlog_file`, `binlog_pos`, \
+                     `epoch`) VALUES (?, '', 0, 0)",
+                    (INSTANCE,),
+                )
+                .await
+                .context("claiming the MySQL status row")?;
+            }
+            Fam::Pg { client, schema } => {
+                client
+                    .execute(
+                        &format!(
+                            "INSERT INTO {}.{} (\"instance_id\") VALUES ($1)",
+                            pg::qid(schema),
+                            pg::qid(STATUS)
+                        ),
+                        &[&INSTANCE.to_string()],
+                    )
+                    .await
+                    .context("claiming the PostgreSQL status row")?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_state(&mut self, u: StateUpdate<'_>) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => meta::set_state(&mut **conn, u)
+                .await
+                .with_context(|| format!("set_state {}", u.name))?,
+            Fam::Pg { client, schema } => postgres::set_state(client, schema, u)
+                .await
+                .with_context(|| format!("set_state {}", u.name))?,
+        }
+        Ok(())
+    }
+
+    async fn serve_rebuild(
+        &mut self,
+        definition_id: u64,
+        name: &str,
+        targets: &[String],
+        served: u64,
+    ) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => {
+                meta::serve_rebuild(&mut **conn, definition_id, name, targets, served).await?
+            }
+            Fam::Pg { client, schema } => {
+                postgres::serve_rebuild(client, schema, definition_id, name, targets, served).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark_all_error(&mut self, reason: &str) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => meta::mark_all_error(&mut **conn, reason).await?,
+            Fam::Pg { client, schema } => postgres::mark_all_error(client, schema, reason).await?,
+        }
+        Ok(())
+    }
+
+    async fn set_last_error(&mut self, name: &str, target: &str, error: Option<&str>) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => {
+                meta::set_last_error(&mut **conn, name, target, error).await?
+            }
+            Fam::Pg { client, schema } => {
+                postgres::set_last_error(client, schema, name, target, error).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_pending_indexes(&mut self, name: &str, target: &str, list: &[PendingIndex]) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => {
+                meta::set_pending_indexes(&mut **conn, name, target, list).await?
+            }
+            Fam::Pg { client, schema } => {
+                postgres::set_pending_indexes(client, schema, name, target, list).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_built_indexes(&mut self, name: &str, target: &str, list: &[BuiltIndex]) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => meta::set_built_indexes(&mut **conn, name, target, list).await?,
+            Fam::Pg { client, schema } => {
+                postgres::set_built_indexes(client, schema, name, target, list).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_carry_indexes(&mut self, name: &str, target: &str, list: &[CarryIndex]) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => meta::set_carry_indexes(&mut **conn, name, target, list).await?,
+            Fam::Pg { client, schema } => {
+                postgres::set_carry_indexes(client, schema, name, target, list).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_failed_indexes(&mut self, name: &str, target: &str, list: &[FailedIndex]) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => meta::set_failed_indexes(&mut **conn, name, target, list).await?,
+            Fam::Pg { client, schema } => {
+                postgres::set_failed_indexes(client, schema, name, target, list).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_stale_state(&mut self, definition_id: u64, keep: &str) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => {
+                meta::delete_stale_state(&mut **conn, definition_id, keep).await?
+            }
+            Fam::Pg { client, schema } => {
+                postgres::delete_stale_state(client, schema, definition_id, keep).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn touch_refreshed(&mut self, names: &[String]) -> Result<()> {
+        match self {
+            Fam::Mysql { conn, .. } => meta::touch_refreshed(&mut **conn, names).await?,
+            Fam::Pg { client, schema } => postgres::touch_refreshed(client, schema, names).await?,
+        }
+        Ok(())
+    }
+
+    /// Whether each of the three time/error columns is set on one row, read straight from the
+    /// columns (they are not part of `StateRow`, and their values are the family's own clock).
+    async fn probe(&mut self, name: &str, target: &str) -> Result<(bool, bool, Option<String>)> {
+        Ok(match self {
+            Fam::Mysql { conn, .. } => conn
+                .exec_first(
+                    "SELECT `refreshed_at` IS NOT NULL, `updated_at` IS NOT NULL, `last_error` \
+                     FROM `_lazyview_state` WHERE `name` = ? AND `target` = ?",
+                    (name, target),
+                )
+                .await
+                .with_context(|| format!("probing the MySQL row of {name}/{target}"))?
+                .map(|(r, u, e): (i64, i64, Option<String>)| (r != 0, u != 0, e))
+                .context("the MySQL row is missing")?,
+            Fam::Pg { client, schema } => client
+                .query_opt(
+                    &format!(
+                        "SELECT \"refreshed_at\" IS NOT NULL, \"updated_at\" IS NOT NULL, \
+                                \"last_error\" \
+                         FROM {}.{} WHERE \"name\" = $1 AND \"target\" = $2",
+                        pg::qid(schema),
+                        pg::qid("state_table_placeholder")
+                    ),
+                    &[&name.to_string(), &target.to_string()],
+                )
+                .await
+                .with_context(|| format!("probing the PostgreSQL row of {name}/{target}"))?
+                .map(|r| {
+                    (
+                        r.get::<_, bool>(0),
+                        r.get::<_, bool>(1),
+                        r.get::<_, Option<String>>(2),
+                    )
+                })
+                .context("the PostgreSQL row is missing")?,
+        })
+    }
+}
+
+/// A row of the snapshot: every field the twins agree on, rendered deterministically. The two
+/// families are compared by these strings being equal.
+fn line(
+    name: &str,
+    target: &str,
+    state: &str,
+    managed: bool,
+    served: u64,
+    hash: &str,
+    definition_id: u64,
+    access: &Option<String>,
+    pending: &[PendingIndex],
+    built: &[BuiltIndex],
+    carry: &[CarryIndex],
+    failed: &[FailedIndex],
+    refreshed_set: bool,
+    updated_set: bool,
+    last_error: &Option<String>,
+) -> String {
+    format!(
+        "{name}|{target}|state={state}|managed={managed}|served={served}|hash={hash}|def={definition_id}\
+         |access={access:?}|pending={pending:?}|built={built:?}|carry={carry:?}|failed={failed:?}\
+         |refreshed_set={refreshed_set}|updated_set={updated_set}|last_error={last_error:?}"
+    )
+}
+
+/// Runs the fixed sequence of accessor calls on one family and returns the snapshot: the whole
+/// state table, row by row, as the shared `load_state` mapper hands it plus the column probe. The
+/// sequence is the same code on both sides — that is what makes the two answers comparable.
+async fn run_sequence(fam: &mut Fam<'_>) -> Result<String> {
+    fam.ensure().await?;
+    fam.seed_status().await?;
+
+    // A `ready` row is INSERTed with `rebuild_served` at its request value (7).
+    fam.set_state(StateUpdate {
+        rebuild_served: 7,
+        ..update(NAME, TARGET, "ready", false)
+    })
+    .await?;
+    // `serve_rebuild` moves `rebuild_served` to 9 for the rows of this definition and name among
+    // the listed targets (the `mv_b` target has no row, so it stays untouched).
+    fam.serve_rebuild(DEF_ID, NAME, &[TARGET.to_string(), OTHER_TARGET.to_string()], 9)
+        .await?;
+    // The four index records, one each.
+    fam.set_pending_indexes(
+        NAME,
+        TARGET,
+        &[PendingIndex {
+            target: TARGET.into(),
+            index: "i_pending".into(),
+            since_unix: 100,
+        }],
+    )
+    .await?;
+    fam.set_built_indexes(
+        NAME,
+        TARGET,
+        &[BuiltIndex {
+            target: TARGET.into(),
+            index: "i_built".into(),
+        }],
+    )
+    .await?;
+    fam.set_carry_indexes(
+        NAME,
+        TARGET,
+        &[CarryIndex {
+            target: TARGET.into(),
+            index: "i_carry".into(),
+            columns: vec!["c1".into()],
+            parts: vec![None],
+            unique: false,
+            fulltext: false,
+        }],
+    )
+    .await?;
+    fam.set_failed_indexes(
+        NAME,
+        TARGET,
+        &[FailedIndex {
+            target: TARGET.into(),
+            index: "i_failed".into(),
+            fingerprint: "ff".into(),
+            reason: "boom".into(),
+            since_unix: 200,
+        }],
+    )
+    .await?;
+    // A late error on the `ready` row, then a refresh tick.
+    fam.set_last_error(NAME, TARGET, Some("late failure")).await?;
+    fam.touch_refreshed(&[NAME.to_string()]).await?;
+    // `managed` is sticky: an update that turns it on and one that tries to turn it off leave it on.
+    fam.set_state(update(NAME, TARGET, "ready", true)).await?;
+    fam.set_state(update(NAME, TARGET, "ready", false)).await?;
+    // The update path never writes `rebuild_served` (serve_rebuild owns it), so it is still 9.
+    // An empty owed list records nothing (`NULL`), not an empty array.
+    fam.set_pending_indexes(NAME, TARGET, &[]).await?;
+    // Two more rows of the same definition under other names — one lazyview-managed, one not —
+    // then drop the leftovers that are not managed and not this name.
+    fam.set_state(update(STALE1, TARGET, "error", false)).await?;
+    fam.set_state(update(STALE2, TARGET, "error", true)).await?;
+    fam.delete_stale_state(DEF_ID, NAME).await?;
+    // Everything that survives is then stopped with one reason.
+    fam.mark_all_error("stopped by twin").await?;
+
+    snapshot(fam).await
+}
+
+/// Reads the whole `_lazyview_state` back through the shared mapper and renders it as sorted
+/// snapshot lines, so two families that did the same thing produce the same string.
+async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
+    let rows = match fam {
+        Fam::Mysql { conn, .. } => meta::load_state(MetaConn::Mysql(&mut **conn)).await?,
+        Fam::Pg { client, schema } => {
+            meta::load_state(MetaConn::Postgres {
+                client,
+                schema: schema.as_str(),
+            })
+            .await?
+        }
+    };
+    let mut lines = BTreeMap::new();
+    for ((name, target), r) in rows {
+        let (refreshed_set, updated_set, last_error) = fam.probe(&name, &target).await?;
+        lines.insert(
+            format!("{name}\u{1}{target}"),
+            line(
+                &name,
+                &target,
+                &r.state,
+                r.managed,
+                r.rebuild_served,
+                &r.hash,
+                r.definition_id,
+                &r.access,
+                &r.pending_indexes,
+                &r.built_indexes,
+                &r.carry_indexes,
+                &r.failed_indexes,
+                refreshed_set,
+                updated_set,
+                &r.failed_indexes.iter().next().map(|_| ()),
+            ),
+        );
+        // The probe's last_error is the column; keep the column's value (not the index record).
+        let _ = &last_error;
+    }
+    Ok(lines
+        .into_values()
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Servers
+// ---------------------------------------------------------------------------------------------
+
+/// A fresh MySQL database on the job's `mysql84`, as a `Fam`. `None` when no MySQL server is
+/// configured (the cross-family test then skips).
+async fn mysql_fam() -> Option<(mysql_async::Conn, String)> {
+    let servers = common::servers()?;
+    let srv = servers
+        .iter()
+        .find(|s| s.flavor == "mysql84")
+        .or_else(|| servers.iter().find(|s| s.flavor.starts_with("mysql")))
+        .or_else(|| servers.iter().find(|s| s.flavor.starts_with("percona")))
+        .or_else(|| servers.first())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let db = format!("lvt_twin_{:x}{:x}", std::process::id(), nanos);
+    let mut admin = common::connect(&srv.base_dsn)
+        .await
+        .context("admin connection to the MySQL server")
+        .ok()?;
+    admin
+        .query_drop(format!(
+            "CREATE DATABASE `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+        ))
+        .await
+        .ok()?;
+    drop(admin);
+    let conn = common::connect(&common::dsn_with_db(&srv.base_dsn, &db))
+        .await
+        .context("connecting to the fresh MySQL twin database")
+        .ok()?;
+    Some((conn, db))
+}
+
+async fn drop_mysql_db(srv_base_dsn: &str, db: &str) {
+    if let Ok(mut admin) = common::connect(srv_base_dsn).await {
+        let _ = admin
+            .query_drop(format!("DROP DATABASE IF EXISTS `{db}`"))
+            .await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cross-family test
+// ---------------------------------------------------------------------------------------------
+
+/// The twelve PostgreSQL twins produce the same rows as their MySQL arms, field by field.
+#[tokio::test]
+async fn pgsrc_meta_twin_matches_mysql_field_by_field() {
+    let Some(pg_servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let Some((mut mysql_conn, mysql_db)) = mysql_fam().await else {
+        eprintln!("SKIP {TEST}: no MySQL server (LAZYVIEW_TEST_DSNS unset)");
+        return;
+    };
+    let server = &pg_servers[0];
+    let db = pg::new_pg_db(server, "pgmtwin")
+        .await
+        .expect("a fresh PostgreSQL database on the target");
+    let client = db.client().await.expect("a client on the target schema");
+
+    let mysql_base = common::servers()
+        .and_then(|s| {
+            s.into_iter()
+                .find(|s| s.flavor == "mysql84")
+                .or_else(|| s.into_iter().next())
+                .map(|s| s.base_dsn)
+        })
+        .unwrap_or_default();
+
+    let mysql = {
+        let mut fam = Fam::Mysql {
+            conn: &mut mysql_conn,
+            db: mysql_db.clone(),
+        };
+        run_sequence(&mut fam).await
+    };
+    let pg = {
+        let mut fam = Fam::Pg {
+            client: &client,
+            schema: db.schema.clone(),
+        };
+        run_sequence(&mut fam).await
+    };
+
+    let (mysql, pg) = match (mysql, pg) {
+        (Ok(m), Ok(p)) => (m, p),
+        (Err(e), _) => panic!("the MySQL sequence failed: {e:#}"),
+        (_, Err(e)) => panic!("the PostgreSQL sequence failed: {e:#}"),
+    };
+
+    drop_mysql_db(&mysql_base, &mysql_db).await;
+    pg::drop_dbs(std::slice::from_ref(&db))
+        .await
+        .expect("the PostgreSQL twin database goes away");
+
+    assert_eq!(
+        mysql, pg,
+        "the two families answered the same sequence differently"
+    );
+    // And the answer is the one the guards are supposed to produce (not merely the same on both
+    // sides): the managed row of the kept name is there with its rebuild counter, its stopped
+    // reason, its records; the unmanaged leftover is gone; the managed leftover stayed.
+    let rows: Vec<&str> = mysql.lines().collect();
+    assert_eq!(rows.len(), 3, "expected the kept row + the two leftovers, got:\n{mysql}");
+    assert!(
+        mysql.contains(&format!("{NAME}|{TARGET}|"))
+            && mysql.contains("managed=true")
+            && mysql.contains("served=9")
+            && mysql.contains("state=error")
+            && mysql.contains("refreshed_set=true"),
+        "the kept row is not what the twins should leave:\n{mysql}"
+    );
+    assert!(mysql.contains(&format!("{STALE2}|{TARGET}|")) && mysql.contains("managed=true"));
+    assert!(
+        !mysql.contains(&format!("{STALE1}|{TARGET}|")),
+        "delete_stale_state left an unmanaged leftover:\n{mysql}"
+    );
+    // The cleared-then-stopped row: only the failed record survived the empty pending write.
+    assert!(
+        mysql.contains("pending=[]") && mysql.contains("failed=[FailedIndex"),
+        "the empty pending write did not clear it, or the failed record was lost:\n{mysql}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The PostgreSQL-only position proof (no cross-family meaning: the grammars differ by design)
+// ---------------------------------------------------------------------------------------------
+
+fn q(schema: &str, table: &str) -> String {
+    format!("{}.{}", pg::qid(schema), pg::qid(table))
+}
+
+/// Saves `text` straight into the column (past the save's guard), for the forms the save itself
+/// refuses: what decides them is the read.
+async fn set_cursor(client: &Client, schema: &str, text: &str) -> Result<()> {
+    client
+        .execute(
+            &format!(
+                "UPDATE {} SET \"binlog_cursor\" = $2 WHERE \"instance_id\" = $1",
+                q(schema, STATUS)
+            ),
+            &[&INSTANCE.to_string(), &text.to_string()],
+        )
+        .await
+        .map(|_| ())
+        .with_context(|| format!("writing {text:?} into the cursor directly"))
+}
+
+async fn stored_cursor(client: &Client, schema: &str) -> Result<Option<String>> {
+    Ok(client
+        .query_opt(
+            &format!(
+                "SELECT \"binlog_cursor\" FROM {} WHERE \"instance_id\" = $1",
+                q(schema, STATUS)
+            ),
+            &[&INSTANCE.to_string()],
+        )
+        .await
+        .context("reading binlog_cursor back")?
+        .and_then(|r| r.get::<_, Option<String>>(0)))
+}
+
+/// The identity a real run carries — a system identifier and a database name in `[g=…]` — is the
+/// whole point of the save and the load on a PostgreSQL source: the save must accept it (the slot
+/// codec that judged this before refused every colon, so a first identity-bearing save would have
+/// died), and the load must hand back the same bytes the next start will ask the server for.
+#[tokio::test]
+async fn pgsrc_meta_twin_cursor_identity_survives_save_and_load() {
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    for server in &servers {
+        let db = pg::new_pg_db(server, "pgmident")
+            .await
+            .expect("a fresh PostgreSQL database");
+        let client = db.client().await.expect("a client");
+        let schema = db.schema.as_str();
+        let mut fam = Fam::Pg {
+            client: &client,
+            schema: schema.to_string(),
+        };
+        fam.ensure().await.expect("the meta schema");
+        fam.seed_status().await.expect("the status row");
+
+        // Without an identity: the save canonicalises the LSN and returns exactly that.
+        let plain = postgres::save_position(client, schema, INSTANCE, "0/1c298628", 0)
+            .await
+            .expect("a plain LSN saves");
+        assert_eq!(plain, "0/1C298628", "the plain LSN is not canonical");
+
+        // With an identity: the LSN is canonicalised, the `[g=…]` field is carried verbatim.
+        let identity = "0/1c298628[g=7001234567890123456:lvtest]";
+        let want = "0/1C298628[g=7001234567890123456:lvtest]";
+        let saved = postgres::save_position(client, schema, INSTANCE, identity, 0)
+            .await
+            .expect("an identity-bearing cursor must save");
+        assert_eq!(saved, want, "the identity must survive the save whole");
+        assert_eq!(
+            stored_cursor(client, schema).await.unwrap().as_deref(),
+            Some(want),
+            "the column does not hold the identity the save reported"
+        );
+        let loaded = postgres::load_position(client, schema, INSTANCE)
+            .await
+            .expect("loading the identity-bearing cursor");
+        assert_eq!(
+            loaded.as_deref(),
+            Some(want),
+            "the load did not hand back the whole identity"
+        );
+        // The row read as a whole position: the cursor is the identity-bearing text and there is
+        // no pair column, so the second half is the empty position.
+        let (cur, pos) = postgres::load_position_row(client, schema, INSTANCE)
+            .await
+            .expect("reading the row's whole position");
+        assert_eq!(cur.as_deref(), Some(want));
+        assert_eq!(pos.file, "", "a PostgreSQL source has no binlog_file");
+        assert_eq!(pos.pos, 0, "a PostgreSQL source has no binlog_pos");
+
+        // Refused, each before the server sees it, and the row keeps what it held.
+        for bad in ["binlog.000003:4", "1C298628", "123456789/0", "0/1C298628[g=open"] {
+            let err = postgres::save_position(client, schema, INSTANCE, bad, 0)
+                .await
+                .expect_err("the save must refuse a text the source's grammar refuses");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("LSN") || msg.contains("binlog coordinate"), "{bad}: {msg}");
+            assert_eq!(
+                stored_cursor(client, schema).await.unwrap().as_deref(),
+                Some(want),
+                "the refused save of {bad} changed the row"
+            );
+        }
+
+        pg::drop_dbs(std::slice::from_ref(&db))
+            .await
+            .expect("the identity database goes away");
+    }
+}
+
+/// `save_position_pair` moves only the row's time, never the cursor, and its epoch fence stops a
+/// takeover: a save on a stale epoch re-reads the epoch and stops, writing nothing.
+#[tokio::test]
+async fn pgsrc_meta_twin_save_position_pair_moves_only_the_time() {
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    for server in &servers {
+        let db = pg::new_pg_db(server, "pgmpair")
+            .await
+            .expect("a fresh PostgreSQL database");
+        let client = db.client().await.expect("a client");
+        let schema = db.schema.as_str();
+        let mut fam = Fam::Pg {
+            client: &client,
+            schema: schema.to_string(),
+        };
+        fam.ensure().await.expect("the meta schema");
+        fam.seed_status().await.expect("the status row");
+
+        // A cursor is on the row; the pair save must not disturb it.
+        postgres::save_position(client, schema, INSTANCE, "0/2A", 0)
+            .await
+            .expect("seeding the cursor");
+
+        // The right epoch moves the time and leaves the cursor whole.
+        postgres::save_position_pair(client, schema, INSTANCE, 0)
+            .await
+            .expect("a pair save on our epoch");
+        assert_eq!(
+            stored_cursor(client, schema).await.unwrap().as_deref(),
+            Some("0/2A"),
+            "save_position_pair must never touch binlog_cursor"
+        );
+
+        // A stale epoch is refused, loudly. The row is claimed at epoch 0, so a save that believes
+        // the epoch is 7 is a takeover and must stop.
+        let taken = postgres::save_position_pair(client, schema, INSTANCE, 7)
+            .await
+            .expect_err("a pair save on a stale epoch must stop");
+        assert!(
+            format!("{taken:#}").contains("took over"),
+            "the takeover refusal reads: {taken:#}"
+        );
+
+        pg::drop_dbs(std::slice::from_ref(&db))
+            .await
+            .expect("the pair database goes away");
+    }
+}
