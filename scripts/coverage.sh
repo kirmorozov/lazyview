@@ -383,8 +383,13 @@ mode_unit() {
   local manifest="$bins/ci-manifest.tsv"
   mkdir -p "$prof" "$ROOT/$LV_TEST_LOGS"; : > "$prof/suite-summary-${COV_TAG:?the job names its profile set with COV_TAG}.txt"
   export LLVM_PROFILE_FILE="$prof/%p-%4m.${COV_TAG}.profraw"
+  # `scale_check::core_scale` is skipped here for the reason ci.yml's `unit tests` step gives: it is the
+  # nightly's release benchmark of the dedup core (.github/workflows/nightly.yml, job `scale`), and one
+  # debug run of the sweep is 13 minutes of this job -- 823 s of an 841 s lib run, measured 2026-12-14.
+  # It adds nothing to the number either: its LEGS row in scripts/ci-cells.sh is `none`, and rule 6b of
+  # this file's map self-test refuses a lib run of this script that forgets the skip.
   ci_run unit.log lib lazyview -- --test-threads=1 --color never \
-    --skip burst_multi_chunk_scale --skip plan_renderings_formulations
+    --skip burst_multi_chunk_scale --skip plan_renderings_formulations --skip scale_check::core_scale
   # The two tests the `unit tests` job keeps out of that step and runs by name (C4: a filtered or ignored test
   # must run for real somewhere). Both execute production code, so they belong in the unit number.
   ci_run unit-burst.log lib -- --test-threads=1 --color never --include-ignored \
