@@ -1549,30 +1549,41 @@ fn targets_pg_target_down_does_not_hold_the_others() {
     });
 }
 
-/// Issue #772: a target write the PostgreSQL server answered with a deadlock (SQLSTATE 40P01) is
-/// retried, exactly as a MySQL 1213 is. The deadlock is not simulated — this session and the
-/// engine's own write backend take the same rows of `links` in opposite orders:
+/// Issue #772, on a real server: a target write the PostgreSQL server deadlocked is repeated
+/// under `Policy::STATEMENTS` exactly as MySQL's 1213 is, and the rows land.
 ///
-/// 1. this session locks the LAST row of a batch, and every row outside the batch (300 of them),
-///    so that when the server chooses the victim by the locks a transaction holds it is the
-///    engine's backend and not this one;
-/// 2. the source loses the batch, and the engine's one `DELETE … WHERE (id) IN (…)`
-///    (`target::postgres::delete_keys_on`, which takes the row locks in the sorted key order of
-///    #331) locks the batch from its first row and stops on the row this session holds;
-/// 3. this session then asks for the batch's other rows: a cycle, and after `deadlock_timeout`
-///    (1 s, well inside the write session's 5 s `lock_timeout` of #416) the server aborts one of
-///    the two with 40P01.
+/// Which side PostgreSQL aborts is not a lottery, and it is not InnoDB's "most locks held": the
+/// backend that RUNS the deadlock check aborts its own transaction, and a backend runs that check
+/// once, `deadlock_timeout` (1 s on the test servers) after it began waiting for a lock. Measured
+/// on the pinned image (the four cases are in the PR body): the side already waiting loses
+/// whichever side holds more rows, and a cycle that closes after that waiter's single check stays
+/// undetected until the waiter meets its own `lock_timeout`. So the test arranges the timing
+/// instead of sampling it:
 ///
-/// The verdict is the engine's own retry of the deadlocked statement: `supervisor_retries` and
-/// `supervisor_overload_errors` move only in `supervisor::next_try`, the one place that repeats an
-/// op it calls overload. Before #772 a 40P01 was no code of that list, so the counters stay at
-/// zero however the rows later land (a following flush is not the statement retry this issue is
-/// about) — that is the red of this case. Then this session commits and the whole view is compared
-/// with the source: the retried DELETE did its work and nothing else moved. An attempt whose cycle
-/// the server did not pick (this session became the victim, or the engine was never blocked) is
-/// driven again on a fresh batch; a run that never arranged one real deadlock says so instead of
-/// passing vacuously.
+///  1. this session holds the row the engine's DELETE asks for LAST, which makes the engine the
+///     backend that began waiting first and its check the first one due;
+///  2. the cycle closes only once `pg_stat_activity` has been seen showing that wait — a poll of
+///     50 ms, so the cycle exists well before the engine's check runs;
+///  3. this session then asks for the rows the engine already holds: the two sides walking the
+///     same keys in opposite orders, which is what makes a cycle rather than a queue.
+///
+/// The judgment is `supervisor_retries`, which only `next_try` moves: on a tree without the fix's
+/// one line of wiring it stays at 0 no matter how many later flushes land the rows, which is the
+/// fail-before's red. Then this session lets its locks go, the engine's repeated statement
+/// finishes, and [`verify_targets`] compares the whole view with the source.
+///
+/// Neither session raises its own `deadlock_timeout`, on purpose: it looks like the arrangement
+/// needs exactly that, and the probe shows the opposite. A check is one-shot per wait, so when a
+/// cycle closes late this session's deferred check is the only one left that could still see it;
+/// defer it and the engine's waiter dies of its own 5 s `lock_timeout` instead — a `55P03`, the one
+/// code #763 keeps out of this retry on purpose. A late cycle should cost a round, not the proof.
+///
+/// A host loaded enough that step 2's poll arrives after the engine's check already ran makes this
+/// session the server's pick instead; that is detected and the arrangement driven again on a fresh
+/// batch of keys until the proof is in hand or the time budget runs out. Every round's outcome is
+/// named in the failure, so "we never got there" can never read as a pass.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn targets_pg_write_deadlock_is_retried() {
     let Some(pgs) = pg::servers_or_skip("targets_pg_write_deadlock_is_retried") else {
         return;
@@ -1580,12 +1591,12 @@ fn targets_pg_write_deadlock_is_retried() {
     scenario("targets_pg_write_deadlock_is_retried", move |ctx| {
         let pgs1 = pgs.clone();
         async move {
-            // One DELETE of BATCH rows is one statement, and every one of its row locks is one
-            // victim's "locks held". ATTEMPTS batches of fresh ids are in reserve for the attempts
-            // the server decides the other way round.
+            // One round's keys are one chunk's DELETE: one statement, one key order (#331), so the
+            // rows the engine holds when it meets the one this session keeps are the cycle's other
+            // half. Everything is above the seeded rows, so each round can burn a fresh batch.
             const BATCH: usize = 40;
-            const ATTEMPTS: u32 = 6;
-            const KEEP: u32 = 300;
+            const SEED: u32 = 300;
+            const RESERVE: u32 = 4000;
             let src = ctx.new_db("tg_pgdl_src").await?;
             let pgdb = pg::new_pg_db(&pgs1[0], "tg_pgdl").await?;
             let mut c = src.conn().await?;
@@ -1598,12 +1609,9 @@ fn targets_pg_write_deadlock_is_retried() {
                 ],
             )
             .await?;
-            let batches: Vec<Vec<u32>> = (0..ATTEMPTS)
-                .map(|k| (1000 + k * BATCH as u32)..(1000 + (k + 1) * BATCH as u32))
-                .map(|r| r.collect())
-                .collect();
-            let rows = (1..=KEEP)
-                .chain(batches.iter().flatten().copied())
+            let ids: Vec<u32> = (SEED + 1..SEED + 1 + RESERVE).collect();
+            let rows = ids
+                .iter()
                 .map(|id| format!("({},{},{})", id, (id % 3) + 1, id))
                 .collect::<Vec<_>>()
                 .join(",");
@@ -1629,20 +1637,20 @@ fn targets_pg_write_deadlock_is_retried() {
 
             let table = format!("\"{}\".\"links\"", pgdb.schema);
             let base = eng.snapshot().supervisor_retries;
-            let (mut arranged, mut retried, mut victims, mut never_blocked, mut wedged) =
-                (0u32, false, 0, 0, 0);
-
-            /// One statement of this session, bounded: a session that cannot even ask for its own
-            /// rows stands behind a backend that outlived an earlier attempt, and that attempt is
-            /// driven again on a fresh batch instead of hanging the suite.
-            async fn say(b: &tokio_postgres::Client, what: &str, sql: &str) -> Result<u64> {
-                tokio::time::timeout(Duration::from_secs(30), b.execute(sql, &[]))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("{what}: 30 s of silence for `{sql}`"))?
-                    .with_context(|| format!("{what}: `{sql}`"))
-            }
-
-            for (k, batch) in batches.iter().enumerate() {
+            let mut notes: Vec<String> = Vec::new();
+            let mut proof = false;
+            let mut rounds = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(300);
+            let mut fresh = ids.chunks_exact(BATCH);
+            // Bounded by the wall clock and by the proof, never by a count of tries: a round is not
+            // a spin of the same dice, it is a fresh set of keys for the same arrangement, and the
+            // only reason to stop early is running out of them.
+            while !proof && std::time::Instant::now() < deadline {
+                let Some(batch) = fresh.next().map(<[u32]>::to_vec) else {
+                    notes.push("the reserve of fresh keys ran out".to_string());
+                    break;
+                };
+                rounds += 1;
                 let last = *batch.last().expect("a non-empty batch");
                 let all = batch
                     .iter()
@@ -1654,74 +1662,43 @@ fn targets_pg_write_deadlock_is_retried() {
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
-                // A session of our own, outside the engine's write pool: the other half of the
-                // deadlock, and the one the witness watches (the witness dials a THIRD session, so
-                // `pg_backend_pid()` excludes only itself, and this session is `idle in
-                // transaction`, never the `active` + Lock row the poll looks for).
-                let b = pg::connect(&pgdb.dsn).await?;
-                let mut give_up = |what: &str, e: anyhow::Error| {
-                    wedged += 1;
-                    ctx.log(format!("attempt {}: {what}: {e:#}", k + 1));
-                };
-                if let Err(e) = b.batch_execute("BEGIN").await.context("BEGIN") {
-                    give_up("beginning the blocking transaction", e);
-                    drop(b);
-                    continue;
-                }
-                // 1. the row the engine's DELETE asks for LAST, then every row outside the
-                //    batches: the server picks the deadlock's victim by the locks a transaction
-                //    holds, so this session has to be the expensive one of the two.
-                if let Err(e) = say(
-                    &b,
-                    "locking the last row of the batch",
+                // (1) one row of the batch, the one the engine's DELETE asks for LAST, held by a
+                //     session of our own outside the engine's write pool. One row only, and no
+                //     other session of ours waits: a PostgreSQL deadlock costs the backend whose
+                //     check runs after the cycle exists, so the arrangement has to leave the engine
+                //     as the backend that began waiting first, whatever else the host does around
+                //     it.
+                let b = pg::connect(&pgdb.dsn)
+                    .await
+                    .context("this session's row lock")?;
+                b.batch_execute("BEGIN").await.context("BEGIN")?;
+                b.execute(
                     &format!("UPDATE {table} SET amount = amount WHERE id = {last}"),
+                    &[],
                 )
                 .await
-                {
-                    give_up("locking the last row", e);
-                    b.batch_execute("ROLLBACK").await.ok();
-                    drop(b);
-                    continue;
-                }
-                let held = match say(
-                    &b,
-                    "locking the rows outside the batch",
-                    &format!("UPDATE {table} SET amount = amount WHERE id BETWEEN 1 AND {KEEP}"),
-                )
-                .await
-                {
-                    Ok(n) => n,
-                    Err(e) => {
-                        give_up("locking the rows outside the batch", e);
-                        b.batch_execute("ROLLBACK").await.ok();
-                        drop(b);
-                        continue;
-                    }
-                };
-                ensure!(
-                    held >= u64::from(KEEP),
-                    "this session holds {held} rows, expected {KEEP}"
-                );
-                // 2. the source loses the batch: the engine's next flush deletes exactly these
-                //    rows, in the sorted key order of #331.
+                .with_context(|| format!("holding row {last}"))?;
+                // (2) the source loses the batch: the engine's next flush deletes exactly these
+                //     keys, in the sorted order of the target's own index.
                 exec(&mut c, &format!("DELETE FROM items WHERE id IN ({all})")).await?;
-                // 3. only once the engine really waits does this session turn around: the cycle
-                //    has to be there when the server looks for one. The witness is a session of
-                //    its own, shared through a mutex because a poll's future must own what it dials.
-                let witness = std::sync::Arc::new(tokio::sync::Mutex::new(
+                // (3) the wait, proved rather than hoped for. A THIRD session does the asking:
+                //     `pg_backend_pid()` excludes the asker, and this session is `idle in
+                //     transaction` between its statements, never the `active` + Lock row sought.
+                let seen = std::sync::Arc::new(tokio::sync::Mutex::new(
                     pg::connect(&pgdb.dsn)
                         .await
                         .context("the lock witness's session")?,
                 ));
                 let schema = pgdb.schema.clone();
-                let blocked = wait_until(
+                let poll = seen.clone();
+                let saw_wait = wait_until(
                     "the engine's delete waiting on a row lock",
                     Duration::from_secs(10),
                     move || {
-                        let (witness, schema) = (witness.clone(), schema.clone());
+                        let (witness, schema) = (poll.clone(), schema.clone());
                         async move {
-                            let b = witness.lock().await;
-                            let row = b
+                            let w = witness.lock().await;
+                            let row = w
                                 .query_one(
                                     "SELECT count(*) FROM pg_stat_activity \
                                      WHERE pid <> pg_backend_pid() AND state = 'active' \
@@ -1735,21 +1712,20 @@ fn targets_pg_write_deadlock_is_retried() {
                 )
                 .await
                 .is_ok();
-                if !blocked {
-                    // The engine never came to the lock (its delete found nothing to wait for, or
-                    // it met its own row-lock bound first): nothing was arranged, drive another
-                    // batch.
-                    never_blocked += 1;
-                    ctx.log(format!(
-                        "attempt {}: the engine never waited on a row lock",
-                        k + 1
+                drop(seen);
+                if !saw_wait {
+                    // The engine never came to the lock at all, so nothing was arranged: its
+                    // delete found the rows already gone, or met its own row-lock bound first.
+                    notes.push(format!(
+                        "round {rounds}: the source lost {BATCH} rows and the engine's delete \
+                         never waited on a row lock"
                     ));
                     b.batch_execute("ROLLBACK").await.ok();
-                    drop(b);
                     continue;
                 }
-                arranged += 1;
-                // 4. the opposite order. One of the two is the server's victim a second later.
+                // (4) the opposite order, now: this session asks for the keys the engine holds.
+                //     Its own check is a second later than the engine's, so this statement is the
+                //     one that does not come back. Bounded either way.
                 let turn = tokio::time::timeout(
                     Duration::from_secs(30),
                     b.execute(
@@ -1758,25 +1734,29 @@ fn targets_pg_write_deadlock_is_retried() {
                     ),
                 )
                 .await;
-                match turn {
-                    Ok(Ok(_)) => ctx.log(format!(
-                        "attempt {}: this session outlived the cycle",
-                        k + 1
+                match &turn {
+                    Ok(Ok(_)) => notes.push(format!(
+                        "round {rounds}: this session walked through the whole batch, so the \
+                         engine's delete met its own row-lock bound rather than a cycle"
                     )),
                     Ok(Err(e))
                         if e.code()
                             == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED) =>
                     {
-                        victims += 1;
-                        ctx.log(format!("attempt {}: the server picked this session", k + 1));
+                        notes.push(format!(
+                            "round {rounds}: the server picked THIS session, so the poll of the \
+                             wait arrived after the engine's own check had already run"
+                        ));
                     }
                     Ok(Err(e)) => {
-                        b.batch_execute("ROLLBACK").await.ok();
-                        drop(b);
-                        return Err(e)
-                            .with_context(|| format!("attempt {}: turning around", k + 1));
+                        notes.push(format!(
+                            "round {rounds}: this session came back with {}",
+                            e.code()
+                                .map(|c| c.code().to_string())
+                                .unwrap_or_else(|| e.to_string())
+                        ));
                     }
-                    Err(_) => ctx.log(format!("attempt {}: neither session was chosen", k + 1)),
+                    Err(_) => notes.push(format!("round {rounds}: this session went silent")),
                 }
                 // The one assertion that separates the fix from the bug: the supervisor repeated
                 // the deadlocked statement, which only `next_try` can mean.
@@ -1791,37 +1771,23 @@ fn targets_pg_write_deadlock_is_retried() {
                 )
                 .await
                 .is_ok();
-                // Whatever the server decided, this session lets go now: the engine's retry is
-                // waiting for these very rows, and its own row-lock bound is 5 s.
+                // Whatever the server decided, this session lets go now: the engine's repeated
+                // statement is waiting on these very rows, and its own row-lock bound is 5 s.
+                b.batch_execute("ROLLBACK").await.ok();
                 if rose {
-                    b.batch_execute("COMMIT").await.ok();
-                } else {
-                    b.batch_execute("ROLLBACK").await.ok();
-                }
-                drop(b);
-                if rose {
-                    retried = true;
-                    ctx.log(format!(
-                        "attempt {}: the deadlocked write was retried and the rows landed",
-                        k + 1
+                    proof = true;
+                    notes.push(format!(
+                        "round {rounds}: the server deadlocked the engine's delete and the \
+                         supervisor repeated it"
                     ));
-                    break;
                 }
             }
             ensure!(
-                arranged > 0,
-                "never arranged a real deadlock with the engine's write over {} batches \
-                 ({never_blocked} times the engine never waited on a row lock)",
-                batches.len()
+                proof,
+                "no live deadlock proved the retry over {rounds} round(s): {}",
+                notes.join("; ")
             );
-            ensure!(
-                retried,
-                "arranged {} real deadlock(s) ({} of them this session lost) but the supervisor \
-                 never retried the deadlocked write: supervisor_retries did not move, so the \
-                 40P01 the target answered is not classed as an overload error (#772)",
-                arranged,
-                victims
-            );
+            ctx.log(notes.join("; "));
             eng.wait_caught_up(&mut c, t_catchup()).await?;
             let tmap: HashMap<String, Db> = HashMap::new();
             let pgmap: HashMap<String, pg::PgDb> = [("pg".to_string(), pgdb.clone())].into();

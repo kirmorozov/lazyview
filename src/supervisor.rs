@@ -2549,7 +2549,9 @@ mod tests {
                     break; // the client went away
                 }
                 let len = u32::from_be_bytes(hdr[1..5].try_into().expect("a 4-byte length"));
-                let mut body = vec![0u8; len.saturating_sub(1) as usize];
+                // The length counts itself, so the payload behind the five bytes already read is
+                // `len - 4` of them: reading three bytes too many would sit there forever.
+                let mut body = vec![0u8; len.saturating_sub(4) as usize];
                 if !body.is_empty() && sock.read_exact(&mut body).await.is_err() {
                     break;
                 }
