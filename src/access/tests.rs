@@ -573,13 +573,8 @@ fn semi_join_tables_do_not_hop() {
         "CREATE VIEW v AS SELECT i.id FROM items i WHERE i.id NOT IN (SELECT id FROM kinds k)",
     )
     .unwrap();
-    let v = crate::analyze::plan(
-        &d,
-        "db",
-        &linked_catalog(),
-        crate::dialect::Family::Mysql,
-    )
-    .unwrap();
+    let v =
+        crate::analyze::plan(&d, "db", &linked_catalog(), crate::dialect::Family::Mysql).unwrap();
     let ap = AccessPlan::of(&v);
     let semi = ap
         .occurrences

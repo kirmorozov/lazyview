@@ -876,7 +876,9 @@ fn cast_target(ty: &str) -> Option<String> {
         .next()
         .unwrap_or_default()
         .to_ascii_uppercase();
-    let shared = ["INT", "INTEGER", "BIGINT", "SMALLINT", "BOOLEAN", "TEXT", "NUMERIC"];
+    let shared = [
+        "INT", "INTEGER", "BIGINT", "SMALLINT", "BOOLEAN", "TEXT", "NUMERIC",
+    ];
     if shared.contains(&base.as_str()) {
         return Some(base.to_ascii_lowercase());
     }
@@ -946,18 +948,17 @@ fn copy_span(
             ),
             Token::Word(w) if w.quote_style.is_none() => {
                 let up = w.value.to_ascii_uppercase();
-                let call = matches!(
-                    words.get(i + 1).map(|t| &t.token),
-                    Some(Token::LParen)
-                ) && !after_dot(words, i);
+                let call = matches!(words.get(i + 1).map(|t| &t.token), Some(Token::LParen))
+                    && !after_dot(words, i);
                 if let Some(what) = MYSQL_ONLY_FORMS.iter().find(|f| **f == up).copied() {
                     // Only a call is the other family's form (`IF(`, `GROUP_CONCAT(`); `BINARY` is
                     // the operator it is when an operand follows it, and the same word as a name —
                     // a column called `if`, a table called `binary` — is an ordinary name.
                     let operand = match words.get(i + 1).map(|t| &t.token) {
-                        None | Some(Token::Comma) | Some(Token::RParen) | Some(Token::SemiColon) => {
-                            false
-                        }
+                        None
+                        | Some(Token::Comma)
+                        | Some(Token::RParen)
+                        | Some(Token::SemiColon) => false,
                         _ => true,
                     };
                     let the_form = if what == "BINARY" {
@@ -981,9 +982,7 @@ fn copy_span(
                     "UNHEX" if call => hex_form(sql, line_starts, words, i, b, next)?,
                     "INTERVAL" => interval_form(sql, words, i, b)?,
                     "COLLATE" => collate_form(sql, line_starts, words, i)?,
-                    "CHARACTER"
-                        if word_at(words, i + 1).is_some_and(|(n, q)| !q && n == "SET") =>
-                    {
+                    "CHARACTER" if word_at(words, i + 1).is_some_and(|(n, q)| !q && n == "SET") => {
                         bail!(
                             "the plan's statement spells a character set (`CHARACTER SET`), which \
                              only the MySQL family's server has: {}",
@@ -1029,12 +1028,14 @@ fn cast_form(
     next: &mut usize,
 ) -> anyhow::Result<(usize, String)> {
     let open = i + 1;
-    let close = matching_paren(words, open).filter(|c| *c <= b).ok_or_else(|| {
-        anyhow!(
-            "the plan's statement has a CAST with no closing parenthesis: {}",
-            shown(sql)
-        )
-    })?;
+    let close = matching_paren(words, open)
+        .filter(|c| *c <= b)
+        .ok_or_else(|| {
+            anyhow!(
+                "the plan's statement has a CAST with no closing parenthesis: {}",
+                shown(sql)
+            )
+        })?;
     // The `AS` of the cast: the only one at the cast's own depth. An `AS` inside `CAST(x AS json)`
     // of a nested call is deeper, and a `CAST` of a `CAST` is the inner one's own business.
     let mut depth = 0i32;
@@ -1089,12 +1090,14 @@ fn epoch_form(
     b: usize,
     next: &mut usize,
 ) -> anyhow::Result<(usize, String)> {
-    let close = matching_paren(words, i + 1).filter(|c| *c <= b).ok_or_else(|| {
-        anyhow!(
-            "the plan's statement has a FROM_UNIXTIME with no closing parenthesis: {}",
-            shown(sql)
-        )
-    })?;
+    let close = matching_paren(words, i + 1)
+        .filter(|c| *c <= b)
+        .ok_or_else(|| {
+            anyhow!(
+                "the plan's statement has a FROM_UNIXTIME with no closing parenthesis: {}",
+                shown(sql)
+            )
+        })?;
     let inner = copy_span(sql, line_starts, words, i + 2, close - 1, next)?;
     Ok((close, format!("to_timestamp({inner})")))
 }
@@ -1111,12 +1114,14 @@ fn hex_form(
     b: usize,
     next: &mut usize,
 ) -> anyhow::Result<(usize, String)> {
-    let close = matching_paren(words, i + 1).filter(|c| *c <= b).ok_or_else(|| {
-        anyhow!(
-            "the plan's statement has an UNHEX with no closing parenthesis: {}",
-            shown(sql)
-        )
-    })?;
+    let close = matching_paren(words, i + 1)
+        .filter(|c| *c <= b)
+        .ok_or_else(|| {
+            anyhow!(
+                "the plan's statement has an UNHEX with no closing parenthesis: {}",
+                shown(sql)
+            )
+        })?;
     let inner = copy_span(sql, line_starts, words, i + 2, close - 1, next)?;
     Ok((close, format!("decode({inner}, 'hex')")))
 }
@@ -1210,7 +1215,15 @@ fn collate_form(
 /// (`DAY_MICROSECOND` and its kin) are not here: no lazyview renderer writes one, and a definition
 /// of this family would not need it — an interval this family cannot name is refused by name.
 const INTERVAL_UNITS: [&str; 9] = [
-    "MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR",
+    "MICROSECOND",
+    "SECOND",
+    "MINUTE",
+    "HOUR",
+    "DAY",
+    "WEEK",
+    "MONTH",
+    "QUARTER",
+    "YEAR",
 ];
 
 /// The byte offset in `sql` of a tokenizer location. The tokenizer walks `chars()` and counts
