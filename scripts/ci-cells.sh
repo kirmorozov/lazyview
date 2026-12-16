@@ -810,6 +810,8 @@ src/lib.rs                               base lts
 # the mysql84 next to pg17 (full tier) or pg19 (fast tier) pair that step already boots, and counts
 # its PG-LEG line with the rest (tests/common/pg.rs leg_ran, and the n > 0 refusal of that step).
 # Shard D filters it by name in its own step, where the comment at the step says why.
+# idx_pg_restart_serves_while_owed_builds_wait (#782) is routed the same way for the same reason: its
+# subject is the index DDL a restarted engine owes a PostgreSQL TARGET.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -843,6 +845,7 @@ otel_off_free       *                                               base cells
 public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
+indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases

@@ -2590,12 +2590,13 @@ jobs:
         # passed or did not run (the entry is stale: its fix deletes the line). No continue-on-error,
         # no retry — the step is required. This cell has no PostgreSQL target: the PG legs of the
         # MySQL-family cases log a skip note, and every one of them runs for real in the integration-pg
-        # job's step `indexes (postgres target)`. The two cases whose ONLY subject is a PostgreSQL target,
-        # idx_pg_concurrently_invalid_swept and idx_pg_interrupted_index_build_converges_after_restart
-        # (the interrupted CREATE INDEX CONCURRENTLY of #278 pg-parity row 2), are filtered out here by
+        # job's step `indexes (postgres target)`. The three cases whose ONLY subject is a PostgreSQL target,
+        # idx_pg_concurrently_invalid_swept, idx_pg_interrupted_index_build_converges_after_restart
+        # (the interrupted CREATE INDEX CONCURRENTLY of #278 pg-parity row 2) and
+        # idx_pg_restart_serves_while_owed_builds_wait (#782), are filtered out here by
         # test NAME (a subject filter, not an allowlist: the A1+A3+C1 rule of the catch-all above,
         # lv-super msg_4f3de6bdd7a4); strict would otherwise turn their skip into a red that says nothing
-        # about the feature. Both are legs of integration-pg in scripts/ci-cells.sh LEGS, the table the
+        # about the feature. All are legs of integration-pg in scripts/ci-cells.sh LEGS, the table the
         # catch-all above takes its --skip list from; this step names them itself because it passes its
         # own filter list to the binary. The log goes
         # to $LV_TEST_LOGS too, so the skip guard below reads it. NOT `if: always()`: if the group's
@@ -2623,7 +2624,8 @@ jobs:
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv indexes -- \
             --test-threads=1 --color never \
             --skip idx_pg_concurrently_invalid_swept \
-            --skip idx_pg_interrupted_index_build_converges_after_restart 2>&1 \
+            --skip idx_pg_interrupted_index_build_converges_after_restart \
+            --skip idx_pg_restart_serves_while_owed_builds_wait 2>&1 \
             | tee indexes-tests.log "$LV_TEST_LOGS/indexes-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} indexes" \
             indexes-tests.log tests/indexes-known-red.txt
