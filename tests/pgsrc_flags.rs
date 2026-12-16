@@ -215,7 +215,7 @@ fn kind(item: &PgItem) -> String {
         PgItem::Row { rel_id, op, .. } => format!("Row({rel_id},{op:?})"),
         PgItem::Commit { end, .. } => format!("Commit({end})"),
         PgItem::Truncate { rel_ids } => format!("Truncate({rel_ids:?})"),
-        PgItem::Heartbeat => "Heartbeat".to_string(),
+        PgItem::Heartbeat { .. } => "Heartbeat".to_string(),
         PgItem::Other => "Other".to_string(),
     }
 }
@@ -242,7 +242,7 @@ async fn read_transaction(reader: &mut PgReader) -> Transaction {
                 }
             }
             other => {
-                if other == PgItem::Heartbeat {
+                if matches!(other, PgItem::Heartbeat { .. }) {
                     txn.beats += 1;
                 } else {
                     txn.others.push(kind(&other));
@@ -262,7 +262,7 @@ async fn quiet(reader: &mut PgReader, window: Duration) -> Vec<String> {
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left.min(RECV_WAIT), reader.next_item()).await {
             Ok(Ok(Some(item))) => {
-                if item != PgItem::Heartbeat {
+                if !matches!(item, PgItem::Heartbeat { .. }) {
                     seen.push(kind(&item));
                 }
             }

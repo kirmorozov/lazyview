@@ -165,7 +165,10 @@ PGSRC_LEGS_PINNED=(
   pgsrc-walsender-tests
   preflight
   publication-truncate
+  quiet-source
   ready
+  resume-identity
+  resume-verdict-code
   row-decode
   row-image-layout
   slot

@@ -236,7 +236,7 @@ pub fn default_cpu_workers() -> usize {
 /// The engine's settings, all from the environment. The `test_*` fields are the test hooks
 /// (`LAZYVIEW_TEST_*`): only a build with hooks reads them, so a shipped binary runs on the
 /// defaults (`TEST_HOOKS_ON`, `test_hook_get`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub dsn: String,
     /// The family the source DSN's scheme chose, once at `from_lookup`; read at connect.
@@ -514,6 +514,29 @@ pub struct Config {
     pub server_id_fixed: bool,
     /// Refresh supervisor (`LAZYVIEW_SUPERVISOR`, pool sizes, budgets).
     pub supervisor: SupervisorConfig,
+}
+
+/// The endpoints alone, each in its printable form ([`safe_dsn`]): every one of them can carry a
+/// password, the targets' included. A field that is not listed shows as `..`, so a DSN added later is
+/// left out until someone prints it on purpose.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe = |dsn: &Option<String>| dsn.as_deref().map(safe_dsn);
+        let targets: BTreeMap<_, _> = self
+            .targets
+            .iter()
+            .map(|(name, dsn)| (name, safe_dsn(dsn)))
+            .collect();
+        f.debug_struct("Config")
+            .field("dsn", &safe_dsn(&self.dsn))
+            .field("targets", &targets)
+            .field("read_dsn", &safe(&self.read_dsn))
+            .field("test_binlog_dsn", &safe(&self.test_binlog_dsn))
+            .field("test_query_dsn", &safe(&self.test_query_dsn))
+            .field("test_meta_dsn", &safe(&self.test_meta_dsn))
+            .field("test_lock_dsn", &safe(&self.test_lock_dsn))
+            .finish_non_exhaustive()
+    }
 }
 
 /// One test override of a byte budget of [`Config::mem`], and the ONE shape all of them share
@@ -1202,6 +1225,40 @@ fn dsn_parts(dsn: &str) -> Option<DsnParts<'_>> {
     })
 }
 
+/// A DSN as it may be printed, in a log line, an error or a `Debug`: `scheme://user@host:port/db`,
+/// with neither the password nor the parameters. Nothing is decoded. A DSN that cannot be split for
+/// certain is `scheme://...` only: an unencoded `#`, `?` or `://` in a password moves a piece of it
+/// to where the host is read ([`dsn_parts`]), so a host that is not one, or an `@` after the `#` or
+/// the `?`, is not printed.
+pub(crate) fn safe_dsn(dsn: &str) -> String {
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let Some(p) = dsn_parts(dsn).filter(|p| is_scheme(p.head.trim_end_matches("://"))) else {
+        return "...".to_string();
+    };
+    // `host`, `host:port` and `[v6]:port`; PostgreSQL takes a list of them.
+    let is_host = |h: &str| {
+        let port = match h.strip_prefix('[') {
+            Some(v6) => v6.split_once(']').map(|(_, port)| port),
+            None => Some(h.find(':').map_or("", |i| &h[i..])),
+        };
+        port.is_some_and(|p| {
+            p.is_empty()
+                || p.strip_prefix(':')
+                    .is_some_and(|n| n.parse::<u16>().is_ok())
+        })
+    };
+    let hosts = p.host.split('/').next().unwrap_or_default();
+    if p.query.contains('@') || !hosts.split(',').all(is_host) {
+        return format!("{}...", p.head);
+    }
+    let at = if p.user.is_empty() { "" } else { "@" };
+    format!("{}{}{at}{}", p.head, p.user, p.host)
+}
+
 /// The host of a DSN with the port and the brackets gone, percent-decoded (`None` when there is
 /// no `://`). An empty host means the DSN carries no host at all.
 fn dsn_host(dsn: &str) -> Option<(String, String)> {
@@ -1325,8 +1382,9 @@ fn resolve_dsn_password(dsn: &str, var: &str) -> Result<String> {
 }
 
 fn cleartext_reference_hint(dsn: &str, var: &str) -> String {
+    let shown = safe_dsn(dsn);
     format!(
-        "{var}: {dsn} has a secret reference in its password that is not percent-encoded, so its \
+        "{var}: {shown} has a secret reference in its password that is not percent-encoded, so its \
          `://` or `#` cannot be told apart from the host; write it as \
          {var}=…:file%3A%2F%2F… / …:aws-secret%3A%2F%2F… (or put the password in \
          <PREFIX>_PASSWORD / <PREFIX>_PASSWORD_FILE, which needs no encoding)"
@@ -1478,6 +1536,87 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    /// What may be printed of a DSN, per shape. Every password here contains `s3` and nothing else
+    /// does, so one rule holds for all of them.
+    #[test]
+    fn a_printed_dsn_never_carries_its_password() {
+        let cases = [
+            ("mysql://lv:s3cr3t@h:3306/db", "mysql://lv@h:3306/db"),
+            ("mariadb://lv:s3cr3t@h/db", "mariadb://lv@h/db"),
+            (
+                "postgres://lv:s3cr3t@h:5432/db?sslmode=require&password=s3",
+                "postgres://lv@h:5432/db",
+            ),
+            // `@` and `/` in the password, encoded and raw
+            ("mysql://lv:s3%40s3%2Fs3@h/db", "mysql://lv@h/db"),
+            ("mysql://lv:s3@s3/s3@h:3306/db", "mysql://lv@h:3306/db"),
+            // an empty password, none, no user, nothing but a host
+            ("mysql://lv:@h/db", "mysql://lv@h/db"),
+            ("mysql://lv@h/db", "mysql://lv@h/db"),
+            ("mysql://:s3@h/db", "mysql://h/db"),
+            ("mysql://h", "mysql://h"),
+            // IPv6, and the host list PostgreSQL takes
+            (
+                "postgres://lv:s3@[::1]:5432/db",
+                "postgres://lv@[::1]:5432/db",
+            ),
+            (
+                "postgres://lv:s3@[fe80::1]/db",
+                "postgres://lv@[fe80::1]/db",
+            ),
+            (
+                "postgres://lv:s3@a:1,b,[::1]:2/db",
+                "postgres://lv@a:1,b,[::1]:2/db",
+            ),
+            // a secret reference, encoded and raw; raw with a `#` or without a host it is not split
+            (
+                "mysql://lv:aws-secret%3A%2F%2Fs3%23key@h/db",
+                "mysql://lv@h/db",
+            ),
+            ("mysql://lv:file:///run/s3@h/db", "mysql://lv@h/db"),
+            ("mysql://lv:aws-secret://s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:file:///run/s3", "mysql://..."),
+            // a raw `#` or `?` in the password: what is left of it would read as the host
+            ("mysql://lv:s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:s3?s3@h/db", "mysql://..."),
+            ("mysql://lv:s3@s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:s3", "mysql://..."),
+            ("postgres://lv@[::1/s3", "postgres://..."),
+            // no scheme
+            ("lv:s3@h/db?next=http://x", "..."),
+            ("host=h user=lv password=s3", "..."),
+            ("", "..."),
+        ];
+        for (dsn, want) in cases {
+            let got = safe_dsn(dsn);
+            assert_eq!(got, want, "from `{dsn}`");
+            assert!(!got.contains("s3"), "`{got}` from `{dsn}`");
+        }
+    }
+
+    /// A printed `Config` names every endpoint and no password.
+    #[test]
+    fn a_printed_config_carries_no_password() {
+        let dsn = |host: &str| format!("mysql://lv:s3cr3t@{host}/db");
+        let mut c = cfg(&[("LAZYVIEW_DSN", &dsn("source"))]).unwrap();
+        c.targets = [("t1".to_string(), dsn("target"))].into();
+        c.read_dsn = Some(dsn("read"));
+        c.test_binlog_dsn = Some(dsn("binlog"));
+        c.test_query_dsn = Some(dsn("query"));
+        c.test_meta_dsn = Some(dsn("meta"));
+        c.test_lock_dsn = Some(dsn("lock"));
+        let printed = format!("{c:?}");
+        for host in [
+            "source", "target", "read", "binlog", "query", "meta", "lock",
+        ] {
+            assert!(
+                printed.contains(&format!("mysql://lv@{host}/db")),
+                "{printed}"
+            );
+        }
+        assert!(!printed.contains("s3cr3t"), "{printed}");
     }
 
     /// The fourth role the network tests can aim a fault at (review A-06): the leadership lock's

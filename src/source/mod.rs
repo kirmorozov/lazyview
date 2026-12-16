@@ -165,6 +165,11 @@ impl Cursor {
         self.at.clone()
     }
 
+    /// Whether this cursor stands exactly at `at`: [`Self::to_position`] compared, without the copy.
+    pub(crate) fn is_at(&self, at: &Position) -> bool {
+        self.at == *at
+    }
+
     /// The flavor whose rules spell this cursor's text — what `binlog_cursor` is stored and read
     /// under.
     pub fn flavor(&self) -> Flavor {
