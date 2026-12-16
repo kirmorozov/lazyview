@@ -265,10 +265,12 @@ pub(crate) fn serve_rebuild_sql(schema: &str) -> String {
 /// [`set_state`]'s upsert: the same INSERT column set as the MySQL arm (`refreshed_at` is
 /// `now()` for a `ready` row and `NULL` otherwise, driven by the same `$12`), and on the
 /// `(name, target)` conflict the same update set — every descriptive column taken from the
-/// incoming row via `EXCLUDED`, `managed` kept sticky with `greatest` (never cleared),
-/// `refreshed_at` refreshed only when `$12` says the row reached `ready` (else left as the row
-/// holds it), `rebuild_served` left alone (`serve_rebuild` owns it; INSERT-only), and `updated_at`
-/// set. The target row is aliased `s` so the self-references read unambiguously.
+/// incoming row via `EXCLUDED`, `managed` kept sticky with `OR` (never cleared: PostgreSQL's
+/// `GREATEST` has no boolean ordering, and for two booleans `OR` is what the MySQL arm's
+/// `GREATEST` computes), `refreshed_at` refreshed only when `$12` says the row reached `ready`
+/// (else left as the row holds it), `rebuild_served` left alone (`serve_rebuild` owns it;
+/// INSERT-only), and `updated_at` set. The target row is aliased `s` so the self-references read
+/// unambiguously.
 pub(crate) fn set_state_sql(schema: &str) -> String {
     let table = qname(schema, STATE);
     format!(
@@ -283,7 +285,7 @@ pub(crate) fn set_state_sql(schema: &str) -> String {
          \"mode\" = EXCLUDED.\"mode\", \"detail\" = EXCLUDED.\"detail\", \
          \"route\" = EXCLUDED.\"route\", \"access\" = EXCLUDED.\"access\", \
          \"state\" = EXCLUDED.\"state\", \
-         \"managed\" = pg_catalog.greatest(\"s\".\"managed\", EXCLUDED.\"managed\"), \
+         \"managed\" = \"s\".\"managed\" OR EXCLUDED.\"managed\", \
          \"last_error\" = EXCLUDED.\"last_error\", \
          \"refreshed_at\" = CASE WHEN $12 THEN pg_catalog.now() ELSE \"s\".\"refreshed_at\" END, \
          \"updated_at\" = pg_catalog.now()"
@@ -883,7 +885,7 @@ pub async fn serve_rebuild(
 
 /// Inserts the state row or updates the one that is there — the PostgreSQL arm of
 /// [`crate::meta::set_state`], the same columns and the same two rules the MySQL upsert holds:
-/// `managed` is sticky (once set, never cleared, via `greatest`) and `rebuild_served` is written
+/// `managed` is sticky (once set, never cleared, via `OR`) and `rebuild_served` is written
 /// only on insert (`serve_rebuild` owns that column). `refreshed_at` moves to `now()` exactly when
 /// the row reached `ready` and is otherwise left as the row holds it; `updated_at` always moves.
 /// The text columns (`detail`, `route`, `access`, `last_error`) pass through whole — `TEXT`/
@@ -1498,7 +1500,7 @@ mod tests {
     }
 
     /// `set_state` is a PostgreSQL upsert, not a MySQL `ON DUPLICATE KEY`: the conflict target is
-    /// `(name, target)`, `managed` stays sticky through `greatest`, `rebuild_served` is INSERT-only
+    /// `(name, target)`, `managed` stays sticky through `OR` (never cleared), `rebuild_served` is INSERT-only
     /// (absent from the update half — `serve_rebuild` owns it), and `refreshed_at` moves only for a
     /// `ready` row (the same `$12` drives both halves).
     #[test]
@@ -1515,7 +1517,7 @@ mod tests {
             "{sql}"
         );
         assert!(
-            sql.contains("pg_catalog.greatest(\"s\".\"managed\", EXCLUDED.\"managed\")"),
+            sql.contains("\"managed\" = \"s\".\"managed\" OR EXCLUDED.\"managed\""),
             "managed must stay sticky: {sql}"
         );
         assert!(
