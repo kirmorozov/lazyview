@@ -13,11 +13,11 @@ use mysql_async::{BinaryProtocol, Conn, QueryResult, Row, Value};
 
 use crate::accumulate::{UnitChunk, UnitKind};
 use crate::analyze::{follow, quote_ident as q, Mode, ViewPlan};
-use crate::dialect::text::Template;
-use sqlparser::ast::Expr;
 use crate::datum::{Datum, Key};
+use crate::dialect::text::Template;
 use crate::metrics::Metrics;
 use crate::target::Kind;
+use sqlparser::ast::Expr;
 
 // The JSON canonical form is the dialect's answer (A4); the forwarder keeps the old path (the ADDED
 // rule for the files in flight), `crate::dialect::mysql` is the owner.
@@ -3264,10 +3264,7 @@ mod tests {
             col("n", "bigint", "bigint", None),
             col("_lv_u0", "timestamp", "timestamp(6)", None),
         ];
-        assert_eq!(
-            epoch_cols(&p, &cols, &[0]),
-            vec![1]
-        );
+        assert_eq!(epoch_cols(&p, &cols, &[0]), vec![1]);
         let p = ev_plan("CREATE VIEW v AS SELECT id, ts FROM ev");
         let cols = vec![
             col("id", "int", "int", None),
@@ -3336,7 +3333,10 @@ mod tests {
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
-            pg.contains(&format!("({})::text AS \"expr\"", p.clauses().projection[1])),
+            pg.contains(&format!(
+                "({})::text AS \"expr\"",
+                p.clauses().projection[1]
+            )),
             "the layout names the item the plan left nameless: {pg}"
         );
     }
@@ -5286,7 +5286,8 @@ mod tests {
         assert!(
             sql.starts_with(&format!(
                 "SELECT DISTINCT {} FROM {}",
-                p.unit_exprs[0], p.clauses().from_sql
+                p.unit_exprs[0],
+                p.clauses().from_sql
             )),
             "{sql}"
         );
@@ -5329,7 +5330,9 @@ mod tests {
         assert!(
             sql.starts_with(&format!(
                 "SELECT {}, {}, {} FROM",
-                p.unit_exprs[0], p.clauses().projection[0], p.clauses().projection[1]
+                p.unit_exprs[0],
+                p.clauses().projection[0],
+                p.clauses().projection[1]
             )),
             "{sql}"
         );
@@ -5350,7 +5353,11 @@ mod tests {
     fn the_units_statement_defines_the_aliases_its_group_by_names() {
         let p = ev_plan("CREATE VIEW v AS SELECT g AS k, COUNT(*) AS n FROM ev GROUP BY k");
         assert!(p.is_incremental(), "{:?}", p.mode);
-        assert!(p.clauses().having_sql.is_none(), "{:?}", p.clauses().having_sql);
+        assert!(
+            p.clauses().having_sql.is_none(),
+            "{:?}",
+            p.clauses().having_sql
+        );
         let l = layout(
             vec![
                 col("k", "int", "int", None),
@@ -5455,7 +5462,11 @@ mod tests {
         // The GLOBAL view: one row, no unit.
         let p = ev_plan("CREATE VIEW v AS SELECT COUNT(*) AS n FROM ev");
         let l = layout(vec![col("n", "bigint", "bigint", None)], 1, vec![], true);
-        assert!(units_sql(&p, &finished(&l, &p)).is_err(), "no unit: {:?}", p.mode);
+        assert!(
+            units_sql(&p, &finished(&l, &p)).is_err(),
+            "no unit: {:?}",
+            p.mode
+        );
         // A top-N: its rows are the first N, not every unit; a chunk of a wider unit list would
         // delete the rows the view keeps.
         let p = ev_plan("CREATE VIEW v AS SELECT id, g FROM ev ORDER BY g LIMIT 5");
@@ -5465,7 +5476,11 @@ mod tests {
             vec![0],
             true,
         );
-        assert!(units_sql(&p, &finished(&l, &p)).is_err(), "top-N: {:?}", p.mode);
+        assert!(
+            units_sql(&p, &finished(&l, &p)).is_err(),
+            "top-N: {:?}",
+            p.mode
+        );
         // A layout that is not the plan's.
         let p = ev_plan("CREATE VIEW v AS SELECT id, g FROM ev");
         let l = layout(
@@ -5474,7 +5489,10 @@ mod tests {
             vec![0, 1],
             true,
         );
-        assert!(units_sql(&p, &finished(&l, &p)).is_err(), "two units for one expression");
+        assert!(
+            units_sql(&p, &finished(&l, &p)).is_err(),
+            "two units for one expression"
+        );
     }
 
     /// A chunk is a chunk filter: at least one key, at most what its parameters allow.
@@ -5594,7 +5612,10 @@ mod tests {
         assert!(
             sql.starts_with(&format!(
                 "SELECT {}, {}, {} FROM {}",
-                cols[0], p.clauses().projection[0], p.clauses().projection[1], p.clauses().from_sql
+                cols[0],
+                p.clauses().projection[0],
+                p.clauses().projection[1],
+                p.clauses().from_sql
             )),
             "{sql}"
         );

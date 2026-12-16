@@ -86,10 +86,8 @@ pub(crate) fn cascade_derivations(
         if !exact || !filter_column(&c.parent.columns[*pc]) {
             return;
         }
-        let fk_col = Expr::CompoundIdentifier(vec![
-            qident(&a.name),
-            qident(&a.table.columns[*fk].name),
-        ]);
+        let fk_col =
+            Expr::CompoundIdentifier(vec![qident(&a.name), qident(&a.table.columns[*fk].name)]);
         let mut values: Vec<(Datum, usize)> = Vec::new();
         for (j, v) in f.values.iter().enumerate() {
             // Grouped: one count per value; select/join: the FK value itself, once.

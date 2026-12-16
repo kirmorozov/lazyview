@@ -56,7 +56,9 @@ fn internal_views_for_aggregates_joined_on_non_keys() {
     assert_eq!(v.mode, Mode::Spj);
     assert_eq!(v.aliases[1].table.name, iv.name);
     assert!(
-        v.clauses().from_sql.contains(&format!("`db`.`{}` AS `t`", iv.name)),
+        v.clauses()
+            .from_sql
+            .contains(&format!("`db`.`{}` AS `t`", iv.name)),
         "{}",
         v.clauses().from_sql
     );
@@ -120,8 +122,7 @@ fn semi_join_lookups() {
         "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id \
                WHERE NOT EXISTS (SELECT 1 FROM regions r WHERE r.id = c.region_id)",
     );
-    let (sql, order) = j
-        .lookup_sql_multi(&[(2, "(R)".into()), (1, "(C)".into())]);
+    let (sql, order) = j.lookup_sql_multi(&[(2, "(R)".into()), (1, "(C)".into())]);
     assert_eq!(
         sql,
         "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id WHERE (true) AND \
@@ -179,8 +180,7 @@ fn semi_joins_over_joined_subqueries() {
                GROUP BY c.region_id");
     assert_eq!(g.mode, Mode::Grouped);
     assert_eq!(g.tracing(), "c:unit,o:lookup,i:lookup");
-    let (sql, order) = g
-        .lookup_sql_multi(&[(2, "(I)".into()), (1, "(O)".into())]);
+    let (sql, order) = g.lookup_sql_multi(&[(2, "(I)".into()), (1, "(O)".into())]);
     assert_eq!(
         sql,
         "SELECT DISTINCT c.region_id FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, (I) AS `i` \
@@ -194,8 +194,7 @@ fn semi_joins_over_joined_subqueries() {
         g.lookup_sql(1, "(O)")
     );
     // With a table of the view's FROM: its own substitution, the subquery's EXISTS.
-    let (sql, order) = g
-        .lookup_sql_multi(&[(1, "(O)".into()), (0, "(C)".into())]);
+    let (sql, order) = g.lookup_sql_multi(&[(1, "(O)".into()), (0, "(C)".into())]);
     assert!(
         sql.starts_with("SELECT DISTINCT c.region_id FROM (C) AS `c` WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, `db`.`order_items` AS `i` "),
         "{sql}"
@@ -220,7 +219,8 @@ fn semi_joins_over_joined_subqueries() {
                (SELECT r.id FROM regions r JOIN customers c2 USING (id, name))");
     assert_eq!(u.mode, Mode::Spj);
     assert!(
-        u.clauses().where_sql
+        u.clauses()
+            .where_sql
             .as_deref()
             .is_some_and(|w| w.contains("WHERE ((`r`.id = `c2`.id) AND (`r`.name = `c2`.name))")),
         "{:?}",
@@ -389,7 +389,10 @@ fn tuple_lineage_views_for_untraceable_groups() {
         panic!("expected a plan")
     };
     assert_eq!(v.mode, Mode::Grouped);
-    assert_eq!(v.clauses().where_sql.as_deref(), Some("(`_lv_j`.`_lv_c1` <> 'y')"));
+    assert_eq!(
+        v.clauses().where_sql.as_deref(),
+        Some("(`_lv_j`.`_lv_c1` <> 'y')")
+    );
 }
 
 /// Scalar subqueries that look one row up by its primary key are LEFT JOINs.
@@ -460,7 +463,10 @@ fn join_syntax_normalized() {
     assert_eq!(n.aliases.len(), 3);
     let u = v("SELECT r.id, r.name FROM regions r NATURAL JOIN customers c");
     assert_eq!(u.mode, Mode::Spj);
-    assert_eq!(u.clauses().from_sql, "regions r JOIN customers c USING(`id`, `name`)");
+    assert_eq!(
+        u.clauses().from_sql,
+        "regions r JOIN customers c USING(`id`, `name`)"
+    );
     // A LEFT JOIN inside parentheses keeps its own NULL semantics: not flattened.
     assert_eq!(
         reason("CREATE VIEW v AS SELECT o.id FROM orders o JOIN (customers c LEFT JOIN regions r ON r.id = c.region_id) ON c.id = o.customer_id"),

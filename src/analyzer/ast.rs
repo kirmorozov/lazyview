@@ -72,7 +72,9 @@ fn call_of(name: &str, args: Vec<FunctionArg>) -> Expr {
 /// `EXISTS (select)`.
 pub(crate) fn exists(select: Select) -> Expr {
     Expr::Exists {
-        subquery: Box::new(crate::dialect::text::query(SetExpr::Select(Box::new(select)))),
+        subquery: Box::new(crate::dialect::text::query(SetExpr::Select(Box::new(
+            select,
+        )))),
         negated: false,
     }
 }

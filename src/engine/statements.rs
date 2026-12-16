@@ -20,7 +20,9 @@ use sqlparser::ast::{
 use super::read::LookupRun;
 use crate::access::{AccessPlan, Path};
 use crate::accumulate::{derive_site, Derivation, KeySet, UnitChunk};
-use crate::analyze::{definition_hash, follow, ident_name, parse_definition, parse_sql, Mode, ViewPlan};
+use crate::analyze::{
+    definition_hash, follow, ident_name, parse_definition, parse_sql, Mode, ViewPlan,
+};
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
 use crate::datum::{Datum, Key};
 use crate::exec::Dedup;
@@ -225,9 +227,7 @@ fn lookups(p: &ViewPlan, out: &mut Vec<(&'static str, String)>) {
         let of = |images: &'_ [KeySet]| -> Vec<(String, Vec<Value>)> {
             let set = plain.iter().enumerate().filter(|(b, _)| m >> b & 1 == 1);
             let parts: Vec<_> = set.map(|(_, &a)| (a, &images[a])).collect();
-            LookupRun::new(p, &parts, usize::MAX)
-                .unwrap()
-                .collect()
+            LookupRun::new(p, &parts, usize::MAX).unwrap().collect()
         };
         for rows in [1, 3] {
             let set: Vec<(usize, usize)> = (plain.iter().enumerate())
@@ -235,7 +235,11 @@ fn lookups(p: &ViewPlan, out: &mut Vec<(&'static str, String)>) {
                 .map(|(_, &a)| (a, rows))
                 .collect();
             let (sql, _) = p.sql.lookup.fill(&set);
-            assert_eq!(sql, follow::lookup_text(p, &set), "the template and the tree");
+            assert_eq!(
+                sql,
+                follow::lookup_text(p, &set),
+                "the template and the tree"
+            );
         }
         let kind = if n == 1 { "lookup" } else { "combination" };
         out.extend(of(&one).iter().map(|s| (kind, format!("{s:?}"))));

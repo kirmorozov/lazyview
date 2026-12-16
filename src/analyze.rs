@@ -11,8 +11,8 @@ use sqlparser::ast::{
     visit_expressions, visit_expressions_mut, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
     NamedWindowExpr, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
-    UnaryOperator, Value, Visit, Visitor, WindowType,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, UnaryOperator, Value, Visit, Visitor,
+    WindowType,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::{Parser, ParserError};

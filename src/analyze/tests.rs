@@ -1917,7 +1917,10 @@ fn star_over_using_joins_expands_like_the_server() {
     let d = parse_definition("CREATE VIEW v AS SELECT * FROM t_a JOIN t_b USING (k)").unwrap();
     let p = plan_block(&d, "db", &cat).unwrap();
     assert_eq!(p.mode, Mode::Spj);
-    assert_eq!(p.clauses().projection, vec!["`t_a`.`k`", "`t_a`.`x`", "`t_b`.`y`"]);
+    assert_eq!(
+        p.clauses().projection,
+        vec!["`t_a`.`k`", "`t_a`.`x`", "`t_b`.`y`"]
+    );
     // Not covered (a derived table in the chain): Full, naming the fix.
     let p = plan("CREATE VIEW v AS SELECT * FROM t_a JOIN (SELECT k, y FROM t_b) d USING (k)");
     assert_eq!(p.mode, Mode::Full(STAR_USING.into()));
@@ -2165,8 +2168,7 @@ fn multi_alias_lookup_sql() {
     );
     let (c, r) = (1, 2);
     assert!(v.aliases[c].direct_unit.is_none() && v.aliases[r].direct_unit.is_none());
-    let (sql, order) = v
-        .lookup_sql_multi(&[(r, "(R)".into()), (c, "(C)".into())]);
+    let (sql, order) = v.lookup_sql_multi(&[(r, "(R)".into()), (c, "(C)".into())]);
     assert_eq!(
         sql,
         "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id \
@@ -3020,7 +3022,10 @@ fn schema_qualified_columns_use_the_alias() {
         v.clauses().where_sql.as_deref(),
         Some("`customers`.name <> 'x' AND `orders`.total > 0")
     );
-    assert_eq!(v.clauses().projection[..2], ["`orders`.id", "`customers`.name"]);
+    assert_eq!(
+        v.clauses().projection[..2],
+        ["`orders`.id", "`customers`.name"]
+    );
     // Valid as written in the full SELECT (it is not substituted).
     assert_eq!(v.clauses().projection[2], "db.orders.total + 1");
     let look = v.lookup_sql(1, "(SELECT ? AS `id`, ? AS `name`)");
@@ -3033,7 +3038,10 @@ fn schema_qualified_columns_use_the_alias() {
     assert!(!look.contains("db.orders."), "{look}");
     let v = p("CREATE VIEW v AS SELECT db.orders.customer_id c, COUNT(*) FROM orders GROUP BY db.orders.customer_id");
     assert_eq!(v.unit_exprs, vec!["`orders`.customer_id"]);
-    assert_eq!(v.clauses().group_sql.as_deref(), Some("`orders`.customer_id"));
+    assert_eq!(
+        v.clauses().group_sql.as_deref(),
+        Some("`orders`.customer_id")
+    );
 }
 
 #[test]

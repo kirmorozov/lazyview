@@ -189,6 +189,8 @@ fn a_plan_over_the_size_limit_runs_the_statement_as_written() {
     let v = p(&format!("CREATE VIEW v AS {sql}"));
     assert!(matches!(&v.mode, Mode::Full(why) if why.contains("too large")));
     assert!(v.select_sql(&[], None) == sql);
-    let v = p(&format!("CREATE VIEW v AS SELECT status, '{big}' AS s FROM orders"));
+    let v = p(&format!(
+        "CREATE VIEW v AS SELECT status, '{big}' AS s FROM orders"
+    ));
     assert!(matches!(v.mode, Mode::Full(_)) && v.unit_exprs.is_empty());
 }

@@ -175,9 +175,10 @@ fn reg_hop_selects_cover_the_view_ids() {
                 .rsplit_once(" AS ")
                 .map(|(_, a)| a.to_string())
                 .unwrap_or_else(|| {
-                    p.clauses().projection[id]
-                        .rsplit_once('.')
-                        .map_or_else(|| p.clauses().projection[id].clone(), |(_, c)| c.to_string())
+                    p.clauses().projection[id].rsplit_once('.').map_or_else(
+                        || p.clauses().projection[id].clone(),
+                        |(_, c)| c.to_string(),
+                    )
                 })
                 .trim_matches('`')
                 .to_string();

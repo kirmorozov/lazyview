@@ -365,7 +365,10 @@ fn fingerprint(
     put("lookup_where_sql", opt(&c.lookup_where_sql));
     for (i, s) in p.semis.iter().enumerate() {
         let on = s.on.as_ref().map(|e| e.to_string());
-        put(&format!("semis[{i}]"), format!("{:?} {}", s.aliases, opt(&on)));
+        put(
+            &format!("semis[{i}]"),
+            format!("{:?} {}", s.aliases, opt(&on)),
+        );
     }
     // The statements the executor runs.
     let hidden: Vec<usize> = (0..p.unit_exprs.len()).collect();

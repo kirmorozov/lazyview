@@ -72,7 +72,10 @@ fn virtual_columns_convert_to_their_declared_type() {
             "(CAST((`g1`.`a` / 3) AS DECIMAL(6,1))) AS `gd`".into()
         ]
     );
-    assert_eq!(v.clauses().where_sql.as_deref(), Some(format!("{gi} = 0").as_str()));
+    assert_eq!(
+        v.clauses().where_sql.as_deref(),
+        Some(format!("{gi} = 0").as_str())
+    );
     let v = plan("SELECT gbin, COUNT(*) AS n FROM g1 GROUP BY gbin");
     assert_eq!(v.mode, Mode::Grouped);
     assert_eq!(
@@ -117,7 +120,10 @@ fn virtual_columns_convert_to_their_declared_type() {
             !look.contains("gsum") && look.contains("`g`.`a` + `g`.`b`"),
             "{sql}: {look}"
         );
-        assert!(!v.clauses().where_sql.as_deref().unwrap().contains("gsum"), "{sql}");
+        assert!(
+            !v.clauses().where_sql.as_deref().unwrap().contains("gsum"),
+            "{sql}"
+        );
         assert_eq!(v.aliases[1].image_cols, vec![1, 2], "{sql}");
     }
     // No exact conversion: Full, naming the column and its type.

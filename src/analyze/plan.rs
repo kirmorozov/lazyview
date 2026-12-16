@@ -361,7 +361,12 @@ impl ViewPlan {
 
     /// [`Self::select_sql`] with the epoch of each TIMESTAMP column of `epochs` in front, for a
     /// key filter if `keyed`.
-    pub(crate) fn rows_template(&self, hidden: &[usize], epochs: &[usize], keyed: bool) -> Template {
+    pub(crate) fn rows_template(
+        &self,
+        hidden: &[usize],
+        epochs: &[usize],
+        keyed: bool,
+    ) -> Template {
         match &self.full_select {
             Some(sql) => Template::fixed(sql.clone()),
             None => follow::rows(self, hidden, epochs, keyed).template(&[]),

@@ -4,13 +4,15 @@
 //! condition. They are printed once, with the plan ([`Statements`]).
 
 use sqlparser::ast::{
-    DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions, SelectItem,
-    TableFactor, TableWithJoins,
+    DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
+    SelectItem, TableFactor, TableWithJoins,
 };
 
 use super::*;
 use crate::analyzer::{binary, call, cast, exists, number, table_factor};
-use crate::dialect::text::{keys_place, rows as changed_rows, select, template, Statement, Template};
+use crate::dialect::text::{
+    keys_place, rows as changed_rows, select, template, Statement, Template,
+};
 
 /// The finished statements of a plan that do not depend on the types of its columns (those are
 /// [`crate::mv::Layout`]'s).
@@ -108,7 +110,10 @@ pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool
     let written = vec![None; s.projection.len()];
     s.projection.extend(items);
     let units = hidden.iter().map(|&u| (&v.units[u], format!("_lv_u{u}")));
-    let keys = v.lineage.iter().flat_map(|k| k.keys.iter().zip(k.cols.clone()));
+    let keys = v
+        .lineage
+        .iter()
+        .flat_map(|k| k.keys.iter().zip(k.cols.clone()));
     let presence = v.presence.iter().map(|p| (&p.expr, p.name.clone()));
     s.projection.extend(
         units
@@ -255,7 +260,11 @@ pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
         })
         .reduce(|a, b| binary(a, BinaryOperator::And, b));
     let weak = set.iter().any(|&a| v.aliases[a].lookup_where);
-    let w = if weak { &v.lookup_where } else { &own.selection };
+    let w = if weak {
+        &v.lookup_where
+    } else {
+        &own.selection
+    };
     units_of(v, from, both(w.as_ref(), exists))
 }
 
@@ -300,7 +309,11 @@ impl Lookup {
         };
         let own = v.select();
         let mut from = Vec::new();
-        let at = |pos| v.aliases.iter().position(|a| a.pos == pos && a.semi.is_none());
+        let at = |pos| {
+            v.aliases
+                .iter()
+                .position(|a| a.pos == pos && a.semi.is_none())
+        };
         for (t, twj) in own.from.iter().enumerate() {
             let a = at((t, None)).expect("every table of the FROM clause is an alias");
             from.push(part(
@@ -363,7 +376,11 @@ impl Lookup {
                 around.write(&mut exists, &tables, |_| 1);
             }
         }
-        let w = if weak { &self.weak_where } else { &self.own_where };
+        let w = if weak {
+            &self.weak_where
+        } else {
+            &self.own_where
+        };
         match (w, exists.is_empty()) {
             (Some(w), true) => sql.extend([" WHERE ", w]),
             (Some(w), false) => sql.extend([" WHERE (", w, ") AND (", &exists, ")"]),

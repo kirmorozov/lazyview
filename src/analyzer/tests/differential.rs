@@ -85,7 +85,10 @@ fn taxonomy_strategies_and_reasons() {
     // A CTE named like a table reads the table in its own body.
     let sh = v("WITH orders AS (SELECT id, status FROM orders WHERE status = 'paid') SELECT id FROM orders");
     assert_eq!(sh.mode, Mode::Spj);
-    assert_eq!(sh.clauses().where_sql.as_deref(), Some("(`orders`.status = 'paid')"));
+    assert_eq!(
+        sh.clauses().where_sql.as_deref(),
+        Some("(`orders`.status = 'paid')")
+    );
     // NULL side: a single table merges (constant outputs guarded by the primary key) ...
     let ns = v("SELECT o.id, d.one, d.name FROM orders o LEFT JOIN (SELECT id, 1 AS one, name FROM customers) d ON d.id = o.customer_id");
     assert_eq!(ns.mode, Mode::Spj);
@@ -186,7 +189,12 @@ fn taxonomy_strategies_and_reasons() {
     assert_eq!(ex.aliases[1].direct_unit, Some(vec![0]));
     let nx = v("SELECT o.id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.id)");
     assert_eq!(nx.mode, Mode::Spj);
-    assert!(nx.clauses().where_sql.as_deref().unwrap().contains("NOT EXISTS"));
+    assert!(nx
+        .clauses()
+        .where_sql
+        .as_deref()
+        .unwrap()
+        .contains("NOT EXISTS"));
     let inu = v("SELECT c.id, c.name FROM customers c WHERE c.id IN (SELECT customer_id FROM orders WHERE status = 'paid')");
     assert_eq!(inu.mode, Mode::Spj);
     assert_eq!(inu.aliases[1].direct_unit, Some(vec![1]));

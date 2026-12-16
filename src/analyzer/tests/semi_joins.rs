@@ -79,7 +79,8 @@ fn semi_join_subqueries_never_capture_outer_aliases() {
     let v = p("CREATE VIEW v AS SELECT d.id FROM (SELECT o.id, o.customer_id FROM orders o) d WHERE EXISTS \
                (SELECT 1 FROM orders o JOIN order_items p ON p.order_id = o.id WHERE o.customer_id = d.customer_id AND p.qty > 4)");
     assert!(
-        v.clauses().where_sql
+        v.clauses()
+            .where_sql
             .as_deref()
             .unwrap()
             .contains("`o__m1`.customer_id = `o`.customer_id AND"),
@@ -170,7 +171,8 @@ fn not_null_columns_and_unique_keys_in_semi_joins() {
          WHERE c.id NOT IN (SELECT r.id FROM regions r)",
     );
     assert!(
-        v.clauses().where_sql
+        v.clauses()
+            .where_sql
             .as_deref()
             .unwrap()
             .contains("IS NOT NULL AND NOT EXISTS"),
@@ -193,14 +195,22 @@ fn not_null_columns_and_unique_keys_in_semi_joins() {
         "{}",
         v.tracing()
     );
-    assert!(v.clauses().from_sql.contains("codes"), "{}", v.clauses().from_sql);
+    assert!(
+        v.clauses().from_sql.contains("codes"),
+        "{}",
+        v.clauses().from_sql
+    );
     // A latin1 column against the utf8mb4 key: a semi-join (lookups).
     let v = plan(
         &cat,
         "SELECT r.id FROM refs r WHERE r.code IN (SELECT c.code FROM codes c WHERE c.v > 1)",
     );
     assert_eq!(v.tracing(), "r:unit,c:lookup");
-    assert!(!v.clauses().from_sql.contains("codes"), "{}", v.clauses().from_sql);
+    assert!(
+        !v.clauses().from_sql.contains("codes"),
+        "{}",
+        v.clauses().from_sql
+    );
 }
 
 /// G1: a semi-join becomes an inner join, and a scalar subquery a LEFT JOIN, only when the
@@ -642,7 +652,12 @@ fn timestamp_keys_are_not_key_exact() {
     ] {
         let v = plan(sql);
         assert_eq!(v.mode, Mode::Spj, "{sql}");
-        assert_eq!(v.clauses().from_sql.contains(table), joined, "{sql}: {}", v.clauses().from_sql);
+        assert_eq!(
+            v.clauses().from_sql.contains(table),
+            joined,
+            "{sql}: {}",
+            v.clauses().from_sql
+        );
         assert_eq!(
             v.aliases.iter().any(|a| a.semi.is_some()),
             !joined,
