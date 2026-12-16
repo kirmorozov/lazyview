@@ -1924,38 +1924,13 @@ impl Engine {
             };
             self.shown.insert((name.clone(), t.clone()), shown);
         }
-        // #278 (P7): the declared indexes are converged on the resumed tables BEFORE the version is
-        // installed. `/readyz` asks every view for a live version, so this install is the moment the
-        // view becomes servable: converging first means no client and no test (E5) ever sees a live
-        // view whose table is missing an index its own definition declares. Each target converges
-        // to what it still wants: a declaration recorded failed there (the record was read back by
-        // `load_idx_records`) is never tried again, and it is the same list the pass asks about
-        // below, so a declaration is never both failed and pending (#278, the merge of #469 and
-        // #484). A refusal is recorded and forgotten (owner 2026-12-01), the view is resumed
-        // `ready` all the same; a pass that got no answer is retried by the online pass with its
-        // backoff, and a FULLTEXT the family cannot add online is left to the rebuild that the
-        // live pass plans.
-        //
-        // A PostgreSQL target is the exception to "converged before the install" (#782): its
-        // `CONCURRENTLY` statements wait for other sessions' transactions, so a start only reads
-        // and records what the table lacks, and the live pass sends them while the service serves.
-        //
-        // #278 (PR-4): the pass has the live pass's shape and its connection, and the rule that
-        // made that connection is the reason this one exists. `converge` sends an online `ALTER`,
-        // which waits for the table's exclusive metadata lock; on the writer connection
-        // (`target_conn`) it paid the session's general `lock_wait_timeout` — 60 s of the config
-        // default — with the flush thread stopped, so one declaration whose lock was held kept the
-        // whole service from serving at all. On the pass's own connection ([`Self::decl_conn`]) the
-        // wait costs `MDL_WAIT_S` and the retry is the live pass's
-        // (`idx_resume_pending_record_keeps_ready` holds the lock across a restart).
-        //
-        // And it asks BEFORE it sends: the table's index set is read while the question can still be
-        // answered, recorded as what the view runs without, and the row is never written for an index
-        // — a resumed view says `ready`, which is what its rows are worth, and a declaration the pass
-        // owes is the pending record, `/stats` and the gauge (lv-super ruling 2026-12-02, owner
-        // "recording error and let view operate with degradation").
-        let mut refused: Vec<(String, Vec<target::decls::Refusal>)> = Vec::new();
-        let mut retry = false;
+        // What each resumed table lacks of the declared set is on record BEFORE the version is
+        // installed: `/readyz` asks every view for a live version, so this is the last moment before
+        // the service answers. Only the record: the statements are the live pass's, sent while the
+        // view serves ([`Self::record_owed_at_start`] says why, #782 and #806). An index is an
+        // optimisation, so the row stays `ready` and the view serves without it; a declaration
+        // recorded failed (read back by `load_idx_records`) is neither owed nor tried again (#278,
+        // lv-super ruling 2026-12-02).
         for t in &resumed {
             if !self.targets.contains_key(t) {
                 continue;
@@ -1969,62 +1944,11 @@ impl Engine {
                     list.extend(r.pending_indexes.iter().cloned());
                 }
             }
-            // The same turn the live pass takes, on the pass's own connection
-            // (`Engine::reconcile_target`): a target that goes silent here ends its own turn, never
-            // the resume (#530). The table's index set comes from the same read the live pass uses —
-            // one round trip, asked before any statement goes out. The periodic pass batches it per
-            // target; a start is one pass per view, and the pass that runs every `RECHECK` after it
-            // is the one the owner's bound about reads names.
-            let have = match self.target_index_sets(t, std::slice::from_ref(&name)).await {
-                Ok(m) => m.get(name.as_str()).cloned().unwrap_or_default(),
-                Err(e) => {
-                    self.drop_decl_conn_on(t, &e);
-                    warn!(view = %name, target = %t, "reading the index set at resume got no answer; the online pass retries it: {t}: {e:#}");
-                    retry = true;
-                    continue;
-                }
-            };
-            let r = self.reconcile_target(idx, t, &name, &layout, &have).await;
-            let r = r.map(|(outcome, no)| {
-                if !no.is_empty() {
-                    refused.push((t.clone(), no));
-                }
-                outcome
-            });
-            match r {
-                Ok(Some(target::decls::Outcome::Changed | target::decls::Outcome::Current)) => {
-                    self.set_decl_owed(idx, t, &[]).await;
-                }
-                // A FULLTEXT the family will not add to a live table: owed, and the rebuild the live
-                // pass plans is the one that adds it. The record says so until then.
-                Ok(Some(target::decls::Outcome::Shadow)) => {}
-                // Read and recorded, not sent (PostgreSQL): the live pass converges it.
-                Ok(None) => {
-                    info!(view = %name, target = %t, "the table's index set differs from the declared one; the online pass converges it while the view serves");
-                    retry = true;
-                }
-                Err(e) if target::decls::is_mdl_wait(&e) => {
-                    debug!(view = %name, target = %t, "declared index reconcile at resume waits on a metadata lock: {e:#}");
-                    retry = true;
-                }
-                // No answer at all is not a verdict: the online pass retries it with its backoff.
-                Err(e) => {
-                    self.drop_decl_conn_on(t, &e);
-                    warn!(view = %name, target = %t, "declared index reconcile at resume got no answer; the online pass retries it: {t}: {e:#}");
-                    retry = true;
-                }
+            // A target that goes silent here ends its own turn, never the resume (#530).
+            if let Err(e) = self.record_owed_at_start(idx, t, &name, &layout).await {
+                self.drop_decl_conn_on(t, &e);
+                warn!(view = %name, target = %t, "reading the index set at resume got no answer; the online pass retries it: {t}: {e:#}");
             }
-        }
-        let parse = self.slots[idx].parse_refusals();
-        for (t, mut no) in refused {
-            no.extend(parse.iter().cloned());
-            self.record_idx_failures(idx, &t, no).await;
-        }
-        // A pass that parked or failed is the live pass's to retry — promptly, on its own backoff,
-        // with the record saying what the view runs without in the meantime. Nothing here puts the
-        // view in `error` for an index: the pass that owes one writes no view state at all.
-        if retry {
-            self.slots[idx].decl_due = Some(Instant::now());
         }
         self.save_idx_records(idx).await;
         let catalog_head = self.plan_head(idx, plan);

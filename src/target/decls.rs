@@ -83,7 +83,7 @@ pub(crate) async fn prepare_session(conn: &mut Conn, metrics: &Metrics) -> Resul
         // stands. The session's general `lock_timeout` (`lock_wait_s`) already costs that when a
         // snapshot outlives it; a bound like `MDL_WAIT_S` would cost it for a query of a few
         // seconds. Neither a start nor a write waits behind these statements: a start sends no
-        // index DDL here (`Engine::reconcile_target`), and a live turn runs on its own task.
+        // index DDL (`Engine::record_owed_at_start`), and a live turn runs on its own task.
         Conn::Postgres(_) => Ok(()),
     }
 }
@@ -1827,9 +1827,10 @@ pub(crate) fn owned_names(
 /// with the answer the engine needs for its own bookkeeping: the name of every declaration the
 /// table does not carry, so the view can say what it operates without (`/stats`,
 /// `crate::meta::set_pending_indexes`) while the `ALTER` that would add it waits for the table's
-/// metadata lock (#278, PR-4). Both index passes ask it BEFORE they send anything, which is the
-/// only moment "pending" means anything: once the statement is on the server, the engine cannot
-/// read the table to find out (its read queues behind the `ALTER`'s pending exclusive lock).
+/// metadata lock (#278, PR-4). A start asks it and sends nothing; the live pass asks it BEFORE it
+/// sends anything, which is the only moment "pending" means anything: once the statement is on the
+/// server, the engine cannot read the table to find out (its read queues behind the `ALTER`'s
+/// pending exclusive lock).
 ///
 /// `have` is the table's own index set as the caller read it: the periodic pass reads ONE target's
 /// whole set per round and asks every view of that target against it (owner, 2026-12-04: one catalog

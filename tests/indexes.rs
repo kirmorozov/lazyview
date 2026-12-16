@@ -45,6 +45,7 @@ use anyhow::{bail, ensure, Context, Result};
 use mysql_async::Conn;
 use tokio_postgres::Client;
 
+use common::endpoint;
 use common::engineproc;
 use common::pg;
 use common::*;
@@ -3136,78 +3137,85 @@ fn idx_declared_during_inflight_build() {
 }
 
 /// E5 — restart / resume in the middle of a reconcile. `edge · MYF`
-/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13).** Both of this case's devices are
-/// MySQL-family's, and neither has a PostgreSQL shape: the interruption is `kill -9` at a fixed
-/// 1.5 s after the process is ready — a window around a statement whose duration no gate can
-/// bound —
-/// and what the (c) then measures is that the engine "resumes from the **binlog position** (not a
-/// rebuild)", which is MySQL's replication stream (`engineproc::scrape`'s `full_rebuilds` against
-/// it). What this case is *about* — an index pass interrupted midway still converges on the next
-/// start — has its PostgreSQL proof in the two cases that can pin it without a window:
-/// `idx_pg_concurrently_invalid_swept`, where a `CREATE INDEX CONCURRENTLY` that the server
-/// refuses leaves the `INVALID` index a real interruption leaves, and the next start must sweep and
-/// re-create it; and `idx_hand_made_survives_recheck_start_and_rebuild_pg_target`, where the pass
-/// after a swap creates what the swap could not carry. A third leg here could only re-run those.
 /// (a) H5's script: the view is live without the index, the declaration is appended, then the
-/// process is killed (tests/common/engineproc.rs is the engine-as-process harness) **after** the
-/// ALTER started and before the index exists; (b) corpus `B`; (c) on restart the engine resumes from
-/// the binlog position (not a rebuild) **and** re-converges to `IDX = E ∪ { i_total (total) }`, and
-/// the rows are the oracle's. Today `try_resume` checks only the column list and `has_row_index`
-/// (`src/engine/startup.rs:1467-1469`) and is blind to every secondary index — this expectation is
-/// what forces the resume check to grow.
+/// process is killed (tests/common/engineproc.rs is the engine-as-process harness) **after** its
+/// `CREATE INDEX` reached the server and before the index exists: an idle transaction holds the
+/// table's metadata lock, so the statement cannot finish; (b) corpus `B`; (c) on restart the engine
+/// resumes from the binlog position (not a rebuild) and serves, and **until the index is there the
+/// state row and `/stats` list it as pending** (lv-super ruling 2026-12-16: a restarted view may serve
+/// without an index it still owes, #806). Once the lock is gone it re-converges to `IDX = E ∪
+/// { i_total (total) }`, the record goes empty, and the rows are the oracle's.
+///
+/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** what this case is about — an index
+/// pass interrupted midway still converges on the next start — has its PostgreSQL proof in
+/// `idx_pg_interrupted_index_build_converges_after_restart` and
+/// `idx_pg_restart_serves_while_owed_builds_wait`, whose devices are that family's own.
 #[test]
 fn idx_resume_after_interrupted_reconcile() {
     scenario("idx_resume_after_interrupted_reconcile", |ctx| async move {
-        let spec = ViewSpec::new("item_totals", Kind::Incremental, SEL_TOTALS);
+        const VIEW: &str = "item_totals";
+        const ENV: &[(&str, &str)] = &[("LAZYVIEW_POSITION_PERSIST_MS", "200")];
+        let spec = ViewSpec::new(VIEW, Kind::Incremental, SEL_TOTALS);
         let (db, mut eng, mut sc) = open(&ctx, "idx_e5", B, &spec, &[]).await?;
-        settle(
-            &mut eng,
-            &mut sc,
-            "E5",
-            "item_totals",
-            "source",
-            "ready",
-            t_ready(),
-        )
-        .await?;
-        expect_idx(
-            "E5",
-            "item_totals",
-            &myf_idx(&mut sc, "item_totals").await?,
-            &[],
-        )?;
-        // (a) the declaration is appended, then the process is killed with the reconcile in flight.
-        append_statement(
-            &mut sc,
-            "item_totals",
-            "CREATE INDEX i_total ON item_totals (total)",
-        )
-        .await?;
-        drop(sc);
+        settle(&mut eng, &mut sc, "E5", VIEW, "source", "ready", t_ready()).await?;
+        expect_idx("E5", VIEW, &myf_idx(&mut sc, VIEW).await?, &[])?;
         eng.stop().await?;
-        let mut p =
-            engineproc::EngineProc::start(&ctx, &db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])
-                .await?;
+        // (a) the declaration, behind an idle transaction that keeps its statement from finishing.
+        append_statement(&mut sc, VIEW, "CREATE INDEX i_total ON item_totals (total)").await?;
+        let mut blocker = db.conn().await?;
+        exec(&mut blocker, "START TRANSACTION").await?;
+        exec(&mut blocker, "SELECT COUNT(*) FROM item_totals").await?;
+        let sc = tokio::sync::Mutex::new(sc);
+        let in_flight = || async { decl_ddl_in_flight(&mut *sc.lock().await, VIEW).await };
+        let mut p = engineproc::EngineProc::start(&ctx, &db, ENV).await?;
         p.wait_ready(Duration::from_secs(120)).await?;
+        wait_until("E5 (a): the pass's statement on the server", t_ready(), in_flight)
+            .await
+            .with_context(|| format!("log tail:\n{}", p.log_tail(20)))?;
         let pid = p.pid();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
         p.kill_now()?;
         engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
         drop(p);
-        // (c) on restart the engine resumes and re-converges.
-        let mut p2 =
-            engineproc::EngineProc::start(&ctx, &db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])
-                .await?;
+        // The killed engine's statement ends with its own lock wait (`MDL_WAIT_S`), so every
+        // statement seen from here on is the next engine's.
+        wait_until(
+            "E5 (a): the killed engine's statement gone from the server",
+            t_ready(),
+            || async { Ok(!in_flight().await?) },
+        )
+        .await?;
+        let mut c2 = sc.into_inner();
+        expect_idx("E5", VIEW, &myf_idx(&mut c2, VIEW).await?, &[])?;
+        // (c) the next start serves without the index and says so, on the row and in /stats.
+        let mut p2 = engineproc::EngineProc::start(&ctx, &db, ENV).await?;
         p2.wait_ready(Duration::from_secs(120)).await?;
-        let mut c2 = db.conn().await?;
-        settle_proc(&mut c2, "item_totals", "ready", Duration::from_secs(120)).await?;
-        // (c) the declared set is there again after the interrupted reconcile…
-        expect_idx(
-            "E5",
-            "item_totals",
-            &myf_idx(&mut c2, "item_totals").await?,
-            CASE_H1.declared,
-        )?;
+        settle_proc(&mut c2, VIEW, "ready", Duration::from_secs(120)).await?;
+        let row = pending_record(&mut c2, VIEW, "source").await?.flatten();
+        ensure!(
+            row.as_deref().unwrap_or("").contains("i_total"),
+            "E5 (c): the restarted engine serves `{VIEW}` without `i_total` and its state row lists \
+             {row:?} as pending; log tail:\n{}",
+            p2.log_tail(20),
+        );
+        let stats = first_stats_pending(&p2, &db.name, VIEW, t_ready()).await?;
+        ensure!(
+            stats.contains("i_total"),
+            "E5 (c): the restarted engine serves `{VIEW}` without `i_total` and /stats lists {stats} \
+             as pending",
+        );
+        // (c) the declared set is there again after the interrupted reconcile, and nothing is owed…
+        exec(&mut blocker, "COMMIT").await?;
+        let c2 = tokio::sync::Mutex::new(c2);
+        wait_until("E5 (c): `i_total` built and off the record", t_ready(), || async {
+            let mut c = c2.lock().await;
+            let there = myf_idx(&mut c, VIEW).await?.iter().any(|i| i.0 == "i_total");
+            let owed = pending_record(&mut c, VIEW, "source").await?.flatten();
+            Ok(there && owed.unwrap_or_default().is_empty())
+        })
+        .await
+        .with_context(|| format!("log tail:\n{}", p2.log_tail(20)))?;
+        let mut c2 = c2.into_inner();
+        expect_idx("E5", VIEW, &myf_idx(&mut c2, VIEW).await?, CASE_H1.declared)?;
         // (c) …and the engine resumed from the binlog position instead of rebuilding.
         let scraped = p2.scrape().await?;
         ensure!(
@@ -4466,7 +4474,7 @@ fn idx_unique_violated_reports_and_survives() {
             exec(&mut sc, "DELETE FROM entities WHERE id = 14").await?;
             converged(&mut eng, &mut sc, "E12", None).await?;
             for round in 0..2u32 {
-                // A restart: the record is read back, and the resume's converge skips it.
+                // A restart: the record is read back, and the pass after it skips it.
                 eng.stop().await?;
                 eng = ctx.start_engine(&db, &[])?;
                 // The counter the two waits below measure the start's index pass against: the pass
@@ -4483,7 +4491,7 @@ fn idx_unique_violated_reports_and_survives() {
                     t_ready(),
                 )
                 .await?;
-                // A reload of the row, then writes applied after it: the resume's converge and the
+                // A reload of the row, then writes applied after it: the start's pass and the
                 // passes of the flushes that applied them all ran with the declaration in place.
                 touch_definition(&mut sc, "entity_status").await?;
                 for k in 0..2u32 {
@@ -7327,12 +7335,19 @@ fn idx_pg_restart_serves_while_owed_builds_wait() {
     );
 }
 
-/// What the state rows of `views` say the `pg` target is owed: each view's `pending_indexes` text.
-async fn pg_owed_records(c: &mut Conn, views: &[(&str, &str, &str)]) -> Result<Vec<String>> {
+/// What the two owed-at-a-start cases declare while the engine is down: view, declared index, its
+/// column.
+const OWED_VIEWS: &[(&str, &str, &str)] = &[
+    ("item_totals", "i_total", "total"),
+    ("entity_names", "i_name", "name"),
+];
+
+/// What the state rows of [`OWED_VIEWS`] say `target` is owed: each view's `pending_indexes` text.
+async fn owed_records(c: &mut Conn, target: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for (view, _, _) in views {
+    for (view, _, _) in OWED_VIEWS {
         out.push(
-            pending_record(c, view, "pg")
+            pending_record(c, view, target)
                 .await?
                 .flatten()
                 .unwrap_or_default(),
@@ -7341,14 +7356,64 @@ async fn pg_owed_records(c: &mut Conn, views: &[(&str, &str, &str)]) -> Result<V
     Ok(out)
 }
 
+/// The `pending_indexes` of the first `/stats` answer that lists `view` of schema `db`: statistics
+/// arrive with a view's first flush, and that answer is the one that must already name what the view
+/// runs without.
+async fn first_stats_pending(
+    p: &engineproc::EngineProc,
+    db: &str,
+    view: &str,
+    budget: Duration,
+) -> Result<String> {
+    let key = format!("{db}.{view}");
+    let seen = std::sync::Mutex::new(None);
+    wait_until(&format!("/stats to list `{view}`"), budget, || async {
+        let (code, body) = p.get("/stats", true).await?;
+        ensure!(code == 200, "/stats answered {code}: {body}");
+        let doc: serde_json::Value = serde_json::from_str(&body)?;
+        let listed = doc["views"].get(&key).map(|v| v["pending_indexes"].to_string());
+        let found = listed.is_some();
+        *seen.lock().unwrap() = listed;
+        Ok(found)
+    })
+    .await?;
+    Ok(seen.into_inner().unwrap_or_default().unwrap_or_default())
+}
+
+/// The start under test serves, and by then says what it runs without: each of [`OWED_VIEWS`]'
+/// indexes is in its state row and in the first `/stats` answer that lists the view. Returns the
+/// records.
+async fn owed_on_record(
+    case: &str,
+    p: &engineproc::EngineProc,
+    c: &mut Conn,
+    db: &str,
+    target: &str,
+    budget: Duration,
+) -> Result<Vec<String>> {
+    let records = owed_records(c, target).await?;
+    for ((view, index, _), rec) in OWED_VIEWS.iter().zip(&records) {
+        ensure!(
+            rec.contains(index),
+            "{case}: the service answers but `{view}`'s pending record is {rec:?} and does not name \
+             `{index}`, which its table does not carry",
+        );
+    }
+    for (view, index, _) in OWED_VIEWS {
+        let pending = first_stats_pending(p, db, view, budget).await?;
+        ensure!(
+            pending.contains(index),
+            "{case}: the first /stats answer that lists `{view}` names {pending} as pending, not \
+             `{index}`",
+        );
+    }
+    Ok(records)
+}
+
 /// One PostgreSQL major of `idx_pg_restart_serves_while_owed_builds_wait`.
 async fn pg_owed_builds_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     const CASE: &str = "PG-owed";
-    /// View, declared index, its column.
-    const VIEWS: &[(&str, &str, &str)] = &[
-        ("item_totals", "i_total", "total"),
-        ("entity_names", "i_name", "name"),
-    ];
+    const VIEWS: &[(&str, &str, &str)] = OWED_VIEWS;
     /// The bound of one parked statement, the config's default. A start that waits for its own index
     /// DDL pays it once per owed table.
     const LOCK_WAIT_S: &str = "60";
@@ -7401,40 +7466,15 @@ async fn pg_owed_builds_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
                 p.log_tail(25)
             )
         })?;
-        let records = pg_owed_records(&mut sc, VIEWS).await?;
-        for ((view, index, _), rec) in VIEWS.iter().zip(&records) {
-            ensure!(
-                rec.contains(index),
-                "{CASE} (c) {start}: the service answers but `{view}`'s pending record is {rec:?} \
-                 and does not name `{index}`, which its table does not carry",
-            );
-        }
-        for (view, index, _) in VIEWS {
-            // The statistics arrive with a view's first flush: the first answer that lists the view
-            // is the one that must already name the index.
-            let key = format!("{}.{view}", db.name);
-            let seen = std::sync::Mutex::new(None);
-            wait_until(
-                &format!("/stats to list `{view}`"),
-                SERVE_BUDGET,
-                || async {
-                    let (code, body) = p.get("/stats", true).await?;
-                    ensure!(code == 200, "/stats answered {code}: {body}");
-                    let doc: serde_json::Value = serde_json::from_str(&body)?;
-                    let listed = doc["views"].get(&key).map(|v| v["pending_indexes"].clone());
-                    let found = listed.is_some();
-                    *seen.lock().unwrap() = listed;
-                    Ok(found)
-                },
-            )
-            .await?;
-            let pending = seen.into_inner().unwrap_or_default().unwrap_or_default();
-            ensure!(
-                pending.to_string().contains(index),
-                "{CASE} (c) {start}: the first /stats answer that lists `{view}` names {pending} as \
-                 pending, not `{index}`",
-            );
-        }
+        let records = owed_on_record(
+            &format!("{CASE} (c) {start}"),
+            &p,
+            &mut sc,
+            &db.name,
+            "pg",
+            SERVE_BUDGET,
+        )
+        .await?;
 
         // (d) the live pass's build really waits, and the flush does not wait with it. Each start has
         // its own row, so a landed one says that this start's flush wrote it.
@@ -7504,7 +7544,7 @@ async fn pg_owed_builds_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
                     },
                 )
                 .await?;
-                let kept = pg_owed_records(&mut sc, VIEWS).await?;
+                let kept = owed_records(&mut sc, "pg").await?;
                 ensure!(
                     first.as_ref() == Some(&kept),
                     "{CASE} (e): the crash changed the pending records from {first:?} to {kept:?}",
@@ -7531,7 +7571,7 @@ async fn pg_owed_builds_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
                             return Ok(false);
                         }
                     }
-                    let left = pg_owed_records(&mut *state.lock().await, VIEWS).await?;
+                    let left = owed_records(&mut *state.lock().await, "pg").await?;
                     Ok(left.iter().all(|r| r.is_empty()))
                 })
                 .await
@@ -7555,6 +7595,206 @@ async fn pg_owed_builds_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     drop(cl);
     pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
     Ok(())
+}
+
+/// #806 — a restart serves before an index it owes is built, however long the build takes.
+/// `edge · MYF` (mysql, percona, mariadb)
+///
+/// (a) two views on one target, each with an index declared while the engine was down; (b) corpus
+/// `B`. The target is reached through an [`endpoint::Endpoint`] that parks every `CREATE INDEX` on
+/// its way to the server. That holds the BUILD, not a lock: the target answers everything else, the
+/// engine's liveness probes included, and the statement stays unanswered until the test lets it go,
+/// which is all an engine can see of a build that takes long. A start that waits for its build waits
+/// for as long as the test holds it, so no table size and no duration decides the outcome.
+///
+/// * **(c) serves at once**, with both debts on the state rows and in the first `/stats` answer that
+///   lists their view.
+/// * **(d) the live pass took the work over**: its `CREATE INDEX` is at the gate, while a row written
+///   on the source still reaches the target and neither table carries its index.
+/// * **(e) a crash loses nothing**: `kill -9` with the build unfinished, and the next start serves as
+///   fast, with the same two records, `since_unix` included.
+/// * **(f) both converge** once the gate opens: both indexes on their tables, both records empty, no
+///   rebuild.
+/// * **(g) the statement is the one a running engine sends** for a declaration appended to it: same
+///   `ALGORITHM` and `LOCK`, so what a write may wait for during the build is what it was before a
+///   start stopped building.
+///
+/// The PostgreSQL twin is `idx_pg_restart_serves_while_owed_builds_wait`.
+#[test]
+fn idx_restart_serves_while_an_owed_build_runs() {
+    scenario(
+        "idx_restart_serves_while_an_owed_build_runs",
+        |ctx| async move {
+            const CASE: &str = "MY-owed";
+            const BUILD: &str = "CREATE INDEX";
+            /// An ordinary start takes about a second.
+            const SERVE_BUDGET: Duration = Duration::from_secs(20);
+
+            let t1 = ctx.new_db("idx_my_owed_t1").await?;
+            let name = endpoint::Endpoint::bind(&endpoint::host_port(&t1.dsn)?)?;
+            let via = name.dsn(&t1.dsn)?;
+            // Or the driver moves a loopback connection to the server's unix socket, past the gate.
+            let via = format!(
+                "{via}{}prefer_socket=false",
+                if via.contains('?') { '&' } else { '?' }
+            );
+            let env = target_env(&[("t1", &via)]);
+            let mut ov = ov_refs(&env);
+            ov.push(("LAZYVIEW_POSITION_PERSIST_MS", "200"));
+
+            // (a) both tables built with nothing declared, then the declarations while it is down.
+            let totals = ViewSpec::new(OWED_VIEWS[0].0, Kind::Incremental, SEL_TOTALS);
+            let names = ViewSpec::new(OWED_VIEWS[1].0, Kind::Incremental, SEL_NAMES);
+            let (db, mut eng, mut sc) =
+                open(&ctx, "idx_my_owed", B, &totals.with_targets("t1"), &ov).await?;
+            add_views(&mut sc, &[names.with_targets("t1")]).await?;
+            for (view, _, _) in OWED_VIEWS {
+                settle(&mut eng, &mut sc, CASE, view, "t1", "ready", t_ready()).await?;
+            }
+            eng.stop().await?;
+            for (view, index, col) in OWED_VIEWS {
+                append_statement(
+                    &mut sc,
+                    view,
+                    &format!("CREATE INDEX {index} ON {view} ({col})"),
+                )
+                .await?;
+            }
+            let tc = tokio::sync::Mutex::new(t1.conn().await?);
+            let built = |view: &'static str, index: &'static str| {
+                let tc = &tc;
+                async move {
+                    let got = myf_idx(&mut *tc.lock().await, view).await?;
+                    Ok::<_, anyhow::Error>(got.iter().any(|i| i.0 == index))
+                }
+            };
+            name.hold(BUILD);
+
+            let mut first: Option<Vec<String>> = None;
+            for start in ["first start", "start after the crash"] {
+                let before = name.parked().len();
+                let mut p = engineproc::EngineProc::start_with(&ctx, &db, &ov, &[]).await?;
+                // (c) the service answers, and both debts are on record by then.
+                let served = p.wait_ready(SERVE_BUDGET).await.with_context(|| {
+                    format!(
+                        "{CASE} (c) {start}: no /readyz within {SERVE_BUDGET:?} while the target works \
+                         on an owed index and answers everything else: the start waits for the build; \
+                         statements held: {:?}; log tail:\n{}",
+                        name.parked(),
+                        p.log_tail(25)
+                    )
+                })?;
+                let records = owed_on_record(
+                    &format!("{CASE} (c) {start}"),
+                    &p,
+                    &mut sc,
+                    &db.name,
+                    "t1",
+                    SERVE_BUDGET,
+                )
+                .await?;
+                // (d) the live pass sent the build, and the flush does not wait with it. Each start
+                // has its own row, so a landed one says that this start's flush wrote it.
+                wait_until("the live pass's build at the gate", t_ready(), || async {
+                    Ok(name.parked().len() > before)
+                })
+                .await
+                .with_context(|| format!("{CASE} (d) {start}: log tail:\n{}", p.log_tail(25)))?;
+                let id = if first.is_none() { 301 } else { 302 };
+                exec(
+                    &mut sc,
+                    &format!("INSERT INTO entities VALUES ({id},'owed_{id}')"),
+                )
+                .await?;
+                wait_until(
+                    "a row written during the build to reach the target",
+                    Duration::from_secs(45),
+                    || async {
+                        let sql = format!("SELECT COUNT(*) FROM entity_names WHERE id = {id}");
+                        Ok(scalar_i64(&mut *tc.lock().await, &sql).await? == 1)
+                    },
+                )
+                .await
+                .with_context(|| format!("{CASE} (d) {start}: log tail:\n{}", p.log_tail(25)))?;
+                for (view, index, _) in OWED_VIEWS {
+                    ensure!(
+                        !built(view, index).await?,
+                        "{CASE} (d) {start}: `{view}` carries `{index}` while its build is held",
+                    );
+                }
+                engineproc::measured(format!(
+                    "{CASE} (c,d) [{}] {start}: serving {} ms after the spawn, two builds owed and \
+                     held; records {records:?}",
+                    db.flavor,
+                    served.as_millis(),
+                ));
+                // (e) the crash, with both indexes still owed: the same debt, with the same stamp.
+                let Some(before) = &first else {
+                    first = Some(records);
+                    let pid = p.pid();
+                    p.kill_now()?;
+                    engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
+                    continue;
+                };
+                ensure!(
+                    *before == records,
+                    "{CASE} (e): the start after the crash records {records:?}, the one before it \
+                     {before:?}: the debt and the moment it began must survive",
+                );
+
+                // (f) the gate opens and both converge.
+                name.release();
+                let state = tokio::sync::Mutex::new(db.conn().await?);
+                wait_until("both owed indexes built", t_ready(), || async {
+                    for (view, index, _) in OWED_VIEWS {
+                        if !built(view, index).await? {
+                            return Ok(false);
+                        }
+                    }
+                    let left = owed_records(&mut *state.lock().await, "t1").await?;
+                    Ok(left.iter().all(|r| r.is_empty()))
+                })
+                .await
+                .with_context(|| format!("{CASE} (f): log tail:\n{}", p.log_tail(25)))?;
+
+                // (g) the same statement for a declaration appended to the running engine.
+                let at_start = name.parked();
+                name.hold(BUILD);
+                append_statement(&mut sc, "item_totals", "CREATE INDEX i_n ON item_totals (n)")
+                    .await?;
+                wait_until("the appended declaration's build", t_ready(), || async {
+                    Ok(name.parked().len() > at_start.len())
+                })
+                .await?;
+                name.release();
+                wait_until("the appended index built", t_ready(), || {
+                    built("item_totals", "i_n")
+                })
+                .await?;
+                let clause = |sql: &String| sql.rsplit(')').next().unwrap_or("").trim().to_string();
+                let want = if ctx.server().is_mariadb() {
+                    "ALGORITHM=NOCOPY LOCK=NONE"
+                } else {
+                    "ALGORITHM=INPLACE LOCK=NONE"
+                };
+                let sent = name.parked();
+                ensure!(
+                    sent.iter().all(|s| clause(s) == want),
+                    "{CASE} (g): every online build must assert `{want}`, the ones a restart owed \
+                     like the one appended to the running engine; they said {sent:?}",
+                );
+                engineproc::measured(format!("{CASE} (g) [{}]: {sent:?}", db.flavor));
+
+                let rebuilds = p.scrape().await?.counter("full_rebuilds");
+                ensure!(
+                    rebuilds == 0,
+                    "{CASE} (f): an owed index cost {rebuilds} rebuild(s) of its view",
+                );
+                p.stop()?;
+            }
+            Ok(())
+        },
+    );
 }
 
 /// Research seed 5 — a metadata-lock wait must not stall the writer.
@@ -7727,15 +7967,27 @@ const DECL_DDL_LIKE: &str = "(p.`INFO` LIKE 'ALTER TABLE%' OR p.`INFO` LIKE 'CRE
 /// behind the `ALTER`'s pending exclusive lock, which is why the record has to be written first).
 fn rpr_poll_sql(view: &str, target: &str) -> String {
     format!(
-        "SELECT s.`state`, CAST(s.`pending_indexes` AS CHAR), \
-                (SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-                  WHERE p.`COMMAND` = 'Query' AND {DECL_DDL_LIKE} \
-                    AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()) \
+        "SELECT s.`state`, CAST(s.`pending_indexes` AS CHAR), {} \
            FROM `_lazyview_state` s WHERE s.`name` = {} AND s.`target` = {}",
-        q(&format!("%`{view}`%")),
+        decl_ddl_count(view),
         q(view),
         q(target),
     )
+}
+
+/// The subquery that counts the engine's own index statements for `view`'s table on the server.
+fn decl_ddl_count(view: &str) -> String {
+    format!(
+        "(SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+           WHERE p.`COMMAND` = 'Query' AND {DECL_DDL_LIKE} \
+             AND p.`INFO` LIKE {} AND p.`DB` = DATABASE())",
+        q(&format!("%`{view}`%")),
+    )
+}
+
+/// Whether one of the engine's own index statements for `view`'s table is on the server right now.
+async fn decl_ddl_in_flight(c: &mut Conn, view: &str) -> Result<bool> {
+    Ok(scalar_i64(c, &format!("SELECT {}", decl_ddl_count(view))).await? > 0)
 }
 
 /// Reads one view's persisted pending record (`_lazyview_state.pending_indexes`), or `None` when the
@@ -7779,8 +8031,8 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 /// What the view operates without is a record — `_lazyview_state.pending_indexes`, `/stats` and the
 /// per-view gauge — beside the failed list of #278 PR-1.
 ///
-/// The seam this pins is the resume pass ([`Engine::try_resume`]), the one index pass that had
-/// neither of the live pass's two protections:
+/// The seam this pins is the restart ([`Engine::try_resume`]): a start records what the table lacks
+/// and sends nothing, and the live pass sends the statement while the view serves (#806):
 ///
 /// * **The record — the promise this case is red without.** It names the indexes the online pass
 ///   owes the table, and it is written BEFORE the `ALTER` is sent: while the statement waits for
@@ -7788,13 +8040,10 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 ///   queues behind that pending lock), so asking afterwards is asking a question that has no
 ///   answer. A poller that samples from before the restart sees `pending` and `ready` together,
 ///   which is the promise; without the feature the column does not exist and the sample says so.
-/// * **The service.** Leg (c) is the ruling's guard: one parked `ALTER` at startup must never keep
-///   the whole service from answering, and it must not die on the wait. It is a guard and not the
-///   discriminator — `converge`'s own [`target::decls`] `mysql_apply` already sent `SET SESSION
-///   lock_wait_timeout = MDL_WAIT_S` (2 s) before the statement, so even on the shared write
-///   connection the wait was capped at 2 s: the resume measured here served 2.3 s after the spawn
-///   with or without the change (`MEASURED RPR (c)`, printed).
-/// * **The connection.** The pass now runs on the DDL connection of its own ([`Engine::decl_conn`],
+/// * **The service.** Leg (c) is the ruling's guard: a lock that parks the owed `ALTER` must never
+///   keep the whole service from answering, and the engine must not die on the wait. That a start
+///   does not wait for the build itself is `idx_restart_serves_while_an_owed_build_runs`.
+/// * **The connection.** The pass runs on the DDL connection of its own ([`Engine::decl_conn`],
 ///   [`target::decls::prepare_session`]), the live pass's connection. What that buys is not a
 ///   shorter wait — see above — but that neither the wait nor the session it lowers is the writer's:
 ///   `prepare_session` sets `lock_wait_timeout` once at connect so the pass's *reads* are bounded
@@ -7805,26 +8054,21 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 ///   connection rule for the live pass by the writes that keep flowing while a pass is parked.
 ///
 /// The device is the MDL case's (an idle transaction on the view table), held here across a restart
-/// so the resume pass's `ALTER` is provably in flight and provably stuck while every assertion
-/// reads. Nothing in this case waits on a fixed pause: the window is bounded by the config's own
-/// numbers, and each wait ends on an observable.
+/// so the live pass's `ALTER` is provably in flight and provably stuck while the samples are read.
+/// Nothing in this case waits on a fixed pause: each wait ends on an observable.
 ///
 /// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** the device is MySQL's — a
-/// metadata lock, the resume pass's own `ALTER` queued behind it, and `MDL_WAIT_S`. A start sends a
-/// PostgreSQL target no index DDL at all (#782), so what this case concludes is proven there by
-/// `idx_pg_restart_serves_while_owed_builds_wait`: two owed builds, both parked, the service serves.
+/// metadata lock, the pass's own `ALTER` queued behind it, and `MDL_WAIT_S`. What this case concludes
+/// is proven there by `idx_pg_restart_serves_while_owed_builds_wait`: two owed builds, both parked,
+/// the service serves.
 #[test]
 fn idx_resume_pending_record_keeps_ready() {
     scenario("idx_resume_pending_record_keeps_ready", |ctx| async move {
         // The general session lock wait of the engine's own connections (the config's default,
         // named here so a harness that sets the variable elsewhere cannot move the numbers), and
-        // the budget leg (c) gives the service to come up with the blocker parked: the pass's own
-        // wait is `MDL_WAIT_S` (2 s, src/target/decls.rs) and a boot of this shape measured 2.3 s,
-        // so 20 s is the same promise with a loaded host's jitter on top.
+        // the budget leg (c) gives the service to come up with the lock held: an ordinary start
+        // with a loaded host's jitter on top.
         const LOCK_WAIT_S: &str = "60";
-        // `MDL_WAIT_S` of src/target/decls.rs: what one online statement of either index pass may
-        // wait for the table's metadata lock before the pass gives up and retries.
-        const MDL_WAIT_SECS: &str = "2";
         const SERVE_BUDGET: Duration = Duration::from_secs(20);
         let spec = ViewSpec::new("item_totals", Kind::Incremental, SEL_TOTALS);
         let (db, mut eng, mut sc) = open(&ctx, "idx_rpr", B, &spec, &[]).await?;
@@ -7920,48 +8164,49 @@ fn idx_resume_pending_record_keeps_ready() {
         )
         .await?;
 
-        // (c) the guard the ruling asks for, measured while the `ALTER` is still parked: a service
-        // whose view merely lacks an index comes up and answers, whatever one of its index passes is
-        // waiting for. `full_rebuilds == 0` (leg f) is the other half of the same promise: a missing
+        // (c) the guard the ruling asks for, measured while the lock is held: a service whose view
+        // merely lacks an index comes up and answers, whatever its index pass has to wait for.
+        // `full_rebuilds == 0` (leg f) is the other half of the same promise: a missing
         // key is not a reason to rebuild, and it is not a reason to be unreachable either.
         let served = p.wait_ready(SERVE_BUDGET).await.with_context(|| {
             format!(
                 "RPR (c): the service did not come up within {SERVE_BUDGET:?} while an idle \
-                 transaction held the view table's metadata lock and the resume pass's `ALTER` for \
-                 the declared `i_total` was parked behind it. A view whose table lacks a declared \
-                 index serves its rows: the pass is the view's own business, not the service's \
-                 startup (the pass's session waits {MDL_WAIT_SECS} s of the general {LOCK_WAIT_S} s \
-                 the engine's connections are configured with)."
+                 transaction held the view table's metadata lock with the declared `i_total` still \
+                 owed. A view whose table lacks a declared index serves its rows: the index is the \
+                 live pass's business, not the service's startup."
+            )
+        })?;
+        engineproc::measured(format!(
+            "RPR (c): serving {} ms after the spawn, `i_total` owed and the table's metadata lock \
+             held (general session wait {LOCK_WAIT_S} s)",
+            served.as_millis()
+        ));
+
+        // (d) the record half, on the samples taken across the whole window, once one of them saw
+        // the live pass's statement on the server (the blocker keeps it there).
+        wait_until(
+            "RPR (d): a sample with the pass's own DDL for `item_totals` in flight",
+            t_ready(),
+            || async { Ok(samples.lock().unwrap().iter().any(|s| s.alter_in_flight)) },
+        )
+        .await
+        .with_context(|| {
+            let got = samples.lock().unwrap();
+            let errs: Vec<&str> = got.iter().filter_map(|s| s.read_err.as_deref()).collect();
+            format!(
+                "{} samples, {} read error(s), last: {:?}; log tail:\n{}",
+                got.len(),
+                errs.len(),
+                errs.last(),
+                p.log_tail(20),
             )
         })?;
         ensure!(
             engineproc::pid_alive(p.pid()),
-            "RPR (c): the engine died on the resume pass's metadata-lock wait; log tail:\n{}",
+            "RPR (d): the engine died on its index pass's metadata-lock wait; log tail:\n{}",
             p.log_tail(20),
         );
-        println!(
-            "MEASURED RPR (c): serving {} ms after the spawn, resume ALTER parked behind an idle \
-             transaction (general session wait {LOCK_WAIT_S} s, MDL_WAIT_S 2 s)",
-            served.as_millis()
-        );
-
-        // (d) the record half, on the samples taken across the whole window.
         let got = samples.lock().unwrap().clone();
-        let errs: Vec<&str> = got.iter().filter_map(|s| s.read_err.as_deref()).collect();
-        let premise = got.iter().any(|s| s.alter_in_flight);
-        ensure!(
-            premise,
-            "RPR (d): the resume pass's own DDL for `item_totals` (`CREATE INDEX`, as #480 \
-              renders the add, or `DROP INDEX` / MariaDB's `ALTER TABLE … DROP INDEX`) was never \
-              seen in flight on the \
-             server in {} samples, so this case proved nothing about the window it exists for \
-             (the blocker did not hold the lock, or the pass never ran); {} read error(s), last: \
-             {:?}; log tail:\n{}",
-            got.len(),
-            errs.len(),
-            errs.last(),
-            p.log_tail(20),
-        );
         let pending_seen = got.iter().any(|s| {
             s.alter_in_flight
                 && s.state == "ready"

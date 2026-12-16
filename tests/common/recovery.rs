@@ -967,7 +967,7 @@ async fn silent_pipe(
 
 /// The packets complete in `bytes`, drained as `(sequence id, payload)`; a packet that has not fully
 /// arrived stays for the next read.
-fn mysql_packets(bytes: &mut Vec<u8>) -> Vec<(u8, Vec<u8>)> {
+pub(super) fn mysql_packets(bytes: &mut Vec<u8>) -> Vec<(u8, Vec<u8>)> {
     let mut out = Vec::new();
     let mut at = 0;
     while bytes.len() >= at + 4 {

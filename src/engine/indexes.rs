@@ -217,7 +217,7 @@ impl Engine {
                 &metrics,
             )
             .await;
-            // The engine's own connect (the start's pass): its wait is the loop's, so it beats. A
+            // The engine's own connect (a start's read): its wait is the loop's, so it beats. A
             // live turn's connect does not — the beat is the binlog loop's liveness, and a task that
             // kept it green would hide a loop that stopped.
             metrics.beat();
@@ -239,18 +239,6 @@ impl Engine {
             }
         }
         Ok(target.ddl_conn.as_mut().unwrap())
-    }
-
-    /// [`Engine::decl_conn`] with the target's one product answer, exactly as
-    /// [`Engine::target_conn_srv`] does for the write connection: the declared-index pass runs on
-    /// this one, so this is the answer its statements are built from.
-    pub(super) async fn decl_conn_srv(
-        &mut self,
-        t: &str,
-    ) -> Result<(&mut target::Conn, target::ServerInfo)> {
-        self.decl_conn(t).await?;
-        let srv = self.targets[t].srv.clone();
-        Ok((self.decl_conn(t).await?, srv))
     }
 
     /// Drops the declared-index pass's connection after a statement failed on it: a server-side
@@ -296,60 +284,6 @@ impl Engine {
         self.idx_epoch + Duration::from_secs_f64(ticks.round() * every)
     }
 
-    /// The index sets of `tables` of target `t`, in as few catalog reads as the engine's own record
-    /// of the period allows: the tables with no young entry go into ONE `information_schema` /
-    /// `pg_index` round trip, the rest are answered from [`Engine::idx_read`].
-    ///
-    /// Owner ruling of 2026-12-04: the recheck asks a TARGET, not a view — "once per index set per
-    /// table per cycle" is one round trip per target per period, filtered to the tables lazyview
-    /// owns, whatever number of views that target holds. A view added to a target therefore adds work
-    /// to that one read and no read of its own; [`Metrics::index_catalog_reads`] is the counter that
-    /// proves it.
-    ///
-    /// On the pass's own connection and only while the target answers, like every other round trip of
-    /// the pass (#530): a target that goes silent ends this target's turn, it never holds the loop.
-    pub(super) async fn target_index_sets(
-        &mut self,
-        t: &str,
-        tables: &[String],
-    ) -> Result<std::collections::HashMap<String, Vec<target::decls::Actual>>> {
-        if tables.is_empty() {
-            return Ok(Default::default());
-        }
-        let mut out: std::collections::HashMap<String, Vec<target::decls::Actual>> =
-            std::collections::HashMap::new();
-        let mut want: Vec<String> = Vec::new();
-        for tb in tables {
-            match self.idx_read.get(&(t.to_string(), tb.clone())) {
-                Some((at, set)) if at.elapsed() < Self::IDX_READ_TTL => {
-                    out.insert(tb.clone(), set.clone());
-                }
-                _ => want.push(tb.clone()),
-            }
-        }
-        if want.is_empty() {
-            return Ok(out);
-        }
-        let td = &self.targets[t];
-        let (schema, opts, kind) = (td.schema.clone(), td.opts.clone(), td.kind);
-        let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
-        let (conn, _) = self.decl_conn_srv(t).await?;
-        let read = target::decls::index_sets(conn, &schema, &want);
-        let got = target::while_answering(&opts, kind, every, &metrics, read).await?;
-        self.metrics
-            .index_catalog_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let at = Instant::now();
-        for tb in &want {
-            // A table the catalog did not answer for is an EMPTY set, and is remembered as one: "it
-            // carries no indexes" is the answer the pass needs, not a reason to ask again.
-            let set = got.get(tb.as_str()).cloned().unwrap_or_default();
-            out.insert(tb.clone(), set.clone());
-            self.idx_read.insert((t.to_string(), tb.clone()), (at, set));
-        }
-        Ok(out)
-    }
-
     /// Drops the engine's copy of one table's index set, so the next pass reads the table again
     /// instead of judging it against what was there before: the pass that just changed the set, and
     /// the build whose swap put a NEW table where the operator's indexes stood, are the two moments
@@ -366,9 +300,9 @@ impl Engine {
         }
     }
 
-    /// What one target's share of slot `idx`'s pass needs, taken from the slot in one place for both
-    /// halves of the pass — the start's ([`Self::reconcile_target`]) and a live round's
-    /// ([`crate::engine::reconcile`]), whose task reads nothing of the engine:
+    /// What one target's share of slot `idx`'s pass needs, taken from the slot in one place for a
+    /// start's read ([`Self::record_owed_at_start`]) and a live round ([`crate::engine::reconcile`]),
+    /// whose task reads nothing of the engine:
     ///
     /// * `decls`: what this target still wants. A declaration recorded failed here is forgotten, and
     ///   an index of it that is still on the table is dropped like any undeclared one; the owed read
@@ -404,104 +338,64 @@ impl Engine {
         }
     }
 
-    /// One target's turn of the declared-index pass at a START (the resume of a view,
-    /// `try_resume`): the table is asked what it lacks, the answer is recorded as pending, and then
-    /// the table is converged (#278 PR-4: asked BEFORE the `ALTER` goes out, because once the
-    /// statement is on the server a read of the table's metadata queues behind its pending exclusive
-    /// lock). The live pass runs the same steps on a task of its own ([`crate::engine::reconcile`]);
-    /// this one runs before the stream starts, so the service answers nothing until it returns.
+    /// What a START does about the indexes of one table it resumes (`try_resume`): it reads the
+    /// table's index set and records what the view runs without, so the state row, `/stats` and the
+    /// gauge name every owed and every refused declaration before the service answers. It sends
+    /// nothing, on either family: an online build takes as long as the table is large (#806), and
+    /// PostgreSQL's `CONCURRENTLY` waits for other sessions' transactions on top (#782), while a
+    /// start that waits answers nothing at all.
     ///
-    /// That is why a PostgreSQL target gets no index DDL here (#782): `CREATE` and `DROP INDEX
-    /// CONCURRENTLY` wait for other sessions' transactions, for up to `lock_wait_s` per statement,
-    /// and no shorter bound is right for them ([`target::decls::prepare_session`]). A table that
-    /// needs a statement answers `None`: its debt is recorded, nothing was sent, and the live pass
-    /// converges it. The MySQL family sends its statement, whose metadata-lock wait is
-    /// `MDL_WAIT_S`.
+    /// The statements are the live pass's ([`crate::engine::reconcile`]), whose first round is due
+    /// the moment the stream runs (`Engine::new_slot` arms it). It plans from a read of its own: a
+    /// build the last run left on the server may finish in between.
     ///
-    /// `have` is the table's index set from the caller's read of the target
-    /// ([`Self::target_index_sets`]).
-    ///
-    /// The DDL runs on the pass's own connection ([`Self::decl_conn`], #278 MDL: a metadata-lock
-    /// wait there costs this connection's `MDL_WAIT_S`, never the writers'), and only while the
-    /// target answers (#530, the rule of #379, [`target::while_answering`]): every
-    /// `LAZYVIEW_TARGET_TIMEOUT_MS`, a connect of its own must get through within the engine's
-    /// connect bound. A slow target is waited for, because an online index on a large table takes
-    /// as long as it takes. A silent one ends this target's turn with a timeout: no answer and no
-    /// verdict. The caller drops the connection ([`Self::drop_decl_conn_on`]), the pending record
-    /// stays, and the live pass retries it.
-    pub(super) async fn reconcile_target(
+    /// The read runs on the pass's own connection ([`Self::decl_conn`]), only while the target
+    /// answers (#530, [`target::while_answering`]). On an error nothing is recorded: what the last
+    /// run left on the row stands until the live pass has asked the table.
+    pub(super) async fn record_owed_at_start(
         &mut self,
         idx: usize,
         t: &str,
         name: &str,
         layout: &crate::mv::Layout,
-        have: &[target::decls::Actual],
-    ) -> Result<(Option<target::decls::Outcome>, Vec<target::decls::Refusal>)> {
-        let job = self.idx_job(idx, t, name, layout, true, 0);
+    ) -> Result<()> {
         let td = &self.targets[t];
         let (schema, opts, kind) = (td.schema.clone(), td.opts.clone(), td.kind);
         let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
-        let carry_wanted = job.carry_wanted(kind);
+        let table = [name.to_string()];
+        let read = target::decls::index_sets(self.decl_conn(t).await?, &schema, &table);
+        let mut got = target::while_answering(&opts, kind, every, &metrics, read).await?;
+        crate::metrics::Metrics::add(&metrics.index_catalog_reads, 1);
+        // A table the catalog did not answer for carries no indexes.
+        let have = got.remove(name).unwrap_or_default();
         let srv = self.targets[t].srv.clone();
-        // What the table owes, from the caller's read of the target — no round trip of its own. An
-        // empty declared set asks nothing and records nothing: it is a state like any other, not a
-        // reason to skip the pass (owner, 2026-12-04).
+        let job = self.idx_job(idx, t, name, layout, true, 0);
         let owed = target::decls::owed_online(
             name,
             layout,
             &job.decls,
             &job.naming,
             &job.built,
-            have,
+            &have,
             &srv,
-            &carry_wanted,
+            &job.carry_wanted(kind),
         );
+        if !owed.names.is_empty() {
+            info!(view = %name, target = %t, "the table does not carry {}: the online pass builds it while the view serves", owed.names.join(", "));
+        }
         self.set_decl_owed(idx, t, &owed.names).await;
         let covered = covered_keys(t, &owed, &job.decls, layout);
         self.seat_covered(idx, name, t, covered);
-        if matches!(kind, target::Kind::Postgres) {
-            let (drops, adds, _, refused) = target::decls::online_plan(
-                name,
-                name,
-                layout,
-                &job.decls,
-                &srv,
-                &job.naming,
-                &job.built,
-                have,
-                &carry_wanted,
-            );
-            if !(drops.is_empty() && adds.is_empty()) {
-                // The live pass plans from a read of its own: a build the last run left on the
-                // server may finish between this read and its statement, and a plan from the old
-                // answer would then meet `42P07` and record a refusal nobody gave.
-                self.forget_index_set(t, name);
-                return Ok((None, refused));
-            }
+        let (_, mut refused) = target::decls::desired(name, &job.decls, layout, &srv, &job.naming);
+        if !refused.is_empty() {
+            refused.extend(self.slots[idx].parse_refusals());
+            self.record_idx_failures(idx, t, refused).await;
         }
-        let (conn, srv) = self.decl_conn_srv(t).await?;
-        let converge = target::decls::converge(
-            conn,
-            &srv,
-            &schema,
-            name,
-            name,
-            layout,
-            &job.decls,
-            &metrics,
-            &job.naming,
-            &job.built,
-            have,
-            &carry_wanted,
-        );
-        let (outcome, refused) =
-            target::while_answering(&opts, kind, every, &metrics, converge).await?;
-        self.fold_converged(idx, t, &job, outcome, &refused).await;
-        Ok((Some(outcome), refused))
+        Ok(())
     }
 
-    /// The engine's side of a converge that answered, for both halves of the pass: what the engine
-    /// remembers about the table it just converged (`job` is what the pass was given).
+    /// The engine's side of a converge that answered: what the engine remembers about the table it
+    /// just converged (`job` is what the pass was given).
     pub(super) async fn fold_converged(
         &mut self,
         idx: usize,
@@ -1060,8 +954,8 @@ impl Engine {
 }
 
 /// Dials the declared-index pass's own connection to target `t` and prepares its session, bounded
-/// by [`TARGET_CONNECT_TIMEOUT`]: the one connect both halves of the pass make — the start's, on the
-/// engine ([`Engine::decl_conn`]), and a live turn's, on its own task
+/// by [`TARGET_CONNECT_TIMEOUT`]: the one connect of a start's read, on the engine
+/// ([`Engine::decl_conn`]), and of a live turn, on its own task
 /// ([`crate::engine::reconcile`]). A free function for that reason: the task holds no engine.
 ///
 /// The answer beside the connection is THIS connection's product (#332): it is the connection the
