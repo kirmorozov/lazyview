@@ -11,7 +11,7 @@ use common::oracle::fingerprint;
 use common::soakchaos::{plan, run_event, soak_chaos_per_h, soak_containers, Chaos, ChaosRun};
 use common::soakcheck::{
     quiesce_and_check, run_dir, scan_warns, soak_check_s, Attribution, Check, CheckRow, Ledger,
-    Report, Window,
+    Outage, Report, Window,
 };
 use common::soakwork::{
     run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
@@ -273,6 +273,9 @@ fn soak_mode(mode: &'static str) {
         };
         let mut report = Report::new(mode, seed, &ctx.server().base_dsn, ctx.flavor());
         let mut logs: Vec<PathBuf> = Vec::new();
+        // What the events of the run account for: the counter budget (S2.4, #266), with the window
+        // each stop/crash owns for a fence of the write it left in flight, and the source outages.
+        let mut attribution = Attribution::default();
         ctx.log(format!(
             "soak {mode}: {minutes} min, seed {seed:#x}, {} views, {} writers at TPS {}, check \
              every {check_s}s, {} chaos events → {}",
@@ -291,6 +294,7 @@ fn soak_mode(mode: &'static str) {
             sizes,
             &mut report,
             &mut logs,
+            &mut attribution,
         )
         .await;
         // The report is the evidence and `finish_run` (`mod.rs:856`) drops the schemas and the
@@ -303,7 +307,7 @@ fn soak_mode(mode: &'static str) {
         if let Err(e) = &out {
             report.checks.push(Check::failed("run", format!("{e:#}")));
         }
-        write_report(&ctx, &dir, &mut report, &logs);
+        write_report(&ctx, &dir, &mut report, &logs, attribution.outages());
         out?;
         let failed: Vec<String> = report
             .failed()
@@ -340,6 +344,7 @@ async fn soak_run(
     sizes: Sizes,
     report: &mut Report,
     logs: &mut Vec<PathBuf>,
+    attribution: &mut Attribution,
 ) -> Result<()> {
     let specs = soak_views();
     ensure!(
@@ -382,9 +387,6 @@ async fn soak_run(
     // The approved-rebuild ledger of the per-view F5 rule (S3.3/Q3): chaos events fill it, the
     // checks honor it, and a fresh engine empties it (`ChaosRun::start_engine_with`).
     let mut approved = Ledger::default();
-    // The same for the counter budget (S2.4, #266): the stop/crash events the run has executed,
-    // with the window each owns for a fence of the write it left in flight.
-    let mut attribution = Attribution::default();
     let mut totals: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut done = 0usize;
     let out = loop {
@@ -409,7 +411,7 @@ async fn soak_run(
                 ov: &ov,
                 logs,
                 approved: &mut approved,
-                attribution: &mut attribution,
+                attribution,
                 seed,
                 toxi_i: done - 1,
                 // The soak keeps the plain kill-9 at the scheduled instant: its own coverage of the
@@ -479,7 +481,7 @@ async fn soak_run(
             &specs,
             &mut writers,
             &mut approved,
-            &mut attribution,
+            attribution,
             &format!("scheduled @+{}s", began.elapsed().as_secs()),
         )
         .await
@@ -533,7 +535,7 @@ fn fold(report: &mut Report, row: &CheckRow, began: Instant) {
 /// Writes `report.md` / `report.json` and copies the engine logs next to them: `finish_run`
 /// removes the log dir, so without the copy the WARN evidence of a passing run is gone (the
 /// breakdown's note for lv-super). Best-effort: a run's verdict must not depend on the copy.
-fn write_report(ctx: &Ctx, dir: &Path, report: &mut Report, logs: &[PathBuf]) {
+fn write_report(ctx: &Ctx, dir: &Path, report: &mut Report, logs: &[PathBuf], outages: &[Outage]) {
     if let Err(e) = std::fs::create_dir_all(dir) {
         ctx.log(format!("report: cannot create {}: {e}", dir.display()));
         return;
@@ -545,7 +547,7 @@ fn write_report(ctx: &Ctx, dir: &Path, report: &mut Report, logs: &[PathBuf]) {
             }
         }
     }
-    if let Ok(w) = scan_warns(logs) {
+    if let Ok(w) = scan_warns(logs, outages) {
         report.warns = w;
     }
     // The XA retry counter of Q1 (`workload.rs`): the report must say how often the server rolled

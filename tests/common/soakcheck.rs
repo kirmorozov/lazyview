@@ -67,6 +67,19 @@ pub fn utc_stamp() -> String {
     )
 }
 
+/// A unix time as the engine log writes one, to the second (`2026-11-12T11:35:00`), so that the two
+/// compare as text.
+fn log_second(unix: u64) -> String {
+    let (y, m, d) = civil_from_days((unix / 86_400) as i64);
+    let day = unix % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        day / 3600,
+        (day / 60) % 60,
+        day % 60
+    )
+}
+
 /// Days since 1970-01-01 → `(year, month, day)` (Howard Hinnant's `civil_from_days`).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -812,7 +825,7 @@ async fn check_once(
         String::new()
     };
     let mem = mem_sample(eng, src, specs, &addr).await?;
-    let warns = scan_warns(std::slice::from_ref(&eng.log_path))?;
+    let warns = scan_warns(std::slice::from_ref(&eng.log_path), attribution.outages())?;
     let unexpected_warns: Vec<String> = unexpected_warns(&warns).into_iter().cloned().collect();
     sc.disconnect().await.ok();
 
@@ -1017,6 +1030,16 @@ pub struct Attribution {
     /// rise in this window and `value == seen` is the same counter still sitting where a check has
     /// already accounted for it.
     seen: HashMap<&'static str, u64>,
+    /// The source outages the run caused ([`Attribution::source_outage_began`]).
+    outages: Vec<Outage>,
+}
+
+/// One source outage the run caused itself, in the log's own words ([`log_second`]).
+#[derive(Debug, Clone)]
+pub struct Outage {
+    began: String,
+    /// `None` while the event's check still has to find the engine caught up.
+    ended: Option<String>,
 }
 
 impl Attribution {
@@ -1031,6 +1054,28 @@ impl Attribution {
             ended,
             tail_s,
         });
+    }
+
+    /// The run stopped the source's server at `unix`. Until [`Attribution::source_outage_ended`] an
+    /// engine that reports the loss of it ([`names_a_lost_server`]) says what the run did to it.
+    pub fn source_outage_began(&mut self, unix: u64) {
+        self.outages.push(Outage {
+            began: log_second(unix),
+            ended: None,
+        });
+    }
+
+    /// The check that ends the event has run: the engine had caught up, so from `unix` on a lost
+    /// server is news again.
+    pub fn source_outage_ended(&mut self, unix: u64) {
+        for o in self.outages.iter_mut().filter(|o| o.ended.is_none()) {
+            o.ended = Some(log_second(unix));
+        }
+    }
+
+    /// The outages so far, for [`scan_warns`].
+    pub fn outages(&self) -> &[Outage] {
+        &self.outages
     }
 
     /// A fresh engine: its counters start at zero, so what a check reported against the old ones is
@@ -1284,12 +1329,37 @@ pub const EXPECTED_WARNS: &[&str] = &[
     // Chaos-expected: an engine restart replays a window the in-memory cascade cache cannot see
     // (`src/accumulate.rs:913`, issue #167) — counted in the report as `cascade_gap_warns`.
     CASCADE_GAP_WARN,
+    // The source-pause event took the server away (`scan_warn_text` puts the prefix there).
+    SOURCE_OUTAGE,
 ];
+
+/// The prefix of the buckets of a source outage the run caused ([`Attribution::source_outage_began`]):
+/// every edge of the engine that holds a connection reports its loss in words of its own (the lock
+/// beat, a refresh, a state row, the fence of a write), so the rule is the cause and the time, not a
+/// list of lines. An ERROR is never one of them.
+pub const SOURCE_OUTAGE: &str = "source outage: ";
+
+/// Whether a WARN names a server that went away: a closed or refused connection, the shutdown and
+/// kill codes, or the leadership lock, whose session is on that server.
+fn names_a_lost_server(msg: &str) -> bool {
+    const WORDS: [&str; 8] = [
+        "connection closed",
+        "Connection to the server is closed",
+        "Connection refused",
+        "Connection reset",
+        "Broken pipe",
+        "ERROR 1053",
+        "ERROR 1927",
+        "leadership lock",
+    ];
+    WORDS.iter().any(|w| msg.contains(w))
+}
 
 /// The `WARN` buckets of the given engine logs (§4): every [`Engine`]'s `log_path` (`engine.rs:15`,
 /// one file per start), so a soak that restarted engines scans every file it collected. A missing
 /// file is skipped (`finish_run` cleans the log dir, F12). Any `ERROR` or `panicked at` line fails.
-pub fn scan_warns(paths: &[PathBuf]) -> Result<BTreeMap<String, u64>> {
+/// `outages` are the source outages the run caused ([`SOURCE_OUTAGE`]).
+pub fn scan_warns(paths: &[PathBuf], outages: &[Outage]) -> Result<BTreeMap<String, u64>> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
     for p in paths {
         let text = match std::fs::read_to_string(p) {
@@ -1297,7 +1367,7 @@ pub fn scan_warns(paths: &[PathBuf]) -> Result<BTreeMap<String, u64>> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("read engine log {}", p.display())),
         };
-        for (k, n) in scan_warn_text(&text, &p.display().to_string())? {
+        for (k, n) in scan_warn_text(&text, &p.display().to_string(), outages)? {
             *out.entry(k).or_default() += n;
         }
     }
@@ -1305,7 +1375,11 @@ pub fn scan_warns(paths: &[PathBuf]) -> Result<BTreeMap<String, u64>> {
 }
 
 /// [`scan_warns`] over one log's text (`where_` names the log in an error).
-pub fn scan_warn_text(text: &str, where_: &str) -> Result<BTreeMap<String, u64>> {
+pub fn scan_warn_text(
+    text: &str,
+    where_: &str,
+    outages: &[Outage],
+) -> Result<BTreeMap<String, u64>> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
         if line.contains("panicked at") {
@@ -1316,7 +1390,17 @@ pub fn scan_warn_text(text: &str, where_: &str) -> Result<BTreeMap<String, u64>>
             bail!("{where_}: ERROR line in the engine log: {line}");
         }
         if level == Some("WARN") {
-            *out.entry(clip(&msg, WARN_BUCKET)).or_default() += 1;
+            let at = line.get(..19).unwrap_or_default();
+            let ours = outages.iter().any(|o| {
+                at >= o.began.as_str() && o.ended.as_deref().is_none_or(|ended| at <= ended)
+            });
+            let bucket = clip(&msg, WARN_BUCKET);
+            let bucket = if ours && names_a_lost_server(&msg) {
+                format!("{SOURCE_OUTAGE}{bucket}")
+            } else {
+                bucket
+            };
+            *out.entry(bucket).or_default() += 1;
         }
     }
     Ok(out)

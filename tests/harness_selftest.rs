@@ -15,6 +15,7 @@ use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, S
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
     percentiles, scan_warn_text, slope_kib_per_hour, soak_rss_slope_mib_h, unexpected_warns,
+    Attribution,
 };
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
@@ -509,7 +510,8 @@ fn selftest_warn_bucketing() {
         .push("2026-11-12T11:01:02Z  WARN lazyview::engine: something nobody expected".to_string());
     assert_eq!(lines.len(), 40, "the synthetic log is 40 lines");
 
-    let warns = scan_warn_text(&lines.join("\n"), "synthetic").expect("the log has no ERROR line");
+    let warns =
+        scan_warn_text(&lines.join("\n"), "synthetic", &[]).expect("the log has no ERROR line");
     assert_eq!(warns.len(), 3, "one bucket per WARN: {warns:?}");
     assert_eq!(warns.values().sum::<u64>(), 3);
     let bad = unexpected_warns(&warns);
@@ -529,11 +531,12 @@ fn selftest_warn_bucketing() {
 
     // A level word inside a message does not make the line an ERROR, and an ERROR line fails.
     let quiet = "2026-11-12T11:02:00Z  INFO lazyview::engine: no WARN here, ERROR words stay INFO";
-    assert!(scan_warn_text(quiet, "synthetic").unwrap().is_empty());
+    assert!(scan_warn_text(quiet, "synthetic", &[]).unwrap().is_empty());
     assert!(
         scan_warn_text(
             "2026-11-12T11:03:00Z ERROR lazyview::engine: refresh failed: ERROR 1062 (23000)",
-            "synthetic"
+            "synthetic",
+            &[]
         )
         .is_err(),
         "an ERROR line fails the run"
@@ -541,10 +544,57 @@ fn selftest_warn_bucketing() {
     assert!(
         scan_warn_text(
             "thread 'main' panicked at src/engine.rs:1: boom",
-            "synthetic"
+            "synthetic",
+            &[]
         )
         .is_err(),
         "a panic fails the run"
+    );
+}
+
+/// What a source outage of the run's own making explains (`Attribution::source_outage_began`): the
+/// WARN lines that name the lost server, while it lasts. The same words a second after the check
+/// that ended it, another cause inside it, and any ERROR are what they always were.
+#[test]
+fn selftest_warns_of_a_source_outage() {
+    let line = |second: &str, level: &str, msg: &str| {
+        format!("2026-11-12T11:0{second}.250000Z {level} lazyview::engine::fence: {msg}")
+    };
+    let lost = "leadership lock: beat failed (ERROR 1053 (08S01): Server shutdown in progress)";
+    let mut run = Attribution::default();
+    run.source_outage_began(1_794_481_260); // 11:01:00
+    let open = [
+        line("0:59", " WARN", lost),
+        line("1:00", " WARN", lost),
+        line(
+            "9:59",
+            " WARN",
+            "recording refresh times: connection closed",
+        ),
+        line("1:30", " WARN", "something nobody expected"),
+    ];
+    let warns = scan_warn_text(&open.join("\n"), "synthetic", run.outages()).unwrap();
+    assert_eq!(
+        unexpected_warns(&warns).len(),
+        2,
+        "the line before the outage and the one with another cause: {warns:?}"
+    );
+    run.source_outage_ended(1_794_481_260 + 40); // 11:01:40
+    let late = [line("1:40", " WARN", lost), line("1:41", " WARN", lost)];
+    let warns = scan_warn_text(&late.join("\n"), "synthetic", run.outages()).unwrap();
+    assert_eq!(
+        unexpected_warns(&warns).len(),
+        1,
+        "one line is late: {warns:?}"
+    );
+    let error = line(
+        "1:30",
+        "ERROR",
+        "the source read stopped: connection closed",
+    );
+    assert!(
+        scan_warn_text(&error, "synthetic", run.outages()).is_err(),
+        "an ERROR line fails the run, outage or not"
     );
 }
 

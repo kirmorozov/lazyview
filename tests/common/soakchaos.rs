@@ -734,6 +734,7 @@ pub async fn run_event(
                 );
             }
             Some((source, _)) => {
+                run.attribution.source_outage_began(unix_now());
                 docker_blocking(vec![
                     "stop".to_string(),
                     "-t".to_string(),
@@ -1071,6 +1072,7 @@ pub async fn run_event(
             views: Vec::new(),
         },
     };
+    run.attribution.source_outage_ended(unix_now());
     run.writers.resume();
     if !problems.is_empty() {
         let shown = format!("{} — {}", row.check.detail, problems.join("; "));
