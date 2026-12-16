@@ -402,7 +402,7 @@ impl Next {
 /// nothing to swap in, and the position of the buffer the task holds.
 struct Catch {
     layout: Layout,
-    first_err: Option<String>,
+    first_err: Option<anyhow::Error>,
     /// The position of the oldest change in the buffer the task was handed: it travels with
     /// that buffer, and comes back with the part of it the run did not apply (`Buffered::rest`).
     /// `Next::since` meanwhile is the position of what arrives for the version while the task
@@ -1327,6 +1327,10 @@ struct Engine {
     state_check: bool,
     /// Last state written per (name, target), to write a row deleted by hand back.
     shown: HashMap<(String, String), ShownState>,
+    /// The rows of `shown` the server does not have: their write met a lost metadata connection or a
+    /// closed leadership gate. They go before the next position save
+    /// ([`Engine::write_owed_rows`]).
+    owed_rows: BTreeSet<(String, String)>,
     /// (target, table) → (when it was read, its index set as the catalog reported it). The engine's
     /// side of the owner's bound on the reconcile of 2026-12-04 — **one catalog read per target per
     /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger
