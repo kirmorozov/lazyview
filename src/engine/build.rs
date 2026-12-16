@@ -1629,6 +1629,9 @@ impl Engine {
             Some(l) => {
                 // New targets of the unchanged live version (also fed every change meanwhile).
                 for t in swapped {
+                    // The build replaced the table, so nothing of an earlier read is left in it.
+                    l.own_reads.remove(&t);
+                    l.stands_alone(&t);
                     if !l.targets.contains(&t) {
                         l.targets.push(t);
                     }
@@ -1672,6 +1675,8 @@ impl Engine {
                     since: if empty { None } else { since },
                     lag,
                     behind,
+                    // One read wrote every target of this version.
+                    own_reads: BTreeMap::new(),
                     recent,
                     catalog_head: n.catalog_head,
                     table_heads: HashMap::new(),

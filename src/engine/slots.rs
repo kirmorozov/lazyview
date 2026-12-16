@@ -342,6 +342,7 @@ pub(super) mod tests {
             since,
             lag: BTreeMap::new(),
             behind: BTreeMap::new(),
+            own_reads: BTreeMap::new(),
             recent: Lookback::default(),
             catalog_head: None,
             table_heads: HashMap::new(),

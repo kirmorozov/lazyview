@@ -907,6 +907,9 @@ pub struct Outcome {
     pub swept: bool,
     /// View rows written per kind, over every target.
     pub rows: crate::stats::Rows,
+    /// A write op of this run got a connection, so rows of its read may be in a table, whatever the
+    /// run reports. `false` proves that none is.
+    pub reached: bool,
 }
 
 /// State shared by the ops of one run.
@@ -931,6 +934,8 @@ struct Run {
     /// The most view rows any one chunk op of this run held at once (R-02's observable,
     /// [`Outcome::max_chunk_rows`]): one relaxed max per chunk op, no lock, nothing per event.
     chunk_rows: AtomicU64,
+    /// [`Outcome::reached`]: one store per write op.
+    reached: AtomicBool,
     /// Rows written (one lock per chunk and target).
     rows: Mutex<crate::stats::Rows>,
     /// The leadership gate every write op of this run passes (review A-06 condition 3): shared by
@@ -1070,6 +1075,14 @@ impl Supervisor {
         }
     }
 
+    /// Whether target `name` has not answered since a write or a connect to it was lost (see
+    /// [`Endpoint::lost`]): the flush asks it nothing then.
+    pub fn target_lost(&self, name: &str) -> bool {
+        metrics::lock(&self.write)
+            .get(name)
+            .is_some_and(|e| e.lost.load(Ordering::SeqCst))
+    }
+
     /// The write pool of target `name` (created on first use). `&self`: the supervisor is shared
     /// with the lock task, which ends its write ops through it (ruling 1), so nothing takes it
     /// mutably; the map is held for the insert alone, across no await. `target_lock_wait` is the
@@ -1156,6 +1169,7 @@ impl Supervisor {
             serial,
             writes: AtomicUsize::new(0),
             chunk_rows: AtomicU64::new(0),
+            reached: AtomicBool::new(false),
             rows: Mutex::new(Default::default()),
             gate: self.gate.clone(),
         });
@@ -1227,6 +1241,7 @@ impl Supervisor {
             max_chunk_rows: run.chunk_rows.load(Ordering::Relaxed),
             swept: false,
             rows,
+            reached: run.reached.load(Ordering::Relaxed),
         })
     }
 
@@ -1431,6 +1446,7 @@ impl Supervisor {
             max_chunk_rows: peak,
             swept: true,
             rows,
+            reached: run.reached.load(Ordering::Relaxed),
         })
     }
 
@@ -1970,7 +1986,7 @@ async fn write_once(
     // retry of `write_op` does not repeat it, and it never reaches [`fenced`] — `began` is set
     // only by the write below, so an abandoned connect needs no fence (§4.3).
     // A target that cannot be reached is lost to the flush until it answers (#785).
-    match ep.conn().await.map_err(|e| {
+    let conn = ep.conn().await.map_err(|e| {
         ep.lost.store(true, Ordering::SeqCst);
         let e = anyhow::Error::new(WriteConnect(e));
         if job.detached {
@@ -1978,7 +1994,9 @@ async fn write_once(
         } else {
             e.context(TargetLost)
         }
-    })? {
+    })?;
+    run.reached.store(true, Ordering::Relaxed);
+    match conn {
         WriteConn::Mysql(mut conn) => {
             let id = conn.id();
             // From here this op is one of the writes "in flight": it is noted so the leadership
