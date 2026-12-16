@@ -1511,15 +1511,23 @@ impl Engine {
             if build.is_empty() {
                 continue;
             }
-            // What resume did not find live is built onto the live version (`Rejoin`); with no live
-            // version at all this is the view's first build (`Replace`).
-            let kind = if self.slots[idx].live.is_some() {
-                BuildKind::Rejoin
-            } else {
-                BuildKind::Replace
-            };
             let name = plan.name.clone();
-            self.start_next(idx, plan, name, build, kind).await;
+            if self.slots[idx].live.is_none() {
+                // Nothing was resumed: the view's first build.
+                self.start_next(idx, plan, name, build, BuildKind::Replace)
+                    .await;
+                continue;
+            }
+            // What resume did not find live is built onto the live version once it answers
+            // (`Rejoin`, #789). Its row may still say `ready` from the last run, and the saved
+            // position does not wait for it: the row says from here on that the table is not to be
+            // resumed.
+            let hash = self.slots[idx].hash.clone();
+            for t in &build {
+                self.set_state(&name, t, d.id, &hash, Some(&plan), "building", None)
+                    .await;
+                self.ask_target(idx, t);
+            }
         }
         // Chained views defined before an upstream that was resumed after them.
         let live: Vec<String> = self
@@ -1712,6 +1720,7 @@ impl Engine {
             blocked: None,
             retry_at: None,
             down: BTreeMap::new(),
+            asked: BTreeMap::new(),
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,

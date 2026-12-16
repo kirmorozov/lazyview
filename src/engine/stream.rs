@@ -464,7 +464,7 @@ impl Drained {
             // for the same reason the binlog beat is — it carries nothing, and taking one from the
             // queue would move the position to the reader's, past the events behind it.
             Ok(Some(SourceItem::Postgres(PgItem::Row { data, .. }))) => 64 + data.len(),
-            Ok(Some(SourceItem::Postgres(PgItem::Heartbeat))) => return 0,
+            Ok(Some(SourceItem::Postgres(PgItem::Heartbeat { .. }))) => return 0,
             _ => 64,
         };
         if self.queue.is_empty() {
@@ -863,7 +863,7 @@ impl Engine {
                                 break 'reconnect;
                             }
                         }
-                        Some(done) = build_rx.recv() => self.on_build_done(done),
+                        Some(report) = build_rx.recv() => self.on_report(report),
                         item = live.read(reader.next()) => {
                             live.proved();
                             read = Some(item);
@@ -974,8 +974,8 @@ impl Engine {
                 // — never asks, and a build that finished in the meantime is not applied: the slot
                 // keeps its `next`, `live_begin` defers every later rebuild to it, and the targets
                 // that answer every write freeze at the rows of the last swap (#214).
-                while let Ok(done) = build_rx.try_recv() {
-                    self.on_build_done(done);
+                while let Ok(report) = build_rx.try_recv() {
+                    self.on_report(report);
                 }
                 // A due flush runs once the stream is drained. While a backlog keeps delivering
                 // (catch-up), it runs only every CATCH_UP_BATCH past its deadline (or at
@@ -1353,7 +1353,9 @@ impl Engine {
     ///
     /// A `Heartbeat` and an `Other` are accepted, because they carry no change and the answer to a
     /// liveness signal cannot be an error: a stream that died on its first idle beat could never be
-    /// observed at all. Neither moves a boundary or a position, so accepting them saves nothing.
+    /// observed at all. An `Other` moves nothing; a `Heartbeat` moves the boundary only to where the
+    /// reader itself moved on it ([`Engine::on_heartbeat`]), between transactions, past nothing that
+    /// was not handed over.
     ///
     /// Unreachable in production until PR S5d-2 lifts the config's `postgres://` source refusal
     /// (`Config::from_lookup` → [`crate::target::Kind::from_source_dsn`]), pinned by
@@ -1391,21 +1393,24 @@ impl Engine {
                 Ok(())
             }
             PgItem::Commit { end, cursor } => {
-                // The reader's position, which its `Commit` arm advanced to this record's end
-                // (`PgReader::position_at`) before handing the item over: the same cursor the reader
-                // saves, so the engine's boundary and the reader's resume point cannot disagree about
-                // what has been applied. The MySQL arm's own tail, so GTID bookkeeping and the XA hold
-                // are the inert pieces of it for this family (`Begin` never sets them).
-                self.end_txn(reader.position().clone());
+                debug!(end, %cursor, "PostgreSQL: a transaction is applied");
+                // The item's own position, moved rather than copied: the number and the text the
+                // reader's `Commit` arm advanced itself to, so the engine's boundary and the reader's
+                // resume point cannot disagree about what has been applied. The MySQL arm's own tail,
+                // so GTID bookkeeping and the XA hold are the inert pieces of it for this family
+                // (`Begin` never sets them).
+                self.end_txn(Position {
+                    file: cursor,
+                    pos: end,
+                });
                 // The transaction's stamp is spent: a row of the next one reads the clock afresh at
                 // its `Begin`, and a row that somehow arrives with no `Begin` asks per row (0).
                 self.pg_txn_ts = 0;
                 self.persist_needed |= std::mem::take(&mut self.txn_foreign);
                 self.after_boundary();
-                debug!(end, %cursor, "PostgreSQL: a transaction is applied");
                 Ok(())
             }
-            PgItem::Heartbeat => {
+            PgItem::Heartbeat { .. } => {
                 self.on_heartbeat(reader);
                 Ok(())
             }
@@ -2461,20 +2466,23 @@ impl Engine {
     /// behind the reader) failed the proof for a heartbeat period, and the figure read the age of
     /// this heartbeat instead of 0: 1 s whenever a second boundary fell in between. Either way this
     /// is the last moment the server was known empty: a view with nothing read yet ages from here,
-    /// not from the epoch. Cost: one position compare and one clock read per heartbeat, as before;
-    /// nothing per event.
+    /// not from the epoch. Cost: one position compare and one clock read per heartbeat, and nothing
+    /// per event. A cursor is built only when the reader is somewhere else than the boundary: a
+    /// PostgreSQL server sends a beat for every stretch of WAL it skips for this stream, so a beat
+    /// that moved nothing has to cost nothing (`crate::pgsrc::stream`, `follow`, is where that
+    /// family's reader decides whether one moves it).
     pub(super) fn on_heartbeat(&mut self, reader: &Reader) {
         let p = reader.position();
-        if !self.in_txn
-            && self.xa_current.is_none()
-            && Cursor::from_position(self.flavor, p) > self.boundary
-        {
-            self.boundary = Cursor::from_position(self.flavor, p);
-            self.dedup.boundary(p.clone(), Instant::now());
-            self.persist_needed = true;
-            self.after_boundary();
+        if !self.boundary.is_at(p) && !self.in_txn && self.xa_current.is_none() {
+            let read = Cursor::from_position(self.flavor, p);
+            if read > self.boundary {
+                self.boundary = read;
+                self.dedup.boundary(p.clone(), Instant::now());
+                self.persist_needed = true;
+                self.after_boundary();
+            }
         }
-        self.clock.at_head = !self.in_txn && self.boundary.to_position() == *p;
+        self.clock.at_head = !self.in_txn && self.boundary.is_at(p);
         self.clock.head_ts = self.clock.now();
     }
 
@@ -4765,7 +4773,10 @@ pub(super) mod tests {
         use crate::pgsrc::stream::PgOp;
         let max = crate::mem::MemoryBudget::fallback().drain_max_bytes;
         let mut d = Drained::new(max);
-        d.push(Ok(Some(SourceItem::Postgres(PgItem::Heartbeat))), "2/0");
+        d.push(
+            Ok(Some(SourceItem::Postgres(PgItem::Heartbeat { wal_end: 1 }))),
+            "2/0",
+        );
         assert!(
             d.file.is_none() && d.bytes == 0 && d.pop().is_none(),
             "a PostgreSQL beat is not queued, as a binlog beat is not"

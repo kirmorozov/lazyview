@@ -8,9 +8,14 @@
 //! What a client sees is what it sees in production: the same host and port, a dropped
 //! connection, and on the next connect another server.
 //!
-//! [`Endpoint::hold`] is the second thing a name can do: it parks ONE kind of MySQL statement on its
-//! way to the server and lets everything else through, so a test can hold an index build for as long
-//! as it likes with no lock on the server and no table large enough to be slow (#806).
+//! [`Endpoint::silence`] is the other way a server goes (#789): the name still takes connections
+//! and nothing behind it ever answers one, so a client's connect stays pending until the client
+//! gives up. Each such connection has a number, and [`Endpoint::waits`] says whether its client
+//! still holds it: a test can prove that a connect was pending while something else happened.
+//!
+//! [`Endpoint::hold`] parks ONE kind of MySQL statement on its way to a server that answers
+//! everything else, so a test can hold an index build for as long as it likes with no lock on the
+//! server and no table large enough to be slow (#806).
 //!
 //! The name runs on a runtime of its own, the way a VIP runs on hardware of its own. The test
 //! waits for an engine with blocking calls ([`super::engineproc::EngineProc::stop`] and its
@@ -32,8 +37,11 @@ use tokio::task::JoinHandle;
 /// connection accepted while a switch runs is either in the list the switch cuts, or it reads
 /// the new upstream; it can never keep the old server past the switch.
 struct Relays {
-    upstream: String,
-    open: Vec<JoinHandle<()>>,
+    /// `None`: the name is silent.
+    upstream: Option<String>,
+    /// By the number of the connection.
+    open: Vec<(u64, JoinHandle<()>)>,
+    accepted: u64,
 }
 
 /// The statements [`Endpoint::hold`] parks: which ones (`None` = none), and the text of every one
@@ -116,8 +124,9 @@ impl Endpoint {
             .build()
             .context("the endpoint's runtime")?;
         let relays = Arc::new(StdMutex::new(Relays {
-            upstream: upstream.to_string(),
+            upstream: Some(upstream.to_string()),
             open: Vec::new(),
+            accepted: 0,
         }));
         let gate = Arc::new(Gate {
             needle: watch::Sender::new(None),
@@ -130,21 +139,32 @@ impl Endpoint {
             };
             // An accept error ends the name: a client then fails to connect, which is loud, where
             // a loop over a persistent error would spin.
-            while let Ok((down, _)) = listener.accept().await {
+            while let Ok((mut down, _)) = listener.accept().await {
                 let mut r = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let to = r.upstream.clone();
                 let gate = held.clone();
                 let relay = tokio::spawn(async move {
-                    if let Ok(up) = TcpStream::connect(&to).await {
-                        let ((dr, mut dw), (mut ur, uw)) = (down.into_split(), up.into_split());
-                        let _ = tokio::try_join!(to_server(dr, uw, &gate), async {
-                            tokio::io::copy(&mut ur, &mut dw).await?;
-                            dw.shutdown().await
-                        });
+                    match to {
+                        Some(to) => {
+                            if let Ok(up) = TcpStream::connect(&to).await {
+                                let (dr, mut dw) = down.into_split();
+                                let (mut ur, uw) = up.into_split();
+                                let _ = tokio::try_join!(to_server(dr, uw, &gate), async {
+                                    tokio::io::copy(&mut ur, &mut dw).await?;
+                                    dw.shutdown().await
+                                });
+                            }
+                        }
+                        // Read and never answered: it ends when the client closes.
+                        None => {
+                            let _ = tokio::io::copy(&mut down, &mut tokio::io::sink()).await;
+                        }
                     }
                 });
-                r.open.retain(|h| !h.is_finished());
-                r.open.push(relay);
+                r.open.retain(|(_, h)| !h.is_finished());
+                r.accepted += 1;
+                let n = r.accepted;
+                r.open.push((n, relay));
             }
         });
         Ok(Endpoint {
@@ -186,13 +206,36 @@ impl Endpoint {
     /// The failover: from now on a new connection reaches `upstream`, and every open connection
     /// is cut. Returns how many were open, so a caller can tell the switch cut a live client.
     pub fn switch(&self, upstream: &str) -> usize {
+        self.point(Some(upstream.to_string()))
+    }
+
+    /// The server behind the name dies without a word: every open connection is cut, and from now
+    /// on a new one is accepted and never answered, until the next [`Self::switch`].
+    pub fn silence(&self) {
+        self.point(None);
+    }
+
+    /// The newest connection a client holds open right now.
+    pub fn newest(&self) -> Option<u64> {
+        let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = r.open.iter().rev();
+        open.find(|(_, h)| !h.is_finished()).map(|(n, _)| *n)
+    }
+
+    /// Whether the client of connection `n` still holds it open.
+    pub fn waits(&self, n: u64) -> bool {
+        let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        r.open.iter().any(|(x, h)| *x == n && !h.is_finished())
+    }
+
+    fn point(&self, upstream: Option<String>) -> usize {
         let cut = {
             let mut r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
-            r.upstream = upstream.to_string();
+            r.upstream = upstream;
             std::mem::take(&mut r.open)
         };
-        let live = cut.iter().filter(|h| !h.is_finished()).count();
-        for h in cut {
+        let live = cut.iter().filter(|(_, h)| !h.is_finished()).count();
+        for (_, h) in cut {
             h.abort();
         }
         live

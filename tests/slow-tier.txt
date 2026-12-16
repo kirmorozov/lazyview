@@ -22,6 +22,8 @@ rename_invariance ri_same_execution_with_case_varied_columns                  # 
 health            alert_rules_stream_undecodable                              # 66.8
 supervisor        sup_hot_units_converge_without_reordering                   # 55.3
 health            lag_grows_while_the_reader_is_held                          # 46.3
+supervisor        sup_a_dead_targets_catch_up_holds_no_build_slot             # ~45, local: waits out the 10 s connect bound
+supervisor        sup_a_target_dead_at_the_start_holds_no_build_slot          # ~40, the same
 soak_widen        idle_widening_refreshes_only_the_kind_readers               # 35.7
 health            health_probe_transitions                                    # 32.6
 regressions       reg_down_target_keeps_its_keys                              # 32.4
