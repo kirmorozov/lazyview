@@ -78,12 +78,12 @@ pub(crate) async fn prepare_session(conn: &mut Conn, metrics: &Metrics) -> Resul
         }
         // No short bound on PostgreSQL, on purpose (#782). `CREATE INDEX CONCURRENTLY` blocks no
         // writer, but it WAITS: for the table's writers before the build, and for every older
-        // snapshot in the database after it. A bound like `MDL_WAIT_S` would expire in that second
-        // wait, so one long query or a `pg_dump` would cost a full build, an INVALID index, its
-        // drop and a new build, over and over. The waits are bounded by the session's general
-        // `lock_timeout` (`lock_wait_s`), and what keeps them harmless is that nobody waits behind
-        // them: a start sends no index DDL here (`Engine::reconcile_target`), and a live turn runs
-        // on its own task.
+        // snapshot in the database after it. A timeout in that second wait throws a finished build
+        // away: an INVALID index, its drop and a new build, again and again while the snapshot
+        // stands. The session's general `lock_timeout` (`lock_wait_s`) already costs that when a
+        // snapshot outlives it; a bound like `MDL_WAIT_S` would cost it for a query of a few
+        // seconds. Neither a start nor a write waits behind these statements: a start sends no
+        // index DDL here (`Engine::reconcile_target`), and a live turn runs on its own task.
         Conn::Postgres(_) => Ok(()),
     }
 }
