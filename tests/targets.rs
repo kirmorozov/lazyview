@@ -1641,12 +1641,12 @@ fn targets_pg_write_deadlock_is_retried() {
             let mut proof = false;
             let mut rounds = 0usize;
             let deadline = std::time::Instant::now() + Duration::from_secs(300);
-            let mut fresh = ids.chunks_exact(BATCH);
+            let mut fresh = ids.chunks(BATCH).map(<[u32]>::to_vec);
             // Bounded by the wall clock and by the proof, never by a count of tries: a round is not
             // a spin of the same dice, it is a fresh set of keys for the same arrangement, and the
             // only reason to stop early is running out of them.
             while !proof && std::time::Instant::now() < deadline {
-                let Some(batch) = fresh.next().map(<[u32]>::to_vec) else {
+                let Some(batch) = fresh.next() else {
                     notes.push("the reserve of fresh keys ran out".to_string());
                     break;
                 };
