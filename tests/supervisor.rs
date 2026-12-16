@@ -1499,7 +1499,7 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, first: First)
         }
         let fails = l_row_lines(&eng, failed);
         let held = run.far.waits(pending);
-        run.far.release(&run.upstream);
+        run.far.answer(&run.upstream);
         wait_until("far's own retry to write or to fail", t_ready(), || {
             let over = !held || l_row_lines(&eng, failed) > fails;
             let there = run.on_far("l_row", k);

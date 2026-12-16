@@ -12,7 +12,7 @@
 //! and nothing behind it ever answers one, so a client's connect stays pending until the client
 //! gives up. Each such connection has a number, and [`Endpoint::waits`] says whether its client
 //! still holds it: a test can prove that a connect was pending while something else happened.
-//! [`Endpoint::release`] ends the silence without cutting it: the connects that wait go through
+//! [`Endpoint::answer`] ends the silence without cutting it: the connects that wait go through
 //! (#811), so a test holds a client between what it did before its connect and what it does after.
 //!
 //! The name runs on a runtime of its own, the way a VIP runs on hardware of its own. The test
@@ -147,7 +147,7 @@ impl Endpoint {
 
     /// The server behind a silent name answers again: every connection the silence left waiting
     /// goes through to `upstream` as if it had only been slow, and so does every new one.
-    pub fn release(&self, upstream: &str) {
+    pub fn answer(&self, upstream: &str) {
         let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
         r.upstream.send_replace(Some(upstream.to_string()));
     }
