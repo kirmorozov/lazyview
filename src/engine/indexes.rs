@@ -314,6 +314,7 @@ impl Engine {
     /// * `carry`: the hand-made indexes a rebuild of this view left for this pass to create
     ///   (PostgreSQL, whose shadow table cannot hold them while the live table still owns their
     ///   names).
+    /// * `held`: the indexes whose statement met the lock bound and whose pause has not ended (#807).
     /// * `naming`: #278 (E7 (c) PG), the physical names.
     pub(super) fn idx_job(
         &self,
@@ -334,6 +335,7 @@ impl Engine {
             naming: self.decl_naming(t, name),
             built: s.built_names(t),
             carry: s.carry.get(t).cloned().unwrap_or_default(),
+            held: s.idx_waits.held(t, Instant::now()),
             converge,
         }
     }
@@ -395,7 +397,8 @@ impl Engine {
     }
 
     /// The engine's side of a converge that answered: what the engine remembers about the table it
-    /// just converged (`job` is what the pass was given).
+    /// just converged (`job` is what the pass was given, `waiting` the indexes the table owes that the
+    /// pass left alone).
     pub(super) async fn fold_converged(
         &mut self,
         idx: usize,
@@ -403,6 +406,7 @@ impl Engine {
         job: &crate::engine::reconcile::IdxJob,
         outcome: target::decls::Outcome,
         refused: &[target::decls::Refusal],
+        waiting: &[String],
     ) {
         // The engine just changed this table's set (or owes it a rebuild, which will): the next pass
         // must read the table, not its own memory of the period.
@@ -468,19 +472,19 @@ impl Engine {
                         either; an index the operator makes by hand again is its own index",
                        name, job.name, reason);
             }
-            if lost.is_empty() {
+            // Without a refusal only what the pass left alone is still owed (#807).
+            let keep = |h: &target::decls::HandMade| match lost.is_empty() {
+                true => waiting.contains(&h.name),
+                false => !lost.iter().any(|n| n.eq_ignore_ascii_case(&h.name)),
+            };
+            let left: Vec<_> = job.carry.iter().filter(|h| keep(h)).cloned().collect();
+            if left == job.carry {
+                return;
+            }
+            if left.is_empty() {
                 self.slots[idx].carry.remove(t);
             } else {
-                if let Some(list) = self.slots[idx].carry.get_mut(t) {
-                    list.retain(|h| !lost.iter().any(|n| n.eq_ignore_ascii_case(&h.name)));
-                }
-                if self.slots[idx]
-                    .carry
-                    .get(t)
-                    .is_some_and(|list| list.is_empty())
-                {
-                    self.slots[idx].carry.remove(t);
-                }
+                self.slots[idx].carry.insert(t.to_string(), left);
             }
             // …and the state row with it, or the next start would arm the pass again with indexes it
             // did not create — and an index the operator drops by hand after this would come back.
@@ -493,7 +497,7 @@ impl Engine {
     /// model, [`crate::stats::BuiltIndex`]): what the pass that converged the table says the engine
     /// itself made there. Cheap by design — the record is what the definition declares, so a table
     /// that already matches rewrites a record equal to the one it had and nothing is sent.
-    async fn set_built(&mut self, idx: usize, target: &str, names: &[String]) {
+    pub(super) async fn set_built(&mut self, idx: usize, target: &str, names: &[String]) {
         let s = &mut self.slots[idx];
         let same = s
             .built

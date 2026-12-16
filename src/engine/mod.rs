@@ -505,6 +505,9 @@ struct Slot {
     /// Consecutive failed reconcile passes: the bounded backoff of the next attempt (E12 (c):
     /// a refused declaration retries on a schedule, it does not put the view in a rebuild loop).
     decl_fails: u32,
+    /// The indexes of this view that wait for other sessions' transactions on a PostgreSQL target,
+    /// and when each is tried again (#807).
+    idx_waits: reconcile::IdxWaits,
     /// The view's tables are known NOT to carry its declared indexes yet: set when a declaration
     /// changes on a live view and when a build whose declarations have since moved is swapped in,
     /// cleared by the pass that finds the set current. It is what makes the pass write the row back

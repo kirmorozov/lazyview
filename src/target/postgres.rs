@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::error::Error;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -502,6 +503,183 @@ fn presence_marks(p: &Presence, value: &Datum) -> String {
         Some(_) => format!("{name} > 0"),
         None => format!("{name} = {}", crate::analyze::int_sql(value)),
     }
+}
+
+/// What [`converge_indexes`] asks of the server, as a seam: which statements it sends, and how often,
+/// is provable with no server (the shape of `crate::pgsrc::fence::FenceServer`). The product runs it
+/// on a [`PgConn`].
+pub(crate) trait IndexServer: Sync {
+    /// One index statement, on its own: `CONCURRENTLY` cannot run inside a transaction, so this is
+    /// the one place that must not use [`PgConn::write_tx`].
+    fn index_ddl(&self, sql: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Whether `schema`.`table` carries an INVALID index named `name`: the leftover of a `CREATE
+    /// INDEX CONCURRENTLY` on this very table that did not finish, and the only index the cleanup
+    /// after one may drop. Asked after a build that failed only.
+    fn invalid_index_on(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// Whose transaction an index statement on `schema`.`table` that met the lock bound waits for:
+    /// `create` says which of the two it was. Asked after such a statement only.
+    fn index_wait_holder(
+        &self,
+        schema: &str,
+        table: &str,
+        create: bool,
+    ) -> impl Future<Output = Result<Option<(i32, Option<i64>)>>> + Send;
+}
+
+impl IndexServer for PgConn {
+    async fn index_ddl(&self, sql: &str) -> Result<()> {
+        self.client.batch_execute(sql).await.map_err(Into::into)
+    }
+
+    async fn invalid_index_on(&self, schema: &str, table: &str, name: &str) -> Result<bool> {
+        let found = self
+            .client
+            .query_opt(
+                "SELECT 1 FROM pg_index i \
+                 JOIN pg_class c ON c.oid = i.indexrelid \
+                 JOIN pg_class t ON t.oid = i.indrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE n.nspname = $1 AND t.relname = $2 AND c.relname = $3 AND NOT i.indisvalid",
+                &[&schema.to_string(), &table.to_string(), &name.to_string()],
+            )
+            .await
+            .with_context(|| format!("reading index `{name}` of {schema}.{table}"))?;
+        Ok(found.is_some())
+    }
+
+    /// `(pid, seconds its transaction has been open)`. A `CREATE INDEX CONCURRENTLY` waits for the
+    /// transactions that write the table and then for every older snapshot in the database, a
+    /// vacuum's excepted; a `DROP` waits for whoever holds any lock on the table. The oldest snapshot
+    /// is the one waited for longest, and its age in transactions is what every role may read: the
+    /// start of another role's transaction is NULL without `pg_read_all_stats`.
+    async fn index_wait_holder(
+        &self,
+        schema: &str,
+        table: &str,
+        create: bool,
+    ) -> Result<Option<(i32, Option<i64>)>> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT a.pid, extract(epoch FROM clock_timestamp() - a.xact_start)::int8 \
+                 FROM pg_stat_activity a \
+                 WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() \
+                   AND (($3 AND a.backend_xmin IS NOT NULL AND NOT EXISTS ( \
+                           SELECT 1 FROM pg_stat_progress_vacuum v WHERE v.pid = a.pid)) \
+                     OR EXISTS ( \
+                           SELECT 1 FROM pg_locks l \
+                           JOIN pg_class c ON c.oid = l.relation \
+                           JOIN pg_namespace n ON n.oid = c.relnamespace \
+                           WHERE l.pid = a.pid AND l.granted AND l.database = a.datid \
+                             AND n.nspname = $1 AND c.relname = $2 \
+                             AND NOT ($3 AND l.mode IN ('AccessShareLock', 'RowShareLock')))) \
+                 ORDER BY age(a.backend_xmin) DESC NULLS LAST, a.xact_start \
+                 LIMIT 1",
+                &[&schema.to_string(), &table.to_string(), &create],
+            )
+            .await?;
+        row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
+    }
+}
+
+/// The drops, then the adds, each statement its own `CONCURRENTLY` round trip. Never an `IF NOT
+/// EXISTS`, which would keep an INVALID index forever: what a failed build leaves behind is dropped
+/// before the index is created again.
+///
+/// A statement of a wanted index that meets the session's lock bound ends the pass with that error
+/// under an [`crate::target::decls::IndexWait`] (#807). A build that gave up there is lost, and its
+/// INVALID leftover goes at once, because every write to the table pays for it and a UNIQUE one
+/// refuses writes; the engine pauses the index before it is built again.
+pub(crate) async fn converge_indexes<S: IndexServer>(
+    server: &S,
+    schema: &str,
+    table: &str,
+    drops: &[String],
+    adds: &[crate::target::decls::Wanted],
+) -> Result<Vec<crate::target::decls::Refusal>> {
+    use crate::target::decls::{is_mdl_wait, is_refusal, IndexWait, Refusal};
+    let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
+    let drop_sql = |name: &str| {
+        format!(
+            "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+            quote_ident(schema),
+            quote_ident(name)
+        )
+    };
+    let holder = |create: bool| async move {
+        match server.index_wait_holder(schema, table, create).await {
+            Ok(Some((pid, Some(age)))) => format!("the transaction of pid {pid}, open for {age} s"),
+            Ok(Some((pid, None))) => {
+                format!("the transaction of pid {pid}, whose age this role may not see")
+            }
+            Ok(None) => "a transaction that is no longer there, or not visible here".to_string(),
+            Err(e) => format!("a transaction the server could not name ({e:#})"),
+        }
+    };
+    let mut refused = Vec::new();
+    for name in drops {
+        if let Err(e) = server.index_ddl(&drop_sql(name)).await {
+            let e = e.context(format!("dropping index `{name}` of {s}"));
+            // The first half of a wanted index's attempt. An index nobody declares any more has no
+            // build to lose: its drop is retried promptly, as ever.
+            let want = adds.iter().find(|w| w.name.eq_ignore_ascii_case(name));
+            return Err(match want {
+                Some(want) if is_mdl_wait(&e) => e.context(IndexWait {
+                    want: want.clone(),
+                    holder: holder(false).await,
+                }),
+                _ => e,
+            });
+        }
+    }
+    for w in adds {
+        let sql = format!(
+            "CREATE {}INDEX CONCURRENTLY {} ON {s} ({})",
+            if w.unique { "UNIQUE " } else { "" },
+            quote_ident(&w.name),
+            w.parts,
+        );
+        let e = match server.index_ddl(&sql).await {
+            Ok(()) => continue,
+            Err(e) => e.context(format!("creating declared index `{}` of {s}", w.name)),
+        };
+        if is_mdl_wait(&e) {
+            let holder = holder(true).await;
+            // Best effort: a drop that cannot get through either is the next attempt's first half.
+            if let Ok(true) = server.invalid_index_on(schema, table, &w.name).await {
+                if let Err(e) = server.index_ddl(&drop_sql(&w.name)).await {
+                    tracing::debug!(index = %w.name, "the unfinished index stays for now: {e:#}");
+                }
+            }
+            return Err(e.context(IndexWait {
+                want: w.clone(),
+                holder,
+            }));
+        }
+        if !is_refusal(&e) {
+            return Err(e);
+        }
+        // A refused `CONCURRENTLY` build that got as far as the catalog leaves its INVALID index
+        // behind: it goes now, with the declaration it belonged to (the owner's rule: recorded,
+        // never retried). Only THAT index, though: a refusal raised before the build (the name
+        // is taken (42P07), a column that does not exist) created nothing, and the relation the
+        // name then points at is somebody else's in this schema-wide namespace: another table's
+        // index, or the valid one an earlier statement of this pass just built (#624). A drop by
+        // name alone took it with the refusal.
+        if server.invalid_index_on(schema, table, &w.name).await? {
+            server
+                .index_ddl(&drop_sql(&w.name))
+                .await
+                .with_context(|| format!("dropping the refused index `{}` of {s}", w.name))?;
+        }
+        refused.push(Refusal::of_wanted(w, &e));
+    }
+    Ok(refused)
 }
 
 /// Session settings of every PostgreSQL target connection: values are stored and read back in
@@ -1565,12 +1743,8 @@ impl PgConn {
         Ok(crate::target::decls::fold_hand_made(rows, cols))
     }
 
-    /// Converges the index set of one of our tables to the declared set (#278). Every statement
-    /// is its own `CONCURRENTLY` round trip: index DDL cannot run inside a transaction on
-    /// PostgreSQL, so this is the one place that must not use [`Self::write_tx`]; a failed
-    /// `CREATE INDEX CONCURRENTLY` leaves an INVALID index behind, which the next pass sweeps
-    /// through [`Self::index_set`] and drops before re-creating (never an `IF NOT EXISTS`, which
-    /// would keep the invalid one forever).
+    /// Converges the index set of one of our tables to the declared set (#278): [`converge_indexes`]
+    /// on this session.
     pub(crate) async fn converge_declarations(
         &self,
         schema: &str,
@@ -1578,73 +1752,7 @@ impl PgConn {
         drops: &[String],
         adds: &[crate::target::decls::Wanted],
     ) -> Result<Vec<crate::target::decls::Refusal>> {
-        let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
-        let mut refused = Vec::new();
-        for name in drops {
-            self.client
-                .batch_execute(&format!(
-                    "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
-                    quote_ident(schema),
-                    quote_ident(name)
-                ))
-                .await
-                .with_context(|| format!("dropping index `{name}` of {s}"))?;
-        }
-        for w in adds {
-            let sql = format!(
-                "CREATE {}INDEX CONCURRENTLY {} ON {s} ({})",
-                if w.unique { "UNIQUE " } else { "" },
-                quote_ident(&w.name),
-                w.parts,
-            );
-            let e = match self.client.batch_execute(&sql).await {
-                Ok(()) => continue,
-                Err(e) => anyhow::Error::from(e)
-                    .context(format!("creating declared index `{}` of {s}", w.name)),
-            };
-            if !crate::target::decls::is_refusal(&e) {
-                return Err(e);
-            }
-            // A refused `CONCURRENTLY` build that got as far as the catalog leaves its INVALID index
-            // behind: it goes now, with the declaration it belonged to (the owner's rule: recorded,
-            // never retried). Only THAT index, though: a refusal raised before the build — the name
-            // is taken (42P07), a column that does not exist — created nothing, and the relation the
-            // name then points at is somebody else's in this schema-wide namespace: another table's
-            // index, or the valid one an earlier statement of this pass just built (#624). A drop by
-            // name alone took it with the refusal.
-            if self.invalid_index_on(schema, table, &w.name).await? {
-                let drop = format!(
-                    "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
-                    quote_ident(schema),
-                    quote_ident(&w.name)
-                );
-                self.client
-                    .batch_execute(&drop)
-                    .await
-                    .with_context(|| format!("dropping the refused index `{}` of {s}", w.name))?;
-            }
-            refused.push(crate::target::decls::Refusal::of_wanted(w, &e));
-        }
-        Ok(refused)
-    }
-
-    /// Whether `schema`.`table` carries an INVALID index named `name` — the leftover of a refused
-    /// `CREATE INDEX CONCURRENTLY` on this very table, and the only index the refusal's cleanup in
-    /// [`Self::converge_declarations`] may drop. Asked on the refusal path only.
-    async fn invalid_index_on(&self, schema: &str, table: &str, name: &str) -> Result<bool> {
-        let found = self
-            .client
-            .query_opt(
-                "SELECT 1 FROM pg_index i \
-                 JOIN pg_class c ON c.oid = i.indexrelid \
-                 JOIN pg_class t ON t.oid = i.indrelid \
-                 JOIN pg_namespace n ON n.oid = t.relnamespace \
-                 WHERE n.nspname = $1 AND t.relname = $2 AND c.relname = $3 AND NOT i.indisvalid",
-                &[&schema.to_string(), &table.to_string(), &name.to_string()],
-            )
-            .await
-            .with_context(|| format!("reading index `{name}` of {schema}.{table}"))?;
-        Ok(found.is_some())
+        converge_indexes(self, schema, table, drops, adds).await
     }
 
     /// The ownership marker (see [`crate::target::marker`]) of an existing table, if its
