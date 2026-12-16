@@ -640,7 +640,12 @@ fn a_commit_copies_its_position_into_the_buffer_the_reader_has() {
     );
     let made = item_of(Event::Commit { end: 0x2_132f_f000 }, &mut open);
     let mut walked = position_at(0x2_132f_e128);
-    follow(&mut walked, made.as_ref().expect("the Commit"), false, SEGMENT);
+    follow(
+        &mut walked,
+        made.as_ref().expect("the Commit"),
+        false,
+        SEGMENT,
+    );
     assert_eq!(
         walked, pos,
         "the item the reader itself makes moves the position the same way"

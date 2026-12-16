@@ -389,10 +389,7 @@ impl ResumeVerdict {
     pub fn is_stop(&self) -> bool {
         matches!(
             self,
-            Self::Lost { .. }
-                | Self::Gone
-                | Self::Recreated { .. }
-                | Self::NoFlushPosition { .. }
+            Self::Lost { .. } | Self::Gone | Self::Recreated { .. } | Self::NoFlushPosition { .. }
         )
     }
 
@@ -1929,7 +1926,7 @@ mod tests {
         for want in [
             "lv_orders_eu_1",
             "confirmed_flush_lsn",
-            "0/9", // the saved cursor it could not check
+            "0/9",      // the saved cursor it could not check
             "PHYSICAL", // the row this usually is
             "lazyview stops here",
             "LAZYVIEW_START_MODE=rebuild",

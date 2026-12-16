@@ -397,7 +397,10 @@ async fn read_commit_rows(reader: &mut PgReader) -> (u64, String, Vec<PgItem>) {
             .expect("the server does not end the session on its own");
         match item {
             PgItem::Commit { end, cursor } => {
-                assert!(!rows.is_empty(), "a boundary with no row record inside it: {end}");
+                assert!(
+                    !rows.is_empty(),
+                    "a boundary with no row record inside it: {end}"
+                );
                 return (end, cursor, rows);
             }
             PgItem::Row { .. } => rows.push(item),
@@ -798,7 +801,11 @@ async fn pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor() {
     assert_eq!(again.slot_name(), src.slot, "the same slot, not a new one");
     src.insert(2, "second life").await;
     let (end2, _, rows2) = read_commit_rows(&mut again).await;
-    assert_eq!(rows2.len(), 1, "the transaction after the restart arrived whole");
+    assert_eq!(
+        rows2.len(),
+        1,
+        "the transaction after the restart arrived whole"
+    );
     assert_eq!(
         row_id(&again, &rows2[0]),
         2,
@@ -901,7 +908,9 @@ async fn pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing() {
 /// (which is the `Unproven` arm, and the next leg pins that separately).
 fn another_cluster(system_identifier: &str) -> String {
     let mut digits: Vec<char> = system_identifier.chars().collect();
-    let last = digits.last_mut().expect("a system_identifier is never empty");
+    let last = digits
+        .last_mut()
+        .expect("a system_identifier is never empty");
     *last = if *last == '0' { '1' } else { '0' };
     digits.into_iter().collect()
 }
@@ -938,10 +947,7 @@ async fn pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing(
     let at = before
         .confirmed_flush_lsn
         .expect("a logical slot of this floor has a flush position from its create");
-    assert!(
-        made > 0,
-        "the create answered a consistent point: {made}"
-    );
+    assert!(made > 0, "the create answered a consistent point: {made}");
 
     let facts = src.facts().await;
     let mut foreign = facts.identity();
@@ -1125,15 +1131,16 @@ async fn pgsrc_stream_an_older_cursor_without_a_timeline_resumes() {
         "the first save after an old cursor carries the timeline, in the flavor's one grammar"
     );
     assert_eq!(
-        resume::saved(&Flavor::Postgres.parse_cursor(&saved_text).expect("its own text")),
+        resume::saved(
+            &Flavor::Postgres
+                .parse_cursor(&saved_text)
+                .expect("its own text")
+        ),
         Some(facts.identity().saved_at(end)),
         "and the guard reads that text back as the claim the stream meant to make"
     );
 
-    reader
-        .close()
-        .await
-        .expect("the session ends cleanly");
+    reader.close().await.expect("the session ends cleanly");
     src.released().await;
     assert!(src.drop_slot().await, "the leg's own slot is removed");
     no_rebuild.assert_still_zero(TEST);
@@ -1208,10 +1215,7 @@ async fn pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_position
         after.confirmed_flush_lsn, row.confirmed_flush_lsn,
         "a stop moves the slot nowhere: {after:?}"
     );
-    assert!(
-        !after.active,
-        "and never became its active pid: {after:?}"
-    );
+    assert!(!after.active, "and never became its active pid: {after:?}");
     assert!(src.drop_slot().await, "the leg's own slot is removed");
     no_rebuild.assert_still_zero(TEST);
 }

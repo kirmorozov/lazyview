@@ -736,9 +736,12 @@ impl PgReader {
         //    there is nothing to attribute to a cluster. A stop here is one line, and the session
         //    that never started is what `Drop` aborts: the slot was never acquired, the cursor was
         //    never moved, nothing was created, dropped or marked.
-        let facts = stream
-            .take_facts()
-            .with_context(|| format!("reading the identity of the server behind `{}`", slot.name()))?;
+        let facts = stream.take_facts().with_context(|| {
+            format!(
+                "reading the identity of the server behind `{}`",
+                slot.name()
+            )
+        })?;
         if let ResumeFrom::Saved(claim) = &cfg.resume_from {
             let verdict = super::resume::verdict(claim, &facts);
             if !verdict.is_go_on() {

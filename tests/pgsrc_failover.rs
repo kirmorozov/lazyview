@@ -40,9 +40,7 @@ use std::time::Duration;
 use common::{pg_ha, wait_until};
 use lazyview::datum::Datum;
 use lazyview::pgsrc::resume;
-use lazyview::pgsrc::slot::{
-    self, cursor_text, parse_cursor, slot_name, ResumeVerdict, Slot,
-};
+use lazyview::pgsrc::slot::{self, cursor_text, parse_cursor, slot_name, ResumeVerdict, Slot};
 use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport;
 use tokio_postgres::error::SqlState;
@@ -395,7 +393,8 @@ async fn next_txn_ids(reader: &mut PgReader) -> Vec<i64> {
                 return ids;
             }
             PgItem::Row { .. } => {
-                let DecodedRow::Images(row) = reader.decoded_row(&item).expect("a row record decodes")
+                let DecodedRow::Images(row) =
+                    reader.decoded_row(&item).expect("a row record decodes")
                 else {
                     panic!("the fixture's rows are readable: {item:?}");
                 };
@@ -405,7 +404,10 @@ async fn next_txn_ids(reader: &mut PgReader) -> Vec<i64> {
                     other => panic!("id is a bigint: {other:?}"),
                 }
             }
-            PgItem::Begin { .. } | PgItem::Heartbeat { .. } | PgItem::Other | PgItem::Truncate { .. } => {}
+            PgItem::Begin { .. }
+            | PgItem::Heartbeat { .. }
+            | PgItem::Other
+            | PgItem::Truncate { .. } => {}
         }
         assert!(
             started.elapsed() < Duration::from_secs(180),
@@ -580,7 +582,10 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
         .clear_synchronized_standby_slots()
         .await
         .expect("clear the promoted node's stale synchronized_standby_slots");
-    assert_eq!(source, "configuration file", "the fix is only restart-free from a file");
+    assert_eq!(
+        source, "configuration file",
+        "the fix is only restart-free from a file"
+    );
 
     // The promoted node's own facts, read the way a stream reads them. This is the whole reason the
     // timeline is carried: a basebackup keeps every digit of the cluster id (so the cluster check
@@ -639,9 +644,7 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
     })
     .await
     .unwrap_or_else(|e| {
-        panic!(
-            "a position at the fork of the timeline the server forked from resumes: {e:#}"
-        )
+        panic!("a position at the fork of the timeline the server forked from resumes: {e:#}")
     });
 
     // THE DATA, not the verdict: the whole gap, in order, out of the stream — every row the old
@@ -652,12 +655,15 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
         ((BATCH_A + 1)..=(BATCH_A + BATCH_B)).collect::<Vec<i64>>(),
         "the resumed stream did not deliver the gap on the promoted node"
     );
-    let active = Slot::named(pair.standby().await.expect("a session to read the slot"), &slot)
-        .expect("the slot name is one lazyview accepts")
-        .current()
-        .await
-        .expect("read our own slot on the new primary")
-        .expect("the slot survived the promotion");
+    let active = Slot::named(
+        pair.standby().await.expect("a session to read the slot"),
+        &slot,
+    )
+    .expect("the slot name is one lazyview accepts")
+    .current()
+    .await
+    .expect("read our own slot on the new primary")
+    .expect("the slot survived the promotion");
     assert!(
         active.active,
         "the promoted node never marked our slot active, so this was a verdict that never asked for \
@@ -739,12 +745,18 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
     let past = parse_cursor(&past).expect("pg_current_wal_lsn prints an LSN");
     assert!(past > fork, "{past} is not past the fork at {fork}");
     let on_old: i64 = old
-        .query_one(&format!("SELECT count(*) FROM {tbl} WHERE id = $1"), &[&probe])
+        .query_one(
+            &format!("SELECT count(*) FROM {tbl} WHERE id = $1"),
+            &[&probe],
+        )
         .await
         .expect("count the probe row on the old primary")
         .get(0);
     let on_new: i64 = new_primary
-        .query_one(&format!("SELECT count(*) FROM {tbl} WHERE id = $1"), &[&probe])
+        .query_one(
+            &format!("SELECT count(*) FROM {tbl} WHERE id = $1"),
+            &[&probe],
+        )
         .await
         .expect("count the probe row on the new primary")
         .get(0);
@@ -777,18 +789,24 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
         "LAZYVIEW_START_MODE=rebuild",
         "lazyview never does that by itself",
     ] {
-        assert!(line.contains(want), "the operator's line must carry {want}:\n{line}");
+        assert!(
+            line.contains(want),
+            "the operator's line must carry {want}:\n{line}"
+        );
     }
     // The order of the gates, proven rather than trusted: the same row and the same position, asked
     // of the slot gate alone, tell a DIFFERENT story — "someone advanced the slot behind lazyview's
     // back" — which is the wrong diagnosis for a topology change, and the reason the identity gate is
     // IN FRONT (lv-super's ruling of 2026-12-15).
-    let row = Slot::named(pair.standby().await.expect("a session to read the slot"), &slot)
-        .expect("the slot name is one lazyview accepts")
-        .current()
-        .await
-        .expect("read our own slot on the new primary")
-        .expect("the stop dropped nothing");
+    let row = Slot::named(
+        pair.standby().await.expect("a session to read the slot"),
+        &slot,
+    )
+    .expect("the slot name is one lazyview accepts")
+    .current()
+    .await
+    .expect("read our own slot on the new primary")
+    .expect("the stop dropped nothing");
     assert_eq!(
         slot::admission(Some(&row), Some(past)),
         ResumeVerdict::Recreated {

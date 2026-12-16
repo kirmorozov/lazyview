@@ -297,7 +297,9 @@ impl ExportSession {
         super::transport::check_server_version(version)?;
         let identity = super::resume::facts_of(&mut ws)
             .await
-            .with_context(|| format!("reading the identity of the export server for slot `{slot}`"))?
+            .with_context(|| {
+                format!("reading the identity of the export server for slot `{slot}`")
+            })?
             .identity();
         Ok(Self {
             ws,
