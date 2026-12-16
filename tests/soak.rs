@@ -394,7 +394,9 @@ async fn soak_run(
     let mut totals: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut done = 0usize;
     let out = loop {
-        if Instant::now() >= deadline {
+        // Not before a check that was due in time: an event can outlast the rest of a short run, and
+        // the check after it is the one that finds what the event left behind.
+        if Instant::now() >= deadline && next_check > deadline {
             break Ok(());
         }
         // Whichever is due first: the next event of the seeded schedule, or the next check.
