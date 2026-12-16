@@ -1851,7 +1851,7 @@ const TRIO_NOTES: [&str; 4] = ["new", "held", "sent", "x"];
 /// ([`super::pgsrc::Fixture`] sets it on every table it creates, and a self-test reads it back off
 /// the server), not the workload's.
 pub fn neutral_ddl_pg(schema: &str) -> Vec<String> {
-    let s = super::pgsrc::qid(schema);
+    let s = super::pg::qid(schema);
     vec![
         format!(
             "CREATE TABLE {s}.entities (id bigint PRIMARY KEY, name varchar(24) NOT NULL, \
@@ -2142,7 +2142,7 @@ impl NeutralRun {
         if pool.is_empty() {
             return 0;
         }
-        let i = self.rng.random_range(0..pool.len());
+        let i = self.rng.range(0, (pool.len() - 1) as i64) as usize;
         pool[i]
     }
 }

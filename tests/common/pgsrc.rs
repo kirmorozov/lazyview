@@ -59,10 +59,7 @@ use super::{panic_msg, run_timeout, scaled, skip_scenario, wait_until};
 /// one, and this PR's task spec accepts "or what main names it". Reading both, dedicated first,
 /// lets a runner separate the two roles (a leg file's `pgsrc_leg_env` hook exports the dedicated
 /// name with a different endpoint) without breaking the grid that exists today.
-pub const SOURCE_VARS: [&str; 2] = [
-    "LAZYVIEW_TEST_SOURCE_PG_DSNS",
-    "LAZYVIEW_TEST_PG_DSNS",
-];
+pub const SOURCE_VARS: [&str; 2] = ["LAZYVIEW_TEST_SOURCE_PG_DSNS", "LAZYVIEW_TEST_PG_DSNS"];
 
 /// One PostgreSQL source endpoint as the list names it.
 #[derive(Debug, Clone)]
@@ -124,7 +121,11 @@ impl Source {
     pub fn describe(&self) -> String {
         format!(
             "{}: major {}, server_version_num {}, wal_level {}, toast {}, publish-truncate {}",
-            self.flavor, self.major, self.version_num, self.wal_level, self.has_toast,
+            self.flavor,
+            self.major,
+            self.version_num,
+            self.wal_level,
+            self.has_toast,
             self.publication_truncate
         )
     }
@@ -283,9 +284,12 @@ const TOAST_SQL: &str = "SELECT t.typname::text, t.typstorage::text \
 /// One server's descriptor: its own settings, its own storage classes, and its own answer to
 /// whether a publication it creates publishes `TRUNCATE`.
 async fn probe(server: &Server) -> Result<Source> {
-    let client = connect(&server.base_dsn)
-        .await
-        .with_context(|| format!("[{}] connecting to probe the PostgreSQL source", server.flavor))?;
+    let client = connect(&server.base_dsn).await.with_context(|| {
+        format!(
+            "[{}] connecting to probe the PostgreSQL source",
+            server.flavor
+        )
+    })?;
 
     let settings = read_map(
         &client,
@@ -371,8 +375,8 @@ async fn read_map(
         .with_context(|| format!("reading {what}"))?;
     let mut out = BTreeMap::new();
     for row in &rows {
-        let name: Option<String> = row.try_get(0).context(name_at)?;
-        let value: Option<String> = row.try_get(1).context(value_at)?;
+        let name: Option<String> = row.try_get(0).context(name_at.to_string())?;
+        let value: Option<String> = row.try_get(1).context(value_at.to_string())?;
         if let (Some(n), Some(v)) = (name, value) {
             out.insert(n, v);
         }
@@ -454,6 +458,15 @@ impl Fixture {
             .batch_execute(&format!("CREATE SCHEMA {}", qid(&schema)))
             .await
             .with_context(|| format!("CREATE SCHEMA {schema} on {}", source.flavor))?;
+        // The corpus writes unqualified names (`INSERT INTO entities …`), the way the MySQL side of
+        // the harness writes unqualified names inside the schema its `Db` created: the session's
+        // path decides which schema those names mean, so the fixture sets it once, here. It also
+        // decides what an oracle view's `SELECT` resolves against at `CREATE VIEW` time, which is
+        // why it is set before a single table exists rather than on demand.
+        client
+            .batch_execute(&format!("SET search_path TO {}", qid(&schema)))
+            .await
+            .with_context(|| format!("SET search_path TO {schema}"))?;
         for stmt in neutral_ddl_pg(&schema) {
             client
                 .execute(&stmt, &[])
@@ -531,12 +544,19 @@ impl Fixture {
         &self.client
     }
 
+    /// The fixture's own session, mutably: [`run_batches`]'s round is a `Client::transaction`
+    /// and tokio-postgres takes `&mut self` for a transaction, which is the only reason a test ever
+    /// needs more than the shared borrow above.
+    pub fn client_mut(&mut self) -> &mut Client {
+        &mut self.client
+    }
+
     /// A fresh session on the source's database, for a read that must not be this session's view
     /// of its own state.
     pub async fn fresh_client(&self) -> Result<Client> {
-        connect(&self.dsn).await.with_context(|| {
-            format!("[{}] fresh session on the source", self.source.flavor)
-        })
+        connect(&self.dsn)
+            .await
+            .with_context(|| format!("[{}] fresh session on the source", self.source.flavor))
     }
 
     /// Any statement(s) the test itself needs outside the corpus (an extra table, an `ALTER`).
@@ -775,11 +795,7 @@ pub async fn install_oracle(client: &Client, schema: &str, spec: &ViewSpec) -> R
 }
 
 /// Reads that oracle view back, as bytes the MySQL-side oracle would have produced.
-pub async fn fetch_oracle(
-    client: &Client,
-    schema: &str,
-    spec: &ViewSpec,
-) -> Result<oracle::Table> {
+pub async fn fetch_oracle(client: &Client, schema: &str, spec: &ViewSpec) -> Result<oracle::Table> {
     oracle::fetch_oracle_pg(client, schema, spec).await
 }
 
@@ -796,7 +812,7 @@ pub async fn fetch_oracle(
 /// gives every table at least one row either way. `run` carries the seed, so the same seed writes
 /// the same rows on every major of the grid.
 pub async fn run_batches(
-    client: &Client,
+    client: &mut Client,
     run: &mut NeutralRun,
     rounds: usize,
     rows: usize,
@@ -813,7 +829,7 @@ pub async fn run_batches(
 /// One round's statements in one transaction: for a PostgreSQL source the stream's `Begin`/`Commit`
 /// records ARE the transaction boundary, so a corpus that wrote each statement in its own
 /// transaction would exercise a shape no engine ever sees.
-async fn write_batch(client: &Client, stmts: &[String]) -> Result<()> {
+async fn write_batch(client: &mut Client, stmts: &[String]) -> Result<()> {
     let mut tx = client
         .transaction()
         .await
@@ -843,9 +859,9 @@ pub fn rows(n: usize) -> usize {
 /// harness is the prerequisite of.
 #[allow(dead_code)] // wired by PR S5b (breakdown.md §7): the five PG-source suites
 pub async fn seed_trio(source: &Source, tag: &str, rounds: usize) -> Result<(Fixture, usize)> {
-    let fx = Fixture::create(source, tag).await?;
+    let mut fx = Fixture::create(source, tag).await?;
     let ops = run_batches(
-        fx.client(),
+        fx.client_mut(),
         &mut NeutralRun::new(super::base_seed()),
         rounds,
         scaled(40),

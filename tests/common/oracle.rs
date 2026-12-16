@@ -101,6 +101,25 @@ impl ViewSpec {
             self.select
         )
     }
+
+    /// The same oracle view inside a PostgreSQL schema (issue #57, PR S5a): the same `SELECT`,
+    /// quoted the family's way — a schema-qualified quoted name, no backticks.
+    /// [`ViewSpec::oracle_ddl`] is the MySQL-family spelling; what must not drift between the two
+    /// is the `SELECT` and the oracle's name, and [`install_oracle_pg`] is the only writer of this
+    /// one.
+    pub fn oracle_ddl_pg(&self, schema: &str) -> String {
+        let cols = self
+            .columns
+            .as_ref()
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        format!(
+            "CREATE OR REPLACE VIEW {}.{}{cols} AS {}",
+            super::pg::qid(schema),
+            super::pg::qid(&self.oracle_name()),
+            self.select
+        )
+    }
 }
 
 pub fn normalize_ws(s: &str) -> String {
@@ -478,6 +497,141 @@ pub async fn check_views_pg_targets(
         );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The oracle over a PostgreSQL SOURCE (issue #57, PR S5a)
+// ---------------------------------------------------------------------------------------------
+
+/// The columns of `"schema"."table"` — of a table or of a view — in declaration order, from
+/// `pg_catalog.pg_attribute`.
+///
+/// The catalog rather than `information_schema`, and `pg_catalog.`-qualified throughout: this read
+/// runs on a session whose `search_path` lazyview never set, and the S2e leg proved a shadowed copy
+/// of a catalog view placed ahead of `pg_catalog` is reachable on such a session (it made a probe
+/// answer `wal_level = replica` on a server running `logical`). `format_type` supplies the type
+/// name [`super::pg::normalize_pg`] maps, so the ONE type table serves the target read
+/// ([`super::pg::columns`]) and this source read.
+pub async fn pg_columns(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<super::pg::Col>> {
+    let rows = client
+        .query(
+            "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull \
+               FROM pg_catalog.pg_attribute a \
+               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+              ORDER BY a.attnum",
+            &[&schema.to_string(), &table.to_string()],
+        )
+        .await
+        .with_context(|| format!("listing the columns of {schema}.{table} on the source"))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        // `try_get` on the column's real type and nullability, never `get`: `Row::get` panics on a
+        // type mismatch or an unexpected NULL (lv-super's rule for the PostgreSQL side, 2026-12-09).
+        let name: Option<String> = row
+            .try_get(0)
+            .context("pg_attribute.attname::text (name cast to text, NOT NULL)")?;
+        let ty: Option<String> = row
+            .try_get(1)
+            .context("pg_catalog.format_type(...) (text; NULL only for a type that is gone)")?;
+        let not_null: bool = row
+            .try_get(2)
+            .context("pg_attribute.attnotnull (bool, NOT NULL)")?;
+        let (Some(name), Some(ty)) = (name, ty) else {
+            bail!("pg_attribute answered a NULL name or type for a column of {schema}.{table}");
+        };
+        out.push(super::pg::Col { name, ty, not_null });
+    }
+    Ok(out)
+}
+
+/// Reads a table or a view of a PostgreSQL SOURCE as the oracle's [`Table`]: the target side's
+/// [`super::pg::fetch`] with the `_lv_*` rule dropped (a source has no engine columns), through the
+/// same [`super::pg::normalize_pg`] map — so the bytes this read produces for a `double precision`,
+/// a `jsonb`, a `bytea` or a `timestamptz` are the bytes [`fetch`] produces for the MySQL column of
+/// the same value, and [`diff_tables`] is the whole comparison.
+///
+/// This is the read the plan's risk 2 rests on (PR S5b: "the oracle is read from PG itself, so no
+/// cross-engine type-map noise"): oracle and MV come from different engines, and the one thing they
+/// must agree on is the multiset of cells this function renders.
+pub async fn fetch_pg(client: &tokio_postgres::Client, schema: &str, table: &str) -> Result<Table> {
+    let cols = pg_columns(client, schema, table).await?;
+    // The three session settings that make a cell's TEXT stable enough to compare, the same three
+    // the target-side read sets: `extra_float_digits = 1` (what MySQL prints for a float),
+    // `bytea_output = 'hex'` ([`super::pg::normalize_pg`] hex-decodes it), `TimeZone = 'UTC'` (the
+    // constant `+00` that read then strips).
+    for stmt in [
+        "SET extra_float_digits = 1",
+        "SET bytea_output = 'hex'",
+        "SET TimeZone = 'UTC'",
+    ] {
+        client
+            .batch_execute(stmt)
+            .await
+            .with_context(|| format!("{stmt} on the source"))?;
+    }
+    let list = cols
+        .iter()
+        .map(|c| format!("{}::text", super::pg::qid(&c.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT {list} FROM {}.{}",
+        super::pg::qid(schema),
+        super::pg::qid(table)
+    );
+    let rows = client
+        .query(sql.as_str(), &[])
+        .await
+        .with_context(|| format!("fetching {schema}.{table} from the PostgreSQL source"))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut cells = Vec::with_capacity(cols.len());
+        for (i, c) in cols.iter().enumerate() {
+            let txt: Option<String> = row.try_get(i).with_context(|| {
+                format!(
+                    "the cell of {}.{} as text (column {i}, {})",
+                    schema, table, c.ty
+                )
+            })?;
+            cells.push(match txt {
+                None => None,
+                Some(t) => Some(super::pg::normalize_pg(&c.ty, &t)?),
+            });
+        }
+        out.push(cells);
+    }
+    Ok(Table {
+        columns: cols.iter().map(|c| c.name.clone()).collect(),
+        rows: out,
+    })
+}
+
+/// Creates the oracle view of `spec` inside a PostgreSQL schema: [`install_oracle`]'s statement in
+/// the family's own spelling ([`ViewSpec::oracle_ddl_pg`]), same `SELECT` text.
+pub async fn install_oracle_pg(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    spec: &ViewSpec,
+) -> Result<()> {
+    client
+        .batch_execute(&spec.oracle_ddl_pg(schema))
+        .await
+        .with_context(|| format!("creating the oracle view of {} on the source", spec.name))
+}
+
+/// Reads that oracle view back as bytes a MySQL-side read would have produced.
+pub async fn fetch_oracle_pg(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    spec: &ViewSpec,
+) -> Result<Table> {
+    fetch_pg(client, schema, &spec.oracle_name()).await
 }
 
 /// Order-independent content fingerprint of a table (row count + sorted-row hash), via SQL text.
