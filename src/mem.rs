@@ -1017,10 +1017,10 @@ mod tests {
             parse_memtotal("MemTotal:       65256788 kB\nMemFree:         2823928 kB\n"),
             Some(65256788 * 1024),
         );
-        // The field is found wherever it sits in the file.
+        // The field is found wherever it sits in the file (1 048 576 kB = 1 GiB).
         assert_eq!(
             parse_memtotal("MemFree: 1024 kB\nBuffers: 0 kB\nMemTotal: 1048576 kB\n"),
-            Some(MIB),
+            Some(1024 * MIB),
         );
         for says_nothing in [
             "",                       // the file said nothing
@@ -1106,17 +1106,18 @@ mod tests {
             );
             assert_eq!(m, MemoryBudget::fallback());
         }
-        // One MiB under the boundary and the cap is already there: 3071 MiB × 3/8 is 1151.625 MiB,
-        // and integer arithmetic floors it toward less memory, never more.
+        // One MiB under the boundary and the cap is already there: 3071 MiB × 3/8 is
+        // 1207566336 bytes (1151.625 MiB), and integer arithmetic floors it toward less memory,
+        // never more.
         let mut host = Host::with(Some(&meminfo(3071 * 1024)));
         let m = resolve_on_a_host(&mut host);
         assert_eq!(m.source, BudgetSource::HostCap);
         assert_eq!(
             m.total,
             (3071 * MIB) * PHYS_MEM_SHARE_NUM / PHYS_MEM_SHARE_DEN,
-            "1151.625 MiB, floored to 1207564032 bytes"
+            "1151.625 MiB of a 3071 MiB host"
         );
-        assert_eq!(m.total, 1207564032);
+        assert_eq!(m.total, 1207566336);
     }
 
     /// A host that cannot say what it has is not a host the budgets are capped for: it gets what it
