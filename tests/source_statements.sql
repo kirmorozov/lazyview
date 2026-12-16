@@ -3406,3 +3406,14 @@ CREATE VIEW v AS SELECT o.id FROM orders o WHERE o.customer_id NOT IN (SELECT NO
 -- = Spj build=dc2c2975caff94c8 refresh=195043a949620747 chunk-units=4b7eb4b0e73d96bb units=68486e6af50eae12 lookup=9f94f14677af36c9
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE (o.customer_id, o.id) IN (SELECT f.a BETWEEN 1 AND f.b, f.a > 1 FROM flags f)
 -- = Spj build=e193deecb4d5ce02 refresh=595454a8666aea90 chunk-units=8e1948d4307a3e83 units=2d9fdf812e4e77f8 lookup=b8a8e06dbad3a48b
+-- by hand: five tables that are all looked up, one of them in a subquery over two
+CREATE TABLE a1 (id INT PRIMARY KEY, k INT, x VARCHAR(5))
+CREATE TABLE a2 (id INT PRIMARY KEY, k INT, x VARCHAR(5))
+CREATE TABLE a3 (id INT PRIMARY KEY, k INT, x VARCHAR(5))
+CREATE TABLE a4 (id INT PRIMARY KEY, k INT, x VARCHAR(5))
+CREATE TABLE a5 (id INT PRIMARY KEY, k INT, x VARCHAR(5))
+CREATE TABLE a6 (id INT PRIMARY KEY, k INT, x VARCHAR(5))
+CREATE VIEW v AS SELECT a1.x, COUNT(*) AS n FROM a1 JOIN a2 ON a2.k = a1.k LEFT JOIN a3 ON a3.k = a2.k AND a3.x <> 'no', a4 WHERE a4.k = a1.k AND a2.x > 'b' AND EXISTS (SELECT 1 FROM a5, a6 WHERE a5.k = a4.k AND a6.k = a5.id) GROUP BY a1.x
+-- = Grouped build=3cff2bed0a22d9c2 refresh=bca2017c01983d53 chunk-units=b441410f919ecaaf units=62e08201914dbf77 lookup=4c54d745f7477c05 combination=cd1f79595b8db55b hop=76893e1294cdf81f
+CREATE VIEW v AS SELECT a1.x, COUNT(a2.id) AS n FROM a1 LEFT JOIN a2 ON a2.k = a1.k JOIN a3 ON a3.k = a1.k JOIN a4 ON a4.k = a3.k WHERE (a2.id IS NULL OR a2.x > 'b') AND EXISTS (SELECT 1 FROM a5 WHERE a5.k = a4.k) AND a1.id NOT IN (SELECT a6.k FROM a6) GROUP BY a1.x
+-- = Grouped build=358e2e0a1018eeb1 refresh=7d44c1dfcbe08afc chunk-units=c402a2ff07063efb units=fcccc30c475ac4d4 lookup=7426a7b9ae851510 combination=2f2875f750aa86cf hop=f6fe2275be87d0dc
