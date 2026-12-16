@@ -155,6 +155,7 @@ PGSRC_LEGS_PINNED=(
   fence
   flags
   generic
+  harness-selftest
   items
   metrics
   pg-source-tests
