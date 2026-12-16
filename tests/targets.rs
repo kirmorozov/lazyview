@@ -1599,7 +1599,7 @@ fn targets_pg_write_deadlock_is_retried() {
             )
             .await?;
             let batches: Vec<Vec<u32>> = (0..ATTEMPTS)
-                .map(|k| (1000 + k as u32 * BATCH as u32)..(1000 + (k + 1) as u32 * BATCH as u32))
+                .map(|k| (1000 + k * BATCH as u32)..(1000 + (k + 1) * BATCH as u32))
                 .map(|r| r.collect())
                 .collect();
             let rows = (1..=KEEP)
