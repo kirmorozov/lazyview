@@ -29,7 +29,9 @@ use sqlparser::ast::{Query, SetExpr, TableFactor};
 use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
 pub(crate) use normalize::expr_key;
 
-pub(crate) use ast::{function_name, has_subquery, object_table_ref};
+pub(crate) use ast::{
+    binary, call, cast, function_name, has_subquery, number, object_table_ref,
+};
 pub(crate) use normalize::AGGREGATES;
 pub(crate) use source::{tokenize, Text};
 
@@ -73,42 +75,12 @@ pub fn plan(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
-    match analyze_for(def, default_schema, tables, &Options::default(), family())? {
+    match analyze(def, default_schema, tables, &Options::default())? {
         Outcome::Plan(p) => Ok(p),
         Outcome::NeedsInternal(_) | Outcome::Branches(_) => {
             unreachable!("internal views and branch plans are not enabled")
         }
     }
-}
-
-/// Plans a definition for one family's server. The public entry points above ask for [`family`],
-/// which is the MySQL family until the S5d-2 lift gives a definition its own; this is how the
-/// PostgreSQL answers of [`crate::dialect::Scoping`] are proven (PR S4d) before any live PostgreSQL
-/// plan exists — the same shape S4c used for the vocabularies, whose lib tests call
-/// `crate::dialect::nondeterministic(Family::Postgres)` directly.
-//  Dead outside `cfg(test)` until the S5d-2 lift hands a definition its own family: that row (the
-//  one replacing `PLAN_FAMILY` in [`family`]) is what makes this a caller-facing entry point, exactly
-//  as it makes `scoping(Family::Postgres)` live. The lib tests of `crate::analyzer::tests::group_scope`
-//  are the callers today.
-#[allow(dead_code)]
-pub(crate) fn plan_for(
-    def: &ParsedDef,
-    default_schema: &str,
-    tables: &HashMap<TableRef, Arc<TableInfo>>,
-    for_family: crate::dialect::Family,
-) -> Result<ViewPlan> {
-    match analyze_for(def, default_schema, tables, &Options::default(), for_family)? {
-        Outcome::Plan(p) => Ok(p),
-        Outcome::NeedsInternal(_) | Outcome::Branches(_) => {
-            unreachable!("internal views and branch plans are not enabled")
-        }
-    }
-}
-
-/// The family the analyzer answers for: the plan family of [`crate::analyze`], read at one seam so
-/// the S5d-2 lift changes this line and nothing else.
-fn family() -> crate::dialect::Family {
-    crate::analyze::PLAN_FAMILY
 }
 
 /// Most base-table references one join block of the inlined (flat) form may have (each UNION
@@ -127,19 +99,7 @@ pub fn analyze(
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     opts: &Options,
 ) -> Result<Outcome> {
-    analyze_for(def, default_schema, tables, opts, family())
-}
-
-/// [`analyze`] for one family's server: the scoping questions of build and normalization
-/// ([`crate::dialect::Scoping`]) are asked of `for_family`, and every block keeps it.
-pub(crate) fn analyze_for(
-    def: &ParsedDef,
-    default_schema: &str,
-    tables: &HashMap<TableRef, Arc<TableInfo>>,
-    opts: &Options,
-    for_family: crate::dialect::Family,
-) -> Result<Outcome> {
-    let out = analyze_block(def, default_schema, tables, opts, for_family)?;
+    let out = analyze_block(def, default_schema, tables, opts)?;
     if let Outcome::Plan(p) = &out {
         if !matches!(p.mode, Mode::Full(_)) {
             let n = p.select_sql(&[], None).len();
@@ -147,8 +107,7 @@ pub(crate) fn analyze_for(
                 let why = format!(
                     "the planned SELECT is {n} bytes (limit {MAX_PLANNED_SQL}): too large to run on every refresh"
                 );
-                return lower::full_plan(def, default_schema, tables, &why, for_family)
-                    .map(Outcome::Plan);
+                return lower::full_plan(def, default_schema, tables, &why).map(Outcome::Plan);
             }
         }
     }
@@ -160,7 +119,6 @@ fn analyze_block(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     opts: &Options,
-    for_family: crate::dialect::Family,
 ) -> Result<Outcome> {
     if opts.internal && def.name.starts_with("_lv_int_") {
         // The block planner reserves `_lv_` names for lazyview: plan under a stand-in name.
@@ -171,7 +129,7 @@ fn analyze_block(
             ..opts.clone()
         };
         return Ok(
-            match analyze_for(&d, default_schema, tables, &inner, for_family)? {
+            match analyze(&d, default_schema, tables, &inner)? {
                 Outcome::Plan(mut p) => {
                     p.name = def.name.clone();
                     Outcome::Plan(p)
@@ -180,11 +138,8 @@ fn analyze_block(
             },
         );
     }
-    let plan_as_written =
-        || analyze::plan_block_for(def, default_schema, tables, for_family).map(Outcome::Plan);
-    let full = |why: &str| {
-        lower::full_plan(def, default_schema, tables, why, for_family).map(Outcome::Plan)
-    };
+    let plan_as_written = || analyze::plan_block(def, default_schema, tables).map(Outcome::Plan);
+    let full = |why: &str| lower::full_plan(def, default_schema, tables, why).map(Outcome::Plan);
     let set_op = matches!(def.query.body.as_ref(), SetExpr::SetOperation { .. });
     if !opts.internal_views && !(opts.branch_plans && set_op) && !needs_analysis(&def.query) {
         return plan_as_written();
@@ -228,7 +183,7 @@ fn analyze_block(
         schema: default_schema,
         tables,
         text: &text,
-        family: for_family,
+        family: def.family,
         next_semi: Cell::new(0),
         depth: Cell::new(0),
     };
@@ -279,7 +234,7 @@ fn analyze_block(
     }
     // (A WITH clause whose CTEs are all merged or unreferenced is dropped.)
     let planned: std::result::Result<ViewPlan, String> = if !b.rewritten && query.with.is_none() {
-        let p = analyze::plan_block_for(def, default_schema, tables, for_family)?;
+        let p = analyze::plan_block(def, default_schema, tables)?;
         match &p.mode {
             Mode::Full(r) if r == NULL_SIDE_KEY || r == "subquery" => Err(r.clone()),
             _ => Ok(p),

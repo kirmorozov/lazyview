@@ -19,7 +19,7 @@ use sqlparser::ast::{BinaryOperator, Expr, Ident};
 
 use super::super::build::lateral_refusal;
 use super::super::normalize::{output_alias, AliasClause};
-use super::super::plan_for;
+use super::plan_for;
 use crate::analyze::{parse_definition, Mode};
 use crate::catalog::test_catalog::{table, wide_catalog};
 use crate::catalog::{TableInfo, TableRef};

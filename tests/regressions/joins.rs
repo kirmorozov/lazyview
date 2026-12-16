@@ -591,6 +591,50 @@ fn reg_case_only_change_of_join_partner() {
     });
 }
 
+/// A string literal with a backslash keeps its value where the analyzer moves the expression that
+/// holds it: out of a derived table on the NULL side, out of a scalar subquery, into the subquery
+/// of a NOT IN (#833: `'a\\b'` reached the server as `'a\b'`, an `a` and a backspace).
+#[test]
+fn reg_backslash_literal_in_a_moved_expression() {
+    scenario("reg_backslash_literal_in_a_moved_expression", |ctx| async move {
+        let view = |name, sql| ViewSpec::new(name, Kind::Incremental, sql);
+        let specs = [
+            view(
+                "r_null_side",
+                r"SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT id, COALESCE(note, 'a\\b') AS x FROM customers) d ON d.id = o.customer_id",
+            ),
+            view(
+                "r_scalar",
+                r"SELECT o.id, (SELECT COALESCE(c.note, 'a\\b') FROM customers c WHERE c.id = o.customer_id) AS x FROM orders o",
+            ),
+            view(
+                "r_not_in",
+                r"SELECT o.id, o.status FROM orders o WHERE CONCAT(o.status, 'a\\b') NOT IN (SELECT c.name FROM customers c)",
+            ),
+        ];
+        let extra = [r"INSERT INTO customers VALUES (4, 'newa\\b', NULL)"];
+        let (db, mut eng) = setup(&ctx, "reg_backslash", &extra, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        // (Each view by itself: the failure names every one that differs.)
+        let mut wrong = Vec::new();
+        for (what, change) in [
+            ("built", "SELECT 1"),
+            ("new order", "INSERT INTO orders VALUES (14, 2, 'new')"),
+            ("other name", r"UPDATE customers SET name = 'paida\\b' WHERE id = 4"),
+        ] {
+            exec_all(&mut c, &[change]).await?;
+            for v in &specs {
+                let one = std::slice::from_ref(v);
+                if let Err(e) = verify(&ctx, &mut eng, &db, one, what).await {
+                    wrong.push(format!("{}, {what}: {e:#}", v.name));
+                }
+            }
+        }
+        ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
+        eng.stop().await
+    });
+}
+
 /// Updating a column no view reads, on the parent of a cascading FK, must cost nothing (it
 /// cannot cascade); it caused two full rebuilds of the child views.
 #[test]

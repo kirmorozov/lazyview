@@ -3,9 +3,10 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    visit_expressions, BinaryOperator, Expr, GroupByExpr, Ident, Join, JoinConstraint,
-    JoinOperator, NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select, SelectItem,
-    TableAlias, TableFactor, TableWithJoins, Visit, Visitor,
+    visit_expressions, BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Join,
+    JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select,
+    SelectItem, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit, Visitor,
 };
 
 use super::ir::Pos;
@@ -19,6 +20,72 @@ pub(crate) use crate::analyze::{join_constraint, qident};
 /// `` `alias`.col `` (the column identifier kept as written).
 pub(crate) fn qcol(alias: &str, col: &Ident) -> Expr {
     Expr::CompoundIdentifier(vec![qident(alias), col.clone()])
+}
+
+/// A number; a negative one is the minus of its absolute value, as the parser reads it.
+pub(crate) fn number(n: impl ToString) -> Expr {
+    let n = n.to_string();
+    match n.strip_prefix('-') {
+        Some(abs) => Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: Box::new(number(abs)),
+        },
+        None => Expr::value(Value::Number(n, false)),
+    }
+}
+
+/// `left op right`, the operands as they are: nest one that binds weaker (see [`nested`]).
+pub(crate) fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    }
+}
+
+/// `name(args)`.
+pub(crate) fn call(name: &str, args: impl IntoIterator<Item = Expr>) -> Expr {
+    let args = args.into_iter().map(FunctionArgExpr::Expr);
+    call_of(name, args.map(FunctionArg::Unnamed).collect())
+}
+
+fn call_of(name: &str, args: Vec<FunctionArg>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses: vec![],
+        }),
+        within_group: vec![],
+        filter: None,
+        null_treatment: None,
+        over: None,
+    })
+}
+
+/// `COUNT(*)`.
+pub(crate) fn count_rows() -> Expr {
+    call_of("COUNT", vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
+}
+
+/// `CAST(e AS ty)`.
+pub(crate) fn cast(e: Expr, ty: DataType) -> Expr {
+    Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(e),
+        data_type: ty,
+        format: None,
+    }
+}
+
+/// `value`, NULL where `key`, a NOT NULL column of the value's table, is NULL: where that table
+/// has no row.
+pub(crate) fn null_without_row(key: Expr, value: Expr) -> Expr {
+    let no_row = Expr::IsNull(Box::new(key));
+    call("IF", [no_row, Expr::value(Value::Null), value])
 }
 
 /// Wraps `e` in parentheses unless it is atomic.

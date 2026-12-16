@@ -3332,24 +3332,24 @@ CREATE VIEW v AS SELECT gid, eid, pos, RANK() OVER w AS rnk FROM links WINDOW w 
 CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), region_id INT)
 CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status VARCHAR(20), total DECIMAL(10,2), note TEXT)
 CREATE VIEW v AS SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT id, COALESCE(name, 'it\'s') AS x FROM customers) d ON d.id = o.customer_id
--- = Spj build=5cb4b4d47238cb05 refresh=099c12df28cf4803 chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
+-- = Spj build=c23930b6b59bbd3a refresh=186c93e372ddd1dc chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
 CREATE VIEW v AS SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT id, COALESCE(name, 'a\\b') AS x FROM customers) d ON d.id = o.customer_id
--- = Spj build=fe4fdbf6e69404b4 refresh=5eb3d58dee7a43c8 chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
+-- = Spj build=67b1c837d84df353 refresh=d5b4b4364b98d081 chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
 CREATE VIEW v AS SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT id, COALESCE(name, 'end\\') AS x FROM customers) d ON d.id = o.customer_id
--- = Spj build=9c0600ba2a811603 refresh=81353490fc82e06e chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
+-- = Spj build=9c27d02ebbe1c4b4 refresh=3ace3ac734abf0ce chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
 CREATE VIEW v AS SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT id, COALESCE(name, 'l1\nl2') AS x FROM customers) d ON d.id = o.customer_id
--- = Spj build=074f4bad839ae0cf refresh=f45de199aa2c5156 chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
+-- = Spj build=8e43df652129ef86 refresh=3b069f57d7bc9ffd chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
 CREATE VIEW v AS SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT id, COALESCE(name, 'it''s') AS x FROM customers) d ON d.id = o.customer_id
 -- = Spj build=5cb4b4d47238cb05 refresh=099c12df28cf4803 chunk-units=203d2acedf21feb1 units=50c79b8fcc3e2a00 keys=eec43b2099664203 hop=4175ee28a9530e19
 CREATE TABLE `we``ird` (`i``d` INT PRIMARY KEY, v INT)
 CREATE VIEW v AS SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT `i``d` AS k, COALESCE(v, 0) AS x FROM `we``ird`) d ON d.k = o.customer_id
 -- = Spj build=b2185a5f7194f160 refresh=d1bb40fd1c69ac1c chunk-units=50f58d7771ddb18c units=d50e9adecb5f70ec keys=d000d92c6db16bb4 hop=4175ee28a9530e19
 CREATE VIEW v AS SELECT o.id, (SELECT COALESCE(c.name, 'a\\b') FROM customers c WHERE c.id = o.customer_id) AS n FROM orders o
--- = Spj build=764c17c730749b3d refresh=537b068baff70e83 chunk-units=4340462e7d0812bd units=1dcab1a2df47c929 keys=7836952f1e4c7260 hop=4175ee28a9530e19
+-- = Spj build=12bed2d637ae6bed refresh=e16f3000741fcdc7 chunk-units=4340462e7d0812bd units=1dcab1a2df47c929 keys=7836952f1e4c7260 hop=4175ee28a9530e19
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE CONCAT(o.status, 'a\\b') IN (SELECT c.name FROM customers c)
--- = Spj build=7f6c0ee573a93bed refresh=8dc476c13f938ff5 chunk-units=c69e4aefd495429e units=8acce5a81ecc3cec lookup=dffaaf09039dcacf
+-- = Spj build=004922f6ece8c0dd refresh=56fcf88af92a4359 chunk-units=cd986ea85b19ec6c units=bf6bd63dba5de12c lookup=d82f4da51fa913a1
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE CONCAT(o.status, 'it\'s') NOT IN (SELECT c.name FROM customers c)
--- = Spj build=ebe638a83e9b022c refresh=f830b399b0d49592 chunk-units=d99c8fc5440c3610 units=77efd673e5d6adb7 lookup=906f966ac4899b79
+-- = Spj build=1330464b3a436d77 refresh=929dd757bf7eb66f chunk-units=30095b4e4a5157f4 units=f387217515b4c9b0 lookup=bf560fd3e7288d95
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE o.note LIKE 'x\_y' AND EXISTS (SELECT 1 FROM customers c WHERE c.region_id = o.customer_id AND c.name <> 'a\\b')
 -- = Spj build=3660dd1e1c5b12c9 refresh=d99ff9846fe9d1de chunk-units=c320d84c6d5daa7c units=ee7f1cacbbec31fb lookup=4aedff49146d5b9f
 -- by hand: semi-joins over several tables, next to tables that are looked up

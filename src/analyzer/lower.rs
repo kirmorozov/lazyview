@@ -81,6 +81,7 @@ pub(crate) fn plan_block(
         query.fetch = tail.fetch.clone();
     }
     let flat = ParsedDef {
+        family: def.family,
         schema: def.schema.clone(),
         name: def.name.clone(),
         columns: def.columns.clone(),
@@ -94,7 +95,7 @@ pub(crate) fn plan_block(
         refused: def.refused.clone(),
         ignored: def.ignored.clone(),
     };
-    let mut plan = match analyze::plan_block_for(&flat, schema, tables, b.family) {
+    let mut plan = match analyze::plan_block(&flat, schema, tables) {
         Ok(p) => p,
         // The caller turns this into a Full plan whose reason the engine reports.
         Err(e) => {
@@ -363,16 +364,14 @@ fn replace_call(sql: &str, name: &str, replacement: &str) -> Option<String> {
 }
 
 /// A Full plan for the statement as written, with `reason` and the tables resolved with CTE
-/// scoping. `for_family` is the server the statement's rules are asked of (see
-/// [`crate::analyze::plan_block_for`]).
+/// scoping.
 pub(crate) fn full_plan(
     def: &ParsedDef,
     schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     reason: &str,
-    for_family: crate::dialect::Family,
 ) -> Result<ViewPlan> {
-    let mut p = analyze::plan_block_for(def, schema, tables, for_family)?;
+    let mut p = analyze::plan_block(def, schema, tables)?;
     if matches!(&p.mode, Mode::Full(r) if r.starts_with("reads SQL view")) {
         return Ok(p);
     }

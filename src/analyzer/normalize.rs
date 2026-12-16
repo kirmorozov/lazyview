@@ -18,13 +18,12 @@ use sqlparser::ast::{
     JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr, TableFactor,
     TableWithJoins, UnaryOperator, Value,
 };
-use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser;
 
 use super::ast::{
-    and_all, conjuncts, exprs_of, factor_alias, factors, for_each_expr_mut, function_name,
-    has_column_ref, has_subquery, join_constraint, join_constraint_mut, join_kind, kind_at, nested,
-    qcol, qident, table_factor, JoinKind,
+    and_all, binary, call, conjuncts, count_rows, exprs_of, factor_alias, factors,
+    for_each_expr_mut, function_name, has_column_ref, has_subquery, join_constraint,
+    join_constraint_mut, join_kind, kind_at, nested, null_without_row, number, qcol, qident,
+    table_factor, JoinKind,
 };
 use super::build::{star_with_using, Builder, Res, Resolver};
 use super::ir::{Block, Item, Origin, Rel, Semi, SemiTable, Source};
@@ -297,13 +296,6 @@ fn single_table(b: &Block) -> bool {
 }
 
 // ------------------------------------------------------------------------------- rewriting
-
-fn parse_expr(sql: &str) -> Result<Expr> {
-    Parser::new(&MySqlDialect {})
-        .try_with_sql(sql)
-        .and_then(|mut p| p.parse_expr())
-        .map_err(|e| anyhow!("internal: cannot parse {sql}: {e}"))
-}
 
 /// Which grouping clause an unqualified name is being looked up in: the two clauses have their own
 /// [`Scoping`] flag, because the two families' servers differ between them (PostgreSQL resolves an
@@ -665,7 +657,7 @@ fn mergeable_at(inner: &Block, kind: JoinKind) -> bool {
                 && (inner
                     .outputs
                     .iter()
-                    .all(|o| null_propagating(&o.expr) && has_column_ref(&o.expr))
+                    .all(|o| null_propagating(&o.expr, inner.family) && has_column_ref(&o.expr))
                     || inner.items[0]
                         .table()
                         .is_some_and(|t| t.row_key().is_some()))
@@ -736,18 +728,15 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
         rename_items(&mut inner, &it.alias, &mut taken);
         let null_side = kind_at(&b.select.from, it.pos) == JoinKind::Left;
         for (c, o) in inner.outputs.iter().enumerate() {
-            let e = if null_side && !(null_propagating(&o.expr) && has_column_ref(&o.expr)) {
+            let carries_null = null_propagating(&o.expr, inner.family) && has_column_ref(&o.expr);
+            let e = if null_side && !carries_null {
                 let t = &inner.items[0];
                 // (A key column is NOT NULL in every real row: NULL only when extended.)
                 let pk = t
                     .table()
                     .and_then(|t| t.row_key().map(|k| t.columns[k[0]].name.clone()))
                     .unwrap();
-                parse_expr(&format!(
-                    "IF({} IS NULL, NULL, {})",
-                    qcol(&t.alias, &qident(&pk)),
-                    o.expr
-                ))?
+                null_without_row(qcol(&t.alias, &qident(&pk)), o.expr.clone())
             } else {
                 o.expr.clone()
             };
@@ -1279,7 +1268,7 @@ fn distinct_to_group(b: &mut Block) {
                 // A single aggregate row is distinct already.
             } else if keys.is_empty() {
                 // Only constants: one row when there is any.
-                b.select.having = parse_expr("COUNT(*) > 0").ok();
+                b.select.having = Some(binary(count_rows(), BinaryOperator::Gt, number(0)));
             } else {
                 b.select.group_by = GroupByExpr::Expressions(keys, vec![]);
             }
@@ -1551,13 +1540,10 @@ fn scalar(
     // keeps its value through the NULL-extended row and needs the guard (A6).
     let reads_inner = !scalar_scan(&sb.outputs[0].expr, &inner, outer).0.is_empty();
     let value = localize(sb.outputs[0].expr.clone());
-    let value = if reads_inner && null_propagating(&value) {
+    let value = if reads_inner && null_propagating(&value, sb.family) {
         value
     } else {
-        parse_expr(&format!(
-            "IF({} IS NULL, NULL, {value})",
-            qcol(&alias, &qident(&info.columns[key[0]].name))
-        ))?
+        null_without_row(qcol(&alias, &qident(&info.columns[key[0]].name)), value)
     };
     let on = and_all(conds.into_iter().map(localize).collect());
     let name = ObjectName(vec![
@@ -1879,6 +1865,7 @@ fn semi_expand_virtual(
     on: &mut [Expr],
     where_: &mut Option<Expr>,
     proj: &mut [Expr],
+    family: crate::dialect::Family,
     blockers: &mut Vec<String>,
 ) -> bool {
     let mut virtual_failed = None;
@@ -1895,7 +1882,7 @@ fn semi_expand_virtual(
                     .as_ref()
                     .is_some_and(|g| !g.stored)
                 {
-                    match crate::analyze::virtual_expansion(&t.alias, &t.info, col) {
+                    match crate::analyze::virtual_expansion(&t.alias, &t.info, col, family) {
                         Ok(v) => *x = v,
                         Err(r) => {
                             virtual_failed.get_or_insert(r);
@@ -1989,15 +1976,13 @@ fn semi_lhs_conditions(
     proj: &[Expr],
     not_in: &mut bool,
     outer_exprs: &mut Vec<Expr>,
-) -> Result<
-    Option<(
-        Vec<(usize, usize, usize)>,
-        Vec<Expr>,
-        Vec<Expr>,
-        Vec<Expr>,
-        bool,
-    )>,
-> {
+) -> Option<(
+    Vec<(usize, usize, usize)>,
+    Vec<Expr>,
+    Vec<Expr>,
+    Vec<Expr>,
+    bool,
+)> {
     let mut correlation = Vec::new();
     let mut join_conditions = Vec::new();
     let mut lookup_conditions = Vec::new();
@@ -2031,35 +2016,33 @@ fn semi_lhs_conditions(
     }
     if lhs.is_some() {
         if proj.len() != lhs_ph.len() {
-            return Ok(None);
+            return None;
         }
         for (p, ph) in proj.iter().zip(&lhs_ph) {
             // (An expression relates rows by its value too; only a column can be a key.)
             if let Res::Col(t, col) = inner.resolve(p) {
                 correlation.push((t, col, placeholder_index(ph).unwrap()));
             }
-            let eq = Expr::BinaryOp {
-                left: Box::new(p.clone()),
-                op: BinaryOperator::Eq,
-                right: Box::new(ph.clone()),
-            };
+            let eq = binary(p.clone(), BinaryOperator::Eq, ph.clone());
             lookup_conditions.push(if *not_in {
                 // `x NOT IN K` also changes for every x when a NULL enters or leaves K, and for
                 // a NULL x whenever K becomes empty or not.
-                parse_expr(&format!("({eq} OR {ph} IS NULL OR {p} IS NULL)"))?
+                let null = |e: &Expr| Expr::IsNull(Box::new(e.clone()));
+                let or = |a, b| binary(a, BinaryOperator::Or, b);
+                nested(or(or(eq.clone(), null(ph)), null(p)))
             } else {
                 eq.clone()
             });
             join_conditions.push(eq);
         }
     }
-    Ok(Some((
+    Some((
         correlation,
         join_conditions,
         lookup_conditions,
         lhs_ph,
         exists_form,
-    )))
+    ))
 }
 
 /// A semi-join for conjunct `c`, with the marker that replaces it. A subquery that stays one
@@ -2107,6 +2090,7 @@ fn semi(
         &mut on,
         &mut where_,
         &mut proj,
+        sb.family,
         blockers,
     ) {
         return Ok(None);
@@ -2132,7 +2116,7 @@ fn semi(
             &proj,
             &mut not_in,
             &mut outer_exprs,
-        )?
+        )
     else {
         return Ok(None);
     };
@@ -2188,7 +2172,7 @@ fn semi(
             right: Box::new(lhs_ph[0].clone()),
         };
         sel.selection = and_all(sel.selection.take().into_iter().chain([eq]).collect());
-        sel.projection = vec![SelectItem::UnnamedExpr(parse_expr("1")?)];
+        sel.projection = vec![SelectItem::UnnamedExpr(number(1))];
     } else if lhs.is_some() {
         sel.projection = proj.into_iter().map(SelectItem::UnnamedExpr).collect();
     }
@@ -2214,8 +2198,7 @@ fn semi(
     };
     let id = bld.next_semi.get();
     bld.next_semi.set(id + 1);
-    let args: Vec<String> = outer_exprs.iter().map(|e| e.to_string()).collect();
-    let marker = parse_expr(&format!("{}({})", marker_name(id), args.join(", ")))?;
+    let marker = call(&marker_name(id), outer_exprs);
     Ok(Some((
         Semi {
             id,
@@ -2254,10 +2237,9 @@ pub(crate) fn not_in_as_not_exists(pred: &Expr) -> Option<Expr> {
     };
     let x = nested((**expr).clone());
     let k = nested(k.clone());
-    let one = parse_expr("1").ok()?;
     let not_exists = |extra: Option<Expr>| {
         let mut s = (**sel).clone();
-        s.projection = vec![SelectItem::UnnamedExpr(one.clone())];
+        s.projection = vec![SelectItem::UnnamedExpr(number(1))];
         s.selection = and_all(s.selection.take().into_iter().chain(extra).collect());
         Expr::Exists {
             subquery: Box::new(query_of(s)),

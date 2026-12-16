@@ -19,20 +19,6 @@ pub fn plan_block(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
-    plan_block_for(def, default_schema, tables, PLAN_FAMILY)
-}
-
-/// [`plan_block`] for one family's server: the rules whose answers differ between the servers —
-/// today the JSON unit-key rules, which ask [`crate::dialect::Scoping::jsonb_units`] (PR S4e) —
-/// are asked of `for_family` instead of assumed to be MySQL's. The analyzer carries its plan
-/// family here; every other caller plans the MySQL family through [`plan_block`] until the S5d-2
-/// lift hands a definition its own family (the one seam that replaces `PLAN_FAMILY`).
-pub(crate) fn plan_block_for(
-    def: &ParsedDef,
-    default_schema: &str,
-    tables: &HashMap<TableRef, Arc<TableInfo>>,
-    for_family: crate::dialect::Family,
-) -> Result<ViewPlan> {
     let schema = def
         .schema
         .clone()
@@ -72,6 +58,7 @@ pub(crate) fn plan_block_for(
     // Full rebuilds run the statement exactly as written (ORDER BY matters with LIMIT).
     let full_select = full_select_sql(def, default_schema, tables)?;
     let full_with = |reason: &str, watched: Vec<TableRef>, columns| ViewPlan {
+        family: def.family,
         schema: schema.clone(),
         name: def.name.clone(),
         hash: def.hash.clone(),
@@ -376,14 +363,14 @@ pub(crate) fn plan_block_for(
     } else {
         None
     };
-    if let Some(reason) = inline_virtual_columns(select, top_n_order, &scope)? {
+    if let Some(reason) = inline_virtual_columns(select, top_n_order, &scope, def.family)? {
         return Ok(full(&reason));
     }
     // Top-N rows are chosen by the ORDER BY: its columns (also of joined aliases, also as
     // aggregate inputs) are read columns, whether or not they are projected (L1).
     let order_usage = order_by.clone();
     let top_n = top_n_limit.map(|l| format!("{}{l}", order_by.as_ref().unwrap()));
-    let (reason, has_agg, windows) = scan_exprs(select);
+    let (reason, has_agg, windows) = scan_exprs(select, def.family);
     if let Some(r) = reason {
         return Ok(full(&r));
     }
@@ -714,10 +701,11 @@ pub(crate) fn plan_block_for(
     if let Some(w) = &select.selection {
         let mut cs = Vec::new();
         conjuncts(w, &mut cs);
-        if cs.iter().any(|c| on_null_side(c) && !null_rejecting(c)) {
+        let keeps_extended = |c: &&Expr| on_null_side(c) && !null_rejecting(c, def.family);
+        if cs.iter().any(&keeps_extended) {
             let mut kept = Vec::new();
             for c in cs {
-                if on_null_side(c) && !null_rejecting(c) {
+                if keeps_extended(&c) {
                     for (a, _) in col_refs(c, &scope) {
                         if null_side.contains(&a) && !weak.contains(&a) {
                             weak.push(a);
@@ -759,8 +747,8 @@ pub(crate) fn plan_block_for(
     // (`crate::analyze::expr`, read from `crate::dialect`), which is the same family while (1) holds.
     // Neither question is consulted on a family whose flag is on, so the PostgreSQL lists stay the
     // S4c tables until the lift reads them.
-    if !crate::dialect::scoping(for_family).jsonb_units {
-        if let Some(u) = unit_refs.iter().find(|u| json_computed(u, for_family)) {
+    if !crate::dialect::scoping(def.family).jsonb_units {
+        if let Some(u) = unit_refs.iter().find(|u| json_computed(u, def.family)) {
             return Ok(full(&format!(
                 "group key `{u}` is a JSON value computed by a function (MariaDB compares it as JSON, its unit filter as text): group by the column, or by its text with ->> / JSON_UNQUOTE"
             )));
@@ -774,7 +762,7 @@ pub(crate) fn plan_block_for(
             };
             if let Some(u) = unit_refs
                 .iter()
-                .find(|u| json_valued(u, &json_col, for_family))
+                .find(|u| json_valued(u, &json_col, def.family))
             {
                 return Ok(full(&format!(
                     "JSON value `{}` in a composite group key: MySQL compares JSON by representation in multi-row IN lists",
@@ -1124,6 +1112,7 @@ pub(crate) fn plan_block_for(
         || has_collate(&*select)
         || order_usage.as_ref().is_some_and(has_collate);
     Ok(ViewPlan {
+        family: def.family,
         schema,
         name: def.name.clone(),
         hash: def.hash.clone(),

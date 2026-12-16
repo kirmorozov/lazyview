@@ -163,7 +163,7 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
         if cols.iter().any(|&c| t.columns[c].generated.is_some()) {
             out.push((
                 "derive",
-                match Derivation::of(t, cols) {
+                match Derivation::of(t, cols, p.family) {
                     Ok(d) => format!("{} / {}", d.sql(1), d.sql(3)),
                     Err(why) => why,
                 },

@@ -796,7 +796,7 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 plan.name
             );
         };
-        let d = match accumulate::Derivation::of(t, targets) {
+        let d = match accumulate::Derivation::of(t, targets, plan.family) {
             Ok(d) => d,
             Err(why) => {
                 warn!(view = %plan.name, table = %t.name, reason = %why,

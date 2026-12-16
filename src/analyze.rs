@@ -21,6 +21,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 use crate::analyzer::expr_key;
 use crate::catalog::{ColKind, FkAction, TableInfo, TableRef, TypeFamily};
 use crate::datum::Datum;
+use crate::dialect::Family;
 
 mod build;
 mod columns;
@@ -32,7 +33,6 @@ mod routes;
 mod vocab;
 
 pub(crate) use self::build::expand_star_over_using;
-pub(crate) use self::build::plan_block_for;
 pub use self::build::{plan, plan_block};
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
@@ -50,7 +50,7 @@ pub use self::plan::{
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
 pub(crate) use self::vocab::{
-    ident_name, qident, semi_table_marker, PLAN_FAMILY, STAR_USING, SUBST_MARKER,
+    ident_name, qident, semi_table_marker, STAR_USING, SUBST_MARKER,
 };
 pub use self::vocab::{quote_ident, set_reserved};
 
