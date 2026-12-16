@@ -618,6 +618,12 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
         .await
         .expect("read the promoted timeline's history file")
         .get(0);
+    // The two spellings of one LSN, which is a trap worth naming: `pg_ctl` writes the history file's
+    // switch point with the low half zero-padded (`0/03101710`) while `pg_lsn`'s own output, and
+    // `cursor_text`, leave it unpadded (`0/3101710`) — the same digits, two renderings, so comparing
+    // the file's text against a line's text would pass or fail on how many hex digits the switch point
+    // happens to have (it passed on pg17 and pg18 and failed on pg19 for exactly that reason). What is
+    // asserted below is the NUMBER, rendered the way the operator reads an LSN off this server.
     let switch_point = history
         .split_whitespace()
         .nth(1)
@@ -784,7 +790,9 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
     for want in [
         &slot,
         &cursor_text(past),
-        &switch_point,
+        // the fork's NUMBER, in the rendering the server itself prints an LSN in — see the two
+        // spellings note where the history file is read
+        &cursor_text(fork),
         "cannot be replayed",
         "does not bring them back",
         "LAZYVIEW_START_MODE=rebuild",
