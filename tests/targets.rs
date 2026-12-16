@@ -1810,6 +1810,13 @@ fn targets_pg_write_deadlock_is_retried() {
                         "round {rounds}: the server deadlocked the engine's delete and the \
                          supervisor repeated it"
                     ));
+                } else if logged.is_some() {
+                    // The bug #772 is: the server deadlocked the write, the engine said so, and no
+                    // try was repeated. This is the line the fail-before exists to produce.
+                    notes.push(format!(
+                        "round {rounds}: the engine's own log names the deadlocked write and the \
+                         supervisor never repeated it"
+                    ));
                 } else if rose {
                     notes.push(format!(
                         "round {rounds}: the supervisor repeated a write, but this round had no \
