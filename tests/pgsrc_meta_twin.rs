@@ -31,6 +31,7 @@ use common::pg;
 use lazyview::meta::postgres;
 use lazyview::meta::{self, MetaConn, StateUpdate, STATE, STATUS};
 use lazyview::stats::{BuiltIndex, CarryIndex, FailedIndex, PendingIndex};
+use mysql_async::prelude::Queryable;
 use tokio_postgres::Client;
 
 const TEST: &str = "pgsrc_meta_twin";
@@ -141,13 +142,14 @@ impl Fam<'_> {
     }
 
     async fn set_state(&mut self, u: StateUpdate<'_>) -> Result<()> {
+        let label = u.name.to_string();
         match self {
             Fam::Mysql { conn, .. } => meta::set_state(&mut **conn, u)
                 .await
-                .with_context(|| format!("set_state {}", u.name))?,
+                .with_context(|| format!("set_state {label}"))?,
             Fam::Pg { client, schema } => postgres::set_state(client, schema, u)
                 .await
-                .with_context(|| format!("set_state {}", u.name))?,
+                .with_context(|| format!("set_state {label}"))?,
         }
         Ok(())
     }
@@ -272,8 +274,8 @@ impl Fam<'_> {
                         "SELECT \"refreshed_at\" IS NOT NULL, \"updated_at\" IS NOT NULL, \
                                 \"last_error\" \
                          FROM {}.{} WHERE \"name\" = $1 AND \"target\" = $2",
-                        pg::qid(schema),
-                        pg::qid("state_table_placeholder")
+                        pg::qid(schema.as_str()),
+                        pg::qid(STATE)
                     ),
                     &[&name.to_string(), &target.to_string()],
                 )
@@ -432,11 +434,9 @@ async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
                 &r.failed_indexes,
                 refreshed_set,
                 updated_set,
-                &r.failed_indexes.iter().next().map(|_| ()),
+                &last_error,
             ),
         );
-        // The probe's last_error is the column; keep the column's value (not the index record).
-        let _ = &last_error;
     }
     Ok(lines
         .into_values()
@@ -448,9 +448,10 @@ async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
 // Servers
 // ---------------------------------------------------------------------------------------------
 
-/// A fresh MySQL database on the job's `mysql84`, as a `Fam`. `None` when no MySQL server is
+/// A fresh MySQL database on the job's `mysql84`: the `Conn` (pointed at the fresh schema), its
+/// database name, and the server's base DSN (for the cleanup). `None` when no MySQL server is
 /// configured (the cross-family test then skips).
-async fn mysql_fam() -> Option<(mysql_async::Conn, String)> {
+async fn mysql_fam() -> Option<(mysql_async::Conn, String, String)> {
     let servers = common::servers()?;
     let srv = servers
         .iter()
@@ -458,12 +459,13 @@ async fn mysql_fam() -> Option<(mysql_async::Conn, String)> {
         .or_else(|| servers.iter().find(|s| s.flavor.starts_with("mysql")))
         .or_else(|| servers.iter().find(|s| s.flavor.starts_with("percona")))
         .or_else(|| servers.first())?;
+    let base_dsn = srv.base_dsn.clone();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let db = format!("lvt_twin_{:x}{:x}", std::process::id(), nanos);
-    let mut admin = common::connect(&srv.base_dsn)
+    let mut admin = common::connect(&base_dsn)
         .await
         .context("admin connection to the MySQL server")
         .ok()?;
@@ -474,11 +476,11 @@ async fn mysql_fam() -> Option<(mysql_async::Conn, String)> {
         .await
         .ok()?;
     drop(admin);
-    let conn = common::connect(&common::dsn_with_db(&srv.base_dsn, &db))
+    let conn = common::connect(&common::dsn_with_db(&base_dsn, &db))
         .await
         .context("connecting to the fresh MySQL twin database")
         .ok()?;
-    Some((conn, db))
+    Some((conn, db, base_dsn))
 }
 
 async fn drop_mysql_db(srv_base_dsn: &str, db: &str) {
@@ -489,6 +491,35 @@ async fn drop_mysql_db(srv_base_dsn: &str, db: &str) {
     }
 }
 
+/// The twelve PostgreSQL twins, run live on the target on their own (no MySQL needed): every
+/// accessor writes, every guard holds, and the resulting rows are the ones the semantics promise.
+/// This is the round-trip every major in the `integration-pgsrc` grid runs; the cross-family test
+/// below is the same sequence against MySQL.
+#[tokio::test]
+async fn pgsrc_meta_twin_accessors_round_trip_on_postgres() {
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    for server in &servers {
+        let db = pg::new_pg_db(server, "pgmtwinpg")
+            .await
+            .expect("a fresh PostgreSQL database on the target");
+        let client = db.client().await.expect("a client on the target schema");
+        let snap = {
+            let mut fam = Fam::Pg {
+                client: &client,
+                schema: db.schema.clone(),
+            };
+            run_sequence(&mut fam).await
+        };
+        pg::drop_dbs(std::slice::from_ref(&db))
+            .await
+            .expect("the twin database goes away");
+        let snap = snap.expect("the PostgreSQL accessor sequence completed");
+        check_expected(&snap).expect("the PostgreSQL twins left the rows they promise");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The cross-family test
 // ---------------------------------------------------------------------------------------------
@@ -496,27 +527,18 @@ async fn drop_mysql_db(srv_base_dsn: &str, db: &str) {
 /// The twelve PostgreSQL twins produce the same rows as their MySQL arms, field by field.
 #[tokio::test]
 async fn pgsrc_meta_twin_matches_mysql_field_by_field() {
-    let Some(pg_servers) = pg::servers_or_skip(TEST) else {
+    let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
     };
-    let Some((mut mysql_conn, mysql_db)) = mysql_fam().await else {
+    let Some((mut mysql_conn, mysql_db, mysql_base)) = mysql_fam().await else {
         eprintln!("SKIP {TEST}: no MySQL server (LAZYVIEW_TEST_DSNS unset)");
         return;
     };
-    let server = &pg_servers[0];
+    let server = &servers[0];
     let db = pg::new_pg_db(server, "pgmtwin")
         .await
         .expect("a fresh PostgreSQL database on the target");
     let client = db.client().await.expect("a client on the target schema");
-
-    let mysql_base = common::servers()
-        .and_then(|s| {
-            s.into_iter()
-                .find(|s| s.flavor == "mysql84")
-                .or_else(|| s.into_iter().next())
-                .map(|s| s.base_dsn)
-        })
-        .unwrap_or_default();
 
     let mysql = {
         let mut fam = Fam::Mysql {
@@ -548,29 +570,40 @@ async fn pgsrc_meta_twin_matches_mysql_field_by_field() {
         mysql, pg,
         "the two families answered the same sequence differently"
     );
-    // And the answer is the one the guards are supposed to produce (not merely the same on both
-    // sides): the managed row of the kept name is there with its rebuild counter, its stopped
-    // reason, its records; the unmanaged leftover is gone; the managed leftover stayed.
-    let rows: Vec<&str> = mysql.lines().collect();
-    assert_eq!(rows.len(), 3, "expected the kept row + the two leftovers, got:\n{mysql}");
-    assert!(
-        mysql.contains(&format!("{NAME}|{TARGET}|"))
-            && mysql.contains("managed=true")
-            && mysql.contains("served=9")
-            && mysql.contains("state=error")
-            && mysql.contains("refreshed_set=true"),
-        "the kept row is not what the twins should leave:\n{mysql}"
+    check_expected(&mysql).expect("the MySQL snapshot is what the twins promise");
+    check_expected(&pg).expect("the PostgreSQL snapshot is what the twins promise");
+}
+
+/// The answer the guards are supposed to produce — asserted against both families' snapshots so a
+/// sequence that quietly did nothing (or did the wrong thing identically) is still caught.
+fn check_expected(snap: &str) -> Result<()> {
+    let rows = snap.lines().count();
+    anyhow::ensure!(
+        rows == 2,
+        "expected the kept row and the two leftovers (one dropped) = 2 rows, got {rows}:\n{snap}"
     );
-    assert!(mysql.contains(&format!("{STALE2}|{TARGET}|")) && mysql.contains("managed=true"));
-    assert!(
-        !mysql.contains(&format!("{STALE1}|{TARGET}|")),
-        "delete_stale_state left an unmanaged leftover:\n{mysql}"
+    anyhow::ensure!(
+        snap.contains(&format!("{NAME}|{TARGET}|"))
+            && snap.contains("managed=true")
+            && snap.contains("served=9")
+            && snap.contains("state=error")
+            && snap.contains("refreshed_set=true")
+            && snap.contains("last_error=Some(\"stopped by twin\")"),
+        "the kept row is not what the twins should leave:\n{snap}"
     );
-    // The cleared-then-stopped row: only the failed record survived the empty pending write.
-    assert!(
-        mysql.contains("pending=[]") && mysql.contains("failed=[FailedIndex"),
-        "the empty pending write did not clear it, or the failed record was lost:\n{mysql}"
+    anyhow::ensure!(
+        snap.contains(&format!("{STALE2}|{TARGET}|")) && snap.contains("managed=true"),
+        "the managed leftover did not survive delete_stale_state:\n{snap}"
     );
+    anyhow::ensure!(
+        !snap.contains(&format!("{STALE1}|{TARGET}|")),
+        "delete_stale_state left an unmanaged leftover:\n{snap}"
+    );
+    anyhow::ensure!(
+        snap.contains("pending=[]") && snap.contains("failed=[FailedIndex"),
+        "the empty pending write did not clear it, or the failed record was lost:\n{snap}"
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -625,9 +658,10 @@ async fn pgsrc_meta_twin_cursor_identity_survives_save_and_load() {
             .await
             .expect("a fresh PostgreSQL database");
         let client = db.client().await.expect("a client");
+        let client = &client;
         let schema = db.schema.as_str();
         let mut fam = Fam::Pg {
-            client: &client,
+            client,
             schema: schema.to_string(),
         };
         fam.ensure().await.expect("the meta schema");
@@ -700,9 +734,10 @@ async fn pgsrc_meta_twin_save_position_pair_moves_only_the_time() {
             .await
             .expect("a fresh PostgreSQL database");
         let client = db.client().await.expect("a client");
+        let client = &client;
         let schema = db.schema.as_str();
         let mut fam = Fam::Pg {
-            client: &client,
+            client,
             schema: schema.to_string(),
         };
         fam.ensure().await.expect("the meta schema");
