@@ -868,7 +868,7 @@ async fn pgsrc_harness_a_failed_case_leaves_nothing_behind() {
         .await;
 
         // (1) the case's panic reached the caller, with its own message.
-        let err = spawned.err().expect(
+        let err = spawned.expect_err(
             "the panicking case returned Ok: with_fixture swallowed the failure, so a leg could \
              go green on a body that never finished",
         );
