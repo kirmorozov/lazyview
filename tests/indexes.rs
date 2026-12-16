@@ -7557,6 +7557,190 @@ async fn pg_owed_builds_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     Ok(())
 }
 
+/// #807 — a transaction that keeps its snapshot open costs a declared index a few attempts, not one
+/// build per pass. `edge · PG` (pg17, pg18, pg19)
+///
+/// (a) a live view with nothing declared, then one `CREATE INDEX` appended to its definition while a
+/// `REPEATABLE READ` transaction that never touched the view's table is open on the target; (b)
+/// corpus `B`, `lock_wait_s` 1. `CREATE INDEX CONCURRENTLY` finishes the build and then waits for
+/// that snapshot until its `lock_timeout`.
+///
+/// * **(c) the pause doubles**: each `CREATE INDEX` the target receives comes at least twice as long
+///   after the one before it as the last time (2, 4, 8 s of pause). The statements are counted by an
+///   event trigger on the target, which writes one row in the statement's own first transaction: no
+///   statistic and no sampling, so an attempt cannot be missed.
+/// * **(d) nothing waits with it**: a row written on the source arrives, the index is in the pending
+///   record, the view is `ready`, and the unfinished index does not stay on the table.
+/// * **(e) the operator is told once**: one WARN that names the index, the view and the pid of the
+///   transaction it waits for.
+/// * **(f) it converges** once the transaction ends: a valid index, an empty record, one INFO.
+#[test]
+fn idx_pg_open_snapshot_doubles_the_pause() {
+    scenario("idx_pg_open_snapshot_doubles_the_pause", |ctx| async move {
+        let Some(servers) = pg::servers_or_skip(&ctx.test) else {
+            return Ok(());
+        };
+        for server in servers {
+            pg_open_snapshot_leg(&ctx, &server).await?;
+        }
+        Ok(())
+    });
+}
+
+/// One PostgreSQL major of `idx_pg_open_snapshot_doubles_the_pause`.
+async fn pg_open_snapshot_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
+    const CASE: &str = "PG-snapshot";
+    const VIEW: &str = "item_totals";
+    /// The pauses the engine owes after the first, second and third attempt: the first is at least
+    /// `MDL_PARK` (2 s), whatever `lock_wait_s` is. Read as lower bounds, so a slow host cannot fail
+    /// them.
+    const PAUSES: &[f64] = &[2.0, 4.0, 8.0];
+
+    pg::leg_ran(&ctx.test, CASE, server);
+    let tag = format!("idx_pg_snap_{}", server.flavor);
+    let pgdb = pg::new_pg_db(server, &tag).await?;
+    let schema = pgdb.schema.clone();
+    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let mut ov = ov_refs(&env);
+    ov.push(("LAZYVIEW_TEST_LOCK_WAIT_S", "1"));
+    let cl = pgdb.client().await?;
+    cl.batch_execute(
+        "CREATE TABLE public.sent (n bigserial, at timestamptz NOT NULL DEFAULT clock_timestamp());
+         CREATE FUNCTION public.note_sent() RETURNS event_trigger LANGUAGE plpgsql AS
+           $$ BEGIN INSERT INTO public.sent DEFAULT VALUES; END $$;",
+    )
+    .await?;
+    let spec = ViewSpec::new(VIEW, Kind::Incremental, SEL_TOTALS).with_targets("pg");
+    let (_db, mut eng, mut sc) = open(ctx, &tag, B, &spec, &ov).await?;
+    settle(&mut eng, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
+
+    // (a) the snapshot, and only then the declaration.
+    let holder = pgdb.client().await?;
+    holder
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    let pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    cl.batch_execute(
+        "CREATE EVENT TRIGGER note_sent ON ddl_command_start WHEN TAG IN ('CREATE INDEX') \
+         EXECUTE FUNCTION public.note_sent()",
+    )
+    .await?;
+    append_statement(
+        &mut sc,
+        VIEW,
+        &format!("CREATE INDEX i_total ON {VIEW} (total)"),
+    )
+    .await?;
+
+    // (c) every CREATE the target received, as seconds after the one before it.
+    let gaps = || async {
+        let rows = cl
+            .query(
+                "SELECT extract(epoch FROM at - lag(at) OVER (ORDER BY n))::float8 \
+                 FROM public.sent ORDER BY n",
+                &[],
+            )
+            .await?;
+        Ok::<Vec<f64>, anyhow::Error>(rows.iter().filter_map(|r| r.get(0)).collect())
+    };
+    let pauses_hold = |got: &[f64]| {
+        ensure!(
+            got.iter().zip(PAUSES).all(|(g, p)| g >= p),
+            "{CASE} (c) [{}]: the target received the same CREATE INDEX again after {got:.1?} s, and \
+             the pauses owed are {PAUSES:?} s and longer: the index is rebuilt while the snapshot \
+             that keeps it from finishing is still open",
+            server.flavor,
+        );
+        Ok(())
+    };
+    wait_until("the fourth attempt", Duration::from_secs(90), || async {
+        let got = gaps().await?;
+        pauses_hold(&got)?;
+        Ok(got.len() >= PAUSES.len())
+    })
+    .await
+    .with_context(|| format!("log: {}", eng.log_path.display()))?;
+
+    // (d) the view goes on without it.
+    exec(&mut sc, "INSERT INTO items VALUES (301,3,1.25)").await?;
+    wait_until("a row written meanwhile", t_catchup(), || async {
+        let sql = format!(
+            "SELECT count(*) FROM \"{schema}\".\"{VIEW}\" WHERE owner_id = 3 AND total >= 9.00"
+        );
+        Ok(pg::pg_count(&cl, &sql).await? == 1)
+    })
+    .await?;
+    settle(&mut eng, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
+    let owed = pending_record(&mut sc, VIEW, "pg").await?.flatten();
+    ensure!(
+        owed.as_deref().is_some_and(|r| r.contains("i_total")),
+        "{CASE} (d) [{}]: the pending record is {owed:?} and does not name `i_total`",
+        server.flavor,
+    );
+    wait_until("the unfinished index to be gone", t_ready(), || async {
+        Ok(pg_invalid(&cl, &schema, VIEW).await?.is_empty())
+    })
+    .await?;
+    let got = pg_idx(&cl, &schema, VIEW).await?;
+    ensure!(
+        pg_has(&got, &["total"], false).is_none(),
+        "{CASE} (d) [{}]: a valid index is there ({got:?}) while the snapshot is open: nothing waited",
+        server.flavor,
+    );
+
+    // (e) one line for the whole episode.
+    let said = warn_lines(&eng.log_path, "gave up after waiting")?;
+    let line = engineproc::first_line_with(&eng.log_path, "gave up after waiting", &mut 0)
+        .unwrap_or_default();
+    ensure!(
+        said == 1
+            && ["i_total", VIEW, &format!("pid {pid},")]
+                .iter()
+                .all(|n| line.contains(n)),
+        "{CASE} (e) [{}]: {said} WARN line(s) for one episode, and the first must name `i_total`, \
+         `{VIEW}` and pid {pid}: {line:?}",
+        server.flavor,
+    );
+
+    // (f) the transaction ends.
+    holder.batch_execute("ROLLBACK").await?;
+    let t0 = std::time::Instant::now();
+    wait_until("the index to be built", t_ready(), || async {
+        let got = pg_idx(&cl, &schema, VIEW).await?;
+        Ok(pg_has(&got, &["total"], false).is_some()
+            && pg_invalid(&cl, &schema, VIEW).await?.is_empty())
+    })
+    .await?;
+    let built = t0.elapsed();
+    let state = tokio::sync::Mutex::new(sc);
+    wait_until("the pending record to be empty", t_ready(), || async {
+        let rec = pending_record(&mut *state.lock().await, VIEW, "pg").await?;
+        Ok(rec.flatten().unwrap_or_default().is_empty())
+    })
+    .await?;
+    wait_until("the episode's last line", t_ready(), || async {
+        Ok(engineproc::first_line_with(&eng.log_path, "is built on target", &mut 0).is_some())
+    })
+    .await?;
+    let got = gaps().await?;
+    pauses_hold(&got)?;
+    engineproc::measured(format!(
+        "{CASE} [{}]: CREATE INDEX sent {} times, {got:.1?} s apart; built {:.1} s after the \
+         snapshot ended",
+        server.flavor,
+        got.len() + 1,
+        built.as_secs_f64(),
+    ));
+    eng.stop().await?;
+    drop(holder);
+    drop(cl);
+    pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
+    Ok(())
+}
+
 /// Research seed 5 — a metadata-lock wait must not stall the writer.
 /// `research · MYF` (mysql, percona, mariadb)
 /// "online" DDL still takes a brief exclusive MDL at start and end; a long or idle transaction

@@ -104,14 +104,17 @@ impl IdxWaits {
 
     /// An attempt at `want` met the bound. The first pause is `first`, each later one twice the one
     /// before it, up to [`WAIT_PAUSE_MAX`]. Answers the pause, and whether the episode began with it.
-    fn waited(&mut self, t: &str, want: &Wanted, first: Duration, now: Instant) -> (Duration, bool) {
+    fn waited(
+        &mut self,
+        t: &str,
+        want: &Wanted,
+        first: Duration,
+        now: Instant,
+    ) -> (Duration, bool) {
         // The name has one episode: that of the shape the view wants now.
         self.0
             .retain(|w| w.target != t || w.want.name != want.name || w.want == *want);
-        let known = self
-            .0
-            .iter_mut()
-            .find(|w| w.target == t && w.want == *want);
+        let known = self.0.iter_mut().find(|w| w.target == t && w.want == *want);
         if let Some(w) = known {
             w.attempts += 1;
             w.pause = (w.pause * 2).min(WAIT_PAUSE_MAX);
@@ -1390,7 +1393,11 @@ mod tests {
             let (sent, over, done) = p.pass().await;
             assert!(over.is_empty() && !done, "nothing converges meanwhile");
             if !sent.is_empty() {
-                assert_eq!(sent, ["C i_a", "D i_a"], "one build, and its leftover goes at once");
+                assert_eq!(
+                    sent,
+                    ["C i_a", "D i_a"],
+                    "one build, and its leftover goes at once"
+                );
                 at.push(start);
             }
         }
@@ -1407,7 +1414,11 @@ mod tests {
         if sent.is_empty() {
             (sent, over, done) = p.pass().await;
         }
-        assert!(done && p.now - before <= WAIT_PAUSE_MAX, "{:?}", p.now - before);
+        assert!(
+            done && p.now - before <= WAIT_PAUSE_MAX,
+            "{:?}",
+            p.now - before
+        );
         assert_eq!(sent, ["C i_a"]);
         assert_eq!((over.len(), over[0].attempts), (1, 51));
         assert!(p.waits.0.is_empty(), "and the next wait starts over");
