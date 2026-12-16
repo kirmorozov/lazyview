@@ -1569,8 +1569,11 @@ fn targets_pg_target_down_does_not_hold_the_others() {
 ///
 /// The judgment is `supervisor_retries`, which only `next_try` moves: on a tree without the fix's
 /// one line of wiring it stays at 0 no matter how many later flushes land the rows, which is the
-/// fail-before's red. Then this session lets its locks go, the engine's repeated statement
-/// finishes, and [`verify_targets`] compares the whole view with the source.
+/// fail-before's red. And a round is only a proof if the engine's own log named the deadlock its
+/// write met (`engineproc::first_line_with`, read at a cursor of this test's own, so an earlier
+/// round's line cannot stand in for a later round's): the counter says a statement was repeated,
+/// that line says it was the deadlocked one. Then this session lets its locks go, the engine's
+/// repeated statement finishes, and [`verify_targets`] compares the whole view with the source.
 ///
 /// Neither session raises its own `deadlock_timeout`, on purpose: it looks like the arrangement
 /// needs exactly that, and the probe shows the opposite. A check is one-shot per wait, so when a
@@ -1637,6 +1640,9 @@ fn targets_pg_write_deadlock_is_retried() {
 
             let table = format!("\"{}\".\"links\"", pgdb.schema);
             let base = eng.snapshot().supervisor_retries;
+            // Where in the engine's own log this test has read up to: a round's deadlock has to be a
+            // line the engine wrote for THAT round.
+            let mut log_from: u64 = 0;
             let mut notes: Vec<String> = Vec::new();
             let mut proof = false;
             let mut rounds = 0usize;
@@ -1723,9 +1729,12 @@ fn targets_pg_write_deadlock_is_retried() {
                     b.batch_execute("ROLLBACK").await.ok();
                     continue;
                 }
-                // (4) the opposite order, now: this session asks for the keys the engine holds.
-                //     Its own check is a second later than the engine's, so this statement is the
-                //     one that does not come back. Bounded either way.
+                // (4) the opposite order, now: this session asks for the keys the engine already
+                //     holds. The two sides walk the same keys in opposite orders, and this
+                //     session's own check is a second behind the engine's, so the engine's backend
+                //     is the one the server takes. This statement's own fate is evidence and not
+                //     the judgment: an abort here says the poll of the wait arrived after the
+                //     engine's check had already run.
                 let turn = tokio::time::timeout(
                     Duration::from_secs(30),
                     b.execute(
@@ -1736,8 +1745,8 @@ fn targets_pg_write_deadlock_is_retried() {
                 .await;
                 match &turn {
                     Ok(Ok(_)) => notes.push(format!(
-                        "round {rounds}: this session walked through the whole batch, so the \
-                         engine's delete met its own row-lock bound rather than a cycle"
+                        "round {rounds}: this session walked through the batch and the server did \
+                         not choose it"
                     )),
                     Ok(Err(e))
                         if e.code()
@@ -1748,22 +1757,43 @@ fn targets_pg_write_deadlock_is_retried() {
                              wait arrived after the engine's own check had already run"
                         ));
                     }
-                    Ok(Err(e)) => {
-                        notes.push(format!(
-                            "round {rounds}: this session came back with {}",
-                            e.code()
-                                .map(|c| c.code().to_string())
-                                .unwrap_or_else(|| e.to_string())
-                        ));
-                    }
+                    Ok(Err(e)) => notes.push(format!(
+                        "round {rounds}: this session came back with {}",
+                        e.code()
+                            .map(|c| c.code().to_string())
+                            .unwrap_or_else(|| e.to_string())
+                    )),
                     Err(_) => notes.push(format!("round {rounds}: this session went silent")),
                 }
-                // The one assertion that separates the fix from the bug: the supervisor repeated
-                // the deadlocked statement, which only `next_try` can mean.
+                // (5) the server's own words rather than my reading of them: the engine's WARN
+                //     naming the deadlock its write met. The cursor is the test's own and moves
+                //     forward through the file, so a round can never be satisfied by an earlier
+                //     round's line — without a deadlocked write of ITS OWN to be about, a round is
+                //     not a proof.
+                let mut logged = None;
+                for _ in 0..60 {
+                    if let Some(line) = engineproc::first_line_with(
+                        &eng.log_path,
+                        "deadlock detected",
+                        &mut log_from,
+                    ) {
+                        logged = Some(line);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if logged.is_none() {
+                    notes.push(format!(
+                        "round {rounds}: the engine logged no deadlocked write, so this round's \
+                         cycle was never there"
+                    ));
+                }
+                // (6) the one assertion that separates the fix from the bug: the supervisor
+                //     repeated the deadlocked statement, which only `next_try` can mean.
                 let m = eng.metrics.clone();
                 let rose = wait_until(
                     "the supervisor retrying the deadlocked write",
-                    Duration::from_secs(30),
+                    Duration::from_secs(15),
                     move || {
                         let m = m.clone();
                         async move { Ok(m.snapshot().supervisor_retries > base) }
@@ -1774,11 +1804,16 @@ fn targets_pg_write_deadlock_is_retried() {
                 // Whatever the server decided, this session lets go now: the engine's repeated
                 // statement is waiting on these very rows, and its own row-lock bound is 5 s.
                 b.batch_execute("ROLLBACK").await.ok();
-                if rose {
+                if rose && logged.is_some() {
                     proof = true;
                     notes.push(format!(
                         "round {rounds}: the server deadlocked the engine's delete and the \
                          supervisor repeated it"
+                    ));
+                } else if rose {
+                    notes.push(format!(
+                        "round {rounds}: the supervisor repeated a write, but this round had no \
+                         deadlocked write of its own for that retry to be about"
                     ));
                 }
             }
