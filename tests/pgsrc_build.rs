@@ -58,7 +58,7 @@ use lazyview::catalog::{Column, TableInfo};
 use lazyview::mv::{layout_from, Layout, MvCol};
 use lazyview::pgsrc::build::{resume_from, BuildRead, ExportSession, ExportedSnapshot};
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
-use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport::Options;
 use mysql_async::Value;
 use tokio_postgres::Client;
@@ -421,6 +421,7 @@ async fn pgsrc_build_export_snapshot_read_sees_the_slot_point_and_the_stream_cov
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(500),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the stream of the slot the build exported");

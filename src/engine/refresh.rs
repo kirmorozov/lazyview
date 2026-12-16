@@ -5,8 +5,8 @@ use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
-    hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round, lower_since,
-    owe_excluded_target, since_after_round, stale_from,
+    first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
+    kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
 };
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
@@ -105,10 +105,10 @@ impl Engine {
             .await;
     }
 
-    /// Retries the targets a view could not be built on at all (their table is built there by a
-    /// partial build). A target that was maintained and went down keeps its keys in `Lag` and is
-    /// caught up by `retry_lag` instead.
-    pub(super) async fn retry_down(&mut self) {
+    /// Retries the targets a view could not be built on at all: each is asked first, and the one
+    /// that answers gets its table by a partial build ([`Self::ask_target`], #789). A target that was
+    /// maintained and went down keeps its keys in `Lag` and is caught up by `retry_lag` instead.
+    pub(super) fn retry_down(&mut self) {
         let now = Instant::now();
         for i in 0..self.slots.len() {
             let s = &self.slots[i];
@@ -122,15 +122,16 @@ impl Engine {
                 .down
                 .iter()
                 .filter(|(t, d)| {
-                    d.retry_at <= now && s.targets.contains(t) && !l.lag.contains_key(t.as_str())
+                    d.retry_at <= now
+                        && s.targets.contains(t)
+                        && !l.lag.contains_key(t.as_str())
+                        && !s.asked.contains_key(t.as_str())
                 })
                 .map(|(t, _)| t.clone())
                 .collect();
-            if due.is_empty() {
-                continue;
+            for t in due {
+                self.ask_target(i, &t);
             }
-            let (plan, name) = (l.plan.clone(), l.name.clone());
-            self.start_next(i, plan, name, due, BuildKind::Rejoin).await;
         }
     }
 
@@ -626,18 +627,17 @@ impl Engine {
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
             note_target_write_err(&self.targets, &self.metrics, t, e);
-            warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
-            l.behind.remove(t.as_str());
-            // #416: a write the row-lock bound refused is the target ANSWERING at a bound we set,
-            // because a foreign transaction holds its rows. Such a write seeds the entry's retry
-            // pacing without starting `failures`, the counter that reports the target down at
-            // LAG_MAX_FAILURES — a busy target is not a down one (see lag::met_row_lock_bound,
-            // which decides the same thing for the target's own retries).
-            let (failures, lock_waits) = if target::is_lock_wait_timeout(e) {
-                (0, 1)
+            if supervisor::is_target_lost(e) {
+                // Said once for the target when this flush ends ([`Engine::report_outages`]).
+                debug!(view = %name, target = %t, "write failed: {e:#}; retrying");
+                if let Some(x) = self.targets.get_mut(t) {
+                    x.outage.lost(s.def_id, e);
+                }
             } else {
-                (1, 0)
-            };
+                warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
+            }
+            l.behind.remove(t.as_str());
+            let (failures, lock_waits, wait) = first_failure(e);
             l.lag.entry(t.clone()).or_insert(Lag {
                 units: UnitSet::default(),
                 partial: Vec::new(),
@@ -645,7 +645,7 @@ impl Engine {
                 since: floor.clone(),
                 failures,
                 lock_waits,
-                retry_at: Instant::now() + connect_retry_delay(failures.max(lock_waits)),
+                retry_at: Instant::now() + wait,
                 down: false,
                 held_since: Instant::now(),
                 shed: false,
@@ -1022,7 +1022,7 @@ impl Engine {
         // refresh itself already paid for.
         if self.sup.is_some() {
             let mut p = self
-                .prepare_refresh(plan, layout, dirty, targets, table, recent, since, true)
+                .prepare_refresh(plan, layout, dirty, targets, table, recent, since, false)
                 .await?;
             let out = run_pending(self.sup.as_ref().expect("supervised"), &mut p).await;
             self.metrics.beat();
@@ -1339,10 +1339,13 @@ impl Engine {
     /// engine's own connections) and the job for the supervisor's pools (see
     /// `src/supervisor.rs`), run by [`run_pending`] and completed by [`finish_refresh`]. A
     /// target without a working control connection (write limits, sql_mode) fails right away.
-    /// `connect`: the supervised healthy path makes sure of the target's control connection
-    /// first. A detached lag retry passes `false` (#214): its one target was written before,
-    /// so those settings are already in hand, and a black-holed target must not cost this tick
-    /// a connect — the supervisor's endpoint dials the write itself, on the task.
+    /// `detached`: the run goes to a task of its own ([`supervisor::Job::detached`]), as a lagging
+    /// target's retry does; `false` is a round of the flush.
+    ///
+    /// The control connection is dialled only for a target whose write settings no connect has read
+    /// yet. Every later round has them in hand, and its writes ride the supervisor's own pool, so a
+    /// control connection that went away is no reason for a round to wait for a connect to a target
+    /// that may be dead (#214, #785): whoever needs the connection itself dials it.
     pub(super) async fn prepare_refresh(
         &mut self,
         plan: &Arc<ViewPlan>,
@@ -1352,7 +1355,7 @@ impl Engine {
         table: &str,
         recent: &mut Lookback,
         since: Option<&Position>,
-        connect: bool,
+        detached: bool,
     ) -> Result<PendingRefresh> {
         let mut p = PendingRefresh {
             global: matches!(plan.mode, Mode::Global),
@@ -1426,7 +1429,8 @@ impl Engine {
             if p.failed.iter().any(|(f, _)| f == t) {
                 continue;
             }
-            if connect {
+            let known = &self.targets[t.as_str()];
+            if !detached && (known.write.is_none() || known.sql_mode.is_none()) {
                 if let Err(e) = self.target_conn(t).await {
                     p.failed.push((t.clone(), e.context(format!("target {t}"))));
                     continue;
@@ -1475,6 +1479,7 @@ impl Engine {
                     .max(1),
                 timeout: self.cfg.target_timeout,
                 fresh: self.caps.fresh_snapshot,
+                detached,
             });
         }
         // The supervised form of the whole-view read (see `log_whole_refresh`): logged here
@@ -1515,7 +1520,7 @@ impl Engine {
                     &st.name,
                     &mut st.recent,
                     st.since.as_ref(),
-                    true,
+                    false,
                 )
                 .await;
             let span = self.otel_refresh_span(i, &st);

@@ -61,7 +61,7 @@ mod common;
 use common::pg;
 use lazyview::pgoutput::{self, Column, Message, OldTuple};
 use lazyview::pgsrc::slot::{self, Slot};
-use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::source::{Flavor, SourceCaps};
 use std::time::{Duration, Instant};
 use tokio_postgres::Client;
@@ -215,7 +215,7 @@ fn kind(item: &PgItem) -> String {
         PgItem::Row { rel_id, op, .. } => format!("Row({rel_id},{op:?})"),
         PgItem::Commit { end, .. } => format!("Commit({end})"),
         PgItem::Truncate { rel_ids } => format!("Truncate({rel_ids:?})"),
-        PgItem::Heartbeat => "Heartbeat".to_string(),
+        PgItem::Heartbeat { .. } => "Heartbeat".to_string(),
         PgItem::Other => "Other".to_string(),
     }
 }
@@ -242,7 +242,7 @@ async fn read_transaction(reader: &mut PgReader) -> Transaction {
                 }
             }
             other => {
-                if other == PgItem::Heartbeat {
+                if matches!(other, PgItem::Heartbeat { .. }) {
                     txn.beats += 1;
                 } else {
                     txn.others.push(kind(&other));
@@ -262,7 +262,7 @@ async fn quiet(reader: &mut PgReader, window: Duration) -> Vec<String> {
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left.min(RECV_WAIT), reader.next_item()).await {
             Ok(Ok(Some(item))) => {
-                if item != PgItem::Heartbeat {
+                if !matches!(item, PgItem::Heartbeat { .. }) {
                     seen.push(kind(&item));
                 }
             }
@@ -512,6 +512,7 @@ async fn pgsrc_flags_the_decoded_stream_answers_for_the_copy_set_flags() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on this run's publication: catalog session, slot, walsender session");

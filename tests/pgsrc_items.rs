@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use common::pg;
 use lazyview::datum::{Datum, RowImage};
 use lazyview::pgsrc::slot::{cursor_text, Slot};
-use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::source::{Reader, ReaderArm, SourceItem};
 
 /// How long one `next_item` may take before the leg calls the session dead. Generous: a beat is
@@ -182,7 +182,7 @@ async fn read_transaction(reader: &mut PgReader, want: PgOp) -> Transaction {
                 txn.truncated = true;
                 txn.truncates.push(rel_ids);
             }
-            PgItem::Heartbeat => txn.beats += 1,
+            PgItem::Heartbeat { .. } => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }
     }
@@ -205,7 +205,7 @@ async fn wait_for_beats(reader: &mut PgReader, wanted: usize) -> Vec<PgItem> {
                 "the server does not end the session: a 1 s wal_sender_timeout resets a walsender \
                  whose requested keepalives go unanswered",
             );
-        let is_beat = item == PgItem::Heartbeat;
+        let is_beat = matches!(item, PgItem::Heartbeat { .. });
         seen.push(item);
         if !is_beat || seen.len() >= wanted {
             return seen;
@@ -259,6 +259,7 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
@@ -479,7 +480,10 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
          that read it instead of guessing"
     );
     assert!(
-        between.len() >= 2 && between.iter().all(|i| *i == PgItem::Heartbeat),
+        between.len() >= 2
+            && between
+                .iter()
+                .all(|i| matches!(i, PgItem::Heartbeat { .. })),
         "the idle session said nothing but {between:?}: it must have said only that it is alive, \
          at least twice (wal_sender_timeout=1s on a session with nothing to send)"
     );
@@ -542,6 +546,7 @@ async fn pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it(
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on a publication that publishes no TRUNCATE");
@@ -672,6 +677,7 @@ async fn pgsrc_reader_streams_postgres_items_through_the_generic_arm() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the generic reader's PostgreSQL arm: slot, walsender session, START_REPLICATION");
@@ -773,7 +779,7 @@ async fn read_row_transaction(reader: &mut PgReader) -> Vec<PgItem> {
             .expect("the server does not end the stream mid-transaction");
         let closes_a_row = matches!(item, PgItem::Commit { .. })
             && items.iter().any(|i| matches!(i, PgItem::Row { .. }));
-        if item != PgItem::Heartbeat {
+        if !matches!(item, PgItem::Heartbeat { .. }) {
             items.push(item);
         }
         if closes_a_row {
@@ -1133,6 +1139,7 @@ async fn pgsrc_decoded_row_reads_every_type_family_the_server_prints() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
@@ -1374,7 +1381,7 @@ async fn read_generic_transaction(reader: &mut Reader, want: PgOp) -> Transactio
                 txn.truncated = true;
                 txn.truncates.push(rel_ids);
             }
-            PgItem::Heartbeat => txn.beats += 1,
+            PgItem::Heartbeat { .. } => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }
     }
@@ -1449,6 +1456,7 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         publication: &pub_off,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on the publication that leaves TRUNCATE out");
@@ -1504,6 +1512,7 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         publication: &pub_on,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on the publication that publishes TRUNCATE");
@@ -1669,6 +1678,7 @@ async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped()
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the slot, the walsender session and START_REPLICATION over both tables");

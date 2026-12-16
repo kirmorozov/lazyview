@@ -9,12 +9,13 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{lag_entry_held, lower_since, LAG_MAX_FAILURES};
+use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
 use crate::engine::{
-    BuildDone, BuildKind, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier, Slot, Version,
+    BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier,
+    Slot, Version,
 };
 use crate::lookback::Lookback;
 use crate::meta::{self, SOURCE_TARGET};
@@ -25,8 +26,10 @@ use crate::source;
 use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
+use futures_util::FutureExt;
 use mysql_async::{Conn, Opts};
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -74,6 +77,8 @@ impl Engine {
                 }
             }
         }
+        // This build connects to its targets itself: what one answered before says nothing after it.
+        self.slots[idx].asked.retain(|t, _| !targets.contains(t));
         let def_id = self.slots[idx].def_id;
         let hash = self.slots[idx].hash.clone();
         // #278 (E4): what the shadow table was built with, so the swap can tell whether an
@@ -498,14 +503,30 @@ impl Engine {
     /// defers every later rebuild to it, and the targets that answer every write keep the rows of
     /// the last swap. Both ways the report is dropped; what the two ways cost is
     /// [`Engine::apply_build_report`]'s decision, and the engine only marks the round that took a
-    /// report dirty, so the swap that report authorises runs at once.
-    pub(super) fn on_build_done(&mut self, done: BuildDone) {
-        if Self::apply_build_report(&mut self.slots, &self.metrics, done) {
+    /// report dirty, so the swap that report authorises runs at once. A target's answer to a
+    /// connect ([`Self::ask_target`]) is kept in its slot the same way, for that round's
+    /// [`Self::take_answers`].
+    pub(super) fn on_report(&mut self, report: BuildReport) {
+        let taken = match report {
+            BuildReport::Done(done) => {
+                Self::apply_build_report(&mut self.slots, &self.metrics, *done)
+            }
+            BuildReport::Answer {
+                def_id,
+                target,
+                answer,
+            } => {
+                let slot = self.slots.iter_mut().find(|s| s.def_id == def_id);
+                let asked = slot.and_then(|s| s.asked.get_mut(&target));
+                asked.map(|a| *a = Some(answer)).is_some()
+            }
+        };
+        if taken {
             self.first_dirty.get_or_insert_with(Instant::now);
         }
     }
 
-    /// [`Engine::on_build_done`]'s decision over one report — the version it belongs to, the log line
+    /// [`Engine::on_report`]'s decision over one build report — the version it belongs to, the log line
     /// that says so, and the counter behind that line — pure over the slots and the counters, so the
     /// abandon-then-late-report rule of #429 is testable without a build or a server, as
     /// [`Engine::report_is_lost`] is the state machine of a lost report. `true`: the version waiting
@@ -1429,6 +1450,11 @@ impl Engine {
             .cloned()
             .collect();
         for t in &swapped {
+            // Its new table is in place, so the target answers: the flush may write to it again.
+            if let Some(sup) = &self.sup {
+                sup.target_answered(t);
+            }
+            target_takes_writes(&mut self.targets, t);
             if n.routine {
                 // The state row says `ready` already; only `refreshed_at` moves.
                 self.refreshed.insert(n.name.clone());
@@ -1685,8 +1711,9 @@ impl Engine {
     /// for a lagging target: it is behind on units, and what it cannot list per key it gets by
     /// the build.
     ///
-    /// Target isolation holds as it does for a detached retry: the build is the slot's task, the
-    /// tick never awaits it, and the target stays out of the flush path because its lag entry stays
+    /// Target isolation holds as it does for a detached retry: the target is asked for a connect
+    /// before the slot is taken ([`Self::ask_target`], #789), the build is the slot's task, the
+    /// tick never awaits either, and the target stays out of the flush path because its lag entry stays
     /// in the map (that is why `lag_due` does not take such a group). A slot that is already
     /// building — its cadence rebuild, another target's catch-up, a pending re-plan — is not
     /// interrupted: the attempt moves to the entry's own backoff, which `lag_wake` reads, so nothing
@@ -1845,26 +1872,106 @@ impl Engine {
             .and_then(|l| l.lag.get(t))
             .is_some_and(|g| g.posted_all),
                "the whole view is owed to a lagging target: its catch-up is the streamed build");
-        // The fill's read starts here, so everything owed now IS in what it reads: clear the
-        // re-fed marks the way a claim does, or the swap would refuse to pay a debt the fill has
-        // just covered (that is what the bar's six reds were: generation after generation swapped,
-        // `posted_all` set by the flushes, `pay_whole_view` refusing forever). `pay_whole_view`
-        // then folds these marks back as the owed set of a build's result — `lag_subtract`'s rule
-        // for a claim's, which a build entry never reaches because `lag_due` leaves it in the map.
-        // All three marks, not just the whole-view one: a rebuild recomputes the view from its
-        // sources, so the units and partial keys the fill read are covered by it too (ruling
-        // lv-super 2026-11-27). A feed after this point re-posts, so it stays owed: never a lost
-        // row, at the price of one more attempt.
-        if let Some(g) = self.slots[i]
-            .live
-            .as_mut()
-            .filter(|l| !l.frozen)
-            .and_then(|l| l.lag.get_mut(t))
-        {
+        // No build reads the sources for this target now, so the whole view it owes covers its re-fed
+        // marks. Every attempt drops them, or they would grow for as long as the target is silent and
+        // the bound above would release it for them. [`Self::take_answers`] drops them once more, when
+        // the build's read starts.
+        if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
             g.clear_posted();
         }
-        self.start_next(i, plan, name, vec![t.to_string()], BuildKind::LagCatchUp)
-            .await;
+        self.ask_target(i, t);
+    }
+
+    /// Asks target `t` for a connect before its catch-up build takes slot `i` (#789). A view has one
+    /// build at a time, so a build that waits for the connect of a target that is down keeps every
+    /// healthy target's rebuild waiting with it. Asked first, off the loop and out of the slot, a
+    /// target that is down costs the view nothing.
+    ///
+    /// The connect is the one a build makes ([`dial_target`]), under the same bound: it decides nothing
+    /// new about how long a target may take. The backoff between two asks is the attempt's own
+    /// (the lag entry's `retry_at`, or the `Down` entry's).
+    ///
+    /// Cost (guard R3): one connect per catch-up build, nothing per event.
+    pub(super) fn ask_target(&mut self, i: usize, t: &str) {
+        let (opts, kind) = (self.targets[t].opts.clone(), self.targets[t].kind);
+        let (tx, metrics) = (self.build_tx.clone(), self.metrics.clone());
+        let bound = self.cfg.target_timeout;
+        let (def_id, target) = (self.slots[i].def_id, t.to_string());
+        self.slots[i].asked.insert(target.clone(), None);
+        tokio::spawn(async move {
+            // A panic is an answer too: nothing else would ever free the target to be asked again.
+            let dial = AssertUnwindSafe(dial_target(&target, &opts, kind, None, &metrics));
+            let (answer, conn) = match dial.catch_unwind().await {
+                Ok(Ok(c)) => (Ok(()), Some(c)),
+                Ok(Err(e)) => (Err(e), None),
+                Err(_) => (
+                    Err(anyhow!("connecting to target {target}: panicked")),
+                    None,
+                ),
+            };
+            let _ = tx.send(BuildReport::Answer {
+                def_id,
+                target,
+                answer,
+            });
+            if let Some(c) = conn {
+                let _ = supervisor::within(bound, c.disconnect()).await;
+            }
+        });
+    }
+
+    /// Acts on what the asked targets of slot `i` answered ([`Self::ask_target`]): a silent one has
+    /// failed its attempt, and one that answered gets its build as soon as the slot is free. Called
+    /// from the flush, behind its fence, because the build's read must see every change read so far.
+    pub(super) async fn take_answers(&mut self, i: usize) {
+        if self.slots[i].asked.is_empty() {
+            return;
+        }
+        let s = &mut self.slots[i];
+        let mut silent = Vec::new();
+        s.asked.retain(|t, a| match a {
+            Some(Err(_)) => {
+                silent.extend(a.take().and_then(Result::err).map(|e| (t.clone(), e)));
+                false
+            }
+            _ => true,
+        });
+        let Some((plan, name)) = s.live.as_ref().map(|l| (l.plan.clone(), l.name.clone())) else {
+            return;
+        };
+        for (t, e) in silent {
+            warn!(view = %name, target = %t, "build failed on this target: {e:#}");
+            // A lag entry counted this attempt when it began, and its backoff runs since then.
+            if matches!(whole_view_owed(&self.slots[i], &t), Some(BuildKind::Rejoin)) {
+                self.target_down(i, &name, &t, Some(&plan), &e).await;
+            }
+        }
+        if self.replan.contains_key(&self.slots[i].def_id) {
+            return;
+        }
+        let Some((kind, targets)) = next_answered(&mut self.slots[i]) else {
+            return;
+        };
+        if matches!(kind, BuildKind::LagCatchUp) {
+            // The fill's read starts here, so everything owed now IS in what it reads: clear the
+            // re-fed marks the way a claim does, or the swap would refuse to pay a debt the fill has
+            // just covered (that is what the bar's six reds were: generation after generation
+            // swapped, `posted_all` set by the flushes, `pay_whole_view` refusing forever).
+            // `pay_whole_view` then folds these marks back as the owed set of a build's result —
+            // `lag_subtract`'s rule for a claim's, which a build entry never reaches because
+            // `lag_due` leaves it in the map. All three marks, not just the whole-view one: a
+            // rebuild recomputes the view from its sources, so the units and partial keys the fill
+            // read are covered by it too (ruling lv-super 2026-11-27). A feed after this point
+            // re-posts, so it stays owed: never a lost row, at the price of one more attempt.
+            if let Some(l) = self.slots[i].live.as_mut() {
+                for t in &targets {
+                    if let Some(g) = l.lag.get_mut(t) {
+                        g.clear_posted();
+                    }
+                }
+            }
+        }
+        self.start_next(i, plan, name, targets, kind).await;
     }
 
     /// `once` mode: waits for all builds and swaps them in.
@@ -1885,7 +1992,7 @@ impl Engine {
                 .any(|s| s.next.as_ref().map(|n| n.done.is_none()).unwrap_or(false))
             {
                 match rx.recv().await {
-                    Some(done) => self.on_build_done(done),
+                    Some(report) => self.on_report(report),
                     None => break,
                 }
             }
@@ -1912,6 +2019,64 @@ impl Engine {
             bail!("some views failed to build; see _lazyview_state");
         }
         Ok(())
+    }
+}
+
+/// The build that would give target `t` of slot `s` the whole view it is owed next to the live
+/// version, if it is owed one: a lag entry that owes everything, or a target of the view that the
+/// live version has no table on.
+fn whole_view_owed(s: &Slot, t: &str) -> Option<BuildKind> {
+    let l = s.live.as_ref()?;
+    match l.lag.get(t) {
+        Some(g) => (g.all && !g.shed).then_some(BuildKind::LagCatchUp),
+        None => {
+            let never_built = s.down.contains_key(t) || !l.targets.iter().any(|x| x == t);
+            (never_built && s.targets.iter().any(|x| x == t)).then_some(BuildKind::Rejoin)
+        }
+    }
+}
+
+/// [`Engine::take_answers`]'s choice of the next build, pure over the slot: the targets that
+/// answered and the kind of their build, taken out of [`Slot::asked`]. `None` while the slot is not
+/// free, and the answers wait: one build per view at a time. A lagging target is built for alone, the
+/// targets without a table together. An answer nothing is owed for any more is dropped.
+fn next_answered(s: &mut Slot) -> Option<(BuildKind, Vec<String>)> {
+    if s.next.is_some() || s.waiting.is_some() || s.live.as_ref().is_none_or(|l| l.frozen) {
+        return None;
+    }
+    let answered = s.asked.iter().filter(|(_, a)| a.is_some());
+    let answered: Vec<String> = answered.map(|(t, _)| t.clone()).collect();
+    let mut rejoin = Vec::new();
+    for t in answered {
+        match whole_view_owed(s, &t) {
+            Some(BuildKind::LagCatchUp) => {
+                s.asked.remove(&t);
+                return Some((BuildKind::LagCatchUp, vec![t]));
+            }
+            Some(_) => rejoin.push(t),
+            None => {
+                s.asked.remove(&t);
+            }
+        }
+    }
+    s.asked.retain(|t, _| !rejoin.contains(t));
+    (!rejoin.is_empty()).then_some((BuildKind::Rejoin, rejoin))
+}
+
+/// A build's connect to one of its targets, and the connect that is asked of a target before its
+/// catch-up build ([`Engine::ask_target`], #789).
+async fn dial_target(
+    t: &str,
+    opts: &target::Opts,
+    kind: target::Kind,
+    row_lock_wait: Option<Duration>,
+    metrics: &Metrics,
+) -> Result<target::Conn> {
+    let lock_wait_s = crate::config::DEFAULT_LOCK_WAIT_S;
+    let dial = connect_target(opts, kind, lock_wait_s, row_lock_wait, metrics);
+    match tokio::time::timeout(TARGET_CONNECT_TIMEOUT * 3, dial).await {
+        Ok(r) => r.with_context(|| format!("connecting to target {t}")),
+        Err(_) => bail!("connecting to target {t}: timed out"),
     }
 }
 
@@ -1991,7 +2156,7 @@ pub(super) async fn swap_task(
     targets: Vec<(String, target::Opts, String, target::Kind, Option<String>)>,
     name: String,
     layout: Layout,
-    tx: mpsc::UnboundedSender<BuildDone>,
+    tx: mpsc::UnboundedSender<BuildReport>,
     (def_id, generation): (u64, u64),
     lock_wait_s: u64,
     swap_lock_wait_s: u64,
@@ -2077,7 +2242,7 @@ pub(super) async fn swap_task(
     for (t, e) in &failed {
         warn!(view = %name, target = %t, "swap failed on this target: {e:#}");
     }
-    let _ = tx.send(BuildDone {
+    let _ = tx.send(BuildReport::Done(Box::new(BuildDone {
         def_id,
         generation,
         result: Ok(Built {
@@ -2092,7 +2257,7 @@ pub(super) async fn swap_task(
             // Nothing to carry: this path swaps a table the caller already prepared.
             carry: Vec::new(),
         }),
-    });
+    })));
 }
 
 /// Whether a table `name` exists that lazyview did not create for this view (`marker`, see
@@ -2122,22 +2287,8 @@ pub(super) async fn prepare_target(
     metrics: &Metrics,
 ) -> Result<(target::Conn, mv::WriteOpts, target::ServerInfo)> {
     let (t, ts) = (&spec.target, &spec.schema);
-    let mut c = match tokio::time::timeout(
-        TARGET_CONNECT_TIMEOUT * 3,
-        connect_target(
-            &spec.opts,
-            spec.kind,
-            crate::config::DEFAULT_LOCK_WAIT_S,
-            // #416: this session carries the build's writes into the shadow table.
-            row_lock_wait,
-            metrics,
-        ),
-    )
-    .await
-    {
-        Ok(r) => r.with_context(|| format!("connecting to target {t}"))?,
-        Err(_) => bail!("connecting to target {t}: timed out"),
-    };
+    // #416: this session carries the build's writes into the shadow table.
+    let mut c = dial_target(t, &spec.opts, spec.kind, row_lock_wait, metrics).await?;
     let prepared = async {
         // The batch limits come from the family's own connection (engine.rs:2232's pattern): the
         // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5). The same read
@@ -2316,7 +2467,7 @@ pub(super) async fn build_task(
     // #416: the row-lock bound the build's target write sessions carry.
     target_lock_wait: Duration,
     metrics: Arc<Metrics>,
-    tx: mpsc::UnboundedSender<BuildDone>,
+    tx: mpsc::UnboundedSender<BuildReport>,
     slots: Arc<tokio::sync::Semaphore>,
     (def_id, generation): (u64, u64),
     swap: bool,
@@ -2695,11 +2846,12 @@ pub(super) async fn build_task(
     // send that fails (the engine's receiver is gone — the loop is over) is said out loud rather
     // than swallowed, and the round that finds the task over without a report abandons the build.
     debug!(view = %name, def_id, generation, built = result.is_ok(), "build report: sending");
-    if let Err(e) = tx.send(BuildDone {
+    let done = Box::new(BuildDone {
         def_id,
         generation,
         result,
-    }) {
+    });
+    if let Err(e) = tx.send(BuildReport::Done(done)) {
         warn!(view = %name, def_id, generation, error = %e,
             "build report lost: nothing will read it (the engine's build loop is over), so the \
              version is left to the round that finds its task finished without a report");
@@ -2710,6 +2862,7 @@ pub(super) async fn build_task(
 pub(super) mod tests {
     use super::*;
     use crate::datum::Datum;
+    use crate::engine::lag::tests::lag;
     use crate::engine::lag::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
@@ -2803,6 +2956,47 @@ pub(super) mod tests {
         assert!(Engine::view_table_hits(&built, "other", &own, &pos(f3, 4)).is_empty());
         let other = vec![("db".to_string(), format!("{name}__lv_old"))];
         assert!(Engine::view_table_hits(&built, "db", &other, &pos(f3, 4)).is_empty());
+    }
+
+    /// #789: an answer starts a build only when the slot is free, one build at a time, and only for a
+    /// target that is still owed the whole view. A target whose connect is out is never among them.
+    #[test]
+    fn an_answer_waits_for_the_slot_and_starts_one_build_at_a_time() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let at = ("binlog.000002", 7);
+        // t1 is maintained, t2 and t6 lag the whole view, t3 and t4 have no table, t5 is being
+        // asked, t7 lags key sets only.
+        let mut l = live(&p, false, None);
+        for (t, all) in [("t2", true), ("t6", true), ("t7", false)] {
+            let mut g = lag(at, false);
+            g.all = all;
+            l.lag.insert(t.to_string(), g);
+        }
+        let mut s = slot(Some(l), Some(next(&p, pos(at.0, at.1), None)));
+        s.targets = (1..8).map(|n| format!("t{n}")).collect();
+        for t in &s.targets {
+            let answer = (t != "t5").then_some(Ok(()));
+            s.asked.insert(t.clone(), answer);
+        }
+
+        assert!(next_answered(&mut s).is_none(), "a build has the slot");
+        assert_eq!(s.asked.len(), 7, "and every answer waits for it");
+
+        let mut started = Vec::new();
+        s.next = None;
+        while let Some((kind, targets)) = next_answered(&mut s) {
+            started.push((matches!(kind, BuildKind::LagCatchUp), targets.join(",")));
+        }
+        assert_eq!(
+            started,
+            [
+                (true, "t2".to_string()),
+                (true, "t6".to_string()),
+                (false, "t3,t4".to_string()),
+            ]
+        );
+        let left: Vec<&String> = s.asked.keys().collect();
+        assert_eq!(left, ["t5"], "only the connect that is out is left");
     }
 
     /// A build whose task is over without its report is abandoned — but only once the report has

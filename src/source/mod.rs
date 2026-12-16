@@ -20,6 +20,14 @@
 /// Percona reaches all of it through `percona.rs`.
 pub mod mysql;
 
+/// The dead-stream detector from the #669 fix, public for any host that reads a replication
+/// stream (lwf-super's request of 2026-12-15). It lives here rather than in `engine` because
+/// `engine` is gated on `service` and lazy-wire-fire builds with `default-features = false`, so
+/// `pub` inside `engine` would not reach it; this module is in the library shape it really builds.
+/// It is host-neutral like the rest of the shared modules — std and `tokio`'s coop budget only, no
+/// host type — and the engine reaches it from here. See [`liveness`] for how a host drives it.
+pub mod liveness;
+
 use std::cmp::Ordering;
 
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
@@ -155,6 +163,11 @@ impl Cursor {
     /// The binlog coordinate to open a stream from / to answer the server's own questions with.
     pub fn to_position(&self) -> Position {
         self.at.clone()
+    }
+
+    /// Whether this cursor stands exactly at `at`: [`Self::to_position`] compared, without the copy.
+    pub(crate) fn is_at(&self, at: &Position) -> bool {
+        self.at == *at
     }
 
     /// The flavor whose rules spell this cursor's text — what `binlog_cursor` is stored and read

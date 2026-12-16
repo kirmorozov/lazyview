@@ -13,15 +13,17 @@
 //! until the adaptive limiter of §4 exists). Overload errors (too many connections, lock wait
 //! timeouts, deadlocks, lost connections, timeouts) are retried with backoff inside the op
 //! that owns the chunk. A write op that times out or loses its connection after its
-//! transaction began may still commit on the server: its connection is killed and the op
-//! fails only once the server no longer lists it (the zombie fence, §4.3); a target whose fence
-//! could not complete takes no writes until it does.
+//! first statement went out may still be applied by the server: its connection is killed, and the
+//! target takes no write of ours until the server no longer lists it (the zombie fence, §4.3).
+//! Who waits for that depends on the run ([`Job::detached`]): the binlog loop's flush waits for no
+//! target that stopped answering. It parks the write and leaves the fence, the reconnect and the
+//! repeat to the target's own retry, so one dead target never holds the others' writes (#785).
 //!
 //! Code constants: chunks of at least [`MIN_CHUNK`] units, the retry [`Policy`]es of
 //! [`retrying`], diffs of [`OFFLOAD_ROWS`] rows or [`OFFLOAD_DATUMS`] values off the async
 //! threads, idle pooled connections closed after [`INACTIVE_TTL`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -226,7 +228,12 @@ pub fn is_overload(e: &anyhow::Error) -> bool {
 /// write. The arms are `tokio_postgres::Error::is_closed()` and its IO kind (tokio-postgres 0.7
 /// has no public `is_io()`), which reaches the chain as the `std::io::Error` cause: any IO kind
 /// means the backend is gone here, not only the five kinds `is_transient` retries.
-fn is_conn_lost(e: &anyhow::Error) -> bool {
+///
+/// `pub(crate)` rather than private for one reader outside this module: the live leg of
+/// [`crate::target::postgres::pool_live`] asserts that the error a write meets on a backend the
+/// server closed is classified here, by TYPE, which is the property that makes the pool's
+/// "never reuse what you cannot vouch for" rule need no message matching.
+pub(crate) fn is_conn_lost(e: &anyhow::Error) -> bool {
     crate::binlog::is_transient(e)
         || e.chain().any(|c| {
             c.downcast_ref::<tokio_postgres::Error>()
@@ -241,6 +248,16 @@ fn is_conn_lost(e: &anyhow::Error) -> bool {
 /// does every [`is_conn_lost`] failure, of either family.
 fn lost_backend(e: &anyhow::Error) -> bool {
     timed_out(e) || is_conn_lost(e)
+}
+
+/// Whether the target's server itself answered the statement with this error, so the target is
+/// there and no statement is left open on it: the opposite of a lost connection or a silence.
+fn server_answered(e: &anyhow::Error) -> bool {
+    crate::source::server_errors(e).next().is_some()
+        || e.chain().any(|c| {
+            c.downcast_ref::<tokio_postgres::Error>()
+                .is_some_and(|e| e.as_db_error().is_some())
+        })
 }
 
 /// The connect of a target write failed, at the edge where the statement retry runs: the marker
@@ -309,6 +326,25 @@ fn is_unfenced(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Unfenced>())
 }
 
+/// The context of a write the flush ended because its target stopped answering (#785): the write
+/// timed out, lost its connection, could not connect, or was not tried because the target has not
+/// answered since one of those. Nothing more of it is the flush's: the lost write is parked
+/// ([`Endpoint::park`]) and the target's own detached retry fences it, reconnects and writes what is
+/// owed ([`crate::engine`]'s lag entry). So [`retrying`] does not repeat it.
+#[derive(Debug)]
+pub(crate) struct TargetLost;
+
+impl std::fmt::Display for TargetLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the target stopped answering, its own retry takes over")
+    }
+}
+
+/// Whether the flush handed this failed write to the target's own retry (see [`TargetLost`]).
+pub(crate) fn is_target_lost(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<TargetLost>().is_some()
+}
+
 /// Retry delay `base · 2^(attempt-1)`, capped at `cap`, with ± 50 % jitter when `jitter`.
 /// Also the engine's delay maths for `retry_at` parking (engine R3): the one shape.
 pub(crate) fn backoff(attempt: u32, base: Duration, cap: Duration, jitter: bool) -> Duration {
@@ -336,21 +372,30 @@ pub fn backoff_max(attempt: u32, base: Duration, cap: Duration, jitter: bool) ->
     }
 }
 
-/// The connections behind an [`Endpoint`], one variant per family: `conn()` and
+/// The connections behind an [`Endpoint`], one variant per family: `conn()`, `recycle` and
 /// `disconnect()` match on it (once per call, never per row).
 enum Pool {
     Mysql(mysql_async::Pool),
-    /// The thin dedicated-backend pool of PR T5.1 (`target::postgres::PgPool`, D10).
+    /// The write pool of issue #786 (`target::postgres::PgPool`): up to `max` backends, a healthy
+    /// one handed to the next write, one that timed out / was fenced / died never handed out
+    /// again. It replaces the "a fresh backend per write" of decision D10 (2026-11-13): what the
+    /// fence needs is a backend no other operation SHARES while the write runs, not a new one.
     Postgres(Arc<crate::target::postgres::PgPool>),
 }
 
 /// One connection a write op runs on: the statement arms of `write_once` and the id its
 /// fence must kill (`conn.id()` for MySQL, `PgConn::pid` for PostgreSQL) come from the
 /// same match, over there.
+#[allow(clippy::large_enum_variant)] // the PostgreSQL arm is the `PgConn` it always held (#786
+                                     // wraps it, it does not add a second one); boxing it here would
+                                     // buy 200 bytes of enum with an allocation on every write op,
+                                     // and moving a value this size once per operation is nothing
+                                     // next to the statements it exists to run
 enum WriteConn {
     Mysql(Conn),
-    /// The dedicated backend of the thin pool (T5.1): dropped when the op is done.
-    Postgres(crate::target::postgres::PgConn),
+    /// The backend of the write pool, held exclusively by this op (#786). `fenced` decides what
+    /// becomes of it: back to the pool after a clean write, closed after anything else.
+    Postgres(crate::target::postgres::Pooled),
 }
 
 /// What a new write op has to pass before it is issued (review A-06 condition 3, lv-super ruling
@@ -387,15 +432,41 @@ pub struct Endpoint {
     permits: Arc<Semaphore>,
     pub max: usize,
     gauges: Arc<PoolGauges>,
-    /// Connection ids of write ops that may still commit (their fence did not complete). Held
-    /// while they are fenced, so no write starts before that is settled.
-    zombies: tokio::sync::Mutex<Vec<u32>>,
+    /// The write ops that may still be applied: lost, and not confirmed gone. No write starts here
+    /// while one is listed. A plain `std` mutex, held across no await, so the flush can park a lost
+    /// write and ask whether one is listed without ever waiting for a fence that is running.
+    zombies: Mutex<Vec<Zombie>>,
+    /// One fence at a time ([`Endpoint::settle_zombies`]); who waits here waits for the target.
+    fencing: tokio::sync::Mutex<()>,
+    /// The target did not answer the last time it was asked: a write or a connect was lost and
+    /// nothing has got through since. While it is set the flush does not try the target at all
+    /// ([`Endpoint::admit_write`]); only a run that can wait for it does, and clears it on the
+    /// target's first answer.
+    lost: AtomicBool,
     /// The connection ids of the write ops running on this endpoint *right now*, so the leadership
     /// gate can end them the moment the lease stops being provable (ruling 1: the lease must not
     /// expire with a write of ours still running). Noted once per write op, when its connection is
     /// picked, and removed by the guard that noted it — never per row, never per binlog event. A
-    /// plain `std` mutex: it is held for an insert or a remove, across no await.
-    writing: Mutex<BTreeSet<u32>>,
+    /// plain `std` mutex: it is held for an increment or a decrement, across no await.
+    ///
+    /// A **count per id, not a set of ids**, because a backend can now be the connection of two ops
+    /// at once (issue #786): [`crate::target::postgres::PgPool`] puts a healthy backend back before
+    /// the op's [`Inflight`] guard dies, so the next op can check that very backend out and note the
+    /// same id while the first op's guard is still alive. A set would make the second note a no-op
+    /// and the first guard's drop would then remove an id that is still writing, leaving a running
+    /// write unlisted for [`Endpoint::fence_inflight`] to miss. An id is listed while its count is
+    /// above zero, which is the same rule for both families.
+    writing: Mutex<BTreeMap<u32, u32>>,
+}
+
+/// A write op that may still be applied by the server (see [`Endpoint::zombies`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Zombie {
+    /// The connection (MySQL) or backend (PostgreSQL) the fence kills.
+    id: u32,
+    /// A fence of it ran and could not confirm it gone. Until then it is work somebody still owes
+    /// before this instance gives up the lock ([`Endpoint::fence_parked`]).
+    tried: bool,
 }
 
 /// A permit of an [`Endpoint`] (the in-flight gauge follows it).
@@ -412,8 +483,12 @@ impl Drop for Permit {
 
 /// The note that a write op is running on connection `id` of `endpoint`, for as long as the guard
 /// lives (see [`Endpoint::writing`]). A guard rather than a pair of calls because a write op can be
-/// left without a tail: an op that never returns must still leave the set clean, or the target
+/// left without a tail: an op that never returns must still leave the record clean, or the target
 /// would stay closed to writes for the rest of the process.
+///
+/// The record is a **count per id** rather than a set of ids, so two ops that hold the same backend
+/// at once (the first has been recycled, its guard has not died — see [`Endpoint::writing`]) each
+/// add to it and the id leaves it only when the last of them goes.
 struct Inflight<'a> {
     endpoint: &'a Endpoint,
     id: u32,
@@ -421,14 +496,23 @@ struct Inflight<'a> {
 
 impl<'a> Inflight<'a> {
     fn new(endpoint: &'a Endpoint, id: u32) -> Inflight<'a> {
-        metrics::lock(&endpoint.writing).insert(id);
+        metrics::lock(&endpoint.writing)
+            .entry(id)
+            .and_modify(|n| *n += 1)
+            .or_insert(1);
         Inflight { endpoint, id }
     }
 }
 
 impl Drop for Inflight<'_> {
     fn drop(&mut self) {
-        metrics::lock(&self.endpoint.writing).remove(&self.id);
+        let mut writing = metrics::lock(&self.endpoint.writing);
+        match writing.get_mut(&self.id) {
+            // Still noted by another op: the id stays listed, it is only one less shared.
+            Some(n) if *n > 1 => *n -= 1,
+            // The last op on this id: nothing is listed for it any more.
+            _ => drop(writing.remove(&self.id)),
+        }
     }
 }
 
@@ -439,6 +523,11 @@ impl Endpoint {
     /// #416 bound the write pools carry, `None` on the read pool) and never
     /// reset between uses, closing when idle for [`INACTIVE_TTL`]. `metric_kind` is the pool's
     /// gauge label (`read` / `write`); `kind` is the target family its connections speak.
+    ///
+    /// Both families own the same rule, and each gets it from its own pool: `mysql_async`'s
+    /// `PoolConstraints::new(0, max)` with `reset_connection(false)` and the
+    /// [`INACTIVE_TTL`] sweep, and for PostgreSQL the write pool's own `max` slots and
+    /// `idle_ttl` (#786 — it owns its backends, so it also maintains the two gauges that say so).
     pub fn new(
         metric_kind: &str,
         name: &str,
@@ -448,7 +537,7 @@ impl Endpoint {
         sql_mode: &str,
         lock_wait_s: u64,
         row_lock_wait: Option<Duration>,
-        metrics: &Metrics,
+        metrics: &Arc<Metrics>,
     ) -> Arc<Endpoint> {
         let max = max.max(1);
         let pool_opts = PoolOpts::default()
@@ -456,6 +545,12 @@ impl Endpoint {
             .with_reset_connection(false)
             .with_inactive_connection_ttl(INACTIVE_TTL)
             .with_ttl_check_interval(Duration::from_secs(5));
+        // The gauges exist before the pool: the PostgreSQL one publishes into them, and only a
+        // pool that owns its backends maintains `connections` / `idle` (`PoolGauges::values`).
+        let gauges = Arc::new(
+            PoolGauges::new(metric_kind, name)
+                .owns_connections_if(matches!(kind, crate::target::Kind::Postgres)),
+        );
         let pool = match (kind, opts) {
             (crate::target::Kind::Mysql, crate::target::Opts::Mysql(o)) => {
                 Pool::Mysql(mysql_async::Pool::new(
@@ -470,17 +565,21 @@ impl Endpoint {
                 ))
             }
             (crate::target::Kind::Postgres, crate::target::Opts::Postgres(dsn)) => {
-                // The PostgreSQL write pool (its own dedicated backends, D10): the session
-                // setup runs at connect (T1.4), the analogue of `.setup(..)` above.
+                // The write pool of #786: `max` backends in total, a healthy one reused by the
+                // next write, an idle one closed after the same TTL the MySQL pool uses. The
+                // session setup runs at connect (T1.4), the analogue of `.setup(..)` above.
                 Pool::Postgres(crate::target::postgres::PgPool::new(
                     dsn.clone(),
                     lock_wait_s,
                     row_lock_wait,
+                    max,
+                    INACTIVE_TTL,
+                    metrics.clone(),
+                    gauges.clone(),
                 ))
             }
             _ => unreachable!("internal: target family and parsed DSN disagree"),
         };
-        let gauges = Arc::new(PoolGauges::new(metric_kind, name));
         Metrics::set(&gauges.max, max as u64);
         Metrics::set_f64(&gauges.limit, max as f64);
         metrics.register_pool(gauges.clone());
@@ -492,8 +591,10 @@ impl Endpoint {
             permits: Arc::new(Semaphore::new(max)),
             max,
             gauges,
-            zombies: tokio::sync::Mutex::new(Vec::new()),
-            writing: Mutex::new(BTreeSet::new()),
+            zombies: Mutex::new(Vec::new()),
+            fencing: tokio::sync::Mutex::new(()),
+            lost: AtomicBool::new(false),
+            writing: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -532,38 +633,94 @@ impl Endpoint {
         c.with_context(|| format!("connecting to {}", self.name))
     }
 
-    /// Kills connection `id` (a write op that may still commit) and waits until the server no
-    /// longer lists it; on failure it stays pending and blocks further writes (see
-    /// [`Endpoint::settle_zombies`]). The list is a set of ids: an id already pending (parked
-    /// early, as [`Endpoint::fence_inflight`] parks them) is not put in twice.
-    async fn fence(&self, id: u32, metrics: &Metrics) -> Result<()> {
-        Metrics::add(&metrics.supervisor_zombie_kills, 1);
-        let mut pending = self.zombies.lock().await;
-        let r = crate::target::fence(self.kind, &self.opts, id, metrics).await;
-        if let Err(e) = &r {
-            warn!(endpoint = %self.name, connection = id, "could not confirm that a timed-out write is gone: {e:#}; no writes to this target until it is");
-            if !pending.contains(&id) {
-                pending.push(id);
-            }
+    /// What becomes of a PostgreSQL write connection when its op is over: back to the pool for the
+    /// next write when the write finished, closed in every other case (see
+    /// [`PgPool::recycle`](crate::target::postgres::PgPool::recycle) for the list, and
+    /// [`fenced`] for who decides it). The MySQL arm needs no such call: `mysql_async`'s `Conn`
+    /// returns itself to its pool on `Drop`, which is how the MySQL path has always been fed.
+    fn recycle_pg(&self, c: crate::target::postgres::Pooled, clean: bool) {
+        match &self.pool {
+            Pool::Postgres(p) => p.recycle(c, clean),
+            _ => unreachable!("internal: a PostgreSQL connection from a MySQL pool"),
         }
-        r.map_err(|e| anyhow::Error::new(Unfenced(e)))
     }
 
-    /// Fences the connections of earlier write ops that could not be fenced yet.
-    async fn settle_zombies(&self) -> Result<()> {
-        let mut pending = self.zombies.lock().await;
-        let mut err = None;
-        let mut left = Vec::new();
-        for &id in pending.iter() {
-            if let Err(e) =
-                crate::target::fence(self.kind, &self.opts, id, &Metrics::default()).await
-            {
-                left.push(id);
-                err.get_or_insert(e);
+    /// Lists connection `id` as a write that may still be applied: no write starts here until a
+    /// fence confirmed it gone. Takes no round trip. Counted once per write, when it is listed.
+    fn park(&self, id: u32, metrics: &Metrics) {
+        let mut zombies = metrics::lock(&self.zombies);
+        if !zombies.iter().any(|z| z.id == id) {
+            zombies.push(Zombie { id, tried: false });
+            Metrics::add(&metrics.supervisor_zombie_kills, 1);
+        }
+    }
+
+    /// Kills the listed writes that `which` picks, one after the other, and waits until the server
+    /// no longer lists them. One that could not be confirmed stays listed and keeps the target
+    /// closed to writes. Returns how many are gone, and the first failure.
+    ///
+    /// The list is read once the fence before this one is over, so a write two callers wait for is
+    /// killed once.
+    async fn fence_listed(
+        &self,
+        which: impl Fn(&Zombie) -> bool,
+        metrics: &Metrics,
+    ) -> (usize, Option<anyhow::Error>) {
+        let _one = self.fencing.lock().await;
+        let todo: Vec<Zombie> = metrics::lock(&self.zombies)
+            .iter()
+            .copied()
+            .filter(|z| which(z))
+            .collect();
+        let (mut gone, mut err) = (0, None);
+        // A repeat counts and beats nowhere. The retries inside a fence beat the liveness heartbeat
+        // ([`next_try`]), and a target that stays dead is fenced again by every retry of it, on tasks
+        // of their own: beating here, they would hide a stalled engine loop from `/livez`.
+        let unheard = Metrics::default();
+        for z in todo {
+            let m = if z.tried { &unheard } else { metrics };
+            match crate::target::fence(self.kind, &self.opts, z.id, m).await {
+                Ok(()) => {
+                    metrics::lock(&self.zombies).retain(|x| x.id != z.id);
+                    self.lost.store(false, Ordering::SeqCst);
+                    gone += 1;
+                }
+                Err(e) => {
+                    if let Some(x) = metrics::lock(&self.zombies)
+                        .iter_mut()
+                        .find(|x| x.id == z.id)
+                    {
+                        x.tried = true;
+                    }
+                    if !z.tried {
+                        warn!(endpoint = %self.name, connection = z.id, "could not confirm that a timed-out write is gone: {e:#}; no writes to this target until it is");
+                    }
+                    self.lost.store(true, Ordering::SeqCst);
+                    err.get_or_insert(e);
+                }
             }
         }
-        *pending = left;
-        match err {
+        (gone, err)
+    }
+
+    /// Kills connection `id` (a write op that may still be applied) and waits until the server no
+    /// longer lists it; on failure it stays pending and blocks further writes (see
+    /// [`Endpoint::settle_zombies`]).
+    async fn fence(&self, id: u32, metrics: &Metrics) -> Result<()> {
+        self.park(id, metrics);
+        match self.fence_listed(|z| z.id == id, metrics).await.1 {
+            Some(e) => Err(anyhow::Error::new(Unfenced(e))),
+            None => Ok(()),
+        }
+    }
+
+    /// Fences the connections of earlier write ops that could not be fenced yet. With none listed,
+    /// which is every write to a target that answers, this is one look at an empty list.
+    async fn settle_zombies(&self, metrics: &Metrics) -> Result<()> {
+        if metrics::lock(&self.zombies).is_empty() {
+            return Ok(());
+        }
+        match self.fence_listed(|_| true, metrics).await.1 {
             Some(e) => Err(anyhow::Error::new(Unfenced(e.context(format!(
                 "{}: an earlier write that timed out may still commit",
                 self.name
@@ -576,45 +733,66 @@ impl Endpoint {
     /// earlier writes (§4.3). A replaced — or no-longer-provable — instance therefore issues nothing
     /// at all, and the next refresh never overtakes an older write of ours.
     ///
-    /// Cheaper than it looks, and never on the event path: the gate is a `watch` borrow and
-    /// `settle_zombies` answers without a round trip while no fence is pending.
-    async fn admit_write(&self, gate: &dyn LeaderGate) -> Result<()> {
+    /// Between the two, a run that is not `detached` (the flush, [`Job::detached`]) is refused by a
+    /// target that has not answered since a write or a connect to it was lost: the fence, the
+    /// connect and the repeat are the target's own retry's, and every other target's writes would
+    /// wait for them here (#785).
+    ///
+    /// Cheaper than it looks, and never on the event path: the gate is a `watch` borrow, then one
+    /// atomic load, and `settle_zombies` answers without a round trip while no fence is pending.
+    async fn admit_write(
+        &self,
+        gate: &dyn LeaderGate,
+        detached: bool,
+        metrics: &Metrics,
+    ) -> Result<()> {
         gate.check(&self.name)?;
-        self.settle_zombies().await
+        if !detached && self.lost.load(Ordering::SeqCst) {
+            return Err(self.refusal());
+        }
+        self.settle_zombies(metrics).await
+    }
+
+    /// Why the flush does not try this target now (see [`Endpoint::lost`]).
+    fn refusal(&self) -> anyhow::Error {
+        anyhow!(
+            "not connecting to {}: a write or a connect to it was lost and it has not answered since",
+            self.name
+        )
+        .context(TargetLost)
     }
 
     /// Ends the write ops running on this endpoint right now, through the same zombie fence a
-    /// timed-out write goes through ([`Endpoint::fence`]), and returns how many of them the server
-    /// confirmed gone. Called when the leadership of this instance stops being provable (ruling 1),
-    /// so the lease never expires with a write of ours still running.
+    /// timed-out write goes through ([`Endpoint::fence`]), and with them the lost ones nobody has
+    /// fenced yet ([`Endpoint::fence_parked`]). Returns how many the server confirmed gone. Called
+    /// when the leadership of this instance stops being provable (ruling 1), so the lease never
+    /// expires with a write of ours still running.
     ///
     /// The ids are parked in the zombie list *before* any of them is killed, so a write op that
     /// slips past [`Endpoint::admit_write`] in the meantime still cannot start its statements
     /// before every one of these is settled; one that a fence could not confirm stays parked and
     /// keeps its target closed to writes, exactly as a timed-out write does.
     async fn fence_inflight(&self, metrics: &Metrics) -> usize {
-        let ids: Vec<u32> = metrics::lock(&self.writing).iter().copied().collect();
-        if ids.is_empty() {
+        for id in metrics::lock(&self.writing).keys().copied() {
+            self.park(id, metrics);
+        }
+        self.fence_parked(metrics).await
+    }
+
+    /// Fences the parked writes no fence has tried yet. The flush parks a lost write and leaves the
+    /// fence to the target's own retry, which a closed leadership gate refuses and a process that
+    /// is leaving never starts. Both call this, so no write of ours is left unfenced behind either.
+    async fn fence_parked(&self, metrics: &Metrics) -> usize {
+        if metrics::lock(&self.zombies).iter().all(|z| z.tried) {
             return 0;
         }
-        {
-            let mut pending = self.zombies.lock().await;
-            for id in &ids {
-                if !pending.contains(id) {
-                    pending.push(*id);
-                }
-            }
-        }
-        let mut settled = 0;
-        for id in &ids {
-            // `fence` counts the kill, warns and parks the id when the server keeps listing it.
-            if self.fence(*id, metrics).await.is_ok() {
-                let mut pending = self.zombies.lock().await;
-                pending.retain(|z| z != id);
-                settled += 1;
-            }
-        }
-        settled
+        self.fence_listed(|z| !z.tried, metrics).await.0
+    }
+
+    /// The target answered something else than a write of ours (a build swapped its table in): the
+    /// flush may try it again.
+    pub(crate) fn answered(&self) {
+        self.lost.store(false, Ordering::SeqCst);
     }
 
     pub async fn disconnect(&self) {
@@ -704,6 +882,12 @@ pub struct Job {
     pub timeout: Duration,
     /// Source reads prepare their statement afresh (MariaDB, see `mv::exec_source`).
     pub fresh: bool,
+    /// Nothing but this job's own targets waits for it: it runs on a task of its own (a lagging
+    /// target's retry, the catch-up of a build). Such a run fences, reconnects and repeats as long
+    /// as its policies say. `false` is the binlog loop's flush, where every other target's next
+    /// write waits for this run to return: there a target that stops answering costs the one
+    /// attempt that found out, and the rest is left to its own retry (see [`TargetLost`]).
+    pub detached: bool,
 }
 
 /// What a [`Supervisor::run`] did.
@@ -867,6 +1051,23 @@ impl Supervisor {
             settled += e.fence_inflight(&self.metrics).await;
         }
         settled
+    }
+
+    /// Fences the lost writes the flush parked and no retry has fenced yet, on every target at once:
+    /// the last thing a run does before it gives up the lock (see [`Endpoint::fence_parked`]). Nothing is
+    /// listed after a run whose targets answered, and then this takes no round trip.
+    pub async fn fence_parked_writes(&self) {
+        let endpoints: Vec<Arc<Endpoint>> = metrics::lock(&self.write).values().cloned().collect();
+        futures_util::future::join_all(endpoints.iter().map(|e| e.fence_parked(&self.metrics)))
+            .await;
+    }
+
+    /// Target `name` answered on a connection that is not its write pool's (see
+    /// [`Endpoint::answered`]).
+    pub fn target_answered(&self, name: &str) {
+        if let Some(e) = metrics::lock(&self.write).get(name) {
+            e.answered();
+        }
     }
 
     /// The write pool of target `name` (created on first use). `&self`: the supervisor is shared
@@ -1143,6 +1344,11 @@ impl Supervisor {
             }
             let target = &job.targets[t];
             let t_permit = target.endpoint.acquire().await;
+            if !job.detached && target.endpoint.lost.load(Ordering::SeqCst) {
+                let e = target.endpoint.refusal();
+                metrics::lock(&run.failed).entry(name).or_insert(e);
+                continue;
+            }
             let mut t_conn = match target.endpoint.conn().await {
                 Ok(WriteConn::Mysql(c)) => c,
                 Ok(_) => unreachable!("internal: sweep_permits admits MySQL targets only"),
@@ -1339,7 +1545,9 @@ fn note_overload(
 /// One failed try of [`retrying`] / [`retrying_mut`]: the wait before the next try, or `None`
 /// when `e` is not repeated or `policy`'s retries are spent. Overload errors are repeated; a
 /// write's failed connect is not one, and neither is a zombie fence that could not confirm (one
-/// retry policy per edge, see [`is_write_connect`] and [`is_unfenced`]). Counts the overload
+/// retry policy per edge, see [`is_write_connect`] and [`is_unfenced`]). A write the flush handed to
+/// its target's own retry ([`TargetLost`]) is counted here as the failed and repeated try it is, and
+/// not repeated here. Counts the overload
 /// error and the retry, logs it ([`note_overload`]) and beats the liveness heartbeat, so a retry
 /// loop cannot starve /livez.
 fn next_try(
@@ -1356,12 +1564,13 @@ fn next_try(
     if *attempt >= policy.attempts {
         return None;
     }
+    let handed_over = is_target_lost(e);
     *attempt += 1;
     Metrics::add(&metrics.supervisor_retries, 1);
     debug!("{what}: {e:#}; retry {attempt} of {}", policy.attempts);
     note_overload(metrics, what, policy, *attempt, e);
     metrics.beat();
-    Some(backoff(*attempt, policy.base, policy.cap, policy.jitter))
+    (!handed_over).then(|| backoff(*attempt, policy.base, policy.cap, policy.jitter))
 }
 
 /// Runs `op` until it succeeds or [`next_try`] says no more, sleeping `backoff(attempt)` between
@@ -1751,19 +1960,25 @@ async fn write_once(
     // The write gate (review A-06 condition 3, lv-super ruling 1): leadership first, then the
     // zombies of earlier writes. A refused op issues no statement at all, so a replaced instance
     // writes nothing to a target, and an older write of ours never overtakes a newer one.
-    target.endpoint.admit_write(&*run.gate).await?;
+    let ep = &target.endpoint;
+    ep.admit_write(&*run.gate, job.detached, &run.metrics)
+        .await?;
     let began = AtomicBool::new(false);
     // The one match (T5.2): it picks the statement arm and the id the fence must kill
     // (`conn.id()` for MySQL, `PgConn::pid` for PostgreSQL).
     // The connect is not a statement: its failure carries [`WriteConnect`] so the statement
     // retry of `write_op` does not repeat it, and it never reaches [`fenced`] — `began` is set
     // only by the write below, so an abandoned connect needs no fence (§4.3).
-    match target
-        .endpoint
-        .conn()
-        .await
-        .map_err(|e| anyhow::Error::new(WriteConnect(e)))?
-    {
+    // A target that cannot be reached is lost to the flush until it answers (#785).
+    match ep.conn().await.map_err(|e| {
+        ep.lost.store(true, Ordering::SeqCst);
+        let e = anyhow::Error::new(WriteConnect(e));
+        if job.detached {
+            e
+        } else {
+            e.context(TargetLost)
+        }
+    })? {
         WriteConn::Mysql(mut conn) => {
             let id = conn.id();
             // From here this op is one of the writes "in flight": it is noted so the leadership
@@ -1798,7 +2013,16 @@ async fn write_once(
                 .await
             })
             .await;
-            fenced(run, target, id, &began, r, conn).await
+            fenced(
+                ep,
+                (job.detached, job.timeout),
+                &run.metrics,
+                id,
+                &began,
+                r,
+                conn,
+            )
+            .await
         }
         WriteConn::Postgres(mut conn) => {
             // Same timeout, same `lost && began` rule, same fence (T5.2 dispatches it to
@@ -1830,35 +2054,107 @@ async fn write_once(
                 .await
             })
             .await;
-            fenced(run, target, id, &began, r, conn).await
+            // The backend goes to `fenced`, which is where #786 decides its fate: back to the pool
+            // when the write finished, closed (before the fence, as the MySQL arm above) otherwise.
+            fenced(
+                ep,
+                (job.detached, job.timeout),
+                &run.metrics,
+                id,
+                &began,
+                r,
+                conn,
+            )
+            .await
         }
     }
 }
 
+/// What becomes of a write connection at the end of its operation (`fenced`), one arm per
+/// family: the PostgreSQL pool takes back the backend of a write that FINISHED and closes
+/// anything else; `mysql_async`'s `Conn` returns itself to its pool on drop, dirty or not, which
+/// is how the MySQL path has always been fed and what #786 leaves alone.
+trait WriteConnEnd {
+    /// `clean` says the operation's statements answered inside its timeout. An operation that was
+    /// cancelled or dropped before it got here never reaches this call at all — its wrapper closes
+    /// on `Drop`, because "back to the pool" is a decision only an operation that finished makes.
+    fn end(self, endpoint: &Endpoint, clean: bool);
+}
+
+impl WriteConnEnd for Conn {
+    fn end(self, _endpoint: &Endpoint, _clean: bool) {
+        // The MySQL path is untouched by #786: `mysql_async`'s own pool decides what is fit to
+        // hand out (`reset_connection(false)` plus its `INACTIVE_TTL` sweep, `Endpoint::new`).
+        drop(self);
+    }
+}
+
+impl WriteConnEnd for crate::target::postgres::Pooled {
+    fn end(self, endpoint: &Endpoint, clean: bool) {
+        endpoint.recycle_pg(self, clean);
+    }
+}
+
 /// The shared tail of one write op: the timeout's `Err` becomes [`Timeout`], then §4.3 —
-/// a write that lost its connection or timed out after its transaction began may still
-/// commit, so the connection is dropped and the backend `id` fenced before the error
-/// surfaces (`settle_zombies` then blocks further writes until the fence completes).
-async fn fenced<T>(
-    run: &Run,
-    target: &TargetJob,
+/// a write that lost its connection or timed out after its first statement went out may still be
+/// applied, so the connection is dropped and the backend `id` fenced before anything else is
+/// written to the target. A detached run fences it here, before the error surfaces. The flush only
+/// parks it: the target's own retry settles it before its first write (`settle_zombies`), and until
+/// the target answers the flush leaves it alone (#785).
+///
+/// An error the server itself answered (a deadlock, a lock wait) is no lost target: it keeps the
+/// fence and the statement retry in either run.
+///
+/// The connection leaves first, and where it goes is the question #786 asks, one match per
+/// operation (never per row): an operation that FINISHED hands its PostgreSQL backend to
+/// [`Endpoint::recycle_pg`] for the next write, and one that did not — a timeout, an error, a fence,
+/// a park — closes it before the fence runs, so our own socket is gone before the server is asked to
+/// end the backend. A parked (`lost`) write's backend therefore never reaches the pool: the same
+/// `clean` flag that decides reuse says it is not fit to hand out.
+async fn fenced<T: WriteConnEnd>(
+    ep: &Endpoint,
+    (detached, timeout): (bool, Duration),
+    metrics: &Metrics,
     id: u32,
     began: &AtomicBool,
     r: std::result::Result<anyhow::Result<Applied>, tokio::time::error::Elapsed>,
     conn: T,
 ) -> Result<Applied> {
-    drop(conn);
-    let r = match r {
-        Ok(r) => r,
-        Err(_) => Err(anyhow::Error::new(Timeout(run.job.timeout))),
-    };
-    if let Err(e) = &r {
-        if lost_backend(e) && began.load(Ordering::SeqCst) {
-            // The transaction may still commit, after a newer write: kill it first.
-            target.endpoint.fence(id, &run.metrics).await?;
+    // `Ok(Ok(_))` is the only end that earned reuse. Everything else is closed, and the
+    // connection-level kind of "else" is classified by type, never by message text
+    // ([`is_conn_lost`]).
+    let clean = matches!(&r, Ok(Ok(_)));
+    conn.end(ep, clean);
+    let e = match r {
+        Ok(Ok(a)) => {
+            if detached {
+                ep.lost.store(false, Ordering::SeqCst);
+            }
+            return Ok(a);
         }
+        Ok(Err(e)) => e,
+        Err(_) => anyhow::Error::new(Timeout(timeout)),
+    };
+    let began = began.load(Ordering::SeqCst);
+    let answered = server_answered(&e);
+    if answered && detached {
+        ep.lost.store(false, Ordering::SeqCst);
     }
-    r
+    if !lost_backend(&e) {
+        return Err(e);
+    }
+    if detached || answered {
+        if began {
+            // It may still be applied, after a newer write: kill it first.
+            ep.fence(id, metrics).await?;
+        }
+        return Err(e);
+    }
+    if began {
+        ep.park(id, metrics);
+    }
+    ep.lost.store(true, Ordering::SeqCst);
+    Err(e.context(TargetLost))
 }
 
 /// [`mv::diff`], off the async threads when it is large.
@@ -1878,6 +2174,7 @@ async fn diff(run: &Run, old: Vec<Vec<Value>>, new: &Arc<Prepared>) -> Result<Di
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     /// #379, on a paused clock. A statement that never ends, on a peer whose probe never answers,
     /// ends as a [`Timeout`] after one probe period plus the probe's silence. Before the fix it held
@@ -2347,6 +2644,9 @@ mod tests {
     fn write_endpoint() -> Arc<Endpoint> {
         let (_, opts) =
             crate::target::opts("mysql://root@127.0.0.1:1/lazyview").expect("a MySQL target DSN");
+        // The pool of #786 publishes into the metrics registry, so `Endpoint::new` takes the
+        // registry by `Arc` (the PostgreSQL arm hands that `Arc` to its pool).
+        let metrics = Arc::new(Metrics::default());
         Endpoint::new(
             "write",
             "items",
@@ -2356,8 +2656,212 @@ mod tests {
             "ANSI",
             1,
             Some(Duration::from_millis(5_000)),
-            &Metrics::default(),
+            &metrics,
         )
+    }
+
+    /// The writes `ep` waits to see gone.
+    fn parked(ep: &Endpoint) -> Vec<u32> {
+        metrics::lock(&ep.zombies).iter().map(|z| z.id).collect()
+    }
+
+    /// What a write op's statements came back with when the connection went away under them.
+    fn cut() -> std::result::Result<Result<Applied>, tokio::time::error::Elapsed> {
+        Ok(Err(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ))))
+    }
+
+    /// The connection a `fenced` leg hands over when the leg is about what the tail *decides* and not
+    /// about a live backend: it records the `clean` it was given, which is the whole question #786
+    /// asks there — a write the flush parked may never be handed back to the pool, so a `lost` end
+    /// must be `false`.
+    #[derive(Clone, Default)]
+    struct Ends(Arc<Mutex<Vec<bool>>>);
+
+    impl WriteConnEnd for Ends {
+        fn end(self, _endpoint: &Endpoint, clean: bool) {
+            metrics::lock(&self.0).push(clean);
+        }
+    }
+
+    /// #785: the flush waits for nothing on a target that stopped answering. `now_or_never` is the
+    /// assertion: each of these must be answered on the first poll, because every wait here is one
+    /// every other target's next write waits for too. A fence of the dead target is running all
+    /// the while (its lock is held), as it is while the target's own retry tries to get through.
+    #[tokio::test]
+    async fn the_flush_waits_for_nothing_on_a_target_that_stopped_answering() {
+        let (ep, m) = (write_endpoint(), Metrics::default());
+        let flush = (false, Duration::from_secs(60));
+        let _fence_running = ep.fencing.lock().await;
+        let ends = Ends::default();
+        let e = fenced(
+            &ep,
+            flush,
+            &m,
+            41,
+            &AtomicBool::new(true),
+            cut(),
+            ends.clone(),
+        )
+        .now_or_never()
+        .expect("the flush waited for the fence of its own lost write")
+        .unwrap_err();
+        assert!(is_target_lost(&e), "handed to the target's retry: {e:#}");
+        assert!(is_overload(&e), "the cause stays underneath: {e:#}");
+        assert_eq!(parked(&ep), vec![41], "it may still be applied: listed");
+        assert_eq!(Metrics::get(&m.supervisor_zombie_kills), 1);
+        assert_eq!(
+            *metrics::lock(&ends.0),
+            vec![false],
+            "a write the flush parked is not fit to hand out: its backend was closed, not pooled (#786)"
+        );
+
+        let e = ep
+            .admit_write(&AlwaysLeader, false, &m)
+            .now_or_never()
+            .expect("the next view's write waited for the fence of the lost one")
+            .unwrap_err();
+        assert!(is_target_lost(&e), "refused without a round trip: {e:#}");
+        // Lost before its first statement: there is nothing to fence, and the target is as dead.
+        let ep = write_endpoint();
+        let ends = Ends::default();
+        let _ = fenced(
+            &ep,
+            flush,
+            &m,
+            42,
+            &AtomicBool::new(false),
+            cut(),
+            ends.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            *metrics::lock(&ends.0),
+            vec![false],
+            "lost before its first statement, and still no backend goes back"
+        );
+        assert!(parked(&ep).is_empty(), "nothing went out: nothing to fence");
+        assert!(ep.admit_write(&AlwaysLeader, false, &m).await.is_err());
+        // The target's first answer opens it to the flush again.
+        ep.answered();
+        ep.admit_write(&AlwaysLeader, false, &m)
+            .await
+            .expect("the target answered");
+    }
+
+    /// The write handed over is repeated once by its owner, not by the flush: the statement retry
+    /// counts the failed try and ends.
+    #[tokio::test]
+    async fn a_write_handed_over_is_counted_and_not_repeated_here() {
+        let (ep, m, tries) = (write_endpoint(), Metrics::default(), AtomicUsize::new(0));
+        let flush = (false, Duration::from_secs(60));
+        let r = retrying(
+            &m,
+            "writing to target items",
+            Policy::STATEMENTS,
+            || async {
+                tries.fetch_add(1, Ordering::SeqCst);
+                fenced(
+                    &ep,
+                    flush,
+                    &m,
+                    43,
+                    &AtomicBool::new(true),
+                    cut(),
+                    Ends::default(),
+                )
+                .await
+            },
+        )
+        .await;
+        assert!(is_target_lost(&r.unwrap_err()));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert_eq!(Metrics::get(&m.supervisor_overload_errors), 1);
+        assert_eq!(Metrics::get(&m.supervisor_retries), 1);
+    }
+
+    /// No write starts on a target before the lost one is fenced, whoever asks: the target's own
+    /// retry runs the fence first and is refused when it cannot confirm (here no server answers).
+    /// And an error the server answered is no lost target: it is fenced and repeated where it
+    /// happened, as it always was.
+    #[tokio::test]
+    async fn the_targets_own_retry_fences_before_it_writes() {
+        let (ep, m) = (write_endpoint(), Metrics::default());
+        ep.park(44, &m);
+        let e = ep.admit_write(&AlwaysLeader, true, &m).await.unwrap_err();
+        assert!(is_unfenced(&e), "the fence decides, not the write: {e:#}");
+        assert_eq!(parked(&ep), vec![44], "unconfirmed: still listed");
+        assert!(
+            ep.lost.load(Ordering::SeqCst),
+            "and the flush stays away from it"
+        );
+        // The first fence is on the record; a repeat of it neither counts nor beats, or the retries
+        // of a target that stays dead would keep the heartbeat of a stalled engine fresh.
+        let counted = Metrics::get(&m.supervisor_overload_errors);
+        assert!(counted > 0);
+        Metrics::set(&m.gauges.heartbeat_unix, 1);
+        assert!(ep.admit_write(&AlwaysLeader, true, &m).await.is_err());
+        assert_eq!(Metrics::get(&m.supervisor_overload_errors), counted);
+        assert_eq!(Metrics::get(&m.gauges.heartbeat_unix), 1);
+
+        let ep = write_endpoint();
+        let deadlock = anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
+            code: 1213,
+            message: "Deadlock found".into(),
+            state: "40001".into(),
+        }));
+        let flush = (false, Duration::from_secs(60));
+        let ends = Ends::default();
+        let e = fenced(
+            &ep,
+            flush,
+            &m,
+            45,
+            &AtomicBool::new(false),
+            Ok(Err(deadlock)),
+            ends.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!is_target_lost(&e) && is_overload(&e), "{e:#}");
+        assert!(!ep.lost.load(Ordering::SeqCst), "the target answered");
+        assert_eq!(
+            *metrics::lock(&ends.0),
+            vec![false],
+            "an error the SERVER answered is no reason to reuse a backend either: only a write that \
+             finished (`Ok(Ok(_))`) earns a place in the pool (#786)"
+        );
+    }
+
+    /// The two callers that must leave no write of ours unfenced behind find the one the flush
+    /// parked: the lease that stops being provable (ruling 1), where the closed gate refuses the
+    /// retry that would have fenced it, and the process that is leaving. A write a fence already
+    /// tried is not tried again here, so a long-dead target does not hold a stop.
+    #[tokio::test]
+    async fn a_parked_write_is_fenced_when_the_lease_or_the_process_goes() {
+        for leaving in [false, true] {
+            let (ep, m) = (write_endpoint(), Metrics::default());
+            ep.park(46, &m);
+            assert!(!metrics::lock(&ep.zombies)[0].tried);
+            let gone = if leaving {
+                ep.fence_parked(&m).await
+            } else {
+                ep.fence_inflight(&m).await
+            };
+            assert_eq!(gone, 0, "no server to confirm it gone");
+            assert!(
+                metrics::lock(&ep.zombies)[0].tried,
+                "leaving={leaving}: nobody tried to fence the parked write"
+            );
+            assert_eq!(
+                ep.fence_parked(&m).now_or_never(),
+                Some(0),
+                "tried once: the second ask waits for nothing"
+            );
+            assert_eq!(Metrics::get(&m.supervisor_zombie_kills), 1, "one write");
+        }
     }
 
     /// The dispatch gate of §2: once the lock task says this instance cannot prove the lock, a
@@ -2367,7 +2871,8 @@ mod tests {
     async fn a_write_op_is_refused_while_the_lock_is_not_proven() {
         let ep = write_endpoint();
         let gate = Gate::closed();
-        let e = ep.admit_write(&gate).await.unwrap_err();
+        let m = Metrics::default();
+        let e = ep.admit_write(&gate, true, &m).await.unwrap_err();
         let msg = format!("{e:#}");
         assert!(msg.contains("items"), "names the target it refused: {msg}");
         assert!(
@@ -2380,7 +2885,7 @@ mod tests {
         );
         assert_eq!(gate.asks.load(Ordering::Relaxed), 1);
         assert!(
-            ep.zombies.lock().await.is_empty(),
+            metrics::lock(&ep.zombies).is_empty(),
             "the gate was asked before the zombie settle, so no fence was attempted"
         );
     }
@@ -2391,12 +2896,15 @@ mod tests {
     async fn a_write_op_passes_an_open_gate_and_the_zombie_check() {
         let ep = write_endpoint();
         let gate = Gate::open();
-        ep.admit_write(&gate)
+        let m = Metrics::default();
+        ep.admit_write(&gate, false, &m)
             .await
             .expect("nothing is fenced and the lock is proven: the op may issue its statements");
         assert_eq!(gate.asks.load(Ordering::Relaxed), 1);
         // The gate of a process with no leadership lock at all asks nothing and refuses nothing.
-        ep.admit_write(&AlwaysLeader).await.expect("always allowed");
+        ep.admit_write(&AlwaysLeader, false, &m)
+            .await
+            .expect("always allowed");
     }
 
     /// Issue #439: a write op refused because an earlier write's zombie could not be fenced is
@@ -2410,8 +2918,8 @@ mod tests {
     #[tokio::test]
     async fn an_unfenced_zombie_refuses_the_write_once_not_per_statement_retry() {
         let ep = write_endpoint();
-        ep.zombies.lock().await.push(77);
         let metrics = Metrics::default();
+        ep.park(77, &metrics);
         let tries = AtomicUsize::new(0);
         let e = retrying(
             &metrics,
@@ -2419,7 +2927,7 @@ mod tests {
             Policy::STATEMENTS,
             || async {
                 tries.fetch_add(1, Ordering::SeqCst);
-                ep.admit_write(&AlwaysLeader).await
+                ep.admit_write(&AlwaysLeader, true, &metrics).await
             },
         )
         .await
@@ -2438,7 +2946,7 @@ mod tests {
             "still a connection-class failure underneath: {e:#}"
         );
         assert_eq!(
-            *ep.zombies.lock().await,
+            parked(&ep),
             vec![77],
             "the zombie stays parked: no write to this target until it is fenced"
         );
@@ -2449,14 +2957,15 @@ mod tests {
     #[tokio::test]
     async fn the_gate_stands_before_the_zombie_settle() {
         let ep = write_endpoint();
-        ep.zombies.lock().await.push(77);
-        let e = ep.admit_write(&Gate::closed()).await.unwrap_err();
+        let m = Metrics::default();
+        ep.park(77, &m);
+        let e = ep.admit_write(&Gate::closed(), true, &m).await.unwrap_err();
         assert!(
             format!("{e:#}").contains("leadership lock"),
             "the leadership answer, not the zombie's: {e:#}"
         );
         assert_eq!(
-            *ep.zombies.lock().await,
+            parked(&ep),
             vec![77],
             "a gated instance leaves the zombie list as it found it"
         );
@@ -2488,7 +2997,7 @@ mod tests {
             "one kill per op that was running"
         );
         assert_eq!(
-            *ep.zombies.lock().await,
+            parked(&ep),
             vec![11, 12],
             "unconfirmed: parked, so the next write op of this target waits"
         );
@@ -2497,6 +3006,48 @@ mod tests {
         assert!(
             metrics::lock(&ep.writing).is_empty(),
             "a finished op is removed from the record, guard or no guard"
+        );
+    }
+
+    /// The same record, seen from the side reuse made possible (#786): a healthy backend goes back to
+    /// [`crate::target::postgres::PgPool`] inside [`fenced`], *before* the op's [`Inflight`] guard
+    /// dies, so the next write op can check that very backend out and note the **same id** while the
+    /// first op's guard is still alive. A set made the second note a no-op and the first guard's drop
+    /// then unlisted an id that was still writing — and `fence_inflight`, the leadership gate of
+    /// ruling 1, would have run no fence for a write in flight. So an id is listed while at least one
+    /// op notes it: the count is the record, and this is the leg that is red with a set.
+    #[tokio::test]
+    async fn an_id_two_ops_share_stays_listed_until_the_last_of_them_ends() {
+        let m = Metrics::default();
+        let ep = write_endpoint();
+        let first = Inflight::new(&ep, 42);
+        let second = Inflight::new(&ep, 42);
+        drop(first);
+        assert_eq!(
+            metrics::lock(&ep.writing).keys().copied().collect::<Vec<_>>(),
+            vec![42],
+            "the op that ended was the first of the two, so the id is still writing and stays listed"
+        );
+        assert_eq!(
+            metrics::lock(&ep.writing).get(&42).copied(),
+            Some(1),
+            "one op still notes it: the record is a count, and a set would have lost the second \
+             note as a no-op and this id with the first guard's drop"
+        );
+        let settled = tokio::time::timeout(Duration::from_secs(30), ep.fence_inflight(&m))
+            .await
+            .expect("the fence is bounded per id");
+        assert_eq!(settled, 0, "no server to confirm it gone");
+        assert_eq!(
+            Metrics::get(&m.supervisor_zombie_kills),
+            1,
+            "and the gate fenced it: with a set the first guard's drop would have unlisted this id \
+             while the second op was mid-write, and no fence would have run at all"
+        );
+        drop(second);
+        assert!(
+            metrics::lock(&ep.writing).is_empty(),
+            "the last op on that id ended: the record is clean again"
         );
     }
 

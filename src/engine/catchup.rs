@@ -61,7 +61,7 @@ use crate::engine::read::{
 };
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::MAX_FILTER_PARAMS;
-use crate::engine::{Buffered, BuildDone, Built, Engine, PendingRefresh, Refreshed};
+use crate::engine::{Buffered, BuildDone, BuildReport, Built, Engine, PendingRefresh, Refreshed};
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
@@ -325,7 +325,7 @@ impl Engine {
 /// reads and writes on the supervisor's pools, and report. Every failure shape returns the
 /// buffer it did not apply: `finish_next` merges it back and rebuilds the version, so a
 /// catch-up that fails drops nothing.
-async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone>) {
+async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildReport>) {
     let (def_id, generation, view) = (ctx.def_id, ctx.generation, ctx.view.clone());
     let built_layout = ctx.layout.clone();
     // The injected report of a version that is left waiting for two reports at once: a
@@ -351,7 +351,7 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
         };
         warn!(view = %view, def_id, generation,
             "test hook: sending a build-shaped report for a version whose catch-up is in flight");
-        if tx.send(done).is_err() {
+        if tx.send(BuildReport::Done(Box::new(done))).is_err() {
             return;
         }
         std::future::pending::<()>().await;
@@ -386,7 +386,7 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
         }),
     };
     debug!(view = %view, def_id, generation, "catch-up report: sending");
-    if tx.send(done).is_err() {
+    if tx.send(BuildReport::Done(Box::new(done))).is_err() {
         warn!(view = %view, def_id, generation,
             "the catch-up report found no engine to read it: the version is left to the \
              round that finds its task finished without a report");
@@ -561,6 +561,8 @@ impl BufferedCtx {
                     .max(1),
                 timeout: self.target_timeout,
                 fresh: self.caps.fresh_snapshot,
+                // The catch-up of a build runs on a task of its own, beside the flush.
+                detached: true,
             });
         }
         Ok(p)

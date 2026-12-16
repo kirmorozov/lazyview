@@ -40,7 +40,6 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
-mod liveness;
 mod plan;
 mod read;
 mod reconcile;
@@ -95,6 +94,8 @@ struct Target {
     /// period without touching the write connection's fail-fast state.
     ddl_retry_at: Option<Instant>,
     ddl_failures: u32,
+    /// What the log says about this target not answering (#785).
+    outage: lag::Outage,
 }
 
 struct Version {
@@ -421,6 +422,11 @@ struct Slot {
     retry_at: Option<Instant>,
     /// Targets the view could not be built on.
     down: BTreeMap<String, Down>,
+    /// The targets asked to answer a connect before their catch-up build may take [`Self::next`]
+    /// ([`Engine::ask_target`], #789): `None` while the connect is out, then its result until
+    /// [`Engine::take_answers`] acts on it. An asked target is not asked again and schedules
+    /// nothing: the answer itself wakes the loop.
+    asked: BTreeMap<String, Option<Result<()>>>,
     /// Latest plan of the current definition (its mode stays visible in state `error`).
     last_plan: Option<Arc<ViewPlan>>,
     /// As [`Version::catalog_head`], for `last_plan`.
@@ -1093,6 +1099,19 @@ enum BuildKind {
     LagCatchUp,
 }
 
+/// What the tasks of the slots' builds send back to the loop.
+enum BuildReport {
+    /// The build, the swap or the catch-up of a version in flight is over.
+    Done(Box<BuildDone>),
+    /// What became of a connect to `target`, asked before its catch-up build
+    /// ([`Engine::ask_target`], #789).
+    Answer {
+        def_id: u64,
+        target: String,
+        answer: Result<()>,
+    },
+}
+
 struct BuildDone {
     def_id: u64,
     generation: u64,
@@ -1489,8 +1508,8 @@ struct Engine {
     /// The commit fence's WARN (order not enforced, or the write failed) was logged.
     fence_warned: bool,
     generation: u64,
-    build_tx: mpsc::UnboundedSender<BuildDone>,
-    build_rx: Option<mpsc::UnboundedReceiver<BuildDone>>,
+    build_tx: mpsc::UnboundedSender<BuildReport>,
+    build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
     build_slots: Arc<tokio::sync::Semaphore>,
     leader: coord::Leadership,
     /// What the leadership lock's own task publishes (review A-06): `Fenced` means another

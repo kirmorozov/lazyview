@@ -148,12 +148,21 @@ Overload errors retry the op ≤ 3 times with backoff `50 ms·2^n` ± 50 % jitte
 time, so retries queue behind the reduced limit; a final failure becomes carry-over. Overload failures **do
 not count** toward the 3-failure re-plan escalation: a rebuild is the worst response to an overloaded server.
 
-**4.3 Zombie fence.** A write op that times out or loses its connection after its transaction began may
-still commit on the server, after a newer write of the same unit (an I1 violation; today's code has the same
-hazard, more ops in flight make it likelier). Before reporting the op failed, the supervisor sends
-`KILL <thread id>` on the target's control connection (killing your own threads needs no privilege) and
-waits until the id leaves `PROCESSLIST` (≤ 5 s). If the target is unreachable it is **quarantined**: no write
-ops for it until the fence completes, and its chunks become carry-over.
+**4.3 Zombie fence.** A write that times out or loses its connection after its first statement went
+out may still be applied by the server, after a newer write of the same unit. (Writes are autocommit
+statements since #331, so this is an open statement, not an open transaction.) The connection is
+therefore killed (`KILL CONNECTION`, or `pg_terminate_backend`) and the target takes no write of ours
+until the server no longer lists it (≤ 5 s once connected).
+
+Who runs the fence depends on who waits for the write. A run on its own task (a lagging target's
+retry, the catch-up of a build) fences before it reports the failure. The flush does not: it lists
+the write as pending, gives the target an entry in the lag map and returns, so the other targets'
+next writes do not wait. The target's own retry starts right after the flush and fences before it
+writes anything. Until the target answers again, the flush does not try it at all. An error the
+server itself answered (a deadlock, a lock wait) is fenced and repeated in place, as before.
+
+A write that is listed and not fenced yet is also fenced when the leadership lease stops being
+provable, and at shutdown before the lock is released.
 
 **4.4 Permits.** A tokio `Semaphore` created with `max` permits. Growing is `add_permits`; shrinking adds a
 debt counter, and permits released while debt > 0 are forgotten. In-flight ops are never cancelled.
@@ -205,8 +214,8 @@ once per 10 s; other changes at `debug`.
   different tables, and `finish_next(i)` runs before slot `i`'s live refresh.
 * (c) Every source read of run *k* follows the fence on `G_cut`, so all changes that dirtied its units
   (≤ `P_cut`) are visible.
-* (d) Run *k+1* starts only after every op of run *k* has finished, zombie fence included (§4.3), so no older
-  write lands later. Retries happen inside the op that owns the chunk.
+* (d) No write starts on a target while an older write of ours may still be applied there: a lost
+  write is listed until a fence confirmed it gone, and every write checks that list first (§4.3).
 * (e) A chained view that reads another MV mid-update converges, because every MV write re-dirties it
   through the binlog (unchanged rule).
 
