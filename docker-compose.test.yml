@@ -359,16 +359,16 @@ services:
 
   # ---- PostgreSQL as a SOURCE across a REAL promotion: pg17-ha / pg18-ha / pg19-ha ---------------
   # One primary + one streaming physical standby per major, behind the `pg-ha` profile so NO default
-  # `docker compose up` and NO other job starts them (only `up pg<major>-ha-primary pg<major>-ha-standby`
-  # by name, or `--profile pg-ha`, or scripts/test-servers.sh / tmp/lvs-suite.sh's `pg<major>-ha` flavor).
-  # They exist for exactly one thing the single servers above cannot prove: a PostgreSQL failover-slot
-  # resume across a PROMOTION (H3/H5 of tmp/out/lvs-pgsrc/ha-plan/breakdown.md — the honest proof that
-  # the WAL of the gap is readable on the new primary, ruling 3). `pg_ctl promote`/`pg_promote` on a
-  # hand-made standby is the promote mechanism (ha-ruling 1: no Patroni locally; Patroni is the cloud/
-  # operator layer, not a test dependency).
+  # `docker compose up` and NO other job starts them. scripts/pg-ha-pair.sh is the only starter and the
+  # only thing that prints the pair's two DSNs — bring a pair up with `scripts/pg-ha-pair.sh up <major>`,
+  # not a bare `--profile pg-ha up`, which would skip the staged bring-up the standby's basebackup needs.
+  # They exist for exactly one thing the single servers above cannot prove: a PostgreSQL failover slot
+  # resuming across a PROMOTION — the honest proof that the WAL of the un-decoded gap is still readable on
+  # the new primary after it is promoted. `pg_ctl promote`/`pg_promote` on a hand-made standby is the
+  # promote mechanism (no Patroni locally: Patroni is the cloud/operator layer, not a test dependency).
   #
-  # THE RECIPE (docs 17 §52.19 / §19.6.2; the §2 table of the breakdown): the pair is what makes a
-  # PG17+ failover logical slot survive a promote with a provable position. Every piece is load-bearing:
+  # THE RECIPE: the pair is what makes a PG17+ failover logical slot survive a promote with a provable
+  # position. Every piece is load-bearing:
   #   * PRIMARY  — wal_level=logical (the failover slot decodes), the physical slot the standby streams
   #                through (so its WAL is retained), and the headroom for it (max_wal_senders /
   #                max_replication_slots / max_worker_processes — the standby's slot-sync worker is a
@@ -379,7 +379,7 @@ services:
   #                physical slot. primary_conninfo carries `dbname` — the slot-sync worker ignores a
   #                conninfo WITHOUT one, so the failover slot would never copy and the resume could not
   #                be proven. Without any one of these the standby's copy of the failover slot is absent
-  #                or stale, which is the silent-gap class finding A-01 exists to catch.
+  #                or stale — the silent-gap class the promotion test exists to catch.
   #   * INIT     — a one-shot that runs `pg_basebackup` into the standby's (empty) data volume and
   #                creates the primary's physical slot BEFORE the standby starts, then exits. Compose has
   #                no init containers, so this is the pair's; it shares the standby's volume and never
@@ -391,8 +391,8 @@ services:
   # wait (the slot is created by the test, after startup), not the healthcheck.
   #
   # Ports: 35450/35451 (pg17 pair), 35452/35453 (pg18), 35454/35455 (pg19) — none in the single-server
-  # or MySQL/mariadb ranges above and none in tmp/lvs-suite.sh's map, so a `pg<major>-ha` run cannot
-  # collide with a pg17/pg18/pg19 run. Every volume is named (no host bind mount: the pair leaves
+  # or MySQL/mariadb ranges above and none the test harness's own port map assigns, so a `pg<major>-ha`
+  # run cannot collide with a pg17/pg18/pg19 run. Every volume is named (no host bind mount: the pair leaves
   # nothing on the host but the named volumes `down -v` drops). Image = the SAME digest the single
   # server of that major pins, so the promotion is proven on the exact build CI runs (matrix rule).
   # Each major mounts its data volume where that major's OWN single-server service mounts it, because
@@ -402,10 +402,6 @@ services:
   # parent /var/lib/postgresql (PG18+ moved the cluster to $PGDATA/<major>/docker and refuses a volume at
   # .../data — see the pg18 note above). So each init container names the one path its major has
   # (`D=` the cluster dir, `HBA=` the same under the primary's second mount) rather than deriving one.
-  # The init container also chowns the volume's MOUNT TARGET (`W=`), not just the cluster dir: the PG18+
-  # image runs its entrypoint as the postgres user, and `pg_basebackup -D <mount>/18/docker` creates that
-  # parent as root — chowning only the cluster left the standby's postmaster unable to start, with
-  # `mkdir: cannot create directory '/var/lib/postgresql/18': Permission denied`.
   # Memory is small on purpose (the host is shared): each container is capped well under the single
   # server's 1 GiB. See the PR body for the measured idle footprint of one pair.
 
@@ -433,46 +429,24 @@ services:
     volumes:
       - pg17-ha-primary:/var/lib/postgresql/data
 
-  # One-shot bootstrap for the pair. It runs BEFORE the standby and then exits 0:
-  #   1. waits for the primary to accept connections;
-  #   2. opens replication to the whole pod: the image's own pg_hba.conf has NO `host replication` line,
-  #      so a REMOTE pg_basebackup / walreceiver is refused (FATAL: no pg_hba.conf entry for replication
-  #      connection). The primary container is left a verbatim image server (nothing baked into it), so
-  #      the rule is appended from here through a SECOND mount of the primary's own data volume
-  #      (/mnt/lv-primary) and picked up with pg_reload_conf(). pg_basebackup is then RETRIED until
-  #      it CONNECTS: the connect itself is the proof that the ACTIVE ruleset allows replication
-  #      (gating on pg_hba_file_rules would falsely go green -- that view reads the FILE, already
-  #      appended to).
-  #   3. creates the primary's physical slot (idempotent) the standby streams through, and writes the
-  #      PRIMARY half of the slot-sync pair (`sync_replication_slots` + `synchronized_standby_slots`
-  #      naming that slot) with ALTER SYSTEM, BEFORE the basebackup;
-  #   4. pg_basebackup -R into the standby's empty data volume (single -d conninfo — `pg_basebackup -d
-  #      <dbname>` together with -h/-p/-U mis-parses; a single full conninfo is the documented form),
-  #      then appends the STANDBY half of the slot-sync pair to the copy's postgresql.auto.conf (see
-  #      below: -R wrote that file itself, so this is the only place it can still be added), and chowns
-  #      the whole copy to uid 999 so the standby's own entrypoint can start on it.
-  # WHY A FILE AND NOT THE COMMAND LINE (measured, and the reason this is easy to get wrong): a
-  # promotion does not rewrite the standby's config, so the promoted node still names the physical
-  # slot of a standby that no longer exists, and PG17 then makes logical decoding of the failover slot
-  # WAIT FOR THAT STANDBY'S CONFIRMATION — `pg_logical_slot_peek_binary_changes` hangs in wait event
-  # `Client/WaitForStandbyConfirmation` and the log repeats "Logical replication is waiting on the
-  # standby associated with replication slot ...". The operator's fix is to clear the entry, and that
-  # fix only works if the value came from a FILE: a command-line `-c` beats postgresql.auto.conf
-  # (pg_settings.source stays `command line` after ALTER SYSTEM + pg_reload_conf, measured on the
-  # promoted node), so a `-c` value needs a RESTART and a promoted node would be unreadable until then.
-  # So the standby's half is written INTO its postgresql.auto.conf, after the basebackup — and it has
-  # to be after, because `pg_basebackup -R` opens the target's postgresql.auto.conf with O_TRUNC and
-  # writes only primary_conninfo/primary_slot_name, which is what discarded the first attempt at this.
-  # The GUC is context sighup, so the promoted node clears it with ALTER SYSTEM + pg_reload_conf, no
-  # restart. The primary keeps its own half (`ALTER SYSTEM ... synchronized_standby_slots`, before the
-  # basebackup — the docs' primary half): that is what makes the primary retain the WAL the standby's
-  # synchronized copy still needs, which is the gap the promotion leg reads after the promote. The
-  # standby's command line keeps only what is inert once out of recovery (primary_conninfo,
-  # primary_slot_name, hot_standby_feedback, the headroom).
-  # ${PGHA_PRIMARY_HOST}/${PGHA_PRIMARY_PORT} default to the compose service name + 5432 (CI, compose
-  # network); a bridge-network run overrides them with the primary's bridge IP, because Docker's default
-  # bridge has no service-name DNS. NOTE: every shell `$` in this command is written `$$` so compose's
-  # own `$VAR` interpolation leaves it for bash; the ONLY single-`$` substitutions are the ${PGHA_*} pair.
+  # One-shot bootstrap: runs BEFORE the standby, then exits 0 — waits for the primary, appends the missing
+  # `host replication` pg_hba rule through a second mount of the primary's data volume (reload + RETRY
+  # pg_basebackup until it CONNECTS: the connect, not pg_hba_file_rules, proves the ACTIVE ruleset allows
+  # replication), makes the primary's physical slot + the PRIMARY half of the slot-sync GUCs (ALTER SYSTEM),
+  # then `pg_basebackup -R` into the standby's empty volume (one full -d conninfo). Three things matter:
+  #   * A FILE, NOT THE COMMAND LINE. A promote leaves the new primary still naming the vanished standby in
+  #     `synchronized_standby_slots`, and PG17 then makes the failover slot's decoding WAIT for a
+  #     confirmation that never arrives; the operator clears it with ALTER SYSTEM + pg_reload_conf (sighup
+  #     GUC, no restart), which works only from a FILE — a `-c` value beats postgresql.auto.conf and would
+  #     pin the node until a restart.
+  #   * AFTER `pg_basebackup -R`: -R opens the copy's postgresql.auto.conf with O_TRUNC, writing only
+  #     primary_conninfo/primary_slot_name, so the STANDBY half of those GUCs goes in only after, by append.
+  #   * CHOWN THE MOUNT TARGET (`W=`) and the copy to uid 999: the PG18+ entrypoint runs as postgres but
+  #     pg_basebackup makes <mount>/<major>/docker as root, so chowning only the cluster left the standby's
+  #     postmaster unable to start (Permission denied).
+  # ${PGHA_PRIMARY_HOST}/${PGHA_PRIMARY_PORT} default to the service name + 5432 (a bridge run passes the
+  # primary's bridge IP: no service DNS there). Every shell `$` below is `$$` so compose leaves it for
+  # bash; the only single-`$` uses are the ${PGHA_*} pair.
   pg17-ha-init:
     <<: *pg-common
     profiles: [pg-ha]
@@ -513,7 +487,7 @@ services:
     ports: ["127.0.0.1:35451:5432"]
     # The -R the init container left already wrote a standby.signal; these -c flags are the recipe and
     # win over anything -R wrote into postgresql.auto.conf. dbname in primary_conninfo is NOT optional:
-    # slot sync ignores a conninfo without it (breakdown §2), so without it the failover slot never
+    # slot sync ignores a conninfo without it, so without it the failover slot never
     # reaches the standby and a promotion cannot be proven to resume.
     command:
       - postgres
