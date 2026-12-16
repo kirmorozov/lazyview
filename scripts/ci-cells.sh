@@ -859,6 +859,7 @@ indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 indexes             idx_pg_open_snapshot_doubles_the_pause          pg pgall
+indexes             idx_pg_index_ddl_lock_wait_does_not_stall_writes  pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
