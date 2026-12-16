@@ -19,7 +19,8 @@
 #   1. resolves every service's image with `docker compose config --images` (offline: compose is the
 #      one source of the pins, this script holds no image name), so a failure can name the IMAGE and
 #      not only the service;
-#      then reserves the test servers' host ports (scripts/ci-reserve-ports.sh), before the first pull;
+#      then reserves the test servers' host ports (scripts/ci-reserve-ports.sh) and drops a Docker Hub
+#      login that is refused (scripts/ci-docker-login.sh), before the first pull;
 #   2. ONE `docker compose pull <services>`, bounded by LV_COMPOSE_PULL_TIMEOUT (default 600 s);
 #   3. if that failed, ONE bounded wait for the registry to answer again: each image's registry host
 #      is probed at https://<host>/v2/ every LV_COMPOSE_PROBE_POLL seconds (default 2) until every
@@ -62,12 +63,13 @@ usage() {
 }
 
 # The registry host of an image reference: the first path component when it carries a dot or a port
-# (ghcr.io/shopify/toxiproxy, localhost:5000/x), docker.io otherwise (mysql:8.4).
+# (ghcr.io/shopify/toxiproxy, localhost:5000/x), docker.io otherwise (percona/percona-server:8.4.11).
+# A name without a slash has no such component: the dots and the colon of mysql:8.4.13 are its tag's.
 registry_of() {
   local first=${1%%/*}
+  [ "$first" != "$1" ] || first=
   case "$first" in
-    *.*) printf '%s\n' "$first" ;;
-    *:*) printf '%s\n' "$first" ;;
+    *.* | *:*) printf '%s\n' "$first" ;;
     *) printf 'docker.io\n' ;;
   esac
 }
@@ -82,6 +84,7 @@ registry_answers() {
     "$LV_COMPOSE_REGISTRY_PROBE" "$host"
     return $?
   fi
+  [ "$host" != docker.io ] || host=registry-1.docker.io   # docker.io redirects to the web site
   code=$(curl -sS -o /dev/null -m 5 -w '%{http_code}' "https://$host/v2/" 2>/dev/null) || code=000
   [ -n "$code" ] && [ "$code" != 000 ]
 }
@@ -195,6 +198,12 @@ PROBE
   esac
   run_case "both pulls failed, image local"   0 s_cached
 
+  local pair got
+  for pair in mysql:8.4.13=docker.io percona/percona-server:8.4.11=docker.io "$img=ghcr.io" localhost:5000/x=localhost:5000; do
+    got=$(registry_of "${pair%=*}")
+    [ "$got" = "${pair##*=}" ] || { echo "FAIL the registry of ${pair%=*}: $got, want ${pair##*=}"; n_fail=$((n_fail + 1)); }
+  done
+
   # A service compose knows no image for is a workflow bug: exit 2, before any pull.
   reset; mv "$dir/image.toxiproxy" "$dir/image.saved"
   out=$(LV_STUB_DIR="$dir" LV_DOCKER="$dir/docker" bash "$self" toxiproxy 2>&1); rc=$?
@@ -259,6 +268,7 @@ for s in "${services[@]}"; do echo "  ${s}: ${image_of[$s]}"; done
 
 # Before the job's first pull and first server: the servers' fixed host ports are theirs alone.
 "$(dirname "${BASH_SOURCE[0]}")/ci-reserve-ports.sh" "${services[@]}" || exit 1
+"$(dirname "${BASH_SOURCE[0]}")/ci-docker-login.sh"
 
 if ! pull_attempt "${services[@]}"; then
   echo "compose pull: the first attempt failed; waiting at most ${REGISTRY_WAIT}s for the registry to answer again"
