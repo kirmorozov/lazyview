@@ -716,6 +716,24 @@ async fn pgsrc_meta_twin_cursor_identity_survives_save_and_load() {
             );
         }
 
+        // Text the grammar refuses, written straight into the column (past the save's guard), is an
+        // error on the read — never a fresh start; and the empty text is no position at all. This is
+        // the read's half of the guard: the save refuses on the way in, the load refuses on the way
+        // out, so a row another build left broken cannot hand the next start a fake resume point.
+        set_cursor(client, schema, "nonsense").await.unwrap();
+        assert!(
+            postgres::load_position(client, schema, INSTANCE).await.is_err(),
+            "text that is no LSN was read as a position"
+        );
+        set_cursor(client, schema, "").await.unwrap();
+        assert!(
+            postgres::load_position(client, schema, INSTANCE)
+                .await
+                .unwrap()
+                .is_none(),
+            "an empty cursor was read as a position"
+        );
+
         pg::drop_dbs(std::slice::from_ref(&db))
             .await
             .expect("the identity database goes away");
