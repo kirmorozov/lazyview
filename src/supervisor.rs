@@ -206,18 +206,43 @@ fn pg_backend_lost(e: &anyhow::Error) -> bool {
     })
 }
 
+/// The PostgreSQL family's retried write-conflict codes (#772, the parity of the MySQL
+/// family's 1213/1205 in [`crate::binlog::is_transient`] — added at the caller site, never
+/// in that list, which is MySQL-only and copyable): a deadlock (SQLSTATE 40P01) or a
+/// serialization failure (40001) the server answered on a target statement. The chunk's
+/// writes are autocommit upserts and delete-by-key (T4, [`crate::mv`]), so repeating the
+/// op is safe (owner rule 2026-12-08: the same hardening as MySQL; #331/#751 name the
+/// limit cases where two lazyview writers still cross on a target's collation). 55P03
+/// (`lock_not_available`) is deliberately absent: #763 classifies it as contention
+/// (`Lag::lock_waits`) and it must stay there. These are answers, not lost wires: the arm
+/// rides the statement retry of [`is_overload`] only, never the connection side
+/// ([`is_conn_lost`]), and it is scoped to chains that carry a `tokio_postgres::Error`, so
+/// it cannot widen the MySQL retry. The source side already classifies these two codes
+/// transient where a read transaction can lose them (`pgsrc::fence`'s classify, T3.4).
+fn pg_transient(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<tokio_postgres::Error>()
+            .and_then(|e| e.code())
+            .is_some_and(|code| {
+                code == &tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
+                    || code == &tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+            })
+    })
+}
+
 /// Errors that mean the server is overloaded or unreachable rather than that the statement is
 /// wrong (§4.2): retried with backoff, and never a reason to rebuild a view. The one list is
 /// [`crate::binlog::is_transient`] (the MySQL server codes and five `io::ErrorKind`s — an IO
 /// error of another kind is a local failure, not a busy server, so it is not retried); this
 /// module's own [`Timeout`] (an op that exceeded `LAZYVIEW_TARGET_TIMEOUT_MS`) is the
-/// caller-side arm. The PostgreSQL family adds no server-code list here (T5.3): tokio-postgres
+/// caller-side arm. The PostgreSQL family adds no overload-code list here (T5.3): tokio-postgres
 /// reports no overload codes and the write pool bounds its own backends (D10). Its connection-
-/// lost arms — [`pg_backend_lost`] — are added at this caller site, so one network-edge policy
-/// retries a lost write of either family the same way (owner: one retry policy); the same lost
+/// lost arms — [`pg_backend_lost`] — and its two retried write-conflict codes — [`pg_transient`],
+/// #772 — are added at this caller site, so one statement-edge policy retries a lost or
+/// deadlocked write of either family the same way (owner: one retry policy); the same lost
 /// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]).
 pub fn is_overload(e: &anyhow::Error) -> bool {
-    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e)
+    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e) || pg_transient(e)
 }
 
 /// A connection-class failure: the connection is unusable (and a transaction it began may or
@@ -2488,6 +2513,150 @@ mod tests {
             !lost_backend(&server_error(1045)),
             "access denied is not lost"
         );
+    }
+
+    /// A loopback fake that completes the startup handshake and then answers every `simple_query`
+    /// with `ErrorResponse` (its `C` field is `code`) followed by `ReadyForQuery`, and returns the
+    /// error the driver handed back for one statement — an anyhow chain shaped like a real write
+    /// failure, with the driver's own error inside it. A driver error for an *answered* statement
+    /// cannot be built in a test (its constructor is crate-private, the same fact that sends the
+    /// `is_closed()` arm above to an integration scenario), so the only way to hold a real 40P01 is
+    /// to be answered one over a real wire. The handshake bytes are the fence's
+    /// `handshake_then_park` fake.
+    async fn pg_answered(code: &str, message: &str) -> anyhow::Error {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port to fake a server on");
+        let addr = listener.local_addr().expect("the bound address");
+        let (code, message) = (code.to_string(), message.to_string());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("the test connection");
+            let mut buf = [0u8; 4096];
+            // The startup packet arrives at once and its bytes are not examined: the canned
+            // answer below says yes whatever it asks.
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(&[
+                b'R', 0, 0, 0, 8, 0, 0, 0, 0, // AuthenticationOk
+                b'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, // BackendKeyData
+                b'Z', 0, 0, 0, 5, b'I', // ReadyForQuery, idle
+            ])
+            .await
+            .expect("the canned handshake reaches the client");
+            loop {
+                let mut hdr = [0u8; 5];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    break; // the client went away
+                }
+                let len = u32::from_be_bytes(hdr[1..5].try_into().expect("a 4-byte length"));
+                let mut body = vec![0u8; len.saturating_sub(1) as usize];
+                if !body.is_empty() && sock.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                if hdr[0] != b'Q' {
+                    continue; // a Terminate, or anything that is not a statement to answer
+                }
+                let mut fields = Vec::new();
+                for (k, v) in [
+                    ('S', "ERROR"),
+                    ('V', "ERROR"),
+                    ('C', code.as_str()),
+                    ('M', message.as_str()),
+                ] {
+                    fields.push(k as u8);
+                    fields.extend_from_slice(v.as_bytes());
+                    fields.push(0);
+                }
+                fields.push(0); // the field list's own terminator
+                let mut out = Vec::new();
+                out.push(b'E');
+                out.extend_from_slice(&((fields.len() + 4) as u32).to_be_bytes());
+                out.extend_from_slice(&fields);
+                out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                sock.write_all(&out)
+                    .await
+                    .expect("the answer reaches the client");
+            }
+        });
+        let (client, conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=nobody dbname=nobody",
+                addr.port()
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("the canned handshake completes a real session");
+        let served = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let e = client
+            .simple_query("DELETE FROM lvt_pgdeadlock.lvt_links WHERE _lv_row IN (1, 2)")
+            .await
+            .expect_err("the fake answers this statement with an ErrorResponse");
+        drop(client);
+        served.abort();
+        server.abort();
+        // The context a target write carries, so the chain under test is the one `write_op` sees.
+        anyhow::Error::from(e).context("write op")
+    }
+
+    /// #772: a target write the PostgreSQL server *answered* with a deadlock (40P01) or a
+    /// serialization failure (40001) is the same class of failure as the MySQL family's 1213/1205 —
+    /// the statement lost a lock race and repeating it is the answer — so [`is_overload`] says yes
+    /// and [`next_try`] spends one of `Policy::STATEMENTS`' retries on it, exactly as it does for
+    /// `server_error(1213)`. Codes that say the statement itself is wrong (23505, 42P01) or that
+    /// belong to another classifier (55P03, contention under #763; 57014, a canceled query) stay
+    /// terminal, and an answered statement is never the connection class: no fence, no reconnect
+    /// rides on it. Without the arm, every retried code below reads `false` — the bug.
+    #[tokio::test]
+    async fn a_pg_write_answered_40p01_or_40001_is_retried_like_mysql_1213() {
+        let metrics = Metrics::default();
+        for (code, retried) in [
+            ("40P01", true),
+            ("40001", true),
+            ("23505", false),
+            ("42P01", false),
+            ("55P03", false),
+            ("57014", false),
+        ] {
+            let e = pg_answered(code, "the fake server answered").await;
+            let db_code = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+                .and_then(|e| e.code())
+                .map(|c| c.code().to_string());
+            assert_eq!(db_code.as_deref(), Some(code), "the fake answered {code}");
+            assert_eq!(is_overload(&e), retried, "SQLSTATE {code}: {e:#}");
+            let mut attempt = 0;
+            assert_eq!(
+                next_try(&metrics, "write op", &Policy::STATEMENTS, &mut attempt, &e).is_some(),
+                retried,
+                "SQLSTATE {code}: the statement policy must repeat it iff it is a lock race"
+            );
+            assert_eq!(attempt, u32::from(retried), "SQLSTATE {code}: one try spent");
+            if !retried {
+                continue;
+            }
+            // The retry-class invariants: it is not a lost wire, so neither the fence nor the
+            // connect rule fires, and MySQL's own list still decides MySQL's codes beside it.
+            assert!(
+                !is_conn_lost(&e) && !is_write_connect(&e) && !is_unfenced(&e) && !timed_out(&e),
+                "an answered statement is not a connection event: {code}: {e:#}"
+            );
+        }
+        assert_eq!(
+            Metrics::get(&metrics.supervisor_overload_errors),
+            2,
+            "the two lock races counted, nothing else"
+        );
+        assert_eq!(
+            Metrics::get(&metrics.supervisor_retries),
+            2,
+            "the two lock races were handed a retry, nothing else"
+        );
+        // MySQL's parity partner, on the same call: the arm did not replace the old list.
+        assert!(is_overload(&server_error(1213)) && is_overload(&server_error(1205)));
     }
 
     // #599-red-proof-begin — the four helpers below are the ONLY difference, in this whole test
