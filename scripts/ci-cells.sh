@@ -163,14 +163,14 @@ tests/soak.rs                            base lts slow soak soak30
 tests/targets.rs                         base lts slow multi pgall
 tests/regressions.rs                     base lts slow multi
 tests/regressions/*                      base lts slow multi
-# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): two of its cases now run
+# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): four of its cases run
 # over BOTH target families -- sup_hot_units_converge_without_reordering (the hot-unit convergence
-# case the row names) and sup_timed_out_writes_are_fenced (the zombie fence, whose PostgreSQL form
-# is pg_terminate_backend) -- so the route is the one tests/indexes.rs, tests/xa.rs and
+# case the row names), sup_timed_out_writes_are_fenced (the zombie fence, whose PostgreSQL form
+# is pg_terminate_backend) and the two dead-target cases of #789 -- so the route is the one tests/indexes.rs, tests/xa.rs and
 # tests/bench_throughput.rs below use. The LEGS line further down keeps every sup_* name in the
 # cells (their MySQL-family legs, exactly as before row 9 -- the row names cells, so the cells never
 # --skip them) and hands the same filter to integration-pg, whose step supervisor (postgres target)
-# runs the two legs with the views materialized on a PostgreSQL server; where no such server exists
+# runs those legs with the views materialized on a PostgreSQL server; where no such server exists
 # the leg logs a note through tests/common/mod.rs Ctx::log instead of printing a SKIP, so the skip
 # guard of #285 has nothing to read in a cell. Rule 2 of the self-test fails a rule narrowed back to
 # base lts slow supoff: a change to this suite would then stop running the PostgreSQL legs while the
@@ -754,10 +754,11 @@ src/lib.rs                               base lts
 # PostgreSQL target, because nothing in tests/supervisor.rs named one. Two cases now run one shared
 # case body over BOTH families (the case_both / with_pg shape of tests/indexes.rs, its
 # pg_target_or_note included): the hot-unit convergence case the row names and the zombie-fence case.
+# The two dead-target cases of #789 joined them the same way.
 # The ci.yml step "supervisor (postgres target)" of integration-pg runs them -- mysql84 next to pg17
 # on the full tier and pg19 on the fast one, the pair the throughput leg above uses -- with
 # LAZYVIEW_TEST_STRICT=sup_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is a FAILED test, the
-# two libtest names required BY NAME, and the PG-LEG count pin of the indexes step above
+# libtest names required BY NAME, and the PG-LEG count pin of the indexes step above
 # (tests/common/pg.rs leg_ran) refusing a run where neither case ever reached a server: the
 # vacuous-green class row 1 found, which this suite is exactly the tool to catch, because
 # supervisor_zombie_kills is bumped from the same supervisor tail for both target families
@@ -1263,7 +1264,7 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the two both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the four both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, and the two dead-target cases of #789 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"

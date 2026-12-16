@@ -105,10 +105,10 @@ impl Engine {
             .await;
     }
 
-    /// Retries the targets a view could not be built on at all (their table is built there by a
-    /// partial build). A target that was maintained and went down keeps its keys in `Lag` and is
-    /// caught up by `retry_lag` instead.
-    pub(super) async fn retry_down(&mut self) {
+    /// Retries the targets a view could not be built on at all: each is asked first, and the one
+    /// that answers gets its table by a partial build ([`Self::ask_target`], #789). A target that was
+    /// maintained and went down keeps its keys in `Lag` and is caught up by `retry_lag` instead.
+    pub(super) fn retry_down(&mut self) {
         let now = Instant::now();
         for i in 0..self.slots.len() {
             let s = &self.slots[i];
@@ -122,15 +122,16 @@ impl Engine {
                 .down
                 .iter()
                 .filter(|(t, d)| {
-                    d.retry_at <= now && s.targets.contains(t) && !l.lag.contains_key(t.as_str())
+                    d.retry_at <= now
+                        && s.targets.contains(t)
+                        && !l.lag.contains_key(t.as_str())
+                        && !s.asked.contains_key(t.as_str())
                 })
                 .map(|(t, _)| t.clone())
                 .collect();
-            if due.is_empty() {
-                continue;
+            for t in due {
+                self.ask_target(i, &t);
             }
-            let (plan, name) = (l.plan.clone(), l.name.clone());
-            self.start_next(i, plan, name, due, BuildKind::Rejoin).await;
         }
     }
 
