@@ -1086,8 +1086,10 @@ impl<C: GenericClient> Slot<C> {
         // Both positions are `Option` because the VIEW's columns are nullable — not because a fresh
         // logical slot lacks them: measured on pg17.12, `pg_create_logical_replication_slot` answers
         // its consistent point (`0/30D1840`) and the row carries both numbers from that instant
-        // (pinned live by `pgsrc_slot_leg_saved_resume_stops_where_the_slot_was_recreated`, which
-        // reads the row of a slot it just created). `None` is a physical row of the name, or a server
+        // (pinned live by `tests/pgsrc_stream.rs`'s
+        // `pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions`, which reads the
+        // row of a slot it just created and asserts `confirmed_flush_lsn` is the position that create
+        // answered). `None` is a physical row of the name, or a server
         // that answers the column differently — which is why [`admission`] stops on it for a saved
         // cursor instead of resuming on an unseen position.
         let restart_lsn = read(
@@ -1914,8 +1916,11 @@ mod tests {
         // returns — so a logical slot of this floor always has one, and `None` is a row the gate
         // cannot read (a physical slot of the name, a server answering the column differently).
         // `Usable` there would be a resume on a position nobody compared, which is the silence the
-        // comparison above exists to refuse; the live twin of this line is
-        // `pgsrc_slot_leg_saved_resume_stops_where_the_slot_was_recreated`.
+        // comparison above exists to refuse. The live twin of this line is
+        // `tests/pgsrc_stream.rs`'s
+        // `pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions`: a slot created
+        // seconds ago answers its own consistent point, and a resume from a saved cursor behind it
+        // stops with BOTH positions in the line.
         assert_eq!(
             admission(Some(&row(None)), Some(9)),
             ResumeVerdict::NoFlushPosition { saved: 9 }

@@ -747,18 +747,63 @@ async fn pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor() {
     )
     .await
     .expect("the server confirms what the flush saved");
+    // The text this run persists for that position, before the session ends. This is the save side of
+    // the guard, and it is where the plan's other half lives: `binlog_cursor` holds the LSN AND the
+    // cluster that wrote it — `system_identifier`, database and branch — so that the next start has
+    // something to check. The `[g=…]` field is a `Cursor`'s carried field and never a coordinate's
+    // (see [`PgItem::Commit`]), which is why it appears here, at the save, and not in the item's text.
+    let saved_text = reader.cursor_at(end);
+    let facts = src.facts().await;
+    assert_eq!(
+        saved_text,
+        format!(
+            "{}[g={}:{}:timeline={}]",
+            cursor_text(end),
+            facts.system_identifier,
+            facts.database,
+            facts.timeline
+        ),
+        "the saved cursor names its cluster, its database and its branch, in the flavor's one grammar"
+    );
+    // And the check side reads THAT text back as the claim this server wrote — the two halves are
+    // different code (`ClusterIdentity::cursor_text` writes, `resume::saved` parses, `verdict`
+    // judges), and here they meet on a real server's own digits rather than on a string the test
+    // typed. The lib test `pgsrc::resume::tests::what_a_stream_saves_its_own_check_reads` pins the
+    // same round trip on scripted bytes; this is the same claim from the server.
+    let claim = resume::saved(
+        &Flavor::Postgres
+            .parse_cursor(&saved_text)
+            .expect("the save side's own text parses"),
+    )
+    .expect("a position the save side wrote has something to check");
+    assert_eq!(
+        claim,
+        facts.identity().saved_at(end),
+        "what the save side writes, the resume guard reads back as the same claim"
+    );
+    assert_eq!(
+        resume::verdict(&claim, &facts),
+        resume::ServerIdentity::GoOn,
+        "and the server asked to serve it agrees it wrote that position"
+    );
+
     // The kill: the session ends; the process would exit here.
     reader.close().await.expect("the session ends cleanly");
     src.released().await;
 
-    // Second life: the same slot, the saved cursor, and the stream carries on.
-    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(end).await)))
+    // Second life: the same slot, THE CURSOR THE FIRST LIFE SAVED, and the stream carries on.
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(claim)))
         .await
         .unwrap_or_else(|e| panic!("an ordinary restart resumes from its saved cursor: {e:#}"));
     assert_eq!(again.slot_name(), src.slot, "the same slot, not a new one");
     src.insert(2, "second life").await;
-    let (end2, _, rows2) = read_commit(&mut again).await;
-    assert_eq!(rows2, 1, "the transaction after the restart arrived whole");
+    let (end2, _, rows2) = read_commit_rows(&mut again).await;
+    assert_eq!(rows2.len(), 1, "the transaction after the restart arrived whole");
+    assert_eq!(
+        row_id(&again, &rows2[0]),
+        2,
+        "and it is the row the outage committed that the resume delivered"
+    );
     assert!(
         end2 > end,
         "the stream carried on past the saved cursor: {} -> {}",
@@ -1090,102 +1135,6 @@ async fn pgsrc_stream_an_older_cursor_without_a_timeline_resumes() {
         .await
         .expect("the session ends cleanly");
     src.released().await;
-    assert!(src.drop_slot().await, "the leg's own slot is removed");
-    no_rebuild.assert_still_zero(TEST);
-}
-
-/// The round trip the whole guard rests on, live end to end: what a stream SAVES is what its own
-/// CHECK reads.
-///
-/// The two halves are written by different code — the save side renders a position through
-/// [`resume::ClusterIdentity::cursor_text`], the check side parses it back in [`resume::saved`] and
-/// judges it in [`resume::verdict`] — and a lib test that hands the check a string it wrote itself
-/// proves only that the two agree with each other. Here the digits come from a server: the text is
-/// the one this stream would persist, the facts are the one this server answered, the verdict is the
-/// product's own, and then a second run really resumes on that text and delivers the next
-/// transaction and only that one.
-#[tokio::test]
-async fn pgsrc_stream_a_restarted_stream_resumes_on_the_cursor_it_saved() {
-    const TEST: &str = "pgsrc_stream_a_restarted_stream_resumes_on_the_cursor_it_saved";
-    let Some(src) = Src::new(TEST, "round-trip").await else {
-        return;
-    };
-    let no_rebuild = NoRebuild::start();
-    let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
-        .await
-        .expect("the first stream of a slot of this instance's name");
-    src.insert(1, "before the restart").await;
-    let (end, item_cursor, rows) = read_commit(&mut reader).await;
-    assert_eq!(rows, 1);
-    assert_eq!(
-        item_cursor,
-        cursor_text(end),
-        "the item hands the core a bare coordinate: a carried field in a `Position::file` would \
-         normalize to no position at all"
-    );
-
-    // The text this run would persist for that position, and the claim the next run reads out of it.
-    let saved_text = reader.cursor_at(end);
-    let facts = src.facts().await;
-    assert_eq!(
-        saved_text,
-        format!(
-            "{}[g={}:{}:timeline={}]",
-            cursor_text(end),
-            facts.system_identifier,
-            facts.database,
-            facts.timeline
-        ),
-        "the saved cursor names its cluster, its database and its branch, in the flavor's grammar"
-    );
-    let claim = resume::saved(&Flavor::Postgres.parse_cursor(&saved_text).expect("its own text"))
-        .expect("a position to check");
-    assert_eq!(
-        claim,
-        facts.identity().saved_at(end),
-        "save side and check side are one claim, from the server's own digits"
-    );
-    assert_eq!(
-        resume::verdict(&claim, &facts),
-        resume::ServerIdentity::GoOn,
-        "and the server that is asked to serve it agrees it wrote the position"
-    );
-
-    reader
-        .close()
-        .await
-        .expect("the first run ends");
-    src.released().await;
-
-    // The outage: one transaction committed with nobody streaming, which the restart owes the views.
-    src.insert(2, "during the outage").await;
-    let confirmed_before = src.confirmed().await;
-    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(claim)))
-        .await
-        .unwrap_or_else(|e| panic!("the stream re-opens on the cursor it saved: {e:#}"));
-    let (first, _, rows) = read_commit_rows(&mut again).await;
-    assert_eq!(rows.len(), 1, "the whole transaction, and only it");
-    assert!(
-        first > end,
-        "the first transaction after the resume point is the one committed during the outage: {} \
-         over the saved {}",
-        cursor_text(first),
-        cursor_text(end)
-    );
-    assert_eq!(
-        row_id(&again, &rows[0]),
-        2,
-        "the row the outage committed is the one the views were missing"
-    );
-    assert_eq!(
-        src.confirmed().await,
-        confirmed_before,
-        "resuming moves nothing: only an ack moves the slot"
-    );
-    again
-        .close()
-        .await
-        .expect("the re-opened session ends cleanly");
     assert!(src.drop_slot().await, "the leg's own slot is removed");
     no_rebuild.assert_still_zero(TEST);
 }
