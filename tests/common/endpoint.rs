@@ -12,6 +12,8 @@
 //! and nothing behind it ever answers one, so a client's connect stays pending until the client
 //! gives up. Each such connection has a number, and [`Endpoint::waits`] says whether its client
 //! still holds it: a test can prove that a connect was pending while something else happened.
+//! [`Endpoint::answer`] ends the silence without cutting it: the connects that wait go through
+//! (#811), so a test holds a client between what it did before its connect and what it does after.
 //!
 //! [`Endpoint::hold`] parks ONE kind of statement on its way to a server that answers
 //! everything else, so a test can hold an index build for as long as it likes with no lock on the
@@ -37,8 +39,8 @@ use tokio::task::JoinHandle;
 /// connection accepted while a switch runs is either in the list the switch cuts, or it reads
 /// the new upstream; it can never keep the old server past the switch.
 struct Relays {
-    /// `None`: the name is silent.
-    upstream: Option<String>,
+    /// `None`: the name is silent. The connections it left waiting watch it.
+    upstream: watch::Sender<Option<String>>,
     /// By the number of the connection.
     open: Vec<(u64, JoinHandle<()>)>,
     accepted: u64,
@@ -61,28 +63,28 @@ pub struct Endpoint {
     rt: Option<Runtime>,
 }
 
-/// The client's half of a relay: every byte goes to the server, except that a statement the gate
-/// holds waits here. The client gets no answer and its connection stays open, which is all it can see
-/// of a statement the server is still working on. A client that goes away meanwhile takes its
-/// statement with it: the server never sees it.
+/// The client's half of a relay: every byte goes to the server, what the client `said` before there
+/// was one first, except that a statement the gate holds waits here. The client gets no answer and
+/// its connection stays open, which is all it can see of a statement the server is still working on.
+/// A client that goes away meanwhile takes its statement with it: the server never sees it.
 ///
 /// The text is looked for in what one read brought, whatever the protocol: a client writes a
 /// statement at once and then waits. One the gate missed shows as nothing in [`Endpoint::parked`].
-async fn to_server(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, gate: &Gate) -> io::Result<()> {
+async fn to_server(
+    mut said: Vec<u8>,
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    gate: &Gate,
+) -> io::Result<()> {
     let mut needle = gate.needle.subscribe();
-    let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let n = from.read(&mut buf).await?;
-        if n == 0 {
-            return to.shutdown().await;
-        }
-        let said = {
+        let held = {
             let w = needle.borrow();
-            let at = |w: &String| buf[..n].windows(w.len()).position(|b| b == w.as_bytes());
+            let at = |w: &String| said.windows(w.len()).position(|b| b == w.as_bytes());
             w.as_ref().and_then(at)
         };
-        if let Some(i) = said {
-            let text = String::from_utf8_lossy(&buf[i..n]).into_owned();
+        if let Some(i) = held {
+            let text = String::from_utf8_lossy(&said[i..]).into_owned();
             gate.parked.lock().unwrap().push(text);
             let mut byte = [0u8; 1];
             tokio::select! {
@@ -91,7 +93,11 @@ async fn to_server(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, gate: &Gate)
                 _ = from.peek(&mut byte) => return Err(io::ErrorKind::ConnectionAborted.into()),
             }
         }
-        to.write_all(&buf[..n]).await?;
+        to.write_all(&said).await?;
+        said.clear();
+        if from.read_buf(&mut said).await? == 0 {
+            return to.shutdown().await;
+        }
     }
 }
 
@@ -122,7 +128,7 @@ impl Endpoint {
             .build()
             .context("the endpoint's runtime")?;
         let relays = Arc::new(StdMutex::new(Relays {
-            upstream: Some(upstream.to_string()),
+            upstream: watch::Sender::new(Some(upstream.to_string())),
             open: Vec::new(),
             accepted: 0,
         }));
@@ -139,24 +145,29 @@ impl Endpoint {
             // a loop over a persistent error would spin.
             while let Ok((mut down, _)) = listener.accept().await {
                 let mut r = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let to = r.upstream.clone();
+                let mut upstream = r.upstream.subscribe();
                 let gate = held.clone();
                 let relay = tokio::spawn(async move {
-                    match to {
-                        Some(to) => {
-                            if let Ok(up) = TcpStream::connect(&to).await {
-                                let (dr, mut dw) = down.into_split();
-                                let (mut ur, uw) = up.into_split();
-                                let _ = tokio::try_join!(to_server(dr, uw, &gate), async {
-                                    tokio::io::copy(&mut ur, &mut dw).await?;
-                                    dw.shutdown().await
-                                });
-                            }
+                    // What the client says into the silence, for the server that answers after it.
+                    let mut said = Vec::with_capacity(16 * 1024);
+                    let to = loop {
+                        let to = upstream.borrow_and_update().clone();
+                        if let Some(to) = to {
+                            break to;
                         }
-                        // Read and never answered: it ends when the client closes.
-                        None => {
-                            let _ = tokio::io::copy(&mut down, &mut tokio::io::sink()).await;
+                        tokio::select! {
+                            // It ends when the client closes.
+                            n = down.read_buf(&mut said) => if !n.is_ok_and(|n| n > 0) { return },
+                            _ = upstream.changed() => {}
                         }
+                    };
+                    if let Ok(up) = TcpStream::connect(&to).await {
+                        let (dr, mut dw) = down.into_split();
+                        let (mut ur, uw) = up.into_split();
+                        let _ = tokio::try_join!(to_server(said, dr, uw, &gate), async {
+                            tokio::io::copy(&mut ur, &mut dw).await?;
+                            dw.shutdown().await
+                        });
                     }
                 });
                 r.open.retain(|(_, h)| !h.is_finished());
@@ -213,11 +224,25 @@ impl Endpoint {
         self.point(None);
     }
 
+    /// The server behind a silent name answers again: every connection the silence left waiting
+    /// goes through to `upstream` as if it had only been slow, and so does every new one.
+    pub fn answer(&self, upstream: &str) {
+        let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        r.upstream.send_replace(Some(upstream.to_string()));
+    }
+
     /// The newest connection a client holds open right now.
     pub fn newest(&self) -> Option<u64> {
         let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
         let mut open = r.open.iter().rev();
         open.find(|(_, h)| !h.is_finished()).map(|(n, _)| *n)
+    }
+
+    /// Every connection a client holds open right now: in a silence, the connects that wait.
+    pub fn pending(&self) -> Vec<u64> {
+        let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        let open = r.open.iter().filter(|(_, h)| !h.is_finished());
+        open.map(|(n, _)| *n).collect()
     }
 
     /// Whether the client of connection `n` still holds it open.
@@ -227,15 +252,14 @@ impl Endpoint {
     }
 
     fn point(&self, upstream: Option<String>) -> usize {
-        let cut = {
-            let mut r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
-            r.upstream = upstream;
-            std::mem::take(&mut r.open)
-        };
+        let mut r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        let cut = std::mem::take(&mut r.open);
         let live = cut.iter().filter(|(_, h)| !h.is_finished()).count();
+        // Cut before the name moves: a connection the silence left waiting is not let through.
         for (_, h) in cut {
             h.abort();
         }
+        r.upstream.send_replace(upstream);
         live
     }
 }

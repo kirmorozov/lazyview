@@ -22,7 +22,8 @@
 //! (`pg_target_or_note` below, the owner's rule of pg-parity row 2).
 //!
 //! Two more cases run over both families (#789, [`dead_target_case`]): a target that is down while it
-//! owes a full-mode view must not hold up that view's rebuild for the healthy targets.
+//! owes a full-mode view must not hold up that view's rebuild for the healthy targets. And two
+//! (#811, [`LateRow`]): a row that only one target ever held leaves that target too.
 
 mod common;
 
@@ -1198,6 +1199,593 @@ fn sup_a_dead_targets_catch_up_holds_no_build_slot() {
 fn sup_a_target_dead_at_the_start_holds_no_build_slot() {
     scenario("sup_dead_start", |ctx| async move {
         dead_target_both(&ctx, "sup_dead_start", Dies::Stopped).await
+    });
+}
+
+/// The legs of [`late_row_retry`]: what happens once the row has left the source again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Late {
+    /// The retry writes the row, then the flush applies its going.
+    WriteFirst,
+    /// The flush applies its going, then the retry writes the row.
+    FlushFirst,
+    /// [`Late::FlushFirst`], and the engine dies before it has folded the retry.
+    Crash,
+    /// [`Late::WriteFirst`] with a second target that fell behind with `far` and comes back after it,
+    /// without the row.
+    Two,
+    /// [`Late::FlushFirst`] with a lag budget of less than one key, and another change while the retry
+    /// is out:
+    /// `far` still owes something when its retry ends, so the keys it was not asked for stay kept.
+    Bound,
+}
+
+impl Late {
+    fn label(self) -> &'static str {
+        match self {
+            Late::WriteFirst => "write",
+            Late::FlushFirst => "flush",
+            Late::Crash => "crash",
+            Late::Two => "two",
+            Late::Bound => "bound",
+        }
+    }
+}
+
+/// The row lock on the one row of a helper view, on the source.
+struct RowLock(mysql_async::Conn);
+
+impl RowLock {
+    async fn take(db: &Db, view: &str) -> Result<RowLock> {
+        let mut c = db.conn().await?;
+        exec(&mut c, "START TRANSACTION").await?;
+        let sql = format!("SELECT id FROM {view} WHERE id = 1 FOR UPDATE");
+        let _: Vec<mysql_async::Row> = c.query(sql).await?;
+        Ok(RowLock(c))
+    }
+
+    async fn release(mut self) -> Result<()> {
+        exec(&mut self.0, "COMMIT").await?;
+        self.0.disconnect().await.ok();
+        Ok(())
+    }
+}
+
+/// #811, the two cases below: a target that is written from a source read of its own can hold a row no
+/// other target ever held. It entered the view before that read and left it after, and the change that
+/// takes it out again has to find it on that target.
+///
+/// Every step is held, none is timed. `far` is a name the cases move ([`endpoint::Endpoint`]), and two
+/// helper views on the source hold the engine's loop by a row lock each: a flush waits for the write of
+/// `l_before` together with the write of `l_row`, then hands `far` its retry, then waits for the write
+/// of `l_after`. Row `k` of `l_row` is `ctr` row `k`, which is there while its group is. `l_none` is the
+/// same without a row identity: its middle table has no key, so it is written by row values.
+struct LateRow {
+    leg: String,
+    src: Db,
+    /// A session on the source for the case's own statements.
+    c: mysql_async::Conn,
+    far: endpoint::Endpoint,
+    upstream: String,
+    far_db: Option<Db>,
+    pgdb: Option<pg::PgDb>,
+    /// The second target of [`Late::Two`], behind a name of its own.
+    also: Option<(endpoint::Endpoint, String, Db)>,
+    specs: Vec<ViewSpec>,
+    env: Vec<(String, String)>,
+    /// The value both helper tables were last given.
+    v: i64,
+}
+
+/// A port of this host that refuses every connect.
+const REFUSES: &str = "127.0.0.1:1";
+
+impl LateRow {
+    /// The schemas, and the engine with every view ready and checked on `source` and `far`. `None`:
+    /// the leg has no PostgreSQL server ([`pg_target_or_note`]).
+    async fn start(
+        ctx: &Ctx,
+        tag: &str,
+        family: Family,
+        what: &str,
+        two: bool,
+        ov: &[(&str, &str)],
+    ) -> Result<Option<(LateRow, Engine)>> {
+        let (far_db, pgdb, base) = match family {
+            Family::Mysql => {
+                let db = ctx.new_db(&format!("{tag}_{what}_far")).await?;
+                (Some(db.clone()), None, db.dsn)
+            }
+            Family::Pg => {
+                let Some(server) = pg_target_or_note(ctx, tag) else {
+                    return Ok(None);
+                };
+                let pgdb = pg::new_pg_db(&server, tag).await?;
+                pg::leg_ran(&ctx.test, family.label(), &server);
+                (None, Some(pgdb.clone()), pgdb.dsn)
+            }
+        };
+        let upstream = endpoint::host_port(&base)?;
+        let far = endpoint::Endpoint::bind(&upstream)?;
+        let src = ctx
+            .new_db(&format!("{tag}_{what}_{}", family.label()))
+            .await?;
+        setup(&src).await?;
+        let mut c = src.conn().await?;
+        for sql in [
+            "CREATE TABLE b (id INT PRIMARY KEY, p INT NOT NULL, v INT NOT NULL)",
+            "CREATE TABLE bp (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+            "CREATE TABLE a (id INT PRIMARY KEY, v INT NOT NULL)",
+            "CREATE TABLE lk (cid INT NOT NULL, gid INT NOT NULL, KEY (cid), KEY (gid))",
+            "INSERT INTO lk SELECT id, grp FROM ctr WHERE id <= 60",
+            "INSERT INTO b VALUES (1, 1, 0)",
+            "INSERT INTO bp VALUES (1, 'one')",
+            "INSERT INTO a VALUES (1, 0)",
+        ] {
+            exec(&mut c, sql).await?;
+        }
+        let also = match two {
+            false => None,
+            true => {
+                let db = ctx.new_db(&format!("{tag}_{what}_also")).await?;
+                let upstream = endpoint::host_port(&db.dsn)?;
+                Some((endpoint::Endpoint::bind(&upstream)?, upstream, db))
+            }
+        };
+        let targets = if two { "source,far,also" } else { "source,far" };
+        let view = |name, sql| ViewSpec::new(name, Kind::Incremental, sql);
+        let specs = vec![
+            view(
+                "l_row",
+                "SELECT c.id, c.seq, g.name FROM ctr c JOIN grps g ON g.id = c.grp",
+            )
+            .with_targets(targets),
+            view(
+                "l_none",
+                "SELECT c.id, c.seq, g.name FROM ctr c JOIN lk ON lk.cid = c.id \
+                 JOIN grps g ON g.id = lk.gid",
+            )
+            .with_targets(targets),
+            // Found through its lineage, so it is refreshed together with `l_row`.
+            view(
+                "l_before",
+                "SELECT b.id, b.v, bp.name FROM b JOIN bp ON bp.id = b.p",
+            ),
+            // One table: the dedup core's, which a flush runs last.
+            view("l_after", "SELECT id, v FROM a"),
+        ];
+        let mut dsns = vec![("far", far.dsn(&base)?)];
+        if let Some((name, _, db)) = &also {
+            dsns.push(("also", name.dsn(&db.dsn)?));
+        }
+        let dsns: Vec<(&str, &str)> = dsns.iter().map(|(t, d)| (*t, d.as_str())).collect();
+        let mut env = target_env(&dsns);
+        for (k, v) in [
+            ("LAZYVIEW_SUPERVISOR", "fixed"),
+            // The held writes wait for the case, not for a bound.
+            ("LAZYVIEW_TARGET_TIMEOUT_MS", "120000"),
+            ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "100000"),
+        ]
+        .iter()
+        .chain(ov)
+        {
+            env.push((k.to_string(), v.to_string()));
+        }
+        let (eng, _) = start_with_views(ctx, &src, &specs, &ov_refs(&env)).await?;
+        let mut run = LateRow {
+            leg: format!("{} {what}", family.label()),
+            src,
+            c,
+            far,
+            upstream,
+            far_db,
+            pgdb,
+            also,
+            specs,
+            env,
+            v: 0,
+        };
+        let mut eng = eng;
+        run.verify(ctx, &mut eng, "initial").await?;
+        Ok(Some((run, eng)))
+    }
+
+    async fn verify(&mut self, ctx: &Ctx, eng: &mut Engine, what: &str) -> Result<()> {
+        let far = |db: &Db| ("far".to_string(), db.clone());
+        let mut tmap: HashMap<String, Db> = self.far_db.iter().map(far).collect();
+        tmap.extend(self.also.iter().map(|a| ("also".to_string(), a.2.clone())));
+        let far = |db: &pg::PgDb| ("far".to_string(), db.clone());
+        let pgmap: HashMap<String, pg::PgDb> = self.pgdb.iter().map(far).collect();
+        let what = format!("{}: {what}", self.leg);
+        verify_targets(ctx, eng, &self.src, &tmap, &pgmap, &self.specs, &what).await
+    }
+
+    /// The transaction that takes row `k` out: to a group that does not exist.
+    fn moves(k: i64, g: i64) -> [String; 2] {
+        [
+            format!("UPDATE ctr SET grp = {g} WHERE id = {k}"),
+            format!("UPDATE lk SET gid = {g} WHERE cid = {k}"),
+        ]
+    }
+
+    /// One transaction: `sql`, and a new value in the table of `l_before` and, with `after`, in the one
+    /// of `l_after`.
+    async fn change(&mut self, sql: &[String], after: bool) -> Result<()> {
+        self.v += 1;
+        let v = self.v;
+        exec(&mut self.c, "START TRANSACTION").await?;
+        for sql in sql {
+            exec(&mut self.c, sql).await?;
+        }
+        exec(&mut self.c, &format!("UPDATE b SET v = {v}")).await?;
+        if after {
+            exec(&mut self.c, &format!("UPDATE a SET v = {v}")).await?;
+        }
+        exec(&mut self.c, "COMMIT").await
+    }
+
+    /// Waits until the last [`Self::change`] shows in `l_before`. A flush resolves every view's rows
+    /// before it writes the first one, so that flush has looked up everything up to that change.
+    async fn flushed(&mut self) -> Result<()> {
+        let c = tokio::sync::Mutex::new(&mut self.c);
+        let sql = format!("SELECT COUNT(*) FROM l_before WHERE v = {}", self.v);
+        wait_until("the flush of the last change", t_ready(), || {
+            let (c, sql) = (&c, &sql);
+            async move { Ok(scalar_i64(&mut **c.lock().await, sql).await? == 1) }
+        })
+        .await
+    }
+
+    /// Makes the loop stand at `l_after`, everything before it applied.
+    async fn stand(&mut self) -> Result<RowLock> {
+        let hold = RowLock::take(&self.src, "l_after").await?;
+        self.change(&[], true).await?;
+        self.flushed().await?;
+        Ok(hold)
+    }
+
+    /// How many rows `k` the two views hold together on the source, and how many late ones on `far`.
+    async fn rows(&mut self, k: i64) -> Result<(i64, i64)> {
+        let (mut here, mut there) = (0, 0);
+        for t in LATE {
+            let sql = format!("SELECT COUNT(*) FROM {t} WHERE id = {k}");
+            here += scalar_i64(&mut self.c, &sql).await?;
+            there += self.on_far(t, k).await?;
+        }
+        Ok((here, there))
+    }
+
+    /// The rows `k` of the late group in table `t` on `far`. Until its own write `far` still holds row
+    /// `k` of the group it was in before, which proves nothing.
+    async fn on_far(&self, t: &str, k: i64) -> Result<i64> {
+        let sql = format!("SELECT COUNT(*) FROM {t} WHERE id = {k} AND name = 'late'");
+        match (&self.far_db, &self.pgdb) {
+            (Some(db), _) => {
+                let mut c = db.conn().await?;
+                let n = scalar_i64(&mut c, &sql).await?;
+                c.disconnect().await.ok();
+                Ok(n)
+            }
+            (_, Some(pgdb)) => {
+                let c = pgdb.client().await?;
+                Ok(c.query_one(sql.as_str(), &[]).await?.get(0))
+            }
+            _ => unreachable!("a leg has one far target"),
+        }
+    }
+
+    async fn finish(self, eng: Engine) -> Result<()> {
+        self.c.disconnect().await.ok();
+        eng.stop().await?;
+        if let Some(pgdb) = &self.pgdb {
+            pg::drop_dbs(std::slice::from_ref(pgdb)).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The views of [`LateRow`] whose row only `far` ever holds.
+const LATE: [&str; 2] = ["l_row", "l_none"];
+
+/// The lines of the engine's log that contain every word of `what`.
+fn log_lines(eng: &Engine, what: &[&str]) -> usize {
+    let text = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    text.lines()
+        .filter(|l| what.iter().all(|w| l.contains(w)))
+        .count()
+}
+
+/// The fewest lines that say `what` about either of the two views ([`LATE`]) and target, if given.
+fn of_both(eng: &Engine, what: &str, target: &str) -> usize {
+    let of = |view| log_lines(eng, &[what, &format!("view={view} "), target]);
+    LATE.into_iter().map(of).min().expect("two views")
+}
+
+/// #811 for a target's own retry ([`LateRow`]).
+/// 1. `far` refuses connects. One transaction moves `ctr` row `k` to a group that does not exist and
+///    touches both helpers. The flush takes row `k` from the source's tables, loses the writes to `far`
+///    and stands at `l_before`.
+/// 2. The group is inserted (row `k` enters), `far` goes silent, `l_before` is released: the retries
+///    read row `k` from the source, then wait for their connects. The loop stands at `l_after`.
+/// 3. The group is deleted (row `k` leaves).
+/// 4. `far` answers and takes row `k`, before or after the loop goes on and applies both changes
+///    ([`Late`]). The case sees the row on `far` while the loop stands.
+///
+/// The case counts only if `far` was seen with row `k` and the source's tables without it; the engine's
+/// 10 s connect bound can end a retry before its release on a loaded host, which costs another row.
+async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -> Result<()> {
+    let ov: &[(&str, &str)] = match late {
+        // Saved with every flush: the position must wait for what only memory holds.
+        Late::Crash => &[("LAZYVIEW_POSITION_PERSIST_MS", "1")],
+        // Under the estimate of one kept key (96), over that of a whole-view debt (32 at most), which
+        // would else be past the budget itself and release the target before a build was tried.
+        Late::Bound => &[("LAZYVIEW_TEST_LAG_TARGET_BYTES", "64")],
+        _ => &[],
+    };
+    let started = LateRow::start(ctx, tag, family, late.label(), late == Late::Two, ov);
+    let Some((mut run, mut eng)) = started.await? else {
+        return Ok(());
+    };
+    let before = eng.snapshot();
+    let mut formed = false;
+    for k in 1..=5 {
+        let g = 900 + k;
+        let hold_before = RowLock::take(&run.src, "l_before").await?;
+        let mut hold_after = RowLock::take(&run.src, "l_after").await?;
+        let (ran, claimed, failed) = (
+            "refreshed concurrently",
+            "lag refresh claimed",
+            "lagged target refresh failed",
+        );
+        let far = "target=far ";
+        let (runs, claims) = (of_both(&eng, ran, ""), of_both(&eng, claimed, far));
+        // 1.
+        run.far.switch(REFUSES);
+        if let Some((also, ..)) = &run.also {
+            also.switch(REFUSES);
+        }
+        run.change(&LateRow::moves(k, g), true).await?;
+        wait_until("the flush to lose its writes to far", t_ready(), || {
+            let lost = of_both(&eng, ran, "") > runs;
+            async move { Ok(lost) }
+        })
+        .await?;
+        // 2.
+        let enters = format!("INSERT INTO grps VALUES ({g}, 'late')");
+        exec(&mut run.c, &enters).await?;
+        run.far.silence();
+        hold_before.release().await?;
+        let mut pending = Vec::new();
+        wait_until(
+            "far's own retries to wait for their connects",
+            t_ready(),
+            || {
+                pending = run.far.pending();
+                let waits = pending.len() >= LATE.len() && of_both(&eng, claimed, far) > claims;
+                async move { Ok(waits) }
+            },
+        )
+        .await?;
+        // 3.
+        let leaves = format!("DELETE FROM grps WHERE id = {g}");
+        run.change(&[leaves], false).await?;
+        // 4.
+        if matches!(late, Late::FlushFirst | Late::Crash | Late::Bound) {
+            hold_after.release().await?;
+            run.flushed().await?;
+            if late == Late::Bound {
+                let more = format!("UPDATE ctr SET seq = seq + 1 WHERE id = {}", k + 10);
+                run.change(&[more], false).await?;
+                run.flushed().await?;
+            }
+            // The loop stands again, so nothing follows the retry's write before it is seen.
+            hold_after = run.stand().await?;
+        }
+        let fails = log_lines(&eng, &[failed, far]);
+        let held = pending.iter().all(|n| run.far.waits(*n));
+        run.far.answer(&run.upstream);
+        if let Some((also, upstream, _)) = &run.also {
+            also.switch(upstream);
+        }
+        wait_until("far's own retries to write or to fail", t_ready(), || {
+            let over = !held || log_lines(&eng, &[failed, far]) > fails;
+            let there = futures_util::future::join_all(LATE.map(|t| run.on_far(t, k)));
+            async move {
+                let mut all = true;
+                for n in there.await {
+                    all &= n? == 1;
+                }
+                Ok(over || all)
+            }
+        })
+        .await?;
+        let (here, there) = run.rows(k).await?;
+        ctx.log(format!(
+            "{}: row {k}: the retries were held until their release: {held}; rows on far {there}, on \
+             the source {here}",
+            run.leg
+        ));
+        if late == Late::Crash {
+            eng.crash().await?;
+            eng = ctx.start_engine(&run.src, &ov_refs(&run.env))?;
+        }
+        hold_after.release().await?;
+        if held && there == 2 && here == 0 {
+            formed = true;
+            break;
+        }
+        run.verify(ctx, &mut eng, &format!("row {k} did not count"))
+            .await?;
+    }
+    ensure!(
+        formed,
+        "{}: the engine's connect bound ended every retry before the case could release it",
+        run.leg
+    );
+    run.verify(ctx, &mut eng, "the rows only far held are gone there too")
+        .await?;
+    match late {
+        // A run of its own counts from 0.
+        Late::Crash => {}
+        Late::Bound => {
+            let what = "the keys kept for this behind target passed its own budget";
+            let shed = of_both(&eng, what, "target=far ");
+            ensure!(
+                shed >= 1,
+                "{}: the keys kept for far passed their budget and were not dropped",
+                run.leg
+            );
+        }
+        _ => {
+            let d = eng.snapshot().since(&before);
+            ensure!(
+                d.full_rebuilds == 0,
+                "{}: {} rebuilds: what a target is owed is applied by key",
+                run.leg,
+                d.full_rebuilds
+            );
+        }
+    }
+    run.finish(eng).await
+}
+
+/// #811 for a build that brings one target back ([`LateRow`]): its last read of the source is the one
+/// that applies what the build buffered.
+/// 1. The engine starts while `far` refuses connects, so the view is maintained on the source alone
+///    and `far` gets a build of its own once it answers. `grps` is locked, so that build waits with
+///    its read. `ctr` row `k` moves to a group that does not exist: the build buffers row `k`.
+/// 2. `grps` is unlocked. The build ends, and the run that applies its buffer stands at its gate
+///    (`LAZYVIEW_TEST_CATCHUP_PARK`). The loop is made to stand at `l_after`.
+/// 3. The group is inserted (row `k` enters) and the gate opens: the run reads row `k` and writes it
+///    to `far`'s new table, where the case sees it.
+/// 4. The group is deleted (row `k` leaves) and the loop goes on: it applies both changes to the
+///    source and swaps the new table in on `far`.
+async fn late_row_build(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
+    let Some((mut run, eng)) = LateRow::start(ctx, tag, family, "build", false, &[]).await? else {
+        return Ok(());
+    };
+    let (k, g) = (1, 901);
+    // 1.
+    eng.stop().await?;
+    run.far.switch(REFUSES);
+    let mut env = run.env.clone();
+    env.push(("LAZYVIEW_TEST_CATCHUP_PARK".into(), "l_row".into()));
+    let mut eng = ctx.start_engine(&run.src, &ov_refs(&env))?;
+    // Inside the replay window of the restart every target is asked anyway (#393).
+    run.change(&[], true).await?;
+    eng.wait_log_line("replay window closed", t_ready()).await?;
+    let mut lock = run.src.conn().await?;
+    exec(&mut lock, "LOCK TABLES grps WRITE").await?;
+    run.far.switch(&run.upstream);
+    let waits = format!(
+        "DB = '{}' AND INFO LIKE '%grps%' AND STATE LIKE 'Waiting for table%'",
+        run.src.name
+    );
+    let watch = tokio::sync::Mutex::new(run.src.conn().await?);
+    let waiting = |n: usize| {
+        let (watch, waits) = (&watch, &waits);
+        async move { Ok(session_ids(&mut *watch.lock().await, waits).await?.len() >= n) }
+    };
+    // One build per view.
+    wait_until("far's builds to wait with their reads", t_ready(), || {
+        waiting(2)
+    })
+    .await?;
+    let moves = format!("UPDATE ctr SET grp = {g} WHERE id = {k}");
+    exec(&mut run.c, &moves).await?;
+    // The loop has read the change once its own refresh waits beside the builds.
+    wait_until("the flush of row k to wait too", t_ready(), || waiting(3)).await?;
+    // 2.
+    exec(&mut lock, "UNLOCK TABLES").await?;
+    lock.disconnect().await.ok();
+    eng.wait_log_line(
+        "the catch-up stands parked inside its lookup phase",
+        t_ready(),
+    )
+    .await?;
+    let hold_after = run.stand().await?;
+    // 3.
+    let enters = format!("INSERT INTO grps VALUES ({g}, 'late')");
+    exec(&mut run.c, &enters).await?;
+    let sent = ["catch-up report: sending", "view=l_row "];
+    let sents = log_lines(&eng, &sent);
+    eng.release_catchup_park()?;
+    wait_until(
+        "the run to apply what the build buffered",
+        t_ready(),
+        || {
+            let done = log_lines(&eng, &sent) > sents;
+            async move { Ok(done) }
+        },
+    )
+    .await?;
+    let there = run.on_far("l_row__lv_new", k).await?;
+    let here = format!("SELECT COUNT(*) FROM l_row WHERE id = {k}");
+    let here = scalar_i64(&mut run.c, &here).await?;
+    ensure!(
+        (here, there) == (0, 1),
+        "{}: the case did not form: rows on far's new table {there}, on the source {here}",
+        run.leg
+    );
+    // 4.
+    let leaves = format!("DELETE FROM grps WHERE id = {g}");
+    run.change(&[leaves], false).await?;
+    hold_after.release().await?;
+    wait_ready_tolerant(&mut run.c, &mut eng, &LATE, t_ready()).await?;
+    run.verify(ctx, &mut eng, "the row only far's build saw is gone there")
+        .await?;
+    run.finish(eng).await
+}
+
+/// Runs the legs of one #811 case at once, each with its own schemas and engine, and each on a task of
+/// its own: a leg that blocks its thread (a log file on a busy disk) must not hold another leg's login
+/// past the server's `connect_timeout`, which MySQL 8.4 and later answer with a packet the driver can
+/// only call out of sync. A red names every leg that failed.
+async fn late_row_legs<F>(legs: impl IntoIterator<Item = F>) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let legs: Vec<_> = legs.into_iter().map(tokio::spawn).collect();
+    let mut red = Vec::new();
+    for leg in legs {
+        match leg.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => red.push(format!("{e:#}")),
+            Err(e) => red.push(format!("a leg panicked: {e}")),
+        }
+    }
+    ensure!(red.is_empty(), "{}", red.join("\n"));
+    Ok(())
+}
+
+/// #811, a target's own retry ([`late_row_retry`]): both orders over both target families, the other
+/// legs on the MySQL family alone, because what they ask is not the target's to answer.
+#[test]
+fn sup_a_row_only_a_retry_saw_is_taken_back() {
+    let name = "sup_a_row_only_a_retry_saw_is_taken_back";
+    scenario(name, |ctx| async move {
+        let leg = |(family, late)| {
+            let ctx = ctx.clone();
+            async move { late_row_retry(&ctx, "sup_late_row", family, late).await }
+        };
+        let orders = [Late::WriteFirst, Late::FlushFirst];
+        let pairs = Family::ALL.map(|f| orders.map(|late| (f, late)));
+        late_row_legs(pairs.into_iter().flatten().map(leg)).await?;
+        let more = [Late::Crash, Late::Two, Late::Bound];
+        late_row_legs(more.map(|late| (Family::Mysql, late)).map(leg)).await
+    });
+}
+
+/// #811, a build that brings one target back, over both target families ([`late_row_build`]).
+#[test]
+fn sup_a_row_only_a_build_saw_is_taken_back() {
+    let name = "sup_a_row_only_a_build_saw_is_taken_back";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { late_row_build(&ctx, "sup_late_row", family).await }
+        }))
+        .await
     });
 }
 

@@ -1,15 +1,15 @@
 //! lag and floors: what each target still owes, what the saved position may not pass, and what a set write costs.
 use crate::accumulate::{extend_partial, KeySet, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::Position;
+use crate::binlog::{self, Position};
 use crate::config::LagOverBudget;
 use crate::engine::connect::connect_retry_delay;
-use crate::engine::flush::units_bytes;
+use crate::engine::flush::{buffer_bytes, units_bytes};
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::INT_KEY_BYTES;
 use crate::engine::{
-    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, Refreshed, RoundDebt, Slot, Target,
-    Version,
+    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, OwnRead, Refreshed, RoundDebt, Slot,
+    Target, Version,
 };
 use crate::lookback::Lookback;
 use crate::metrics::Metrics;
@@ -43,6 +43,35 @@ impl Version {
                 self.since = Some(p);
             }
         }
+    }
+
+    /// A source read of its own is about to write target `t`, so the target answers for its own rows
+    /// ([`OwnRead`]). Nothing to note for a view whose changes never look a unit up in the
+    /// materialized rows.
+    pub(super) fn reads_alone(&mut self, t: &str) {
+        let p = &self.plan;
+        if p.lineage.is_empty()
+            && p.presence.is_empty()
+            && p.cascades.iter().all(|c| c.name_cols.is_none())
+        {
+            return;
+        }
+        self.own_reads.entry(t.to_string()).or_default().until = None;
+    }
+
+    /// [`Self::reads_alone`] for a target whose rows already are its own: a build of its own replaced
+    /// its table, or it did not answer a lookup the others went through without it.
+    pub(super) fn stands_alone(&mut self, t: &str) {
+        self.reads_alone(t);
+        if let Some(o) = self.own_reads.get_mut(t) {
+            o.landed = true;
+        }
+    }
+
+    /// The estimated bytes of the keys kept for target `t` beside its [`Lag`] entry
+    /// ([`OwnRead::keys`]).
+    pub(super) fn own_key_bytes(&self, t: &str) -> usize {
+        self.own_reads.get(t).map_or(0, |o| buffer_bytes(&o.keys))
     }
 
     /// A position right after every catalog read its plan's table definitions come from (the
@@ -156,6 +185,21 @@ pub(super) fn lag_retry_due(now: Instant, slots: &[Slot]) -> Vec<usize> {
         .collect()
 }
 
+/// Keeps what a refresh looked up without asking a target that answers for its own rows
+/// ([`OwnRead::keys`]): the old keys of the aliases with a lineage key, and the two other kinds that
+/// are looked up in the materialized rows. A key of any other alias is joined with the source.
+fn keep_looked_up(o: &mut OwnRead, plan: &ViewPlan, looked_up: &ViewDirty) {
+    let mut keys = ViewDirty::for_aliases(plan.aliases.len());
+    for k in &plan.lineage {
+        if let Some(set) = looked_up.images.get(k.alias) {
+            keys.images[k.alias] = set.clone();
+        }
+    }
+    keys.marks = looked_up.marks.clone();
+    keys.name_pending = looked_up.name_pending.clone();
+    o.keys.merge(keys);
+}
+
 /// Hands the units of a refresh to the targets of that view that were not written to: the ones the
 /// refresh failed on and the ones flagged behind (`lagging`), so what they are owed grows with every
 /// refresh that went past them. Each entry takes them twice over: as its owed sets, and as #214's
@@ -188,6 +232,9 @@ pub(super) fn hand_kept_keys(l: &mut Version, r: &Refreshed, lagging: &[String])
             g.units.extend(r.units.clone());
             extend_partial(&mut g.partial, r.partial.clone());
             g.all |= r.all;
+            if let Some(o) = l.own_reads.get_mut(t) {
+                keep_looked_up(o, &l.plan, &r.looked_up);
+            }
         }
         // #214: this target's retry may be claimed and running detached, and its write can predate
         // this refresh; post the same sets so the fold of that claim keeps them owed. The marks
@@ -311,7 +358,7 @@ pub(super) fn lag_holders_of<'a>(
             continue;
         };
         for (t, g) in &l.lag {
-            let bytes = lag_entry_held(g);
+            let bytes = lag_entry_held(g) + l.own_key_bytes(t);
             if bytes == 0 {
                 continue;
             }
@@ -1298,6 +1345,7 @@ impl Engine {
                 // Sequential path: the group leaves the map and its retry runs at once
                 // (`retry_lag`), so nothing feeds it while it runs — the claim's read covers
                 // everything fed until now (#214).
+                l.reads_alone(&t);
                 l.lag.remove(&t).map(|mut g| {
                     g.clear_posted();
                     g
@@ -1346,7 +1394,18 @@ impl Engine {
     /// caught up, and it is never a reason to hold the shared reader (guard S4). Logged once per
     /// hold, never per retry: a bound that acts silently is not a bound. `held` is what the entry
     /// held when the bound was asked, named on the line as the bytes it freed.
-    pub(super) fn lag_shed_to_build(&mut self, name: &str, t: &str, g: &mut Lag, held: usize) {
+    pub(super) fn lag_shed_to_build(
+        &mut self,
+        i: usize,
+        name: &str,
+        t: &str,
+        g: &mut Lag,
+        held: usize,
+    ) {
+        if let Some(l) = self.slots[i].live.as_mut() {
+            // The build writes the whole table, so nothing of an earlier read stays in it.
+            l.own_reads.remove(t);
+        }
         g.units = UnitSet::default();
         g.partial.clear();
         g.posted = UnitSet::default();
@@ -1417,6 +1476,7 @@ impl Engine {
         .await;
         if let Some(l) = self.slots[i].live.as_mut() {
             l.targets.retain(|x| *x != t);
+            l.own_reads.remove(t);
         }
         self.rebuild_routes();
     }
@@ -1567,6 +1627,16 @@ impl Engine {
             debug!(view = %name, target = %t, "a retry result without its group: nothing to fold");
             return;
         };
+        // What this retry read may be in the table now, so the target answers for its own rows
+        // (#811). One that never got a connection changed nothing: its rows are what they were, and
+        // the keys kept since its claim go, or an outage would gather them for nothing.
+        if r.as_ref().is_ok_and(|r| !r.reached && !r.failed.is_empty()) {
+            if l.own_reads.get(&t).is_some_and(|o| !o.landed) {
+                l.own_reads.remove(&t);
+            }
+        } else if let Some(o) = l.own_reads.get_mut(&t) {
+            o.landed = true;
+        }
         match r {
             Ok(r) if r.failed.is_empty() => {
                 s.idx_collided.retain(|(x, _)| *x != t);
@@ -1588,6 +1658,17 @@ impl Engine {
                 ) {
                     g.failures = 0;
                     g.retry_at = Instant::now();
+                    // #811: what it was not asked for waits until the group empties, and a slow target
+                    // under load can stay a little behind for good. Past the target's own share the
+                    // keys go as its key sets go: it owes the whole view, which the build fills.
+                    let kept = l.own_key_bytes(&t);
+                    if kept > self.cfg.mem.lag_target_bytes {
+                        self.lag_shed_to_build(i, &name, &t, &mut g, kept);
+                        if let Some(l) = self.slots[i].live.as_mut() {
+                            l.lag.insert(t, g);
+                        }
+                        return;
+                    }
                     debug!(view = %name, target = %t,
                            left = g.units.ints.len() as usize + g.units.keys.len(),
                            claimed = retry.claimed_units.ints.len() as usize + retry.claimed_units.keys.len(),
@@ -1654,6 +1735,15 @@ impl Engine {
                 // definition lists is maintained again once it has caught up.
                 let rejoin = !was_down && self.slots[i].targets.contains(&t);
                 if let Some(l) = self.slots[i].live.as_mut() {
+                    // #811: the flushes it missed looked their keys up without it. Looked up again
+                    // now that it is asked, they name what only its own read brought in.
+                    if let Some(o) = l.own_reads.get_mut(&t) {
+                        let keys = std::mem::take(&mut o.keys);
+                        if !keys.is_empty() {
+                            l.take_back(keys, Some(g.since.clone()));
+                            self.first_dirty.get_or_insert_with(Instant::now);
+                        }
+                    }
                     if (was_down || rejoin) && !l.targets.contains(&t) {
                         l.targets.push(t.clone());
                         l.targets.sort();
@@ -1739,7 +1829,8 @@ impl Engine {
                 // decide, and asking again per retry would log the same shed once per flush while
                 // `note_refresh` refills the sets behind us.
                 if !g.shed && !g.keys_shed && !g.all && !g.posted_all {
-                    let held = lag_entry_held(&g);
+                    let live = self.slots[i].live.as_ref();
+                    let held = lag_entry_held(&g) + live.map_or(0, |l| l.own_key_bytes(&t));
                     let action = self.dedup.lag_overflow(
                         held,
                         g.held_since.elapsed(),
@@ -1761,13 +1852,13 @@ impl Engine {
                         // 2026-11-29). If even that fill cannot land, stage 2 in `lag_build` releases the
                         // target, which is where the reported position stops waiting for it.
                         crate::exec::LagAction::ShedToBuild => {
-                            self.lag_shed_to_build(&name, &t, &mut g, held);
+                            self.lag_shed_to_build(i, &name, &t, &mut g, held);
                         }
                         // Stage 2's answer, and not this site's to give: a key debt is never released
                         // without its catch-up build having been tried. Asked with `LagDebt::Keys`, the
                         // executor answers it with `ShedToBuild`; the arm is here so this match says so.
                         crate::exec::LagAction::Release => {
-                            self.lag_shed_to_build(&name, &t, &mut g, held);
+                            self.lag_shed_to_build(i, &name, &t, &mut g, held);
                         }
                         // Inside its own share and inside the deadline: owed these keys, retried with the
                         // usual backoff, and a target that keeps failing is reported down below.
@@ -1945,6 +2036,7 @@ impl Engine {
                     if let Some(g0) = lg.lag.get_mut(&g.t) {
                         g0.clear_posted();
                     }
+                    lg.reads_alone(&g.t);
                 }
                 // The claim gets its identity here, with the task: the fold of this retry's
                 // result frees only the handle carrying this id, so a result that arrives after a
@@ -1995,6 +2087,49 @@ impl Engine {
                 }
                 self.lag_retries[i].insert(t, (h, id, claimed));
             }
+        }
+    }
+
+    /// Ends the [`OwnRead`] entries the binlog has been read past (#811): every change such a read
+    /// saw has been looked up with its target asked, so one target answers for all again. A target
+    /// that came back since the last flush gets the position its entry ends at, read once for all of
+    /// them and after their reads; when it cannot be read, the entry stays and the next flush asks.
+    ///
+    /// Cost (guard R3): per flush one emptiness check per view, plus one source round trip for a flush
+    /// after which a target is back. Nothing per event.
+    pub(super) async fn end_own_reads(&mut self) {
+        let mut asks = false;
+        for l in self.slots.iter().filter_map(|s| s.live.as_ref()) {
+            let back = |(t, o): (&String, &OwnRead)| o.until.is_none() && !l.lag.contains_key(t);
+            asks |= l.own_reads.iter().any(back);
+        }
+        let end = match asks {
+            false => None,
+            true => match self
+                .on_stream(async |c| binlog::current_position(c).await)
+                .await
+            {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    debug!("the end of a target's own source read is not known yet: {e:#}");
+                    None
+                }
+            },
+        };
+        let read = self.boundary.to_position();
+        // An adopted cursor still holds another server's position (#576): nothing is past it.
+        let ours = !self.foreign_start;
+        for l in self.slots.iter_mut().filter_map(|s| s.live.as_mut()) {
+            let (lag, applied) = (&l.lag, ours && l.dirty.is_empty());
+            l.own_reads.retain(|t, o| {
+                if lag.contains_key(t) {
+                    return true;
+                }
+                if o.until.is_none() {
+                    o.until = end.clone();
+                }
+                !applied || o.until.as_ref().is_none_or(|end| *end > read)
+            });
         }
     }
 
@@ -3441,7 +3576,7 @@ pub(super) mod tests {
             partial: vec![units.clone()],
             all: true,
             failed: vec![("t1".to_string(), anyhow!("t1 is gone"))],
-            work: crate::stats::Work::default(),
+            ..Default::default()
         };
         hand_kept_keys(&mut l, &r, &["t2".to_string(), "t9".to_string()]);
         let g = &l.lag["t1"];
@@ -3466,6 +3601,61 @@ pub(super) mod tests {
             "`t9` was in `lagging` with no entry: this is not where an entry is created, so it stays \
              out of the accounting until a failed write or a due behind flag gives it one"
         );
+    }
+
+    /// #811: the keys a flush looked up without asking a target that answers for its own rows stay
+    /// with that target, and only the ones the materialized rows answer (the lineage key of `k`, never
+    /// the unit alias `i`). A behind target that was written by nothing but the flush holds the rows
+    /// the others hold, so it keeps none, and neither does one that is owed the whole view. A view
+    /// that looks nothing up there never starts such an entry.
+    #[test]
+    pub(crate) fn a_target_with_a_read_of_its_own_keeps_the_keys_it_was_not_asked_for() {
+        let join =
+            "CREATE VIEW v AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.kind_id";
+        let p = Arc::new(plan(join));
+        let k = p.lineage[0].alias;
+        let mut l = live(&p, false, None);
+        let now = Instant::now();
+        let units = RoundDebt::Units {
+            units: &UnitSet::default(),
+            partial: &[],
+            all: false,
+        };
+        for t in ["own", "flushed", "whole"] {
+            owe_excluded_target(&mut l, t, &units, &pos("binlog.000003", 42), now);
+        }
+        l.reads_alone("own");
+        l.reads_alone("whole");
+        l.lag.get_mut("whole").expect("just made").all = true;
+
+        let mut looked_up = ViewDirty::for_aliases(p.aliases.len());
+        for set in &mut looked_up.images {
+            set.insert(vec![crate::datum::Datum::Int(900)].into());
+        }
+        let r = Refreshed {
+            looked_up,
+            ..Default::default()
+        };
+        let lagging = ["own", "flushed", "whole"].map(String::from);
+        hand_kept_keys(&mut l, &r, &lagging);
+        let keys = &l.own_reads["own"].keys;
+        assert_eq!(keys.images[k].len(), 1, "the key its own rows may answer");
+        assert_eq!(keys.key_count(), 1, "and no other");
+        assert!(l.own_key_bytes("own") > 0, "the lag bound sees it");
+        assert!(!l.own_reads.contains_key("flushed"));
+        assert!(
+            l.own_reads["whole"].keys.is_empty(),
+            "its build reads the source"
+        );
+
+        let mut single = live(
+            &Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i")),
+            false,
+            None,
+        );
+        single.reads_alone("t1");
+        single.stands_alone("t1");
+        assert!(single.own_reads.is_empty());
     }
 
     /// The cadence of the bound (R-01): what makes `housekeeping` ask `retry_lag` about a slot. It

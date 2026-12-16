@@ -613,7 +613,8 @@ impl Engine {
                     .map(|(p, _)| (t.clone(), p))
             })
             .collect();
-        let unread = self.take_replay_unread(name);
+        let replayed = self.replay_live(name).is_some();
+        let mut unread = self.take_unread(name);
         let s = &mut self.slots[i];
         if !s.idx_collided.is_empty() {
             s.idx_collided
@@ -624,6 +625,13 @@ impl Engine {
             return;
         };
         self.flush_wrote.push((i, targets.to_vec()));
+        // Outside the replay window a target that did not answer is owed the keys it was asked for
+        // (#811), which [`hand_kept_keys`] keeps for a target that answers for itself.
+        if !replayed {
+            for t in unread.drain(..) {
+                l.stands_alone(&t);
+            }
+        }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
             note_target_write_err(&self.targets, &self.metrics, t, e);
@@ -680,9 +688,13 @@ impl Engine {
         // flush, which is how the direct target of `chaos_tgt_blackhole_during_flush` spent the
         // 90 s its oracle allows on mysql80. Cost (guard R3): one entry feed per excluded target
         // per refresh that carried units — never per binlog event.
+        //
+        // A target written from a read of its own is owed the keys the refresh looked up as well,
+        // also when they named no unit on the targets that were asked (#811).
         let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty) || r.all;
         for t in lagging {
-            if !carried || l.lag.contains_key(t.as_str()) {
+            let owes = carried || !r.looked_up.is_empty() && l.own_reads.contains_key(t.as_str());
+            if !owes || l.lag.contains_key(t.as_str()) {
                 continue; // nothing to owe, or the owed group the feed below extends is there
             }
             l.behind.remove(t.as_str());
@@ -1080,6 +1092,7 @@ impl Engine {
                 all: true,
                 failed,
                 work,
+                ..Default::default()
             });
         }
         // Whether this round's whole-view debt was paid by a completed sweep (see the sweep below):
@@ -1158,6 +1171,7 @@ impl Engine {
                         all: false,
                         failed: Vec::new(),
                         work,
+                        ..Default::default()
                     });
                 }
                 SweepRound::Done => {
@@ -1224,6 +1238,7 @@ impl Engine {
                     all: true,
                     failed,
                     work,
+                    ..Default::default()
                 });
             }
         }
@@ -1237,7 +1252,7 @@ impl Engine {
         let rebuild = dirty.rebuild;
         // The targets the lookups read (#393): `targets`, or every target of the view inside the
         // replay window of a resumed run. Which of them did not answer is this attempt's alone.
-        self.forget_replay_unread(table);
+        self.forget_unread(table);
         let wider = self.replay_consult(table, targets);
         let consult = wider.as_deref().unwrap_or(targets);
         self.lookups(
@@ -1265,7 +1280,7 @@ impl Engine {
             &mut units,
         )
         .await?;
-        failed.extend(self.replay_unread_failed(table, targets));
+        failed.extend(self.unread_failed(table, targets));
         work.ids_resolved = (units.len() - resolve.0) as u64;
         work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
         let partial = dirty.partial.clone();
@@ -1317,12 +1332,7 @@ impl Engine {
                 }
             }
         }
-        let n = dirty.images.len();
-        *dirty = ViewDirty {
-            images: vec![KeySet::default(); n],
-            rebuild,
-            ..Default::default()
-        };
+        let looked_up = take_looked_up(dirty, rebuild);
         Ok(Refreshed {
             units,
             partial,
@@ -1332,6 +1342,9 @@ impl Engine {
             all: swept,
             failed,
             work,
+            looked_up,
+            // Not told apart here: a key looked up twice costs a lookup.
+            reached: true,
         })
     }
 
@@ -1385,7 +1398,7 @@ impl Engine {
             p.rebuild |= dirty.rebuild;
             let mut units = dirty.units.clone();
             // The targets the lookups read (#393): see the same lines in `refresh`.
-            self.forget_replay_unread(table);
+            self.forget_unread(table);
             let wider = self.replay_consult(table, targets);
             let consult = wider.as_deref().unwrap_or(targets);
             self.lookups(
@@ -1413,7 +1426,7 @@ impl Engine {
                 &mut units,
             )
             .await?;
-            p.failed.extend(self.replay_unread_failed(table, targets));
+            p.failed.extend(self.unread_failed(table, targets));
             p.work.ids_resolved = (units.len() - resolve.0) as u64;
             p.work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
             p.partial = dirty.partial.clone();
@@ -1708,6 +1721,7 @@ pub(super) fn finish_refresh(
             all: true,
             failed,
             work,
+            ..Default::default()
         });
     }
     if p.whole {
@@ -1726,19 +1740,37 @@ pub(super) fn finish_refresh(
             all: true,
             failed,
             work,
+            ..Default::default()
         });
     }
-    let n = dirty.images.len();
-    *dirty = ViewDirty {
-        images: vec![KeySet::default(); n],
-        rebuild: p.rebuild,
-        ..Default::default()
-    };
+    let looked_up = take_looked_up(dirty, p.rebuild);
     Ok(Refreshed {
         units: p.units.unwrap_or_default(),
         partial: p.partial,
         all: false,
         failed,
         work,
+        looked_up,
+        reached: out.reached,
     })
+}
+
+/// Empties `dirty` once its refresh is through (a pending rebuild stays) and returns the keys the
+/// refresh looked up in the materialized rows: they move, nothing is copied.
+fn take_looked_up(dirty: &mut ViewDirty, rebuild: bool) -> ViewDirty {
+    let n = dirty.images.len();
+    let done = std::mem::replace(
+        dirty,
+        ViewDirty {
+            images: vec![KeySet::default(); n],
+            rebuild,
+            ..Default::default()
+        },
+    );
+    ViewDirty {
+        images: done.images,
+        marks: done.marks,
+        name_pending: done.name_pending,
+        ..Default::default()
+    }
 }

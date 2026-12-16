@@ -118,6 +118,9 @@ struct Version {
     /// refresh like a lagging one, and their units handed to a `lag` entry at the next refresh
     /// (`note_refresh`) or when the retry time in the value arrives (`retry_lag`).
     behind: BTreeMap<String, Instant>,
+    /// Targets that were written from a source read of their own (#811). Empty while every target
+    /// is written by the flush.
+    own_reads: BTreeMap<String, OwnRead>,
     /// Remembered images of lookup tables without lineage (see [`Lookback`]).
     recent: Lookback,
     /// Server binlog position right after the catalog read its plan was made from (see
@@ -143,6 +146,25 @@ fn table_from_build(started: &Position, catalog_head: Option<&Position>) -> Posi
         Some(h) if h > started => h.clone(),
         _ => started.clone(),
     }
+}
+
+/// A target whose rows may come from a later source read than those of the view's other targets
+/// (#811): the retry of what it owed ([`Engine::lag_service`]), or a build that brought it alone.
+///
+/// A row that entered the view before that read and left it after is on this target only. The change
+/// that takes it out again names the row by a key of another table, and only the materialized rows say
+/// which unit that is ([`Engine::read_materialized`]): no other target holds the row, so this one is
+/// asked as well, for every change up to the end of its read.
+#[derive(Default)]
+struct OwnRead {
+    /// Rows of such a read may be in the table. Until then the entry only keeps `keys`.
+    landed: bool,
+    /// The binlog's end once the target was back in the flush, so after its read: the flush that has
+    /// read past it ends the entry ([`Engine::end_own_reads`]). `None` until a flush has asked.
+    until: Option<Position>,
+    /// The keys flushes looked up while the target was behind, so without asking it. They are looked
+    /// up again when it is back ([`Engine::lag_end`]).
+    keys: ViewDirty,
 }
 
 struct Lag {
@@ -1474,10 +1496,11 @@ struct Engine {
     /// `Config` at each handoff, so that the rebuild a failed catch-up earns cannot fire the same
     /// fault again and leave the view in a loop that never serves.
     catchup_hooks: catchup::CatchupHooks,
-    /// `(view table, target)`: targets whose materialized rows did not answer a read inside the
-    /// replay window. Only that target's own rows could name what the replay owes it, so it is
-    /// not written by that refresh and is owed the whole view ([`Self::note_refresh`]).
-    replay_unread: Vec<(String, String)>,
+    /// `(view table, target)`: targets whose materialized rows did not answer a read that only they
+    /// could answer. Such a target is not written by that refresh. It is owed the keys the refresh
+    /// looked up ([`OwnRead`]), and inside the replay window the whole view
+    /// ([`Self::note_refresh`]).
+    unread: Vec<(String, String)>,
     /// The read node role probe (`mysql::read_node`) of the node behind `src`: `Some(true)`
     /// makes the commit-order fence row — a writer-side mechanism — skip; visibility is then
     /// the GTID wait or the snapshot position. `None` until probed on this connection.
@@ -1763,6 +1786,11 @@ struct Refreshed {
     failed: Vec<(String, anyhow::Error)>,
     /// Queries and rows written, for the view's statistics.
     work: crate::stats::Work,
+    /// The keys it looked up in the materialized rows of the targets it wrote: a target that was not
+    /// asked may hold other rows under them ([`OwnRead::keys`]).
+    looked_up: ViewDirty,
+    /// A write of it may have reached a table ([`supervisor::Outcome::reached`]).
+    reached: bool,
 }
 
 /// A live refresh between [`Engine::live_begin`] and [`Engine::live_end`].

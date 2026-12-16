@@ -702,7 +702,7 @@ impl Engine {
         // window at random (#576).
         if !self.foreign_start && self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
             self.replay_until = None;
-            self.replay_unread.clear();
+            self.unread.clear();
             debug!(position = %pos, "replay window closed: the targets of every view hold the same rows again");
         }
         // Nothing has anything to store: the position the row holds did not move since the last time
