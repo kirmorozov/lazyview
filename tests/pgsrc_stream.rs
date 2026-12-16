@@ -53,10 +53,10 @@ use lazyview::datum::Datum;
 use lazyview::metrics::Metrics;
 use lazyview::pgsrc::fence::MAX_UNPROVEN;
 use lazyview::pgsrc::resume;
-use lazyview::pgsrc::slot::{cursor_text, slot_name, Slot, SlotState};
+use lazyview::pgsrc::slot::{self, cursor_text, slot_name, Slot, SlotState};
 use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport;
-use lazyview::source::FenceVerdict;
+use lazyview::source::{FenceVerdict, Flavor};
 use tokio_postgres::Client;
 
 /// The bound on one `next_item`: the keepalives arrive about twice a second on these DSNs, so a
@@ -190,13 +190,12 @@ impl Src {
         }
     }
 
-    /// The claim a restart makes for a position THIS server wrote: the whole cursor the meta store
-    /// would hold for `at` — the LSN plus the `[g=…]` field this server's own `IDENTIFY_SYSTEM`
-    /// answers, read through the product's own read (`resume::server_facts`, the same commands the
-    /// stream's connect runs, on a session of the same kind). A leg that handed the reader a bare
-    /// LSN would be testing a cursor shape no stream ever writes: the identity gate would stop it as
-    /// `Unproven` before the slot gate it means to exercise was even asked.
-    async fn claim(&self, at: u64) -> resume::Saved {
+    /// The server's own facts, read the way a stream reads them: the product's
+    /// [`resume::server_facts`], which dials a `replication=database` session of the same kind the
+    /// stream dials (same DSN reading, same startup parameters, same source-floor refusal) and asks
+    /// `IDENTIFY_SYSTEM` on it. A leg uses this instead of typing the digits, so a server that
+    /// answers differently than the fixture guessed cannot make a leg pass on its own guess.
+    async fn facts(&self) -> resume::ServerFacts {
         let opts = transport::Options {
             connect_timeout: Duration::from_secs(10),
             status_interval: Duration::from_millis(200),
@@ -204,8 +203,16 @@ impl Src {
         resume::server_facts(&self.dsn, &self.slot, &self.publication, &opts)
             .await
             .expect("the server answers its own identity")
-            .identity()
-            .saved_at(at)
+    }
+
+    /// The claim a restart makes for a position THIS server wrote: the whole cursor the meta store
+    /// would hold for `at` — the LSN plus the `[g=…]` field this server's own `IDENTIFY_SYSTEM`
+    /// answers, read through the product's own read (`resume::server_facts`, the same commands the
+    /// stream's connect runs, on a session of the same kind). A leg that handed the reader a bare
+    /// LSN would be testing a cursor shape no stream ever writes: the identity gate would stop it as
+    /// `Unproven` before the slot gate it means to exercise was even asked.
+    async fn claim(&self, at: u64) -> resume::Saved {
+        self.facts().await.identity().saved_at(at)
     }
 
     /// The slot as the server sees it, read through the product's own `Slot::current` on a session of
@@ -373,7 +380,14 @@ impl Src {
 /// Reads forward to the next transaction boundary and answers what it carried: the commit's position,
 /// the cursor text beside it, and how many row records came between the `Begin` and it.
 async fn read_commit(reader: &mut PgReader) -> (u64, String, usize) {
-    let mut rows = 0;
+    let (end, cursor, rows) = read_commit_rows(reader).await;
+    (end, cursor, rows.len())
+}
+
+/// The same wait, handing the row records back as well, so a leg can read a value out of the
+/// transaction it just waited for instead of only counting it.
+async fn read_commit_rows(reader: &mut PgReader) -> (u64, String, Vec<PgItem>) {
+    let mut rows = Vec::new();
     let started = Instant::now();
     loop {
         let item = tokio::time::timeout(RECV_WAIT, reader.next_item())
@@ -383,17 +397,18 @@ async fn read_commit(reader: &mut PgReader) -> (u64, String, usize) {
             .expect("the server does not end the session on its own");
         match item {
             PgItem::Commit { end, cursor } => {
-                assert!(rows > 0, "a boundary with no row record inside it: {end}");
+                assert!(!rows.is_empty(), "a boundary with no row record inside it: {end}");
                 return (end, cursor, rows);
             }
-            PgItem::Row { .. } => rows += 1,
+            PgItem::Row { .. } => rows.push(item),
             // A beat while waiting, or a record that cannot change a row: nothing this leg counts.
             PgItem::Heartbeat { .. } | PgItem::Other | PgItem::Truncate { .. } => {}
             PgItem::Begin { .. } => {}
         }
         assert!(
             started.elapsed() < SERVER_WAIT * 2,
-            "no transaction boundary arrived within {SERVER_WAIT:?} (rows so far: {rows})"
+            "no transaction boundary arrived within {SERVER_WAIT:?} (rows so far: {})",
+            rows.len()
         );
     }
 }
@@ -830,6 +845,424 @@ async fn pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing() {
         .await
         .expect("the re-opened session ends cleanly");
 
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+    no_rebuild.assert_still_zero(TEST);
+}
+
+/// The same digit string with one digit changed: a `system_identifier` of another cluster.
+///
+/// Changed rather than invented, because the shape matters: the field is read as digits, and the
+/// stop has to be the one that fires on *a different cluster*, not the one that fires on garbage
+/// (which is the `Unproven` arm, and the next leg pins that separately).
+fn another_cluster(system_identifier: &str) -> String {
+    let mut digits: Vec<char> = system_identifier.chars().collect();
+    let last = digits.last_mut().expect("a system_identifier is never empty");
+    *last = if *last == '0' { '1' } else { '0' };
+    digits.into_iter().collect()
+}
+
+/// GATE ONE, live: a saved cursor whose `[g=…]` names **another cluster** is a clean stop — while
+/// the slot row beside it is perfectly usable.
+///
+/// This is the case the slot check cannot see and the reason the guard is not an extra: the same
+/// `pg_replication_slots` row answers `Usable` here (the leg asserts exactly that, through the
+/// product's own [`slot::admission`]), because a slot restored onto another server — a base backup,
+/// a restored snapshot, a DSN that silently reaches a different container — keeps its name and its
+/// `confirmed_flush_lsn` while none of the WAL behind the saved position exists any more. Resuming
+/// on that row is a stream that starts at the slot's point, skips everything between, and leaves
+/// views that report themselves fresh.
+///
+/// A stop has to be worth reading, so the leg checks the whole contract: one line, naming BOTH
+/// digit strings and the one way out; the slot untouched in every column the stop could move; the
+/// cursor not advanced; and `full_rebuilds` unmoved.
+#[tokio::test]
+async fn pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing() {
+    const TEST: &str = "pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing";
+    let Some(src) = Src::new(TEST, "other-cluster").await else {
+        return;
+    };
+    let no_rebuild = NoRebuild::start();
+    let made = src.create_slot().await;
+    let before = src
+        .row()
+        .await
+        .expect("our own slot is readable")
+        .expect("the slot is there");
+    // The position the slot itself would restore at: the claim is AT the slot's point, so the slot
+    // half of the question is silent and only the cluster can be what stops this stream.
+    let at = before
+        .confirmed_flush_lsn
+        .expect("a logical slot of this floor has a flush position from its create");
+    assert!(
+        made > 0,
+        "the create answered a consistent point: {made}"
+    );
+
+    let facts = src.facts().await;
+    let mut foreign = facts.identity();
+    foreign.system_identifier = another_cluster(&facts.system_identifier);
+    let claim = foreign.saved_at(at);
+
+    // The half the slot gate has, answered by the product's own function on the row the server
+    // printed: nothing about this slot objects. Without this line the leg could pass on a slot the
+    // slot gate itself was refusing, and prove nothing about the identity check.
+    assert_eq!(
+        slot::admission(Some(&before), Some(at)),
+        slot::ResumeVerdict::Usable,
+        "the stop below must be the identity's doing: {before:?}"
+    );
+
+    let e = PgReader::connect(&src.config(ResumeFrom::Saved(claim)))
+        .await
+        .err()
+        .expect("a cursor from another cluster is no stream");
+    let line = format!("{e:#}");
+    for want in [
+        src.slot.as_str(),
+        facts.system_identifier.as_str(),
+        foreign.system_identifier.as_str(),
+        "cannot be replayed",
+        "LAZYVIEW_START_MODE=rebuild",
+        "lazyview never does that by itself",
+    ] {
+        assert!(
+            line.contains(want),
+            "the operator's line must carry {want}:\n{line}"
+        );
+    }
+    assert!(
+        !line.contains("no cluster identity"),
+        "this is the other-cluster stop, not the no-identity one: {line}"
+    );
+
+    // Nothing moved: same row, same positions, no walsender acquired, nothing created or dropped.
+    let after = src
+        .row()
+        .await
+        .expect("our own slot is still readable")
+        .expect("a refused start drops no slot");
+    assert_eq!(
+        after.confirmed_flush_lsn, before.confirmed_flush_lsn,
+        "a stop by the identity gate moves the slot nowhere: {after:?}"
+    );
+    assert_eq!(after.restart_lsn, before.restart_lsn, "{after:?}");
+    assert!(
+        !after.active,
+        "a stopped stream never became the slot's active pid: {after:?}"
+    );
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+    no_rebuild.assert_still_zero(TEST);
+}
+
+/// GATE ONE, live: a cursor that carries no identity at all is a stop that names the row which has
+/// to save one — and it is a DIFFERENT line from the other-cluster stop, because the server said
+/// nothing here, we did.
+///
+/// This is every status row written before a stream ever carried the field, and every row a human
+/// edited: the position is real, the cluster it belongs to is unknown, and resuming on it would be
+/// trusting a number nobody can attribute. The stop must therefore be legible as "save the identity"
+/// rather than as "your cluster is wrong", and it must be a stop rather than the `GoOn` that a
+/// matching identity gets.
+#[tokio::test]
+async fn pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_saves_it() {
+    const TEST: &str =
+        "pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_saves_it";
+    let Some(src) = Src::new(TEST, "no-identity").await else {
+        return;
+    };
+    let no_rebuild = NoRebuild::start();
+    src.create_slot().await;
+    let before = src
+        .row()
+        .await
+        .expect("our own slot is readable")
+        .expect("the slot is there");
+    let at = before
+        .confirmed_flush_lsn
+        .expect("a logical slot of this floor has a flush position from its create");
+
+    let unproven = resume::Saved {
+        at,
+        system_identifier: None,
+        database: None,
+        timeline: None,
+    };
+    // The same silence as the leg above refuses to be: nothing about the slot objects either, so the
+    // stop is the missing identity's alone.
+    assert_eq!(
+        slot::admission(Some(&before), Some(at)),
+        slot::ResumeVerdict::Usable,
+        "the stop below must be the missing identity's doing: {before:?}"
+    );
+
+    let e = PgReader::connect(&src.config(ResumeFrom::Saved(unproven)))
+        .await
+        .err()
+        .expect("a position no run can attribute to a server is no stream");
+    let line = format!("{e:#}");
+    for want in [
+        "identity",
+        "_lazyview_status",
+        "binlog_cursor",
+        "LAZYVIEW_START_MODE=rebuild",
+        "lazyview never does that by itself",
+    ] {
+        assert!(
+            line.contains(want),
+            "the operator's line must carry {want}:\n{line}"
+        );
+    }
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+    no_rebuild.assert_still_zero(TEST);
+}
+
+/// The upgrade case, live: a cursor saved by an older build — the cluster id and the database, and
+/// **no timeline at all** — resumes, and the first position this run saves carries the timeline.
+///
+/// This is the line between a guard and a wall. Every status row written before the timeline joined
+/// the carried field looks like this, and refusing them would stop every existing deployment on an
+/// upgrade for no safety at all: the identity HAS been compared, and the branch rule simply has no
+/// timeline to judge — inventing one would fail every promoted server on an ordinary same-server
+/// restart. So the verdict is `GoOn`, the stream starts, and the row stops looking like that at its
+/// first save: the position this run persists is rendered with the timeline the session answered,
+/// which is what the next restart's branch rule can judge.
+#[tokio::test]
+async fn pgsrc_stream_an_older_cursor_without_a_timeline_resumes() {
+    const TEST: &str = "pgsrc_stream_an_older_cursor_without_a_timeline_resumes";
+    let Some(src) = Src::new(TEST, "pre-timeline").await else {
+        return;
+    };
+    let no_rebuild = NoRebuild::start();
+    src.create_slot().await;
+    let before = src
+        .row()
+        .await
+        .expect("our own slot is readable")
+        .expect("the slot is there");
+    let at = before
+        .confirmed_flush_lsn
+        .expect("a logical slot of this floor has a flush position from its create");
+    let facts = src.facts().await;
+
+    // What `resume::saved` answers for an H1-era cursor text: the two facts H1 wrote, and no
+    // timeline. Built as that function leaves it, so the leg tests the row shape and not a hope.
+    let older = resume::Saved {
+        at,
+        system_identifier: Some(facts.system_identifier.clone()),
+        database: Some(facts.database.clone()),
+        timeline: None,
+    };
+    assert_eq!(
+        resume::verdict(&older, &facts),
+        resume::ServerIdentity::GoOn,
+        "a compared identity with no timeline to judge is a resume, not an upgrade wall"
+    );
+
+    let mut reader = PgReader::connect(&src.config(ResumeFrom::Saved(older)))
+        .await
+        .unwrap_or_else(|e| panic!("a cursor with a matching cluster id resumes: {e:#}"));
+    src.insert(1, "after the upgrade").await;
+    let (end, _, rows) = read_commit(&mut reader).await;
+    assert_eq!(rows, 1, "the stream delivers the transaction");
+
+    // And the save it makes from here is not the row it started on: the same position, rendered
+    // with the timeline this session answered — the fact the next restart's branch rule reads.
+    let saved_text = reader.cursor_at(end);
+    assert_eq!(
+        saved_text,
+        format!(
+            "{}[g={}:{}:timeline={}]",
+            cursor_text(end),
+            facts.system_identifier,
+            facts.database,
+            facts.timeline
+        ),
+        "the first save after an old cursor carries the timeline, in the flavor's one grammar"
+    );
+    assert_eq!(
+        resume::saved(&Flavor::Postgres.parse_cursor(&saved_text).expect("its own text")),
+        Some(facts.identity().saved_at(end)),
+        "and the guard reads that text back as the claim the stream meant to make"
+    );
+
+    reader
+        .close()
+        .await
+        .expect("the session ends cleanly");
+    src.released().await;
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+    no_rebuild.assert_still_zero(TEST);
+}
+
+/// The round trip the whole guard rests on, live end to end: what a stream SAVES is what its own
+/// CHECK reads.
+///
+/// The two halves are written by different code — the save side renders a position through
+/// [`resume::ClusterIdentity::cursor_text`], the check side parses it back in [`resume::saved`] and
+/// judges it in [`resume::verdict`] — and a lib test that hands the check a string it wrote itself
+/// proves only that the two agree with each other. Here the digits come from a server: the text is
+/// the one this stream would persist, the facts are the one this server answered, the verdict is the
+/// product's own, and then a second run really resumes on that text and delivers the next
+/// transaction and only that one.
+#[tokio::test]
+async fn pgsrc_stream_a_restarted_stream_resumes_on_the_cursor_it_saved() {
+    const TEST: &str = "pgsrc_stream_a_restarted_stream_resumes_on_the_cursor_it_saved";
+    let Some(src) = Src::new(TEST, "round-trip").await else {
+        return;
+    };
+    let no_rebuild = NoRebuild::start();
+    let mut reader = PgReader::connect(&src.config(ResumeFrom::FirstStream))
+        .await
+        .expect("the first stream of a slot of this instance's name");
+    src.insert(1, "before the restart").await;
+    let (end, item_cursor, rows) = read_commit(&mut reader).await;
+    assert_eq!(rows, 1);
+    assert_eq!(
+        item_cursor,
+        cursor_text(end),
+        "the item hands the core a bare coordinate: a carried field in a `Position::file` would \
+         normalize to no position at all"
+    );
+
+    // The text this run would persist for that position, and the claim the next run reads out of it.
+    let saved_text = reader.cursor_at(end);
+    let facts = src.facts().await;
+    assert_eq!(
+        saved_text,
+        format!(
+            "{}[g={}:{}:timeline={}]",
+            cursor_text(end),
+            facts.system_identifier,
+            facts.database,
+            facts.timeline
+        ),
+        "the saved cursor names its cluster, its database and its branch, in the flavor's grammar"
+    );
+    let claim = resume::saved(&Flavor::Postgres.parse_cursor(&saved_text).expect("its own text"))
+        .expect("a position to check");
+    assert_eq!(
+        claim,
+        facts.identity().saved_at(end),
+        "save side and check side are one claim, from the server's own digits"
+    );
+    assert_eq!(
+        resume::verdict(&claim, &facts),
+        resume::ServerIdentity::GoOn,
+        "and the server that is asked to serve it agrees it wrote the position"
+    );
+
+    reader
+        .close()
+        .await
+        .expect("the first run ends");
+    src.released().await;
+
+    // The outage: one transaction committed with nobody streaming, which the restart owes the views.
+    src.insert(2, "during the outage").await;
+    let confirmed_before = src.confirmed().await;
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(claim)))
+        .await
+        .unwrap_or_else(|e| panic!("the stream re-opens on the cursor it saved: {e:#}"));
+    let (first, _, rows) = read_commit_rows(&mut again).await;
+    assert_eq!(rows.len(), 1, "the whole transaction, and only it");
+    assert!(
+        first > end,
+        "the first transaction after the resume point is the one committed during the outage: {} \
+         over the saved {}",
+        cursor_text(first),
+        cursor_text(end)
+    );
+    assert_eq!(
+        row_id(&again, &rows[0]),
+        2,
+        "the row the outage committed is the one the views were missing"
+    );
+    assert_eq!(
+        src.confirmed().await,
+        confirmed_before,
+        "resuming moves nothing: only an ack moves the slot"
+    );
+    again
+        .close()
+        .await
+        .expect("the re-opened session ends cleanly");
+    assert!(src.drop_slot().await, "the leg's own slot is removed");
+    no_rebuild.assert_still_zero(TEST);
+}
+
+/// GATE TWO, live, the shape an operator actually causes: drop the slot, make it again, commit
+/// nothing — and the resume stops naming BOTH positions.
+///
+/// `tests/pgsrc_stream.rs`'s other ahead-of-cursor leg reaches the same verdict with the operator's
+/// own `pg_replication_slot_advance`. This one reaches it the way a slot is really recreated after
+/// a loss, and it is the case that the "NULL for a fresh slot" belief used to answer wrongly: a
+/// fresh logical slot is NOT without a position — the create answers its consistent point and the
+/// row prints it as `confirmed_flush_lsn` the moment the statement returns (measured on pg17.12:
+/// `0/30D1840`), so the recreated slot sits AHEAD of the saved cursor and every change in between
+/// would be skipped in silence. Nothing needs to be committed for that to be true, which is what
+/// makes this leg's setup so short.
+#[tokio::test]
+async fn pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions() {
+    const TEST: &str = "pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions";
+    let Some(src) = Src::new(TEST, "recreated").await else {
+        return;
+    };
+    let no_rebuild = NoRebuild::start();
+    let saved = src.create_slot().await;
+    assert!(src.drop_slot().await, "the leg's trigger: the slot is gone");
+    // Re-made, and NOTHING committed since: the new slot's restored point is its own consistent
+    // point, which is ahead of the position the saved cursor claims.
+    let made = src.create_slot().await;
+    let row = src
+        .row()
+        .await
+        .expect("our own slot is readable")
+        .expect("the recreated slot is there");
+    let restored = row
+        .confirmed_flush_lsn
+        .expect("a fresh logical slot of this floor answers its consistent point, not NULL");
+    assert!(
+        restored >= made,
+        "the row prints the position the create answered: {restored:?} against {made:?}"
+    );
+    assert!(
+        restored > saved,
+        "the leg's premise: a recreated slot is restored ahead of the saved cursor ({restored} \
+         against {saved}) — which is exactly what a fresh slot has a position for"
+    );
+
+    let e = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(saved).await)))
+        .await
+        .err()
+        .expect("a resume that would silently skip the changes in between does not start");
+    let line = format!("{e:#}");
+    for want in [
+        src.slot.as_str(),
+        &cursor_text(restored),
+        &cursor_text(saved),
+        "PostgreSQL only ever moves a slot forward",
+        "does not rebuild the view from scratch",
+        "LAZYVIEW_START_MODE=rebuild",
+        "lazyview never does that by itself",
+    ] {
+        assert!(
+            line.contains(want),
+            "the operator's line must carry {want}:\n{line}"
+        );
+    }
+    let after = src
+        .row()
+        .await
+        .expect("the recreated slot is still readable")
+        .expect("the stop dropped nothing");
+    assert_eq!(
+        after.confirmed_flush_lsn, row.confirmed_flush_lsn,
+        "a stop moves the slot nowhere: {after:?}"
+    );
+    assert!(
+        !after.active,
+        "and never became its active pid: {after:?}"
+    );
     assert!(src.drop_slot().await, "the leg's own slot is removed");
     no_rebuild.assert_still_zero(TEST);
 }

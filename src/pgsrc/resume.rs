@@ -89,9 +89,10 @@ pub struct Saved {
     /// [`super::slot`], not of this module.
     pub database: Option<String>,
     /// The `timeline=` part of the carried field: the branch this position was written on, as the
-    /// streaming session's `IDENTIFY_SYSTEM` answered it. A stream writes it ([`ServerFacts::cursor_text`]);
-    /// `None` is a cursor written before the field existed, or one edited by hand — and the branch
-    /// rule then has no timeline to judge, which [verdict] answers by going on (the identity has been
+    /// streaming session's `IDENTIFY_SYSTEM` answered it. A stream writes it (every persisted
+    /// position of a stream comes from [`ClusterIdentity::cursor_text`]); `None` is a cursor written
+    /// before the field existed, or one edited by hand — and the branch rule then has no timeline to
+    /// judge, which [verdict] answers by going on (the identity has been
     /// compared) rather than by inventing one.
     pub timeline: Option<u32>,
 }
