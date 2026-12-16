@@ -842,6 +842,7 @@ chaos               common::                                        none tests/c
 chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
+soak                soak_source_pause                               soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 binlog_stream       *                                               cells cluster
@@ -1305,7 +1306,7 @@ explain() {
   echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
   echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
-  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
+  echo "- soak: soak (soak_smoke_30m bounded to 5 min, then soak_source_pause, 2 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the four both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, and the two dead-target cases of #789 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"

@@ -1546,6 +1546,47 @@ pub fn txn_retryable(e: &anyhow::Error, duplicate_ok: bool) -> bool {
         || super::is_transient(e)
 }
 
+/// Whether `e` says the session is gone: the codes a server ends a session with, or a transient
+/// failure that carries no server answer at all (the socket closed under the statement).
+fn session_lost(e: &anyhow::Error) -> bool {
+    match server_code(e) {
+        Some(code) => matches!(code, 1053 | 1927 | 2006 | 2013 | 3169 | 4031),
+        None => super::is_transient(e),
+    }
+}
+
+/// Replaces a dead session by a new one to the same server, waiting while the server is down (the
+/// soak's source pause stops its container). `Conn::reset` cannot: it sends `COM_RESET_CONNECTION`
+/// over the very socket that is closed.
+async fn reconnect(conn: &mut Conn) -> Result<()> {
+    let opts = conn.opts().clone();
+    let fresh = std::sync::Mutex::new(None);
+    super::wait_until(
+        "the server to accept a new session",
+        super::t_catchup(),
+        || async {
+            match Conn::new(opts.clone()).await {
+                Ok(c) => {
+                    *fresh.lock().unwrap() = Some(c);
+                    Ok(true)
+                }
+                Err(e) => {
+                    let e = anyhow::Error::from(e);
+                    if super::is_transient(&e) {
+                        Ok(false)
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        },
+    )
+    .await?;
+    let fresh = fresh.into_inner().unwrap();
+    *conn = fresh.context("reconnect: the wait ended without a session")?;
+    Ok(())
+}
+
 /// Runs one transaction, retrying the whole transaction on deadlock / lock wait timeout, and on
 /// a duplicate key for transactions that delete a row and re-create it by the same primary key
 /// (`retry_duplicate`): MySQL 26.x checks and cascades foreign keys in the SQL layer
@@ -1554,12 +1595,16 @@ pub fn txn_retryable(e: &anyhow::Error, duplicate_ok: bool) -> bool {
 /// although the same transaction just deleted the row. Reproduced with two writers replaying
 /// the fk ops and a third session creating and dropping views and tables: 19 and 2 errors in
 /// 3,000 transactions on 26.7 (durable / local settings), none without the DDL, none on 8.4.
+/// A session that dies under the transaction (a server restart) is replaced ([`reconnect`]) and the
+/// transaction runs again. Its outcome was open: if the commit landed and only its answer was lost,
+/// the re-run meets its own rows, so a duplicate key after a lost session means it is done.
 /// A batch in XA form (see [`xa_branch`]) skips this loop and goes to [`run_xa_txn`].
 pub async fn run_txn(conn: &mut Conn, t: &Txn) -> Result<()> {
     if let Some(xid) = xa_branch(t) {
         return run_xa_txn(conn, t, xid).await;
     }
     let mut attempt = 0;
+    let mut lost = false;
     loop {
         attempt += 1;
         let res: Result<()> = async {
@@ -1575,8 +1620,17 @@ pub async fn run_txn(conn: &mut Conn, t: &Txn) -> Result<()> {
         .await;
         match res {
             Ok(()) => return Ok(()),
+            Err(e) if session_lost(&e) && attempt < 30 => {
+                reconnect(conn).await.with_context(|| {
+                    format!("transaction '{}' lost its session: {e:#}", t.label)
+                })?;
+                lost = true;
+            }
             Err(e) => {
                 let _ = conn.query_drop("ROLLBACK").await;
+                if lost && server_code(&e) == Some(1062) {
+                    return Ok(());
+                }
                 if txn_retryable(&e, t.retry_duplicate) && attempt < 30 {
                     tokio::time::sleep(Duration::from_millis(5 * attempt)).await;
                     continue;
@@ -1642,20 +1696,20 @@ fn xa_commits(t: &Txn) -> bool {
 /// ([`server_code`], never message text): `1213`/`1205` (deadlock, lock wait — the branch
 /// survives but its work is gone), `1402` (unknown XID — the branch is not there), `1613`/`1614`
 /// (the server rolled the branch back) and the `1399` (XAER_RMFAIL) that follows them when the
-/// next XA statement meets the lost state. Anything else is fatal, as before. Before every
+/// next XA statement meets the lost state; a session that died under the branch is replaced first
+/// ([`reconnect`]). Anything else is fatal, as before. Before every
 /// re-run [`xa_kill_branch`] drops any branch of this xid in any state (the ids are unique per
 /// batch, so a branch under it can only come from this batch's own earlier attempt) — the
-/// re-run therefore cannot double-apply and cannot meet a duplicate xid. The batch counts as
+/// re-run therefore cannot meet a duplicate xid. The batch counts as
 /// *done* without a re-run only when the kill found no branch and the failing statement was the
 /// commit: for the two-phase shape `PREPARE` was acknowledged, so a branch that is gone was
 /// committed (only this harness ever resolves a prepared branch, and a prepared branch does not
-/// vanish on its own); for `ONE PHASE` (which commits without an acknowledged prepare) only a
-/// lost ack — no server code at all, on a session that did not have to reconnect — reads as a
-/// committed success, because a statement the server answered with a code did not commit.
+/// vanish on its own). `ONE PHASE` commits without an acknowledged prepare, so nothing tells a lost
+/// answer from a lost commit: it runs again. Its rows are upserts, and a view follows the source
+/// whichever of the two it was.
 async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
     let last = t.stmts.len() - 1;
     let two_phase_commit = xa_commits(t) && !t.stmts[last].contains("ONE PHASE");
-    let one_phase = !two_phase_commit && xa_commits(t);
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -1671,33 +1725,30 @@ async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
         match res {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let retryable = matches!(
-                    server_code(&e),
-                    Some(1213 | 1205 | 1399 | 1402 | 1613 | 1614)
-                );
+                let lost = session_lost(&e);
+                let retryable = lost
+                    || matches!(
+                        server_code(&e),
+                        Some(1213 | 1205 | 1399 | 1402 | 1613 | 1614)
+                    );
                 if !retryable || attempt >= 30 {
                     return Err(e).with_context(|| {
                         format!("transaction '{}' failed (attempt {attempt})", t.label)
                     });
                 }
                 XA_ROLLED_BACK_RETRIES.fetch_add(1, Ordering::Relaxed);
-                let present = xa_kill_branch(conn, xid).await;
-                // The session must answer plain SQL again: a dead one (container restart, KILL
-                // CONNECTION) is reconnected by the reset — and a session that had to reconnect
-                // makes the one-phase commit's outcome unknowable, so only the two-phase shape
-                // may still be read as committed.
-                let reconnected = if rows(conn, "SELECT 1").await.is_err() {
-                    conn.reset()
-                        .await
-                        .context("xa recovery: reconnecting after the branch was lost")?;
-                    true
-                } else {
-                    false
+                // The kill needs a live session: "no such branch" may only come from a server that
+                // answered, or a prepared branch would read as committed and stay behind.
+                if lost {
+                    reconnect(conn).await.context("xa recovery")?;
+                }
+                let present = loop {
+                    match xa_kill_branch(conn, xid).await {
+                        Ok(present) => break present,
+                        Err(_) => reconnect(conn).await.context("xa recovery")?,
+                    }
                 };
-                let committed = at == last
-                    && !present
-                    && (two_phase_commit
-                        || (one_phase && server_code(&e).is_none() && !reconnected));
+                let committed = at == last && !present && two_phase_commit;
                 if committed {
                     return Ok(());
                 }
@@ -1714,13 +1765,19 @@ async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
 /// across the retry and makes the re-run apply the branch exactly once. Expected refusals
 /// (1402 unknown XID, 1399 wrong state) just mean "not there in that state"; the pair of
 /// statements covers every state by construction, so no `XA RECOVER` (and its
-/// `XA_RECOVER_ADMIN` privilege) is needed.
-async fn xa_kill_branch(conn: &mut Conn, xid: &str) -> bool {
+/// `XA_RECOVER_ADMIN` privilege) is needed. `Err` is a session that died: no answer either way.
+async fn xa_kill_branch(conn: &mut Conn, xid: &str) -> Result<bool> {
     // `XA END` first: an ACTIVE branch accepts it and becomes IDLE, where the rollback reaches
     // it; from there 1399/1402 are the expected "nothing to end" answers.
-    let ended = exec(conn, &format!("XA END '{xid}'")).await.is_ok();
-    let rolled = exec(conn, &format!("XA ROLLBACK '{xid}'")).await.is_ok();
-    ended || rolled
+    let mut there = false;
+    for stmt in [format!("XA END '{xid}'"), format!("XA ROLLBACK '{xid}'")] {
+        match exec(conn, &stmt).await {
+            Ok(()) => there = true,
+            Err(e) if session_lost(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(there)
 }
 
 /// Runs `n` batches from `wl` on `conn`; returns the number of transactions executed.

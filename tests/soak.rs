@@ -8,7 +8,7 @@ mod common;
 
 use anyhow::{ensure, Result};
 use common::oracle::fingerprint;
-use common::soakchaos::{plan, run_event, soak_chaos_per_h, ChaosRun};
+use common::soakchaos::{plan, run_event, soak_chaos_per_h, soak_containers, Chaos, ChaosRun};
 use common::soakcheck::{
     quiesce_and_check, run_dir, scan_warns, soak_check_s, Attribution, Check, CheckRow, Ledger,
     Report, Window,
@@ -200,24 +200,31 @@ fn soak_long() {
     soak_mode("long");
 }
 
-/// One body, two parameter sets (S3.4): CI's nightly smoke exercises the long run's code.
+/// The one event the smoke cannot perform, on its own: the source's container stops and starts under
+/// the writers, and the run goes on for two minutes with a check after it. Without this test only
+/// the long run reaches it, which CI never runs, and both long runs of 2026-11-21 ended there. It
+/// needs a server it may stop (`LAZYVIEW_TEST_SOAK_CONTAINERS`): `soak-pr` of `ci.yml` has its own.
+#[test]
+fn soak_source_pause() {
+    soak_mode("source_pause");
+}
+
+/// One body, three parameter sets (S3.4): CI's smoke and pause exercise the long run's code.
 fn soak_mode(mode: &'static str) {
-    let smoke = mode == "smoke";
-    let (minutes, per_hour, sizes, check_s) = if smoke {
-        (
+    let (minutes, per_hour, sizes, check_s) = match mode {
+        "smoke" => (
             soak_minutes().unwrap_or(SMOKE_MINUTES),
             SMOKE_CHAOS_PER_H,
             Sizes::tiny(),
             60.min(soak_check_s()),
-        )
-    } else {
-        let hours = soak_hours();
-        (
-            soak_minutes().unwrap_or_else(|| hours.saturating_mul(60)),
+        ),
+        "source_pause" => (2, 0, Sizes::tiny(), 60),
+        _ => (
+            soak_minutes().unwrap_or_else(|| soak_hours().saturating_mul(60)),
             soak_chaos_per_h(),
             Sizes::scaled(),
             soak_check_s(),
-        )
+        ),
     };
     // F12: `run_timeout()` (`mod.rs:165`) would stop the scenario after 900 s × scale, so the run
     // sets its own timeout — its own duration plus 30 minutes of margin — *before* `scenario`.
@@ -231,14 +238,11 @@ fn soak_mode(mode: &'static str) {
             .ok()
             .map(|v| v.trim().to_string());
         if switch.as_deref() != Some(mode) {
-            ctx.skip(&format!(
-                "set LAZYVIEW_TEST_SOAK={mode} to run the {}",
-                if smoke {
-                    "30-minute smoke"
-                } else {
-                    "long soak"
-                }
-            ));
+            ctx.skip(&format!("set LAZYVIEW_TEST_SOAK={mode} to run it"));
+            return Ok(());
+        }
+        if mode == "source_pause" && soak_containers().is_none() {
+            ctx.skip("set LAZYVIEW_TEST_SOAK_CONTAINERS to a server of its own to stop");
             return Ok(());
         }
         let dir = run_dir();
@@ -259,28 +263,32 @@ fn soak_mode(mode: &'static str) {
             }
             Err(_) => ctx.sub_seed("soak"),
         };
+        // T7: the random toxic joins the schedule only in the long mode, only when the run
+        // opted in, and only when the host's daemon is there to serve it (D6: never the smoke).
+        let network = mode == "long" && soak_toxi() && toxi::endpoint().is_some();
+        let events = if mode == "source_pause" {
+            vec![(Duration::from_secs(10), Chaos::SourcePause)]
+        } else {
+            plan(seed, minutes, per_hour, network)
+        };
         let mut report = Report::new(mode, seed, &ctx.server().base_dsn, ctx.flavor());
         let mut logs: Vec<PathBuf> = Vec::new();
         ctx.log(format!(
             "soak {mode}: {minutes} min, seed {seed:#x}, {} views, {} writers at TPS {}, check \
-             every {check_s}s, {} chaos events/h → {}",
+             every {check_s}s, {} chaos events → {}",
             soak_views().len(),
             soak_writers(),
             soak_rate(),
-            per_hour,
+            events.len(),
             dir.display()
         ));
-        // T7: the random toxic joins the schedule only in the long mode, only when the run
-        // opted in, and only when the host's daemon is there to serve it (D6: never the smoke).
-        let network = !smoke && soak_toxi() && toxi::endpoint().is_some();
         let out = soak_run(
             &ctx,
             seed,
             minutes,
-            per_hour,
+            &events,
             check_s,
             sizes,
-            network,
             &mut report,
             &mut logs,
         )
@@ -327,10 +335,9 @@ async fn soak_run(
     ctx: &Ctx,
     seed: u64,
     minutes: u32,
-    per_hour: u32,
+    events: &[(Duration, Chaos)],
     check_s: u64,
     sizes: Sizes,
-    network: bool,
     report: &mut Report,
     logs: &mut Vec<PathBuf>,
 ) -> Result<()> {
@@ -364,7 +371,6 @@ async fn soak_run(
     let mut writers = PacedWriters::start(&db, &ids, seed, n_writers, per_writer);
     let began = Instant::now();
     let deadline = began + Duration::from_secs(u64::from(minutes) * 60);
-    let events = plan(seed, minutes, per_hour, network);
     let mut next_check = began + Duration::from_secs(check_s);
     let mut window = Window::now(&eng);
     // The run owns its engine until the tail. `run_event` takes it and hands back the one to

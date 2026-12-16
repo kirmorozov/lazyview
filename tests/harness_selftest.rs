@@ -393,6 +393,58 @@ fn selftest_duplicate_key_retry() {
     });
 }
 
+/// A writer whose session dies goes on with a new one, inside an XA branch too. The long soak stops
+/// its source's container under the paced writers (`Chaos::SourcePause`), and both runs of
+/// 2026-11-21 ended there: the retry kept using the closed connection. `KILL` closes it the same way,
+/// before the first statement, so every shape of the workload meets it.
+#[test]
+fn selftest_writer_replaces_a_dead_session() {
+    scenario("selftest_dead", |ctx| async move {
+        let db = ctx.new_db("selftest_dead").await?;
+        let mut other = db.conn().await?;
+        exec(
+            &mut other,
+            "CREATE TABLE entity (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+        )
+        .await?;
+        let xid = format!("{}-dead", db.name);
+        let insert = |id: i32| format!("INSERT INTO entity VALUES ({id}, 'item')");
+        let shapes: [Vec<String>; 4] = [
+            vec![insert(1)],
+            vec![insert(2), insert(3)],
+            vec![
+                format!("XA START '{xid}'"),
+                insert(4),
+                format!("XA END '{xid}'"),
+                format!("XA PREPARE '{xid}'"),
+                format!("XA COMMIT '{xid}'"),
+            ],
+            vec![
+                format!("XA START '{xid}'"),
+                insert(5),
+                format!("XA END '{xid}'"),
+                format!("XA COMMIT '{xid}' ONE PHASE"),
+            ],
+        ];
+        let mut c = db.conn().await?;
+        for (i, stmts) in shapes.into_iter().enumerate() {
+            exec(&mut other, &format!("KILL {}", c.id())).await?;
+            let txn = Txn {
+                label: format!("shape {i}"),
+                stmts,
+                rollback: false,
+                retry_duplicate: false,
+            };
+            run_txn(&mut c, &txn).await?;
+        }
+        ensure!(
+            scalar_i64(&mut other, "SELECT COUNT(*) FROM entity").await? == 5,
+            "every transaction applied once"
+        );
+        Ok(())
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The soak checks' pure parts (S2.8 of `tmp/out/lvs-soak/breakdown.md`): no server, no engine.
 // ---------------------------------------------------------------------------------------------
