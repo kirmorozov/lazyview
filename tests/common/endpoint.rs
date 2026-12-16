@@ -159,6 +159,13 @@ impl Endpoint {
         open.find(|(_, h)| !h.is_finished()).map(|(n, _)| *n)
     }
 
+    /// Every connection a client holds open right now: in a silence, the connects that wait.
+    pub fn pending(&self) -> Vec<u64> {
+        let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
+        let open = r.open.iter().filter(|(_, h)| !h.is_finished());
+        open.map(|(n, _)| *n).collect()
+    }
+
     /// Whether the client of connection `n` still holds it open.
     pub fn waits(&self, n: u64) -> bool {
         let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());

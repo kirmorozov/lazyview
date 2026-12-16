@@ -1658,6 +1658,17 @@ impl Engine {
                 ) {
                     g.failures = 0;
                     g.retry_at = Instant::now();
+                    // #811: what it was not asked for waits until the group empties, and a slow target
+                    // under load can stay a little behind for good. Past the target's own share the
+                    // keys go as its key sets go: it owes the whole view, which the build fills.
+                    let kept = l.own_key_bytes(&t);
+                    if kept > self.cfg.mem.lag_target_bytes {
+                        self.lag_shed_to_build(i, &name, &t, &mut g, kept);
+                        if let Some(l) = self.slots[i].live.as_mut() {
+                            l.lag.insert(t, g);
+                        }
+                        return;
+                    }
                     debug!(view = %name, target = %t,
                            left = g.units.ints.len() as usize + g.units.keys.len(),
                            claimed = retry.claimed_units.ints.len() as usize + retry.claimed_units.keys.len(),
