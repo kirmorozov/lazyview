@@ -14,8 +14,7 @@ use anyhow::{bail, ensure};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    percentiles, scan_warn_text, slope_kib_per_hour, soak_rss_slope_mib_h, unexpected_warns,
-    Attribution,
+    percentiles, scan_warn_text, slope_kib_per_hour, unexpected_warns, Attribution, RssTrend,
 };
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
@@ -482,10 +481,43 @@ fn selftest_slope_flat_and_growing() {
     );
     assert_eq!(slope_kib_per_hour(&[(0.0, 1)]), 0.0);
     assert_eq!(slope_kib_per_hour(&[]), 0.0);
-    // D7's default budget is 64 MiB/h: a flat run is inside it, a 1 KiB/s leak is not a leak yet.
-    assert!(slope_kib_per_hour(&flat) <= soak_rss_slope_mib_h() * 1024.0);
-    assert!(slope < soak_rss_slope_mib_h() * 1024.0);
     assert!(slope_kib_per_hour(&growing) > slope_kib_per_hour(&flat));
+}
+
+/// The leak check of a long run, on 48 hours of samples five minutes apart: noise is steady, a climb
+/// that ends with the warm-up is steady, and 10 MiB/h for two days is not, although no hour of it
+/// looks like a leak. Too few samples are no proof.
+#[test]
+fn selftest_rss_growth_of_a_long_run() {
+    let run = |mib: &dyn Fn(f64) -> f64| -> RssTrend {
+        let points: Vec<(f64, u64)> = (1u32..=576)
+            .map(|i| {
+                (
+                    f64::from(i) * 300.0,
+                    (mib(f64::from(i) / 12.0) * 1024.0) as u64,
+                )
+            })
+            .collect();
+        RssTrend::of(&points)
+    };
+    let noise = run(&|h| {
+        200.0
+            + if (h * 12.0) as u32 % 2 == 0 {
+                20.0
+            } else {
+                0.0
+            }
+    });
+    assert!(noise.steady(64.0), "{noise:?}");
+    let warm_up = run(&|h| 100.0 + 20.0 * h.min(20.0));
+    assert!(
+        warm_up.first_mib_h > 15.0 && warm_up.steady(64.0),
+        "{warm_up:?}"
+    );
+    let leak = run(&|h| 100.0 + 10.0 * h);
+    assert!((leak.growth_mib - 240.0).abs() < 2.0, "{leak:?}");
+    assert!(!leak.steady(64.0), "{leak:?}");
+    assert!(!RssTrend::of(&[(300.0, 1), (600.0, 1), (900.0, 1)]).steady(64.0));
 }
 
 /// WARN accounting (§4): a synthetic 40-line log, two allowlisted buckets (a target behind and

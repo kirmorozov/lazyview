@@ -307,6 +307,10 @@ fn soak_mode(mode: &'static str) {
         if let Err(e) = &out {
             report.checks.push(Check::failed("run", format!("{e:#}")));
         }
+        // The short modes show no trend, so there the line of the report is only a number.
+        if mode == "long" && out.is_ok() {
+            report.checks.push(report.rss_check());
+        }
         write_report(&ctx, &dir, &mut report, &logs, attribution.outages());
         out?;
         let failed: Vec<String> = report

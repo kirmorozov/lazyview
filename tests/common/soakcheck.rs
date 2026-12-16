@@ -34,10 +34,11 @@ pub fn soak_check_s() -> u64 {
         .unwrap_or(300)
 }
 
-/// `LAZYVIEW_TEST_SOAK_RSS_SLOPE_MIB_H` (D7: 64 MiB/h over the second half of the run), in
-/// [`slope_kib_per_hour`]'s KiB/hour units.
-pub fn soak_rss_slope_mib_h() -> f64 {
-    std::env::var("LAZYVIEW_TEST_SOAK_RSS_SLOPE_MIB_H")
+/// `LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB` (64): how much the process may grow over the second half of a
+/// long run ([`RssTrend`]). An amount and not a rate (lv-super ruling 2026-12-16): a rate that is
+/// noise in an hour is gigabytes in two days.
+pub fn soak_rss_growth_mib() -> f64 {
+    std::env::var("LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -242,7 +243,7 @@ pub struct Report {
     pub views: Vec<ViewRow>,
     /// Settle seconds of every check → p50/p95/max.
     pub lag_secs: Vec<f64>,
-    /// `(seconds since the run started, VmRSS KiB)`; the slope check uses the second half.
+    /// `(seconds since the run started, VmRSS KiB)`, for [`Report::rss_check`].
     pub rss: Vec<(f64, u64)>,
     pub warns: BTreeMap<String, u64>,
     pub counters: Vec<(&'static str, u64)>,
@@ -281,6 +282,49 @@ impl Report {
         sum
     }
 
+    fn rss_line(&self) -> String {
+        let t = RssTrend::of(&self.rss);
+        format!(
+            "RSS: {:.1} MiB over the second half of the run (a long run may grow {} MiB there); \
+             slope {:.1} MiB/h in the first half, {:.1} in the second, over {} samples ({} in the \
+             second half); start {} KiB, end {} KiB",
+            t.growth_mib,
+            soak_rss_growth_mib(),
+            t.first_mib_h,
+            t.second_mib_h,
+            self.rss.len(),
+            t.samples,
+            self.rss.first().map_or(0, |x| x.1),
+            self.rss.last().map_or(0, |x| x.1),
+        )
+    }
+
+    /// The leak check of a long run. The buffers the engine counts itself are in the row, so a reader
+    /// sees at once whether one of them grew.
+    pub fn rss_check(&self) -> Check {
+        let held: Vec<String> = self
+            .views
+            .iter()
+            .filter(|v| v.ids_pending + v.cascade_cached_rows > 0)
+            .map(|v| {
+                format!(
+                    "{}@{} {}/{}",
+                    v.name, v.target, v.ids_pending, v.cascade_cached_rows
+                )
+            })
+            .collect();
+        let detail = format!(
+            "{}; ids_pending/cascade_cached_rows at the last check: {} (every other view 0/0)",
+            self.rss_line(),
+            held.join(", ")
+        );
+        if RssTrend::of(&self.rss).steady(soak_rss_growth_mib()) {
+            Check::ok("rss", detail)
+        } else {
+            Check::failed("rss", detail)
+        }
+    }
+
     /// A report header for one run: the DSN goes in redacted, the version is the crate's.
     pub fn new(mode: &str, seed: u64, dsn: &str, flavor: &str) -> Report {
         Report {
@@ -294,10 +338,13 @@ impl Report {
         }
     }
 
-    /// The rows that failed (`Some(false)`); empty means the run passed.
+    /// The rows that failed (`Some(false)`), the chaos events' first; empty means the run passed. An
+    /// event goes on after its own check failed, so its row is the only trace of it: until 2026-12-16
+    /// only `checks` was read here, and such a run ended `ALL_OK` above a `FAIL` row.
     pub fn failed(&self) -> Vec<&Check> {
-        self.checks
+        self.events
             .iter()
+            .chain(&self.checks)
             .filter(|c| c.pass == Some(false))
             .collect()
     }
@@ -346,15 +393,7 @@ impl Report {
             "- lag s over {} checks: p50={p50:.2} p95={p95:.2} max={max:.2}",
             self.lag_secs.len()
         );
-        let _ = writeln!(
-            s,
-            "- RSS KiB: start={} end={} slope={:.0} KiB/h over {} samples (budget {} KiB/h)",
-            self.rss.first().map_or(0, |x| x.1),
-            self.rss.last().map_or(0, |x| x.1),
-            slope_kib_per_hour(&self.rss),
-            self.rss.len(),
-            soak_rss_slope_mib_h() * 1024.0
-        );
+        let _ = writeln!(s, "- {}", self.rss_line());
         let _ = writeln!(
             s,
             "- counters: {}",
@@ -423,6 +462,7 @@ impl Report {
 
     fn value(&self) -> serde_json::Value {
         let (p50, p95, max) = percentiles(&self.lag_secs);
+        let rss = RssTrend::of(&self.rss);
         serde_json::json!({
             "mode": self.mode,
             "flavor": self.flavor,
@@ -437,8 +477,11 @@ impl Report {
             "rss": {
                 "start_kib": self.rss.first().map_or(0, |x| x.1),
                 "end_kib": self.rss.last().map_or(0, |x| x.1),
-                "slope_kib_per_hour": slope_kib_per_hour(&self.rss),
-                "samples": self.rss.len(),
+                "first_half_mib_h": rss.first_mib_h,
+                "second_half_mib_h": rss.second_mib_h,
+                "second_half_growth_mib": rss.growth_mib,
+                "growth_budget_mib": soak_rss_growth_mib(),
+                "samples": self.rss,
             },
             "warns": self.warns,
             "xa_rolled_back_retries": self.xa_rolled_back_retries,
@@ -1313,9 +1356,44 @@ fn parse_vm_rss(status: &str) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
-/// The least-squares slope of `(seconds, KiB)` samples, in KiB/hour (§4's no-growth rule; D7's
-/// budget is [`soak_rss_slope_mib_h`] × 1024). Fewer than two samples, or samples at one instant,
-/// cannot show a trend.
+/// What a run's RSS samples say about a leak: the first half is warm-up (the caches and buffers of a
+/// fresh engine fill), so the second half alone is judged, by how much it grew in all.
+#[derive(Debug, Clone, Copy)]
+pub struct RssTrend {
+    pub first_mib_h: f64,
+    pub second_mib_h: f64,
+    /// Samples in the second half.
+    pub samples: usize,
+    /// The second half's slope times its length.
+    pub growth_mib: f64,
+}
+
+/// Fewer samples than this in the second half show no trend, so a long run that has them proves
+/// nothing about memory.
+const RSS_MIN_SAMPLES: usize = 4;
+
+impl RssTrend {
+    /// Over `(seconds since the run started, KiB)`, in time order.
+    pub fn of(points: &[(f64, u64)]) -> RssTrend {
+        let end = points.last().map_or(0.0, |p| p.0);
+        let (first, second) = points.split_at(points.partition_point(|p| p.0 < end / 2.0));
+        let second_mib_h = slope_kib_per_hour(second) / 1024.0;
+        RssTrend {
+            first_mib_h: slope_kib_per_hour(first) / 1024.0,
+            second_mib_h,
+            samples: second.len(),
+            growth_mib: second_mib_h * (end / 2.0) / 3600.0,
+        }
+    }
+
+    /// Whether the run may be called steady.
+    pub fn steady(&self, budget_mib: f64) -> bool {
+        self.samples >= RSS_MIN_SAMPLES && self.growth_mib <= budget_mib
+    }
+}
+
+/// The least-squares slope of `(seconds, KiB)` samples, in KiB/hour. Fewer than two samples, or
+/// samples at one instant, cannot show a trend.
 pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
     if points.len() < 2 {
         return 0.0;
