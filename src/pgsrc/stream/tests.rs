@@ -9,8 +9,13 @@
 
 use bytes::Bytes;
 
-use super::{gap_bytes, is_already_there, rel_id_of, Open, PgItem, PgOp};
+use super::{
+    follow, gap_bytes, is_already_there, make_room, position_at, prove_and_save, rel_id_of,
+    Flushed, Open, PgItem, PgOp, ASK_AGAIN,
+};
+use crate::pgsrc::fence::{Batch, FenceServer, MAX_UNPROVEN};
 use crate::pgsrc::transport::Event;
+use crate::source::{Cursor, FenceVerdict, Flavor, Position};
 
 /// A pgoutput row record: the tag, the relation OID, and whatever the test wants after them. The
 /// item layer reads only the first five bytes, so the rest stays as opaque as the socket's payload.
@@ -241,8 +246,8 @@ fn a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row() {
     // the session is alive, routes the truncate by the relations it names, and ignores what it has
     // no handling for.
     assert_eq!(
-        item_of(Event::Heartbeat, &mut None),
-        Some(PgItem::Heartbeat),
+        item_of(Event::Heartbeat { wal_end: 77 }, &mut None),
+        Some(PgItem::Heartbeat { wal_end: 77 }),
         "the idle session's beat is an item, so a stalled source cannot hide behind a full queue"
     );
     // The record as a publisher writes it: `'T'`, the relation count, the options byte, then one
@@ -437,4 +442,289 @@ fn an_existing_slot_is_reuse_however_many_sentences_wrap_the_answer() {
         !is_already_there(&e),
         "an invalid slot is not a reusable one: {e:#}"
     );
+}
+
+/// A segment small enough to read in a test; the rule is the same for every size.
+const SEGMENT: u64 = 0x100;
+
+/// The stream's position after `events`, through the two steps `PgReader::next_item` takes with each.
+fn walked(from: u64, events: Vec<Event>) -> u64 {
+    let (mut pos, mut open) = (position_at(from), None);
+    for e in events {
+        if let Some(item) = item_of(e, &mut open) {
+            follow(&mut pos, &item, open.is_some(), SEGMENT);
+        }
+    }
+    assert_eq!(
+        pos,
+        position_at(pos.pos),
+        "the text and the number of a position are one LSN, whichever item moved it"
+    );
+    pos.pos
+}
+
+/// The whole rule of a quiet source (#57): a beat moves the stream between transactions, by one WAL
+/// segment at least, and never back.
+#[test]
+fn a_beat_moves_an_idle_stream_by_a_whole_segment_and_an_open_transaction_not_at_all() {
+    let begin = || Event::Begin {
+        xid: 7,
+        final_lsn: 0x1_0010,
+    };
+    let beat = |wal_end| Event::Heartbeat { wal_end };
+    const AT: u64 = 0x1_0000;
+    for (what, events, want) in [
+        ("just below one segment", vec![beat(AT + SEGMENT - 1)], AT),
+        (
+            "exactly one segment",
+            vec![beat(AT + SEGMENT)],
+            AT + SEGMENT,
+        ),
+        (
+            "far above",
+            vec![beat(AT + 9 * SEGMENT + 5)],
+            AT + 9 * SEGMENT + 5,
+        ),
+        ("no position said", vec![beat(0)], AT),
+        (
+            "behind: the server reads again after a connect",
+            vec![beat(AT - 0x80)],
+            AT,
+        ),
+        (
+            "the step is measured from the last move, not from the last beat",
+            vec![beat(AT + SEGMENT), beat(AT + 2 * SEGMENT - 1)],
+            AT + SEGMENT,
+        ),
+        (
+            "below, below, above: the small steps add up",
+            vec![beat(AT + 0x40), beat(AT + 0x80), beat(AT + SEGMENT + 1)],
+            AT + SEGMENT + 1,
+        ),
+        (
+            "an open transaction holds the boundary before it",
+            vec![begin(), beat(AT + 9 * SEGMENT)],
+            AT,
+        ),
+        (
+            "also after its first rows",
+            vec![begin(), row_event(b'I', 700, AT), beat(AT + 9 * SEGMENT)],
+            AT,
+        ),
+        (
+            "its commit moves the stream by any distance",
+            vec![begin(), Event::Commit { end: AT + 0x30 }],
+            AT + 0x30,
+        ),
+        (
+            "and the beats count again behind it",
+            vec![
+                begin(),
+                Event::Commit { end: AT + 0x30 },
+                beat(AT + SEGMENT),
+                beat(AT + 0x30 + SEGMENT),
+            ],
+            AT + 0x30 + SEGMENT,
+        ),
+    ] {
+        assert_eq!(walked(AT, events), want, "{what}");
+    }
+}
+
+/// A busy server sends a beat for every stretch of WAL this stream skips, so a beat that moves nothing
+/// is the frequent case and costs nothing: no text is rendered by the reader, and the engine finds its
+/// boundary at the reader's position without building a cursor. The two numbers beside the zero are
+/// what the same questions cost as they were asked before (#57), or the zero proves nothing.
+#[test]
+fn a_beat_that_moves_nothing_allocates_nothing() {
+    use std::hint::black_box;
+    let mut pos = position_at(0x2_132f_e128);
+    let boundary = Cursor::from_position(Flavor::Postgres, &pos);
+    let beat = PgItem::Heartbeat {
+        wal_end: 0x2_132f_e128 + SEGMENT - 1,
+    };
+    let (at_head, now) = crate::alloc_measure::count(|| {
+        follow(&mut pos, black_box(&beat), false, SEGMENT);
+        black_box(&boundary).is_at(&pos)
+    });
+    let (same, before) = crate::alloc_measure::count(|| {
+        let moved = Cursor::from_position(Flavor::Postgres, black_box(&pos)) > boundary;
+        !moved && black_box(&boundary).to_position() == pos
+    });
+    crate::alloc_measure::report("a PostgreSQL beat that moves nothing", now, "2 or more");
+    assert!(at_head && same, "both forms answer the same question");
+    assert_eq!(
+        now, 0,
+        "per beat: one comparison of two integers, and no String"
+    );
+    assert!(
+        before >= 2,
+        "the old form must cost, or this measures nothing: {before}"
+    );
+}
+
+/// What a transaction's end costs: the item's text (which becomes the core's boundary, moved) and the
+/// engine's cursor. The reader's own copy goes into the buffer it already has.
+#[test]
+fn a_commit_copies_its_position_into_the_buffer_the_reader_has() {
+    use std::hint::black_box;
+    let mut pos = position_at(0x2_132f_e128);
+    let commit = PgItem::Commit {
+        end: 0x2_132f_f000,
+        cursor: crate::pgsrc::slot::cursor_text(0x2_132f_f000),
+    };
+    let ((), n) = crate::alloc_measure::count(|| {
+        follow(&mut pos, black_box(&commit), false, SEGMENT);
+    });
+    crate::alloc_measure::report("the reader's position at a commit", n, "1 or more");
+    assert_eq!(
+        n, 0,
+        "a commit's text fits the buffer of the position before it"
+    );
+    assert_eq!(
+        pos,
+        Position {
+            file: "2/132FF000".to_string(),
+            pos: 0x2_132f_f000
+        }
+    );
+}
+
+/// A server that answers with these snapshots, in order.
+struct Snapshots(std::collections::VecDeque<String>);
+
+impl FenceServer for Snapshots {
+    async fn snapshot(&mut self) -> anyhow::Result<String> {
+        self.0
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("the connection is closed"))
+    }
+}
+
+/// A full batch of commits nobody can see yet (a synchronous standby that does not answer): the reader
+/// waits a bounded moment and asks again. It never marks the batch unanswerable, never drops one of
+/// them, says so once, and says it again only for the next time it happens.
+#[tokio::test(start_paused = true)]
+async fn a_full_batch_of_invisible_commits_waits_and_is_reported_once() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Lines::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let warned = || {
+        let text = String::from_utf8(log.0.lock().expect("the log").clone()).expect("UTF-8");
+        text.matches("visible to nobody yet").count()
+    };
+
+    const N: u32 = MAX_UNPROVEN as u32;
+    let running: Vec<String> = (1..=N).map(|x| x.to_string()).collect();
+    let none_seen = format!("1:{}:{}", N + 1, running.join(","));
+    let three_left = format!("5:{}:5,6,7", N + 1);
+    let mut server = Snapshots(
+        [&none_seen, &none_seen, &three_left, &none_seen]
+            .map(String::clone)
+            .into(),
+    );
+    let mut batch = Batch::default();
+    (1..=N).for_each(|x| batch.record(x));
+
+    let asked = tokio::time::Instant::now();
+    for _ in 0..2 {
+        assert!(!make_room(&mut server, &mut batch).await.expect("an answer"));
+        assert_eq!(batch.as_slice().len(), MAX_UNPROVEN, "all of them are kept");
+        assert!(!batch.is_unsure(), "waiting is not a reason to restart");
+    }
+    assert_eq!(
+        asked.elapsed(),
+        2 * ASK_AGAIN,
+        "one bounded wait per question"
+    );
+    assert_eq!(warned(), 1, "one line, however long it lasts");
+
+    assert!(make_room(&mut server, &mut batch).await.expect("an answer"));
+    assert_eq!(batch.as_slice(), [5, 6, 7], "only the waiting ones stay");
+    (8..=N + 4).for_each(|x| batch.record(x));
+    assert!(batch.is_full());
+    assert!(!make_room(&mut server, &mut batch).await.expect("an answer"));
+    assert_eq!(warned(), 2, "the next time is a new line");
+
+    // A server that cannot be asked ends the stream; nothing is taken for proven.
+    assert!(make_room(&mut server, &mut batch).await.is_err());
+    assert!(batch.is_full());
+}
+
+/// A flush saves only on an `Exact`, and offers the ack a position only once that save is done. A
+/// refusal costs the flush and leaves the batch owed; the stream is re-opened for one reason, a
+/// transaction without an id, which no later answer can settle.
+#[tokio::test]
+async fn a_refused_flush_saves_nothing_and_acks_nothing() {
+    const THROUGH: u64 = 700;
+    let refused = |verdict, restart| Flushed {
+        verdict,
+        acked: None,
+        restart,
+    };
+    for (xids, answers, want, owed) in [
+        // 8 is still running in the server's snapshot.
+        (
+            &[7, 8][..],
+            &["8:9:8"][..],
+            refused(FenceVerdict::NotYet, false),
+            &[8][..],
+        ),
+        // The server cannot be asked.
+        (&[7, 8], &[], refused(FenceVerdict::Unknown, false), &[7, 8]),
+        (
+            &[7, 0],
+            &["9:9:"],
+            refused(FenceVerdict::Unknown, true),
+            &[],
+        ),
+    ] {
+        let mut server = Snapshots(answers.iter().map(|a| a.to_string()).collect());
+        let mut batch = Batch::default();
+        xids.iter().for_each(|x| batch.record(*x));
+        let mut saved = None;
+        let out = prove_and_save(&mut server, &mut batch, THROUGH, |at| {
+            saved = Some(at);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .expect("a refusal is a verdict, not an error that reads as a dead stream");
+        assert_eq!((out, saved), (want, None), "{xids:?}");
+        assert_eq!(batch.as_slice(), owed, "{xids:?}");
+        assert!(!batch.is_empty(), "{xids:?}: the next flush still owes it");
+    }
+
+    let mut server = Snapshots(["9:9:".to_string()].into());
+    let mut batch = Batch::default();
+    batch.record(7);
+    let failed = prove_and_save(&mut server, &mut batch, THROUGH, |_| async {
+        Err(anyhow::anyhow!("the meta store is on fire"))
+    })
+    .await;
+    assert!(failed.is_err(), "no position to ack after a failed save");
+    // The next flush has nothing left to prove, and still saves before it offers the ack.
+    let mut saved = None;
+    let out = prove_and_save(&mut server, &mut batch, THROUGH, |at| {
+        saved = Some(at);
+        std::future::ready(Ok(()))
+    })
+    .await
+    .expect("the save succeeds");
+    assert_eq!((saved, out.acked), (Some(THROUGH), Some(THROUGH)));
 }

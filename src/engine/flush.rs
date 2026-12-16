@@ -224,7 +224,7 @@ impl Engine {
                             read,
                             Ok(Some(
                                 SourceItem::Mysql(Item::Heartbeat)
-                                    | SourceItem::Postgres(PgItem::Heartbeat)
+                                    | SourceItem::Postgres(PgItem::Heartbeat { .. })
                             ))
                         );
                         let b = drained.push(read, &file);

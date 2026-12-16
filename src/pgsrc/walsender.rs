@@ -131,7 +131,7 @@ const EVENT_COMMIT_BYTES: u64 = 32;
 /// Bytes a `Begin` event pays (it carries a u32 and a u64). Same rule as `EVENT_COMMIT_BYTES`:
 /// one function, [`event_bytes`], charges and refunds everything, and the number is slack.
 const EVENT_BEGIN_BYTES: u64 = 32;
-/// Bytes a `Heartbeat` event pays (it carries nothing; the charge exists so a flood of beats
+/// Bytes a `Heartbeat` event pays (it carries one position; the charge exists so a flood of beats
 /// from a chatty `wal_sender_timeout` still counts against the queue like anything else).
 const EVENT_HEARTBEAT_BYTES: u64 = 16;
 /// A producer parked on a full byte budget waits on `budget_wake` below, which the consumer
@@ -205,7 +205,12 @@ pub(crate) enum StreamEvent {
     /// A `KeepAlive` arrived: the session is alive and nothing committed since the last beat.
     /// Advisory, and dropped rather than delayed when the queue is full (see
     /// [`Walsender::try_heartbeat`]).
-    Heartbeat,
+    ///
+    /// `wal_end` is the position the message carried: how far the server has read its WAL for this
+    /// stream, every transaction it publishes below it already sent. It rides the event because its
+    /// meaning is its place in the queue — [`Walsender::server_wal_end`] runs ahead of what the
+    /// consumer has read, so a position taken from there would skip the events still queued.
+    Heartbeat { wal_end: u64 },
 }
 
 /// What the worker is asked to do between authentication and `START_REPLICATION`, as the crate's
@@ -581,7 +586,7 @@ fn event_bytes(event: &StreamEvent) -> u64 {
         StreamEvent::Data { payload, .. } => payload.len() as u64,
         StreamEvent::Commit { .. } => EVENT_COMMIT_BYTES,
         StreamEvent::Begin { .. } => EVENT_BEGIN_BYTES,
-        StreamEvent::Heartbeat => EVENT_HEARTBEAT_BYTES,
+        StreamEvent::Heartbeat { .. } => EVENT_HEARTBEAT_BYTES,
     }
 }
 
@@ -925,7 +930,7 @@ impl Worker {
                     // The beat also carries the server's own position, which is what the slot's
                     // lag is measured against (see [`Worker::note_server_wal`]).
                     self.note_server_wal(wal_end);
-                    self.try_heartbeat();
+                    self.try_heartbeat(wal_end.as_u64());
                     Ok(false)
                 }
                 ReplicationCopyData::XLogData {
@@ -1104,12 +1109,12 @@ impl Worker {
     /// never wait on anything. A dropped beat costs nothing — the server's next keepalive asks
     /// again, and a consumer that cannot take 16 bytes of metadata is not the one a beat helps.
     /// Charged through [`event_bytes`] like every other event, so the budget still adds up.
-    fn try_heartbeat(&self) {
+    fn try_heartbeat(&self, wal_end: u64) {
         let Ok(permit) = self.events.try_reserve() else {
             return; // count-full or closed: advisory, drop it
         };
         if self.charge(EVENT_HEARTBEAT_BYTES) {
-            permit.send(Ok(StreamEvent::Heartbeat));
+            permit.send(Ok(StreamEvent::Heartbeat { wal_end }));
         }
         // Not charged: the permit goes back unused with the guard, and the beat is dropped.
     }
@@ -2229,12 +2234,12 @@ mod tests {
         // and that is true whether or not the server asked for a reply.
         assert_eq!(
             ws.next().await.unwrap(),
-            Some(StreamEvent::Heartbeat),
+            Some(StreamEvent::Heartbeat { wal_end: 400 }),
             "the requested keepalive surfaced as a beat"
         );
         assert_eq!(
             ws.next().await.unwrap(),
-            Some(StreamEvent::Heartbeat),
+            Some(StreamEvent::Heartbeat { wal_end: 410 }),
             "and so did the unrequested one"
         );
         quiet(&mut ws).await;
@@ -2319,7 +2324,7 @@ mod tests {
         server.keepalive(100, false).await;
         assert_eq!(
             ws.next().await.unwrap(),
-            Some(StreamEvent::Heartbeat),
+            Some(StreamEvent::Heartbeat { wal_end: 100 }),
             "the beat is the consumer's news as well"
         );
         assert_eq!(
@@ -2347,7 +2352,7 @@ mod tests {
         server.keepalive(150, false).await;
         assert_eq!(
             ws.next().await.unwrap(),
-            Some(StreamEvent::Heartbeat),
+            Some(StreamEvent::Heartbeat { wal_end: 150 }),
             "a beat behind the record is still a beat"
         );
         assert_eq!(
@@ -2467,7 +2472,7 @@ mod tests {
         );
         assert_eq!(
             ws.next().await.unwrap(),
-            Some(StreamEvent::Heartbeat),
+            Some(StreamEvent::Heartbeat { wal_end: 20 }),
             "the beat sits between the two commits, where the server sent it"
         );
         assert_eq!(
@@ -2495,7 +2500,10 @@ mod tests {
                 final_lsn: 20
             })
         );
-        assert_eq!(ws.next().await.unwrap(), Some(StreamEvent::Heartbeat));
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Heartbeat { wal_end: 20 })
+        );
         assert_eq!(
             ws.queued.load(Ordering::Relaxed),
             0,
@@ -3183,7 +3191,7 @@ mod tests {
             "a `Begin` event pays its little constant, not the 20 bytes of the record it came from"
         );
         assert_eq!(
-            event_bytes(&StreamEvent::Heartbeat),
+            event_bytes(&StreamEvent::Heartbeat { wal_end: 1 }),
             EVENT_HEARTBEAT_BYTES,
             "a beat counts against the queue too, so a chatty `wal_sender_timeout` cannot fill it \
              with metadata for free"

@@ -681,7 +681,8 @@ impl Drop for Bound {
 /// would strand `max_slot_wal_keep_size = 0` on a box the rest of the suite still runs on (the
 /// acceptance script resets it after the run as well, for the case where this process dies outright).
 ///
-/// The order is the server's own. `max_slot_wal_keep_size` is a postmaster-level setting, so it
+/// The order is the server's own. `max_slot_wal_keep_size` is a `sighup` setting (server-wide, applied
+/// by a reload, no restart), so it
 /// goes on with `ALTER SYSTEM` + `pg_reload_conf` — `tests/pgsrc_metrics.rs` records why the two
 /// session-level routes cannot carry it ("cannot be changed now") — and the trigger is
 /// `CHECKPOINT`: PostgreSQL's `CreateCheckPoint()` calls
