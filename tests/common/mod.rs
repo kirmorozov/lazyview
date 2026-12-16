@@ -20,6 +20,11 @@ pub mod engineproc;
 pub mod oracle;
 pub mod pg;
 pub mod pg_ha;
+// PostgreSQL as a SOURCE (issue #57, PR S5a): the endpoint list (`LAZYVIEW_TEST_SOURCE_PG_DSNS`
+// first, then the name main publishes), the per-server capability descriptor read from pg_catalog,
+// the per-test fixture (fresh `lvt_` schema, the neutral trio, REPLICA IDENTITY FULL on every table,
+// publication + slot), `run_batches` over the trio and `scenario_pg` (tests/pgsrc_harness.rs).
+pub mod pgsrc;
 // The kill-and-recover suite's machinery: kill-point waits, the recovery time table, the SQL-side
 // exactness check, the paced writer (plan tmp/out/lvs-perf/plan/breakdown.md §2, PR2).
 pub mod recovery;
@@ -270,7 +275,7 @@ pub fn logs_root() -> PathBuf {
     repo_dir().join("tmp/out/test-logs")
 }
 
-fn run_timeout() -> Duration {
+pub(crate) fn run_timeout() -> Duration {
     let secs = std::env::var("LAZYVIEW_TEST_TIMEOUT_S")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -1518,7 +1523,7 @@ fn join_panic_msg(e: tokio::task::JoinError) -> String {
     }
 }
 
-fn panic_msg(p: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_msg(p: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
         s.to_string()
     } else if let Some(s) = p.downcast_ref::<String>() {

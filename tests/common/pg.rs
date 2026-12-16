@@ -119,7 +119,9 @@ pub fn leg_ran(test: &str, leg: &str, server: &Server) {
     );
 }
 
-fn qid(id: &str) -> String {
+/// A PostgreSQL identifier, quoted: the one spelling every harness module that sends a name the
+/// test invented uses (the source side re-exports it, `tests/common/pgsrc.rs`).
+pub fn qid(id: &str) -> String {
     format!("\"{}\"", id.replace('"', "\"\""))
 }
 
