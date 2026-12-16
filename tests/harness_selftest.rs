@@ -517,7 +517,7 @@ fn selftest_rss_growth_of_a_long_run() {
     };
     let noise = run(&|h| {
         200.0
-            + if (h * 12.0) as u32 % 2 == 0 {
+            + if ((h * 12.0) as u32).is_multiple_of(2) {
                 20.0
             } else {
                 0.0
