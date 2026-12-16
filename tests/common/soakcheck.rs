@@ -1491,6 +1491,12 @@ pub const EXPECTED_WARNS: &[&str] = &[
 /// list of lines. An ERROR is never one of them.
 pub const SOURCE_OUTAGE: &str = "source outage: ";
 
+/// The engine's 30 s watchdog on the reported position (`report_floor_stall`, src/engine/lag.rs). It
+/// is a clock, so a server that takes longer than that to come back sets it off. Expected in a source
+/// outage all the same: the check that ends the outage waits for that very position to catch up, so
+/// one that is really stuck fails there.
+const POSITION_STILL: &str = "the reported position has not advanced for";
+
 /// Whether a WARN names a server that went away: the words of the errors the engine itself takes for
 /// that (`server_gone`, src/engine/connect.rs), and the leadership lock, whose session is on that
 /// server. A connect that timed out reads `…: timed out after`; the colon keeps out the swap's lock
@@ -1556,7 +1562,9 @@ pub fn scan_warn_text(
                 at >= o.began.as_str() && o.ended.as_deref().is_none_or(|ended| at <= ended)
             });
             let bucket = match ours {
-                Some(o) if names_a_lost_server(&msg) => o.bucket(),
+                Some(o) if names_a_lost_server(&msg) || msg.starts_with(POSITION_STILL) => {
+                    o.bucket()
+                }
                 _ => clip(&msg, WARN_BUCKET),
             };
             *out.entry(bucket).or_default() += 1;
