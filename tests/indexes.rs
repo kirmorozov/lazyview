@@ -3169,9 +3169,13 @@ fn idx_resume_after_interrupted_reconcile() {
         let in_flight = || async { decl_ddl_in_flight(&mut *sc.lock().await, VIEW).await };
         let mut p = engineproc::EngineProc::start(&ctx, &db, ENV).await?;
         p.wait_ready(Duration::from_secs(120)).await?;
-        wait_until("E5 (a): the pass's statement on the server", t_ready(), in_flight)
-            .await
-            .with_context(|| format!("log tail:\n{}", p.log_tail(20)))?;
+        wait_until(
+            "E5 (a): the pass's statement on the server",
+            t_ready(),
+            in_flight,
+        )
+        .await
+        .with_context(|| format!("log tail:\n{}", p.log_tail(20)))?;
         let pid = p.pid();
         p.kill_now()?;
         engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
@@ -3206,12 +3210,19 @@ fn idx_resume_after_interrupted_reconcile() {
         // (c) the declared set is there again after the interrupted reconcile, and nothing is owed…
         exec(&mut blocker, "COMMIT").await?;
         let c2 = tokio::sync::Mutex::new(c2);
-        wait_until("E5 (c): `i_total` built and off the record", t_ready(), || async {
-            let mut c = c2.lock().await;
-            let there = myf_idx(&mut c, VIEW).await?.iter().any(|i| i.0 == "i_total");
-            let owed = pending_record(&mut c, VIEW, "source").await?.flatten();
-            Ok(there && owed.unwrap_or_default().is_empty())
-        })
+        wait_until(
+            "E5 (c): `i_total` built and off the record",
+            t_ready(),
+            || async {
+                let mut c = c2.lock().await;
+                let there = myf_idx(&mut c, VIEW)
+                    .await?
+                    .iter()
+                    .any(|i| i.0 == "i_total");
+                let owed = pending_record(&mut c, VIEW, "source").await?.flatten();
+                Ok(there && owed.unwrap_or_default().is_empty())
+            },
+        )
         .await
         .with_context(|| format!("log tail:\n{}", p2.log_tail(20)))?;
         let mut c2 = c2.into_inner();
@@ -7371,7 +7382,9 @@ async fn first_stats_pending(
         let (code, body) = p.get("/stats", true).await?;
         ensure!(code == 200, "/stats answered {code}: {body}");
         let doc: serde_json::Value = serde_json::from_str(&body)?;
-        let listed = doc["views"].get(&key).map(|v| v["pending_indexes"].to_string());
+        let listed = doc["views"]
+            .get(&key)
+            .map(|v| v["pending_indexes"].to_string());
         let found = listed.is_some();
         *seen.lock().unwrap() = listed;
         Ok(found)
@@ -7760,8 +7773,12 @@ fn idx_restart_serves_while_an_owed_build_runs() {
                 // (g) the same statement for a declaration appended to the running engine.
                 let at_start = name.parked();
                 name.hold(BUILD);
-                append_statement(&mut sc, "item_totals", "CREATE INDEX i_n ON item_totals (n)")
-                    .await?;
+                append_statement(
+                    &mut sc,
+                    "item_totals",
+                    "CREATE INDEX i_n ON item_totals (n)",
+                )
+                .await?;
                 wait_until("the appended declaration's build", t_ready(), || async {
                     Ok(name.parked().len() > at_start.len())
                 })

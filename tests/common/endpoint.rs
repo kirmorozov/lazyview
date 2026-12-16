@@ -13,7 +13,7 @@
 //! gives up. Each such connection has a number, and [`Endpoint::waits`] says whether its client
 //! still holds it: a test can prove that a connect was pending while something else happened.
 //!
-//! [`Endpoint::hold`] parks ONE kind of MySQL statement on its way to a server that answers
+//! [`Endpoint::hold`] parks ONE kind of statement on its way to a server that answers
 //! everything else, so a test can hold an index build for as long as it likes with no lock on the
 //! server and no table large enough to be slow (#806).
 //!
@@ -65,27 +65,25 @@ pub struct Endpoint {
 /// holds waits here. The client gets no answer and its connection stays open, which is all it can see
 /// of a statement the server is still working on. A client that goes away meanwhile takes its
 /// statement with it: the server never sees it.
+///
+/// The text is looked for in what one read brought, whatever the protocol: a client writes a
+/// statement at once and then waits. One the gate missed shows as nothing in [`Endpoint::parked`].
 async fn to_server(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, gate: &Gate) -> io::Result<()> {
     let mut needle = gate.needle.subscribe();
     let mut buf = vec![0u8; 16 * 1024];
-    let mut unread = Vec::new();
     loop {
         let n = from.read(&mut buf).await?;
         if n == 0 {
             return to.shutdown().await;
         }
-        unread.extend_from_slice(&buf[..n]);
-        for (seq, p) in super::recovery::mysql_packets(&mut unread) {
-            // A text statement: COM_QUERY, the first packet of its command.
-            if seq != 0 || p.first() != Some(&0x03) {
-                continue;
-            }
-            let sql = String::from_utf8_lossy(&p[1..]);
-            if !needle.borrow().as_deref().is_some_and(|w| sql.contains(w)) {
-                continue;
-            }
-            let parked = sql.into_owned();
-            gate.parked.lock().unwrap().push(parked);
+        let said = {
+            let w = needle.borrow();
+            let at = |w: &String| buf[..n].windows(w.len()).position(|b| b == w.as_bytes());
+            w.as_ref().and_then(at)
+        };
+        if let Some(i) = said {
+            let text = String::from_utf8_lossy(&buf[i..n]).into_owned();
+            gate.parked.lock().unwrap().push(text);
             let mut byte = [0u8; 1];
             tokio::select! {
                 _ = async { needle.wait_for(|w| w.is_none()).await.is_ok() } => {}
@@ -185,8 +183,8 @@ impl Endpoint {
         super::toxi::dsn_via_proxy(base, self.port)
     }
 
-    /// From now on a text statement that contains `needle` waits here, on whatever connection it
-    /// comes, until [`Self::release`]. Everything else passes, so the server behind the name keeps
+    /// From now on a statement that contains `needle` waits here, on whatever connection it comes,
+    /// until [`Self::release`]. Everything else passes, so the server behind the name keeps
     /// answering (the engine's liveness probes included) and holds no lock for the parked statement.
     pub fn hold(&self, needle: &str) {
         self.gate.needle.send_replace(Some(needle.to_string()));
@@ -197,8 +195,8 @@ impl Endpoint {
         self.gate.needle.send_replace(None);
     }
 
-    /// The text of every statement parked since the name was opened, in order: the proof that one
-    /// arrived, and what it said.
+    /// Every statement parked since the name was opened, in order and from its needle on: the proof
+    /// that one arrived, and what it said.
     pub fn parked(&self) -> Vec<String> {
         self.gate.parked.lock().unwrap().clone()
     }
