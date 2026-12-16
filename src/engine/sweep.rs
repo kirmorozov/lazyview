@@ -326,10 +326,10 @@ pub(crate) fn whole_read_reason(
     if plan.unit_exprs.is_empty() {
         return Some(WholeReason::NoUnits);
     }
-    if plan.window_sql.is_some() {
+    if plan.named_windows() {
         return Some(WholeReason::Window);
     }
-    if plan.order_limit_sql.is_some() {
+    if plan.top_n() {
         return Some(WholeReason::OrderLimit);
     }
     if layout.unit_pos.len() != plan.unit_exprs.len() {

@@ -123,8 +123,7 @@ pub(crate) fn fold_name(name: String, quoted: bool) -> String {
 // that is not what this table claims reads red there, not silently in a plan.
 //
 // No plan can ask this family's question yet: the analyzer's entry points are reachable for the
-// MySQL family only until PR S5d-2 lifts the config's `postgres://` refusal and the plan carries its
-// own [`super::Family`] instead of `crate::analyze::vocab::PLAN_FAMILY`. So each table below carries
+// MySQL family only until PR S5d-2 lifts the config's `postgres://` refusal. So each table below carries
 // an item-level `allow(dead_code)` naming the row that wires it and the production reader that will
 // ask it — the rule `src/pgsrc/preflight.rs` states: item-level, naming the row, never a module-wide
 // one that would hide a table nobody wired.
@@ -437,7 +436,7 @@ const SET_OPS: [&str; 3] = ["UNION", "EXCEPT", "INTERSECT"];
 /// is why the allow below stays too: the live proof names the dispatcher, and the dispatcher
 /// keeps both answers for the two questions they answer.
 #[allow(dead_code)]
-pub(crate) fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Result<String> {
+pub fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Result<String> {
     source_select_inner(sql, epoch, None)
 }
 

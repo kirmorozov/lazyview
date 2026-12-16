@@ -3,11 +3,11 @@
 //! afterwards. Full plans keep the statement exactly as written.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::Result;
-use sqlparser::ast::{Expr, InTarget, SelectItem};
-use sqlparser::tokenizer::Token;
+use sqlparser::ast::{visit_expressions_mut, Expr, InTarget, SelectItem, SetExpr, Value};
 
 use super::ast::{and_all, join_constraint, qident};
 use super::ir::{Block, Semi};
@@ -15,8 +15,8 @@ use super::names::{finish_view_names, ident_name};
 use super::normalize::{
     fill_placeholders, marker_args, marker_name, not_in_as_not_exists, query_of, semi_renamed,
 };
-use super::source::tokenize;
-use crate::analyze::{self, AliasPlan, Mode, ParsedDef, ViewPlan};
+use crate::analyze::follow::Statements;
+use crate::analyze::{self, AliasPlan, Mode, ParsedDef, SemiJoin, ViewPlan};
 use crate::catalog::{TableInfo, TableRef};
 
 /// Why a flat block was not planned incrementally as rewritten.
@@ -81,6 +81,7 @@ pub(crate) fn plan_block(
         query.fetch = tail.fetch.clone();
     }
     let flat = ParsedDef {
+        family: def.family,
         schema: def.schema.clone(),
         name: def.name.clone(),
         columns: def.columns.clone(),
@@ -94,7 +95,7 @@ pub(crate) fn plan_block(
         refused: def.refused.clone(),
         ignored: def.ignored.clone(),
     };
-    let mut plan = match analyze::plan_block_for(&flat, schema, tables, b.family) {
+    let mut plan = match analyze::plan_block(&flat, schema, tables) {
         Ok(p) => p,
         // The caller turns this into a Full plan whose reason the engine reports.
         Err(e) => {
@@ -115,9 +116,8 @@ pub(crate) fn plan_block(
 
 /// The semi-joins left in the block: their predicates replace the markers in the plan's WHERE,
 /// and their tables become aliases whose changes map straight to the view's units (or, for a
-/// single-row aggregate, mark it for recomputation). The lookup template of a table of a
-/// subquery over several tables names the others by [`analyze::semi_table_marker`]: a lookup
-/// that substitutes several of them evaluates one subquery over all their rows.
+/// single-row aggregate, mark it for recomputation). A lookup that replaces several tables of one
+/// subquery evaluates it once over all their rows.
 fn attach_semis(
     plan: &mut ViewPlan,
     b: &Block,
@@ -145,12 +145,10 @@ fn attach_semis(
     let Some(w) = &b.select.selection else {
         return Err(missing());
     };
-    let mut where_sql = plan.where_sql.clone().unwrap_or_default();
+    let mut where_ = plan.select().selection.clone().ok_or_else(missing)?;
     // Lookups of the subquery tables evaluate their predicates on the substituted rows.
-    let mut lookup_where = plan
-        .lookup_where_sql
-        .clone()
-        .unwrap_or_else(|| where_sql.clone());
+    let mut lookup_where = plan.lookup_where.clone().unwrap_or_else(|| where_.clone());
+    let yes = Expr::value(Value::Boolean(true));
     // The subquery's own aliases must not capture the outer expressions filled in (F3).
     let taken: HashSet<String> = b.items.iter().map(|i| i.alias.to_lowercase()).collect();
     for s in &b.semis {
@@ -164,35 +162,20 @@ fn attach_semis(
             s.predicate.clone()
         };
         fill_placeholders(&mut pred, &args);
-        where_sql = replace_call(&where_sql, &marker_name(s.id), &format!("({pred})"))
-            .ok_or_else(missing)?;
-        lookup_where =
-            replace_call(&lookup_where, &marker_name(s.id), "TRUE").ok_or_else(missing)?;
+        let name = marker_name(s.id);
+        if !replace_call(&mut where_, &name, &Expr::Nested(Box::new(pred)))
+            || !replace_call(&mut lookup_where, &name, &yes)
+        {
+            return Err(missing());
+        }
         if matches!(plan.mode, Mode::Full(_)) {
             continue;
         }
         let mut conds = s.lookup_conditions.clone();
         conds.iter_mut().for_each(|c| fill_placeholders(c, &args));
-        let conds = and_all(conds)
-            .map(|c| format!(" WHERE {c}"))
-            .unwrap_or_default();
         // The subquery's tables become the aliases `first..`.
         let first = plan.aliases.len();
         for (ti, t) in s.tables.iter().enumerate() {
-            let from: Vec<String> = s
-                .tables
-                .iter()
-                .enumerate()
-                .map(|(tj, u)| {
-                    let rows = if tj == ti {
-                        analyze::SUBST_MARKER.to_string()
-                    } else {
-                        analyze::semi_table_marker(first + tj)
-                    };
-                    format!("{rows} AS {}", qident(&u.alias))
-                })
-                .collect();
-            let exists = format!("EXISTS (SELECT 1 FROM {}{conds})", from.join(", "));
             // Direct units where the correlation equals the unit, else forward lookups.
             let direct = match &plan.mode {
                 Mode::Spj | Mode::Grouped if !s.not_in => direct_columns(plan, s, ti, &args).ok(),
@@ -234,10 +217,8 @@ fn attach_semis(
                 membership: t.referenced.clone(),
                 direct_unit: direct,
                 image_cols,
-                // Not in FROM: lookups use `semi`.
-                subst_from: (String::new(), String::new()),
                 pos: (usize::MAX, None),
-                semi: Some(exists),
+                semi: Some(plan.semis.len()),
                 lookup_where: true,
             });
             if !plan.tables.contains(&t.table) {
@@ -245,9 +226,16 @@ fn attach_semis(
                 plan.table_columns.push(None);
             }
         }
+        plan.semis.push(SemiJoin {
+            aliases: first..plan.aliases.len(),
+            on: and_all(conds),
+        });
     }
-    plan.where_sql = Some(where_sql);
-    plan.lookup_where_sql = Some(lookup_where);
+    if let SetExpr::Select(s) = plan.query.body.as_mut() {
+        s.selection = Some(where_);
+    }
+    plan.lookup_where = Some(lookup_where);
+    plan.sql = Statements::of(plan);
     Ok(())
 }
 
@@ -323,58 +311,34 @@ fn direct_columns(
         })
 }
 
-/// Replaces the call `name(…)` in `sql` (token-aware) by `replacement`.
-fn replace_call(sql: &str, name: &str, replacement: &str) -> Option<String> {
-    let tokens = tokenize(sql)?;
-    let chars: Vec<(usize, char)> = sql.char_indices().collect();
-    // Character index at which each line starts (a string literal may contain newlines, C1).
-    let mut line_starts = vec![0usize];
-    for (i, (_, c)) in chars.iter().enumerate() {
-        if *c == '\n' {
-            line_starts.push(i + 1);
+/// Replaces the call `name(…)` in `e` by `with`; whether there is one.
+fn replace_call(e: &mut Expr, name: &str, with: &Expr) -> bool {
+    let mut found = false;
+    let _ = visit_expressions_mut(e, |x: &mut Expr| {
+        if matches!(&*x, Expr::Function(f) if f.name.to_string() == name) {
+            *x = with.clone();
+            found = true;
+            return ControlFlow::Break(());
         }
-    }
-    let offset = |loc: sqlparser::tokenizer::Location| -> Option<usize> {
-        let line = line_starts.get(loc.line.checked_sub(1)? as usize)?;
-        let at = line + loc.column.checked_sub(1)? as usize;
-        Some(chars.get(at).map(|(i, _)| *i).unwrap_or(sql.len()))
-    };
-    let start = tokens
-        .iter()
-        .position(|t| matches!(&t.token, Token::Word(w) if w.value == name))?;
-    let mut depth = 0usize;
-    for t in &tokens[start + 1..] {
-        match t.token {
-            Token::LParen => depth += 1,
-            Token::RParen => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    let a = offset(tokens[start].span.start)?;
-                    let z = offset(t.span.end)?;
-                    return Some(format!("{}{replacement}{}", &sql[..a], &sql[z..]));
-                }
-            }
-            Token::Whitespace(_) => {}
-            _ if depth == 0 => return None,
-            _ => {}
-        }
-    }
-    None
+        ControlFlow::Continue(())
+    });
+    found
 }
 
 /// A Full plan for the statement as written, with `reason` and the tables resolved with CTE
-/// scoping. `for_family` is the server the statement's rules are asked of (see
-/// [`crate::analyze::plan_block_for`]).
+/// scoping.
 pub(crate) fn full_plan(
     def: &ParsedDef,
     schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     reason: &str,
-    for_family: crate::dialect::Family,
 ) -> Result<ViewPlan> {
-    let mut p = analyze::plan_block_for(def, schema, tables, for_family)?;
+    let mut p = analyze::plan_block(def, schema, tables)?;
     if matches!(&p.mode, Mode::Full(r) if r.starts_with("reads SQL view")) {
         return Ok(p);
+    }
+    if p.full_select.is_none() {
+        p = analyze::plan_block_or_full(def, schema, tables, Some(reason))?;
     }
     p.mode = Mode::Full(reason.to_string());
     let scoped = super::referenced_tables(&def.query, schema);

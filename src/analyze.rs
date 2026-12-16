@@ -11,8 +11,8 @@ use sqlparser::ast::{
     visit_expressions, visit_expressions_mut, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
     NamedWindowExpr, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visit, Visitor, WindowType,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, UnaryOperator, Value, Visit, Visitor,
+    WindowType,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -21,18 +21,20 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 use crate::analyzer::expr_key;
 use crate::catalog::{ColKind, FkAction, TableInfo, TableRef, TypeFamily};
 use crate::datum::Datum;
+use crate::dialect::Family;
 
 mod build;
 mod columns;
 pub(crate) mod decls;
 mod expr;
+pub(crate) mod follow;
 mod parse;
 mod plan;
 mod routes;
 mod vocab;
 
 pub(crate) use self::build::expand_star_over_using;
-pub(crate) use self::build::plan_block_for;
+pub(crate) use self::build::plan_block_or_full;
 pub use self::build::{plan, plan_block};
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
@@ -45,13 +47,11 @@ pub use self::parse::{
 };
 pub(crate) use self::plan::int_sql;
 pub use self::plan::{
-    AliasPlan, CascadeRoute, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits, Pinned,
-    Presence, ViewPlan,
+    AliasPlan, CascadeRoute, Clauses, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits,
+    Pinned, Presence, SemiJoin, ViewPlan,
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
-pub(crate) use self::vocab::{
-    ident_name, qident, semi_table_marker, PLAN_FAMILY, STAR_USING, SUBST_MARKER,
-};
+pub(crate) use self::vocab::{ident_name, qident, STAR_USING};
 pub use self::vocab::{quote_ident, set_reserved};
 
 /// Parses all of `sql` with `f`; None if it fails or leaves tokens over.

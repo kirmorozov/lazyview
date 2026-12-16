@@ -211,6 +211,7 @@ fn keyed_layout() -> Layout {
         primary: false,
         lineage: vec![],
         epoch: vec![],
+        reads: Default::default(),
         identity: vec![0],
         partial: vec![],
         key_budget: PG_KEY_BYTES,
