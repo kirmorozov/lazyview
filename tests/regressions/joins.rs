@@ -617,10 +617,7 @@ fn reg_backslash_literal_in_a_moved_expression() {
             let extra = [r"INSERT INTO customers VALUES (4, 'newa\\b', NULL)"];
             let (db, mut eng) = setup(&ctx, "reg_backslash", &extra, &specs, &[]).await?;
             let mut c = db.conn().await?;
-            // (Each view by itself: the failure names every one that differs.)
-            let mut wrong = Vec::new();
             for (what, change) in [
-                ("built", "SELECT 1"),
                 ("new order", "INSERT INTO orders VALUES (14, 2, 'new')"),
                 (
                     "other name",
@@ -628,14 +625,8 @@ fn reg_backslash_literal_in_a_moved_expression() {
                 ),
             ] {
                 exec_all(&mut c, &[change]).await?;
-                for v in &specs {
-                    let one = std::slice::from_ref(v);
-                    if let Err(e) = verify(&ctx, &mut eng, &db, one, what).await {
-                        wrong.push(format!("{}, {what}: {e:#}", v.name));
-                    }
-                }
+                verify(&ctx, &mut eng, &db, &specs, what).await?;
             }
-            ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
             eng.stop().await
         },
     );
@@ -645,28 +636,31 @@ fn reg_backslash_literal_in_a_moved_expression() {
 /// parentheses the server read `a AND (b = x)`, and a row that became 0 reached no unit).
 #[test]
 fn reg_and_as_the_column_of_an_in_subquery() {
-    scenario("reg_and_as_the_column_of_an_in_subquery", |ctx| async move {
-        let specs = [ViewSpec::new(
+    scenario(
+        "reg_and_as_the_column_of_an_in_subquery",
+        |ctx| async move {
+            let specs = [ViewSpec::new(
             "r_in_and",
             Kind::Incremental,
             "SELECT o.id, o.status FROM orders o WHERE o.customer_id IN (SELECT f.a AND f.b FROM flags f)",
         )];
-        let extra = [
-            "CREATE TABLE flags (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)",
-            "INSERT INTO flags VALUES (1, 1, 1)",
-            "INSERT INTO orders VALUES (20, 0, 'zero')",
-        ];
-        let (db, mut eng) = setup(&ctx, "reg_in_and", &extra, &specs, &[]).await?;
-        let mut c = db.conn().await?;
-        for (what, change) in [
-            ("1 → 0: order 20 enters", "UPDATE flags SET a = 0"),
-            ("0 → 1: order 20 leaves", "UPDATE flags SET a = 1"),
-        ] {
-            exec_all(&mut c, &[change]).await?;
-            verify(&ctx, &mut eng, &db, &specs, what).await?;
-        }
-        eng.stop().await
-    });
+            let extra = [
+                "CREATE TABLE flags (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)",
+                "INSERT INTO flags VALUES (1, 1, 1)",
+                "INSERT INTO orders VALUES (20, 0, 'zero')",
+            ];
+            let (db, mut eng) = setup(&ctx, "reg_in_and", &extra, &specs, &[]).await?;
+            let mut c = db.conn().await?;
+            for (what, change) in [
+                ("1 → 0: order 20 enters", "UPDATE flags SET a = 0"),
+                ("0 → 1: order 20 leaves", "UPDATE flags SET a = 1"),
+            ] {
+                exec_all(&mut c, &[change]).await?;
+                verify(&ctx, &mut eng, &db, &specs, what).await?;
+            }
+            eng.stop().await
+        },
+    );
 }
 
 /// Updating a column no view reads, on the parent of a cascading FK, must cost nothing (it

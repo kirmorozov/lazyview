@@ -1,5 +1,5 @@
 //! Byte identity: every statement lazyview sends to a MySQL-family source for the view definitions
-//! of `statements.sql`, against the hashes kept there. The file is a script: a `CREATE TABLE`
+//! of `tests/source_statements.sql`, against the hashes kept there. The file is a script: a `CREATE TABLE`
 //! (re)defines a table, a `CREATE VIEW` is planned over the tables before it, and the `-- =` line
 //! after it holds its mode and one hash per kind of statement; the views below an `-- in full` line
 //! keep the statements themselves too (`-- >`).
@@ -29,7 +29,7 @@ use crate::source::mysql::generated_deps;
 
 type Tables = HashMap<TableRef, Arc<TableInfo>>;
 
-const SCRIPT: &str = include_str!("statements.sql");
+const SCRIPT: &str = include_str!("../../tests/source_statements.sql");
 
 /// Most tables whose lookups are combined in every way; above it one by one, in pairs and all.
 const ALL_WAYS: usize = 5;
