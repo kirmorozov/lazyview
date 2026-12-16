@@ -3665,7 +3665,7 @@ fn reg_saved_set_follows_the_position_under_writes() {
 
 /// The transactions the server has committed, in its own GTID text; `None` where it has none
 /// (`gtid_mode=OFF`).
-async fn committed_gtids(c: &mut Conn, maria: bool) -> Result<Option<String>> {
+async fn committed_gtids(c: &mut mysql_async::Conn, maria: bool) -> Result<Option<String>> {
     if maria {
         return scalar(c, "SELECT @@GLOBAL.gtid_binlog_pos").await;
     }
@@ -3678,7 +3678,7 @@ async fn committed_gtids(c: &mut Conn, maria: bool) -> Result<Option<String>> {
 /// Whether the set of a saved cursor (`file:pos[g=…]`) covers `committed`. The MySQL family has a
 /// function for it. MariaDB counts per domain, and these servers write one: its last number decides.
 async fn saved_set_covers(
-    c: &mut Conn,
+    c: &mut mysql_async::Conn,
     maria: bool,
     cursor: &str,
     committed: &str,
