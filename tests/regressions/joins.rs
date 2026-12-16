@@ -162,6 +162,8 @@ fn reg_hop_selects_cover_the_view_ids() {
                 &lazyview::analyze::parse_definition(&s.definition).unwrap(),
                 &db.name,
                 &tables,
+                // The fixtures of this suite are MySQL sources, so their plans are MySQL plans.
+                lazyview::dialect::Family::Mysql,
             )
             .unwrap();
             let ap = lazyview::access::AccessPlan::of(&p);
@@ -274,6 +276,7 @@ fn reg_hop_select_after_link_delete() {
             &lazyview::analyze::parse_definition(&specs[0].definition).unwrap(),
             &db.name,
             &tables,
+            lazyview::dialect::Family::Mysql,
         )
         .unwrap();
         let ap = lazyview::access::AccessPlan::of(&p);

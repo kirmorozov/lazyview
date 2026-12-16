@@ -85,7 +85,7 @@ fn wired() -> bool {
         [(("db".to_string(), "t0".to_string()), Arc::new(t))].into();
     let d = parse_definition("CREATE VIEW v AS WITH c AS (SELECT id FROM t0) SELECT id FROM c")
         .unwrap();
-    lazyview::analyze::plan(&d, "db", &tables)
+    lazyview::analyze::plan(&d, "db", &tables, lazyview::dialect::Family::Mysql)
         .map(|p| !matches!(p.mode, Mode::Full(_)))
         .unwrap_or(false)
 }

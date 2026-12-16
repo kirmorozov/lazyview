@@ -262,6 +262,17 @@ pub struct ViewPlan {
     pub name: String,
     pub hash: String,
     pub mode: Mode,
+    /// The server family this plan is maintained against: the one its source statements are
+    /// rendered in, and the one the plan-time vocabulary questions ([`crate::dialect`]'s function
+    /// lists, [`crate::dialect::scoping`]) were asked of. The caller gives it to
+    /// [`super::plan`] — for the engine, `Config::source_family`, the family the source's DSN
+    /// names — and it reaches every statement the plan renders for the source through
+    /// [`crate::dialect::source_stmt`]. A plan of the PostgreSQL family is built by the same code as a
+    /// MySQL one and rendered differently: its definition was tokenized and parsed on this
+    /// family's own profile ([`crate::dialect::tokenize_view`]), so what the analyzer synthesizes
+    /// (quoting, the NULL-safe comparison, the parameter and epoch forms) is what this field says
+    /// how to write.
+    pub family: crate::dialect::Family,
     pub tables: Vec<TableRef>,
     /// Full-refresh plans: per entry of `tables`, the columns the statement may read (`None`:
     /// any). An UPDATE that changes none of them cannot change the view.

@@ -4,29 +4,49 @@ use super::{columns::*, expr::*, parse::*, plan::*, routes::*, vocab::*};
 /// Plans a definition: the query analyzer resolves CTEs, derived tables and subqueries and
 /// normalizes them into flat blocks it plans with [`plan_block`] (see `crate::analyzer`).
 /// `tables` must contain metadata for every table [`referenced_tables`] lists.
+///
+/// `family` is the server the plan is maintained against: the caller knows it from the source's
+/// DSN (`Config::source_family`), and the plan carries it ([`ViewPlan::family`]) so every
+/// statement the plan renders for the source is rendered in it (through
+/// [`crate::dialect::source_stmt`]) and every plan-time vocabulary question is asked of it. There is no
+/// default: a plan whose family the caller did not say is a plan rendered against the wrong server.
 pub fn plan(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
+    family: crate::dialect::Family,
 ) -> Result<ViewPlan> {
-    crate::analyzer::plan(def, default_schema, tables)
+    crate::analyzer::plan_for(def, default_schema, tables, family)
 }
 
-/// The block planner: plans one flat block (no CTE references or derived tables left).
-/// `tables` must contain metadata for every table the query reads.
+/// Test-only: the three-argument form of [`plan`] the suites' fixtures plan with — their sources
+/// are MySQL servers, so their plans are MySQL plans. A caller that has a source passes its family
+/// to [`plan`]; the shim exists so the ~20 test sites do not each repeat the family they mean.
+#[cfg(test)]
+pub(crate) fn plan_mysql(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    plan(def, default_schema, tables, crate::dialect::Family::Mysql)
+}
+
+/// [`plan`] for the MySQL family, the entry the callers that have no source of their own (the
+/// engine's tests, the route planner's candidates) plan with: the block planner of a definition
+/// whose server is known to be MySQL's. A caller that has a source passes its family to [`plan`].
 pub fn plan_block(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
-    plan_block_for(def, default_schema, tables, PLAN_FAMILY)
+    plan_block_for(def, default_schema, tables, crate::dialect::Family::Mysql)
 }
 
 /// [`plan_block`] for one family's server: the rules whose answers differ between the servers —
-/// today the JSON unit-key rules, which ask [`crate::dialect::Scoping::jsonb_units`] (PR S4e) —
-/// are asked of `for_family` instead of assumed to be MySQL's. The analyzer carries its plan
-/// family here; every other caller plans the MySQL family through [`plan_block`] until the S5d-2
-/// lift hands a definition its own family (the one seam that replaces `PLAN_FAMILY`).
+/// today the JSON unit-key rules, which ask [`crate::dialect::Scoping::jsonb_units`] (PR S4e),
+/// and the function vocabularies of [`crate::dialect`] behind `null_propagating`, `scan_exprs` and
+/// the value kinds of `columns.rs` — are asked of `for_family` instead of assumed to be MySQL's,
+/// and the plan carries it as [`ViewPlan::family`].
 pub(crate) fn plan_block_for(
     def: &ParsedDef,
     default_schema: &str,
@@ -75,6 +95,7 @@ pub(crate) fn plan_block_for(
         schema: schema.clone(),
         name: def.name.clone(),
         hash: def.hash.clone(),
+        family: for_family,
         mode: Mode::Full(reason.to_string()),
         cascades: cascade_routes(
             &watched
@@ -1128,6 +1149,7 @@ pub(crate) fn plan_block_for(
         name: def.name.clone(),
         hash: def.hash.clone(),
         mode,
+        family: for_family,
         table_columns: vec![None; all_tables.len()],
         tables: all_tables.clone(),
         projection: select

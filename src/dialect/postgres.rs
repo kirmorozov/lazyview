@@ -721,6 +721,498 @@ fn reads_as_a_query(read: &str) -> anyhow::Result<()> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The plan's own statements, as this family's server runs them (#57 F1)
+// ---------------------------------------------------------------------------
+
+/// One statement a plan renders **for the source** — a unit-key or combination lookup, a
+/// derived-value read, a chunked name read — rewritten the way this family's server runs it.
+///
+/// A plan's own text is the MySQL family's flavor: [`crate::analyze`]'s renderer writes the names
+/// it synthesizes itself between backticks, and [`crate::catalog::Column`]'s parameters are the
+/// MySQL family's spellings (`CAST(? AS SIGNED)`, `FROM_UNIXTIME(?)`, `UNHEX(?)`, …). A
+/// PostgreSQL source cannot run that text, so every statement a PostgreSQL plan sends to the
+/// source comes through here on its way, behind [`super::source_stmt`]:
+///
+/// * **quoting**: a backticked name becomes this family's double-quoted one with the name kept
+///   exactly as the catalog holds it ([`qident`]) — the rule [`source_select`] follows for the
+///   build read, for the same reason;
+/// * **parameters**: each `?` becomes `$n`, numbered in the order the statement asks them;
+/// * **the NULL-safe comparison**: `<=>`, which `crate::accumulate`'s chunk filter and
+///   `crate::analyze`'s lookups are written with, is this family's `IS NOT DISTINCT FROM`;
+/// * **casts, and the epoch / JSON / bytea forms**: the closed set of spellings the plan renderer
+///   and `Column::param` produce, each answered with this family's own form ([`cast_target`]):
+///   `CAST(? AS SIGNED)` → `$1::bigint`, `CAST(? AS DATETIME(6))` → `$1::timestamp`,
+///   `FROM_UNIXTIME(?)` (a `timestamptz` column's epoch form) → `to_timestamp($1)`, `UNHEX(?)` (a
+///   `bytea` column's) → `decode($1, 'hex')`, and `CAST(? AS JSON)` → the **untyped** `$1`,
+///   because that is the only way this family compares a `jsonb` key by value (PR S4e's ruling,
+///   `crate::target::postgres`'s `filter_bind`: an untyped parameter is typed by the server in the
+///   position it stands in);
+/// * **the interval of the MySQL timestamp hour window** (`INTERVAL 1 HOUR`, from
+///   `crate::accumulate`'s chunk filter) → this family's `INTERVAL '1 hour'`.
+///
+/// A form whose rendering this family does not have is refused by name, never copied in the other
+/// family's spelling: an epoch column (`UNIX_TIMESTAMP`: this family's read needs none, see
+/// [`source_select`]), a `COLLATE` naming a MySQL collation (this family's collations are not
+/// those names), a byte comparison (`CAST(… AS BINARY)` / `BINARY x`: the flavor's answer, F6), a
+/// `CAST(… AS <type>)` of a type [`cast_target`] has no answer for, and the builtins only the
+/// other family's server has ([`MYSQL_ONLY_FORMS`]). The unknown-type refusal is what keeps the
+/// function honest: a comparison whose type was guessed compares wrong, silently.
+///
+/// Everything else — the definition's own expressions, its spacing and comments, its string
+/// literals — is copied byte for byte, exactly as [`rendered`] copies the build read's items: the
+/// definition of a plan of this family was tokenized and parsed on this family's profile
+/// ([`tokenize_view`]), so its own text already *is* this family's SQL, and re-rendering the AST
+/// would drop the parentheses the plan kept.
+///
+/// Like [`source_select`], the answer is a `Result`: the text this function wrote is checked to
+/// parse as one query on this family's profile ([`reads_as_a_query`]), which is the guard against
+/// a rewrite this family's server would not run. The cost is one scan per statement, the same
+/// budget the target's own renderings pay (`crate::target::unit_filter`: one dispatch per
+/// statement, never per row).
+pub(crate) fn source_stmt(sql: &str) -> anyhow::Result<String> {
+    // Scanned on the profile the plan's renderer writes with, exactly as [`source_select_inner`]
+    // scans the build read: this family's tokenizer does not read a backtick as a quote at all.
+    let Ok(tokens) = super::mysql::tokenize_view(sql) else {
+        bail!("the plan's statement does not tokenize: {}", shown(sql));
+    };
+    let Ok(Statement::Query(_)) = super::mysql::new_parser(tokens.clone()).parse_statement() else {
+        bail!(
+            "the plan's statement is not one readable query: {}",
+            shown(sql)
+        );
+    };
+    let line_starts = line_starts(sql);
+    let all: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    // One statement, as [`source_select_inner`] requires of the build read.
+    let body = match all.iter().position(|t| matches!(t.token, Token::SemiColon)) {
+        Some(i) if i + 1 == all.len() => i,
+        Some(_) => bail!(
+            "the plan's text holds more than one statement: {}",
+            shown(sql)
+        ),
+        None => all.len(),
+    };
+    if body == 0 {
+        bail!("the plan's statement is empty");
+    }
+    let mut next = 0usize;
+    let out = copy_span(sql, &line_starts, &all, 0, body, &mut next)?;
+    reads_as_a_query(&out)?;
+    Ok(out)
+}
+
+/// The tokens of a source statement that only the MySQL family's server has, each refused by
+/// name: not a vocabulary of what this family's builtins are (that is [`crate::dialect`]'s
+/// function lists, read by the analyzer at plan time) but the short list of spellings lazyview's
+/// own renderers and the MySQL family's definitions produce, which this family's server has no
+/// meaning for at all. Each is checked where it can only be a call or an operator: a `BINARY` or
+/// an `IF` in front of `(` — a column named `if` is a name, and a name after a `.` is qualified.
+const MYSQL_ONLY_FORMS: &[&str] = &[
+    "GROUP_CONCAT",
+    "IFNULL",
+    "DATE_FORMAT",
+    "UNIX_TIMESTAMP",
+    "JSON_EXTRACT",
+    "JSON_UNQUOTE",
+    "JSON_CONTAINS",
+    "JSON_LENGTH",
+    "STR_TO_DATE",
+    "CONVERT_TZ",
+    "BINARY",
+];
+
+/// The token `i` of `words` as (upper-cased value, quoted) when it is an unquoted word; `None`
+/// for anything else, and for a quoted word (a quoted name is never a keyword).
+fn word_at(words: &[&TokenWithSpan], i: usize) -> Option<(String, bool)> {
+    let Token::Word(w) = &words.get(i)?.token else {
+        return None;
+    };
+    Some((w.value.to_ascii_uppercase(), w.quote_style.is_some()))
+}
+
+/// Whether the token before `i` makes the word at `i` a qualified name's part (a `.` in front of
+/// it) rather than a bare keyword or call.
+fn after_dot(words: &[&TokenWithSpan], i: usize) -> bool {
+    matches!(
+        words.get(i.wrapping_sub(1)).map(|t| &t.token),
+        Some(Token::Period)
+    )
+}
+
+/// The index just past the `)` that closes the `(` at `open`, or `None` when the tokens run out
+/// (an unbalanced span, which the parse guards refuse anyway).
+fn matching_paren(words: &[&TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for i in open..words.len() {
+        match words[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// This family's name for the type a `CAST(… AS <ty>)` asks for, `None` for a type whose answer
+/// the dialect does not have. The MySQL-side spellings are the closed set
+/// [`crate::catalog::Column::param`] and `crate::accumulate`'s filters produce (a `bytea` column
+/// arrives as `varbinary`, a `jsonb` one as `json`, `timestamp with time zone` as `timestamp`,
+/// `timestamp without time zone` as `datetime`: `crate::pgsrc::catalog::catalog_types`), and the
+/// shared names (`integer`, `text`, …) are echoed: a definition of this family wrote them on this
+/// family's own profile, so the plan's text already spells them as the server does.
+fn cast_target(ty: &str) -> Option<String> {
+    let t = ty.trim();
+    let base = t
+        .split(['(', ' '])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let shared = ["INT", "INTEGER", "BIGINT", "SMALLINT", "BOOLEAN", "TEXT", "NUMERIC"];
+    if shared.contains(&base.as_str()) {
+        return Some(base.to_ascii_lowercase());
+    }
+    let form = match base.as_str() {
+        // The integer parameters of `Column::param`: the server casts the bound text itself.
+        "SIGNED" => "bigint",
+        "UNSIGNED" => "numeric",
+        "DECIMAL" => "numeric",
+        "DATE" => "date",
+        // `datetime` is this family's `timestamp without time zone` (D1, catalog_types).
+        "DATETIME" => "timestamp",
+        "TIME" => "time",
+        // `timestamptz`: the map's `timestamp`, whose parameter is the epoch form below.
+        "TIMESTAMP" => "timestamptz",
+        "JSON" => "jsonb",
+        // A MySQL string cast with or without `CHARACTER SET` / a length: this family's text is
+        // the database encoding's, and a character set is the flavor's answer (F6).
+        "CHAR" | "CHARACTER" | "VARCHAR" => "text",
+        "DOUBLE" => "double precision",
+        "FLOAT" | "REAL" => "real",
+        // BINARY / VARBINARY: the byte comparison of `crate::mv`'s exact deletes, whose answer is
+        // the flavor's (F6). Refused by name rather than sent as a text comparison.
+        _ => return None,
+    };
+    Some(form.to_string())
+}
+
+/// The tokens `a..b` of `words` as this family's text, copied span by span with the substitutions
+/// [`source_stmt`] documents. `next` numbers the parameters, so a caller that renders a statement
+/// in pieces gets one `$n` series across them.
+fn copy_span(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    a: usize,
+    b: usize,
+    next: &mut usize,
+) -> anyhow::Result<String> {
+    let mut out = String::new();
+    let mut at = offset_of(sql, line_starts, &words[a].span.start);
+    let stop = offset_of(sql, line_starts, &words[b - 1].span.end);
+    let mut i = a;
+    while i < b {
+        let t = words[i];
+        let from = offset_of(sql, line_starts, &t.span.start);
+        let to = offset_of(sql, line_starts, &t.span.end);
+        // What stands between the tokens — the plan's own spaces, comments and newlines.
+        out.push_str(sql.get(at..from).unwrap_or(""));
+        at = to;
+        match &t.token {
+            Token::Word(w) if w.quote_style == Some('`') => {
+                out.push_str(&qident(&unquoted_name(w.quote_style, &w.value)));
+                i += 1;
+            }
+            Token::Spaceship => {
+                out.push_str("IS NOT DISTINCT FROM");
+                i += 1;
+            }
+            Token::Placeholder(p) if p == "?" => {
+                *next += 1;
+                out.push_str(&format!("${next}"));
+                i += 1;
+            }
+            Token::Placeholder(p) => bail!(
+                "the plan's statement asks a parameter of the shape `{p}`: this family's \
+                 placeholders are the plan's `?`, numbered in order"
+            ),
+            Token::Word(w) if w.quote_style.is_none() => {
+                let up = w.value.to_ascii_uppercase();
+                let call = matches!(
+                    words.get(i + 1).map(|t| &t.token),
+                    Some(Token::LParen)
+                ) && !after_dot(words, i);
+                if let Some(what) = MYSQL_ONLY_FORMS.iter().find(|f| **f == up).copied() {
+                    // Only a call is the other family's form (`IF(`, `GROUP_CONCAT(`); `BINARY` is
+                    // the operator it is when an operand follows it, and the same word as a name —
+                    // a column called `if`, a table called `binary` — is an ordinary name.
+                    let operand = match words.get(i + 1).map(|t| &t.token) {
+                        None | Some(Token::Comma) | Some(Token::RParen) | Some(Token::SemiColon) => {
+                            false
+                        }
+                        _ => true,
+                    };
+                    let the_form = if what == "BINARY" {
+                        operand && !after_dot(words, i)
+                    } else {
+                        call
+                    };
+                    if the_form {
+                        bail!(
+                            "the plan's statement uses the MySQL-family form `{what}`: the dialect \
+                             has no rendering of it for this family: {}",
+                            shown(sql)
+                        );
+                    }
+                }
+                let (consumed, rendered) = match up.as_str() {
+                    "CAST" if matches!(words.get(i + 1).map(|t| &t.token), Some(Token::LParen)) => {
+                        cast_form(sql, line_starts, words, i, b, next)?
+                    }
+                    "FROM_UNIXTIME" if call => epoch_form(sql, line_starts, words, i, b, next)?,
+                    "UNHEX" if call => hex_form(sql, line_starts, words, i, b, next)?,
+                    "INTERVAL" => interval_form(sql, words, i, b)?,
+                    "COLLATE" => collate_form(sql, line_starts, words, i)?,
+                    "CHARACTER"
+                        if word_at(words, i + 1).is_some_and(|(n, q)| !q && n == "SET") =>
+                    {
+                        bail!(
+                            "the plan's statement spells a character set (`CHARACTER SET`), which \
+                             only the MySQL family's server has: {}",
+                            shown(sql)
+                        )
+                    }
+                    "USING" => bail!(
+                        "the plan's statement uses `CONVERT(… USING …)`, which only the MySQL \
+                         family's server has: {}",
+                        shown(sql)
+                    ),
+                    _ => (
+                        i + 1,
+                        sql.get(from..to)
+                            .ok_or_else(|| anyhow!("the plan's text is not valid UTF-8"))?
+                            .to_string(),
+                    ),
+                };
+                out.push_str(&rendered);
+                i = consumed;
+            }
+            _ => {
+                out.push_str(sql.get(from..to).unwrap_or(""));
+                i += 1;
+            }
+        }
+    }
+    out.push_str(sql.get(at..stop).unwrap_or(""));
+    Ok(out)
+}
+
+/// `CAST( <expr> AS <type> )` as this family spells it, from the `CAST` at `i`: the expression
+/// copied (it may hold parameters of its own, numbered through `next`) and the type answered by
+/// [`cast_target`]. The one shape that loses its cast is a **parameter** cast to `jsonb`: this
+/// family binds a `jsonb` key untyped and lets the server type it in the position (PR S4e), so
+/// `CAST(? AS JSON)` is `$n` and nothing else.
+fn cast_form(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    i: usize,
+    b: usize,
+    next: &mut usize,
+) -> anyhow::Result<(usize, String)> {
+    let open = i + 1;
+    let close = matching_paren(words, open).filter(|c| *c <= b).ok_or_else(|| {
+        anyhow!(
+            "the plan's statement has a CAST with no closing parenthesis: {}",
+            shown(sql)
+        )
+    })?;
+    // The `AS` of the cast: the only one at the cast's own depth. An `AS` inside `CAST(x AS json)`
+    // of a nested call is deeper, and a `CAST` of a `CAST` is the inner one's own business.
+    let mut depth = 0i32;
+    let mut ty = None;
+    for j in open + 1..close - 1 {
+        match words[j].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(ref w)
+                if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("AS") =>
+            {
+                ty = Some(j);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(as_at) = ty else {
+        bail!(
+            "the plan's statement has a CAST with no `AS <type>` this family can read: {}",
+            shown(sql)
+        )
+    };
+    let ty = copy_span(sql, line_starts, words, as_at + 1, close - 1, next)?;
+    let target = cast_target(&ty).ok_or_else(|| {
+        anyhow!(
+            "the plan's statement casts to `{}`, whose spelling in this family's SQL the dialect \
+             has no answer for: {}",
+            ty.trim(),
+            shown(sql)
+        )
+    })?;
+    let inner_is_param = close - 1 - (open + 1) == 1
+        && matches!(&words[open + 1].token, Token::Placeholder(p) if p == "?");
+    if inner_is_param && target == "jsonb" {
+        *next += 1;
+        return Ok((close, format!("${next}")));
+    }
+    let inner = copy_span(sql, line_starts, words, open + 1, as_at, next)?;
+    Ok((close, format!("CAST({inner} AS {target})")))
+}
+
+/// `FROM_UNIXTIME( <expr> )` — the epoch form of a `TIMESTAMP` column's parameter
+/// (`crate::catalog::Column::param`) — as this family spells it: `to_timestamp( <expr> )`, the
+/// same epoch-seconds-to-instant reading, in the `TimeZone = 'UTC'` session the source's own
+/// setup asks for (`crate::target::postgres::session_setup`).
+fn epoch_form(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    i: usize,
+    b: usize,
+    next: &mut usize,
+) -> anyhow::Result<(usize, String)> {
+    let close = matching_paren(words, i + 1).filter(|c| *c <= b).ok_or_else(|| {
+        anyhow!(
+            "the plan's statement has a FROM_UNIXTIME with no closing parenthesis: {}",
+            shown(sql)
+        )
+    })?;
+    let inner = copy_span(sql, line_starts, words, i + 2, close - 1, next)?;
+    Ok((close, format!("to_timestamp({inner})")))
+}
+
+/// `UNHEX( <expr> )` — the bytea column's parameter form (`crate::catalog::HEX_PARAM`), whose
+/// bound value is the bytes as hex text — as this family spells it: `decode( <expr >, 'hex')`,
+/// the same bytes read from the same hex text (`bytea_output = 'hex'` is what the session prints
+/// them with, `crate::target::postgres::session_setup`).
+fn hex_form(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    i: usize,
+    b: usize,
+    next: &mut usize,
+) -> anyhow::Result<(usize, String)> {
+    let close = matching_paren(words, i + 1).filter(|c| *c <= b).ok_or_else(|| {
+        anyhow!(
+            "the plan's statement has an UNHEX with no closing parenthesis: {}",
+            shown(sql)
+        )
+    })?;
+    let inner = copy_span(sql, line_starts, words, i + 2, close - 1, next)?;
+    Ok((close, format!("decode({inner}, 'hex')")))
+}
+
+/// `INTERVAL 1 HOUR` (the MySQL family's shape, from `crate::accumulate`'s timestamp hour window)
+/// as this family spells it: `INTERVAL '1 hour'`. This family's interval is a *string* literal
+/// with the unit inside it, so the number has to be a literal for the two spellings to mean the
+/// same thing — an expression in front of the unit is refused rather than quoted into a string
+/// that would no longer be the same expression. `INTERVAL '1 hour'` as written (this family's own
+/// shape, which a definition of this family may hold) is copied unchanged.
+fn interval_form(
+    sql: &str,
+    words: &[&TokenWithSpan],
+    i: usize,
+    b: usize,
+) -> anyhow::Result<(usize, String)> {
+    // This family's own shape — `INTERVAL '1 hour'`, the unit inside the string — is copied: the
+    // word goes out as written and the loop copies the string that follows it.
+    if matches!(
+        words.get(i + 1).map(|t| &t.token),
+        Some(Token::SingleQuotedString(_))
+    ) {
+        return Ok((i + 1, "INTERVAL".to_string()));
+    }
+    let number = match words.get(i + 1).map(|t| &t.token) {
+        Some(Token::Number(v, _)) if i + 3 <= b => v.clone(),
+        _ => bail!(
+            "the plan's statement has an INTERVAL of a form this family cannot write (its \
+             interval is a string literal, so its amount has to be a number literal): {}",
+            shown(sql)
+        ),
+    };
+    let (unit, quoted) = word_at(words, i + 2).ok_or_else(|| {
+        anyhow!(
+            "the plan's statement has an INTERVAL with no unit after its amount: {}",
+            shown(sql)
+        )
+    })?;
+    if quoted || !INTERVAL_UNITS.contains(&unit.as_str()) {
+        bail!(
+            "the plan's statement has an INTERVAL whose unit `{unit}` this family has no \
+             rendering for: {}",
+            shown(sql)
+        );
+    }
+    Ok((
+        i + 3,
+        format!("INTERVAL '{number} {}'", unit.to_ascii_lowercase()),
+    ))
+}
+
+/// `COLLATE <name>`: a quoted collation name is this family's own (`COLLATE "C"`) and is copied;
+/// an unquoted one is a MySQL collation name (`utf8mb4_bin`), which this family's server has no
+/// such collation under — refused by name, because comparing under a collation the server does not
+/// have would either fail on the server or, worse, run under a different one.
+fn collate_form(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    i: usize,
+) -> anyhow::Result<(usize, String)> {
+    let n = *words.get(i + 1).ok_or_else(|| {
+        anyhow!(
+            "the plan's statement ends with a COLLATE and no name: {}",
+            shown(sql)
+        )
+    })?;
+    let quoted = match &n.token {
+        // `COLLATE "C"`: this family reads a double-quoted word as an identifier, and its own
+        // tokenizer hands the same name back as a double-quoted string.
+        Token::Word(w) => w.quote_style == Some('"'),
+        Token::DoubleQuotedString(_) => true,
+        _ => false,
+    };
+    let from = offset_of(sql, line_starts, &n.span.start);
+    let to = offset_of(sql, line_starts, &n.span.end);
+    let name = sql.get(from..to).unwrap_or_default();
+    if !quoted {
+        bail!(
+            "the plan's statement compares under the collation `{name}`, which only the MySQL \
+             family's server has: {}",
+            shown(sql)
+        );
+    }
+    Ok((i + 2, name.to_string()))
+}
+
+/// The units of the MySQL family's `INTERVAL <n> <unit>` (the shape
+/// `crate::accumulate`'s timestamp hour window is written with), each of which this family spells
+/// by putting the same unit inside the interval's string literal. The compound units
+/// (`DAY_MICROSECOND` and its kin) are not here: no lazyview renderer writes one, and a definition
+/// of this family would not need it — an interval this family cannot name is refused by name.
+const INTERVAL_UNITS: [&str; 9] = [
+    "MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR",
+];
+
 /// The byte offset in `sql` of a tokenizer location. The tokenizer walks `chars()` and counts
 /// *characters*, while the slices taken here are bytes: a name with a non-ASCII character in
 /// front of a comma would shift every offset after it if the column were used as a byte offset.

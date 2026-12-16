@@ -3194,7 +3194,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::analyze::{parse_definition, plan};
+    use crate::analyze::{parse_definition, plan_mysql as plan};
     use crate::catalog::{Column, TableInfo};
 
     fn col(name: &str, data_type: &str, column_type: &str, charset: Option<&str>) -> MvCol {

@@ -312,6 +312,10 @@ impl Engine {
         infos: HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<ViewPlan> {
         let (parsed, schema) = (parsed.clone(), self.schema.clone());
+        // The family this plan is maintained against is the source's, the one its DSN names; the
+        // engine supplies it here and nowhere else — the plan carries it from here on
+        // ([`crate::analyze::ViewPlan::family`], which is what its source statements render in).
+        let family = self.cfg.source_family;
         let delay = self
             .cfg
             .test_plan_delay
@@ -328,7 +332,7 @@ impl Engine {
                 if let Some(d) = delay {
                     std::thread::sleep(d);
                 }
-                let _ = tx.send(analyze::plan(&parsed, &schema, &infos));
+                let _ = tx.send(analyze::plan(&parsed, &schema, &infos, family));
             })
             .context("starting the planner thread")?;
         self.metrics.beat();

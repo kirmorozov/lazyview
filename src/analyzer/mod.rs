@@ -66,31 +66,22 @@ pub enum Outcome {
     Branches(Branches),
 }
 
-/// Plans a definition (drop-in for [`analyze::plan`]): `tables` must hold every table that
-/// [`referenced_tables`] lists.
+/// Plans a definition for the MySQL family (drop-in for [`analyze::plan`] for a caller that has no
+/// source of its own): `tables` must hold every table that [`referenced_tables`] lists. A caller
+/// that knows its source's family passes it to [`analyze::plan`], which reaches [`plan_for`].
 pub fn plan(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
-    match analyze_for(def, default_schema, tables, &Options::default(), family())? {
-        Outcome::Plan(p) => Ok(p),
-        Outcome::NeedsInternal(_) | Outcome::Branches(_) => {
-            unreachable!("internal views and branch plans are not enabled")
-        }
-    }
+    plan_for(def, default_schema, tables, crate::dialect::Family::Mysql)
 }
 
-/// Plans a definition for one family's server. The public entry points above ask for [`family`],
-/// which is the MySQL family until the S5d-2 lift gives a definition its own; this is how the
-/// PostgreSQL answers of [`crate::dialect::Scoping`] are proven (PR S4d) before any live PostgreSQL
-/// plan exists — the same shape S4c used for the vocabularies, whose lib tests call
-/// `crate::dialect::nondeterministic(Family::Postgres)` directly.
-//  Dead outside `cfg(test)` until the S5d-2 lift hands a definition its own family: that row (the
-//  one replacing `PLAN_FAMILY` in [`family`]) is what makes this a caller-facing entry point, exactly
-//  as it makes `scoping(Family::Postgres)` live. The lib tests of `crate::analyzer::tests::group_scope`
-//  are the callers today.
-#[allow(dead_code)]
+/// Plans a definition for one family's server. The public entry points above answer for the MySQL
+/// family; this is how a plan of the PostgreSQL family is built — the same code, with the
+/// PostgreSQL answers of [`crate::dialect::Scoping`] and of the function vocabularies asked of
+/// `for_family`, and with [`ViewPlan::family`] set to it, which is what makes the plan's source
+/// statements render for that server ([`crate::dialect::source_stmt`]).
 pub(crate) fn plan_for(
     def: &ParsedDef,
     default_schema: &str,

@@ -2891,7 +2891,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, TableInfo};
 
         let table = |name: &str, cols: &[(&str, &str)]| {
@@ -3023,7 +3023,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, TableInfo};
 
         let table = |name: &str, cols: &[(&str, &str)]| {
@@ -3140,7 +3140,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, TableInfo};
 
         let int = |n: &str, ct: &str| {
@@ -3387,7 +3387,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, TableInfo};
 
         let int = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
@@ -3496,7 +3496,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
 
         let int = |n: &str, ct: &str| {
@@ -3696,7 +3696,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
 
         let int = |n: &str, ct: &str| {
@@ -4036,7 +4036,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
 
         // grp -> mid -> leaf, both ON DELETE / UPDATE CASCADE; the view reads only leaf, so mid
@@ -4604,7 +4604,7 @@ mod tests {
         use mysql_async::consts::ColumnType;
         use mysql_async::Value;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
 
         let int = |n: &str| Column::new(n, "int", "int", None, None, None, false);
@@ -4913,7 +4913,7 @@ mod tests {
     fn parent_child_plan(on_delete: FkAction) -> ViewPlan {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, ForeignKey, TableInfo};
 
         let int = |n: &str| Column::new(n, "int", "int", None, None, None, false);
@@ -5427,7 +5427,7 @@ mod tests {
     fn plan_for(def: &str) -> ViewPlan {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, TableInfo};
 
         let t = TableInfo {
@@ -5675,7 +5675,7 @@ mod tests {
     fn gap_plan() -> ViewPlan {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
 
         let int = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
@@ -6009,7 +6009,7 @@ mod tests {
     ) -> ViewPlan {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
 
         let table = |name: &str, columns: Vec<Column>, pk: Vec<usize>, cascades| {
@@ -6453,7 +6453,7 @@ mod tests {
     fn cascade_child_grouped_by_its_fk_is_a_unit_route_not_a_map() {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
 
         let int = |n: &str| Column::new(n, "int", "int", None, None, None, false);
@@ -6790,7 +6790,7 @@ mod tests {
     fn links_map_plan() -> (ViewPlan, usize) {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo};
 
         let col = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
@@ -6946,7 +6946,7 @@ mod tests {
     fn shifted_plan(def: &str) -> ViewPlan {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, Generated, TableInfo};
 
         let col = |n: &str, dt: &str, ct: &str| Column::new(n, dt, ct, None, None, None, false);
@@ -7297,7 +7297,7 @@ mod tests {
     fn derive_refusal_refuses_a_stored_lineage_key() {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, Generated, TableInfo};
         let col = |n: &str| Column::new(n, "int", "int", None, None, None, false);
         let mut id = col("id");
@@ -7377,7 +7377,7 @@ mod tests {
     fn stored_parent_plan() -> (ViewPlan, usize) {
         use std::sync::Arc;
 
-        use crate::analyze::{parse_definition, plan};
+        use crate::analyze::{parse_definition, plan_mysql as plan};
         use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo};
         let col = |n: &str| Column::new(n, "int", "int", None, None, None, false);
         let mut id = col("id");

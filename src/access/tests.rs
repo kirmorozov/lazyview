@@ -245,6 +245,7 @@ fn partial_plan() -> ViewPlan {
         name: "v".into(),
         hash: "h".into(),
         mode: Mode::Grouped,
+        family: crate::dialect::Family::Mysql,
         tables: vec![],
         table_columns: vec![],
         aliases: vec![alias(0, "i", i), alias(1, "l", l), alias(2, "o", o)],
@@ -428,6 +429,7 @@ fn three_alias_plan(
         name: "v".into(),
         hash: "h".into(),
         mode: Mode::Grouped,
+        family: crate::dialect::Family::Mysql,
         tables: vec![],
         table_columns: vec![],
         aliases: vec![alias(0, "i", i), alias(1, "l", l), alias(2, "o", o)],
@@ -571,7 +573,13 @@ fn semi_join_tables_do_not_hop() {
         "CREATE VIEW v AS SELECT i.id FROM items i WHERE i.id NOT IN (SELECT id FROM kinds k)",
     )
     .unwrap();
-    let v = crate::analyze::plan(&d, "db", &linked_catalog()).unwrap();
+    let v = crate::analyze::plan(
+        &d,
+        "db",
+        &linked_catalog(),
+        crate::dialect::Family::Mysql,
+    )
+    .unwrap();
     let ap = AccessPlan::of(&v);
     let semi = ap
         .occurrences

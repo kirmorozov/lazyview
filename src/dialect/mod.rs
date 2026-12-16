@@ -39,6 +39,34 @@ pub enum Family {
     Postgres,
 }
 
+/// One statement a plan renders **for the source** — a unit-key or combination lookup, a
+/// derived-value read, a chunked name read — as `family`'s server runs it.
+///
+/// A plan's own text is written in one flavor (the MySQL family's: backticked names from
+/// [`crate::analyze::qident`], `Column::param`'s casts, `<=>`, `?`), because one plan text is what
+/// the plan cache, the swap check ([`crate::plan_swap::same_reads`]) and the tests compare. The
+/// statements a plan sends to the *source* are the ones that have to arrive in the source's own
+/// SQL, and this is the one seam that says so:
+///
+/// * [`Family::Mysql`] answers the text unchanged — for this family the plan's text already *is*
+///   what the server runs, so the identity is the whole arm (and the reason maintaining the plans
+///   byte-for-byte for MySQL is not disturbed by this function);
+/// * [`Family::Postgres`] rewrites it: [`postgres::source_stmt`], which quotes each name this
+///   family's way, numbers the parameters, reads `<=>` as `IS NOT DISTINCT FROM` and answers the
+///   casts and the epoch / JSON / bytea forms of [`crate::catalog::Column::param`]; a form it has
+///   no answer for it refuses by name, never copies in the other family's spelling.
+//  Dead until the plan's own source renderers (`ViewPlan::key_lookup_sql`, `ViewPlan::lookup_sql`,
+//  `crate::accumulate`'s derivation and chunk filters) are routed through it: the #57 F1 row. The
+//  owner has that routing under a new shape (one AST that carries its dialect and is rendered
+//  once), which will call this or replace it; the table of forms it needs is the one there.
+#[allow(dead_code)]
+pub(crate) fn source_stmt(family: Family, sql: &str) -> anyhow::Result<String> {
+    match family {
+        Family::Mysql => Ok(sql.to_string()),
+        Family::Postgres => postgres::source_stmt(sql),
+    }
+}
+
 /// Tokens of a definition with locations on `family`'s parse profile. Each family refuses what its
 /// own server would read differently from the plan: the MySQL family its executable comments
 /// ([`mysql::tokenize_view`], whose content the server runs), PostgreSQL the constructs only it

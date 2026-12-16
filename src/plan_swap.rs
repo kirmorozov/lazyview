@@ -62,6 +62,7 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         name,
         hash,
         mode,
+        family,
         tables,
         table_columns,
         aliases,
@@ -94,6 +95,9 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
     eq("name", name, &new.name)?;
     eq("definition", hash, &new.hash)?;
     eq("mode", mode, &new.mode)?;
+    // The family is not decoration: it is the server every statement of this plan is rendered
+    // for, so a swap that would move a view to another family's source is a different read.
+    eq("family", family, &new.family)?;
     eq("tables", tables, &new.tables)?;
     eq("projection", projection, &new.projection)?;
     eq("FROM", from_sql, &new.from_sql)?;
@@ -465,7 +469,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{adopt, same_reads};
-    use crate::analyze::{parse_definition, plan, ViewPlan};
+    use crate::analyze::{parse_definition, plan_mysql as plan, ViewPlan};
     use crate::catalog::{Column, TableInfo, TableRef};
 
     type Catalog = HashMap<TableRef, Arc<TableInfo>>;
