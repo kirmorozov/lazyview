@@ -2048,15 +2048,16 @@ async fn build_keeps(
         held.met("the swap to stand").await?;
         let hold = run.stand().await?;
         held.release().await?;
+        let here = match family {
+            Family::Mysql => "DATABASE()",
+            Family::Pg => "current_schema()",
+        };
+        let old = format!(
+            "information_schema.tables WHERE table_name = '{shadow}' AND table_schema = {here}"
+        );
         wait_until("far's new table to be swapped in", t_ready(), || {
-            let left = run.count_on_far(&format!(
-                "information_schema.tables WHERE table_name = '{shadow}' AND table_schema = {}",
-                match family {
-                    Family::Mysql => "DATABASE()",
-                    Family::Pg => "current_schema()",
-                }
-            ));
-            async move { Ok(left.await? == 0) }
+            let (run, old) = (&run, &old);
+            async move { Ok(run.count_on_far(old).await? == 0) }
         })
         .await?;
         let held = FarLock::take(&run, view).await?;
