@@ -22,6 +22,14 @@
 #   docker compose -f docker-compose.test.yml up -d --wait mysql84
 #   docker compose -f docker-compose.test.yml --profile prerelease up -d --wait
 #   docker compose -f docker-compose.test.yml --profile chaos up -d --wait toxiproxy
+#   scripts/pg-ha-pair.sh up pg17        # one HA pair (profile `pg-ha`): the primary + a standby built
+#                                        # from it by pg_basebackup. Use the SCRIPT, not a bare `up`:
+#                                        # the trio has an order (primary healthy -> init exits 0 ->
+#                                        # standby healthy) it waits for and names when one stage is
+#                                        # half, and `dsns` prints the two LAZYVIEW_TEST_PG_HA_*_DSN
+#                                        # assignments the promotion test reads. A pair is not a flavor
+#                                        # of test-servers.sh: that matrix is one service = one server,
+#                                        # while this standby's data directory is a COPY of the primary's.
 #   LAZYVIEW_TEST_DSNS=mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest cargo test --test '*' -- --test-threads=1
 #   docker compose -f docker-compose.test.yml --profile prerelease down -v
 #
@@ -348,6 +356,359 @@ services:
     # 19 has the same parent-mount layout as 18 (see the pg18 note above).
     volumes:
       - pg19:/var/lib/postgresql
+
+  # ---- PostgreSQL as a SOURCE across a REAL promotion: pg17-ha / pg18-ha / pg19-ha ---------------
+  # One primary + one streaming physical standby per major, behind the `pg-ha` profile so NO default
+  # `docker compose up` and NO other job starts them. scripts/pg-ha-pair.sh is the only starter and the
+  # only thing that prints the pair's two DSNs — bring a pair up with `scripts/pg-ha-pair.sh up <major>`,
+  # not a bare `--profile pg-ha up`, which would skip the staged bring-up the standby's basebackup needs.
+  # They exist for exactly one thing the single servers above cannot prove: a PostgreSQL failover slot
+  # resuming across a PROMOTION — the honest proof that the WAL of the un-decoded gap is still readable on
+  # the new primary after it is promoted. `pg_ctl promote`/`pg_promote` on a hand-made standby is the
+  # promote mechanism (no Patroni locally: Patroni is the cloud/operator layer, not a test dependency).
+  #
+  # THE RECIPE: the pair is what makes a PG17+ failover logical slot survive a promote with a provable
+  # position. Every piece is load-bearing:
+  #   * PRIMARY  — wal_level=logical (the failover slot decodes), the physical slot the standby streams
+  #                through (so its WAL is retained), and the headroom for it (max_wal_senders /
+  #                max_replication_slots / max_worker_processes — the standby's slot-sync worker is a
+  #                bgworker). A logical slot created there with failover = true is the object under test.
+  #   * STANDBY  — built by `pg_basebackup -R` on first start, streaming through the primary's physical
+  #                slot, hot_standby_feedback = on (so the primary does not vacuum under it), and the
+  #                slot-sync pair sync_replication_slots = on + synchronized_standby_slots naming that
+  #                physical slot. primary_conninfo carries `dbname` — the slot-sync worker ignores a
+  #                conninfo WITHOUT one, so the failover slot would never copy and the resume could not
+  #                be proven. Without any one of these the standby's copy of the failover slot is absent
+  #                or stale — the silent-gap class the promotion test exists to catch.
+  #   * INIT     — a one-shot that runs `pg_basebackup` into the standby's (empty) data volume and
+  #                creates the primary's physical slot BEFORE the standby starts, then exits. Compose has
+  #                no init containers, so this is the pair's; it shares the standby's volume and never
+  #                starts a server. Keeping it out of the standby's own command means the standby runs
+  #                the image's OWN entrypoint, which is what gets the postgres user, the standby.signal
+  #                handling and the -R config exactly right.
+  # The standby's healthcheck IS the flavor's meaning: healthy == "pg_isready says it is accepting reads
+  # AND pg_stat_wal_receiver says it is `streaming`". The failover-slot SYNC itself is the test's bounded
+  # wait (the slot is created by the test, after startup), not the healthcheck.
+  #
+  # Ports: 35450/35451 (pg17 pair), 35452/35453 (pg18), 35454/35455 (pg19) — none in the single-server
+  # or MySQL/mariadb ranges above and none the test harness's own port map assigns, so a `pg<major>-ha`
+  # run cannot collide with a pg17/pg18/pg19 run. Every volume is named (no host bind mount: the pair leaves
+  # nothing on the host but the named volumes `down -v` drops). Image = the SAME digest the single
+  # server of that major pins, so the promotion is proven on the exact build CI runs (matrix rule).
+  # Each major mounts its data volume where that major's OWN single-server service mounts it, because
+  # that is where the image's PGDATA lives: pg17 at /var/lib/postgresql/data (its PGDATA, which is also
+  # the image's declared VOLUME — mounting above it there would make Docker answer PGDATA with an
+  # ANONYMOUS volume, and the standby's copy would be written to a volume nobody named), PG18+ at the
+  # parent /var/lib/postgresql (PG18+ moved the cluster to $PGDATA/<major>/docker and refuses a volume at
+  # .../data — see the pg18 note above). So each init container names the one path its major has
+  # (`D=` the cluster dir, `HBA=` the same under the primary's second mount) rather than deriving one.
+  # Memory is small on purpose (the host is shared): each container is capped well under the single
+  # server's 1 GiB. See the PR body for the measured idle footprint of one pair.
+
+  # The primary of the pg17 pair. The physical slot (lvha_standby_pg17) is created by the init container,
+  # not here — it must exist on the primary BEFORE the standby points primary_slot_name at it.
+  pg17-ha-primary:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    ports: ["127.0.0.1:35450:5432"]
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=30
+      - -c
+      - max_wal_senders=30
+      - -c
+      - max_worker_processes=16
+      - -c
+      - hot_standby=on
+    shm_size: 64mb
+    mem_limit: 512m
+    volumes:
+      - pg17-ha-primary:/var/lib/postgresql/data
+
+  # One-shot bootstrap: runs BEFORE the standby, then exits 0 — waits for the primary, appends the missing
+  # `host replication` pg_hba rule through a second mount of the primary's data volume (reload + RETRY
+  # pg_basebackup until it CONNECTS: the connect, not pg_hba_file_rules, proves the ACTIVE ruleset allows
+  # replication), makes the primary's physical slot + the PRIMARY half of the slot-sync GUCs (ALTER SYSTEM),
+  # then `pg_basebackup -R` into the standby's empty volume (one full -d conninfo). Three things matter:
+  #   * A FILE, NOT THE COMMAND LINE. A promote leaves the new primary still naming the vanished standby in
+  #     `synchronized_standby_slots`, and PG17 then makes the failover slot's decoding WAIT for a
+  #     confirmation that never arrives; the operator clears it with ALTER SYSTEM + pg_reload_conf (sighup
+  #     GUC, no restart), which works only from a FILE — a `-c` value beats postgresql.auto.conf and would
+  #     pin the node until a restart.
+  #   * AFTER `pg_basebackup -R`: -R opens the copy's postgresql.auto.conf with O_TRUNC, writing only
+  #     primary_conninfo/primary_slot_name, so the STANDBY half of those GUCs goes in only after, by append.
+  #   * CHOWN THE MOUNT TARGET (`W=`) and the copy to uid 999: the PG18+ entrypoint runs as postgres but
+  #     pg_basebackup makes <mount>/<major>/docker as root, so chowning only the cluster left the standby's
+  #     postmaster unable to start (Permission denied).
+  # ${PGHA_PRIMARY_HOST}/${PGHA_PRIMARY_PORT} default to the service name + 5432 (a bridge run passes the
+  # primary's bridge IP: no service DNS there). Every shell `$` below is `$$` so compose leaves it for
+  # bash; the only single-`$` uses are the ${PGHA_*} pair.
+  pg17-ha-init:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    entrypoint: ["bash", "-c"]
+    command:
+      - >-
+        set -e;
+        PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg17-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
+        timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg17-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
+        H=/mnt/lv-primary; D=/var/lib/postgresql/data; W=/var/lib/postgresql/data;
+        HBA="$$H/pg_hba.conf";
+        grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
+        psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg17') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg17')";
+        psql "$$PSQL" -qc "ALTER SYSTEM SET sync_replication_slots = on" >/dev/null;
+        psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg17'" >/dev/null;
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
+        b=0; until test -s "$$D/PG_VERSION" || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D "$$D" -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find "$$D" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=$$D/postgresql.auto.conf;
+        printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg17\n' >> "$$A";
+        chown -R 999:999 "$$W"
+    healthcheck:
+      disable: true
+    shm_size: 64mb
+    mem_limit: 256m
+    depends_on:
+      pg17-ha-primary:
+        condition: service_healthy
+    volumes:
+      - pg17-ha-standby:/var/lib/postgresql/data
+      - pg17-ha-primary:/mnt/lv-primary
+
+  pg17-ha-standby:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    ports: ["127.0.0.1:35451:5432"]
+    # The -R the init container left already wrote a standby.signal; these -c flags are the recipe and
+    # win over anything -R wrote into postgresql.auto.conf. dbname in primary_conninfo is NOT optional:
+    # slot sync ignores a conninfo without it, so without it the failover slot never
+    # reaches the standby and a promotion cannot be proven to resume.
+    command:
+      - postgres
+      - -c
+      - primary_conninfo=host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest sslmode=disable
+      - -c
+      - primary_slot_name=lvha_standby_pg17
+      - -c
+      - hot_standby=on
+      - -c
+      - hot_standby_feedback=on
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=30
+      - -c
+      - max_wal_senders=30
+      - -c
+      - max_worker_processes=16
+    healthcheck:
+      # "the standby streams": accepting reads (pg_isready on a hot standby) AND the walreceiver reports
+      # `streaming`. Not the failover-slot sync (that slot is made by the test after startup) — see above.
+      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select status from pg_stat_wal_receiver\" | grep -q streaming"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    shm_size: 64mb
+    mem_limit: 512m
+    depends_on:
+      pg17-ha-init:
+        condition: service_completed_successfully
+    volumes:
+      - pg17-ha-standby:/var/lib/postgresql/data
+
+  # The pg18 pair. Same recipe; two differences inherited from the single pg18 server: the parent-mount
+  # layout (volume at /var/lib/postgresql, not .../data) and its pinned image digest.
+  pg18-ha-primary:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    ports: ["127.0.0.1:35452:5432"]
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=30
+      - -c
+      - max_wal_senders=30
+      - -c
+      - max_worker_processes=16
+      - -c
+      - hot_standby=on
+    shm_size: 64mb
+    mem_limit: 512m
+    volumes:
+      - pg18-ha-primary:/var/lib/postgresql
+
+  pg18-ha-init:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    entrypoint: ["bash", "-c"]
+    command:
+      - >-
+        set -e;
+        PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg18-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
+        timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg18-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
+        H=/mnt/lv-primary; D=/var/lib/postgresql/18/docker; W=/var/lib/postgresql;
+        HBA="$$H/18/docker/pg_hba.conf";
+        grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
+        psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg18') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg18')";
+        psql "$$PSQL" -qc "ALTER SYSTEM SET sync_replication_slots = on" >/dev/null;
+        psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg18'" >/dev/null;
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
+        b=0; until test -s "$$D/PG_VERSION" || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D "$$D" -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find "$$D" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=$$D/postgresql.auto.conf;
+        printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg18\n' >> "$$A";
+        chown -R 999:999 "$$W"
+    healthcheck:
+      disable: true
+    shm_size: 64mb
+    mem_limit: 256m
+    depends_on:
+      pg18-ha-primary:
+        condition: service_healthy
+    volumes:
+      - pg18-ha-standby:/var/lib/postgresql
+      - pg18-ha-primary:/mnt/lv-primary
+
+  pg18-ha-standby:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    ports: ["127.0.0.1:35453:5432"]
+    command:
+      - postgres
+      - -c
+      - primary_conninfo=host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest sslmode=disable
+      - -c
+      - primary_slot_name=lvha_standby_pg18
+      - -c
+      - hot_standby=on
+      - -c
+      - hot_standby_feedback=on
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=30
+      - -c
+      - max_wal_senders=30
+      - -c
+      - max_worker_processes=16
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select status from pg_stat_wal_receiver\" | grep -q streaming"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    shm_size: 64mb
+    mem_limit: 512m
+    depends_on:
+      pg18-ha-init:
+        condition: service_completed_successfully
+    volumes:
+      - pg18-ha-standby:/var/lib/postgresql
+
+  # The pg19 pair (the newest GA major; same recipe and same parent-mount layout as pg18).
+  pg19-ha-primary:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    ports: ["127.0.0.1:35454:5432"]
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=30
+      - -c
+      - max_wal_senders=30
+      - -c
+      - max_worker_processes=16
+      - -c
+      - hot_standby=on
+    shm_size: 64mb
+    mem_limit: 512m
+    volumes:
+      - pg19-ha-primary:/var/lib/postgresql
+
+  pg19-ha-init:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    entrypoint: ["bash", "-c"]
+    command:
+      - >-
+        set -e;
+        PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg19-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
+        timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg19-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
+        H=/mnt/lv-primary; D=/var/lib/postgresql/19/docker; W=/var/lib/postgresql;
+        HBA="$$H/19/docker/pg_hba.conf";
+        grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
+        psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg19') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg19')";
+        psql "$$PSQL" -qc "ALTER SYSTEM SET sync_replication_slots = on" >/dev/null;
+        psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg19'" >/dev/null;
+        psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
+        b=0; until test -s "$$D/PG_VERSION" || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D "$$D" -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find "$$D" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=$$D/postgresql.auto.conf;
+        printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg19\n' >> "$$A";
+        chown -R 999:999 "$$W"
+    healthcheck:
+      disable: true
+    shm_size: 64mb
+    mem_limit: 256m
+    depends_on:
+      pg19-ha-primary:
+        condition: service_healthy
+    volumes:
+      - pg19-ha-standby:/var/lib/postgresql
+      - pg19-ha-primary:/mnt/lv-primary
+
+  pg19-ha-standby:
+    <<: *pg-common
+    profiles: [pg-ha]
+    image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    ports: ["127.0.0.1:35455:5432"]
+    command:
+      - postgres
+      - -c
+      - primary_conninfo=host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest sslmode=disable
+      - -c
+      - primary_slot_name=lvha_standby_pg19
+      - -c
+      - hot_standby=on
+      - -c
+      - hot_standby_feedback=on
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=30
+      - -c
+      - max_wal_senders=30
+      - -c
+      - max_worker_processes=16
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lv -d lvtest -h 127.0.0.1 -q && psql -U lv -d lvtest -h 127.0.0.1 -Atc \"select status from pg_stat_wal_receiver\" | grep -q streaming"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    shm_size: 64mb
+    mem_limit: 512m
+    depends_on:
+      pg19-ha-init:
+        condition: service_completed_successfully
+    volumes:
+      - pg19-ha-standby:/var/lib/postgresql
 
   # The one TLS-enabled PostgreSQL service: `pg17` with `ssl = on`, used in BOTH roles.
   #
@@ -1236,6 +1597,15 @@ volumes:
   pg17:
   pg18:
   pg19:
+  # the pg<major>-ha pairs (see the pg17-ha/... services): each pair owns a primary and a standby data
+  # volume, all named so `down -v` drops everything and nothing touches the host filesystem (the flavor
+  # brief's "no host volumes"). The init container writes into the standby volume before the standby boots.
+  pg17-ha-primary:
+  pg17-ha-standby:
+  pg18-ha-primary:
+  pg18-ha-standby:
+  pg19-ha-primary:
+  pg19-ha-standby:
   # the one TLS-enabled PostgreSQL service (see the pg17-tls service): its data dir only — the
   # certificate it serves comes from tmp/ci-pg-tls, mounted read-only, so a re-issue is
   # `scripts/pg-tls-cert.sh` plus a restart and there is no certificate volume to keep in step with
