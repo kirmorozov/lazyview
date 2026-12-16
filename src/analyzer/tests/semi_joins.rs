@@ -55,16 +55,19 @@ fn semi_join_subqueries_never_capture_outer_aliases() {
                 .filter(|a| a.pos.0 != usize::MAX)
                 .map(|a| a.name.to_lowercase())
                 .collect();
-            for a in v.aliases.iter().filter(|a| a.pos.0 == usize::MAX) {
+            for (i, a) in v.aliases.iter().enumerate() {
+                if a.pos.0 != usize::MAX {
+                    continue;
+                }
                 assert!(
                     !from.contains(&a.name.to_lowercase()),
                     "{sql}: {} captures",
                     a.name
                 );
-                let template = a.semi.as_deref().unwrap();
+                let look = v.lookup_sql(i, "(R)");
                 assert!(
-                    template.contains(&format!("AS {}", super::ast::qident(&a.name))),
-                    "{sql}: {template}"
+                    look.contains(&format!("(R) AS {}", super::ast::qident(&a.name))),
+                    "{sql}: {look}"
                 );
             }
             checked += 1;
@@ -76,12 +79,12 @@ fn semi_join_subqueries_never_capture_outer_aliases() {
     let v = p("CREATE VIEW v AS SELECT d.id FROM (SELECT o.id, o.customer_id FROM orders o) d WHERE EXISTS \
                (SELECT 1 FROM orders o JOIN order_items p ON p.order_id = o.id WHERE o.customer_id = d.customer_id AND p.qty > 4)");
     assert!(
-        v.where_sql
+        v.clauses().where_sql
             .as_deref()
             .unwrap()
             .contains("`o__m1`.customer_id = `o`.customer_id AND"),
         "{:?}",
-        v.where_sql
+        v.clauses().where_sql
     );
 }
 
@@ -95,7 +98,7 @@ fn not_in_is_rendered_as_not_exists() {
                (SELECT o.customer_id FROM orders o WHERE o.total > 400)",
     );
     assert_eq!(v.mode, Mode::Spj);
-    let w = v.where_sql.as_deref().unwrap();
+    let w = v.clauses().where_sql.unwrap();
     assert!(!w.contains("NOT IN"), "{w}");
     assert_eq!(
         w,
@@ -110,7 +113,7 @@ fn not_in_is_rendered_as_not_exists() {
         "SELECT id FROM orders WHERE customer_id NOT IN (SELECT id FROM customers)",
     ] {
         let v = p(&format!("CREATE VIEW v AS {sql}"));
-        let all = format!("{} {}", v.where_sql.as_deref().unwrap_or(""), v.from_sql);
+        let all = format!("{} {}", v.clauses().where_sql.as_deref().unwrap_or(""), v.clauses().from_sql);
         assert!(v.is_incremental(), "{sql}: {:?}", v.mode);
         assert!(!all.contains("NOT IN") && all.contains("IS NOT NULL AND NOT EXISTS"), "{sql}: {all}");
     }
@@ -157,7 +160,7 @@ fn not_null_columns_and_unique_keys_in_semi_joins() {
     let v = plan(&cat, sql);
     assert_eq!(v.tracing(), "c:unit,o:unit");
     assert_eq!(
-        v.where_sql.as_deref(),
+        v.clauses().where_sql.as_deref(),
         Some("(NOT EXISTS (SELECT 1 FROM orders o WHERE (`o`.total > 5) AND (`o`.customer_id = c.id)))")
     );
     // The outer column on the NULL side of a LEFT JOIN can be NULL: stays NOT IN.
@@ -167,12 +170,12 @@ fn not_null_columns_and_unique_keys_in_semi_joins() {
          WHERE c.id NOT IN (SELECT r.id FROM regions r)",
     );
     assert!(
-        v.where_sql
+        v.clauses().where_sql
             .as_deref()
             .unwrap()
             .contains("IS NOT NULL AND NOT EXISTS"),
         "{:?}",
-        v.where_sql
+        v.clauses().where_sql
     );
     // A UNIQUE NOT NULL key (no PK): IN over it is an inner join when the outer column compares
     // like the key (G1: same charset and collation).
@@ -190,14 +193,14 @@ fn not_null_columns_and_unique_keys_in_semi_joins() {
         "{}",
         v.tracing()
     );
-    assert!(v.from_sql.contains("codes"), "{}", v.from_sql);
+    assert!(v.clauses().from_sql.contains("codes"), "{}", v.clauses().from_sql);
     // A latin1 column against the utf8mb4 key: a semi-join (lookups).
     let v = plan(
         &cat,
         "SELECT r.id FROM refs r WHERE r.code IN (SELECT c.code FROM codes c WHERE c.v > 1)",
     );
     assert_eq!(v.tracing(), "r:unit,c:lookup");
-    assert!(!v.from_sql.contains("codes"), "{}", v.from_sql);
+    assert!(!v.clauses().from_sql.contains("codes"), "{}", v.clauses().from_sql);
 }
 
 /// G1: a semi-join becomes an inner join, and a scalar subquery a LEFT JOIN, only when the
@@ -298,7 +301,7 @@ fn semi_joins_need_key_exact_equalities() {
     ] {
         let v = plan(sql);
         assert_eq!(v.mode, Mode::Spj, "{sql}");
-        assert_eq!(v.from_sql.contains(table), joined, "{sql}: {}", v.from_sql);
+        assert_eq!(v.clauses().from_sql.contains(table), joined, "{sql}: {}", v.clauses().from_sql);
         assert_eq!(
             v.aliases.iter().any(|a| a.semi.is_some()),
             !joined,
@@ -505,7 +508,7 @@ fn key_exact_formulations() {
     ] {
         let v = plan(sql);
         assert_eq!(v.mode, Mode::Spj, "{sql}");
-        assert_eq!(v.from_sql.contains(table), joined, "{sql}: {}", v.from_sql);
+        assert_eq!(v.clauses().from_sql.contains(table), joined, "{sql}: {}", v.clauses().from_sql);
         assert_eq!(
             v.aliases.iter().any(|a| a.semi.is_some()),
             !joined,
@@ -639,7 +642,7 @@ fn timestamp_keys_are_not_key_exact() {
     ] {
         let v = plan(sql);
         assert_eq!(v.mode, Mode::Spj, "{sql}");
-        assert_eq!(v.from_sql.contains(table), joined, "{sql}: {}", v.from_sql);
+        assert_eq!(v.clauses().from_sql.contains(table), joined, "{sql}: {}", v.clauses().from_sql);
         assert_eq!(
             v.aliases.iter().any(|a| a.semi.is_some()),
             !joined,

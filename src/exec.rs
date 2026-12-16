@@ -2389,7 +2389,6 @@ mod tests {
             membership: vec![true; 2],
             direct_unit: None,
             image_cols: vec![],
-            subst_from: (String::new(), String::new()),
             pos: (2, None),
             semi: None,
             lookup_where: false,

@@ -179,3 +179,16 @@ fn outer_only_scalar_values_are_guarded() {
     );
     assert!(!s.contains("IF("), "{s}");
 }
+
+/// A view too large to refresh by units is a full plan of the statement as written: its ORDER BY
+/// and LIMIT included, with none of the incremental plan's hidden columns.
+#[test]
+fn a_plan_over_the_size_limit_runs_the_statement_as_written() {
+    let big = "x".repeat(1 << 20);
+    let sql = format!("SELECT status, '{big}' AS s FROM orders ORDER BY total DESC, id LIMIT 3");
+    let v = p(&format!("CREATE VIEW v AS {sql}"));
+    assert!(matches!(&v.mode, Mode::Full(why) if why.contains("too large")));
+    assert!(v.select_sql(&[], None) == sql);
+    let v = p(&format!("CREATE VIEW v AS SELECT status, '{big}' AS s FROM orders"));
+    assert!(matches!(v.mode, Mode::Full(_)) && v.unit_exprs.is_empty());
+}

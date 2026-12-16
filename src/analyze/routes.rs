@@ -1,5 +1,6 @@
 use super::*;
 use super::{expr::*, plan::*, vocab::*};
+use crate::analyzer::{binary, call, number, one_when};
 
 /// What [`cascade_derivations`] reads of the plan.
 pub(crate) struct PinContext<'a> {
@@ -85,11 +86,10 @@ pub(crate) fn cascade_derivations(
         if !exact || !filter_column(&c.parent.columns[*pc]) {
             return;
         }
-        let fk_sql = format!(
-            "{}.{}",
-            quote_ident(&a.name),
-            quote_ident(&a.table.columns[*fk].name)
-        );
+        let fk_col = Expr::CompoundIdentifier(vec![
+            qident(&a.name),
+            qident(&a.table.columns[*fk].name),
+        ]);
         let mut values: Vec<(Datum, usize)> = Vec::new();
         for (j, v) in f.values.iter().enumerate() {
             // Grouped: one count per value; select/join: the FK value itself, once.
@@ -101,11 +101,12 @@ pub(crate) fn cascade_derivations(
             added.push(Presence {
                 name: format!("_lv_c{k}"),
                 expr: if ctx.grouped {
-                    format!("COUNT(CASE WHEN {fk_sql} = {} THEN 1 END)", int_sql(v))
+                    let holds = binary(fk_col.clone(), BinaryOperator::Eq, number(int_sql(v)));
+                    call("COUNT", [one_when(holds)])
                 } else {
-                    fk_sql.clone()
+                    fk_col.clone()
                 },
-                fk: fk_sql.clone(),
+                fk: fk_col.to_string(),
                 counts: ctx.grouped.then(|| v.clone()),
             });
             values.push((v.clone(), k));

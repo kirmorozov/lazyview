@@ -171,13 +171,13 @@ fn reg_hop_selects_cover_the_view_ids() {
                 .copied()
                 .flatten()
                 .with_context(|| format!("{}: the unit is not an output column", s.name))?;
-            let id_name = p.projection[id]
+            let id_name = p.clauses().projection[id]
                 .rsplit_once(" AS ")
                 .map(|(_, a)| a.to_string())
                 .unwrap_or_else(|| {
-                    p.projection[id]
+                    p.clauses().projection[id]
                         .rsplit_once('.')
-                        .map_or_else(|| p.projection[id].clone(), |(_, c)| c.to_string())
+                        .map_or_else(|| p.clauses().projection[id].clone(), |(_, c)| c.to_string())
                 })
                 .trim_matches('`')
                 .to_string();

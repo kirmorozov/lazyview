@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::analyze::follow::Statements;
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, PartialUnits, Pinned, ViewPlan};
 use crate::catalog::{Column, ForeignKey, Generated, TableInfo};
 
@@ -66,22 +67,17 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         tables,
         table_columns,
         aliases,
-        projection,
-        from_sql,
-        from_items,
-        where_sql,
-        group_sql,
-        having_sql,
-        unit_exprs,
+        query,
+        written,
+        units,
         unit_in_projection,
         full_select,
         unit_unique,
         lineage,
         cascades,
         output_names,
-        order_limit_sql,
-        window_sql,
-        lookup_where_sql,
+        lookup_where,
+        semis,
         alias_filters,
         partial,
         presence,
@@ -90,6 +86,9 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         unit_refs: _,
         // Derived from the definition, whose hash is compared above.
         has_explicit_collate: _,
+        // The text of what is compared here.
+        unit_exprs: _,
+        sql: _,
     } = old;
     eq("server family", family, &new.family)?;
     eq("schema", schema, &new.schema)?;
@@ -97,21 +96,16 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
     eq("definition", hash, &new.hash)?;
     eq("mode", mode, &new.mode)?;
     eq("tables", tables, &new.tables)?;
-    eq("projection", projection, &new.projection)?;
-    eq("FROM", from_sql, &new.from_sql)?;
-    eq("FROM", from_items, &new.from_items)?;
-    eq("WHERE", where_sql, &new.where_sql)?;
-    eq("GROUP BY", group_sql, &new.group_sql)?;
-    eq("HAVING", having_sql, &new.having_sql)?;
-    eq("units", unit_exprs, &new.unit_exprs)?;
+    eq("query", query, &new.query)?;
+    eq("select items", written, &new.written)?;
+    eq("units", units, &new.units)?;
     eq("units", unit_in_projection, &new.unit_in_projection)?;
     eq("full rebuild statement", full_select, &new.full_select)?;
     eq("unit uniqueness", unit_unique, &new.unit_unique)?;
     eq("lineage", lineage, &new.lineage)?;
     eq("output names", output_names, &new.output_names)?;
-    eq("ORDER BY / LIMIT", order_limit_sql, &new.order_limit_sql)?;
-    eq("WINDOW", window_sql, &new.window_sql)?;
-    eq("lookup WHERE", lookup_where_sql, &new.lookup_where_sql)?;
+    eq("lookup WHERE", lookup_where, &new.lookup_where)?;
+    eq("semi-joins", semis, &new.semis)?;
     eq("aliases", &aliases.len(), &new.aliases.len())?;
     let ords = aliases
         .iter()
@@ -182,6 +176,8 @@ pub fn adopt(old: &ViewPlan, new: &ViewPlan) -> ViewPlan {
             b.image_cols = cols;
         }
     }
+    // The finished lookups name the image columns in their order.
+    out.sql = Statements::of(&out);
     out
 }
 
@@ -199,13 +195,11 @@ fn same_alias(
         membership,
         direct_unit,
         image_cols,
-        subst_from,
         pos,
         semi,
         lookup_where,
     } = a;
     eq("alias", name, &b.name)?;
-    eq("alias", subst_from, &b.subst_from)?;
     eq("alias", pos, &b.pos)?;
     eq("semi-join", semi, &b.semi)?;
     eq("lookup WHERE", lookup_where, &b.lookup_where)?;
@@ -623,6 +617,15 @@ mod tests {
                         .collect()
                 };
                 assert_eq!(names(a), names(b), "{sql}");
+            }
+            // The lookups bind the images in that order, so they name the columns in it too.
+            for a in 0..old.aliases.len() {
+                let set = [(a, 2)];
+                assert_eq!(
+                    put.sql.lookup.fill(&set),
+                    old.sql.lookup.fill(&set),
+                    "{sql}"
+                );
             }
         }
     }

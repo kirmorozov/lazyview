@@ -1,6 +1,7 @@
 use super::*;
-use super::{build::*, vocab::*};
+use super::{follow::Statements, vocab::*};
 use crate::datum::RowImage;
+use crate::dialect::text::Template;
 
 impl std::fmt::Display for Mode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -41,16 +42,12 @@ pub struct AliasPlan {
     pub direct_unit: Option<Vec<usize>>,
     /// Columns carried in literal row images for lookups (membership columns, ordinal order).
     pub image_cols: Vec<usize>,
-    /// FROM clause with this alias replaced by `SUBST_MARKER`, split around it.
-    pub subst_from: (String, String),
     /// Position in the FROM clause: (table index, join index).
     pub pos: (usize, Option<usize>),
-    /// The table of a semi-/anti-join subquery (not in FROM): `EXISTS (SELECT 1 FROM <rows> AS
-    /// alias WHERE …)` relating its rows to the view's rows, with `SUBST_MARKER` where the rows
-    /// go (and [`semi_table_marker`]s for the subquery's other tables). Its lookups add this to
-    /// the view's FROM and [`ViewPlan::lookup_where_sql`].
-    pub semi: Option<String>,
-    /// Lookups of this alias use [`ViewPlan::lookup_where_sql`] (semi-join tables, and NULL-side
+    /// The table of a semi-/anti-join subquery (not in FROM): the subquery, in
+    /// [`ViewPlan::semis`].
+    pub semi: Option<usize>,
+    /// Lookups of this alias use [`ViewPlan::lookup_where`] (semi-join tables, and NULL-side
     /// tables whose WHERE conjuncts keep NULL-extended rows).
     pub lookup_where: bool,
 }
@@ -97,7 +94,7 @@ pub struct Presence {
     /// Materialized column name, `_lv_c<k>`.
     pub name: String,
     /// The SELECT expression computing it.
-    pub expr: String,
+    pub expr: Expr,
     /// The alias's FK column, as an expression of the view's FROM clause.
     pub fk: String,
     /// Grouped views: the FK value it counts.
@@ -149,6 +146,8 @@ pub struct LineageKey {
     /// Materialized column names, `_lv_a<alias>_pk<j>`, one per primary-key column.
     pub cols: Vec<String>,
     /// The primary-key columns as source expressions (`c`.`id`).
+    pub keys: Vec<Expr>,
+    /// The text of `keys`.
     pub exprs: Vec<String>,
 }
 
@@ -256,6 +255,15 @@ pub struct Edge {
     pub only_with: Option<usize>,
 }
 
+/// The subquery of a semi-/anti-join, for the lookups of its tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemiJoin {
+    /// Its tables, as aliases of the plan.
+    pub aliases: std::ops::Range<usize>,
+    /// What relates rows of them to a row of the view's FROM clause.
+    pub on: Option<Expr>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewPlan {
     /// The server family the statements of this plan are for: the definition's.
@@ -269,20 +277,20 @@ pub struct ViewPlan {
     /// any). An UPDATE that changes none of them cannot change the view.
     pub table_columns: Vec<Option<Vec<bool>>>,
     pub aliases: Vec<AliasPlan>,
-    /// Rendered projection items (with `AS` aliases where given).
-    pub projection: Vec<String>,
-    pub from_sql: String,
-    /// The FROM clause (incremental plans), for lookups that replace several tables at once.
-    pub from_items: Vec<TableWithJoins>,
-    pub where_sql: Option<String>,
-    pub group_sql: Option<String>,
-    pub having_sql: Option<String>,
+    /// The view's SELECT: an incremental plan's flat one, every column that is not in the row
+    /// images inlined, ORDER BY and LIMIT only of a top-N view; a full plan's as it was parsed.
+    pub query: Query,
+    /// Per projection item of `query`, the operator's own text where the server names the column
+    /// after it.
+    pub written: Vec<Option<String>>,
+    /// The statement of a full plan, as the operator wrote it.
+    pub full_select: Option<String>,
     /// Unit expressions over base tables (empty for Global / Full).
+    pub units: Vec<Expr>,
+    /// The text of `units`.
     pub unit_exprs: Vec<String>,
     /// Projection index that already yields each unit expression, if any.
     pub unit_in_projection: Vec<Option<usize>>,
-    /// Statement used for full rebuilds of `Full` views.
-    pub full_select: String,
     /// Whether one unit maps to at most one materialized row.
     pub unit_unique: bool,
     /// Lineage keys of the lookup-resolved aliases that have a primary key (select/join views).
@@ -294,16 +302,12 @@ pub struct ViewPlan {
     /// The list half of `analyze::decls::view_column_names` (#543): the parse check and
     /// the target's declaration check both answer from the names this renames the layout with.
     pub output_names: Option<Vec<String>>,
-    /// Top-N views (single-unit, recomputed with one bounded query per batch): the
-    /// `ORDER BY … LIMIT n` that ends their SELECT.
-    pub order_limit_sql: Option<String>,
-    /// Named windows (`WINDOW w AS (…)`), rendered after HAVING: the projection's `OVER w`
-    /// references need them (L2).
-    pub window_sql: Option<String>,
-    /// WHERE of the lookups of the aliases marked `lookup_where`: `where_sql` without the
+    /// WHERE of the lookups of the aliases marked `lookup_where`: the view's own without the
     /// subquery predicates (evaluated on the substituted rows instead) and without conjuncts that
     /// keep NULL-extended rows.
-    pub lookup_where_sql: Option<String>,
+    pub lookup_where: Option<Expr>,
+    /// The semi-/anti-join subqueries, whose tables are the last aliases.
+    pub semis: Vec<SemiJoin>,
     /// Per alias of the FROM clause: its constant filters (aliases past the end have none).
     pub alias_filters: Vec<Vec<ConstFilter>>,
     /// Aliases traced by partial units instead of lookups.
@@ -320,6 +324,8 @@ pub struct ViewPlan {
     /// would meet the parameter's in an error ("Illegal mix of collations", 1267). See the lookup
     /// in `engine`.
     pub has_explicit_collate: bool,
+    /// The finished statements of the refreshes.
+    pub sql: Statements,
 }
 
 impl ViewPlan {
@@ -327,43 +333,39 @@ impl ViewPlan {
         matches!(self.mode, Mode::Spj | Mode::Grouped)
     }
 
+    /// The one SELECT of an incremental plan.
+    pub(crate) fn select(&self) -> &Select {
+        match self.query.body.as_ref() {
+            SetExpr::Select(s) => s,
+            _ => unreachable!("an incremental plan is one SELECT"),
+        }
+    }
+
+    /// Whether the view is a top-N: its rows are cut by ORDER BY and LIMIT.
+    pub fn top_n(&self) -> bool {
+        !matches!(self.mode, Mode::Full(_)) && self.query.order_by.is_some()
+    }
+
+    /// Whether the view names a window (`WINDOW w AS (…)`).
+    pub fn named_windows(&self) -> bool {
+        !matches!(self.mode, Mode::Full(_)) && !self.select().named_window.is_empty()
+    }
+
     /// SELECT producing materialized rows (projection, hidden unit columns, then the lineage
-    /// columns), optionally restricted by `filter` (a predicate over `unit_exprs`).
+    /// columns), optionally restricted by `filter` (a predicate over `unit_exprs`). Printed anew:
+    /// a refresh fills [`crate::mv::Layout`]'s.
     pub fn select_sql(&self, hidden_units: &[usize], filter: Option<&str>) -> String {
-        if let Mode::Full(_) = self.mode {
-            return self.full_select.clone();
+        self.rows_template(hidden_units, &[], filter.is_some())
+            .with_keys(filter.unwrap_or_default())
+    }
+
+    /// [`Self::select_sql`] with the epoch of each TIMESTAMP column of `epochs` in front, for a
+    /// key filter if `keyed`.
+    pub(crate) fn rows_template(&self, hidden: &[usize], epochs: &[usize], keyed: bool) -> Template {
+        match &self.full_select {
+            Some(sql) => Template::fixed(sql.clone()),
+            None => follow::rows(self, hidden, epochs, keyed).template(&[]),
         }
-        let mut cols = self.projection.clone();
-        for &u in hidden_units {
-            cols.push(format!("{} AS `_lv_u{u}`", self.unit_exprs[u]));
-        }
-        for k in &self.lineage {
-            for (e, c) in k.exprs.iter().zip(&k.cols) {
-                cols.push(format!("{e} AS {}", quote_ident(c)));
-            }
-        }
-        for p in &self.presence {
-            cols.push(format!("{} AS {}", p.expr, quote_ident(&p.name)));
-        }
-        let mut sql = format!("SELECT {} FROM {}", cols.join(", "), self.from_sql);
-        push_where(&mut sql, self.where_sql.as_deref(), filter);
-        if let Some(g) = &self.group_sql {
-            sql.push_str(" GROUP BY ");
-            sql.push_str(g);
-        }
-        if let Some(h) = &self.having_sql {
-            sql.push_str(" HAVING ");
-            sql.push_str(h);
-        }
-        if let Some(w) = &self.window_sql {
-            sql.push(' ');
-            sql.push_str(w);
-        }
-        if let Some(o) = &self.order_limit_sql {
-            sql.push(' ');
-            sql.push_str(o);
-        }
-        sql
     }
 
     /// How a changed row of each table maps to the materialized rows it affects, for logs:
@@ -476,137 +478,38 @@ impl ViewPlan {
     /// `SELECT DISTINCT <units> FROM ... WHERE ... AND <filter>`: the units of the current rows
     /// that `filter` (over a lineage alias's primary key) selects.
     pub fn key_lookup_sql(&self, filter: &str) -> String {
-        let mut sql = format!(
-            "SELECT DISTINCT {} FROM {}",
-            self.unit_exprs.join(", "),
-            self.from_sql
-        );
-        push_where(&mut sql, self.where_sql.as_deref(), Some(filter));
-        sql
+        self.sql.keys.with_keys(filter)
     }
 
-    /// The semi-join template of `alias` with its rows `own` and, for the subquery's other
-    /// tables, the rows `others` gives (`None`: the table itself).
-    fn semi_exists(
-        &self,
-        alias: usize,
-        own: &str,
-        mut others: impl FnMut(usize) -> Option<String>,
-    ) -> String {
-        // Both callers reach this only under `semi.is_some()` (`lookup_sql` and the FROM loop).
-        let mut exists = self.aliases[alias]
-            .semi
-            .as_deref()
-            .expect("caller checked semi")
-            .to_string();
-        for (j, a) in self.aliases.iter().enumerate() {
-            let marker = semi_table_marker(j);
-            if exists.contains(&marker) {
-                let rows = others(j).unwrap_or_else(|| {
-                    format!(
-                        "{}.{}",
-                        quote_ident(&a.table.schema),
-                        quote_ident(&a.table.name)
-                    )
-                });
-                exists = exists.replacen(&marker, &rows, 1);
-            }
+    /// The clauses of an incremental plan's SELECT as text, to read a plan by.
+    pub fn clauses(&self) -> Clauses {
+        if self.full_select.is_some() {
+            return Clauses::default();
         }
-        exists.replacen(SUBST_MARKER, own, 1)
-    }
-
-    /// `SELECT DISTINCT <units> FROM <from with alias replaced by derived rows> WHERE ...`
-    pub fn lookup_sql(&self, alias: usize, derived: &str) -> String {
-        let a = &self.aliases[alias];
-        if a.semi.is_some() {
-            let mut sql = format!(
-                "SELECT DISTINCT {} FROM {}",
-                self.unit_exprs.join(", "),
-                self.from_sql
-            );
-            let exists = self.semi_exists(alias, derived, |_| None);
-            push_where(&mut sql, self.lookup_where_sql.as_deref(), Some(&exists));
-            return sql;
+        let text = |e: &Option<Expr>| e.as_ref().map(Expr::to_string);
+        let s = self.select();
+        let list = |es: Vec<String>| (!es.is_empty()).then(|| es.join(", "));
+        Clauses {
+            projection: follow::items(self).map(|i| i.to_string()).collect(),
+            from_sql: list(s.from.iter().map(|t| t.to_string()).collect()).unwrap_or_default(),
+            where_sql: text(&s.selection),
+            group_sql: list(follow::group_by(s).iter().map(Expr::to_string).collect()),
+            having_sql: text(&s.having),
+            window_sql: list(s.named_window.iter().map(|w| w.to_string()).collect())
+                .map(|w| format!("WINDOW {w}")),
+            lookup_where_sql: text(&self.lookup_where),
         }
-        let mut sql = format!(
-            "SELECT DISTINCT {} FROM {}{}{}",
-            self.unit_exprs.join(", "),
-            a.subst_from.0,
-            derived,
-            a.subst_from.1
-        );
-        let where_sql = if a.lookup_where {
-            self.lookup_where_sql.as_deref()
-        } else {
-            self.where_sql.as_deref()
-        };
-        push_where(&mut sql, where_sql, None);
-        sql
-    }
-
-    /// As [`Self::lookup_sql`] with several aliases replaced by derived rows at once
-    /// (`(alias, derived table)`). Also returns the order (indexes into `subst`) in which the
-    /// derived tables appear in the statement, which is the order of their parameters.
-    pub fn lookup_sql_multi(&self, subst: &[(usize, String)]) -> Result<(String, Vec<usize>)> {
-        let mut from = self.from_items.clone();
-        let marker = |k: usize| format!("__lv_subst_{k}__");
-        // Tables of the FROM clause are replaced in place; semi-join tables join as EXISTS, one
-        // per subquery: tables of one subquery substituted together share it.
-        let mut exists = Vec::new();
-        let mut done = vec![false; subst.len()];
-        for (k, (a, _)) in subst.iter().enumerate() {
-            let ap = &self.aliases[*a];
-            match &ap.semi {
-                Some(_) if done[k] => {}
-                Some(_) => exists.push(self.semi_exists(*a, &marker(k), |j| {
-                    let kj = subst.iter().position(|(b, _)| *b == j)?;
-                    done[kj] = true;
-                    Some(marker(kj))
-                })),
-                None => substitute_factor(&mut from, ap.pos, &ap.name, &marker(k)),
-            }
-        }
-        let from_sql = from
-            .iter()
-            .map(|t| t.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut sql = format!(
-            "SELECT DISTINCT {} FROM {from_sql}",
-            self.unit_exprs.join(", ")
-        );
-        let weak = subst.iter().any(|(a, _)| self.aliases[*a].lookup_where);
-        let where_sql = if weak || !exists.is_empty() {
-            self.lookup_where_sql.as_deref()
-        } else {
-            self.where_sql.as_deref()
-        };
-        let filter = (!exists.is_empty()).then(|| exists.join(" AND "));
-        push_where(&mut sql, where_sql, filter.as_deref());
-        let mut order: Vec<(usize, usize)> = Vec::new();
-        for k in 0..subst.len() {
-            // `substitute_factor` placed every marker just above: a missing one is a bug.
-            debug_assert!(sql.contains(&marker(k)), "substitution marker missing");
-            let at = sql
-                .find(&marker(k))
-                .expect("internal: substitution marker missing");
-            order.push((at, k));
-        }
-        order.sort_unstable();
-        for (k, (_, derived)) in subst.iter().enumerate() {
-            sql = sql.replacen(&marker(k), derived, 1);
-        }
-        Ok((sql, order.into_iter().map(|(_, k)| k).collect()))
     }
 }
 
-fn push_where(sql: &mut String, where_sql: Option<&str>, filter: Option<&str>) {
-    match (where_sql, filter) {
-        (Some(w), Some(f)) => {
-            sql.push_str(&format!(" WHERE ({w}) AND ({f})"));
-        }
-        (Some(w), None) => sql.push_str(&format!(" WHERE {w}")),
-        (None, Some(f)) => sql.push_str(&format!(" WHERE {f}")),
-        (None, None) => {}
-    }
+/// See [`ViewPlan::clauses`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Clauses {
+    pub projection: Vec<String>,
+    pub from_sql: String,
+    pub where_sql: Option<String>,
+    pub group_sql: Option<String>,
+    pub having_sql: Option<String>,
+    pub window_sql: Option<String>,
+    pub lookup_where_sql: Option<String>,
 }
