@@ -61,6 +61,7 @@ fn compile_hop(
         partner_cols: partner_cols.to_vec(),
         positions,
         aliases,
+        labelled: select.clone(),
         select,
     });
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);

@@ -19,6 +19,8 @@ const MARK: char = '\u{E000}';
 enum Place {
     /// The key filter.
     Keys,
+    /// The number of a branch, where one statement holds several.
+    Nth,
     /// The parameter of column `1` in a row of the rows `0`.
     Param(usize, usize),
     /// The second and every further row of the rows `0`.
@@ -29,6 +31,7 @@ impl Place {
     fn node(self) -> Expr {
         let name = match self {
             Place::Keys => "keys".to_string(),
+            Place::Nth => "nth".to_string(),
             Place::Param(at, col) => format!("param {at} {col}"),
             Place::More(at) => format!("more {at}"),
         };
@@ -41,6 +44,7 @@ impl Place {
         let mut number = || words.next()?.parse().ok();
         match kind {
             "keys" => Some(Place::Keys),
+            "nth" => Some(Place::Nth),
             "param" => Some(Place::Param(number()?, number()?)),
             "more" => Some(Place::More(number()?)),
             _ => None,
@@ -51,6 +55,11 @@ impl Place {
 /// Where the key filter of a flush goes.
 pub(crate) fn keys_place() -> Expr {
     Place::Keys.node()
+}
+
+/// Where the number of a branch goes, also inside a name.
+pub(crate) fn nth_place() -> Expr {
+    Place::Nth.node()
 }
 
 /// The changed rows `at` as a derived table: one row of parameters under the names `cols`, and the
@@ -187,6 +196,7 @@ pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) ->
                 continue;
             }
             Place::Keys => Piece::Keys,
+            Place::Nth => Piece::Nth,
             Place::More(at) => {
                 // (`rows` puts the place right behind it.)
                 sql.truncate(sql.len() - MORE.len());
@@ -205,6 +215,7 @@ pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) ->
 enum Piece {
     Sql(String),
     Keys,
+    Nth,
     /// One further row of the rows `0`.
     More(usize, String),
 }
@@ -234,10 +245,22 @@ impl Template {
 
     /// [`Self::fill`], appended to `out`.
     pub(crate) fn write(&self, out: &mut String, keys: &str, n: impl Fn(usize) -> usize) {
+        self.branch(out, 0, keys, n);
+    }
+
+    /// [`Self::write`] for branch `nth` of a statement that holds several.
+    pub(crate) fn branch(
+        &self,
+        out: &mut String,
+        nth: usize,
+        keys: &str,
+        n: impl Fn(usize) -> usize,
+    ) {
         for p in &self.0 {
             match p {
                 Piece::Sql(s) => out.push_str(s),
                 Piece::Keys => out.push_str(keys),
+                Piece::Nth => out.push_str(&nth.to_string()),
                 Piece::More(at, row) => (1..n(*at)).for_each(|_| out.push_str(row)),
             }
         }
@@ -246,6 +269,13 @@ impl Template {
     /// The text of a statement without rows, its key filter `keys`.
     pub(crate) fn with_keys(&self, keys: &str) -> String {
         self.fill(keys, |_| 1)
+    }
+}
+
+/// The statement to read, `?` for its key filter.
+impl std::fmt::Display for Template {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.with_keys("?"))
     }
 }
 

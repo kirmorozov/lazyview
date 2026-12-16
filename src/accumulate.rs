@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use crate::analyze::follow::{derive_cols, Derivation};
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
 use crate::binlog::ImageMap;
 use crate::cascade;
@@ -934,22 +935,6 @@ fn derivable(t: &crate::catalog::TableInfo, c: usize, m: &ImageMap) -> bool {
     })
 }
 
-/// The base columns, in catalog order, whose values give the values of `cols` of `t`: each
-/// column of `cols` that is not generated, and each column a generated one of `cols` reads. The
-/// feed buffers an image at these ([`buffer_derived`]) and the refresh binds them in the same
-/// order ([`Derivation`]). Duplicate-free by construction; no allocation.
-pub(crate) fn derive_cols<'a>(
-    t: &'a crate::catalog::TableInfo,
-    cols: &'a [usize],
-) -> impl Iterator<Item = usize> + 'a {
-    (0..t.columns.len()).filter(move |&k| {
-        cols.iter().any(|&c| match &t.columns[c].generated {
-            None => c == k,
-            Some(g) => g.deps.as_ref().is_some_and(|d| d.contains(&k)),
-        })
-    })
-}
-
 /// Where the rows a derivation site buffers go once the refresh has computed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeriveSink {
@@ -959,130 +944,21 @@ pub(crate) enum DeriveSink {
     Images(usize),
 }
 
-/// Derivation site `site` of `plan` (see [`ViewDirty::derive`]): the table, the columns whose
-/// values the site computes, and where they go. Alias `a` is site `a`: its unit columns or,
-/// without them, its image columns. Cascade `ci` is site `aliases.len() + ci`: the parent's
-/// unit columns (`CascadeRoute::unit_from_parent`). `None`: no such site.
+/// Derivation site `site` of `plan` (see [`ViewDirty::derive`], [`ViewPlan::site`]) and where its
+/// values go. `None`: no such site.
 pub(crate) fn derive_site(
     plan: &ViewPlan,
     site: usize,
 ) -> Option<(&crate::catalog::TableInfo, &[usize], DeriveSink)> {
-    match plan.aliases.get(site) {
-        Some(a) => Some(match &a.direct_unit {
-            Some(cols) => (&*a.table, cols.as_slice(), DeriveSink::Units),
-            None => (&*a.table, a.image_cols.as_slice(), DeriveSink::Images(site)),
-        }),
-        None => {
-            let c = plan.cascades.get(site - plan.aliases.len())?;
-            Some((
-                &*c.parent,
-                c.unit_from_parent.as_deref()?,
-                DeriveSink::Units,
-            ))
-        }
-    }
-}
-
-/// The derived table's alias in a [`Derivation`] statement.
-const DERIVE_ALIAS: &str = "_lv_d";
-
-/// The statement that computes the values of some columns of a table (the targets) from rows
-/// of their base values ([`derive_cols`]): `SELECT <targets> FROM (SELECT ? AS b1, ... UNION ALL
-/// SELECT ?, ...) AS _lv_d`, one output row per input row. A generated target is its expression
-/// over the bound base values, converted to the column's type by the inliner's exactness rule
-/// ([`crate::analyze::virtual_expansion`]: the conversion the server applies when it stores the
-/// value); every other target is its bound value. No table is read: one round trip per chunk of
-/// rows, on the source, which evaluates the expression as it did when it stored the column.
-#[derive(Debug)]
-pub(crate) struct Derivation {
-    /// `SELECT <targets> FROM (SELECT `
-    head: String,
-    /// The first row's placeholders, named after the base columns.
-    first: String,
-    /// The placeholders of every further row.
-    rest: String,
-    /// The bound base columns, in order: what each buffered row holds.
-    pub(crate) cols: Vec<usize>,
+    let (t, cols) = plan.site(site)?;
+    let sink = match plan.aliases.get(site) {
+        Some(a) if a.direct_unit.is_none() => DeriveSink::Images(site),
+        _ => DeriveSink::Units,
+    };
+    Some((t, cols, sink))
 }
 
 impl Derivation {
-    /// The derivation of `targets` of `t`. `Err`: why a target cannot be computed exactly from
-    /// base values (its expression reads another generated column, or the inliner has no exact
-    /// conversion for it) — setup refuses such a plan ([`derive_refusal`]).
-    pub(crate) fn of(
-        t: &crate::catalog::TableInfo,
-        targets: &[usize],
-        family: crate::dialect::Family,
-    ) -> std::result::Result<Derivation, String> {
-        use crate::analyze::quote_ident;
-        let alias = quote_ident(DERIVE_ALIAS);
-        let mut exprs = Vec::with_capacity(targets.len());
-        for &c in targets {
-            let col = &t.columns[c];
-            let Some(g) = &col.generated else {
-                exprs.push(format!("{alias}.{}", quote_ident(&col.name)));
-                continue;
-            };
-            if let Some(&k) = g
-                .deps
-                .iter()
-                .flatten()
-                .find(|&&k| t.columns.get(k).is_none_or(|x| x.generated.is_some()))
-            {
-                return Err(format!(
-                    "its expression reads the generated column `{}`, which the images leave out too",
-                    t.columns.get(k).map_or("?", |x| x.name.as_str())
-                ));
-            }
-            // The inliner words its reasons for the VIRTUAL columns it serves; the rule is the
-            // same for a STORED one.
-            let e = crate::analyze::virtual_expansion(DERIVE_ALIAS, t, c, family)
-                .map_err(|r| r.replacen("VIRTUAL generated column", "generated column", 1))?;
-            exprs.push(e.to_string());
-        }
-        let cols: Vec<usize> = derive_cols(t, targets).collect();
-        // A constant expression reads no column: one literal stands for each row.
-        let (first, rest) = if cols.is_empty() {
-            ("1 AS `_lv_r`".to_string(), "1".to_string())
-        } else {
-            (
-                cols.iter()
-                    .map(|&k| {
-                        let c = &t.columns[k];
-                        format!("{} AS {}", c.param, quote_ident(&c.name))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                cols.iter()
-                    .map(|&k| t.columns[k].param.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-        };
-        Ok(Derivation {
-            head: format!("SELECT {} FROM (SELECT ", exprs.join(", ")),
-            first,
-            rest,
-            cols,
-        })
-    }
-
-    /// The statement for `n` (>= 1) rows.
-    pub(crate) fn sql(&self, n: usize) -> String {
-        let mut s = String::with_capacity(
-            self.head.len() + self.first.len() + n * (self.rest.len() + 18) + 16,
-        );
-        s.push_str(&self.head);
-        s.push_str(&self.first);
-        for _ in 1..n {
-            s.push_str(" UNION ALL SELECT ");
-            s.push_str(&self.rest);
-        }
-        s.push_str(") AS ");
-        s.push_str(&crate::analyze::quote_ident(DERIVE_ALIAS));
-        s
-    }
-
     /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
     /// placeholder takes them ([`crate::catalog::Column::bind`]).
     pub(crate) fn params<'k>(

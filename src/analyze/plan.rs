@@ -473,6 +473,20 @@ impl ViewPlan {
         self.alias_filters.get(alias).map_or(&[], Vec::as_slice)
     }
 
+    /// Derivation site `site`: a table and the columns whose values the refresh may have to
+    /// compute from base columns. Alias `a` is site `a`: its unit columns or, without them, its
+    /// image columns. Cascade `ci` is site `aliases.len() + ci`: the parent's unit columns
+    /// (`CascadeRoute::unit_from_parent`). `None`: no such site.
+    pub(crate) fn site(&self, site: usize) -> Option<(&TableInfo, &[usize])> {
+        match self.aliases.get(site) {
+            Some(a) => Some((&*a.table, a.direct_unit.as_deref().unwrap_or(&a.image_cols))),
+            None => {
+                let c = self.cascades.get(site - self.aliases.len())?;
+                Some((&*c.parent, c.unit_from_parent.as_deref()?))
+            }
+        }
+    }
+
     /// The partial unit of `alias`: the index of its set in `partial.sets` and its column for
     /// each position of the set.
     pub fn partial_of(&self, alias: usize) -> Option<(usize, &[usize])> {

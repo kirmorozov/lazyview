@@ -1061,7 +1061,7 @@ impl Dedup {
                 UnitChunk::Keys(links.to_vec())
             };
             let (f, params) = chunk.filter(&hop.partner);
-            return (format!("{} AND {f}", hop.select), params);
+            return (hop.select.with_keys(&f), params);
         }
         let mut sql = String::new();
         let mut params = Vec::new();
@@ -1070,10 +1070,7 @@ impl Dedup {
                 sql.push_str(" UNION ALL ");
             }
             let (f, p) = UnitChunk::Keys(vec![l.clone()]).filter(&hop.partner);
-            sql.push_str(&format!(
-                "SELECT {i} AS `__lnk`, `t{i}`.* FROM ({} AND ({f})) AS `t{i}`",
-                hop.select
-            ));
+            hop.labelled.branch(&mut sql, i, &f, |_| 1);
             params.extend(p);
         }
         (sql, params)
@@ -2282,7 +2279,7 @@ mod tests {
         let links: Vec<Tuple> = [1i64, 2, 3, 4, 9].into_iter().map(link).collect();
         let (sql, params) = Dedup::hop_sql(&hop, &links);
         let (f, fp) = UnitChunk::Ints(vec![1, 2, 3, 4, 9]).filter(&hop.partner);
-        assert_eq!(sql, format!("{} AND {f}", hop.select));
+        assert_eq!(sql, hop.select.with_keys(&f));
         assert!(f.contains("BETWEEN 1 AND 4"), "{f}");
         assert!(params.is_empty() && fp.is_empty(), "{params:?} {fp:?}");
         // A two-part link renders `IN ((?,?))` with 2 parameters.
