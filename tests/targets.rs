@@ -1629,7 +1629,19 @@ fn targets_pg_write_deadlock_is_retried() {
 
             let table = format!("\"{}\".\"links\"", pgdb.schema);
             let base = eng.snapshot().supervisor_retries;
-            let (mut arranged, mut retried, mut victims, mut never_blocked) = (0u32, false, 0, 0);
+            let (mut arranged, mut retried, mut victims, mut never_blocked, mut wedged) =
+                (0u32, false, 0, 0, 0);
+
+            /// One statement of this session, bounded: a session that cannot even ask for its own
+            /// rows stands behind a backend that outlived an earlier attempt, and that attempt is
+            /// driven again on a fresh batch instead of hanging the suite.
+            async fn say(b: &tokio_postgres::Client, what: &str, sql: &str) -> Result<u64> {
+                tokio::time::timeout(Duration::from_secs(30), b.execute(sql, &[]))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("{what}: 30 s of silence for `{sql}`"))?
+                    .with_context(|| format!("{what}: `{sql}`"))
+            }
+
             for (k, batch) in batches.iter().enumerate() {
                 let last = *batch.last().expect("a non-empty batch");
                 let all = batch
@@ -1643,37 +1655,63 @@ fn targets_pg_write_deadlock_is_retried() {
                     .collect::<Vec<_>>()
                     .join(",");
                 // A session of our own, outside the engine's write pool: the other half of the
-                // deadlock, and the witness of the engine's wait (both on one connection, which is
-                // how pg_stat_activity excludes it: `pg_backend_pid()`).
+                // deadlock, and the one the witness watches (the witness dials a THIRD session, so
+                // `pg_backend_pid()` excludes only itself, and this session is `idle in
+                // transaction`, never the `active` + Lock row the poll looks for).
                 let b = pg::connect(&pgdb.dsn).await?;
-                b.batch_execute("BEGIN")
-                    .await
-                    .context("beginning the blocking transaction")?;
-                // 1. the row the engine's DELETE asks for last, then every row the batches never
-                //    touch: this session must be the expensive one of the two.
-                b.execute(
+                let mut give_up = |what: &str, e: anyhow::Error| {
+                    wedged += 1;
+                    ctx.log(format!("attempt {}: {what}: {e:#}", k + 1));
+                };
+                if let Err(e) = b.batch_execute("BEGIN").await.context("BEGIN") {
+                    give_up("beginning the blocking transaction", e);
+                    drop(b);
+                    continue;
+                }
+                // 1. the row the engine's DELETE asks for LAST, then every row outside the
+                //    batches: the server picks the deadlock's victim by the locks a transaction
+                //    holds, so this session has to be the expensive one of the two.
+                if let Err(e) = say(
+                    &b,
+                    "locking the last row of the batch",
                     &format!("UPDATE {table} SET amount = amount WHERE id = {last}"),
-                    &[],
                 )
                 .await
-                .with_context(|| format!("locking the last row of batch {k}"))?;
-                let held = b
-                    .execute(
-                        &format!("UPDATE {table} SET amount = amount WHERE id BETWEEN 1 AND {KEEP}"),
-                        &[],
-                    )
-                    .await
-                    .with_context(|| format!("locking the rows outside batch {k}"))?;
-                ensure!(held >= u64::from(KEEP), "this session holds {held} rows, expected {KEEP}");
+                {
+                    give_up("locking the last row", e);
+                    b.batch_execute("ROLLBACK").await.ok();
+                    drop(b);
+                    continue;
+                }
+                let held = match say(
+                    &b,
+                    "locking the rows outside the batch",
+                    &format!("UPDATE {table} SET amount = amount WHERE id BETWEEN 1 AND {KEEP}"),
+                )
+                .await
+                {
+                    Ok(n) => n,
+                    Err(e) => {
+                        give_up("locking the rows outside the batch", e);
+                        b.batch_execute("ROLLBACK").await.ok();
+                        drop(b);
+                        continue;
+                    }
+                };
+                ensure!(
+                    held >= u64::from(KEEP),
+                    "this session holds {held} rows, expected {KEEP}"
+                );
                 // 2. the source loses the batch: the engine's next flush deletes exactly these
-                //    rows, in the sorted key order.
+                //    rows, in the sorted key order of #331.
                 exec(&mut c, &format!("DELETE FROM items WHERE id IN ({all})")).await?;
                 // 3. only once the engine really waits does this session turn around: the cycle
-                //    has to be there when the server looks for one. The witness is a session of its
-                //    own (`pg_backend_pid()` excludes it; this one is idle in transaction), and it
-                //    is shared through a mutex because a poll's future must own what it dials.
+                //    has to be there when the server looks for one. The witness is a session of
+                //    its own, shared through a mutex because a poll's future must own what it dials.
                 let witness = std::sync::Arc::new(tokio::sync::Mutex::new(
-                    pg::connect(&pgdb.dsn).await.context("the lock witness's session")?,
+                    pg::connect(&pgdb.dsn)
+                        .await
+                        .context("the lock witness's session")?,
                 ));
                 let schema = pgdb.schema.clone();
                 let blocked = wait_until(
@@ -1697,17 +1735,21 @@ fn targets_pg_write_deadlock_is_retried() {
                 )
                 .await
                 .is_ok();
-            if !blocked {
-                    // The engine never came to the lock (its delete had nothing to wait for, or it
-                    // expired first): nothing was arranged, drive another batch.
+                if !blocked {
+                    // The engine never came to the lock (its delete found nothing to wait for, or
+                    // it met its own row-lock bound first): nothing was arranged, drive another
+                    // batch.
                     never_blocked += 1;
-                    ctx.log(format!("attempt {}: the engine never waited on a row lock", k + 1));
+                    ctx.log(format!(
+                        "attempt {}: the engine never waited on a row lock",
+                        k + 1
+                    ));
                     b.batch_execute("ROLLBACK").await.ok();
                     drop(b);
                     continue;
                 }
                 arranged += 1;
-                // 4. the opposite order. One of the two is the server's victim after a second.
+                // 4. the opposite order. One of the two is the server's victim a second later.
                 let turn = tokio::time::timeout(
                     Duration::from_secs(30),
                     b.execute(
@@ -1716,16 +1758,23 @@ fn targets_pg_write_deadlock_is_retried() {
                     ),
                 )
                 .await;
-                match &turn {
-                    Ok(Ok(_)) => ctx.log(format!("attempt {}: this session outlived the cycle", k + 1)),
-                    Ok(Err(e)) if e.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED) => {
+                match turn {
+                    Ok(Ok(_)) => ctx.log(format!(
+                        "attempt {}: this session outlived the cycle",
+                        k + 1
+                    )),
+                    Ok(Err(e))
+                        if e.code()
+                            == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED) =>
+                    {
                         victims += 1;
                         ctx.log(format!("attempt {}: the server picked this session", k + 1));
                     }
                     Ok(Err(e)) => {
                         b.batch_execute("ROLLBACK").await.ok();
                         drop(b);
-                        return Err(e).with_context(|| format!("attempt {}: turning around", k + 1));
+                        return Err(e)
+                            .with_context(|| format!("attempt {}: turning around", k + 1));
                     }
                     Err(_) => ctx.log(format!("attempt {}: neither session was chosen", k + 1)),
                 }

@@ -2590,10 +2590,13 @@ mod tests {
         let served = tokio::spawn(async move {
             let _ = conn.await;
         });
-        let e = client
-            .simple_query("DELETE FROM lvt_pgdeadlock.lvt_links WHERE _lv_row IN (1, 2)")
-            .await
-            .expect_err("the fake answers this statement with an ErrorResponse");
+        let answered = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.simple_query("DELETE FROM lvt_pgdeadlock.lvt_links WHERE id IN (1, 2)"),
+        )
+        .await
+        .expect("the fake answers the statement, it does not go silent");
+        let e = answered.expect_err("the fake answers this statement with an ErrorResponse");
         drop(client);
         served.abort();
         server.abort();
@@ -2634,7 +2637,11 @@ mod tests {
                 retried,
                 "SQLSTATE {code}: the statement policy must repeat it iff it is a lock race"
             );
-            assert_eq!(attempt, u32::from(retried), "SQLSTATE {code}: one try spent");
+            assert_eq!(
+                attempt,
+                u32::from(retried),
+                "SQLSTATE {code}: one try spent"
+            );
             if !retried {
                 continue;
             }
