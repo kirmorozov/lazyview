@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, SetExpr};
 
+use crate::analyze::follow;
 use crate::analyze::{
     definition_hash, int_sql, is_create_statement, parse_definition, parse_select, quote_ident,
     referenced_tables, ConstFilter, Edge, Mode, ParsedDef, ViewPlan,
 };
-use crate::analyze::follow;
 use crate::catalog::{ColKind, Column, FkAction, TableInfo, TableRef};
 use crate::datum::Datum;
 use crate::dialect::text::{keys_place, Template};
