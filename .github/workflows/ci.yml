@@ -1458,7 +1458,10 @@ jobs:
         # transient EOF then ok, registry down for both, image cached; container healthy, missing,
         # exited, unhealthy, still starting -- through a stubbed docker, so no registry and no
         # container is involved. No cargo, no servers: the gates checking their own eyes.
+        # scripts/ci-reserve-ports.sh, which the first one calls, derives the test servers' host ports
+        # from docker-compose.test.yml: its self-test fails on a published port it would not reserve.
         run: |
+          scripts/ci-reserve-ports.sh --self-test
           scripts/ci-compose-pull.sh --self-test
           scripts/ci-compose-require-up.sh --self-test
       - name: image build carve-out self-tests (#376)

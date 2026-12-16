@@ -19,6 +19,7 @@
 #   1. resolves every service's image with `docker compose config --images` (offline: compose is the
 #      one source of the pins, this script holds no image name), so a failure can name the IMAGE and
 #      not only the service;
+#      then reserves the test servers' host ports (scripts/ci-reserve-ports.sh), before the first pull;
 #   2. ONE `docker compose pull <services>`, bounded by LV_COMPOSE_PULL_TIMEOUT (default 600 s);
 #   3. if that failed, ONE bounded wait for the registry to answer again: each image's registry host
 #      is probed at https://<host>/v2/ every LV_COMPOSE_PROBE_POLL seconds (default 2) until every
@@ -164,7 +165,7 @@ PROBE
     local name=$1 want=$2 setup=$3
     reset
     $setup
-    out=$(LV_STUB_DIR="$dir" LV_DOCKER="$dir/docker" LV_COMPOSE_REGISTRY_PROBE="$dir/probe" \
+    out=$(GITHUB_ACTIONS='' LV_STUB_DIR="$dir" LV_DOCKER="$dir/docker" LV_COMPOSE_REGISTRY_PROBE="$dir/probe" \
           LV_COMPOSE_PULL_TIMEOUT=10 LV_COMPOSE_REGISTRY_WAIT=2 LV_COMPOSE_PROBE_POLL=1 \
           bash "$self" toxiproxy 2>&1); rc=$?
     if [ "$rc" = "$want" ]; then
@@ -255,6 +256,9 @@ done
 
 echo "compose pull: ${services[*]}"
 for s in "${services[@]}"; do echo "  ${s}: ${image_of[$s]}"; done
+
+# Before the job's first pull and first server: the servers' fixed host ports are theirs alone.
+"$(dirname "${BASH_SOURCE[0]}")/ci-reserve-ports.sh" "${services[@]}" || exit 1
 
 if ! pull_attempt "${services[@]}"; then
   echo "compose pull: the first attempt failed; waiting at most ${REGISTRY_WAIT}s for the registry to answer again"
