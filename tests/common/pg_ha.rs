@@ -22,7 +22,7 @@
 //! renamed that column, and FLUSHED is the honest bar anyway: only flushed WAL survives a promote).
 //!
 //! Two facts about PG17 measured on this pair shaped this file, and each has a method for it: a
-//! freshly created idle failover slot is NOT synchronizable until it has been advanced past new xids
+//! freshly created idle failover slot is NOT synchronizable until it has decoded a newer snapshot record
 //! on the primary ([`advance_until_synchronized`](Self::advance_until_synchronized)), and a promoted
 //! node keeps naming the vanished standby in `synchronized_standby_slots`, which makes logical
 //! decoding wait for a confirmation that can never arrive until the entry is cleared
@@ -53,15 +53,14 @@ const NUDGE: &str = "2s";
 const STATEMENT_BUDGET: &str = "90s";
 
 /// How long after one write-and-consume round of [`HaPair::advance_until_synchronized`] the next one is
-/// due. The hand-over runs on the SERVERS' timers (the sync worker naps up to ~30 s between cycles),
-/// not on the number of rounds, so between rounds the standby's row is only looked at.
+/// due. The hand-over runs on the SERVERS' timers (a snapshot record every ~15 s, a sync worker that
+/// naps up to ~30 s), not on the number of rounds, so between rounds the standby's row is only read.
 const ROUND_EVERY: Duration = Duration::from_secs(1);
 
-/// How many one-row transactions an advance round writes while the standby has no copy of the slot yet.
-/// The horizon the standby compares is per TRANSACTION, not per row, so a round is a burst of small
-/// transactions: one 10-row insert per round needed 24 rounds on this pair (measured), while a burst
-/// converges in a couple. Once the copy exists as a temporary one, a round writes a single transaction:
-/// it only has to give the slot something new to decode until a later sync cycle keeps the copy.
+/// How many one-row transactions an advance round writes while the standby has no copy of the slot yet;
+/// once there is a temporary copy a round writes one. More transactions do not bring the hand-over
+/// closer (measured: 3600 of them in 15 s left the slot's horizon where it was); a round only has to
+/// give the server a reason to log its next snapshot and the slot something to decode.
 const ADVANCE_BURST: i64 = 300;
 
 /// The two sides of one HA pair, each a connectable DSN.
@@ -151,8 +150,9 @@ impl HaPair {
     /// `pg_sync_replication_slots()` is the documented manual trigger; it retries until the slots that
     /// existed on the primary when it was called are sync-ready, so it is bounded here by the server's
     /// own `statement_timeout` and its outcome is deliberately ignored — the caller still waits on the
-    /// standby's own `pg_replication_slots` row. Without this nudge a hand-off can sit idle until the
-    /// worker's next cycle, measured at ~30 s apart.
+    /// standby's own `pg_replication_slots` row. It helps only while no sync worker runs: beside a running
+    /// one it fails at once (`cannot synchronize replication slots concurrently`), and the hand-off
+    /// comes with the worker's next cycle, up to ~30 s later.
     async fn nudge_slot_sync(&self) {
         if let Ok(c) = self.standby().await {
             let _ = c
@@ -178,11 +178,15 @@ impl HaPair {
     /// INHERITS that value, and the copy the standby is about to make is stamped with the standby's own
     /// newest xid — so the remote horizon PRECEDES the local one and copying it would move the local
     /// slot backward. One consume is not enough either (measured: 403 records decoded and the slot was
-    /// still at catalog_xmin 740), because the horizon only lifts when the slot DECODES PAST NEW XIDS.
-    /// Hence: write a few rows, consume everything, ask for a sync cycle, repeat.
+    /// still at catalog_xmin 740), because the horizon only lifts when the slot decodes a SNAPSHOT RECORD
+    /// (`xl_running_xacts`) written after the new xids, and an active primary logs one every ~15 s.
+    /// (Measured on pg17: 300 transactions and a drain left it at 740; one `pg_log_standby_snapshot()`,
+    /// one transaction and a drain moved it to 1053.)
+    /// Hence: write a few rows, consume everything, ask for a sync cycle, repeat until that happened.
     ///
-    /// The bound is [`WAIT`], a time, and never a number of rounds: a round takes ~150 ms, while the
-    /// sync worker may nap ~30 s before it makes the copy and keeps it only in a LATER cycle. (40 quick
+    /// The bound is [`WAIT`], a time, and never a number of rounds: what a round costs is the disk's
+    /// business (150 ms on a CI runner, 20 s on a busy host), while the hand-over needs the next snapshot
+    /// record and then a worker that may nap ~30 s and keeps the copy only in a LATER cycle. (40 quick
     /// rounds were 6 s of patience, and a healthy pair whose copy was still temporary failed the leg.)
     ///
     /// The gate is the STANDBY's own row and it must exclude `temporary`: while the copy cannot build a
@@ -411,8 +415,7 @@ impl HaPair {
 /// One round of [`HaPair::advance_until_synchronized`]: `transactions` new committed transactions and
 /// the drain are ONE step. Writing without consuming leaves the rows unconsumed (and steals them from
 /// the gap the test later reads), and consuming without writing decodes nothing new, so the horizon
-/// never moves. Each statement is its own transaction because the horizon tracks XIDS — a single
-/// multi-row INSERT is one xid.
+/// never moves. Each statement is its own transaction.
 async fn advance_round(
     primary: &Client,
     slot: &str,
