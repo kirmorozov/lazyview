@@ -251,6 +251,8 @@ pub struct Report {
     /// Retries of XA branches the server had rolled back (`workload.rs` `run_xa_txn`, Q1), set
     /// by the run from `workload::XA_ROLLED_BACK_RETRIES` before writing the report.
     pub xa_rolled_back_retries: u64,
+    /// The source outages the run caused, each with what the checks put down to it.
+    pub outages: Vec<Outage>,
 }
 
 impl Report {
@@ -263,6 +265,20 @@ impl Report {
             .filter(|(k, _)| k.contains(CASCADE_GAP_WARN))
             .map(|(_, n)| *n)
             .sum()
+    }
+
+    /// The WARN lines that named the server `o` took away.
+    fn outage_warns(&self, o: &Outage) -> u64 {
+        self.warns.get(&o.bucket()).copied().unwrap_or(0)
+    }
+
+    /// The counter rises of all outages together.
+    fn outages_own(&self) -> BTreeMap<&'static str, u64> {
+        let mut sum = BTreeMap::new();
+        for (name, rise) in self.outages.iter().flat_map(|o| &o.owns) {
+            *sum.entry(*name).or_default() += *rise;
+        }
+        sum
     }
 
     /// A report header for one run: the DSN goes in redacted, the version is the crate's.
@@ -351,6 +367,15 @@ impl Report {
             self.xa_rolled_back_retries,
             self.cascade_gap_warns(),
         );
+        // What the rules let pass because the run did it itself, where a reader sees it first.
+        let warn_lines: Vec<u64> = self.outages.iter().map(|o| self.outage_warns(o)).collect();
+        let _ = writeln!(
+            s,
+            "- source outages the run caused: {} · their WARN lines: {} · counters they own: {}",
+            self.outages.len(),
+            warn_lines.iter().sum::<u64>(),
+            fmt_counts(self.outages_own())
+        );
         s.push_str("\n## checks\n\n| | check | detail |\n|---|---|---|\n");
         for c in &self.checks {
             let _ = writeln!(s, "| {} | {} | {} |", c.mark(), c.name, one_line(&c.detail));
@@ -358,6 +383,19 @@ impl Report {
         s.push_str("\n## chaos events\n\n| | event | detail |\n|---|---|---|\n");
         for c in &self.events {
             let _ = writeln!(s, "| {} | {} | {} |", c.mark(), c.name, one_line(&c.detail));
+        }
+        s.push_str(
+            "\n## source outages\n\n| began | checked exact by | WARN lines | counters |\n\
+             |---|---|---|---|\n",
+        );
+        for (o, n) in self.outages.iter().zip(&warn_lines) {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {n} | {} |",
+                o.began,
+                o.ended.as_deref().unwrap_or("never"),
+                fmt_counts(o.owns.iter().copied())
+            );
         }
         s.push_str(
             "\n## views\n\n| view | target | mode | route | whole_view_refreshes | ids_pending \
@@ -405,6 +443,10 @@ impl Report {
             "warns": self.warns,
             "xa_rolled_back_retries": self.xa_rolled_back_retries,
             "cascade_gap_warns": self.cascade_gap_warns(),
+            "source_outages": self.outages.iter().map(|o| serde_json::json!({
+                "began": o.began, "ended": o.ended, "warn_lines": self.outage_warns(o),
+                "counters": o.owns.iter().copied().collect::<BTreeMap<_, _>>(),
+            })).collect::<Vec<_>>(),
             "checks": self.checks.iter().map(|c| serde_json::json!({
                 "name": c.name, "pass": c.pass, "detail": c.detail,
             })).collect::<Vec<_>>(),
@@ -854,9 +896,16 @@ async fn check_once(
     } else {
         format!("; budget: {}", budget.attributed.join("; "))
     };
+    let outage_note = match attribution.outages.iter().find(|o| o.ended.is_none()) {
+        Some(o) => format!(
+            "; source outage: {} WARN lines name the lost server",
+            warns.get(&o.bucket()).copied().unwrap_or(0)
+        ),
+        None => String::new(),
+    };
     let detail = format!(
         "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {}{}, \
-         lag {:.2}s, RSS {} KiB, inflight {}, {} WARN buckets ({} unexpected){}, {} ms",
+         lag {:.2}s, RSS {} KiB, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}, {} ms",
         views.len(),
         rechecks,
         counter(&counters, "full_rebuilds"),
@@ -1040,6 +1089,16 @@ pub struct Outage {
     began: String,
     /// `None` while the event's check still has to find the engine caught up.
     ended: Option<String>,
+    /// The counter rises [`budget_problems`] put down to it.
+    owns: Vec<(&'static str, u64)>,
+}
+
+impl Outage {
+    /// The one WARN bucket of its lines: their number is what a reader needs, and the lines
+    /// themselves are in the engine log next to the report.
+    fn bucket(&self) -> String {
+        format!("{SOURCE_OUTAGE}{}", self.began)
+    }
 }
 
 impl Attribution {
@@ -1062,6 +1121,7 @@ impl Attribution {
         self.outages.push(Outage {
             began: log_second(unix),
             ended: None,
+            owns: Vec::new(),
         });
     }
 
@@ -1138,13 +1198,14 @@ pub fn budget_problems(
         if *v <= attribution.seen.get(*n).copied().unwrap_or(0) {
             continue; // not a rise: an earlier check accounted for this value already
         }
-        let outage = attribution.outages.iter().find(|o| o.ended.is_none());
+        let outage = attribution.outages.iter_mut().find(|o| o.ended.is_none());
         if let (Some(o), "refresh_errors" | "supervisor_zombie_kills") = (outage, *n) {
+            let rise = *v - attribution.seen.insert(*n, *v).unwrap_or(0);
+            o.owns.push((*n, rise));
             out.attributed.push(format!(
-                "counter {n} = {v}, owned by the source outage that began {}",
+                "counter {n} rose by {rise} to {v}, owned by the source outage that began {}",
                 o.began
             ));
-            attribution.seen.insert(*n, *v);
             continue;
         }
         if *n == "supervisor_zombie_kills" {
@@ -1346,8 +1407,8 @@ pub const EXPECTED_WARNS: &[&str] = &[
     SOURCE_OUTAGE,
 ];
 
-/// The prefix of the buckets of a source outage the run caused ([`Attribution::source_outage_began`]):
-/// every edge of the engine that holds a connection reports its loss in words of its own (the lock
+/// The prefix of the bucket of a source outage the run caused ([`Attribution::source_outage_began`]),
+/// one bucket per outage: every edge of the engine that holds a connection reports its loss in words of its own (the lock
 /// beat, a refresh, a state row, the fence of a write), so the rule is the cause and the time, not a
 /// list of lines. An ERROR is never one of them.
 pub const SOURCE_OUTAGE: &str = "source outage: ";
@@ -1404,14 +1465,12 @@ pub fn scan_warn_text(
         }
         if level == Some("WARN") {
             let at = line.get(..19).unwrap_or_default();
-            let ours = outages.iter().any(|o| {
+            let ours = outages.iter().find(|o| {
                 at >= o.began.as_str() && o.ended.as_deref().is_none_or(|ended| at <= ended)
             });
-            let bucket = clip(&msg, WARN_BUCKET);
-            let bucket = if ours && names_a_lost_server(&msg) {
-                format!("{SOURCE_OUTAGE}{bucket}")
-            } else {
-                bucket
+            let bucket = match ours {
+                Some(o) if names_a_lost_server(&msg) => o.bucket(),
+                _ => clip(&msg, WARN_BUCKET),
             };
             *out.entry(bucket).or_default() += 1;
         }

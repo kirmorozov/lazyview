@@ -547,6 +547,7 @@ fn write_report(ctx: &Ctx, dir: &Path, report: &mut Report, logs: &[PathBuf], ou
             }
         }
     }
+    report.outages = outages.to_vec();
     if let Ok(w) = scan_warns(logs, outages) {
         report.warns = w;
     }

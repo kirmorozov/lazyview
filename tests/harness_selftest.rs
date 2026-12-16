@@ -579,6 +579,11 @@ fn selftest_warns_of_a_source_outage() {
         2,
         "the line before the outage and the one with another cause: {warns:?}"
     );
+    assert_eq!(
+        warns.get("source outage: 2026-11-12T11:01:00"),
+        Some(&2),
+        "one bucket per outage, named after its beginning: {warns:?}"
+    );
     run.source_outage_ended(1_794_481_260 + 40); // 11:01:40
     let late = [line("1:40", " WARN", lost), line("1:41", " WARN", lost)];
     let warns = scan_warn_text(&late.join("\n"), "synthetic", run.outages()).unwrap();
