@@ -20,7 +20,7 @@ use sqlparser::ast::{
 };
 
 use super::ast::{
-    and_all, binary, call, conjuncts, count_rows, exprs_of, factor_alias, factors,
+    and_all, binary, call, compared, conjuncts, count_rows, exprs_of, factor_alias, factors,
     for_each_expr_mut, function_name, has_column_ref, has_subquery, join_constraint,
     join_constraint_mut, join_kind, kind_at, nested, null_without_row, number, qcol, qident,
     table_factor, JoinKind,
@@ -2023,13 +2023,14 @@ fn semi_lhs_conditions(
             if let Res::Col(t, col) = inner.resolve(p) {
                 correlation.push((t, col, placeholder_index(ph).unwrap()));
             }
+            let p = compared(p.clone());
             let eq = binary(p.clone(), BinaryOperator::Eq, ph.clone());
             lookup_conditions.push(if *not_in {
                 // `x NOT IN K` also changes for every x when a NULL enters or leaves K, and for
                 // a NULL x whenever K becomes empty or not.
                 let null = |e: &Expr| Expr::IsNull(Box::new(e.clone()));
                 let or = |a, b| binary(a, BinaryOperator::Or, b);
-                nested(or(or(eq.clone(), null(ph)), null(p)))
+                nested(or(or(eq.clone(), null(ph)), null(&p)))
             } else {
                 eq.clone()
             });

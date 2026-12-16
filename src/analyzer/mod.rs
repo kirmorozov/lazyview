@@ -29,9 +29,7 @@ use sqlparser::ast::{Query, SetExpr, TableFactor};
 use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
 pub(crate) use normalize::expr_key;
 
-pub(crate) use ast::{
-    binary, call, cast, function_name, has_subquery, number, object_table_ref,
-};
+pub(crate) use ast::{binary, call, cast, function_name, has_subquery, number, object_table_ref};
 pub(crate) use normalize::AGGREGATES;
 pub(crate) use source::{tokenize, Text};
 
@@ -128,15 +126,13 @@ fn analyze_block(
             internal: false,
             ..opts.clone()
         };
-        return Ok(
-            match analyze(&d, default_schema, tables, &inner)? {
-                Outcome::Plan(mut p) => {
-                    p.name = def.name.clone();
-                    Outcome::Plan(p)
-                }
-                other => other,
-            },
-        );
+        return Ok(match analyze(&d, default_schema, tables, &inner)? {
+            Outcome::Plan(mut p) => {
+                p.name = def.name.clone();
+                Outcome::Plan(p)
+            }
+            other => other,
+        });
     }
     let plan_as_written = || analyze::plan_block(def, default_schema, tables).map(Outcome::Plan);
     let full = |why: &str| lower::full_plan(def, default_schema, tables, why).map(Outcome::Plan);

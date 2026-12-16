@@ -3398,3 +3398,8 @@ CREATE VIEW v AS SELECT l.child_id, MAX(v.val) AS m, COUNT(*) AS n FROM item_lin
 -- = Grouped build=3248ccbca1491571 refresh=55cb14dab53aee04 chunk-units=5e427dc3f203e03c units=99d8a250dc546751 lookup=a198053a2f629941 combination=77b727700aeec9ef hop=181e97929daf25f5 seed=232f4aece6a1339d
 CREATE VIEW v AS SELECT item_id, key_id, val FROM item_values WHERE key_id = 7
 -- = Spj build=877ba641450b30d5 refresh=257755ed89af2de6 chunk-units=f1384def37142110 units=f2334d1986a74f93 seed=fce23c195d4660bd
+-- by hand: an operator weaker than `=` as the column of an IN subquery
+CREATE TABLE flags (id INT PRIMARY KEY, a INT, b INT)
+CREATE VIEW v AS SELECT o.id FROM orders o WHERE o.customer_id IN (SELECT f.a AND f.b FROM flags f)
+CREATE VIEW v AS SELECT o.id FROM orders o WHERE o.customer_id NOT IN (SELECT NOT f.a OR f.b FROM flags f)
+CREATE VIEW v AS SELECT o.id FROM orders o WHERE (o.customer_id, o.id) IN (SELECT f.a BETWEEN 1 AND f.b, f.a > 1 FROM flags f)

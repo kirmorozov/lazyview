@@ -34,7 +34,8 @@ pub(crate) fn number(n: impl ToString) -> Expr {
     }
 }
 
-/// `left op right`, the operands as they are: nest one that binds weaker (see [`nested`]).
+/// `left op right`, the operands as they are: nest one that binds weaker ([`nested`],
+/// [`compared`]).
 pub(crate) fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr {
     Expr::BinaryOp {
         left: Box::new(left),
@@ -68,7 +69,10 @@ fn call_of(name: &str, args: Vec<FunctionArg>) -> Expr {
 
 /// `COUNT(*)`.
 pub(crate) fn count_rows() -> Expr {
-    call_of("COUNT", vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
+    call_of(
+        "COUNT",
+        vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)],
+    )
 }
 
 /// `CAST(e AS ty)`.
@@ -97,6 +101,23 @@ pub(crate) fn nested(e: Expr) -> Expr {
         | Expr::Nested(_)
         | Expr::Function(_) => e,
         other => Expr::Nested(Box::new(other)),
+    }
+}
+
+/// `e` as the left operand of a comparison or of IS NULL: in parentheses where its own operator
+/// binds weaker than those.
+pub(crate) fn compared(e: Expr) -> Expr {
+    match &e {
+        Expr::BinaryOp {
+            op: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor,
+            ..
+        }
+        | Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        }
+        | Expr::Between { .. } => nested(e),
+        _ => e,
     }
 }
 

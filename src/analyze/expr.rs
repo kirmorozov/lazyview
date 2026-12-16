@@ -396,7 +396,11 @@ pub(crate) fn null_rejecting(e: &Expr, family: Family) -> bool {
         } => null_propagating(expr, family) && list.iter().all(|x| null_propagating(x, family)),
         Expr::Between {
             expr, low, high, ..
-        } => null_propagating(expr, family) && null_propagating(low, family) && null_propagating(high, family),
+        } => {
+            null_propagating(expr, family)
+                && null_propagating(low, family)
+                && null_propagating(high, family)
+        }
         Expr::IsNotNull(x) => null_propagating(x, family),
         _ => false,
     }

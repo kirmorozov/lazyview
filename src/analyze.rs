@@ -49,9 +49,7 @@ pub use self::plan::{
     Presence, ViewPlan,
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
-pub(crate) use self::vocab::{
-    ident_name, qident, semi_table_marker, STAR_USING, SUBST_MARKER,
-};
+pub(crate) use self::vocab::{ident_name, qident, semi_table_marker, STAR_USING, SUBST_MARKER};
 pub use self::vocab::{quote_ident, set_reserved};
 
 /// Parses all of `sql` with `f`; None if it fails or leaves tokens over.

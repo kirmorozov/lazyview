@@ -143,7 +143,11 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
         }
         Expr::Function(f) => {
             let a = args(f);
-            let kinds = |xs: &[Expr]| xs.iter().map(|x| value_kind(x, t, family)).collect::<Vec<_>>();
+            let kinds = |xs: &[Expr]| {
+                xs.iter()
+                    .map(|x| value_kind(x, t, family))
+                    .collect::<Vec<_>>()
+            };
             // The name groups are the dialect's answer; what a group means for a column's type
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
@@ -156,9 +160,7 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
                 n if crate::dialect::common_kind_functions(family).contains(&n) => {
                     common(kinds(&a))
                 }
-                n if crate::dialect::conditional_functions(family).contains(&n)
-                    && a.len() == 3 =>
-                {
+                n if crate::dialect::conditional_functions(family).contains(&n) && a.len() == 3 => {
                     common(kinds(&a[1..]))
                 }
                 n if crate::dialect::date_functions(family).contains(&n) => Date,
@@ -329,7 +331,10 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
         }
         "date" => match kind {
             Date | Null => cast(value_place(), DataType::Date),
-            DateTime => cast(cast(value_place(), DataType::Datetime(None)), DataType::Date),
+            DateTime => cast(
+                cast(value_place(), DataType::Datetime(None)),
+                DataType::Date,
+            ),
             _ => return None,
         },
         "datetime" if matches!(kind, Date | DateTime | Null) => {
@@ -338,7 +343,10 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
         }
         "time" if matches!(kind, DateTime | Time | Null) => {
             let digits = type_args.first().copied().unwrap_or(0);
-            cast(value_place(), DataType::Time(Some(digits), TimezoneInfo::None))
+            cast(
+                value_place(),
+                DataType::Time(Some(digits), TimezoneInfo::None),
+            )
         }
         "char" | "varchar" => {
             let (Some(cs), Some(co), Some(&n)) = (&c.charset, &c.collation, type_args.first())
