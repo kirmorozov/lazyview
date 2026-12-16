@@ -153,6 +153,15 @@ deny.toml                                base
 tests/slow-tier.txt                      base lts slow
 tests/common/soak*                       base groups soak soak30
 tests/common/toxi.rs                     base chaos
+# the neutral trio and the read the oracle takes over a PostgreSQL source (issue #57, PR S5a): the
+# PostgreSQL spelling of the trio DDL, its seeded writer and that read live in these two files, so a
+# change to either has to run the harness self-test of integration-pgsrc (the `harness-selftest` leg
+# of scripts/pgsrc-legs.d/24-harness-selftest.sh) -- the units of the tests/common/* line below, with
+# `pgsrc` added, so the MySQL family keeps every job its change selected before this line existed.
+# The drift that self-test pins (one trio, two spellings) is only worth having if the job that runs
+# it is selected by the file that can break it.
+tests/common/workload.rs                 base groups soak chaos2 pg multi pgsrc
+tests/common/oracle.rs                   base groups soak chaos2 pg multi pgsrc
 tests/common/*                           base groups soak chaos2 pg multi
 # suites: a changed suite runs in every job that runs it (its legs below), slow tier included
 tests/chaos.rs                           base chaos pgall
@@ -163,10 +172,10 @@ tests/soak.rs                            base lts slow soak soak30
 tests/targets.rs                         base lts slow multi pgall
 tests/regressions.rs                     base lts slow multi
 tests/regressions/*                      base lts slow multi
-# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): four of its cases run
+# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): six of its cases run
 # over BOTH target families -- sup_hot_units_converge_without_reordering (the hot-unit convergence
 # case the row names), sup_timed_out_writes_are_fenced (the zombie fence, whose PostgreSQL form
-# is pg_terminate_backend) and the two dead-target cases of #789 -- so the route is the one tests/indexes.rs, tests/xa.rs and
+# is pg_terminate_backend) the two dead-target cases of #789 and the two late-row cases of #811 -- so the route is the one tests/indexes.rs, tests/xa.rs and
 # tests/bench_throughput.rs below use. The LEGS line further down keeps every sup_* name in the
 # cells (their MySQL-family legs, exactly as before row 9 -- the row names cells, so the cells never
 # --skip them) and hands the same filter to integration-pg, whose step supervisor (postgres target)
@@ -754,7 +763,8 @@ src/lib.rs                               base lts
 # PostgreSQL target, because nothing in tests/supervisor.rs named one. Two cases now run one shared
 # case body over BOTH families (the case_both / with_pg shape of tests/indexes.rs, its
 # pg_target_or_note included): the hot-unit convergence case the row names and the zombie-fence case.
-# The two dead-target cases of #789 joined them the same way.
+# The two dead-target cases of #789 and the two of #811 (a row only a target's own
+# retry or build saw) joined them the same way.
 # The ci.yml step "supervisor (postgres target)" of integration-pg runs them -- mysql84 next to pg17
 # on the full tier and pg19 on the fast one, the pair the throughput leg above uses -- with
 # LAZYVIEW_TEST_STRICT=sup_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is a FAILED test, the

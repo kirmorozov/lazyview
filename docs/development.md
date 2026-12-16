@@ -912,7 +912,12 @@ per family plus the supervisor-off leg — the fault paths in `src/` are flavor-
 same argument that keeps the chaos binary out of the plain shards — plus the PostgreSQL target
 matrix with the `pg17-tls` verify-full leg of #521, the mysql-family-source × `pg17` grid, the
 `pg17` + `pg18` + `pg19` source job with the S2a-tls walsender-over-TLS leg, the multi-server
-job, and the unit tests. A `workflow_dispatch` with `full_matrix` switches to
+job, and the unit tests — that last one the WHOLE lib binary, through the script's own `ci_run`
+helper, with `--skip scale_check::core_scale`: the nightly's benchmark of the dedup core is 13
+minutes of that job and buys no line this report needs, since `nightly.yml`'s `scale` job measures
+that sweep in release. It is the same skip `ci.yml`'s three debug lib steps carry, and rule 6b of
+`scripts/ci-cells.sh --self-test` reads these `ci_run` lines exactly to refuse losing it. A
+`workflow_dispatch` with `full_matrix` switches to
 `scripts/ci-cells.sh --cells full` — the comprehensive 38 cells: every flavor's own chaos cell
 and the advisory pre-release group. What is left out cannot add a line of `src/`: the soaks
 (timed, not behavioural), the image/e2e/scan jobs, and the cluster lanes.
@@ -990,8 +995,9 @@ Workflows in `.github/workflows/`:
   `scripts/ci-cells.sh --explain` prints the table (units → check names → test binaries →
   flavors, per event); `--explain BASE HEAD` adds the routing of each path of that diff and the
   checks it needs; `lint` runs the script's `--self-test`, which fails on a gap: a tracked `src/`
-  or `tests/` path with no rule, a test no job runs, a leg whose filter matches nothing, or one of
-  the routes rule 7 pins.
+  or `tests/` path with no rule, a test no job runs, a leg whose filter matches nothing, one of
+  the routes rule 7 pins, or a pull-request step that would pay for the nightly's benchmark of the
+  dedup core (rule 6b, under `src/scale_check.rs` below).
   * a **draft pull request** runs the `base` jobs and nothing that needs a server or a container:
     `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `deny` and `features` —
     minutes, which is what makes pushing work in progress cheap. Marking the PR ready
@@ -1020,11 +1026,28 @@ Workflows in `.github/workflows/`:
     `nightly.yml`, `soak.yml` (the graph it calls, #327) and `ci-full-label.yml` to `base` under
     `.github/*` — a pull request that touches one of them runs those jobs, not the full set.
     `src/scale_check.rs` is the exception at the other end: a `cfg(test)`-only report of the lib test
-    binary that no cell reads, so it routes to `base` alone, its leg in `scripts/ci-cells.sh` is
-    `none`, and the debug lib steps of `ci.yml`
-    (`unit tests`, `features`) filter it out with `--skip scale_check::core_scale` — the sweep costs
-    850 s in debug and its wall column there means nothing. The `none` leg is what tells the
-    self-test that the run which has that test is the nightly. There is no
+    binary that no cell reads, so it routes to `base` alone and its leg in `scripts/ci-cells.sh` is
+    `none` — the `none` leg is what tells the self-test that the run which has that test is the
+    nightly. The three debug steps that take the WHOLE lib binary — `unit tests`, `features` and
+    `nodefault` (the `--no-default-features` shape of the one package) — each filter it out with
+    `--skip scale_check::core_scale`: one debug run of the sweep is 823 s of an 841 s lib run
+    (measured 2026-12-14) and the wall column it prints there means nothing. Rule 6b of the
+    self-test (#791) is what keeps those skips in place. Over the same `invocations()` record rules
+    3 and 5 read — the steps of `ci.yml` and `soak.yml`, the `# ci-run-block:` step bodies under
+    `scripts/`, and `scripts/coverage.sh`'s `ci_run` lines as `coverage.yml`'s unit category — it
+    fails lint on any step that runs the `lib` binary without `--exact` and with nothing, filter or
+    skip, that keeps the benchmark out. A step that pins its tests with `--exact` states on its own
+    line what it runs (the shape of `nightly.yml`'s own `scale` run, which runs the benchmark on
+    purpose), and a filter that cannot match the name — `lint`'s `otel::` copy-set run — never
+    reaches it. The shape it refuses is the one that cost two green pull requests a red: the
+    library-shape job was written once without the skip, 15–22 min of that job's 25-minute cap went
+    to the sweep, and runs 49325750656 of #773 and 49474327750 of #778 were cut off at the cap
+    (2026-12-14/15). It is rule 6 for a different measurement: rule 6 keeps the 30-minute soak off a
+    pull request, this keeps the nightly's benchmark off it. The nightly's own coverage job sits
+    inside the rule for the same reason — its unit category runs that same whole lib binary,
+    instrumented ([the nightly coverage workflow](#the-nightly-coverage-workflow)) — and a second
+    check of rule 6b reddens lint when the reader stops SEEING `scripts/coverage.sh --unit` skip the
+    benchmark, because a rule that guards a run it can no longer read guards nothing. There is no
     workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
   * the label **`ci:full`** on a pull request runs the COMPREHENSIVE set on the pull request's own
@@ -1060,7 +1083,9 @@ Workflows in `.github/workflows/`:
     full set instead of guessing smaller. When the lander then marks the PR ready, the
     one-proof-per-commit rule does the rest: `scripts/ci-cover.sh` finds the completed
     successful `ci:selected` run of the exact same head sha (a `workflow_dispatch` is a
-    candidate like a `pull_request` run) and **covers** the `ready_for_review` run — only
+    candidate like a `pull_request` run, and since #790 the proof may be spread over several
+    such runs — the draft's `base` run and the `ci:selected` dispatch together stand for the
+    checks neither ran alone) and **covers** the `ready_for_review` run — only
     `run scope` + `ci ok` execute, ~1–2 min instead of the path-selected set again (measured
     on one head: 59 jobs / 68 m 13 s against 2 jobs / 1 m 47 s). The path-selected set still
     runs once per head, now on the draft; the saving is the ready-gate wall clock. There is no
@@ -1084,21 +1109,27 @@ Workflows in `.github/workflows/`:
     the smoke alone) — the wrapper's `soak` job forwards that box to `soak.yml`, and dispatching
     `soak.yml` by name works once the file is on the default branch (`ci.yml` has no `long_soak` box
     any more).
-  * **one proof per commit** (lv-super, 2026-12-03): a run of `ci.yml` short-circuits when a
-    COMPLETED, SUCCESSFUL run of `ci.yml` on the SAME head sha already passed every check this run
-    would run. The `scope` job asks `scripts/ci-cover.sh --decide`; on a cover the scope keys come
-    back empty, so every job of the run skips, `ci ok` is green and names the covering run (id, tier,
-    URL) in its summary, and the run costs two executed jobs — `run scope` and `ci ok`. The rules are
-    all in `scripts/ci-cover.sh` (its `--self-test` runs in `lint`, and one case fails the build if a
-    `ci.yml` job could still start on a covered run):
-    * the covering run shares this run's `head_sha`, is `status=completed` and `conclusion=success`,
+  * **one proof per commit** (lv-super, 2026-12-03): a run of `ci.yml` short-circuits when the
+    COMPLETED, SUCCESSFUL runs of `ci.yml` on the SAME head sha have already passed every check this
+    run would run. The `scope` job asks `scripts/ci-cover.sh --decide`; on a cover the scope keys come
+    back empty, so every job of the run skips, `ci ok` is green and names the covering run or runs
+    (ids, tier, URLs) in its summary, and the run costs two executed jobs — `run scope` and `ci ok`.
+    The rules are all in `scripts/ci-cover.sh` (its `--self-test` runs in `lint`, and one case fails
+    the build if a `ci.yml` job could still start on a covered run):
+    * a candidate shares this run's `head_sha`, is `status=completed` and `conclusion=success`,
       is a `pull_request` or `workflow_dispatch` run, and is never the run itself. A push to `main`
       proves main's tree, not a pull request's merge ref, so it is never a candidate — and a push to
       `main` or a `v*` tag and the nightly never short-circuit either: main proves itself every time.
-    * it covers by a SUBSET test on check names: it must have run at least what this run runs
-      (full ≥ ready ≥ fast), so every check name this run needs — from `scripts/ci-cells.sh --jobs`,
-      the same names `ci ok` reads — is among the candidate's SUCCESSFUL job names. A tier is read
-      off the candidate's own job names, never off a label.
+    * it covers by a SUBSET test on check names, read PER CHECK over EVERY usable candidate at once
+      (#790): a check counts when SOME completed successful run of this head has its SUCCESS check-run
+      on that exact head, so the checks this run needs — from `scripts/ci-cells.sh --jobs`, the same
+      names `ci ok` reads — may sit in different runs of the head (the shape that brought this: a
+      draft's `base` run plus the `ci:selected` dispatch that skipped those base jobs under #647).
+      One run covering alone is still the usual case and is then the one named; when only their union
+      covers, `covered_by` names EVERY run the decision used, newest first, and the job summary links
+      each. A red, cancelled, in-progress or queued run contributes no check and enters neither the
+      union nor `covered_by`. The tier (full ≥ ready ≥ fast) is read off the job names of the union
+      the cover used, never off a label.
     * no run of `ci.yml` has a manual-only check any more (#327): the 30-minute smoke and the two
       advisory cluster legs are `soak.yml`'s jobs, so a manual run's proof set is exactly the
       comprehensive set of this file and a completed successful pull request run of the same head
@@ -1219,6 +1250,27 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   once, so an over-cap block is a 422 there in seconds rather than an hour of a run that never started
   — and it proves the file only, never the checks, which are the pull request's own run's job (the
   bullets above).
+* Prose in a CI script can turn into a gate, because `scripts/named-flakes-check.sh`'s pinned-path
+  reader is line-wise and comment-blind. It pulls every `::`-qualified path out of `scripts/**` and
+  the non-workflow files of `.github/**` (the workflow YAML goes through its own extractor, and the
+  gate's own file is exempt — its fixtures name paths of the throwaway repo they build), and a path
+  followed straight away by a **colon** is read as a MODULE FILTER: `a::b::tests::` means "every
+  test of that module", so the module has to hold a `#[test]` somewhere in the tree. A line that
+  merely mentions such a path is judged when the path is the unambiguous shape — one with a `tests`
+  segment (`analyzer::tests::group_scope:` passes because tests really do live under it) — and on a
+  line the reader sees PUT TO WORK, every `::`-path is, the comments on that line included: such a
+  line carries `--exact` or `--skip`, or is a `for t in …` list, a `scripts/ci-cells.sh` LEGS row, or
+  a backslash continuation of one. That last half is the trap for a comment. A `--skip` line whose
+  trailing comment ends the benchmark's own path with a colon reddens lint with "the module filter
+  … matches no test anywhere in the tree", because `scale_check::core_scale`
+  ([the nightly scale report](#the-nightly-scale-report)) is a test and not a module, so the test the
+  filter demands cannot exist and the step goes red on a sentence rather than on a lost name — #802
+  hit it writing the comment above `scripts/coverage.sh`'s `--skip scale_check::core_scale` line. The
+  rule for CI-script prose: name the path inside the sentence and end the sentence with a word — "the
+  benchmark `scale_check::core_scale`", never "`scale_check::core_scale:`". Backticks, quotes and the
+  word after it change nothing: the reader judges the `::` token, not the text around it. `docs/` and
+  `tests/` are outside that reader's file set, so documentation prose may name a path however it
+  reads best.
 * The PostgreSQL jobs: `integration-pg` (the majors of the target floor — `pg17` + `pg18` + `pg19` —
   as a TARGET on the baseline source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the
   daemon; a run of the `pg` unit alone gets the newest GA major, `pg19`, and `pgall` or a full run
@@ -1289,14 +1341,18 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   test after `--exact` (a whole-binary leg instead sets `PGSRC_WHOLE=1` and names its gates on the
   `PGSRC_LEGS` rows), repeats a `PGSRC_LEG`, asks for a server the compose file does not publish,
   or claims a map row its own tests do not prove; `--list`, `--print`, `--check`, `--legs` and
-  `--self-test` inspect without a server. So **adding a leg is a new file, not a `ci.yml` edit**:
-  write `scripts/pgsrc-legs.d/NN-<row>.sh` with those header lines and fields and add its
-  `PGSRC_LEG` name to `scripts/ci-pgsrc-legs.sh`'s `PGSRC_LEGS_PINNED` and to the same list kept as
-  data inside `scripts/ci-cells.sh --self-test` — the CI step and lint each refuse a directory that
-  has lost a pinned leg (every reader of the directory reads what is there, so an unpinned file
-  could vanish quietly, taking its map row and its by-name gate with it), rule 3a of that self-test
-  reddens lint per file when a marker is dropped or the two lists drift from each other or from the
-  directory, and the self-test itself runs `ci-pgsrc-legs.sh --check` and goes red with it. The
+  `--self-test` inspect without a server. So **adding a leg is one new file and one line, not a
+  `ci.yml` edit**: write `scripts/pgsrc-legs.d/NN-<row>.sh` with those header lines and fields and
+  add its `PGSRC_LEG` name, on its own line, to `scripts/ci-pgsrc-legs.sh`'s `PGSRC_LEGS_PINNED`.
+  That array is the ONE pinned list (#802): `scripts/ci-cells.sh --self-test` used to keep its own
+  copy of the names — two files, every PostgreSQL PR reflowing both — and now reads the runner's
+  array through its `pgsrc_pinned_names()`, so there is nothing second to keep in step. Nothing
+  else names a leg, which is why the pin has teeth: the CI step and lint each refuse a directory
+  that has lost a pinned leg or holds one the list does not (every reader of the directory reads
+  what is there, so an unpinned file could vanish quietly, taking its map row and its by-name gate
+  with it), rule 3a of that self-test reddens lint per file when a marker is dropped or the list and
+  the directory drift apart in either direction, and the self-test itself runs
+  `ci-pgsrc-legs.sh --check` and goes red with it. The
   runner itself carries no marker: it is not a step body, and reading its header's field examples
   as commands would invent invocations. The job's skip guard, log upload and `servers-up` gate are
   unchanged and shared by every leg: the guard globs `$LV_TEST_LOGS/*.log`, so a leg that writes no

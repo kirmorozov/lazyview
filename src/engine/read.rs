@@ -416,9 +416,15 @@ impl Engine {
     /// row holds it, and only `t1`'s materialized rows still do). There every target in
     /// `targets` is read and the rows are put together — the units are a set, so a row two
     /// targets hold counts once. A target that does not answer is remembered in
-    /// `replay_unread` (its refresh owes it the whole view); one that answers with a server error
+    /// `unread` (its refresh owes it the whole view); one that answers with a server error
     /// fails the read as before. The extra reads are the window's alone: one per target per
     /// chunk of a lookup, after a restart, never per binlog event.
+    ///
+    /// The same holds for one target alone, from its return to the flush until the flush has read
+    /// past its own last source read ([`OwnRead`], #811): the others answer for each other, and that
+    /// one is read as well. If it does not answer, whatever the reason, the others go on without it
+    /// and its refresh owes it what was looked up. Cost: one read more per such target per chunk of a
+    /// lookup, for the flush or two its window lasts.
     pub(super) async fn read_materialized(
         &mut self,
         targets: &[String],
@@ -429,46 +435,87 @@ impl Engine {
         // A live version's table only: a new version's shadow table was built by this run on
         // every target, so its targets cannot have been left apart.
         let every = self.replay_live(table).is_some();
-        let mut order: Vec<&String> = targets.iter().filter(|t| *t == SOURCE_TARGET).collect();
-        order.extend(targets.iter().filter(|t| *t != SOURCE_TARGET));
+        let alone = self.live_with_own_reads(table);
+        let alone = |t: &String| every || alone.is_some_and(|l| l.own_reads.contains_key(t));
+        // Those that answer for each other first, `source` before the others.
+        let mut order: Vec<(bool, bool, &String)> = targets
+            .iter()
+            .map(|t| (alone(t), *t != SOURCE_TARGET, t))
+            .collect();
+        order.sort_by_key(|&(alone, far, _)| (alone, far));
         let mut got: Option<Vec<Vec<Value>>> = None;
         let mut last = None;
-        for t in order {
+        // Whether one of those that answer for each other has.
+        let mut answered = false;
+        for &(alone, _, t) in &order {
+            if answered && !alone {
+                continue;
+            }
+            if alone && !every && self.sup.as_ref().is_some_and(|s| s.target_lost(t)) {
+                self.note_unread(table, t);
+                last = Some(anyhow!(
+                    "target {t} has not answered since a write to it was lost"
+                ));
+                continue;
+            }
             let ts = self.targets[t.as_str()].schema.clone();
             let timeout = self.cfg.target_timeout;
-            let r = match self.target_conn(t).await {
-                Ok(c) => {
-                    match tokio::time::timeout(
-                        timeout,
-                        c.read_materialized(&ts, table, layout, filter),
-                    )
-                    .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(anyhow!("timed out after {timeout:?}")),
+            let mut dialled = self.targets[t.as_str()].conn.is_none();
+            let r = loop {
+                let r = match self.target_conn(t).await {
+                    Ok(c) => {
+                        match tokio::time::timeout(
+                            timeout,
+                            c.read_materialized(&ts, table, layout, filter),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(anyhow!("timed out after {timeout:?}")),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                Metrics::add(&self.metrics.mv_queries, 1);
+                // What cut the target's writes cut this session too, before the target came back:
+                // dialled anew once, because no other target can answer for this one.
+                let cut = alone && !dialled && r.as_ref().is_err_and(supervisor::is_conn_lost);
+                if !cut {
+                    break r;
+                }
+                self.targets.get_mut(t.as_str()).unwrap().conn = None;
+                dialled = true;
+            };
+            match r {
+                Ok(rows) => {
+                    answered |= !alone;
+                    match got.as_mut() {
+                        Some(all) => all.extend(rows),
+                        None => got = Some(rows),
                     }
                 }
-                Err(e) => Err(e),
-            };
-            Metrics::add(&self.metrics.mv_queries, 1);
-            match r {
-                Ok(rows) if !every => return Ok(rows),
-                Ok(rows) => match got.as_mut() {
-                    Some(all) => all.extend(rows),
-                    None => got = Some(rows),
-                },
-                Err(e) if server_code(&e).is_some() && !binlog::is_transient(&e) => {
+                Err(e)
+                    if (every || !alone)
+                        && server_code(&e).is_some()
+                        && !binlog::is_transient(&e) =>
+                {
                     return Err(e.context(format!("reading the materialized table on target {t}")))
                 }
                 Err(e) => {
-                    // Unreachable or timed out: the next target holds the same rows — except
-                    // inside the replay window, where this target's rows are its own to answer.
+                    // Unreachable or timed out: the next target holds the same rows, unless this
+                    // target's rows are its own to answer.
                     self.targets.get_mut(t.as_str()).unwrap().conn = None;
-                    if every && !self.replay_unread.iter().any(|(v, x)| v == table && x == t) {
-                        self.replay_unread.push((table.to_string(), t.clone()));
+                    if alone {
+                        self.note_unread(table, t);
                     }
                     last = Some(e);
                 }
+            }
+        }
+        // Only targets that answer for themselves did: none of the others was asked for its rows.
+        if got.is_some() && !answered {
+            for &(_, _, t) in order.iter().filter(|(alone, ..)| !alone) {
+                self.note_unread(table, t);
             }
         }
         got.ok_or_else(|| {
@@ -494,6 +541,23 @@ impl Engine {
         Some(all)
     }
 
+    /// The live version whose table is `table`, while one of its targets answers for itself
+    /// ([`OwnRead`]). Cost: one pass over the views per read of materialized rows, which is a round
+    /// trip to a target; a view without such a target costs one emptiness check.
+    fn live_with_own_reads(&self, table: &str) -> Option<&Version> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.live.as_ref())
+            .find(|l| !l.own_reads.is_empty() && l.name == table)
+    }
+
+    /// Target `t` did not answer for its own rows of `table` (`unread`).
+    fn note_unread(&mut self, table: &str, t: &str) {
+        if !self.unread.iter().any(|(v, x)| v == table && x == t) {
+            self.unread.push((table.to_string(), t.to_string()));
+        }
+    }
+
     /// The live version whose table is `table`, while the replay window of a resumed run is open
     /// (#393); `None` outside it at the cost of one branch. In the window: one scan of the slots
     /// per read of the materialized rows.
@@ -505,23 +569,29 @@ impl Engine {
             .find(|l| l.name == table)
     }
 
-    /// The targets of this refresh of `table` that did not answer a materialized read inside the
-    /// replay window (#393), as targets the refresh failed on before writing: it writes them
-    /// nothing, and [`Self::note_refresh`] owes them the whole view. Empty outside the window.
-    pub(super) fn replay_unread_failed(
+    /// The targets of this refresh of `table` that did not answer a materialized read only they
+    /// could answer (#393, #811), as targets the refresh failed on before writing: it writes them
+    /// nothing, [`Self::note_refresh`] owes them what they missed, and each target's own retry takes
+    /// over as for a lost write (#785). Empty while every target holds the same rows.
+    pub(super) fn unread_failed(
         &self,
         table: &str,
         targets: &[String],
     ) -> Vec<(String, anyhow::Error)> {
-        self.replay_unread
+        let replayed = self.replay_live(table).is_some();
+        self.unread
             .iter()
             .filter(|(v, t)| v == table && targets.contains(t))
             .map(|(_, t)| {
                 let e = anyhow!(
-                    "target {t}: its rows of `{table}` did not answer while this run replays \
-                     changes the run before it may have applied to other targets only; it is \
-                     written nothing now and is owed the whole view"
+                    "target {t}: its rows of `{table}` did not answer, and other targets may not \
+                     hold the same ones; it is written nothing now and is owed what it missed"
                 );
+                // Inside the replay window it is owed the whole view, which is a build and no retry.
+                let e = match replayed {
+                    true => e,
+                    false => e.context(supervisor::TargetLost),
+                };
                 (t.clone(), e)
             })
             .collect()
@@ -529,21 +599,21 @@ impl Engine {
 
     /// Forgets which targets of `table` did not answer an earlier attempt of its refresh: an
     /// attempt that failed before [`Self::note_refresh`] leaves them, and only the attempt about to
-    /// read decides what a target owes (#393). Nothing to do outside the replay window.
-    pub(super) fn forget_replay_unread(&mut self, table: &str) {
-        if !self.replay_unread.is_empty() {
-            self.replay_unread.retain(|(v, _)| v != table);
+    /// read decides what a target owes (#393).
+    pub(super) fn forget_unread(&mut self, table: &str) {
+        if !self.unread.is_empty() {
+            self.unread.retain(|(v, _)| v != table);
         }
     }
 
-    /// Takes the targets of `table` that did not answer a materialized read inside the replay
-    /// window (`replay_unread`, #393).
-    pub(super) fn take_replay_unread(&mut self, table: &str) -> Vec<String> {
-        if self.replay_unread.is_empty() {
+    /// Takes the targets of `table` that did not answer a materialized read only they could answer
+    /// (`unread`, #393, #811).
+    pub(super) fn take_unread(&mut self, table: &str) -> Vec<String> {
+        if self.unread.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        self.replay_unread.retain(|(v, t)| {
+        self.unread.retain(|(v, t)| {
             if v == table {
                 out.push(t.clone());
                 false
