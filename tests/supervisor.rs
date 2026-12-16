@@ -1214,7 +1214,8 @@ enum Late {
     /// [`Late::WriteFirst`] with a second target that fell behind with `far` and comes back after it,
     /// without the row.
     Two,
-    /// [`Late::FlushFirst`] with a lag budget of one byte, and another change while the retry is out:
+    /// [`Late::FlushFirst`] with a lag budget of less than one key, and another change while the retry
+    /// is out:
     /// `far` still owes something when its retry ends, so the keys it was not asked for stay kept.
     Bound,
 }
@@ -1516,7 +1517,9 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
     let ov: &[(&str, &str)] = match late {
         // Saved with every flush: the position must wait for what only memory holds.
         Late::Crash => &[("LAZYVIEW_POSITION_PERSIST_MS", "1")],
-        Late::Bound => &[("LAZYVIEW_TEST_LAG_TARGET_BYTES", "1")],
+        // Under the estimate of one kept key (96), over that of a whole-view debt (32 at most), which
+        // would else be past the budget itself and release the target before a build was tried.
+        Late::Bound => &[("LAZYVIEW_TEST_LAG_TARGET_BYTES", "64")],
         _ => &[],
     };
     let started = LateRow::start(ctx, tag, family, late.label(), late == Late::Two, ov);
@@ -1629,7 +1632,7 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
             let shed = of_both(&eng, what, "target=far ");
             ensure!(
                 shed >= 1,
-                "{}: the keys kept for far passed the budget of one byte and were not dropped",
+                "{}: the keys kept for far passed their budget and were not dropped",
                 run.leg
             );
         }
