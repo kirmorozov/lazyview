@@ -729,18 +729,18 @@ impl Config {
         get: impl Fn(&str) -> Option<String>,
         read: &mut dyn FnMut(&std::path::Path) -> Option<u64>,
     ) -> Result<Config> {
-        Self::from_lookup_with_host_read(get, read, &mut |_| None)
+        Self::from_lookup_with_host_read(get, read, &mut || None)
     }
 
     /// `from_lookup` with both of the machine's answers injected: `read` the limit of a cgroup
-    /// path, `read_memtotal` the `MemTotal` (in bytes) of [`crate::mem::MEMINFO_PATH`]. The seam
-    /// of [`crate::mem::MemoryBudget::resolve_from`], so a test pins the whole order — the setting,
-    /// the cgroup limit, the fallback capped by the host — without a cgroup, a `/proc` or a
-    /// machine of its own, and so `Config`'s budgets are provably the ones a 1 GiB host gives.
+    /// path, `read_memtotal` the host's `MemTotal` in bytes. The seam of
+    /// [`crate::mem::MemoryBudget::resolve_from`], so a test pins the whole order — the setting,
+    /// the cgroup limit, the fallback capped by the host — without a cgroup, a `/proc` or a machine
+    /// of its own.
     pub fn from_lookup_with_host_read(
         get: impl Fn(&str) -> Option<String>,
         read: &mut dyn FnMut(&std::path::Path) -> Option<u64>,
-        read_memtotal: &mut dyn FnMut(&std::path::Path) -> Option<u64>,
+        read_memtotal: &mut dyn FnMut() -> Option<u64>,
     ) -> Result<Config> {
         // Every read below of a `LAZYVIEW_TEST_*` hook — the delays, the injected failures, the
         // byte budgets, the role DSNs, the lock wait — goes through the gate, which leaves a
@@ -986,9 +986,9 @@ impl Config {
         let test_lock_dsn = role_dsn_opt("LAZYVIEW_TEST_LOCK")?;
         // The total memory budget (review R-01 / N-06): resolved once, here, from the setting,
         // the cgroup limit of the container, or the historical constants capped by what the host
-        // says it has (`MemTotal` of [`crate::mem::MEMINFO_PATH`], read once, at most), and
-        // derived into the engine's byte budgets by the rule of [`crate::mem`]. Nothing on the hot
-        // path asks a file or recomputes anything: it reads these numbers.
+        // says it has (`MemTotal` of /proc/meminfo, read once, at most), and derived into the
+        // engine's byte budgets by the rule of [`crate::mem`]. Nothing on the hot path asks a
+        // file or recomputes anything: it reads these numbers.
         let explicit_total = get("LAZYVIEW_MEMORY_BUDGET_BYTES").map_or(Ok(None), |v| {
             crate::mem::parse_total(&v)
                 .with_context(|| {
@@ -1013,7 +1013,6 @@ impl Config {
         let mut mem = crate::mem::MemoryBudget::resolve_from(
             explicit_total,
             &crate::mem::CgroupPaths::default(),
-            std::path::Path::new(crate::mem::MEMINFO_PATH),
             read,
             read_memtotal,
         );
@@ -2053,79 +2052,25 @@ mod tests {
         }
     }
 
-    /// The same rule where the engine actually reads it: a `Config`. A host that reports 1 GiB and
-    /// has no container limit gets the budgets of a 384 MiB process under the source that names the
-    /// cap; a host with room is untouched; a container limit still decides over the host; and an
-    /// explicit value larger than the host is the operator's and is kept. The wiring of
-    /// [`crate::mem::MemoryBudget::resolve_from`], pinned at the seam `from_lookup` uses — a cap
-    /// that lived only in [`crate::mem`] would be a cap the process never applied.
+    /// The cap where the engine actually reads it — a `Config`, not a `MemoryBudget`: a host that
+    /// reports 1 GiB and has no container limit gets the budgets of a 384 MiB process under the
+    /// source that names the cap. (The scenarios around it are `mem.rs`'s; this pins the wiring of
+    /// [`crate::mem::MemoryBudget::resolve_from`] into the struct the engine runs on.)
     #[test]
     fn total_memory_budget_follows_the_host() {
-        use std::path::Path;
-        let on_a_host = |pairs: &[(&str, &str)], mem_total_kib: u64| -> Config {
-            let mut env: HashMap<String, String> = pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            env.entry("LAZYVIEW_DSN".to_string())
-                .or_insert_with(|| "x".to_string());
-            let text = format!("MemTotal: {mem_total_kib} kB\nMemFree: 1 kB\n");
-            Config::from_lookup_with_host_read(|k| env.get(k).cloned(), &mut |_| None, &mut |p| {
-                assert_eq!(
-                    p,
-                    Path::new(crate::mem::MEMINFO_PATH),
-                    "the host is asked at its own file"
-                );
-                crate::mem::parse_memtotal(&text)
-            })
-            .unwrap()
-        };
-        // The Raspberry Pi of the report: 1 GiB, no container limit, nothing set. The budgets come
-        // from the 3/8 of the machine the policy allows, and the source is the one that says so.
-        let c = on_a_host(&[], 1024 * 1024);
-        assert_eq!(
-            c.mem.source,
-            crate::mem::BudgetSource::HostCap,
-            "the startup line has to name the host as the authority"
-        );
-        assert_eq!(c.mem.total, 384 << 20);
-        assert_eq!(c.mem.build_hold_bytes, 84 << 20, "a quarter of U");
-        assert_eq!(c.mem.drain_max_bytes, (336 << 20) / 32, "U / 32");
-        assert!(
-            c.mem.total <= 1024 << 20,
-            "the budgets are cut from the memory the host has: {} MiB of 1 GiB",
-            c.mem.total >> 20
-        );
-        // A host with room is not capped at all: the historical constants, the historical source.
-        let c = on_a_host(&[], 64 * 1024 * 1024);
-        assert_eq!(
-            (c.mem.source, c.mem.total),
-            (crate::mem::BudgetSource::Fallback, 1152 << 20),
-            "a 64 GiB host is the machine the fallback was sized for"
-        );
-        // An explicit value the host cannot hold stays the operator's: kept, never capped.
-        let c = on_a_host(&[("LAZYVIEW_MEMORY_BUDGET_BYTES", "4G")], 1024 * 1024);
-        assert_eq!(
-            (c.mem.source, c.mem.total),
-            (crate::mem::BudgetSource::Env, 4096 << 20),
-            "kept whole; the one WARN it costs is `crate::mem`'s test"
-        );
-        // A container limit decides over the host, as it did before the cap existed, even a limit
-        // larger than the share the host would have allowed: the operator divided this machine.
         let env: HashMap<String, String> = [("LAZYVIEW_DSN".to_string(), "x".to_string())]
             .into_iter()
             .collect();
-        let mut v2 = |p: &Path| (p == Path::new(crate::mem::CGROUP_V2_LIMIT)).then_some(512 << 20);
-        let mut host = |p: &Path| {
-            assert_eq!(p, Path::new(crate::mem::MEMINFO_PATH));
-            crate::mem::parse_memtotal("MemTotal: 1048576 kB\n")
-        };
-        let c = Config::from_lookup_with_host_read(|k| env.get(k).cloned(), &mut v2, &mut host)
-            .unwrap();
+        let c = Config::from_lookup_with_host_read(
+            |k| env.get(k).cloned(),
+            &mut |_| None,
+            &mut || Some(1024 << 20), // the host's MemTotal: 1 GiB
+        )
+        .unwrap();
         assert_eq!(
             (c.mem.source, c.mem.total),
-            (crate::mem::BudgetSource::CgroupV2, 512 << 20),
-            "the limit is the total, and the host was not even asked"
+            (crate::mem::BudgetSource::HostCap, 384 << 20),
+            "3/8 of the machine the host reported, named as such in the startup line",
         );
     }
 
