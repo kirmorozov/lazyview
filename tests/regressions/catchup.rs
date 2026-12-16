@@ -747,7 +747,21 @@ fn reg_only_the_saved_set_is_purged() {
         };
         let at = new.split("[g=").next().unwrap_or_default().to_string();
         let file = at.split(':').next().unwrap_or_default().to_string();
-        exec(&mut c, &format!("PURGE BINARY LOGS TO '{file}'")).await?;
+        // A server keeps a file that a dump connection still reads, without an error, and the stopped
+        // engine's connection may end a moment after it: without this check the old set would still be
+        // served, and nothing below would be about a purged one.
+        let tries = std::cell::Cell::new(0);
+        wait_until("the older binlogs to be purged", t_catchup(), || {
+            tries.set(tries.get() + 1);
+            async {
+                let mut c = db.conn().await?;
+                exec(&mut c, &format!("PURGE BINARY LOGS TO '{file}'")).await?;
+                let left = common::rows(&mut c, "SHOW BINARY LOGS").await?;
+                let oldest = left.first().and_then(|r| r.first().cloned().flatten());
+                Ok(oldest.as_deref() == Some(file.as_str()))
+            }
+        })
+        .await?;
         let mixed = format!("{at}[g={old_set}");
         exec(
             &mut c,
@@ -756,7 +770,8 @@ fn reg_only_the_saved_set_is_purged() {
         .await?;
         exec(&mut c, "UPDATE customers SET name = 'four' WHERE id = 1").await?;
         ctx.log(format!(
-            "resuming from {mixed}; purged up to {file}; the engine had saved {new}"
+            "resuming from {mixed}; purged up to {file} at try {}; the engine had saved {new}",
+            tries.get()
         ));
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
