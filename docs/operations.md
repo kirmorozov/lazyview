@@ -521,7 +521,7 @@ declaration; an index on a target's table that is neither counted here nor one o
 keys is the operator's own hand-made index, which the reconciler never drops, never logs and
 never calls an error, and a rebuild carries onto the new table — `0` for a view that declares nothing, which
 is a state and not a case, see
-[the three kinds of index](views.md#the-three-kinds-of-index-on-the-view-s-table)) and
+[the three kinds of index](views.md#the-three-kinds-of-index-on-the-views-table)) and
 `lazyview_view_source_lag_seconds` (seconds this view is
 behind the source's clock, 0 once it has applied every change to the tables it reads that the
 reader has seen: the engine's own writes (its position saves, state rows and the views' own
@@ -603,7 +603,7 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `pending_index_count` | how many; the `lazyview_view_pending_indexes` gauge above. Above 0 is the normal state while an index is being added; one that stays above 0 says a declaration is waiting (a `FULLTEXT` on its rebuild, a metadata lock held by a reader), never that the rows are wrong |
 | `covered_keys` | declarations the view's table serves with its own primary key: `[{target, name, columns, primary}]` — the key the definition declares that the table's key already is (`primary: true`, `name` the one `ADD CONSTRAINT` wrote, `PRIMARY` when the clause named none), and every plain or `UNIQUE` index over exactly the key's columns in that order (`primary: false`, the index's name). Satisfied, never pending, never built a second time; derived from the table by the same read that decides `pending_indexes`, so the two never disagree ([the declared `PRIMARY KEY`](views.md#the-declared-primary-key)) |
 | `covered_key_count` | how many; the `lazyview_view_covered_keys` gauge above. `0` when the view declares no key and no index the key covers |
-| `built_indexes` | the indexes lazyview built itself on this view's tables from a declaration: `[{target, index}]`, `index` being the physical name on the target (on PostgreSQL the prefixed `<view>_<name>`). Kind 2 of the index model: this record, not a shape, is what tells the reconciler its own indexes from the operator's — one named here that the definition no longer declares is dropped, and anything on the table that is in neither this list nor the engine's keys is the operator's own, never dropped, never logged, carried onto the new table by a rebuild. The persisted copy is `_lazyview_state.built_indexes` ([the three kinds of index](views.md#the-three-kinds-of-index-on-the-view-s-table)) |
+| `built_indexes` | the indexes lazyview built itself on this view's tables from a declaration: `[{target, index}]`, `index` being the physical name on the target (on PostgreSQL the prefixed `<view>_<name>`). Kind 2 of the index model: this record, not a shape, is what tells the reconciler its own indexes from the operator's — one named here that the definition no longer declares is dropped, and anything on the table that is in neither this list nor the engine's keys is the operator's own, never dropped, never logged, carried onto the new table by a rebuild. The persisted copy is `_lazyview_state.built_indexes` ([the three kinds of index](views.md#the-three-kinds-of-index-on-the-views-table)) |
 | `built_index_count` | how many; the `lazyview_view_built_indexes` gauge above. `0` for a view that declares nothing, which is a state and not a case |
 | `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change to the tables it reads that the reader has seen and the stream has proven it reached the source's head (a binlog heartbeat); the age of the newest applied change during a backlog. An idle caught-up source is exactly 0, however long it has been idle — writes to other tables and the engine's own bookkeeping (position saves, state rows, the views' own tables) never move it. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
@@ -797,6 +797,31 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   `LAZYVIEW_ON_MISSING_BINLOG=rebuild` (or start once with `LAZYVIEW_START_MODE=rebuild`) to
   rebuild instead; the rebuild clears it. Keep binlogs long enough
   ([server setup](server-setup.md#requirements)).
+* A PostgreSQL source has the same question — may this stream resume where it stopped? — and only the
+  `fail` half of the answer. Its saved position is the WAL the instance's replication slot pins, and
+  three things take it away: the server invalidates the slot (`pg_replication_slots.invalidation_reason`:
+  `wal_removed`, usually under `max_slot_wal_keep_size`; `rows_removed`; `wal_level_insufficient`;
+  `idle_timeout` on 18+), the slot is dropped (no row left to read a cause from), or someone moves it
+  ahead of the cursor lazyview saved — a hand-run `pg_replication_slot_advance`, a slot restored from
+  another node, a drop-and-recreate that followed an earlier loss. All three stop the stream from
+  starting and rebuild nothing: one line naming the slot and what the server said — the cause with the
+  position nothing can be streamed from again, or both positions when the slot was moved ahead — and
+  nothing else happens: no slot made or moved, no view touched, the saved cursor where it was, and
+  `full_rebuilds` unmoved ([`ResumeVerdict`](../src/pgsrc/slot.rs), which has no rebuild arm to reach
+  for, and its one gate `admission`; pinned by `missing_slot_stops_not_rebuilds` and
+  `an_older_cursor_than_the_slot_stops` in [`src/pgsrc/slot.rs`](../src/pgsrc/slot.rs) and, against a
+  server that really lost the slot, `pgsrc_slot_lost_stops_cleanly` in
+  [`tests/pgsrc_slot.rs`](../tests/pgsrc_slot.rs)). The play is the one that line prints: fix why the
+  slot died — the server log names the cause, `max_slot_wal_keep_size` is the usual one,
+  `max_replication_slots` and `wal_level` the other two — then create the slot again and start ONCE
+  with `LAZYVIEW_START_MODE=rebuild`. That is the only way forward, because a slot cannot be moved
+  *back* to the saved position: PostgreSQL only ever moves one forward. There is no automatic
+  alternative either: `LAZYVIEW_ON_MISSING_BINLOG` is the one knob for both source families (no
+  `LAZYVIEW_ON_MISSING_SLOT`) and its `rebuild` arm is refused for a PostgreSQL source as a
+  configuration error ([`check_missing_binlog`](../src/config.rs)), since continuing past a slot
+  lazyview neither made nor moved is the operator's decision. None of this is reachable from the
+  environment today: a PostgreSQL source cannot be configured yet (#57), its DSN is refused at
+  startup ([server setup](server-setup.md#postgresql-as-a-target)).
 
 ## Duplicate instances and hot standby
 
