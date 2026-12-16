@@ -741,9 +741,6 @@ impl Engine {
         // way until the stream has consumed through its high-water mark (`gtid_seed_hiw`):
         // until then the set claims transactions that sit after `pos` and have not been
         // delivered, and a below-that save must read as no set at all, not as a stale one.
-        // The row's set is not the seed's, nor part of it: a save that consumes the mark must not
-        // fall back on it (#844: it may be the very set the server refused).
-        let seeded_now = self.gtid_seed_hiw.is_some();
         if self.gtid_seed_hiw.as_ref().is_some_and(|h| pos >= *h) {
             self.gtid_seed_hiw = None;
         }
@@ -758,7 +755,7 @@ impl Engine {
         } else if self.gtid_seed_hiw.is_none() && !self.executed.is_empty() {
             self.executed_renders
                 .marked(&pos)
-                .or(self.persisted.gtid().filter(|_| !seeded_now))
+                .or(self.persisted.gtid().filter(|_| !self.row_set_void))
                 .map(str::to_string)
         } else {
             None
@@ -953,6 +950,7 @@ impl Engine {
             // the boundary (ruling 6).
             self.persisted = saved;
             self.persisted_at = pos.clone();
+            self.row_set_void = false;
             self.executed_renders.saved(&pos);
             // #576: the row now holds a position in this server's own coordinates, so this
             // server's identity can join it (`identity_owed`). It goes second, never first:

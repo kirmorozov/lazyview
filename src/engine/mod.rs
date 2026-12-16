@@ -1456,6 +1456,10 @@ struct Engine {
     /// file/pos rules answer alone, which is how a position this server never wrote is caught by
     /// the server's own dump error instead of being resumed over.
     gtid_seed_unproven: bool,
+    /// The set in the status row is not a part of [`Self::executed`] any more: the run replaced its
+    /// set by the server's ([`Self::reseed_executed`], #844). No save may carry the row's set on,
+    /// however long the price holds the next one back. Cleared by the save that replaces the row.
+    row_set_void: bool,
     /// The run resumed on a server other than the one that wrote its cursor (an adoption by the
     /// GTID set, `Adopt::Resume` at start, #576), and the boundary still stands on the cursor's
     /// file and position: that server's coordinates. A binlog position means something only on

@@ -3627,7 +3627,7 @@ fn reg_saved_set_follows_the_position_under_writes() {
             ("LAZYVIEW_POSITION_PERSIST_MS", "50"),
             ("LAZYVIEW_FULL_REFRESH_MS", "300"),
         ];
-        let (db, mut eng) = setup(&ctx, "reg_saved_set", &ddl, &specs, &ov).await?;
+        let (db, eng) = setup(&ctx, "reg_saved_set", &ddl, &specs, &ov).await?;
         let mut c = db.conn().await?;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let writers = {

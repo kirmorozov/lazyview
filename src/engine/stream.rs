@@ -1277,6 +1277,7 @@ impl Engine {
         // The old set's verdicts go with it: the new one is judged by its own mark.
         self.gtid_seed_unproven = false;
         self.xa_gap_no_gtid_dump = false;
+        self.row_set_void = true;
         Ok(())
     }
 
@@ -1287,6 +1288,7 @@ impl Engine {
     async fn leave_set_for_position(&mut self, why: &str) -> Result<()> {
         let set = self.executed_gtid_text().unwrap_or_default();
         self.reseed_executed().await?;
+        self.boundary = Cursor::from_position(self.flavor, &self.boundary.to_position());
         warn!(
             %set, position = %self.boundary,
             "the server no longer has the binlogs the saved GTID set needs ({why}): the stream goes \

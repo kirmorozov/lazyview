@@ -825,6 +825,7 @@ impl Engine {
             read_asked: true,
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
+            row_set_void: false,
             foreign_start: false,
             identity_owed: None,
             stream_server: String::new(),
