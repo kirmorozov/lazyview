@@ -2,6 +2,7 @@
 use crate::binlog::{self, Flavor};
 use crate::engine::Target;
 use crate::engine::*;
+use crate::meta::MetaStore;
 use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
@@ -135,20 +136,20 @@ pub(super) const SRC_TRIES: usize = 5;
 /// start nothing is fenced yet, so there is no verdict to drop). `f` gets the 1-based try
 /// number, so a read can fail its first tries (a test hook). A read that keeps failing is an
 /// `Err`, never a default: a value a correctness guard depends on must stay an error.
-/// R2 replaces this copy with the shared `retry_source`. `src` is a [`SourceConn`] of the query
-/// role or of the metadata role: a given-up connection is re-opened like a lost one.
-pub(super) async fn retry_src<T, F>(
+/// R2 replaces this copy with the shared `retry_source`. `src` is the [`RoleConn`] of any role, and
+/// `dial` opens that role's connection: a given-up connection is re-opened like a lost one.
+pub(super) async fn retry_src<C, T, D, F>(
     metrics: &Metrics,
     what: &str,
-    src: &mut SourceConn,
-    opts: &Opts,
-    lock_wait_s: u64,
+    src: &mut RoleConn<C>,
+    dial: impl Fn() -> D,
     mut f: F,
 ) -> Result<T>
 where
+    D: Future<Output = Result<C>>,
     F: for<'a> FnMut(
         usize,
-        &'a mut SourceConn,
+        &'a mut RoleConn<C>,
     ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
 {
     let mut backoff = Duration::from_millis(200);
@@ -168,7 +169,7 @@ where
         );
         metrics.beat();
         if src.gone(&err) {
-            match connect_source(opts, lock_wait_s, metrics).await {
+            match dial().await {
                 Ok(c) => src.replace(c),
                 Err(e) => warn!(
                     "{what}: source database still unreachable: {}",
@@ -290,6 +291,20 @@ pub(super) async fn connect_source(
             opts.tcp_port(),
             supervisor::CONNECT_TIMEOUT,
         ),
+    }
+}
+
+/// Opens the metadata role's connection, in the family of its endpoint.
+pub(super) async fn connect_meta(
+    opts: &target::Opts,
+    lock_wait_s: u64,
+    metrics: &Metrics,
+) -> Result<MetaStore> {
+    match opts {
+        target::Opts::Mysql(o) => connect_source(o, lock_wait_s, metrics)
+            .await
+            .map(MetaStore::Mysql),
+        target::Opts::Postgres(_) => bail!("a PostgreSQL metadata endpoint is not supported yet"),
     }
 }
 
@@ -454,7 +469,7 @@ impl ReadBound {
 /// long after a failed reconnect it tries again.
 pub(super) const SRC_PING: Duration = Duration::from_secs(30);
 
-/// A source connection the engine keeps and talks on in line: the query role
+/// The connection of one role, which the engine keeps and talks on in line: the query role
 /// (`Engine::src`, the binlog loop's lookups, refresh reads, fences, catalog and position reads,
 /// the startup checks and the resume seed), the read split's writer session (`ReadRole::ctrl`) and
 /// the metadata role (`Engine::meta`, #549: the position saves, the state rows, the definitions
@@ -473,8 +488,11 @@ pub(super) const SRC_PING: Duration = Duration::from_secs(30);
 /// once. For the metadata role it is [`Engine::heal_meta`], which [`Engine::meta_failed`] runs
 /// when the next position save, definitions read or state-row restore fails, after the leadership
 /// gate, as it does for a lost connection: the metadata role has no ping.
-pub(super) struct SourceConn {
-    conn: Conn,
+///
+/// `C` is what the role talks on: a source role's driver connection ([`SourceConn`]), the metadata
+/// role's [`MetaStore`].
+pub(super) struct RoleConn<C> {
+    conn: C,
     /// The endpoint the probe dials: this connection's own DSN.
     peer: target::Opts,
     /// The probe period, `LAZYVIEW_TARGET_TIMEOUT_MS`.
@@ -486,7 +504,10 @@ pub(super) struct SourceConn {
     ping_at: Instant,
 }
 
-/// The answer of a [`SourceConn`] that was given up after a silence, before it is replaced.
+/// The connection of a source role: the query role, and the read split's writer session.
+pub(super) type SourceConn = RoleConn<Conn>;
+
+/// The answer of a [`RoleConn`] that was given up after a silence, before it is replaced.
 #[derive(Debug)]
 pub(super) struct SourceLost;
 
@@ -501,11 +522,16 @@ impl std::fmt::Display for SourceLost {
 
 impl std::error::Error for SourceLost {}
 
-impl SourceConn {
-    pub(super) fn new(conn: Conn, opts: &Opts, every: Duration, metrics: &Arc<Metrics>) -> Self {
-        SourceConn {
+impl<C> RoleConn<C> {
+    pub(super) fn new(
+        conn: C,
+        peer: target::Opts,
+        every: Duration,
+        metrics: &Arc<Metrics>,
+    ) -> Self {
+        RoleConn {
             conn,
-            peer: target::Opts::Mysql(opts.clone()),
+            peer,
             every,
             metrics: metrics.clone(),
             lost: false,
@@ -513,13 +539,10 @@ impl SourceConn {
         }
     }
 
-    /// One round trip, `f` on the connection, while the endpoint answers (see [`SourceConn`]).
+    /// One round trip, `f` on the connection, while the endpoint answers (see [`RoleConn`]).
     /// Costs one timer, and one probe connect per `LAZYVIEW_TARGET_TIMEOUT_MS` only while the
     /// round trip lasts longer than that.
-    pub(super) async fn run<T>(
-        &mut self,
-        f: impl AsyncFnOnce(&mut Conn) -> Result<T>,
-    ) -> Result<T> {
+    pub(super) async fn run<T>(&mut self, f: impl AsyncFnOnce(&mut C) -> Result<T>) -> Result<T> {
         if self.lost {
             return Err(anyhow::Error::new(SourceLost));
         }
@@ -534,7 +557,7 @@ impl SourceConn {
 
     /// A new connection in the place of this one (the caller drops whatever it knew about the old
     /// one: [`Engine::heal_src`]).
-    pub(super) fn replace(&mut self, conn: Conn) {
+    pub(super) fn replace(&mut self, conn: C) {
         self.conn = conn;
         self.lost = false;
     }
@@ -542,7 +565,7 @@ impl SourceConn {
     /// Whether `e`, the answer of the last round trip, asks for a new connection before the next
     /// one: the connection was given up after a silence, or the error is connection-class.
     pub(super) fn gone(&self, e: &anyhow::Error) -> bool {
-        self.lost || binlog::is_transient(e)
+        self.lost || binlog::is_transient(e) || supervisor::pg_backend_lost(e)
     }
 
     /// Whether the housekeeping ping is due: [`SRC_PING`] after the last one, or at once once the
@@ -550,7 +573,9 @@ impl SourceConn {
     pub(super) fn ping_due(&self) -> bool {
         Instant::now() >= self.ping_at
     }
+}
 
+impl SourceConn {
     /// The housekeeping ping (`DO 1`). An `Err` (a given-up connection included) asks the caller
     /// to reconnect.
     pub(super) async fn ping(&mut self) -> Result<()> {
@@ -828,5 +853,96 @@ pub(super) mod role_dsn_tests {
         // The lock's own hook wins, and moves nothing else.
         let o = of(Some(lock), Some(meta));
         assert_eq!((o.ip_or_hostname(), o.tcp_port()), ("127.0.0.1", 3312));
+    }
+}
+
+#[cfg(test)]
+mod role_conn_tests {
+    use super::*;
+
+    /// A loopback endpoint that accepts every connection and never says a word.
+    async fn silent_port() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        port
+    }
+
+    /// The one rule of a role's connection, whatever the endpoint's family: a silence ends the
+    /// round trip and gives the connection up, nothing is sent on it again, and the replacement
+    /// answers. `C` is a number here, so the rule is proven apart from any driver.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_endpoint_gives_the_connection_up_until_it_is_replaced() {
+        let port = silent_port().await;
+        let metrics = Arc::new(Metrics::default());
+        for dsn in [
+            format!("mysql://lv:p@127.0.0.1:{port}/app"),
+            format!("postgres://lv:p@127.0.0.1:{port}/app?sslmode=disable"),
+        ] {
+            let (_, peer) = target::opts(&dsn).unwrap();
+            let mut c = RoleConn::new(1, peer, Duration::from_millis(50), &metrics);
+            assert_eq!(c.run(async |n| Ok(*n)).await.unwrap(), 1, "{dsn}");
+            assert!(!c.gone(&anyhow!("a statement the server refused")));
+
+            let e = c
+                .run(async |_| std::future::pending::<Result<()>>().await)
+                .await
+                .unwrap_err();
+            assert!(supervisor::timed_out(&e), "{dsn}: {e:#}");
+            assert!(c.gone(&e) && c.ping_due(), "{dsn}");
+
+            let mut sent = false;
+            let e = c
+                .run(async |_| {
+                    sent = true;
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert!(e.is::<SourceLost>() && !sent, "{dsn}: {e:#}");
+
+            c.replace(2);
+            assert_eq!(c.run(async |n| Ok(*n)).await.unwrap(), 2, "{dsn}");
+        }
+    }
+
+    /// The edge's one retry policy re-opens a connection a silence gave up through the role's own
+    /// `dial`, and leaves the connection alone after an error the server answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_dials_the_role_again_only_when_its_connection_is_gone() {
+        let (_, peer) = target::opts("mysql://lv:p@127.0.0.1:1/app").unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let mut c = RoleConn::new(1, peer, Duration::from_secs(1), &metrics);
+        let dials = std::sync::atomic::AtomicU32::new(0);
+        let seen = retry_src(
+            &metrics,
+            "a read",
+            &mut c,
+            || async {
+                dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(2)
+            },
+            |try_no, c| {
+                Box::pin(async move {
+                    match try_no {
+                        1 => bail!("a statement the server refused"),
+                        2 => bail!(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                        _ => c.run(async |n| Ok(*n)).await,
+                    }
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (seen, dials.into_inner()),
+            (2, 1),
+            "(the connection, the dials)"
+        );
     }
 }

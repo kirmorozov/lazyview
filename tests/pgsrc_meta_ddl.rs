@@ -40,6 +40,7 @@ use common::pg;
 use lazyview::meta::postgres;
 use lazyview::meta::{self, MetaConn, SetupRequired, DEFS, STATE, STATUS};
 use lazyview::pgsrc::slot::cursor_text;
+use lazyview::source::Flavor;
 use tokio_postgres::Client;
 
 const TEST: &str = "pgsrc_meta_ddl_full_schema_migrations_and_position_converge";
@@ -981,6 +982,17 @@ async fn position_round_trip(client: &Client, schema: &str) -> Result<()> {
     ensure!(
         loaded.as_deref() == Some(canonical.as_str()),
         "load_position handed the next start {loaded:?}, not {canonical:?}"
+    );
+    // The same two on the road the engine takes: a `Cursor` in, the `Cursor` the row holds out.
+    let cursor = Flavor::Postgres
+        .parse_cursor(&canonical)
+        .context("the canonical text is a cursor")?;
+    let epoch = u64::try_from(EPOCH)?;
+    let saved = meta::save_position(arm(client, schema), INSTANCE, &cursor, epoch).await?;
+    let loaded = meta::load_position(arm(client, schema), INSTANCE, Flavor::Postgres).await?;
+    ensure!(
+        saved == cursor && loaded.as_ref() == Some(&cursor),
+        "the dispatched pair answered {saved} and {loaded:?}, not {cursor}"
     );
     // The other family's coordinate never reaches the server, and the row keeps what it held.
     // The refusal is read as the whole chain (`{:#}`): the guard's own words are the cause, and
