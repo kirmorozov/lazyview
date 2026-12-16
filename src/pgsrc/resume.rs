@@ -649,7 +649,7 @@ impl ServerIdentity {
 ///   is the server's proof of that.
 ///
 /// Its one call site is [`crate::pgsrc::stream::PgReader::connect`], IN FRONT of
-/// [`super::slot::admission`] (lv-super's ruling of 2026-12-15), and it is asked only of
+/// [`super::slot::admission`], and it is asked only of
 /// [`crate::pgsrc::stream::ResumeFrom::Saved`]: a first stream claims no position, so there is
 /// nothing to attribute to a cluster.
 pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {

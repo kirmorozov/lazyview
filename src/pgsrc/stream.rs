@@ -602,8 +602,8 @@ impl PgReader {
     ///    silently moved forward and a slot that is lost, gone or recreated would deliver a silently
     ///    short stream and views that report themselves fresh.
     ///
-    /// Each is one function with one call site, this one (lv-super's ruling of 2026-12-15: the
-    /// identity check in front of the slot check, so the two can never disagree). Every stop returns
+    /// Each is one function with one call site, this one: the identity check runs IN FRONT of the slot
+    /// check, so the two can never disagree about what a saved position means. Every stop returns
     /// one `Err` whose message is that gate's own [`super::resume::ServerIdentity::message`] or
     /// [`super::slot::ResumeVerdict::message`]: what happened, the positions, and the play. A stop
     /// creates, advances and drops nothing, rebuilds nothing, and leaves the views and the saved

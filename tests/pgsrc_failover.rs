@@ -1,12 +1,13 @@
-//! PostgreSQL as a SOURCE across a REAL promotion (H3 / H5 of the pgsrc failover plan,
-//! `tmp/out/lvs-pgsrc/ha-plan/breakdown.md`). This is the leg no single server can run: a PG17+
+//! PostgreSQL as a SOURCE across a REAL promotion (H3 / H5 of the pgsrc failover plan). This is the
+//! leg no single server can run: a PG17+
 //! failover logical slot is created on a streaming primary, mirrored to its physical standby, and then
 //! the standby is **promoted for real** with `pg_promote`.
 //!
 //! The claim proven is the one a simulated failover cannot make. Rows are written in two batches: one
 //! consumed on the primary, one NEVER consumed — the gap. After the promotion the gap must still decode
 //! out of the resumed slot on the NEW primary, at or past the position the old primary had confirmed
-//! (ruling 3: this is the silent-gap class finding A-01 exists to catch), with the slot's WAL still
+//! (the silent-gap class: a gap that goes missing while the slot looks healthy is what the resume gates
+//! exist to catch), with the slot's WAL still
 //! reservable, and the promoted node must have taken a fresh server identity (its timeline id grows by
 //! exactly one and its history file parses). No engine here: this pins the SERVER's failover-slot
 //! promotion contract, which is what the later reader legs resume on.
@@ -421,8 +422,8 @@ async fn next_txn_ids(reader: &mut PgReader) -> Vec<i64> {
 /// the promoted node and delivers its rows; a position past the fork stops, and the row behind it is
 /// really gone.
 ///
-/// lv-super's reminder of 2026-12-16 asked for both proofs off a real promote "with the data read
-/// back, not only the verdict", and that is the whole design of this leg: `src/pgsrc/resume.rs`'s
+/// Both proofs come off one real promote and read **DATA back, not only a verdict** — that is the
+/// whole design of this leg: `src/pgsrc/resume.rs`'s
 /// truth table already decides from a history file recorded off a promoted server, so what is missing
 /// is `PgReader::connect` — the two gates in front of `START_REPLICATION` — judging a branch a server
 /// actually made, and a stream that then hands over the rows it owes.
@@ -440,12 +441,12 @@ async fn next_txn_ids(reader: &mut PgReader) -> Vec<i64> {
 /// from the promoted node — read back in SQL, not inferred — which is what makes the stop the right
 /// answer instead of a precaution.
 ///
-/// **Why the order of the gates is asserted, not assumed.** The dead-branch position is also ahead of
-/// the resumed slot's `confirmed_flush_lsn`, so the slot gate alone would stop it too — with the WRONG
-/// story ("someone advanced the slot behind lazyview's back"), sending the operator to look for a
-/// hand-run `pg_replication_slot_advance` when the topology changed under them. The leg therefore
-/// pins that `slot::admission` alone answers `Recreated` for the same row and position, and that the
-/// line the run got is the branch line.
+/// **Why the order of the gates is asserted, not assumed.** The slot the promoted node carries says
+/// NOTHING about a position on the dead side of the fork: it is there, ours, reservable, and its flush
+/// position is behind the saved one, which is the shape a resume wants — so `slot::admission` alone
+/// answers `Usable` and the run would have asked `START_REPLICATION` for a position this timeline does
+/// not mean. The leg pins that `Usable` beside the branch line the run actually got, because a reader
+/// of the code cannot tell from the row that the server is about to be lied to.
 #[tokio::test]
 async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
     const TEST: &str = "pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork";
@@ -794,10 +795,13 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
             "the operator's line must carry {want}:\n{line}"
         );
     }
-    // The order of the gates, proven rather than trusted: the same row and the same position, asked
-    // of the slot gate alone, tell a DIFFERENT story — "someone advanced the slot behind lazyview's
-    // back" — which is the wrong diagnosis for a topology change, and the reason the identity gate is
-    // IN FRONT (lv-super's ruling of 2026-12-15).
+    // The order of the gates, proven rather than trusted. Ask the SLOT alone about this position and it
+    // says nothing: the row is there, it is ours, its WAL is reservable, and its flush position is
+    // BEHIND the saved one — the shape a resume wants, so `admission` answers `Usable` and the run
+    // would have sent `START_REPLICATION ... AT <past>` to a server whose timeline 2 means something
+    // else entirely by that number (a refused start at best, a silently wrong stream at worst). Only
+    // the identity gate sees the branch, and it is the one that runs IN FRONT — which is what this
+    // assert is worth: swap the two and the operator gets a healthy-looking stream instead of a stop.
     let row = Slot::named(
         pair.standby().await.expect("a session to read the slot"),
         &slot,
@@ -809,11 +813,9 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
     .expect("the stop dropped nothing");
     assert_eq!(
         slot::admission(Some(&row), Some(past)),
-        ResumeVerdict::Recreated {
-            flushed_at: x,
-            saved: past
-        },
-        "the slot gate alone would have answered this row and position as a recreated slot: {row:?}"
+        ResumeVerdict::Usable,
+        "the slot's row is SILENT about a position on the dead side of the fork, so the identity gate \
+         in front of it is the only thing between this run and a stream on another branch: {row:?}"
     );
     assert!(
         !line.contains("is restored ahead of the position lazyview saved"),

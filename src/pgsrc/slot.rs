@@ -539,7 +539,7 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
 /// save-then-ack ordering this fourth case exists to protect. The server-identity check that asks
 /// the other half of the question (another cluster, a diverged timeline: [`super::resume::verdict`])
 /// runs IN FRONT of this function rather than beside it, at its one call site in
-/// [`crate::pgsrc::stream::PgReader::connect`], per lv-super's ruling of 2026-12-15: one gate, one
+/// [`crate::pgsrc::stream::PgReader::connect`]: one gate, one
 /// call site, so the two can never disagree.
 pub fn admission(state: Option<&SlotState>, saved: Option<u64>) -> ResumeVerdict {
     let verdict = verdict_of(state);
