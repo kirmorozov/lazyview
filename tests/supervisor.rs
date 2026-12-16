@@ -2035,7 +2035,8 @@ async fn build_keeps(
         "UPDATE ctr SET grp = 5 WHERE id = 14".to_string(),
     ];
     run.change(&gone, true).await?;
-    run.flushed().await?;
+    // Over, `l_after` included: the loop is made to stand there next.
+    run.settled().await?;
     // 3.
     if crash {
         let hold = run.stand().await?;
@@ -2235,12 +2236,23 @@ async fn round_without_a_target_replayed(ctx: &Arc<Ctx>) -> Result<()> {
     run.far.switch(REFUSES);
     hold.release().await?;
     run.settled().await?;
-    let of = |what| log_lines(&eng, &[what, "view=l_named "]);
-    let (lost, failed) = (of("write failed"), of("refresh failed"));
+    // `far` lost one write, then the parent came: had that round asked `far` too, it would have lost a
+    // second write, or failed as a whole (a retry of `far`'s own says "lagged target refresh failed").
+    let text = std::fs::read_to_string(&eng.log_path)?;
+    let of = |what: &str, view: &str| -> Vec<usize> {
+        let lines = text.lines().enumerate();
+        lines
+            .filter(|(_, l)| l.contains(what) && l.contains(view))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let lost = of("write failed", "view=l_named ");
+    let failed = of(": refresh failed", "view=l_named ");
+    let parent = of("the cascade cache missed", "view=\"l_named\"");
     ensure!(
-        lost > 0 && failed == 0,
-        "{}: the case did not form: far lost {lost} write(s) before the parent's round, and {failed} \
-         round(s) still asked far",
+        matches!((&lost[..], &parent[..]), ([l], [p]) if l < p) && failed.is_empty(),
+        "{}: the case did not form: log lines of far's lost writes {lost:?}, of failed rounds \
+         {failed:?}, of the parent {parent:?}",
         run.leg
     );
     run.far.switch(&run.upstream);
