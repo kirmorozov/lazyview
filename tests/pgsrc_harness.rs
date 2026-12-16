@@ -243,9 +243,19 @@ async fn pgsrc_harness_trio_carries_the_full_old_image() {
         return;
     };
     for src in sources {
-        let fx = Fixture::create(&src, "trio").await.unwrap();
+        // The case runs inside `with_fixture`, so every assert below may panic and the schema, the
+        // publication and the slot still go away — and S5b's five suites are built on this same
+        // entry point, which is the other reason it lives in the harness and not in this file.
+        let body_src = src.clone();
+        pgsrc::with_fixture(&src, "trio", move |fx| trio_on_one_source(body_src, fx))
+            .await
+            .unwrap();
+    }
+}
 
-        let tables = fx.tables().await.unwrap();
+/// The trio half of [`pgsrc_harness_trio_carries_the_full_old_image`], on one source's fixture.
+async fn trio_on_one_source(src: Source, fx: Fixture) -> Result<()> {
+    let tables = fx.tables().await.unwrap();
         assert_eq!(
             tables, NEUTRAL_TABLES,
             "[{}] {} holds {tables:?}, expected the neutral trio {NEUTRAL_TABLES:?}",
@@ -333,9 +343,7 @@ async fn pgsrc_harness_trio_carries_the_full_old_image() {
             src.flavor,
             fx.schema
         );
-
-        fx.teardown().await.unwrap();
-    }
+    Ok(())
 }
 
 /// The tables one publication covers, as `pg_catalog.pg_publication_tables` names them.
@@ -378,26 +386,39 @@ async fn pgsrc_harness_slot_is_created_and_dropped() {
         return;
     };
     for src in sources {
+        // This is one of the two tests that drives `Fixture::create` and `Fixture::teardown` by
+        // hand rather than through [`pgsrc::with_fixture`]: the claim under test IS those two calls,
+        // so a helper cannot stand between them. What it does keep from the helper is the order —
+        // everything the server says is COLLECTED first, the teardown runs, and only then does a
+        // single `assert!` fire. A red must not be the reason the next leg finds our slot still
+        // pinning WAL on a server the whole grid shares.
         let fx = Fixture::create(&src, "slot").await.unwrap();
+        let (slot, instance) = (fx.slot.clone(), fx.instance.clone());
+        let here = current_database(&src).await.unwrap();
+        let while_alive = slot_row(&src, &slot).await.unwrap();
+        let gone = fx.teardown().await;
+        let after = slot_row(&src, &slot).await.unwrap();
+
         // The name is never invented by the harness: it is the product's own rule over the run's id.
         assert_eq!(
-            fx.slot,
-            slot_name(&fx.instance),
-            "[{}] the fixture's slot must be slot_name of its instance id ({})",
-            src.flavor,
-            fx.instance
+            slot,
+            slot_name(&instance),
+            "[{}] the fixture's slot must be slot_name of its instance id ({instance})",
+            src.flavor
         );
-
-        let here = current_database(&src).await.unwrap();
-        let (plugin, kind, database, active) =
-            slot_row(&src, &fx.slot).await.unwrap().unwrap_or_else(|| {
-                panic!(
-                    "[{}] the fixture's slot {} is not in pg_catalog.pg_replication_slots: the \
-                     fixture's Slot::create returned, so either that statement or this read is \
-                     wrong",
-                    src.flavor, fx.slot
-                )
-            });
+        if let Err(e) = gone {
+            panic!(
+                "[{}] the fixture's teardown failed: {e:#}",
+                src.flavor
+            );
+        }
+        let (plugin, kind, database, active) = while_alive.unwrap_or_else(|| {
+            panic!(
+                "[{}] the fixture's slot {slot} is not in pg_catalog.pg_replication_slots: the \
+                 fixture's Slot::create returned, so either that statement or this read is wrong",
+                src.flavor
+            )
+        });
         assert_eq!(
             (plugin.as_str(), kind.as_str()),
             ("pgoutput", "logical"),
@@ -415,13 +436,8 @@ async fn pgsrc_harness_slot_is_created_and_dropped() {
             "[{}] the harness slot is active before any stream attached to it",
             src.flavor
         );
-
-        // Teardown, then the server's word that nothing is left.
-        let slot = fx.slot.clone();
-        fx.teardown().await.unwrap();
-        let gone = slot_row(&src, &slot).await.unwrap();
         assert!(
-            gone.is_none(),
+            after.is_none(),
             "[{}] the slot {slot} is still in pg_replication_slots after teardown: it would pin \
              WAL on a server the whole grid shares",
             src.flavor
@@ -485,36 +501,18 @@ async fn pgsrc_harness_teardown_leaves_the_schema_clean() {
         return;
     };
     for src in sources {
+        // COLLECT first, assert last, for the same reason as the slot test: this test drives the
+        // teardown by hand, and the run must leave nothing behind on the way to its own red.
         let mut fx = Fixture::create(&src, "clean").await.unwrap();
         let mut run = NeutralRun::new(common::derive_seed(common::base_seed(), TEST));
         let ops = pgsrc::run_batches(fx.client_mut(), &mut run, 2, common::scaled(30))
             .await
             .unwrap();
-        assert!(
-            ops > 0,
-            "[{}] the corpus performed no row-level operation",
-            src.flavor
-        );
         let mine = run.counts();
-        assert!(
-            mine.entities >= 1,
-            "[{}] the corpus left no entity behind: {mine:?}",
-            src.flavor
-        );
         let server = fx.counts().await.unwrap();
-        assert_eq!(
-            server, mine,
-            "[{}] the server holds {server:?} and the generator its own {mine:?}",
-            src.flavor
-        );
-        println!(
-            "[{}/clean] wrote {ops} row operations, server holds {server:?}",
-            src.flavor
-        );
-
         let (schema, publication, slot) =
             (fx.schema.clone(), fx.publication.clone(), fx.slot.clone());
-        fx.teardown().await.unwrap();
+        let gone = fx.teardown().await;
 
         let c = src.client().await.unwrap();
         let schemas = leftover(
@@ -551,6 +549,31 @@ async fn pgsrc_harness_teardown_leaves_the_schema_clean() {
         )
         .await
         .unwrap();
+        drop(c);
+
+        // Everything the server and the generator said, now that nothing of ours is left to say it.
+        assert!(
+            ops > 0,
+            "[{}] the corpus performed no row-level operation",
+            src.flavor
+        );
+        assert!(
+            mine.entities >= 1,
+            "[{}] the corpus left no entity behind: {mine:?}",
+            src.flavor
+        );
+        assert_eq!(
+            server, mine,
+            "[{}] the server holds {server:?} and the generator its own {mine:?}",
+            src.flavor
+        );
+        if let Err(e) = gone {
+            panic!("[{}] the fixture's teardown failed: {e:#}", src.flavor);
+        }
+        println!(
+            "[{}/clean] wrote {ops} row operations, server held {server:?}, then nothing",
+            src.flavor
+        );
         assert_eq!(
             (schemas, rels, pubs, slots),
             (0, 0, 0, 0),
@@ -558,7 +581,6 @@ async fn pgsrc_harness_teardown_leaves_the_schema_clean() {
              publication(s) and {slots} slot(s) behind on a server the whole grid shares",
             src.flavor
         );
-        drop(c);
     }
 }
 
@@ -587,19 +609,16 @@ async fn leftover(client: &Client, sql: &str, arg: &str, what: &str) -> Result<i
 fn pgsrc_harness_run_batches_writes_the_neutral_trio() {
     const TEST: &str = "pgsrc_harness_run_batches_writes_the_neutral_trio";
     pgsrc::scenario_pg(TEST, move |src| async move {
-        let mut fx = Fixture::create(&src, "batch").await?;
-        let body = run_corpus(&src, &mut fx).await;
-        // The teardown runs whatever the body decided: a leg that leaves a schema and a slot behind
-        // on a shared server has failed twice, the second time invisibly.
-        let gone = fx.teardown().await;
-        body?;
-        gone?;
-        Ok(())
+        // `with_fixture`, and not a create/teardown pair around the body: the body asserts, and an
+        // assert that panicked walked straight past the teardown, leaving the schema, the
+        // publication and the slot on a server the whole grid shares.
+        let body_src = Source::clone(&src);
+        pgsrc::with_fixture(&src, "batch", move |fx| run_corpus(body_src, fx)).await
     });
 }
 
 /// The corpus half of [`pgsrc_harness_run_batches_writes_the_neutral_trio`].
-async fn run_corpus(src: &Source, fx: &mut Fixture) -> Result<()> {
+async fn run_corpus(src: Source, mut fx: Fixture) -> Result<()> {
     let mut run = NeutralRun::new(common::derive_seed(common::base_seed(), "trio-corpus"));
     let rounds = 3;
     let per_round = pgsrc::rows(40);
@@ -679,17 +698,15 @@ async fn run_corpus(src: &Source, fx: &mut Fixture) -> Result<()> {
 fn pgsrc_harness_oracle_view_reads_the_trio() {
     const TEST: &str = "pgsrc_harness_oracle_view_reads_the_trio";
     pgsrc::scenario_pg(TEST, move |src| async move {
-        let mut fx = Fixture::create(&src, "orcl").await?;
-        let body = oracle_over_the_trio(&src, &mut fx).await;
-        let gone = fx.teardown().await;
-        body?;
-        gone?;
-        Ok(())
+        // Same reason as the corpus test: the comparison below is a `panic!` on a diff, and a diff
+        // is exactly the day this leg must not leave an object behind.
+        let body_src = Source::clone(&src);
+        pgsrc::with_fixture(&src, "orcl", move |fx| oracle_over_the_trio(body_src, fx)).await
     });
 }
 
 /// The grouped shape — the one every grouped view of the plan's shape list rests on — over the trio.
-async fn oracle_over_the_trio(src: &Source, fx: &mut Fixture) -> Result<()> {
+async fn oracle_over_the_trio(src: Source, fx: Fixture) -> Result<()> {
     let mut run = NeutralRun::new(common::derive_seed(common::base_seed(), "orcl-corpus"));
     let ops = pgsrc::run_batches(fx.client_mut(), &mut run, 2, pgsrc::rows(30)).await?;
 

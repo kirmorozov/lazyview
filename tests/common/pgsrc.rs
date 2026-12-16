@@ -452,10 +452,51 @@ impl Fixture {
         let publication = format!("lvpub_{tag}_{suffix}");
         let instance = format!("{tag}{suffix}");
         let slot = slot_name(&instance);
+        // Every object this function can make is named BEFORE any of them is made, and the names
+        // survive a failed step: a fixture that died halfway would otherwise leave its schema, its
+        // publication and — the one that costs every other leg on this shared server — its slot
+        // pinning WAL behind it, invisible until the disk fills. [`Teardown`] is idempotent, so
+        // running it when nothing was created yet is not an error either.
+        let cleanup = Teardown {
+            dsn: source.base_dsn.clone(),
+            schema: schema.clone(),
+            publication: publication.clone(),
+            slot: slot.clone(),
+        };
         let client = source.client().await?;
+        match build(client, source, &schema, &publication, &slot).await {
+            Ok(client) => Ok(Fixture {
+                source: source.clone(),
+                schema,
+                publication,
+                instance,
+                slot,
+                dsn: source.base_dsn.clone(),
+                client,
+            }),
+            Err(e) => match cleanup.run().await {
+                // The build's error is the one the caller needs; the cleanup's only explains why a
+                // leftover survived it, so it rides along as context rather than replacing it.
+                Ok(()) => Err(e),
+                Err(gone) => Err(e.context(format!(
+                    "and the half-built fixture's own cleanup failed too: {gone:#}"
+                ))),
+            },
+        }
+    }
 
+    /// The objects, in the order that can be undone: schema, the trio, the identities, the
+    /// publication, the slot. Split out of [`Fixture::create`] so one caller can roll all of it
+    /// back; hands the session back because the fixture keeps using it.
+    async fn build(
+        client: Client,
+        source: &Source,
+        schema: &str,
+        publication: &str,
+        slot: &str,
+    ) -> Result<Client> {
         client
-            .batch_execute(&format!("CREATE SCHEMA {}", qid(&schema)))
+            .batch_execute(&format!("CREATE SCHEMA {}", qid(schema)))
             .await
             .with_context(|| format!("CREATE SCHEMA {schema} on {}", source.flavor))?;
         // The corpus writes unqualified names (`INSERT INTO entities …`), the way the MySQL side of
@@ -464,10 +505,10 @@ impl Fixture {
         // decides what an oracle view's `SELECT` resolves against at `CREATE VIEW` time, which is
         // why it is set before a single table exists rather than on demand.
         client
-            .batch_execute(&format!("SET search_path TO {}", qid(&schema)))
+            .batch_execute(&format!("SET search_path TO {}", qid(schema)))
             .await
             .with_context(|| format!("SET search_path TO {schema}"))?;
-        for stmt in neutral_ddl_pg(&schema) {
+        for stmt in neutral_ddl_pg(schema) {
             client
                 .execute(&stmt, &[])
                 .await
@@ -478,7 +519,7 @@ impl Fixture {
         // later corpus adds is covered without anyone editing this loop, and
         // `pgsrc_harness_trio_carries_the_full_old_image` asks the server the same question after
         // it, so the loop cannot quietly rot into a comment.
-        let tables = table_names(&client, &schema)
+        let tables = table_names(&client, schema)
             .await
             .with_context(|| format!("listing the tables of {schema}"))?;
         if tables.is_empty() {
@@ -489,7 +530,7 @@ impl Fixture {
                 .execute(
                     &format!(
                         "ALTER TABLE {}.{} REPLICA IDENTITY FULL",
-                        qid(&schema),
+                        qid(schema),
                         qid(t)
                     ),
                     &[],
@@ -502,14 +543,14 @@ impl Fixture {
         // cluster-wide state another leg's table joins without either leg asking for it.
         let list = tables
             .iter()
-            .map(|t| format!("{}.{}", qid(&schema), qid(t)))
+            .map(|t| format!("{}.{}", qid(schema), qid(t)))
             .collect::<Vec<_>>()
             .join(", ");
         client
             .batch_execute(&format!(
                 "CREATE PUBLICATION {} FOR TABLE {} WITH (publish = \
                  'insert,update,delete,truncate')",
-                qid(&publication),
+                qid(publication),
                 list
             ))
             .await
@@ -519,24 +560,14 @@ impl Fixture {
         // no snapshot and `failover => true` (`src/pgsrc/slot.rs`). The harness does not spell that
         // SQL, so the harness's own legs exercise the same statement the reader does.
         let handle =
-            Slot::named(client, &slot).with_context(|| format!("the harness slot name {slot}"))?;
+            Slot::named(client, slot).with_context(|| format!("the harness slot name {slot}"))?;
         // The position it starts from (the function's `lsn`): the reader of PR S5b decides what it
         // is worth, a fixture only needs the slot to exist.
         let _at = handle
             .create()
             .await
             .with_context(|| format!("creating the harness slot {slot} on {}", source.flavor))?;
-        let client = handle.into_client();
-
-        Ok(Fixture {
-            source: source.clone(),
-            schema,
-            publication,
-            instance,
-            slot,
-            dsn: source.base_dsn.clone(),
-            client,
-        })
+        Ok(handle.into_client())
     }
 
     /// The fixture's own session (the corpus writes on it).
@@ -642,6 +673,136 @@ impl Fixture {
     /// poll, the way the other pgsrc suites wait for a catalog row, so the poll cannot read an
     /// answer its own backend cached — and then drops the slot. `false` when it was already gone.
     pub async fn drop_slot(&self) -> Result<bool> {
+        Teardown::of(self)
+            .drop_slot(self.fresh_client().await?)
+            .await
+    }
+
+    /// The three names this fixture's teardown needs, as a value that does not own the session.
+    /// [`with_fixture`] keeps one OUTSIDE the case's task, which is what makes "a case that failed
+    /// still tears down" a property of the harness rather than of each test.
+    pub fn teardown_handle(&self) -> Teardown {
+        Teardown::of(self)
+    }
+
+    /// Takes the fixture's objects away: the publication, the slot, then the schema and everything
+    /// in it. Every step is idempotent (`IF EXISTS`, and [`Slot::drop`] answers `false` for a slot
+    /// that is not there), so a teardown that runs twice — the shape of a leg that asserts only
+    /// after collecting its failures — is not an error.
+    ///
+    /// The order is the one that cannot fail halfway: a publication is a cluster-wide object `DROP
+    /// SCHEMA … CASCADE` does not own, and a slot outlives every session, so both go by name
+    /// before the schema they point into disappears. The first error is what the caller sees.
+    ///
+    /// A case that does not reach here still gets its teardown: [`with_fixture`] runs
+    /// [`Teardown::run`] on the names it took before the case started.
+    pub async fn teardown(self) -> Result<()> {
+        let t = Teardown::of(&self);
+        let gone = t.run_with(&self.client).await;
+        drop(self.client);
+        gone
+    }
+}
+
+/// The three objects one fixture made, as names plus the endpoint they live on: everything a
+/// teardown needs, held by someone OTHER than the code that can fail.
+///
+/// This type exists because of one sentence in `scripts/pgsrc-legs.d/24-harness-selftest.sh`: a
+/// leaked slot pins WAL for every other leg on that server. A test that asserts and only then
+/// calls `Fixture::teardown` does not honour that sentence — the assert panics and the teardown is
+/// never reached — and a case that panics inside a task takes its connection down with it. So the
+/// names are copied out before the case runs, and the drops are driven from outside it, by
+/// [`with_fixture`]. Every step is idempotent, so calling this twice, or after a build that made
+/// nothing, is not an error.
+#[derive(Debug, Clone)]
+pub struct Teardown {
+    /// The endpoint to reconnect to: a teardown must not depend on a session the failing case may
+    /// still be holding (or have unwound).
+    dsn: String,
+    /// The schema to drop `CASCADE` — everything the case created lives inside it.
+    pub schema: String,
+    /// The publication to drop by name: a cluster-wide object `DROP SCHEMA … CASCADE` does not own.
+    pub publication: String,
+    /// The slot to drop by name, after the server reports no walsender on it.
+    pub slot: String,
+}
+
+impl Teardown {
+    fn of(fx: &Fixture) -> Teardown {
+        Teardown {
+            dsn: fx.dsn.clone(),
+            schema: fx.schema.clone(),
+            publication: fx.publication.clone(),
+            slot: fx.slot.clone(),
+        }
+    }
+
+    /// The three drops on a session of this call's own: what [`with_fixture`] and
+    /// [`Fixture::create`]'s rollback run, since neither has the fixture's session to borrow.
+    pub async fn run(&self) -> Result<()> {
+        let client = connect(&self.dsn)
+            .await
+            .with_context(|| format!("a session to tear down {} on the source", self.schema))?;
+        self.run_with(&client).await
+    }
+
+    /// The three drops on a session the caller owns (the fixture's own, for [`Fixture::teardown`]).
+    /// The first error is what the caller sees; the others are not lost, they are the reason the
+    /// first one happened and the message names the object each step was about.
+    async fn run_with(&self, client: &Client) -> Result<()> {
+        let mut first: Option<anyhow::Error> = None;
+        if let Err(e) = client
+            .batch_execute(&format!(
+                "DROP PUBLICATION IF EXISTS {}",
+                qid(&self.publication)
+            ))
+            .await
+            .with_context(|| format!("dropping the publication {}", self.publication))
+        {
+            first = Some(e);
+        }
+        // The slot needs the session for `Slot::named`, which takes it; one more is cheap and the
+        // caller's stays usable for the schema below.
+        match self.reopen().await {
+            Ok(own) => {
+                if let Err(e) = self.drop_slot(own).await.context("dropping the harness slot during teardown") {
+                    if first.is_none() {
+                        first = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                if first.is_none() {
+                    first = Some(e);
+                }
+            }
+        }
+        if let Err(e) = client
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                qid(&self.schema)
+            ))
+            .await
+            .with_context(|| format!("dropping the schema {}", self.schema))
+        {
+            if first.is_none() {
+                first = Some(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    async fn reopen(&self) -> Result<Client> {
+        connect(&self.dsn)
+            .await
+            .with_context(|| format!("a session to drop the slot {}", self.slot))
+    }
+
+    /// Waits until the server reports no walsender on this slot — on a fresh session per poll, the
+    /// way the other pgsrc suites wait for a catalog row, so the poll cannot read an answer its own
+    /// backend cached — and then drops it through the product's own [`Slot`]. `false` when it was
+    /// already gone.
+    async fn drop_slot(&self, client: Client) -> Result<bool> {
         let (dsn, slot) = (self.dsn.clone(), self.slot.clone());
         wait_until(
             "the server stops reporting a walsender on the harness slot",
@@ -649,9 +810,9 @@ impl Fixture {
             || {
                 let (dsn, slot) = (dsn.clone(), slot.clone());
                 async move {
-                    let c = connect(&dsn).await.map_err(|e| {
-                        anyhow!("a session to read the slot's active column: {e:#}")
-                    })?;
+                    let c = connect(&dsn)
+                        .await
+                        .map_err(|e| anyhow!("a session to read the slot's active column: {e:#}"))?;
                     let row = c
                         .query_one(
                             "SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots \
@@ -668,7 +829,6 @@ impl Fixture {
             },
         )
         .await?;
-        let client = self.fresh_client().await?;
         let handle =
             Slot::named(client, &slot).with_context(|| format!("the harness slot name {slot}"))?;
         let dropped = handle
@@ -677,53 +837,6 @@ impl Fixture {
             .with_context(|| format!("dropping the harness slot {slot}"))?;
         drop(handle.into_client());
         Ok(dropped)
-    }
-
-    /// Takes the fixture's objects away: the publication, the slot, then the schema and everything
-    /// in it. Every step is idempotent (`IF EXISTS`, and [`Slot::drop`] answers `false` for a slot
-    /// that is not there), so a teardown that runs twice — the shape of a leg that asserts only
-    /// after collecting its failures — is not an error.
-    ///
-    /// The order is the one that cannot fail halfway: a publication is a cluster-wide object `DROP
-    /// SCHEMA … CASCADE` does not own, and a slot outlives every session, so both go by name
-    /// before the schema they point into disappears. The first error is what the caller sees.
-    pub async fn teardown(self) -> Result<()> {
-        let mut first: Option<anyhow::Error> = None;
-        if let Err(e) = self
-            .client
-            .batch_execute(&format!(
-                "DROP PUBLICATION IF EXISTS {}",
-                qid(&self.publication)
-            ))
-            .await
-            .with_context(|| format!("dropping the publication {}", self.publication))
-        {
-            first = Some(e);
-        }
-        if let Err(e) = self
-            .drop_slot()
-            .await
-            .context("dropping the harness slot during teardown")
-        {
-            if first.is_none() {
-                first = Some(e);
-            }
-        }
-        if let Err(e) = self
-            .client
-            .batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {} CASCADE",
-                qid(&self.schema)
-            ))
-            .await
-            .with_context(|| format!("dropping the schema {}", self.schema))
-        {
-            if first.is_none() {
-                first = Some(e);
-            }
-        }
-        drop(self.client);
-        first.map_or(Ok(()), Err)
     }
 }
 
@@ -868,6 +981,64 @@ pub async fn seed_trio(source: &Source, tag: &str, rounds: usize) -> Result<(Fix
     )
     .await?;
     Ok((fx, ops))
+}
+
+/// Runs one case against a fresh fixture and guarantees the part every test used to promise by hand:
+/// **the objects go away whether the case passed, failed, or panicked.**
+///
+/// The three sentences that made this function exist:
+///
+/// - `scripts/pgsrc-legs.d/24-harness-selftest.sh` promised that a failing leg "leaves no schema,
+///   publication or slot behind". A test that asserts and then calls [`Fixture::teardown`] breaks
+///   that promise on exactly the run where it matters: the assertion panics, the teardown line is
+///   never reached, and a slot left on a server the whole grid shares pins WAL for every other leg.
+/// - The two `scenario_pg` cases wrapped their body and then asked `body?` — which handles an
+///   `Err`, not a panic, so an `assert!` inside them leaked the same way.
+/// - S5b's five suites are going to be built on this shape, so it is worth having one place where
+///   the guarantee is real and one test that falsifies it
+///   (`pgsrc_harness_a_failed_case_leaves_nothing_behind`).
+///
+/// The mechanism is the same one [`scenario_pg`] uses for a case that panics: the case runs in a
+/// task of its own, and [`Teardown`] — the three names, copied out before the case started — is held
+/// by the caller. So the panic unwinds the task, the caller still has the names, the drops run, and
+/// the panic is then resumed with [`JoinError::into_panic`], which is what keeps libtest reporting
+/// the failure at the line that failed, with the message the test wrote. A case that returns `Err`
+/// is not resumed: it is the caller's `Err`, after the teardown ran.
+///
+/// The task is also why `F` and its future are `Send + 'static`: capture clones (an `Arc<Source>`,
+/// an `Arc<Mutex<…>>` of what the case observed), not borrows of the test's stack.
+pub async fn with_fixture<T, F, Fut>(source: &Source, tag: &str, body: F) -> Result<T>
+where
+    F: FnOnce(Fixture) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let fx = Fixture::create(source, tag).await?;
+    // Copied out BEFORE the case can fail, and owned by this function, not by the task.
+    let cleanup = fx.teardown_handle();
+    let ran = tokio::spawn(async move { body(fx).await }).await;
+    let gone = cleanup.run().await;
+    match ran {
+        Ok(inner) => {
+            gone?;
+            inner
+        }
+        Err(e) if e.is_panic() => {
+            if let Err(te) = gone {
+                // The case's own failure is the one libtest should show, but a teardown that failed
+                // means an object survived on a shared server, and that is never silent.
+                eprintln!(
+                    "[{}] the case panicked AND its teardown failed: {} / {} / {} may still exist \
+                     on this server: {te:#}",
+                    source.flavor, cleanup.schema, cleanup.publication, cleanup.slot
+                );
+            }
+            std::panic::resume_unwind(e.into_panic())
+        }
+        Err(e) => Err(anyhow!(
+            "the case's task could not be joined (cancelled, or its runtime shut down): {e}"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
