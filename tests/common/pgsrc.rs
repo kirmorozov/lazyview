@@ -830,7 +830,7 @@ pub async fn run_batches(
 /// records ARE the transaction boundary, so a corpus that wrote each statement in its own
 /// transaction would exercise a shape no engine ever sees.
 async fn write_batch(client: &mut Client, stmts: &[String]) -> Result<()> {
-    let mut tx = client
+    let tx = client
         .transaction()
         .await
         .context("opening the round's transaction")?;

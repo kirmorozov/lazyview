@@ -94,7 +94,10 @@ async fn pgsrc_harness_descriptor_matches_the_server() {
             .next()
             .and_then(|s| s.parse().ok())
             .with_context(|| {
-                format!("[{}] server_version {version:?} starts with no number", src.flavor)
+                format!(
+                    "[{}] server_version {version:?} starts with no number",
+                    src.flavor
+                )
             })
             .unwrap();
         assert_eq!(
@@ -171,9 +174,7 @@ async fn pgsrc_harness_descriptor_matches_the_server() {
             .with_context(|| format!("[{}] reading the cross-check's publication", src.flavor))
             .unwrap();
         dropped
-            .with_context(|| {
-                format!("[{}] dropping the cross-check's publication", src.flavor)
-            })
+            .with_context(|| format!("[{}] dropping the cross-check's publication", src.flavor))
             .unwrap();
         assert_eq!(
             truncates, src.publication_truncate,
@@ -256,9 +257,7 @@ async fn pgsrc_harness_trio_carries_the_full_old_image() {
         for (table, cols) in NEUTRAL_COLUMNS {
             let read = pgsrc::columns(fx.client(), &fx.schema, table)
                 .await
-                .with_context(|| {
-                    format!("[{}] the columns of {}.{}", src.flavor, fx.schema, table)
-                })
+                .with_context(|| format!("[{}] the columns of {}.{}", src.flavor, fx.schema, table))
                 .unwrap();
             let names: Vec<String> = read.iter().map(|c| c.name.clone()).collect();
             assert_eq!(
@@ -282,9 +281,16 @@ async fn pgsrc_harness_trio_carries_the_full_old_image() {
                 .with_context(|| format!("benchwork's MySQL DDL has no {table}"))
                 .unwrap();
             for col in cols {
+                // A WORD boundary, not the substring `" {col} "`: the first column of a table is
+                // preceded by `(` in this DDL text, so a substring test would miss exactly the one
+                // column every view's `WHERE id IN (…)` needs — and a pin that always passes on the
+                // column most likely to be renamed is worse than no pin.
+                let named = ddl
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|w| w == *col);
                 assert!(
-                    ddl.contains(&format!(" {col} ")),
-                    "{table}.{col} is in the PostgreSQL trio and in the corpus, but not in \
+                    named,
+                    "{table}.{col} is in the PostgreSQL trio and in the corpus, but not a column of \
                      benchwork's MySQL DDL of {table}: {ddl}"
                 );
             }
@@ -383,10 +389,8 @@ async fn pgsrc_harness_slot_is_created_and_dropped() {
         );
 
         let here = current_database(&src).await.unwrap();
-        let (plugin, kind, database, active) = slot_row(&src, &fx.slot)
-            .await
-            .unwrap()
-            .unwrap_or_else(|| {
+        let (plugin, kind, database, active) =
+            slot_row(&src, &fx.slot).await.unwrap().unwrap_or_else(|| {
                 panic!(
                     "[{}] the fixture's slot {} is not in pg_catalog.pg_replication_slots: the \
                      fixture's Slot::create returned, so either that statement or this read is \
@@ -508,7 +512,8 @@ async fn pgsrc_harness_teardown_leaves_the_schema_clean() {
             src.flavor
         );
 
-        let (schema, publication, slot) = (fx.schema.clone(), fx.publication.clone(), fx.slot.clone());
+        let (schema, publication, slot) =
+            (fx.schema.clone(), fx.publication.clone(), fx.slot.clone());
         fx.teardown().await.unwrap();
 
         let c = src.client().await.unwrap();
@@ -624,7 +629,8 @@ async fn run_corpus(src: &Source, fx: &mut Fixture) -> Result<()> {
         src.flavor
     );
     println!(
-        "[{}/batch] {rounds} rounds of {per_round} rows: {ops} row operations, server holds {server:?}"
+        "[{}/batch] {rounds} rounds of {per_round} rows: {ops} row operations, server holds {server:?}",
+        src.flavor
     );
 
     // The FKs held: a child whose parent a later round cascaded away must not exist. The same claim
@@ -714,12 +720,20 @@ async fn oracle_over_the_trio(src: &Source, fx: &mut Fixture) -> Result<()> {
             .as_ref()
             .ok_or_else(|| anyhow!("the corpus wrote a NULL cat"))?
             .clone();
-        let qty: i64 = row[qty_i]
+        // The oracle's `sum(qty)` and `count(*)` come back as text of a bigint, the way every cell of
+        // a source read does (`fetch_pg` casts to text), so the Rust half parses the same text.
+        let qty_raw = row[qty_i]
             .as_ref()
-            .ok_or_else(|| anyhow!("the corpus wrote a NULL qty"))?
-            .as_slice()
+            .ok_or_else(|| anyhow!("the corpus wrote a NULL qty"))?;
+        let qty: i64 = std::str::from_utf8(qty_raw)
+            .with_context(|| format!("qty is not utf-8: {qty_raw:?}"))?
             .parse()
-            .with_context(|| format!("qty is not a number: {:?}", row[qty_i]))?;
+            .with_context(|| {
+                format!(
+                    "qty is not a number: {:?}",
+                    String::from_utf8_lossy(qty_raw)
+                )
+            })?;
         let e = grouped.entry(key).or_insert((0, 0));
         e.0 += 1;
         e.1 += qty;
