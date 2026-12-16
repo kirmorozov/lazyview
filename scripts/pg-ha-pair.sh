@@ -150,6 +150,9 @@ dsns() {
 pair_up() { # the staged bring-up: each stage on its own condition, so a half-built pair names
             # the stage that is half. Ends by printing the two DSN assignments — the contract a
             # caller (the promotion leg, a developer) runs the test against.
+    # CI starts the pair in the middle of a job, whose pull step waited only for its own services' ports.
+    # A pair that already runs holds its ports itself.
+    state_is "$PRIMARY" running || "$REPO/scripts/ci-reserve-ports.sh" "$PRIMARY" "$STANDBY"
     compose up -d "$PRIMARY" >/dev/null
     wait_healthy "$PRIMARY"
     echo "[$major] $PRIMARY healthy"
