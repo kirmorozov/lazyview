@@ -72,6 +72,37 @@ containers are limited to 3 GiB, MariaDB's to 2 GiB. Idle they take 200-400 MiB 
 Percona) and about 100 MiB (MariaDB), several times that under the heavy suites: start only what
 you test.
 
+**One HA pair, when a test needs a real promotion.** A pair is not a flavor of
+`scripts/test-servers.sh`: that matrix is one service = one server, while this standby's data directory
+is a `pg_basebackup` COPY of the primary's, made by a one-shot init container before the standby's own
+postmaster may start. The `pg-ha` profile of `docker-compose.test.yml` holds one trio per major (`pg17`,
+`pg18`, `pg19`: primary + standby + init) on ports 35450/35451, 35452/35453, 35454/35455 — outside every
+single-server range, so a pair run cannot collide with a `pg17` run — and each side runs the image digest
+its own single-server service already pins: a standby is a copy of a primary, not another server, so the
+digest the database-matrix rule pins is the pair's pin too. Nothing starts them by default: the profile is
+in no CI job's `SERVICES`. Bring a pair up with the script and not a bare `--profile pg-ha up`, because the
+trio has an order (primary healthy → init exits 0 → standby healthy) that a bare `up` cannot report a
+failure of:
+
+```sh
+scripts/pg-ha-pair.sh reset pg17     # drop the volumes, bring a fresh trio up, print its two DSNs
+scripts/pg-ha-pair.sh up pg17        # start (idempotent) and wait for the same trio
+scripts/pg-ha-pair.sh status pg17    # state + health of each side
+scripts/pg-ha-pair.sh dsns pg17      # the two LAZYVIEW_TEST_PG_HA_*_DSN assignments
+scripts/pg-ha-pair.sh down pg17      # containers only, volumes kept
+```
+
+`up` and `reset` print the two `LAZYVIEW_TEST_PG_HA_*_DSN` assignments as their last lines, so a caller
+exports what comes back; the standby is what streams — `healthy` there means `pg_isready` accepts reads
+*and* `pg_stat_wal_receiver` reports `streaming`, which is the flavor's whole meaning. `reset` ends with a
+RUNNING pair, not an empty project: the standby of a pair that already ran a promotion is a promoted node,
+and a promoted node cannot be promoted twice. `COMPOSE_PROJECT_NAME` runs the trio in your own project and
+`HA_COMPOSE_FILES` adds one override file (e.g. all three on `network_mode: bridge`, for a host that must
+not gain a network); on that bridge there is no compose DNS, so `up` derives the primary's address itself —
+it exists only once the primary is running, which is between the two stages that need it, and
+`PGHA_PRIMARY_HOST` overrides either. Every wait is a bounded poll on a condition (`LV_HA_TIMEOUT` seconds
+at `LV_HA_POLL`, 300 and 0.5 s by default) and a failure names the stage that failed and prints its log.
+
 ### Local speed settings
 
 On a developer host `scripts/test-servers.sh compose ...` adds `docker-compose.local.yml` to
@@ -297,6 +328,11 @@ line naming what was ignored (`src/config.rs`).
   `pg14`/`pg15`/`pg16` rows and their ports (35431/35432/35436) went with the target floor of
   2026-12-06 and stay unassigned, so nothing that remembers them can dial a server that is not
   what it expects.
+* `LAZYVIEW_TEST_PG_HA_PRIMARY_DSN` and `LAZYVIEW_TEST_PG_HA_STANDBY_DSN` name the two sides of a
+  PostgreSQL HA pair: the `pg-ha` trio of [Local test servers](#local-test-servers), whose
+  `scripts/pg-ha-pair.sh up`/`reset` print exactly these two assignments on their last lines.
+  `LAZYVIEW_TEST_REQUIRE_PG_HA=1` turns "no pair published" from a printed SKIP into a failure, so the
+  one suite that needs a pair cannot be left green by a skip — `pgsrc_failover` below.
 * `LAZYVIEW_TEST_BINLOG_DSN`, `LAZYVIEW_TEST_QUERY_DSN` and `LAZYVIEW_TEST_META_DSN` (each also as
   the usual `_HOST`/`_PORT`/`_USER`/`_PASSWORD`/`_TLS` set): per-role source endpoints — the
   binlog dump, the reads and the metadata connection each go to a server of their own when set
@@ -309,7 +345,47 @@ many overlapping views), `chaos` (network faults on the engine's own connections
 same section), `cte`, `ddl`, `efficiency`, `exclusive`, `generated_facts`
 (row-image facts of VIRTUAL/STORED generated columns), `harness_selftest`, `health`, `indexes`
 (user-declared secondary indexes and generated columns on view tables), `lifecycle`, `migration`,
-`otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_ha` (the H2
+`otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_failover` (PostgreSQL as
+a source across a REAL promotion, and the only test that needs a pair — the `pg-ha` trio of
+[Local test servers](#local-test-servers), which `scripts/pg-ha-pair.sh` brings up. A
+`pg_create_logical_replication_slot(…, failover => true)` slot is created on the primary and read back
+from `pg_replication_slots`, so the leg cannot pass on a mistyped fifth argument, and the standby is then
+promoted FOR REAL with `pg_promote`. The claim is the gap: rows written in two batches, one consumed on
+the primary, one NEVER consumed, must still decode out of the resumed slot on the NEW primary at or past
+the position the old primary confirmed, with `wal_status` still `reserved` or `extended` — a `lost` slot is
+the silent-gap class this row exists to catch, and it makes the gap unreadable rather than merely old.
+Server identity is proven with it: the promoted node's timeline id grows by exactly one over the id the
+standby itself reported before the promote, and that timeline's `NNNNNNNN.history` file parses, its first
+field naming the timeline it branched from and its second the switch-point LSN. Four server behaviors
+shaped the harness and each has a method, because the intuitive version of each one is wrong. A fresh
+IDLE failover slot is NOT synchronizable: the physical slot the standby streams through pins a low
+`catalog_xmin` on the primary, `pg_create_logical_replication_slot` inherits it, and the copy the standby
+is about to make is stamped with the standby's own newest xid, so the worker refuses it every cycle — the
+server's own `DETAIL` says `Synchronization could lead to data loss, because the remote slot needs WAL at
+LSN 0/3000060 and catalog xmin 740, but the standby has LSN 0/3000060 and catalog xmin 743.` One consume
+does not lift the horizon either (measured: 403 records decoded with the slot still at catalog_xmin 740),
+because it moves only when the slot decodes PAST NEW XIDS, so `HaPair::advance_until_synchronized` writes
+bursts of one-row transactions and drains, and the leg prints how many rounds that cost — the horizon is
+per transaction and not per row, which is why a round of one 10-row insert needed 24 rounds where a burst
+converges in a couple (measured). The gate is the STANDBY's own row and it must exclude `temporary`: a copy
+that cannot build a consistent snapshot reports `synced` and is then dropped, so `synced` alone passes on a
+vanishing row, and the primary's `synced` renders false even beside a perfect copy (the `pgsrc_ha` leg's own
+finding), so neither side's `synced` alone gates. The gap's WAL must be FLUSHED on the node before it is
+promoted, so the wait is on `pg_stat_wal_receiver.flushed_lsn` (PG17 renamed that column; asking for
+`received_lsn` there is an error and not a NULL). And a promoted node keeps naming the vanished standby in
+`synchronized_standby_slots`, which makes PG17 hold logical decoding for a confirmation that can never
+arrive — the leg PINS that wait (a read that must time out, bounded by the server's own
+`statement_timeout`, never left to hang) and then applies the operator's fix, which costs no restart only
+because the pair's setting reached the standby through `postgresql.auto.conf` and not its command line: `-c`
+beats the file, and only a file value is what `ALTER SYSTEM ''` + `pg_reload_conf()` can clear (the GUC's
+context is `sighup`). Objects are named per run and dropped best-effort afterwards. Needs
+`LAZYVIEW_TEST_PG_HA_PRIMARY_DSN` + `LAZYVIEW_TEST_PG_HA_STANDBY_DSN` — the harness skips when either is
+missing, capability-gated and never by flavor name — and `LAZYVIEW_TEST_REQUIRE_PG_HA=1` turns a missing
+pair into a failure. CI runs the test by name per major `pg17`–`pg19` in `integration-pgsrc`'s leg "failover
+promotion (pg17 + pg18 + pg19, blocking)" (`scripts/pgsrc-legs.d/23-failover-promote.sh`), which owns its
+servers: the trio is in no job's `SERVICES`, so the leg brings the pair up through
+`scripts/pg-ha-pair.sh reset` and exports the DSNs that come back — which is also what keeps six containers
+off every pull request that does not touch the PostgreSQL source. It starts no engine.), `pgsrc_ha` (the H2
 failover-readiness verdict of #57: `pgsrc::ha::readiness` against a live primary; its live leg is
 one test, because the fixture writes the cluster-wide `synchronized_standby_slots` and a sibling
 test on the shared server would be racing it for that GUC. The case plays the operator: a slot
@@ -369,9 +445,10 @@ and a cursor carrying no identity stops naming the row that has to save one
 today's rows carry the cluster id and the database only, no timeline, so the branch rule has no live
 cursor to fire on yet). Nothing is created: the slot and publication names the session opens with are
 per-run probes that are never made, and the leg asserts afterwards that no slot by the probe name
-exists. No promote happens — no flavor of `docker-compose.test.yml` is an HA flavor — so the multi-hop
-history file the branch rule needs is pinned in the module's lib tests, from bytes recorded off a
-real promoted pg17.12, and the live promotion leg waits for the pg-ha flavors. Needs
+exists. This leg promotes nothing: it runs on the single-server flavors, and CI's three majors are all on
+timeline 1, so the multi-hop history file the branch rule needs is pinned in the module's lib tests, from
+bytes recorded off a real promoted pg17.12 — the promote that happens for real is `pgsrc_failover`'s above,
+on the `pg-ha` pair. Needs
 `LAZYVIEW_TEST_PG_DSNS`; CI runs both by name in `integration-pgsrc`'s legs "resume guard identity
 live leg (pg17 + pg18 + pg19, blocking)" (`scripts/pgsrc-legs.d/23-resume-identity.sh`) and "resume
 guard verdict code leg (offline, blocking)" (`scripts/pgsrc-legs.d/23b-resume-verdict-code.sh`, the
@@ -1287,7 +1364,9 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   connect probes, the `pgsrc_cursor` cursor
   grammar, the `pgsrc_source_select` build read, the `pgsrc_stream` quiet-source leg (the published
   tables idle on a busy server: the keepalive advances the slot, and the ack never runs ahead of the
-  save, #801) and the two `pgsrc_resume` resume-guard legs (its identity read back from a live
+  save, #801), the `pgsrc_failover` promotion leg (a real `pg_promote` of a streaming standby, on a pair
+  of its own that the leg starts itself through `scripts/pg-ha-pair.sh` — the `pgsrc_failover` entry
+  above) and the two `pgsrc_resume` resume-guard legs (its identity read back from a live
   server, its truth table offline) as leg files — one per row of its matrix, in
   `scripts/pgsrc-legs.d/` — so the job has ONE test step, `run: scripts/ci-pgsrc-legs.sh`, the
   generic runner (the bullet below); each per-major leg run
