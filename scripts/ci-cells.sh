@@ -153,6 +153,15 @@ deny.toml                                base
 tests/slow-tier.txt                      base lts slow
 tests/common/soak*                       base groups soak soak30
 tests/common/toxi.rs                     base chaos
+# the neutral trio and the read the oracle takes over a PostgreSQL source (issue #57, PR S5a): the
+# PostgreSQL spelling of the trio DDL, its seeded writer and that read live in these two files, so a
+# change to either has to run the harness self-test of integration-pgsrc (the `harness-selftest` leg
+# of scripts/pgsrc-legs.d/24-harness-selftest.sh) -- the units of the tests/common/* line below, with
+# `pgsrc` added, so the MySQL family keeps every job its change selected before this line existed.
+# The drift that self-test pins (one trio, two spellings) is only worth having if the job that runs
+# it is selected by the file that can break it.
+tests/common/workload.rs                 base groups soak chaos2 pg multi pgsrc
+tests/common/oracle.rs                   base groups soak chaos2 pg multi pgsrc
 tests/common/*                           base groups soak chaos2 pg multi
 # suites: a changed suite runs in every job that runs it (its legs below), slow tier included
 tests/chaos.rs                           base chaos pgall
