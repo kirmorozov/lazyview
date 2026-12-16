@@ -811,6 +811,8 @@ src/lib.rs                               base lts
 # the mysql84 next to pg17 (full tier) or pg19 (fast tier) pair that step already boots, and counts
 # its PG-LEG line with the rest (tests/common/pg.rs leg_ran, and the n > 0 refusal of that step).
 # Shard D filters it by name in its own step, where the comment at the step says why.
+# idx_pg_restart_serves_while_owed_builds_wait (#782) is routed the same way for the same reason: its
+# subject is the index DDL a restarted engine owes a PostgreSQL TARGET.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -844,6 +846,7 @@ otel_off_free       *                                               base cells
 public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
+indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
@@ -922,6 +925,32 @@ pgsrc_rules_table() {
   done | awk '!seen[$1]++'
 }
 rules() { pgsrc_rules_table; printf '%s\n' "$MAP" | sed -e 's/#.*//' -e '/^[[:space:]]*$/d'; }
+
+# The pinned leg set, READ FROM THE RUNNER: the PGSRC_LEGS_PINNED array of scripts/ci-pgsrc-legs.sh,
+# one name per line. This self-test used to keep its own copy of these names, and a second copy of a
+# list is a second place for a leg to be lost from and a second file for every PostgreSQL PR to edit --
+# two wrapped paragraphs that reflow whenever anyone adds a leg, which is what made every such PR
+# conflict with every other one. It is still a PIN, not a mirror, because the teeth are here and they
+# read the DIRECTORY: a pinned name with no leg file is an error, a leg file with no pinned name is an
+# error, and scripts/ci-pgsrc-legs.sh --check has to report this same set again from its own side. A leg
+# therefore leaves the contract only by deleting its file *AND* its line in scripts/ci-pgsrc-legs.sh --
+# one explicit change one reviewer sees in one file -- and never through the shape this had, where a
+# merge that resolved one copy and not the other moved the contract quietly. What the pin rests on is a
+# list reviewed as data in the diff, and a list that exists once.
+#
+# The read is textual because sourcing the runner would RUN it. A line counts as a name only when it is
+# one bare word between the parentheses, so a comment or a stray token is never read as a leg; a
+# renamed, emptied or reformatted list (two names on one line, say) reads as FEWER legs, which the "a
+# leg file with no pinned name" case below turns red rather than green -- a pin that stops reading
+# fails, it never passes.
+pgsrc_pinned_names() {
+  awk '
+    !pin && /^PGSRC_LEGS_PINNED=\(/ { pin = 1; next }
+    pin && /^\)/ { exit }
+    pin && /^[[:space:]]*[A-Za-z0-9][A-Za-z0-9._-]*[[:space:]]*$/ {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }
+  ' scripts/ci-pgsrc-legs.sh
+}
 
 # The LEGS rows of the PostgreSQL-as-source job, read from scripts/pgsrc-legs.d/ (one file per leg,
 # the same files scripts/ci-pgsrc-legs.sh runs and scripts/named-flakes-check.sh reads). A row is
@@ -1287,10 +1316,13 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
   CI_REF=$2 jobs_of $u | grep -v ', advisory)$' | sort -u
 }
 
-# Every run of a test binary in the CI files: "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one
-# line per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...`
-# command (continuation lines joined; names held in shell variables, like the cells' own shard list, are
-# not read: the cells are checked through --binaries and --skips instead).
+# Every run of a test binary in the CI files:
+# "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>\t<step label>", one line per binary of each
+# `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...` command (continuation
+# lines joined; names held in shell variables, like the cells' own shard list, are not read: the cells
+# are checked through --binaries and --skips instead). The filters are libtest's substring filters,
+# whether they sit before or after `--`; the step label is the step's `name:` (a script's own path for a
+# step body that lives in scripts/), so a rule that refuses a step can NAME it and not only its job.
 #
 # Two kinds of file hold a step's commands. The workflow files, and the scripts a step CALLS: a run:
 # block that contains an interpolation is parsed by GitHub as one expression with a length cap (quoted
@@ -1312,13 +1344,26 @@ step_scripts() {
   return 0
 }
 
-invocations() {
-  awk '
-    function flush(l,   w, n, i, bins, nb, args, exact, filt, skip, mode, k, tok) {
+invocations() { # [FORCED_ID FORCED_FILE] -- one extra file read as ONE step of that job id (rule 6b
+  # uses this for scripts/coverage.sh, whose suites run through the script's own ci_run helper; it is
+  # not a step body of ci.yml, so it stays out of the default list and out of rules 3, 3a and 5)
+  local forced_id=${1:-} forced_file=${2:-}
+  awk -v forced_id="$forced_id" -v forced_file="$forced_file" '
+    function flush(l,   w, n, i, bins, nb, args, exact, filt, skip, mode, k, tok, lbl) {
       if (l ~ /^[[:space:]]*#/ || l ~ /^[[:space:]]*-?[[:space:]]*name:/ || id == "") return
+      # scripts/coverage.sh runs every suite through its own helper, `ci_run <log> <suite>... -- <libtest
+      # args>`: the log it tees is the name of that step, and the suites are the tokens after it. Read here so
+      # a rule that refuses a run of a binary reaches the nightly coverage workflow too: rule 6b. (The
+      # comment sits ABOVE the chain, not between its branches: awk reads a comment there as the end of
+      # the if, and `else` after it is a syntax error.)
       if (l ~ /ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/) { sub(/.*ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/, "", l); mode = "run" }
       else if (l ~ /cargo test / && l !~ /--no-run/) { sub(/.*cargo test /, "", l); mode = "cargo" }
+      else if (l ~ /(^|[[:space:]])ci_run[[:space:]]+/) { sub(/.*ci_run[[:space:]]+/, "", l); mode = "cirun" }
       else return
+      # A step body may wrap its whole command in quotes (the copy-set run of the lint job does), so take
+      # both quote kinds off before tokenizing: a quote glued to the last token would otherwise be read as
+      # part of a filter name. An interpolation is not a name and stays out of the record below.
+      gsub(/["\047]/, "", l)
       n = split(l, w, /[[:space:]]+/); nb = 0; args = 0; exact = 0; filt = ""; skip = ""
       for (i = 1; i <= n; i++) {
         tok = w[i]
@@ -1326,26 +1371,42 @@ invocations() {
         if (tok ~ /^(2>&1|\||>|;|&&|\|\|)$/) break
         if (!args) {
           if (tok == "--") { args = 1; continue }
-          if (mode == "run") { if (tok !~ /[$"]/) bins[++nb] = tok; continue }
+          # the first token of a ci_run line is the log it tees: that is the name of that step for a
+          # message, not a binary, and the suites are the tokens after it
+          if (mode == "cirun" && lbl == "") { lbl = tok; gsub(/["\047$]/, "", lbl); continue }
+          if (mode == "run" || mode == "cirun") { if (tok !~ /[$"]/ && (mode == "run" || tok !~ /^-/)) bins[++nb] = tok; continue }
           if (tok == "--test") { bins[++nb] = w[++i]; continue }
           if (tok == "--lib") { bins[++nb] = "lib"; continue }
           if (tok == "--bins") { bins[++nb] = "lazyview"; continue }
-          continue }
+          # cargo takes its libtest filters BEFORE `--` as well (`cargo test --lib otel::`, the copy-set
+          # guard of the lint job), and a filter is the difference between running a binary and running
+          # one module of it: read here, or one filtered run would stand in the rules below for the whole
+          # binary. A flag that takes a value eats that value instead -- all of it when the value is a
+          # `${{ ... }}` expression, which is a token per word.
+          if (tok ~ /^--(features|package|bin|jobs|target|profile|color|format|logfile|manifest-path)$/) {
+            if (i < n) { i++; if (w[i] ~ /^\$\{\{/) while (i < n && w[i] !~ /\}\}/) i++ }
+            continue }
+          if (tok ~ /^-/) continue
+          if (tok ~ /[$]/) continue
+          filt = filt (filt == "" ? "" : " ") tok; continue }
         if (tok ~ /[$"]/) continue
         if (tok == "--skip") { skip = skip (skip == "" ? "" : " ") w[++i]; continue }
         if (tok == "--color" || tok == "--format" || tok == "--logfile") { i++; continue }
         if (tok == "--exact") { exact = 1; continue }
         if (tok ~ /^-/) continue
         filt = filt (filt == "" ? "" : " ") tok }
-      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\n", id, bins[k], exact, filt, skip }
-    FNR == 1 { j = 0; id = ""; cont = 0 }        # each file starts outside jobs:
+      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\t%s\n", id, bins[k], exact, filt, skip, (lbl != "" ? lbl : stp) }
+    FNR == 1 { j = 0; id = ""; cont = 0; stp = FILENAME }   # each file starts outside jobs; a script IS one step
+    FNR == 1 && forced_file != "" && FILENAME == forced_file { id = forced_id; next }
     /^jobs:/ { j = 1; next }
-    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); stp = ""; next }
+    /^[[:space:]]*-?[[:space:]]*name:[[:space:]]/ { stp = $0
+      sub(/^[[:space:]]*-?[[:space:]]*name:[[:space:]]*/, "", stp); sub(/^"/, "", stp); sub(/"$/, "", stp); next }
     /^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+/ { id = $3; next }   # a step body that lives in a script
     { line = (cont ? line " " : "") $0
       if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
       cont = 0; flush(line) }
-  ' "$CI_YML" "$SOAK_YML" $(step_scripts)
+  ' "$CI_YML" "$SOAK_YML" $(step_scripts) ${forced_file:+"$forced_file"}
 }
 
 # The teeth of #717's guard, read by rule 6. soak.yml's `soak-proved` is the one job that reddens a
@@ -1511,26 +1572,22 @@ self_test() {
   #     something the *.sh glob does not match, makes the three of them agree the leg never existed --
   #     one fewer leg runs, the map loses its row, the by-name gate is gone, and lint stays GREEN. The
   #     leg count in this self-test's ok line is a number nobody reads (measured 2026-12-12: a leg file
-  #     moved out of the directory printed 65 -> 63 and exited 0). So the list below is the contract,
-  #     and it is DATA here, in the self-test: one name per PGSRC_LEG= of that directory, sorted.
-  #     ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN scripts/pgsrc-legs.d/ -- scripts/ci-pgsrc-legs.sh
-  #     holds the same names as its PGSRC_LEGS_PINNED so the CI step refuses a shortened directory and
-  #     not only the gate, and the two cases after this one fail when the lists drift from each other or
-  #     from the directory. Nothing here is a formality: the rule the twenty-three step bodies this job
-  #     moved out of .github/workflows/ci.yml used to state in their own comments was "a leg that stops
-  #     running turns that step red instead of vanishing quietly", and the two false greens of
-  #     2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the same
-  #     class of hole -- a gate that reads what is there instead of what must be there.
-  local leg_pin='
-    build-read                boundaries                  cursor                    ddl-check
-    export-snapshot           fence                       flags                     generic
-    items                     metrics                     pg-source-tests           pgsrc-catalog
-    pgsrc-fn-vocab            pgsrc-group-scope           pgsrc-jsonb-units         pgsrc-walsender-tests
-    preflight                 publication-truncate        quiet-source              ready
-    resume-identity           resume-verdict-code         row-decode                row-image-layout
-    slot                      slot-lost                   smoke                     stream-admission
-    transport                 transport-tls-pg17-tls      truncation
-  '
+  #     moved out of the directory printed 65 -> 63 and exited 0). So the contract is a LIST, and it
+  #     lives ONCE: the PGSRC_LEGS_PINNED array of scripts/ci-pgsrc-legs.sh, one name per line, which
+  #     pgsrc_pinned_names() reads here. This self-test used to carry its own copy (four names to a
+  #     wrapped line, two files, every PostgreSQL PR reflowing both); the copy is gone and the pin is
+  #     not, because what makes it a pin is these two loops over the DIRECTORY, not where the names are
+  #     written down. ADDING A LEG MEANS ITS FILE IN scripts/pgsrc-legs.d/ *AND* ITS LINE IN THAT ARRAY,
+  #     and the cases after this one fail when the directory and the list drift apart in either
+  #     direction, in the map and in the runner. Nothing here is a formality: the rule the step bodies
+  #     this job moved out of .github/workflows/ci.yml used to state in their own comments was "a leg
+  #     that stops running turns that step red instead of vanishing quietly", and the two false greens
+  #     of 2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the
+  #     same class of hole -- a gate that reads what is there instead of what must be there.
+  local leg_pin
+  leg_pin=$(pgsrc_pinned_names)
+  [ -n "$leg_pin" ] \
+    || err "scripts/ci-pgsrc-legs.sh carries no PGSRC_LEGS_PINNED=( ... ) list this self-test can read (one bare name per line between the parentheses): a contract that reads as nothing names no leg, and every leg of the directory would then be an unreviewed one"
   local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
   # the names as the directory declares them: the same lines the readers parse, with any quoting the
   # author used taken off (the runner sources the file and would still see the value, so a quoted
@@ -1542,16 +1599,16 @@ self_test() {
   leg_want=$(printf '%s\n' $leg_pin | sed '/^$/d' | sort)
   leg_dupes=$(printf '%s\n' "$leg_want" | uniq -d)      # already sorted, so uniq -d needs no sort
   [ -z "$leg_dupes" ] \
-    || err "the pinned leg set of this self-test names '$(tr '\n' ' ' <<<"$leg_dupes")' twice: the list is the contract, and a name in it twice (the usual shape is a merge that kept both sides) makes the pin accept a directory that has lost the other leg"
+    || err "PGSRC_LEGS_PINNED in scripts/ci-pgsrc-legs.sh, which this self-test reads, names '$(tr '\n' ' ' <<<"$leg_dupes")' twice: the list is the contract, and a name in it twice (the usual shape is a merge that kept both sides) makes the pin accept a directory that has lost the other leg (scripts/ci-pgsrc-legs.sh --check refuses this too)"
   while read -r leg_name; do
     [ -n "$leg_name" ] || continue
     grep -qx -- "$leg_name" <<<"$leg_have" \
-      || err "no leg file of scripts/pgsrc-legs.d/ declares PGSRC_LEG=$leg_name: this self-test pins that leg as one integration-pgsrc runs, and the directory does not hold it. Every reader of that directory reads what is there -- pgsrc_legs_table(), scripts/ci-pgsrc-legs.sh, scripts/named-flakes-check.sh -- so a deleted or renamed leg file drops the leg, its map row and its by-name gate and leaves lint green: that is exactly what this pin exists to stop. Put the file back, or take the name out of the list above (and out of scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED) when the leg was really retired."
+      || err "no leg file of scripts/pgsrc-legs.d/ declares PGSRC_LEG=$leg_name: this self-test pins that leg as one integration-pgsrc runs, and the directory does not hold it. Every reader of that directory reads what is there -- pgsrc_legs_table(), scripts/ci-pgsrc-legs.sh, scripts/named-flakes-check.sh -- so a deleted or renamed leg file drops the leg, its map row and its by-name gate and leaves lint green: that is exactly what this pin exists to stop. Put the file back, or take the name out of PGSRC_LEGS_PINNED in scripts/ci-pgsrc-legs.sh -- the ONE list, which this self-test reads through pgsrc_pinned_names() -- when the leg was really retired."
   done <<<"$leg_want"
   while read -r leg_name; do
     [ -n "$leg_name" ] || continue
     grep -qx -- "$leg_name" <<<"$leg_want" \
-      || err "scripts/pgsrc-legs.d/ holds a leg file declaring PGSRC_LEG=$leg_name that the pinned set of this self-test does not name: a leg nobody reviewed, whose map row and by-name gate nothing was ever asked to cover. Add the name to the list above and to scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED in the same commit as the file."
+      || err "scripts/pgsrc-legs.d/ holds a leg file declaring PGSRC_LEG=$leg_name that the pinned set of this self-test does not name: a leg nobody reviewed, whose map row and by-name gate nothing was ever asked to cover. Add the name to PGSRC_LEGS_PINNED in scripts/ci-pgsrc-legs.sh in the same commit as the file (this self-test reads that one list, so there is nothing else to edit)."
   done <<<"$leg_have"
   leg_dupes=$(printf '%s\n' "$leg_declared" | sort | uniq -d)
   [ -z "$leg_dupes" ] \
@@ -1572,9 +1629,11 @@ self_test() {
     [ -n "$prow" ] \
       || err "the leg file that declares PGSRC_PATHS $pp no longer routes it to '$pu': pgsrc_rules_table() stopped splicing it, or the leg file is gone -- the MAP table no longer holds these rows, so this pin is their only proof"
   done 3< <(pgsrc_rules_table)
-  #     The same set, as the RUNNER sees it. scripts/ci-pgsrc-legs.sh carries PGSRC_LEGS_PINNED for its
-  #     own --check and run mode, so (a) the two lists may not drift -- one file's list is not a contract
-  #     -- and (b) the runner may not see a different directory than the map does: --check runs against
+  #     The same set, as the RUNNER sees it. scripts/ci-pgsrc-legs.sh carries PGSRC_LEGS_PINNED -- the
+  #     one list, the one this self-test just read -- for its own --check and run mode, so (a) the
+  #     contract is not a file the gate alone consults: the CI step itself refuses a shortened directory
+  #     before a leg runs, and (b) the runner may not see a different directory than the map does:
+  #     --check runs against
   #     the tree here, in the way ci.yml calls the script, with the --self-test fixture override removed
   #     from the environment (that variable exists so the runner's own fixtures can name their four legs).
   leg_chk=$(env -u PGSRC_LEGS_EXPECTED scripts/ci-pgsrc-legs.sh --check 2>&1) || leg_chk_rc=$?
@@ -1784,6 +1843,53 @@ self_test() {
       *)         err "soak.yml's soak-proved guard's verdict could not be read ('$gv'): the step that decides whether the smoke ran is not a shape the map can check, and an unchecked guard is an absent one (#717)";;
     esac
   fi
+  # 6b. no run of ci.yml pays for the nightly's benchmark of the dedup core. 'scale_check::core_scale'
+  #     (src/scale_check.rs) is the sweep .github/workflows/nightly.yml's 'scale' job exists to MEASURE,
+  #     in release and on the schedule; its leg in this file is 'none', so rule 5 never asks a pull
+  #     request to run it, and the three debug steps that take the whole lib binary -- unit, features and
+  #     nodefault -- each carry '--skip scale_check::core_scale'. It came back once: the library-shape job
+  #     was written without that skip, and one debug run of the sweep is 823 s of an 841 s lib run locally
+  #     and 15-22 min of that job's 25-minute cap in CI -- two runs died at the cap and turned two green
+  #     PRs red (runs 49325750656 of #773 and 49474327750 of #778, measured 2026-12-14/15). Rule 6 keeps
+  #     the 30-minute SOAK off a pull request the same way; this keeps the benchmark off. A step that runs
+  #     the lib binary without --exact runs everything its filters select, so it has to skip the
+  #     benchmark; a step that pins its tests with --exact states on its own line what it runs (that is
+  #     the shape of nightly.yml's 'scale' run, on the benchmark itself), and a filter that cannot match
+  #     the name never reaches it. What is refused here is exactly the shape that cost those two PRs: an
+  #     unfiltered lib run whose skip list forgot the benchmark. invocations() reads the step bodies that
+  #     live under scripts/ as well, so moving a step out of ci.yml does not move it out of this rule --
+  #     and it reads scripts/coverage.sh as the nightly coverage workflow's unit category (that script
+  #     runs every suite through its own ci_run helper, which no reader of ci.yml sees), because
+  #     `coverage.sh --unit` runs the SAME whole lib binary the `unit tests` job does: the benchmark
+  #     belongs out of that number for the same reason it belongs out of this one, and a skip lost from
+  #     there is 13 instrumented minutes of a 30-minute job that buys no line the unit tests do not
+  #     already reach. The check under the loop pins the REACH of it: a rule that guards a run it can no
+  #     longer read guards nothing.
+  # The judgement is awk over the same record rules 3 and 5 read: a filter or a skip is a SUBSTRING of
+  # the test name to libtest, so "does this step reach the benchmark" and "does its skip stop it" are both
+  # substring questions, and a step with no filters and no skip is the one that costs a pull request 15
+  # minutes. awk emits the (job, step) of each offender, joined by a tab that cannot collapse in `read`.
+  local lbad lb lstp
+  lbad=$(invocations "coverage.yml's unit category" scripts/coverage.sh | awk -F'\t' -v T=scale_check::core_scale '
+      $2 != "lib" || $3 == 1 { next }                                        # --exact: it names what it runs
+      { sel = 0
+        if ($4 == "") sel = 1                                                 # no filter: the whole binary
+        else { n = split($4, F, " "); for (i = 1; i <= n; i++) if (index(T, F[i])) sel = 1 }
+        if (!sel) next
+        hit = 0; m = split($5, S, " "); for (i = 1; i <= m; i++) if (index(T, S[i])) hit = 1
+        if (hit) next
+        printf "%s\t%s\n", $1, ($6 == "" ? $1 : $6) }')
+  while IFS=$'\t' read -r lb lstp; do
+    [ -n "$lb" ] || continue
+    err "the '$lb' job's step '$lstp' runs the lib test binary without --exact and with nothing filtering scale_check::core_scale out, so every pull request pays for the nightly's benchmark of the dedup core: src/scale_check.rs is measured in release by .github/workflows/nightly.yml's 'scale' job, its leg in this file is 'none', and one debug run of it is 15-22 min of a 25-minute job -- it timed the nodefault job out twice on 2026-12-14/15 (runs 49325750656 of #773, 49474327750 of #778). Add '--skip scale_check::core_scale' to the step, as unit, features and nodefault do, or pin what it runs with --exact"
+  done <<<"$lbad"
+  #     And the negative side of the coverage half: the reader has to still SEE that run, or the rule
+  #     above guards a step it cannot read (the shape every rule here fears: a gate that reads nothing
+  #     and stays green). One record with binary lib, its skip list naming the benchmark.
+  invocations "coverage.yml's unit category" scripts/coverage.sh \
+    | awk -F'\t' -v T=scale_check::core_scale '$2 == "lib" && $3 == 0 && index($5, T) { ok = 1 }
+                  END { exit ok ? 0 : 1 }' \
+    || err "scripts/coverage.sh --unit is no longer read as a run of the lib test binary that skips the scale_check::core_scale benchmark (either the skip came off that ci_run line, and the nightly coverage job would pay 13 instrumented minutes for a measurement its own report job makes in release, or the helper's shape changed and invocations()'s ci_run branch no longer matches it -- the rule above would then be guarding a run it cannot see)"
   # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
   #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
   #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the

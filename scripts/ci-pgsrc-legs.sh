@@ -115,7 +115,7 @@ CI_RUNNER=scripts/ci-run-binaries.sh
 COMPOSE=docker-compose.test.yml
 CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 
-# THE PINNED LEG SET, as data: one name per PGSRC_LEG= of $PGSRC_DIR, sorted.
+# THE PINNED LEG SET, as data: one name per PGSRC_LEG= of $PGSRC_DIR, ONE NAME PER LINE, sorted.
 #
 # WHY A LIST EXISTS. Every reader of that directory reads what is THERE: this script's run mode runs
 # the files it finds, scripts/ci-cells.sh's legs() shows the map rows of the files it finds, and
@@ -128,20 +128,57 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 # comments: a leg that stops running turns that step red instead of vanishing quietly. The empty
 # directory was already refused below; this is that rule one level finer, per leg.
 #
-# ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN $PGSRC_DIR. scripts/ci-cells.sh --self-test
-# holds the same thirty-one names as its own data, so a new leg edits two lists and writes one file, and
-# its rule 3a reddens lint when the two lists drift from each other or from the directory -- no leg can
-# be dropped by editing one of them. Keep this list sorted; that is all that makes a review of a
-# changed leg set readable.
+# ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN $PGSRC_DIR -- and here ONLY.
+# scripts/ci-cells.sh --self-test used to hold a second copy of these names; it now reads this list
+# (pgsrc_pinned_names() there), because a leg cannot disappear silently from a list that exists once:
+# a name pinned with no file is red (the loop below), a file with no pinned name is red (the other
+# loop), and both are the same two checks the copy used to drive. The copy bought nothing a reviewer
+# would otherwise miss -- retiring a leg means deleting its file and its name in one PR either way, and
+# a merge that lost a name while its file stayed is caught by the second loop -- and it cost every
+# PostgreSQL PR a two-file edit and a merge round, which is what this file exists to avoid. What the
+# list's authority rests on is being reviewed data in the diff, and that is why the shape matters:
+# one name per line, sorted, so two PRs that each add a leg add two lines instead of reflowing one
+# wrapped paragraph, and a changed leg set reviews as added and removed NAMES. Sortedness and
+# duplicates are checked in code below, not promised in prose, and scripts/ci-cells.sh --self-test
+# reddens lint when the list drifts from the directory or the runner stops reading it -- no leg can be
+# dropped by editing one of them.
 #
 # PGSRC_LEGS_EXPECTED overrides the set for THIS SCRIPT's --self-test fixture tree only (the fixtures
 # are four legs of their own; CI never sets it). Setting it EMPTY asks for no leg at all -- it does not
 # switch the pin off, it makes every real leg an unexpected one.
-PGSRC_LEGS_PINNED='build-read boundaries cursor ddl-check export-snapshot fence flags
-  generic items metrics pg-source-tests pgsrc-catalog pgsrc-fn-vocab pgsrc-group-scope
-  pgsrc-jsonb-units pgsrc-walsender-tests preflight publication-truncate quiet-source ready
-  resume-identity resume-verdict-code row-decode row-image-layout slot slot-lost smoke
-  stream-admission transport transport-tls-pg17-tls truncation'
+PGSRC_LEGS_PINNED=(
+  boundaries
+  build-read
+  cursor
+  ddl-check
+  export-snapshot
+  fence
+  flags
+  generic
+  items
+  metrics
+  pg-source-tests
+  pgsrc-catalog
+  pgsrc-fn-vocab
+  pgsrc-group-scope
+  pgsrc-jsonb-units
+  pgsrc-walsender-tests
+  preflight
+  publication-truncate
+  quiet-source
+  ready
+  resume-identity
+  resume-verdict-code
+  row-decode
+  row-image-layout
+  slot
+  slot-lost
+  smoke
+  stream-admission
+  transport
+  transport-tls-pg17-tls
+  truncation
+)
 
 
 die() { echo "::error::$*" >&2; exit 1; }
@@ -182,24 +219,44 @@ leg_ids() {
 # 40 minutes of servers are up. See PGSRC_LEGS_PINNED for why the set is data at all.
 leg_check_pinned() {
   local want have id w
-  local -a ids
+  local -a ids=() want_list=()
   # shellcheck disable=SC2206 # the ids are single words, and splitting them is the point
   ids=(${1:-})
-  # both sides flattened to single spaces: PGSRC_LEGS_PINNED is written over three lines to be readable,
-  # and a name at the end of one of those lines is followed by a newline, which the `*" $name "*` tests
-  # below read as "not in the list" -- the bug that would have red every real leg on its first commit.
-  want=${PGSRC_LEGS_EXPECTED-$PGSRC_LEGS_PINNED}
+  # the tree's own set is the array above; the fixture override (PGSRC_LEGS_EXPECTED, set EMPTY by one
+  # self-test case to ask what a leg with no pin looks like) is a plain string of names
+  # shellcheck disable=SC2206
+  if [ -n "${PGSRC_LEGS_EXPECTED+set}" ]; then want_list=(${PGSRC_LEGS_EXPECTED})
+  else want_list=(${PGSRC_LEGS_PINNED[@]+"${PGSRC_LEGS_PINNED[@]}"}); fi
+  # the shape of the list is part of the check, not a style note: a sorted, one-name-per-line list is
+  # what makes two PRs that each add a leg merge as two added lines instead of reflowing a wrapped
+  # paragraph, and a name that appears twice (the shape of a merge that kept both sides) makes the pin
+  # accept a directory that lost the other leg. Checked only on the real list: the self-test's fixture
+  # override is four names in the order its fixtures are written.
+  if [ -z "${PGSRC_LEGS_EXPECTED+set}" ] && [ "${#want_list[@]}" -gt 0 ]; then
+    local names sorted dupes
+    names=$(printf '%s\n' "${want_list[@]}")
+    sorted=$(printf '%s\n' "${want_list[@]}" | LC_ALL=C sort)
+    [ "$names" = "$sorted" ] \
+      || die "PGSRC_LEGS_PINNED is not sorted: '$(comm -13 <(printf '%s\n' "$names") <(printf '%s\n' "$sorted") | tr '\n' ' ')is out of order. Keep the list one name per line and in LC_ALL=C order: that is what makes a leg set that changed review as added and removed NAMES, and what makes two PRs that each add a leg merge without a conflict."
+    dupes=$(printf '%s\n' "${want_list[@]}" | LC_ALL=C sort | uniq -d)
+    [ -z "$dupes" ] \
+      || die "PGSRC_LEGS_PINNED names '$(tr '\n' ' ' <<<"$dupes")' twice: the list is the contract, and a name in it twice (the usual shape is a merge that kept both sides) lets the directory lose the other leg and stay green."
+  fi
+  # both sides flattened to single spaces: a name is one per line here and in the fixture override,
+  # and a name at the end of a line is followed by a newline, which the `*" $name "*` tests below read
+  # as "not in the list" -- the bug that would have red every real leg on its first commit.
+  want=" ${want_list[*]:-} "
   want=" ${want//[[:space:]]/ } "
   have=" ${ids[*]+"${ids[*]}"} "
   have=" ${have//[[:space:]]/ } "
   for w in $want; do
     case $have in *" $w "*) ;; *)
-      die "no leg file of $PGSRC_DIR declares PGSRC_LEG=$w: PGSRC_LEGS_PINNED says integration-pgsrc runs that leg and the directory does not hold it, so the leg has vanished -- the job would run one fewer leg, scripts/ci-cells.sh would lose its map row and scripts/named-flakes-check.sh its by-name gate, all three reading this same directory and none of them calling the loss an error. Put the file back; take the name out of PGSRC_LEGS_PINNED (and of scripts/ci-cells.sh --self-test, which holds the same list) only when the leg was really retired." ;;
+      die "no leg file of $PGSRC_DIR declares PGSRC_LEG=$w: PGSRC_LEGS_PINNED says integration-pgsrc runs that leg and the directory does not hold it, so the leg has vanished -- the job would run one fewer leg, scripts/ci-cells.sh would lose its map row and scripts/named-flakes-check.sh its by-name gate, all three reading this same directory and none of them calling the loss an error. Put the file back; take the name out of PGSRC_LEGS_PINNED only when the leg was really retired (scripts/ci-cells.sh --self-test reads this same list, so there is nothing else to edit)." ;;
     esac
   done
   for id in ${ids[@]+"${ids[@]}"}; do
     case " $want " in *" $id "*) ;; *)
-      die "$PGSRC_DIR holds a leg named '$id' that PGSRC_LEGS_PINNED does not name: a leg the pinned set does not know is a leg no reviewer of the list was asked about, and its map row and by-name gate are not covered by anything. Add the name to PGSRC_LEGS_PINNED and to scripts/ci-cells.sh --self-test in the same commit as the file." ;;
+      die "$PGSRC_DIR holds a leg named '$id' that PGSRC_LEGS_PINNED does not name: a leg the pinned set does not know is a leg no reviewer of the list was asked about, and its map row and by-name gate are not covered by anything. Add the name to PGSRC_LEGS_PINNED in the same commit as the file." ;;
     esac
   done
 }
@@ -486,7 +543,7 @@ STUB
     args=("$@")
     # `|| rc=$?` and not `rc=$?` on the next line: this script runs under errexit, as the CI step
     # does, and a red fixture run would otherwise end the SELF-TEST instead of being reported.
-    # PGSRC_LEGS_EXPECTED is the fixture's own four legs (PGSRC_LEGS_PINNED is the tree's thirty-one):
+    # PGSRC_LEGS_EXPECTED is the fixture's own four legs (PGSRC_LEGS_PINNED is the tree's own leg list):
     # the fixture tree is not the real leg directory, and a case below overrides it again to ask what
     # happens when a fixture leg goes missing. It is written across a line break ON PURPOSE: the real
     # list is, and a name at the end of a line is the shape the comparison must still see (a version
@@ -597,7 +654,7 @@ WANT
   #     carry EXACTLY the names the script pins, because a leg file that is gone takes its map row in
   #     scripts/ci-cells.sh and its by-name gate in scripts/named-flakes-check.sh with it -- every
   #     reader reads the directory, so all three agree the leg never existed and lint stays green. The
-  #     fixture's expected set is the four legs above (PGSRC_LEGS_PINNED is the real tree's thirty-one).
+  #     fixture's expected set is the four legs above (PGSRC_LEGS_PINNED is the real tree's own list).
   build_fixture
   run_fix ok "every field valid" -- --check
   build_fixture

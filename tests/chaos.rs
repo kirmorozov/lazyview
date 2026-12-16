@@ -4655,9 +4655,11 @@ fn chaos_tgt_pg_blackhole_mid_index_pass() {
 }
 
 /// #530 on the resume side (#542): the declared-index pass a START takes on the tables it resumes
-/// runs while its target answers, as the live pass does. Both passes are one function,
-/// `Engine::reconcile_target`, and #544 proved the live one; this proves the resume one, which a
-/// start reaches before the view is installed and before the loop runs.
+/// runs while its target answers, as the live pass does: this proves the resume one
+/// (`Engine::reconcile_target`), which a start reaches before the view is installed and before the
+/// loop runs. On a PostgreSQL target a start sends no index DDL (#782): it records the index as owed
+/// and the parked statement is the live pass's first one, so there the same body proves that the
+/// debt a START recorded survives a target that goes silent under it.
 ///
 /// The engine is stopped, a declaration is appended to the definition (a resume, not a rebuild,
 /// #471), and an open transaction on `t1`, opened directly and not through the proxy, reads the
@@ -4666,8 +4668,9 @@ fn chaos_tgt_pg_blackhole_mid_index_pass() {
 /// [`tgt_blackhole_mid_index_pass`]: `t1` goes silent in both directions, the arm is read back, the
 /// statement is checked again to be still parked, and only then is the gate released.
 ///
-/// The start must go on without `t1`: the resume pass logs that `t1` gave no answer (the resume
-/// pass's own line, so the live pass cannot stand in for it), the view's new rows reach `t2` while
+/// The start must go on without `t1`: the pass that sent the statement logs that `t1` gave no answer
+/// (the resume pass's own line, so the live pass cannot stand in for it; on PostgreSQL the live
+/// pass's, and the resume pass's must be absent), the view's new rows reach `t2` while
 /// `t1` is black-holed, and `t1`'s pending record names the index. Once `t1` answers again, it must
 /// catch up, carry the index, and its record must clear.
 async fn tgt_blackhole_mid_resume_index_pass(
@@ -4756,22 +4759,26 @@ async fn tgt_blackhole_mid_resume_index_pass(
     );
     tgt.release().await?;
     let log = eng.log_path.clone();
+    const AT_RESUME: &str = "declared index reconcile at resume got no answer";
+    let gave_up = if tgt.pg_db().is_some() {
+        "declared index reconcile got no answer, retrying"
+    } else {
+        AT_RESUME
+    };
     wait_until(
-        &format!("the resume pass to give up on the silent {tname} (its own `got no answer` line)"),
+        &format!("the pass to give up on the silent {tname} (its own `{gave_up}` line)"),
         FAULT_BUDGET,
         || {
             let log = &log;
-            async move {
-                Ok(log_lines_about(
-                    log,
-                    &format!("target={tname}"),
-                    "declared index reconcile at resume got no answer",
-                ) > 0)
-            }
+            async move { Ok(log_lines_about(log, &format!("target={tname}"), gave_up) > 0) }
         },
     )
     .await
-    .with_context(|| format!("{tag}: the start never got past {tname}'s resume pass"))?;
+    .with_context(|| format!("{tag}: the start never got past {tname}'s index pass"))?;
+    ensure!(
+        tgt.pg_db().is_none() || log_lines_about(&log, &format!("target={tname}"), AT_RESUME) == 0,
+        "{tag}: the start itself sent index DDL to the PostgreSQL target {tname} (#782)"
+    );
     // New rows, written after the pass's link died: the healthy targets owe them.
     let (stmts, _) = items_txn(&ids, 50);
     exec_all(&mut c, &stmts).await?;
@@ -4879,10 +4886,10 @@ fn chaos_tgt_blackhole_mid_resume_index_pass() {
     });
 }
 
-/// #542 on a PostgreSQL target, the twin of [`chaos_tgt_blackhole_mid_resume_index_pass`]: the
-/// declared-index pass a START owes a resumed target, on `target/postgres`, parked by the test's gate
-/// and then swallowed by a black hole. The witness that the start went on without the silent target is
-/// the resume pass's own log line for `target=pg`, so the live pass cannot stand in for it here either.
+/// #542 on a PostgreSQL target, the twin of [`chaos_tgt_blackhole_mid_resume_index_pass`]: the index
+/// a START owes a resumed target, on `target/postgres`, its build parked by the test's gate and then
+/// swallowed by a black hole. The start only records the index (#782), so the statement and the
+/// `got no answer` line are the live pass's.
 #[test]
 fn chaos_tgt_pg_blackhole_mid_resume_index_pass() {
     let _one = toxi::exclusive();

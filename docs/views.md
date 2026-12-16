@@ -609,6 +609,19 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   same debt any behind target has: a maintained `full`-mode target catches up the whole view on
   its own streamed build, and any other is reported down and rebuilt once it answers again
   ([metrics](operations.md#metrics)). Each failure is that target's alone.
+* A view has one build at a time, and a target owed the whole view gets a catch-up build of its own:
+  owed everything because its kept keys reached the lag deadline, because the change could not be
+  traced to keys so the view was rebuilt on the answering targets anyway, or because resume did not
+  find it live at the start. That build asks the target for a connection first, on a task
+  outside the build slot, and takes the slot only once the target has answered — so a target that
+  accepts no connection holds nothing up, and the view's other targets are rebuilt while its connect
+  is still pending. A silent target is asked again on the attempt's own growing backoff; an answer
+  that arrives while another build of the view holds the slot is kept and goes next, so there is
+  still one build per view at a time. Nothing is configured or counted for it — no setting, no
+  metric — and the one visible difference is the state row: a target that was never built keeps
+  `error` in `_lazyview_state` while it stays down, where it used to read `building` for the length of
+  every attempt. The start is the exception — a target resume did not find live is marked `building`
+  there until its first attempt has ended.
 * The online pass that converges a view's declared indexes follows the same rule. Each of its
   statements on a target — the read of the table's index set, and each online `CREATE INDEX` or
   `DROP INDEX` — runs for as long as the target answers a connection of its own, opened every
@@ -846,9 +859,15 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    does not carry is built; one lazyview built and the definition no longer declares is dropped;
    and the hand-made indexes a rebuild of the previous run read off the table it replaced and had
    not created yet are created from `_lazyview_state.carry_indexes`, with the one line above
-   naming them. A declaration the target refused is not tried again — its `failed_indexes` record
-   says so — but it is said again: one `ERROR` line per broken declaration per target, in the same
-   words the pass used when the declaration first appeared, so grepping one phrase finds both
+   naming them. On a PostgreSQL target a start only reads the table's index set and records what it
+   lacks in `pending_indexes`; the statements are the live pass's, sent while the service already
+   serves (`reconcile_target`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)). `CREATE INDEX
+   CONCURRENTLY` and `DROP INDEX CONCURRENTLY` wait for other sessions' transactions, up to the
+   session's `lock_timeout` (60 s) per statement, and a start that waited with them would answer
+   nothing for that long ([`prepare_session`](../src/target/decls.rs), #782). A declaration the target
+   refused is not tried again — its `failed_indexes` record says so — but it is said again: one
+   `ERROR` line per broken declaration per target, in the same words the pass used when the
+   declaration first appeared, so grepping one phrase finds both
    (`load_idx_records`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)).
 4. **While it runs, on a period.** The recheck period (8 s, `RECHECK`,
    [`src/engine/indexes.rs`](../src/engine/indexes.rs)) is what
@@ -1062,7 +1081,9 @@ target's record stands, the pass is retried on its backoff, and the other target
 It names every declaration the table does not carry, the `FULLTEXT` and the declared key awaiting
 their rebuild included; an index the view no longer declares is not owed (the pass drops an extra
 key in silence, and a removed declaration clears its record); and a record survives the restart, so
-a run that died with one of its statements in flight still names what it owes after the start.
+a run that died with one of its statements in flight still names what it owes after the start. The
+record of a start is written before the service serves, so `GET /stats` names an index owed at a
+start from the first answer that lists the view.
 Three readouts say the same thing:
 
 | Readout | What it says |
