@@ -3491,3 +3491,151 @@ fn reg_catchup_definition_change_mid_run_replaces_the_run() {
         eng.stop().await
     });
 }
+
+/// #844: on a source that never pauses, the saved set of consumed transactions follows the saved
+/// position. A resume is anchored on the set, so what it lags behind is what a restart reads again.
+///
+/// The writers never stop and a full-mode view always owes something, so no save ever finds nothing
+/// pending. The test reads what the server has committed (`g1`), then its position (`p1`), and lets
+/// the saved position pass `p1` and then a later `p2`. That is enough without a clock: by the save
+/// that passed `p1` a set consumed through at least `p1` is marked, and by the one that passed `p2`
+/// it is in the row. Before #844 the row kept the set of the last moment at which nothing was
+/// pending, here the one before the writers started.
+///
+/// Then `kill -9` under the same writes: a set that claimed more than the views hold would lose rows
+/// at the resume, so every view has to be exact.
+#[test]
+fn reg_saved_set_follows_the_position_under_writes() {
+    scenario("reg_saved_set", |ctx| async move {
+        let ddl = [
+            "CREATE TABLE s_a (id BIGINT PRIMARY KEY, grp INT NOT NULL, v INT NOT NULL)",
+            "CREATE TABLE s_b (id BIGINT PRIMARY KEY)",
+            "INSERT INTO s_a VALUES (1, 1, 1), (2, 2, 2)",
+            "INSERT INTO s_b VALUES (1)",
+        ];
+        let specs = vec![
+            ViewSpec::new(
+                "r_both",
+                Kind::Full,
+                "SELECT 'a' AS src, id FROM s_a UNION SELECT 'b', id FROM s_b",
+            ),
+            ViewSpec::new(
+                "r_sums",
+                Kind::Incremental,
+                "SELECT grp, COUNT(*) AS n, SUM(v) AS total FROM s_a GROUP BY grp",
+            ),
+        ];
+        let ov = [
+            ("LAZYVIEW_POSITION_PERSIST_MS", "50"),
+            ("LAZYVIEW_FULL_REFRESH_MS", "300"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_saved_set", &ddl, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let writers = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut w = db.conn().await?;
+                let mut id = 100i64;
+                while !*stopped.borrow() {
+                    id += 1;
+                    exec(
+                        &mut w,
+                        &format!("INSERT INTO s_a VALUES ({id}, {}, 1)", id % 7),
+                    )
+                    .await?;
+                    exec(&mut w, &format!("DELETE FROM s_a WHERE id = {}", id - 40)).await?;
+                    exec(&mut w, &format!("REPLACE INTO s_b VALUES ({})", id % 50)).await?;
+                }
+                Ok::<i64, anyhow::Error>(id)
+            })
+        };
+        let maria = ctx.server().is_mariadb();
+        let g1 = committed_gtids(&mut c, maria).await?;
+        let mut passed = Vec::new();
+        for _ in 0..2 {
+            let p = server_position(&mut c).await?;
+            wait_until(
+                "the saved position to pass the server's",
+                t_catchup(),
+                || async { Ok(soakchaos::saved_position(&db).await? >= p) },
+            )
+            .await?;
+            passed.push(p);
+        }
+        let cursor = scalar(
+            &mut c,
+            "SELECT CAST(binlog_cursor AS CHAR) FROM _lazyview_status",
+        )
+        .await?
+        .unwrap_or_default();
+        ensure!(
+            !writers.is_finished(),
+            "the writers stopped: {:?}",
+            writers.await?
+        );
+        ctx.log(format!(
+            "the saved position passed {passed:?}; the row is {cursor:?}, committed before: {g1:?}"
+        ));
+        match &g1 {
+            Some(g1) => ensure!(
+                saved_set_covers(&mut c, maria, &cursor, g1).await?,
+                "the saved position is past {}, and the saved set is not past {g1}, which was \
+                 committed before {}: {cursor}",
+                passed[1],
+                passed[0]
+            ),
+            None => ensure!(
+                !cursor.contains("[g="),
+                "no GTIDs, yet the row has a set: {cursor}"
+            ),
+        }
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        stop.send(true).ok();
+        let last = writers.await??;
+        verify(&ctx, &mut eng, &db, &specs, "after a kill under writes").await?;
+        ctx.log(format!("{last} rounds written, both views exact"));
+        eng.stop().await
+    });
+}
+
+/// The transactions the server has committed, in its own GTID text; `None` where it has none
+/// (`gtid_mode=OFF`).
+async fn committed_gtids(c: &mut Conn, maria: bool) -> Result<Option<String>> {
+    if maria {
+        return scalar(c, "SELECT @@GLOBAL.gtid_binlog_pos").await;
+    }
+    if scalar(c, "SELECT @@GLOBAL.gtid_mode").await?.as_deref() != Some("ON") {
+        return Ok(None);
+    }
+    scalar(c, "SELECT @@GLOBAL.gtid_executed").await
+}
+
+/// Whether the set of a saved cursor (`file:pos[g=…]`) covers `committed`. The MySQL family has a
+/// function for it. MariaDB counts per domain, and these servers write one: its last number decides.
+async fn saved_set_covers(
+    c: &mut Conn,
+    maria: bool,
+    cursor: &str,
+    committed: &str,
+) -> Result<bool> {
+    let Some(set) = cursor
+        .split_once("[g=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(set, _)| set)
+    else {
+        return Ok(false);
+    };
+    if maria {
+        let last = |s: &str| {
+            s.rsplit('-')
+                .next()
+                .and_then(|n| n.trim().parse::<u64>().ok())
+        };
+        return Ok(last(set).is_some_and(|s| Some(s) >= last(committed)));
+    }
+    let sql = format!("SELECT GTID_SUBSET({}, {})", q(committed), q(set));
+    Ok(scalar_i64(c, &sql).await? == 1)
+}
