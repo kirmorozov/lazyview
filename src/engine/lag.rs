@@ -539,15 +539,18 @@ pub(super) fn since_after_round(kept: &ViewDirty, since: Option<Position>) -> Op
 /// ([`Engine::live_begin`]'s no-target arm). Kept apart from the arm because both of its rules were
 /// measured and one is a guard rule, so each has its own line and its own test.
 ///
+/// A round that owes no rebuild gives up exactly what the owed sets took over ([`RoundDebt::Units`]:
+/// `units`, `partial`, `all`) and keeps everything else, so a kind of key added to the buffer later is
+/// kept without a word here. What stays are the keys whose units are only known after a lookup or a
+/// computation that such a round cannot do (`images`, `derive`, `marks`, `holds`, `name_pending`), and
+/// the record that travels with the buffer (`tally`, `cache`). Until #811's follow-up it listed what to
+/// keep, and `derive` and `name_pending` were not on the list: every target lost those changes.
+///
 /// A rebuild round keeps its WHOLE buffer: the view's own maintenance lives in it, and clearing it
 /// left a Full view with nothing pending — after the black-holed `t1` failed one build,
 /// `w_union_kinds` was never rebuilt again and its HEALTHY targets froze at the rows of the last
 /// swap (percona84, seed 472297954799: `rebuilding view=w_union_kinds` appears exactly once in the
-/// run), and with the writers stopped no new change would ever re-arm it. Any other round keeps the
-/// base-row keys no owed set can name (`images`, `marks`, `holds`) and the record that travels with
-/// the buffer (`tally`, `cache`): those keys' units exist only after a lookup against the
-/// materialized table, which is exactly what a round with no target cannot do, and neither the marks
-/// nor the cascade state can be re-derived once the buffer is gone.
+/// run), and with the writers stopped no new change would ever re-arm it.
 ///
 /// The whole-view flag goes with a Full-mode view alone (guard R1, owner rule 2026-11-26): what a
 /// re-derive changes is not knowable per key, so a Full view's owed maintenance IS the view. An
@@ -558,35 +561,20 @@ pub(super) fn since_after_round(kept: &ViewDirty, since: Option<Position>) -> Op
 /// lets the Incremental arm keep its debt, and wake the flush for it
 /// ([`Engine::flush_deadline`]'s `rebuild` test), without the flag.
 pub(super) fn kept_after_no_target_round(taken: ViewDirty, full_mode: bool) -> ViewDirty {
-    if taken.rebuild {
-        let mut kept = taken;
+    let mut kept = taken;
+    if kept.rebuild {
         kept.all = full_mode;
-        kept
     } else {
-        // What no owed set can name (`images`, `marks`, `holds`), plus what cannot be re-derived:
-        // `tally` and `cache` are not debt. `ViewDirty::take` keeps them with the buffer by design,
-        // `publish_stats` folds this view's `/stats` counters out of `tally`, and the published
-        // counter is cumulative — a mark dropped here is never reported at all (the
-        // `reg_cascade_short_image_minimal` CI red at seed 892225811605, ruled in msg_15a6a77fbab9).
-        // A dropped `cache` is the same kind of loss on the other side of the map: a distrusted map,
-        // or an open gap window, would look clean again.
-        let ViewDirty {
-            images,
-            marks,
-            holds,
-            tally,
-            cache,
-            ..
-        } = taken;
-        ViewDirty {
-            images,
-            marks,
-            holds,
-            tally,
-            cache,
-            ..Default::default()
-        }
+        // `tally` and `cache` stay although they are not debt: `publish_stats` folds this view's
+        // `/stats` counters out of `tally`, and the published counter is cumulative, so a mark dropped
+        // here is never reported at all (the `reg_cascade_short_image_minimal` CI red at seed
+        // 892225811605, ruled in msg_15a6a77fbab9). A dropped `cache` is the same kind of loss on the
+        // other side of the map: a distrusted map, or an open gap window, would look clean again.
+        kept.units = UnitSet::default();
+        kept.partial = Vec::new();
+        kept.all = false;
     }
+    kept
 }
 
 /// The lowest pin of [`floor_pins_of`]: what the position is actually stuck behind. `None` when
@@ -2449,6 +2437,7 @@ pub(super) const FLOOR_STALL_WARN: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::datum::{Datum, Key};
     use crate::engine::slots::tests::*;
     use crate::engine::*;
     use anyhow::anyhow;
@@ -2813,6 +2802,36 @@ pub(super) mod tests {
                 "units belong to the owed sets, not to the slot, in mode {full_mode:?}"
             );
         }
+    }
+
+    /// Every kind of key whose units such a round cannot know stays in the buffer; what the owed sets
+    /// took over does not.
+    #[test]
+    pub(crate) fn a_round_without_a_target_keeps_every_key_it_cannot_hand_over() {
+        let key = || -> Key { vec![Datum::Int(7)].into() };
+        let mut taken = ViewDirty::for_aliases(1);
+        taken.units.insert_int(21);
+        taken.partial = vec![UnitSet::default()];
+        taken.partial[0].insert_int(3);
+        taken.all = true;
+        taken.images[0].insert(key());
+        taken.derive = vec![KeySet::from_iter([key()])];
+        taken.marks.push((0, Datum::Int(7)));
+        taken.holds.push((0, Datum::Int(8)));
+        taken.name_cascade(0, key());
+        let kept = kept_after_no_target_round(taken, false);
+        assert_eq!(
+            (kept.images[0].len(), kept.derive[0].len()),
+            (1, 1),
+            "images, and base values of a generated column: {kept:?}"
+        );
+        assert_eq!(
+            (kept.marks.len(), kept.holds.len(), kept.name_pending.len()),
+            (1, 1, 1),
+            "keys of cascade parents: {kept:?}"
+        );
+        assert_eq!(kept.key_count(), 5, "the owed sets hold the rest: {kept:?}");
+        assert!(!kept.all, "the whole view is owed, not kept: {kept:?}");
     }
 
     /// The same round keeps what it cannot re-derive either. `ViewDirty::take` documents `tally`

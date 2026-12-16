@@ -376,7 +376,7 @@ impl Engine {
                 // `live_end`'s error arm merged the whole buffer back. So the keys no owed set can
                 // carry stay buffered until a round has a target to read them from; the units above
                 // are owed either way, and delivering a unit twice is idempotent (a unit write
-                // deletes then inserts). Cost: these three fields live in the buffer instead of being
+                // deletes then inserts). Cost: these keys live in the buffer instead of being
                 // dropped, which is main's lifetime for them.
                 // What the round leaves in the slot is [`kept_after_no_target_round`]: a rebuild
                 // round keeps its whole buffer (its view's maintenance lives there) and a units round
@@ -391,8 +391,10 @@ impl Engine {
                 ));
             } else {
                 // Nothing owed (the usual round of a quiescing schema): keep it for the round
-                // that has a target to write to.
-                l.dirty = dirty;
+                // that has a target to write to. Merged, never assigned: `take` left the cascade
+                // cache and its budget in the version's own buffer, and a view that lost them finds
+                // none of the children a parent takes with it.
+                l.dirty.merge(dirty);
             }
             // The same rule as at the end of a round ([`since_after_round`]), because this arm
             // emptied the buffer too: its units went into the owed sets above, which carry their
