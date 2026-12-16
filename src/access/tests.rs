@@ -9,6 +9,12 @@ fn plan(sql: &str) -> ViewPlan {
     plan_block(&d, "db", &linked_catalog()).unwrap()
 }
 
+/// `alias`.`col`.
+fn column(alias: &str, col: &str) -> sqlparser::ast::Expr {
+    let part = |s: &str| crate::analyze::qident(s);
+    sqlparser::ast::Expr::CompoundIdentifier(vec![part(alias), part(col)])
+}
+
 #[test]
 fn single_table_is_dedup() {
     let ap = AccessPlan::of(&plan("SELECT i.id FROM items i"));
@@ -171,16 +177,24 @@ fn one_hop_reaches_the_full_id() {
             assert_eq!(h.positions, vec![0]);
             assert_eq!(h.aliases, vec![0]);
             assert!(
-                h.select.starts_with("SELECT DISTINCT `i`.`kind_id`"),
+                h.select
+                    .to_string()
+                    .starts_with("SELECT DISTINCT `i`.`kind_id`"),
                 "{}",
                 h.select
             );
             assert!(
-                h.select.ends_with("FROM `db`.`items` AS `i` WHERE TRUE"),
+                h.select
+                    .to_string()
+                    .ends_with("FROM `db`.`items` AS `i` WHERE true AND ?"),
                 "{}",
                 h.select
             );
-            assert!(!h.select.contains("`item_links`"), "{}", h.select);
+            assert!(
+                !h.select.to_string().contains("`item_links`"),
+                "{}",
+                h.select
+            );
             assert_eq!(h.partner_cols, vec![(0, 1)]);
         }
         other => panic!("expected a hop, got {other:?}"),
@@ -202,13 +216,15 @@ fn two_hops_through_two_tables() {
             assert_eq!(h.partner, vec![r#"`l`.`child_id`"#.to_string()]);
             assert_eq!(h.positions, vec![0]);
             assert!(
-                !h.select.contains("`o`.`id` = `l`.`child_id`"),
+                !h.select.to_string().contains("`o`.`id` = `l`.`child_id`"),
                 "{}",
                 h.select
             );
-            assert!(!h.select.contains("`owners`"), "{}", h.select);
+            assert!(!h.select.to_string().contains("`owners`"), "{}", h.select);
             assert!(
-                h.select.contains("`l`.`parent_id` = `i`.`kind_id`"),
+                h.select
+                    .to_string()
+                    .contains("`l`.`parent_id` = `i`.`kind_id`"),
                 "{}",
                 h.select
             );
@@ -230,7 +246,6 @@ fn partial_plan() -> ViewPlan {
             membership: vec![true; n],
             direct_unit: None,
             image_cols: vec![],
-            subst_from: (String::new(), String::new()),
             pos: (i, None),
             semi: None,
             lookup_where: false,
@@ -241,6 +256,7 @@ fn partial_plan() -> ViewPlan {
     let l = cat[&("db".into(), "item_links".into())].clone();
     let o = cat[&("db".into(), "owners".into())].clone();
     ViewPlan {
+        family: crate::dialect::Family::Mysql,
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),
@@ -248,22 +264,21 @@ fn partial_plan() -> ViewPlan {
         tables: vec![],
         table_columns: vec![],
         aliases: vec![alias(0, "i", i), alias(1, "l", l), alias(2, "o", o)],
-        projection: vec![],
-        from_sql: String::new(),
-        from_items: vec![],
-        where_sql: None,
-        group_sql: None,
-        having_sql: None,
         unit_exprs: vec!["`i`.`id`".into(), "`o`.`id`".into()],
+        units: vec![column("i", "id"), column("o", "id")],
         unit_in_projection: vec![Some(0), Some(1)],
-        full_select: String::new(),
+        full_select: None,
+        query: crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
+            .unwrap()
+            .query,
+        written: vec![],
+        semis: vec![],
+        sql: Default::default(),
         unit_unique: false,
         lineage: vec![],
         cascades: vec![],
         output_names: None,
-        order_limit_sql: None,
-        window_sql: None,
-        lookup_where_sql: None,
+        lookup_where: None,
         alias_filters: vec![vec![], vec![], vec![]],
         partial: crate::analyze::PartialUnits {
             sets: vec![vec![0]],
@@ -346,13 +361,13 @@ fn hop_select_leaves_out_the_occurrence() {
             if let Path::Hop(h) = &o.path {
                 hops += 1;
                 assert!(
-                    !h.select.contains(&format!("AS `{}`", o.alias)),
+                    !h.select.to_string().contains(&format!("AS `{}`", o.alias)),
                     "the SELECT of {} names the occurrence `{}`: {}",
                     sql,
                     o.alias,
                     h.select
                 );
-                assert_eq!(h.partner_cols.len(), h.partner.len(), "{:?}", h.select);
+                assert_eq!(h.partner_cols.len(), h.partner.len(), "{}", h.select);
             }
         }
     }
@@ -417,13 +432,13 @@ fn three_alias_plan(
             membership: vec![true; n],
             direct_unit: None,
             image_cols: vec![],
-            subst_from: (String::new(), String::new()),
             pos: (i, None),
             semi: None,
             lookup_where: false,
         }
     };
     ViewPlan {
+        family: crate::dialect::Family::Mysql,
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),
@@ -431,22 +446,21 @@ fn three_alias_plan(
         tables: vec![],
         table_columns: vec![],
         aliases: vec![alias(0, "i", i), alias(1, "l", l), alias(2, "o", o)],
-        projection: vec![],
-        from_sql: String::new(),
-        from_items: vec![],
-        where_sql: None,
-        group_sql: None,
-        having_sql: None,
         unit_exprs: vec!["`i`.`id`".to_string(); unit_refs.len()],
+        units: vec![column("i", "id"); unit_refs.len()],
         unit_in_projection: (0..unit_refs.len()).map(Some).collect(),
-        full_select: String::new(),
+        full_select: None,
+        query: crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
+            .unwrap()
+            .query,
+        written: vec![],
+        semis: vec![],
+        sql: Default::default(),
         unit_unique: false,
         lineage: vec![],
         cascades: vec![],
         output_names: None,
-        order_limit_sql: None,
-        window_sql: None,
-        lookup_where_sql: None,
+        lookup_where: None,
         alias_filters: vec![vec![], vec![], vec![]],
         partial: crate::analyze::PartialUnits::default(),
         presence: vec![],
@@ -710,22 +724,26 @@ fn three_hops_depth_three_chain() {
             assert_eq!(h.partner, vec![r#"`l`.`parent_id`"#.to_string()], "{ap}");
             assert_eq!(h.positions, vec![0], "{ap}");
             assert!(
-                h.select.contains("`v`.`item_id` = `i`.`id`"),
+                h.select.to_string().contains("`v`.`item_id` = `i`.`id`"),
                 "{}",
                 h.select
             );
             assert!(
-                h.select.contains("`l`.`child_id` = `v`.`key_id`"),
+                h.select
+                    .to_string()
+                    .contains("`l`.`child_id` = `v`.`key_id`"),
                 "{}",
                 h.select
             );
             assert!(
-                !h.select.contains("`o`.`id` = `l`.`parent_id`"),
+                !h.select.to_string().contains("`o`.`id` = `l`.`parent_id`"),
                 "{}",
                 h.select
             );
             assert!(
-                h.select.starts_with("SELECT DISTINCT `l`.`parent_id`"),
+                h.select
+                    .to_string()
+                    .starts_with("SELECT DISTINCT `l`.`parent_id`"),
                 "{}",
                 h.select
             );
@@ -906,7 +924,7 @@ fn keys_marker_is_removed() {
         &linked_catalog(),
     )
     .unwrap();
-    assert_eq!(with.plan.where_sql, None);
+    assert_eq!(with.plan.clauses().where_sql, None);
     let body = |a: &AccessPlan| {
         a.to_string()
             .lines()

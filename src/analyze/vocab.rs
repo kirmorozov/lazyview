@@ -2,31 +2,11 @@ use super::*;
 
 pub(crate) use crate::analyzer::AGGREGATES;
 
-/// Placeholder table name used to render "FROM with one table replaced by literal rows".
-pub(crate) const SUBST_MARKER: &str = "__lv_subst_marker__";
-
-/// In the lookup template of a table of a semi-join subquery over several tables
-/// ([`AliasPlan::semi`]), the place of the subquery's table that is alias `alias` of the plan:
-/// that table, or its rows when a lookup substitutes it too.
-pub(crate) fn semi_table_marker(alias: usize) -> String {
-    format!("__lv_semi_table_{alias}__")
-}
-
 // The function vocabularies (NONDETERMINISTIC, NULL_STRICT, STAR_USING) live in the dialect
 // (`crate::dialect::mysql`), which travels with the copy set; these are the analyzer's old
 // paths, kept for the call sites `dialect-call-sites` closes.
 /// The MySQL family's nondeterministic builtins; the answer is the dialect's.
 pub(crate) use crate::dialect::mysql::NONDETERMINISTIC;
-
-/// The server family the analyzer plans for today, the one the vocabulary questions in
-/// `columns.rs` and `expr.rs` hand to the dialect ([`crate::dialect::null_strict`],
-/// [`crate::dialect::json_producing`], the function→kind groups). It is `Mysql` for the same reason
-/// the parse profile hard-codes it ([`crate::analyze::parse`]): a `postgres://` source is refused at
-/// connect until the S5d-2 lift starts a PostgreSQL reader, so every definition parsed here is
-/// MySQL-family. The lift hands the plan's real family and the vocabulary follows it; until then the
-/// PostgreSQL arms are proven by `crate::dialect::postgres`'s lib tests and the live legs of
-/// `crate::pgsrc::fn_vocab`.
-pub(crate) const PLAN_FAMILY: crate::dialect::Family = crate::dialect::Family::Mysql;
 
 /// Why `SELECT *` over a USING / NATURAL join is not planned; the answer is the dialect's.
 pub(crate) use crate::dialect::mysql::STAR_USING;

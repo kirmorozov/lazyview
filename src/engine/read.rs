@@ -1,10 +1,9 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
 use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
-use crate::analyze::{self, ViewPlan};
+use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
 use crate::engine::connect::{server_code, ReadTimedOut};
-use crate::engine::indexes::without_collate;
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
@@ -790,15 +789,19 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
         if dirty.derive[site].is_empty() {
             continue;
         }
-        let Some((t, targets, sink)) = accumulate::derive_site(plan, site) else {
+        let Some((t, _, sink)) = accumulate::derive_site(plan, site) else {
             bail!(
                 "internal: view `{}` has no derivation site {site}",
                 plan.name
             );
         };
-        let d = match accumulate::Derivation::of(t, targets) {
-            Ok(d) => d,
-            Err(why) => {
+        let d = match plan.sql.derive.get(site).and_then(Option::as_ref) {
+            None => bail!(
+                "internal: site {site} of view `{}` has nothing to derive",
+                plan.name
+            ),
+            Some(Ok(d)) => d,
+            Some(Err(why)) => {
                 warn!(view = %plan.name, table = %t.name, reason = %why,
                     "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
                 dirty.derive[site].clear();
@@ -960,8 +963,7 @@ pub(super) async fn lookup<R: Reads + ?Sized>(
     units: &mut UnitSet,
 ) -> Result<()> {
     let run = LookupRun::new(plan, parts, r.query_chunk())?;
-    for st in run {
-        let (sql, params) = st?;
+    for (sql, params) in run {
         let rows = r.source(sql, params).await?;
         units_add_source_rows(units, rows);
     }
@@ -1012,13 +1014,9 @@ pub(super) fn name_lookup_chunks<'a>(
     out
 }
 
-/// One alias of a combination lookup: its image columns, the two shapes of the derived table
-/// they render (`first` with the column names, `rest` without), its keys and the chunk bound of
-/// its statement.
+/// One alias of a combination lookup: its keys and the chunk bound of its statement.
 struct LookupPart<'a> {
     alias: usize,
-    first: String,
-    rest: String,
     keys: Vec<&'a Key>,
     per: usize,
     /// The image columns, which bind the keys' values ([`crate::catalog::Column::bind`]).
@@ -1065,28 +1063,8 @@ impl<'a> LookupRun<'a> {
                     a.table.name
                 );
             }
-            // A bound string, without the `COLLATE` it carries when the view's own definition has
-            // one (`without_collate`): a `COLLATE` clause is EXPLICIT, so the view's own meets the
-            // parameter's in an error ("Illegal mix of collations", 1267). Without it the view's
-            // `COLLATE` decides, exactly as it does in the definition. Losing the collation costs
-            // nothing here: the lookup only says which units MAY be affected, and a charset's
-            // default collation is its coarsest, so it can over-match (a few units refreshed that
-            // the changed row cannot move) but never miss one; each unit it finds is then refreshed
-            // by reading the real rows under the real collations.
-            let bound: Vec<&str> = if plan.has_explicit_collate {
-                cols.iter().map(|c| without_collate(&c.param)).collect()
-            } else {
-                cols.iter().map(|c| c.param.as_str()).collect()
-            };
             subs.push(LookupPart {
                 alias,
-                first: cols
-                    .iter()
-                    .zip(&bound)
-                    .map(|(c, p)| format!("{p} AS {}", analyze::quote_ident(&c.name)))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                rest: bound.join(", "),
                 keys: images.iter().collect(),
                 per: (MAX_FILTER_PARAMS / (parts.len() * cols.len())).clamp(1, query_chunk),
                 cols,
@@ -1105,31 +1083,20 @@ impl<'a> LookupRun<'a> {
 
     /// The statement of the odometer's current position and its parameters. Each value as its
     /// column's placeholder takes it (bytes as hex text, #394).
-    fn statement(&self) -> Result<(String, Vec<Value>)> {
+    fn statement(&self) -> (String, Vec<Value>) {
         let chunks: Vec<&[&Key]> = self
             .parts
             .iter()
             .zip(&self.at)
             .map(|(p, &i)| &p.keys[i * p.per..((i + 1) * p.per).min(p.keys.len())])
             .collect();
-        let subst: Vec<(usize, String)> = self
+        let set: Vec<(usize, usize)> = self
             .parts
             .iter()
             .zip(&chunks)
-            .map(|(p, chunk)| {
-                let mut derived = format!("(SELECT {}", p.first);
-                for _ in 1..chunk.len() {
-                    derived.push_str(" UNION ALL SELECT ");
-                    derived.push_str(&p.rest);
-                }
-                derived.push(')');
-                (p.alias, derived)
-            })
+            .map(|(p, chunk)| (p.alias, chunk.len()))
             .collect();
-        let (sql, order) = match subst.as_slice() {
-            [(a, derived)] => (self.plan.lookup_sql(*a, derived), vec![0]),
-            _ => self.plan.lookup_sql_multi(&subst)?,
-        };
+        let (sql, order) = self.plan.sql.lookup.fill(&set);
         let params: Vec<Value> = order
             .iter()
             .flat_map(|&k| {
@@ -1139,7 +1106,7 @@ impl<'a> LookupRun<'a> {
                     .flat_map(move |key| key.iter().zip(cols).map(|(d, c)| c.bind(d)))
             })
             .collect();
-        Ok((sql, params))
+        (sql, params)
     }
 
     /// Moves the odometer on; `false` when it wrapped, which ends the run.
@@ -1160,7 +1127,7 @@ impl<'a> LookupRun<'a> {
 }
 
 impl Iterator for LookupRun<'_> {
-    type Item = Result<(String, Vec<Value>)>;
+    type Item = (String, Vec<Value>);
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {

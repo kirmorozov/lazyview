@@ -259,7 +259,7 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
         )
         .await?;
         let mut l = probe(&mut c, &db.name, "mv_jt", 1).await?;
-        l.epoch = vec![(1, "MAX(ts)".to_string())];
+        l.epoch = vec![1];
         let sel = "SELECT UNIX_TIMESTAMP(MAX(ts)) AS `_lv_ts0`, doc, MAX(ts) AS mx, COUNT(*) AS n \
                    FROM jt WHERE {F} GROUP BY doc";
         let orc = "SELECT doc, MAX(ts) AS mx, COUNT(*) AS n FROM jt GROUP BY doc";

@@ -1,0 +1,305 @@
+//! Statements as text: the one place that prints a tree for a server, and the finished templates a
+//! flush fills.
+//!
+//! A tree holds a node where a flush puts something of its own: [`keys_place`], [`rows`].
+//! [`Statement::template`] prints the tree once, when the view is planned, and cuts the text at
+//! those nodes; [`Template::fill`] only puts strings together.
+
+use sqlparser::ast::{
+    Expr, GroupByExpr, Ident, Query, Select, SelectFlavor, SelectItem, SetExpr, SetOperator,
+    SetQuantifier, TableAlias, TableFactor, TableWithJoins, Value,
+};
+
+/// Stands before and after a place's name in the printed tree. A private-use character: text of
+/// the view's own is taken for a place only if it spells a whole name between two of them.
+const MARK: char = '\u{E000}';
+
+/// What a flush puts into a statement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Place {
+    /// The key filter.
+    Keys,
+    /// The number of a branch, where one statement holds several.
+    Nth,
+    /// The parameter of column `1` in a row of the rows `0`.
+    Param(usize, usize),
+    /// The second and every further row of the rows `0`.
+    More(usize),
+}
+
+impl Place {
+    fn node(self) -> Expr {
+        let name = match self {
+            Place::Keys => "keys".to_string(),
+            Place::Nth => "nth".to_string(),
+            Place::Param(at, col) => format!("param {at} {col}"),
+            Place::More(at) => format!("more {at}"),
+        };
+        Expr::value(Value::Placeholder(format!("{MARK}{name}{MARK}")))
+    }
+
+    fn named(name: &str) -> Option<Place> {
+        let mut words = name.split(' ');
+        let kind = words.next()?;
+        let mut number = || words.next()?.parse().ok();
+        match kind {
+            "keys" => Some(Place::Keys),
+            "nth" => Some(Place::Nth),
+            "param" => Some(Place::Param(number()?, number()?)),
+            "more" => Some(Place::More(number()?)),
+            _ => None,
+        }
+    }
+}
+
+/// Where the key filter of a flush goes.
+pub(crate) fn keys_place() -> Expr {
+    Place::Keys.node()
+}
+
+/// Where the number of a branch goes, also inside a name.
+pub(crate) fn nth_place() -> Expr {
+    Place::Nth.node()
+}
+
+/// The changed rows `at` as a derived table: one row of parameters under the names `cols`, and the
+/// place of the further ones.
+pub(crate) fn rows(at: usize, cols: Vec<Ident>, alias: Ident) -> TableFactor {
+    let first = cols
+        .into_iter()
+        .enumerate()
+        .map(|(c, alias)| SelectItem::ExprWithAlias {
+            expr: Place::Param(at, c).node(),
+            alias,
+        })
+        .collect();
+    let more = vec![SelectItem::UnnamedExpr(Place::More(at).node())];
+    TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query(SetExpr::SetOperation {
+            op: SetOperator::Union,
+            set_quantifier: SetQuantifier::All,
+            left: Box::new(SetExpr::Select(Box::new(select(first, vec![], None)))),
+            right: Box::new(SetExpr::Select(Box::new(select(more, vec![], None)))),
+        })),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: alias,
+            columns: vec![],
+            at: None,
+        }),
+        sample: None,
+    }
+}
+
+/// `SELECT projection FROM from WHERE selection`.
+pub(crate) fn select(
+    projection: Vec<SelectItem>,
+    from: Vec<TableWithJoins>,
+    selection: Option<Expr>,
+) -> Select {
+    Select {
+        select_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+        optimizer_hints: vec![],
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection,
+        exclude: None,
+        into: None,
+        from,
+        lateral_views: vec![],
+        prewhere: None,
+        selection,
+        connect_by: vec![],
+        group_by: GroupByExpr::Expressions(vec![], vec![]),
+        cluster_by: vec![],
+        distribute_by: vec![],
+        sort_by: vec![],
+        having: None,
+        named_window: vec![],
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        flavor: SelectFlavor::Standard,
+    }
+}
+
+/// A query of nothing but `body`.
+pub(crate) fn query(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: vec![],
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: vec![],
+    }
+}
+
+/// A statement's tree and, beside it, the operator's own text of the select items the server names
+/// a column after (`None`: the item's tree says it all).
+#[derive(Debug, Clone)]
+pub(crate) struct Statement {
+    pub(crate) query: Query,
+    pub(crate) written: Vec<Option<String>>,
+}
+
+impl Statement {
+    pub(crate) fn new(select: Select) -> Statement {
+        Statement {
+            query: query(SetExpr::Select(Box::new(select))),
+            written: Vec::new(),
+        }
+    }
+
+    /// The finished text. `params[at][c]` is how the parameter of column `c` of the rows `at` is
+    /// written.
+    pub(crate) fn template(&self, params: &[Vec<String>]) -> Template {
+        let mut q = self.query.clone();
+        if let SetExpr::Select(s) = q.body.as_mut() {
+            for (item, written) in s.projection.iter_mut().zip(&self.written) {
+                if let Some(w) = written {
+                    *item = SelectItem::UnnamedExpr(Expr::Identifier(Ident::new(w)));
+                }
+            }
+        }
+        template(&q, params)
+    }
+}
+
+/// [`Statement::template`] for a part of a statement.
+pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) -> Template {
+    const MORE: &str = " UNION ALL SELECT ";
+    let text = node.to_string();
+    let (mut out, mut sql) = (Vec::new(), String::new());
+    let mut rest = text.as_str();
+    while let Some((before, after)) = rest.split_once(MARK) {
+        sql.push_str(before);
+        let place = after
+            .split_once(MARK)
+            .and_then(|(name, after)| Some((Place::named(name)?, after)));
+        let Some((place, after)) = place else {
+            sql.push(MARK);
+            rest = after;
+            continue;
+        };
+        rest = after;
+        let piece = match place {
+            Place::Param(at, c) => {
+                sql.push_str(&params[at][c]);
+                continue;
+            }
+            Place::Keys => Piece::Keys,
+            Place::Nth => Piece::Nth,
+            Place::More(at) => {
+                // (`rows` puts the place right behind it.)
+                sql.truncate(sql.len() - MORE.len());
+                Piece::More(at, format!("{MORE}{}", params[at].join(", ")))
+            }
+        };
+        out.push(Piece::Sql(std::mem::take(&mut sql)));
+        out.push(piece);
+    }
+    sql.push_str(rest);
+    out.push(Piece::Sql(sql));
+    Template(out)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Piece {
+    Sql(String),
+    Keys,
+    Nth,
+    /// One further row of the rows `0`.
+    More(usize, String),
+}
+
+/// A finished statement, or a part of one, cut where a flush fills it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Template(Vec<Piece>);
+
+impl Template {
+    /// A statement a flush puts nothing into.
+    pub(crate) fn fixed(sql: String) -> Template {
+        Template(vec![Piece::Sql(sql)])
+    }
+
+    /// The template with `before` in front.
+    pub(crate) fn after(mut self, before: &str) -> Template {
+        self.0.insert(0, Piece::Sql(before.into()));
+        self
+    }
+
+    /// The text with `keys` as the key filter and `n(at)` (>= 1) rows for the rows `at`.
+    pub(crate) fn fill(&self, keys: &str, n: impl Fn(usize) -> usize) -> String {
+        let mut out = String::new();
+        self.write(&mut out, keys, n);
+        out
+    }
+
+    /// [`Self::fill`], appended to `out`.
+    pub(crate) fn write(&self, out: &mut String, keys: &str, n: impl Fn(usize) -> usize) {
+        self.branch(out, 0, keys, n);
+    }
+
+    /// [`Self::write`] for branch `nth` of a statement that holds several.
+    pub(crate) fn branch(
+        &self,
+        out: &mut String,
+        nth: usize,
+        keys: &str,
+        n: impl Fn(usize) -> usize,
+    ) {
+        for p in &self.0 {
+            match p {
+                Piece::Sql(s) => out.push_str(s),
+                Piece::Keys => out.push_str(keys),
+                Piece::Nth => out.push_str(&nth.to_string()),
+                Piece::More(at, row) => (1..n(*at)).for_each(|_| out.push_str(row)),
+            }
+        }
+    }
+
+    /// The text of a statement without rows, its key filter `keys`.
+    pub(crate) fn with_keys(&self, keys: &str) -> String {
+        self.fill(keys, |_| 1)
+    }
+}
+
+/// The statement to read, `?` for its key filter.
+impl std::fmt::Display for Template {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.with_keys("?"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A text of the view's own is a place only if it spells one.
+    #[test]
+    fn only_a_place_is_a_place() {
+        let t = |s: &str| template(&s, &[]).with_keys("K");
+        assert_eq!(t("a \u{E000} b"), "a \u{E000} b");
+        assert_eq!(t("a \u{E000}x\u{E000}keys\u{E000} b"), "a \u{E000}xK b");
+        assert_eq!(t(&format!("{} = 'é'", keys_place())), "K = 'é'");
+    }
+
+    #[test]
+    fn rows_repeat() {
+        let cols = vec![Ident::with_quote('`', "a"), Ident::with_quote('`', "b")];
+        let params = [vec!["CAST(? AS DATE)".to_string(), "?".to_string()]];
+        let t = template(&rows(0, cols, Ident::new("r")), &params);
+        let one = "(SELECT CAST(? AS DATE) AS `a`, ? AS `b`";
+        assert_eq!(t.fill("", |_| 1), format!("{one}) AS r"));
+        let more = " UNION ALL SELECT CAST(? AS DATE), ?";
+        assert_eq!(t.fill("", |_| 3), format!("{one}{more}{more}) AS r"));
+    }
+}
