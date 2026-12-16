@@ -2008,7 +2008,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|n| n.done.is_some())
                 {
-                    self.finish_next(i).await;
+                    on_heap(|| self.finish_next(i)).await;
                     advanced = true;
                 }
             }

@@ -148,6 +148,7 @@ scripts/pgsrc-legs.d/*                       base lts pgsrc
 scripts/*                                base
 Makefile                                 base
 deny.toml                                base
+clippy.toml                              base
 .gitignore                               base
 # test data and the shared harness (it talks to every flavor)
 tests/slow-tier.txt                      base lts slow

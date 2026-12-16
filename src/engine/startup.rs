@@ -70,14 +70,15 @@ pub(super) async fn run_engine(
         .and_then(|o| o.db_name().map(str::to_string))
         .unwrap_or_default();
     let r = async {
-        let Some((mut engine, start)) = Engine::start(cfg, metrics, shutdown, replica).await?
+        let Some((mut engine, start)) =
+            on_heap(|| Engine::start(cfg, metrics, shutdown, replica)).await?
         else {
             return Ok(());
         };
         let Some(start) = start else {
             return Ok(());
         };
-        engine.stream(start, shutdown).await
+        on_heap(|| engine.stream(start, shutdown)).await
     }
     .await;
     // The last spans go out on the exit path, bounded by a timeout so a collector that has gone

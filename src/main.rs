@@ -1,5 +1,7 @@
 //! lazyview service entrypoint. Configuration comes from `LAZYVIEW_*` environment variables.
 
+#![warn(clippy::large_futures)]
+
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;

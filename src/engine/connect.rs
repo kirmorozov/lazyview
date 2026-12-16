@@ -546,8 +546,10 @@ impl<C> RoleConn<C> {
         if self.lost {
             return Err(anyhow::Error::new(SourceLost));
         }
-        let r =
-            super::build::on_source(&self.peer, self.every, &self.metrics, f(&mut self.conn)).await;
+        // Pinned here and lent: each wrapper it went into by value would hold a copy of its own,
+        // and every caller of `run` would carry them all.
+        let call = std::pin::pin!(f(&mut self.conn));
+        let r = super::build::on_source(&self.peer, self.every, &self.metrics, call).await;
         if r.as_ref().is_err_and(supervisor::timed_out) {
             self.lost = true;
             self.ping_at = Instant::now();
@@ -717,7 +719,11 @@ impl Engine {
         let (opts, kind) = (self.targets[t].opts.clone(), self.targets[t].kind);
         let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
         let (c, srv) = self.target_conn_srv(t).await?;
-        let r = target::while_answering(&opts, kind, every, &metrics, f(c, srv)).await;
+        let r = {
+            // Lent, not moved, for the size of the callers' futures (see [`RoleConn::run`]).
+            let call = std::pin::pin!(f(c, srv));
+            target::while_answering(&opts, kind, every, &metrics, call).await
+        };
         if r.as_ref().is_err_and(supervisor::timed_out) {
             if let Some(target) = self.targets.get_mut(t) {
                 target.conn = None;

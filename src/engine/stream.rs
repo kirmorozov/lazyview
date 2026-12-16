@@ -1156,7 +1156,7 @@ impl Engine {
         // lost: what the flush would apply is pinned by the floor, the row keeps the last save, and
         // the next start re-reads from there.
         if !self.in_txn && switched.is_none() {
-            if let Err(e) = self.flush().await {
+            if let Err(e) = on_heap(|| self.flush()).await {
                 debug!("final flush at shutdown: {e:#}");
             }
         }
@@ -2423,8 +2423,7 @@ impl Engine {
                         }
                         reader.forget_image_maps(t);
                     }
-                    self.on_tables_changed(&tables, effects.rows_kept, &before)
-                        .await?;
+                    on_heap(|| self.on_tables_changed(&tables, effects.rows_kept, &before)).await?;
                     if self.caps.truncate_logged
                         && first_keyword(&query).eq_ignore_ascii_case("TRUNCATE")
                     {
