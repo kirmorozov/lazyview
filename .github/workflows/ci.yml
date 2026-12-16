@@ -3365,6 +3365,14 @@ jobs:
         # the gate below refuses (the harness's own `SKIP <full test name>:` shape, src/livetest.rs),
         # so a leg that ran no statement is red on the SKIP gate first and never a green that measured
         # nothing.
+        #
+        # Since #786 six more legs ride the same list (`pool_red`/`pool_live`): the write pool keeps a
+        # healthy backend for the next write (the count leg, red on the build before it, where every
+        # write connected), never hands out one that timed out / was fenced / died / is inside a
+        # transaction block, bounds how many exist, ages idle ones out, publishes the gauges it claims
+        # for itself, and counts its reuses and the reconnects that cost a connect and never a write.
+        # They live in `pool_red`/`pool_live`, so the verification loop names every leg by its FULL
+        # path, not under one module.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success'
         timeout-minutes: 15
         run: |
@@ -3381,16 +3389,30 @@ jobs:
               target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
               target::postgres::live::write_statements_update_and_read_a_live_table \
               target::postgres::live::fence_terminates_the_fenced_backend \
-              target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk 2>&1 | tee "$log"
-            for t in pool_backends_carry_the_session_and_their_pid \
-                     a_held_row_answers_the_write_at_the_bound \
-                     catalog_probes_read_a_built_table \
-                     hand_made_indexes_are_classified declared_indexes_converge_and_invalid_ones_are_swept \
-                     write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend \
-                     write_tx_defers_a_23505_and_keeps_the_chunk; do
-              grep -qF "SKIP target::postgres::live::$t:" "$log" \
+              target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk \
+              target::postgres::pool_red::fifty_writes_run_on_the_backends_the_pool_holds \
+              target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
+              target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
+              target::postgres::pool_live::a_backend_that_is_not_known_good_is_never_handed_out_again \
+              target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out \
+              target::postgres::pool_live::the_counters_say_what_the_pool_did 2>&1 | tee "$log"
+            for t in target::postgres::live::pool_backends_carry_the_session_and_their_pid \
+                     target::postgres::live::a_held_row_answers_the_write_at_the_bound \
+                     target::postgres::live::catalog_probes_read_a_built_table \
+                     target::postgres::live::hand_made_indexes_are_classified \
+                     target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
+                     target::postgres::live::write_statements_update_and_read_a_live_table \
+                     target::postgres::live::fence_terminates_the_fenced_backend \
+                     target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk \
+                     target::postgres::pool_red::fifty_writes_run_on_the_backends_the_pool_holds \
+                     target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
+                     target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
+                     target::postgres::pool_live::a_backend_that_is_not_known_good_is_never_handed_out_again \
+                     target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out \
+                     target::postgres::pool_live::the_counters_say_what_the_pool_did; do
+              grep -qF "SKIP $t:" "$log" \
                 && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
-              grep -q "^test target::postgres::live::$t \.\.\. ok$" "$log" \
+              grep -q "^test $t \.\.\. ok$" "$log" \
                 || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
             done
           }
