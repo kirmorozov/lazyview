@@ -548,8 +548,7 @@ pub(super) fn since_after_round(kept: &ViewDirty, since: Option<Position>) -> Op
 /// `units`, `partial`, `all`) and keeps everything else, so a kind of key added to the buffer later is
 /// kept without a word here. What stays are the keys whose units are only known after a lookup or a
 /// computation that such a round cannot do (`images`, `derive`, `marks`, `holds`, `name_pending`), and
-/// the record that travels with the buffer (`tally`, `cache`). Until #811's follow-up it listed what to
-/// keep, and `derive` and `name_pending` were not on the list: every target lost those changes.
+/// the record that travels with the buffer (`tally`, `cache`).
 ///
 /// A rebuild round keeps its WHOLE buffer: the view's own maintenance lives in it, and clearing it
 /// left a Full view with nothing pending — after the black-holed `t1` failed one build,
@@ -572,9 +571,8 @@ pub(super) fn kept_after_no_target_round(taken: ViewDirty, full_mode: bool) -> V
     } else {
         // `tally` and `cache` stay although they are not debt: `publish_stats` folds this view's
         // `/stats` counters out of `tally`, and the published counter is cumulative, so a mark dropped
-        // here is never reported at all (the `reg_cascade_short_image_minimal` CI red at seed
-        // 892225811605, ruled in msg_15a6a77fbab9). A dropped `cache` is the same kind of loss on the
-        // other side of the map: a distrusted map, or an open gap window, would look clean again.
+        // here is never reported at all. A dropped `cache` is the same kind of loss on the other side of
+        // the map: a distrusted map, or an open gap window, would look clean again.
         kept.units = UnitSet::default();
         kept.partial = Vec::new();
         kept.all = false;
@@ -686,8 +684,8 @@ pub(super) fn stale_from(stale: &mut Option<Position>, since: Option<Position>) 
 /// version's own position for the round (at or before the change), which the round then clears
 /// ([`since_after_round`]), so the slot is pinned there ([`stale_from`]): nothing else holds it.
 /// [`building_floor`] holds nothing for a routine or partial build, a new version's read can be
-/// past the change, and `n.since` holds only the save of a view that
-/// remembers images ([`Next::images_floor`]). Without the pin `applied()` and the saved
+/// past the change, and `n.since` holds only the save of a view that remembers images
+/// ([`Next::images_floor`]). Without the pin `applied()` and the saved
 /// position passed the change while the live table did not show it, and a crash in that window
 /// left the view without it for good (#507).
 ///

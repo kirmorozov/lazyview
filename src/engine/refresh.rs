@@ -932,7 +932,8 @@ impl Engine {
                 // `stale_from`). Neither the build nor `n.since` holds that position: a routine or
                 // partial build pins nothing (`building_floor`), and `floor_pins_of` reads `n.since`
                 // for the save of a view that remembers images alone ([`Next::images_floor`], #507).
-                // What no arm may leave is a `Some` with an empty buffer behind it, and this is the only place that can say whether the buffer was applied:
+                // What no arm may leave is a `Some` with an empty buffer behind it, and this is the
+                // only place that can say whether the buffer was applied:
                 // `live_begin` takes the buffer when a round starts and keeps `since` set while it
                 // runs — the in-flight case, where the position MUST hold the floor back, since
                 // those changes are in neither the table nor the slot — and returns `None` for an
