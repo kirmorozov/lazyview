@@ -1432,18 +1432,23 @@ impl LateRow {
     /// Waits until the last [`Self::change`] shows in `l_before`. A flush resolves every view's rows
     /// before it writes the first one, so that flush has looked up everything up to that change.
     async fn flushed(&mut self) -> Result<()> {
-        self.shows(self.v).await
-    }
-
-    /// [`Self::flushed`] for the change that gave the helpers the value `v`.
-    async fn shows(&mut self, v: i64) -> Result<()> {
         let c = tokio::sync::Mutex::new(&mut self.c);
-        let sql = format!("SELECT COUNT(*) FROM l_before WHERE v = {v}");
+        let sql = format!("SELECT COUNT(*) FROM l_before WHERE v = {}", self.v);
         wait_until("the flush of the last change", t_ready(), || {
             let (c, sql) = (&c, &sql);
             async move { Ok(scalar_i64(&mut **c.lock().await, sql).await? == 1) }
         })
         .await
+    }
+
+    /// Waits until the flush of the last change is over. A flush reads the source as it is, so the first
+    /// new value may still be shown by that flush; the second one can only be by a later flush.
+    async fn settled(&mut self) -> Result<()> {
+        for _ in 0..2 {
+            self.change(&[], false).await?;
+            self.flushed().await?;
+        }
+        Ok(())
     }
 
     /// Makes the loop stand at `l_after`, everything before it applied.
@@ -2000,6 +2005,9 @@ async fn build_keeps(
     lock.disconnect().await.ok();
     held.met("far's build to stand before its first write")
         .await?;
+    // The other views have come back on `far`, so the engine is past its own connect backoff: a build
+    // that meets it fails when it ends, and the next one reads the source afresh.
+    wait_ready_tolerant(&mut run.c, &mut eng, &LATE, t_ready()).await?;
     let moves = [
         "UPDATE px SET zid = zid + 1000 WHERE cid = 1".to_string(),
         "UPDATE pz SET w = w + 1 WHERE id = 3".to_string(),
@@ -2007,9 +2015,8 @@ async fn build_keeps(
     run.change(&moves, true).await?;
     let moved = server_position(&mut run.c).await?;
     // The live version forgets those images, and the position is saved, in the flushes after it.
-    for _ in 0..4 {
-        run.flushed().await?;
-        run.change(&[], true).await?;
+    for _ in 0..2 {
+        run.settled().await?;
     }
     // 2.
     held.release().await?;
@@ -2077,6 +2084,7 @@ async fn build_keeps(
             "{}: dies with far ready; saved {saved:?}, row 1 moved before {moved:?}",
             run.leg
         ));
+        one_build(&run, &eng, view)?;
         eng.crash().await?;
         held.end_waiters().await?;
         held.release().await?;
@@ -2085,9 +2093,23 @@ async fn build_keeps(
         eng.release_catchup_park()?;
     }
     wait_ready_tolerant(&mut run.c, &mut eng, &[view], t_ready()).await?;
+    if !crash {
+        one_build(&run, &eng, view)?;
+    }
     run.verify(ctx, &mut eng, "far has what its build buffered")
         .await?;
     run.finish(eng).await
+}
+
+/// A second build of `view` for `far` would have read the source after the changes the case is about.
+fn one_build(run: &LateRow, eng: &Engine, view: &str) -> Result<()> {
+    let builds = log_lines(eng, &["building", &format!("view={view} "), "targets=far "]);
+    ensure!(
+        builds == 1,
+        "{}: the case did not form: far took {builds} builds",
+        run.leg
+    );
+    Ok(())
 }
 
 /// [`build_keeps`], over both target families.
@@ -2095,14 +2117,16 @@ async fn build_keeps(
 fn sup_a_build_for_one_target_keeps_what_it_buffered() {
     let name = "sup_a_build_for_one_target_keeps_what_it_buffered";
     scenario(name, |ctx| async move {
+        let mut red = Vec::new();
         for crash in [false, true] {
             let legs = Family::ALL.map(|f| KEPT.map(|view| (f, view)));
-            late_row_legs(legs.into_iter().flatten().map(|(family, view)| {
+            let run = late_row_legs(legs.into_iter().flatten().map(|(family, view)| {
                 let ctx = ctx.clone();
                 async move { build_keeps(&ctx, family, view, crash).await }
-            }))
-            .await?;
+            }));
+            red.extend(run.await.err().map(|e| format!("crash {crash}: {e:#}")));
         }
+        ensure!(red.is_empty(), "{}", red.join("\n"));
         Ok(())
     });
 }
@@ -2171,11 +2195,7 @@ async fn round_without_a_target(ctx: &Arc<Ctx>) -> Result<()> {
         false,
     )
     .await?;
-    // The second flush has begun, so the first one is over.
-    for _ in 0..2 {
-        run.flushed().await?;
-        run.change(&[], false).await?;
-    }
+    run.settled().await?;
     run.far.switch(&run.upstream);
     run.verify(ctx, &mut eng, "far has what the round without it carried")
         .await?;
@@ -2200,7 +2220,6 @@ async fn round_without_a_target_replayed(ctx: &Arc<Ctx>) -> Result<()> {
     eng.stop().await?;
     let hold = RowLock::take(&run.src, "l_after").await?;
     run.change(&[], true).await?;
-    let first = run.v;
     let units = "UPDATE ch SET val = val + 1 WHERE pid = ";
     exec(&mut run.c, &format!("{units}1")).await?;
     run.change(
@@ -2212,13 +2231,10 @@ async fn round_without_a_target_replayed(ctx: &Arc<Ctx>) -> Result<()> {
     )
     .await?;
     let mut eng = ctx.start_engine(&run.src, &ov_refs(&run.env))?;
-    run.shows(first).await?;
+    run.flushed().await?;
     run.far.switch(REFUSES);
     hold.release().await?;
-    for _ in 0..2 {
-        run.flushed().await?;
-        run.change(&[], false).await?;
-    }
+    run.settled().await?;
     let of = |what| log_lines(&eng, &[what, "view=l_named "]);
     let (lost, failed) = (of("write failed"), of("refresh failed"));
     ensure!(
