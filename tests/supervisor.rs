@@ -1443,7 +1443,7 @@ impl LateRow {
         Ok(hold)
     }
 
-    /// How many rows `k` the two views hold together, on the source and on `far`.
+    /// How many rows `k` the two views hold together on the source, and how many late ones on `far`.
     async fn rows(&mut self, k: i64) -> Result<(i64, i64)> {
         let (mut here, mut there) = (0, 0);
         for t in LATE {
@@ -1454,8 +1454,10 @@ impl LateRow {
         Ok((here, there))
     }
 
+    /// The rows `k` of the late group in table `t` on `far`. Until its own write `far` still holds row
+    /// `k` of the group it was in before, which proves nothing.
     async fn on_far(&self, t: &str, k: i64) -> Result<i64> {
-        let sql = format!("SELECT COUNT(*) FROM {t} WHERE id = {k}");
+        let sql = format!("SELECT COUNT(*) FROM {t} WHERE id = {k} AND name = 'late'");
         match (&self.far_db, &self.pgdb) {
             (Some(db), _) => {
                 let mut c = db.conn().await?;
