@@ -31,5 +31,10 @@ PGSRC_LEGS=(
   "pgsrc_meta_twin pgsrc_meta_twin_cursor_identity_survives_save_and_load pgsrc"
   "pgsrc_meta_twin pgsrc_meta_twin_save_position_pair_moves_only_the_time pgsrc"
 )
+# `pg` beside the pgsrc trio: the cross-family leg of this suite runs in integration-pg (the step
+# of .github/workflows/ci.yml that boots mysql84 next to the PG major), so a change to the suite has
+# to select that job too — rule 2 of scripts/ci-cells.sh --self-test pins the two sides together.
+# The order matters: scripts/ci-cells.sh's pgsrc_rules_table() reads PGSRC_PATH_UNITS as it goes and
+# a line below PGSRC_PATHS would never reach it (the rule would silently fall back to base lts pgsrc).
+PGSRC_PATH_UNITS="base lts pgsrc pg"
 PGSRC_PATHS=(tests/pgsrc_meta_twin.rs)
-PGSRC_PATH_UNITS="base lts pgsrc"
