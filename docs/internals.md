@@ -27,6 +27,16 @@
   reads the table. Updates that touch no column a view uses are dropped. A row maps to its units
   straight from the row image when the unit is reachable through equalities
   (`i.order_id = o.id`). Otherwise one `SELECT DISTINCT` lookup per batch finds them.
+* **One pair of row images, both families.** A pgoutput `Insert`, `Update` or `Delete` decodes to the
+  same pair of `datum::RowImage` values (`before`, `after`) that a MySQL-family rows event is read as,
+  and the engine feeds a view through one code path for both (`FeedRow`,
+  [`src/accumulate.rs`](../src/accumulate.rs)). The relation's oid names the table the way a
+  `TABLE_MAP`'s table id does, and the layout the images are read by comes from the relation's owner —
+  the counterpart of the map a rows event resolves through `Engine::rows_image`
+  ([`src/pgsrc/stream.rs`](../src/pgsrc/stream.rs),
+  [`src/engine/stream.rs`](../src/engine/stream.rs), PR #750 of #57). None of it runs for an operator
+  yet: a `postgres://` source DSN is refused at startup until #57 lands the rest
+  ([server setup](server-setup.md#supported-servers)).
 * **Short row images are never applied.** Row values carry no column ids: only the event's
   present-column bitmap says which columns are there, so a column left out *below* a column a feed
   reads shifts every value after it and the feed reads one column as another (`binlog_row_image`

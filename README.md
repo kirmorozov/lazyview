@@ -186,12 +186,8 @@ lines are tested on Amazon RDS and Aurora MySQL as well. The published pre-relea
 RC) is tested as advisory: tested, not supported. PostgreSQL is a target only: the source stays
 MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is refused at startup.
 PostgreSQL as a *source* is in development
-([issue #57](https://github.com/kirmorozov/lazyview/issues/57)): the catalog read, the
-failover-ready slots, the walsender transport (items and cursor) and the SQL of the first build
-have landed and are proven against live servers, but a pgoutput row's values are not decoded yet
-and the engine refuses every PostgreSQL change that would touch a view, so that startup refusal
-stands until #57 lands the rest. Details
-and dates: [Server setup](docs/server-setup.md#supported-servers); for
+([issue #57](https://github.com/kirmorozov/lazyview/issues/57)), so nothing of it runs for an operator
+yet. Details and dates: [Server setup](docs/server-setup.md#supported-servers); for
 a view whose tables live in PostgreSQL, the target's user and grants:
 [Server setup](docs/server-setup.md#postgresql-as-a-target).
 
@@ -202,7 +198,8 @@ https://github.com/kirmorozov/lazyview/issues?q=is:issue%20is:open%20label:%22kn
 
 ## Documentation
 
-* Test coverage: 90.6 % of production lines (2026-11-05, commit 21c950a), re-measured nightly by
+* Test coverage: 82.9 % of production lines (2026-12-16, commit 4e3bd703, run 49823743897: 43449 of
+  52424 lines; the same run reads 66.5 % integration-only and 55.7 % unit-only), re-measured nightly by
   the advisory `.github/workflows/coverage.yml` — its `coverage-report` artifact carries the three
   numbers of each run: integration-only, unit-only, combined (how it is measured:
   docs/development.md "Coverage").
