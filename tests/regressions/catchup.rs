@@ -704,7 +704,11 @@ fn reg_saved_position_purged_while_down() {
 /// #844: the saved set needs binlogs the server has purged, and the saved file position does not. The
 /// position alone is a complete resume point, so the engine goes on from it: no stop, no rebuild, and
 /// the rows written meanwhile are there. (A row could get into this state when the set lagged the
-/// position; builds from before the fix have written such rows.)
+/// position; builds from before the fix have written such rows.) It says so once, naming both.
+///
+/// The old set does not live on. It has a hole up to the position that nothing fills any more, so the
+/// engine reads the set from the server again, saves that one, and the restart after it is anchored
+/// on it without a fallback.
 /// Opt-in (purges the server's binlogs): LAZYVIEW_TEST_PURGE_BINLOGS=1.
 #[test]
 fn reg_only_the_saved_set_is_purged() {
@@ -759,6 +763,38 @@ fn reg_only_the_saved_set_is_purged() {
         verify(&ctx, &mut eng, &db, &specs, "resumed at the file position").await?;
         let rebuilt = eng.snapshot().full_rebuilds;
         ensure!(rebuilt == 0, "the resume rebuilt {rebuilt} view(s)");
+        let gone = "no longer has the binlogs the saved GTID set needs";
+        let said: Vec<String> = std::fs::read_to_string(&eng.log_path)?
+            .lines()
+            .filter(|l| l.contains(gone))
+            .map(str::to_string)
+            .collect();
+        ensure!(
+            said.len() == 1
+                && said[0].contains(old_set.trim_end_matches(']'))
+                && said[0].contains(&at),
+            "one line that names the old set and the position: {said:?}"
+        );
+        exec(&mut c, "UPDATE customers SET name = 'five' WHERE id = 1").await?;
+        let committed = committed_gtids(&mut c, ctx.server().is_mariadb())
+            .await?
+            .context("the server lost its GTIDs")?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        eng.stop().await?;
+        let row = scalar(&mut c, cursor).await?.unwrap_or_default();
+        ensure!(
+            saved_set_covers(&mut c, ctx.server().is_mariadb(), &row, &committed).await?,
+            "the row after the fallback does not cover {committed}: {row}"
+        );
+        exec(&mut c, "UPDATE customers SET name = 'six' WHERE id = 1").await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "resumed on the new set").await?;
+        let log = std::fs::read_to_string(&eng.log_path)?;
+        ensure!(
+            log.contains("binlog dump anchored on the consumed GTID set") && !log.contains(gone),
+            "the restart after the fallback was not anchored on the new set: {row}"
+        );
         eng.stop().await
     });
 }

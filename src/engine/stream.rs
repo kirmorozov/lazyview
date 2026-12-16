@@ -639,12 +639,19 @@ impl Engine {
                     Err(_) => false,
                 };
                 if !purged_ok {
-                    held_back = Some(if read.is_ok() {
+                    let why = if read.is_ok() {
                         "the server has purged a transaction the set does not name"
                     } else {
                         "the server's purged set could not be read"
-                    });
+                    };
+                    held_back = Some(why);
                     gtid = None;
+                    // Known, not guessed: the same end as a refused dump, reached without asking.
+                    if read.is_ok() && !self.foreign_start {
+                        if let Err(e) = self.leave_set_for_position(why).await {
+                            debug!("the consumed set could not be read again yet: {e:#}");
+                        }
+                    }
                 }
             } else if gtid.is_some() && self.xa_gap_no_gtid_dump {
                 held_back = Some("an XA commit arrived without its prepared transaction");
@@ -1248,6 +1255,48 @@ impl Engine {
             .map(|g| source::parse_set(flavor, g))
     }
 
+    /// Replaces the consumed set by this server's own, as a start without a saved set does: read
+    /// now, so it claims more than the stream has delivered, and held off saves and dumps by its
+    /// high-water mark until the stream has caught up with it. Read first, replaced after: a server
+    /// that does not answer leaves the run as it was.
+    async fn reseed_executed(&mut self) -> Result<()> {
+        let st = self
+            .on_stream(async |c| binlog::gtid_state(c).await)
+            .await?;
+        let seed = Self::rebuild_seed(self.flavor, &st);
+        let hiw = match seed {
+            Some(_) => Some(
+                self.on_stream(async |c| binlog::current_position(c).await)
+                    .await?,
+            ),
+            None => None,
+        };
+        self.executed = seed.unwrap_or_else(source::mysql::GtidSet::new);
+        self.executed_renders.reset();
+        self.gtid_seed_hiw = hiw;
+        // The old set's verdicts go with it: the new one is judged by its own mark.
+        self.gtid_seed_unproven = false;
+        self.xa_gap_no_gtid_dump = false;
+        Ok(())
+    }
+
+    /// The server no longer has the binlogs the consumed set needs (#844). The boundary is a resume
+    /// point of its own on the server that wrote it, so the stream goes on from there. The set does
+    /// not: between what it names and the boundary it has a hole that nothing fills any more, every
+    /// later dump anchored on it would be refused again, and so would a resume on another server.
+    async fn leave_set_for_position(&mut self, why: &str) -> Result<()> {
+        let set = self.executed_gtid_text().unwrap_or_default();
+        self.reseed_executed().await?;
+        warn!(
+            %set, position = %self.boundary,
+            "the server no longer has the binlogs the saved GTID set needs ({why}): the stream goes \
+             on from the saved file position, and the set is read from the server again"
+        );
+        // The row still names the old set.
+        self.set_pending = true;
+        Ok(())
+    }
+
     /// The resume point the stream asked for is no longer served: a lost slot. On a source
     /// that drops them on its own ([`SourceCaps::cursor_purgeable`]) this is an expected event and
     /// `LAZYVIEW_ON_MISSING_BINLOG` decides what it costs; on one that does not, nothing policy-wise
@@ -1258,6 +1307,12 @@ impl Engine {
                 "resume point {} is no longer served by a source that does not lose them: {e:#}",
                 self.boundary
             );
+        }
+        // What the server refused was the set, if the dump was anchored on one: the position gets its
+        // one try, on the server whose coordinates it is in. The next dump is not anchored on a set
+        // (the seed's mark), so a position that is gone too comes back here and meets the policy.
+        if self.stream_by_gtid && !self.foreign_start {
+            return self.leave_set_for_position(&format!("{e:#}")).await;
         }
         match self.cfg.on_missing_binlog {
             MissingBinlog::Fail => {
@@ -1303,25 +1358,7 @@ impl Engine {
                 // read endpoint exposes). The
                 // XA gap that barred the dump belonged to the old anchor: the snapshot covers
                 // that transaction too, so the bar goes away with the re-anchor.
-                self.executed = source::mysql::GtidSet::new();
-                self.executed_renders.reset();
-                self.gtid_seed_hiw = None;
-                // The re-anchor is a fresh start at the snapshot, so the old run's verdict on
-                // the seed goes with the old anchor: the seed read below is taken after the new
-                // boundary and judged again by the same rule.
-                self.gtid_seed_unproven = false;
-                self.xa_gap_no_gtid_dump = false;
-                let st = self
-                    .on_stream(async |c| binlog::gtid_state(c).await)
-                    .await?;
-                if let Some(seed) = Self::rebuild_seed(self.flavor, &st) {
-                    let hiw = self
-                        .on_stream(async |c| binlog::current_position(c).await)
-                        .await?;
-                    self.executed = seed;
-                    self.executed_renders.reset();
-                    self.gtid_seed_hiw = Some(hiw);
-                }
+                self.reseed_executed().await?;
                 // The row still names the purged cursor and the set that went with it: owed until a
                 // save writes the re-anchored pair (`persist_position` no longer reopens for a set
                 // that merely changed, #587), and this arms the save's deadline as well.
