@@ -1289,6 +1289,7 @@ impl LateRow {
         family: Family,
         what: &str,
         two: bool,
+        (ddl, views): (&[&str], Vec<ViewSpec>),
         ov: &[(&str, &str)],
     ) -> Result<Option<(LateRow, Engine)>> {
         let (far_db, pgdb, base) = match family {
@@ -1321,7 +1322,10 @@ impl LateRow {
             "INSERT INTO b VALUES (1, 1, 0)",
             "INSERT INTO bp VALUES (1, 'one')",
             "INSERT INTO a VALUES (1, 0)",
-        ] {
+        ]
+        .iter()
+        .chain(ddl)
+        {
             exec(&mut c, sql).await?;
         }
         let also = match two {
@@ -1334,7 +1338,7 @@ impl LateRow {
         };
         let targets = if two { "source,far,also" } else { "source,far" };
         let view = |name, sql| ViewSpec::new(name, Kind::Incremental, sql);
-        let specs = vec![
+        let mut specs = vec![
             view(
                 "l_row",
                 "SELECT c.id, c.seq, g.name FROM ctr c JOIN grps g ON g.id = c.grp",
@@ -1354,6 +1358,7 @@ impl LateRow {
             // One table: the dedup core's, which a flush runs last.
             view("l_after", "SELECT id, v FROM a"),
         ];
+        specs.extend(views);
         let mut dsns = vec![("far", far.dsn(&base)?)];
         if let Some((name, _, db)) = &also {
             dsns.push(("also", name.dsn(&db.dsn)?));
@@ -1427,8 +1432,13 @@ impl LateRow {
     /// Waits until the last [`Self::change`] shows in `l_before`. A flush resolves every view's rows
     /// before it writes the first one, so that flush has looked up everything up to that change.
     async fn flushed(&mut self) -> Result<()> {
+        self.shows(self.v).await
+    }
+
+    /// [`Self::flushed`] for the change that gave the helpers the value `v`.
+    async fn shows(&mut self, v: i64) -> Result<()> {
         let c = tokio::sync::Mutex::new(&mut self.c);
-        let sql = format!("SELECT COUNT(*) FROM l_before WHERE v = {}", self.v);
+        let sql = format!("SELECT COUNT(*) FROM l_before WHERE v = {v}");
         wait_until("the flush of the last change", t_ready(), || {
             let (c, sql) = (&c, &sql);
             async move { Ok(scalar_i64(&mut **c.lock().await, sql).await? == 1) }
@@ -1458,7 +1468,13 @@ impl LateRow {
     /// The rows `k` of the late group in table `t` on `far`. Until its own write `far` still holds row
     /// `k` of the group it was in before, which proves nothing.
     async fn on_far(&self, t: &str, k: i64) -> Result<i64> {
-        let sql = format!("SELECT COUNT(*) FROM {t} WHERE id = {k} AND name = 'late'");
+        self.count_on_far(&format!("{t} WHERE id = {k} AND name = 'late'"))
+            .await
+    }
+
+    /// `SELECT COUNT(*) FROM <from>` on `far`.
+    async fn count_on_far(&self, from: &str) -> Result<i64> {
+        let sql = format!("SELECT COUNT(*) FROM {from}");
         match (&self.far_db, &self.pgdb) {
             (Some(db), _) => {
                 let mut c = db.conn().await?;
@@ -1522,7 +1538,8 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
         Late::Bound => &[("LAZYVIEW_TEST_LAG_TARGET_BYTES", "64")],
         _ => &[],
     };
-    let started = LateRow::start(ctx, tag, family, late.label(), late == Late::Two, ov);
+    let two = late == Late::Two;
+    let started = LateRow::start(ctx, tag, family, late.label(), two, (&[], vec![]), ov);
     let Some((mut run, mut eng)) = started.await? else {
         return Ok(());
     };
@@ -1661,7 +1678,8 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
 /// 4. The group is deleted (row `k` leaves) and the loop goes on: it applies both changes to the
 ///    source and swaps the new table in on `far`.
 async fn late_row_build(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
-    let Some((mut run, eng)) = LateRow::start(ctx, tag, family, "build", false, &[]).await? else {
+    let started = LateRow::start(ctx, tag, family, "build", false, (&[], vec![]), &[]);
+    let Some((mut run, eng)) = started.await? else {
         return Ok(());
     };
     let (k, g) = (1, 901);
@@ -1786,6 +1804,446 @@ fn sup_a_row_only_a_build_saw_is_taken_back() {
             async move { late_row_build(&ctx, "sup_late_row", family).await }
         }))
         .await
+    });
+}
+
+/// A lock of the case on one table of `far`: the engine still reads the table, and waits to write, drop
+/// or rename it.
+enum FarLock {
+    /// The holder, and the database a waiting session is in.
+    Mysql(mysql_async::Conn, Db, String),
+    Pg(tokio_postgres::Client, pg::PgDb, String),
+}
+
+impl FarLock {
+    async fn take(run: &LateRow, table: &str) -> Result<FarLock> {
+        let t = table.to_string();
+        match (&run.far_db, &run.pgdb) {
+            (Some(db), _) => {
+                let mut c = db.conn().await?;
+                exec(&mut c, &format!("LOCK TABLES {table} READ")).await?;
+                Ok(FarLock::Mysql(c, db.clone(), t))
+            }
+            (_, Some(pgdb)) => {
+                let c = pgdb.client().await?;
+                c.batch_execute(&format!("BEGIN; LOCK TABLE {table} IN SHARE MODE"))
+                    .await?;
+                Ok(FarLock::Pg(c, pgdb.clone(), t))
+            }
+            _ => unreachable!("a leg has one far target"),
+        }
+    }
+
+    /// How many sessions wait for this lock; with `end`, they are ended too.
+    async fn waiters(&self, end: bool) -> Result<usize> {
+        match self {
+            FarLock::Mysql(_, db, table) => {
+                let mut c = db.conn().await?;
+                let filter = format!(
+                    "DB = '{}' AND INFO LIKE '%{table}%' AND STATE LIKE 'Waiting for table%'",
+                    db.name
+                );
+                let ids = session_ids(&mut c, &filter).await?;
+                for id in ids.iter().filter(|_| end) {
+                    exec(&mut c, &format!("KILL {id}")).await?;
+                }
+                c.disconnect().await.ok();
+                Ok(ids.len())
+            }
+            FarLock::Pg(_, pgdb, table) => {
+                let what = if end {
+                    "pg_terminate_backend(pid)"
+                } else {
+                    "pid"
+                };
+                let sql = format!(
+                    "SELECT {what} FROM pg_locks WHERE NOT granted AND relation = to_regclass($1)"
+                );
+                let c = pgdb.client().await?;
+                Ok(c.query(sql.as_str(), &[table]).await?.len())
+            }
+        }
+    }
+
+    /// Waits until the engine stands at this lock.
+    async fn met(&self, what: &str) -> Result<()> {
+        wait_until(what, t_ready(), || async move {
+            Ok(self.waiters(false).await? > 0)
+        })
+        .await
+    }
+
+    /// Ends the sessions a dead engine left waiting: what they wait to write must not land after it.
+    async fn end_waiters(&self) -> Result<()> {
+        wait_until(
+            "the dead engine's sessions to end",
+            t_ready(),
+            || async move { Ok(self.waiters(true).await? == 0) },
+        )
+        .await
+    }
+
+    async fn release(self) -> Result<()> {
+        match self {
+            FarLock::Mysql(mut c, ..) => {
+                exec(&mut c, "UNLOCK TABLES").await?;
+                c.disconnect().await.ok();
+            }
+            FarLock::Pg(c, ..) => c.batch_execute("COMMIT").await?,
+        }
+        Ok(())
+    }
+}
+
+/// The tables of [`build_keeps`]: `ctr` row `i` has one row in `px`, which names row `i` of `pz`.
+const KEPT_DDL: &[&str] = &[
+    "CREATE TABLE px (cid INT PRIMARY KEY, zid INT NOT NULL, KEY (zid))",
+    "CREATE TABLE pz (id INT PRIMARY KEY, w INT NOT NULL)",
+    "INSERT INTO px SELECT id, id FROM ctr WHERE id <= 24",
+    "INSERT INTO pz SELECT id, 10 FROM ctr WHERE id <= 24",
+];
+
+/// The views of [`build_keeps`], each with what its row on `far` is until row 1 of `px` has moved.
+/// * `l_keys`: its rows are found by their unit (`px`) and by a key they hold (`pz`).
+/// * `l_images`: a group holds no key of `px` or of `pz`, so a changed row of one is joined with the
+///   other as it is now, and with the changed rows of the other that are remembered.
+const KEPT: [(&str, &str, &str); 2] = [
+    (
+        "l_keys",
+        "SELECT x.cid, x.zid, z.w FROM px x JOIN pz z ON z.id = x.zid",
+        "cid = 1",
+    ),
+    (
+        "l_images",
+        "SELECT c.grp, COUNT(*) AS n, SUM(z.w) AS w FROM ctr c JOIN px x ON x.cid = c.id \
+         JOIN pz z ON z.id = x.zid GROUP BY c.grp",
+        "grp = 2 AND n = 2",
+    ),
+];
+
+/// What a build that brings one target back has buffered reaches that target, also when the engine
+/// dies between the target's `ready` and the next write to it. Every step is held ([`LateRow`],
+/// [`FarLock`]).
+/// 1. The engine starts while `far` refuses connects, so `far` gets a build of its own once it answers.
+///    The build stands twice: before it makes its table (a table of that name is left over, as a build
+///    that died leaves one, and is locked) and, with its read of the source behind it, before its first
+///    write. Row 1 of `px` then moves to a row `pz` does not have, and the source's table follows.
+/// 2. The build goes on, and the run that applies what it buffered stands at its gate
+///    (`LAZYVIEW_TEST_CATCHUP_PARK`). Rows 1 and 2 of `pz` go: the run sees neither the old row of `px`
+///    nor its partner in the source any more, only the images say which group held them.
+/// 3. The run goes on and the new table is swapped in on `far`. With `crash`, the swap is held until the
+///    loop stands, and the new table is locked: the engine dies with `far` `ready` and its first write
+///    to it waiting.
+async fn build_keeps(
+    ctx: &Arc<Ctx>,
+    family: Family,
+    (view, sql, before): (&'static str, &str, &str),
+    crash: bool,
+) -> Result<()> {
+    let what = format!("{view}{}", if crash { "_crash" } else { "" });
+    let spec = ViewSpec::new(view, Kind::Incremental, sql).with_targets("source,far");
+    let ov = [
+        // Saved with every flush: the position must wait for what only memory holds.
+        ("LAZYVIEW_POSITION_PERSIST_MS", "1"),
+        // The held statements wait for the case, not for a bound.
+        ("LAZYVIEW_TEST_LOCK_WAIT_S", "100"),
+        ("LAZYVIEW_SWAP_LOCK_WAIT_S", "100"),
+    ];
+    let extra = (KEPT_DDL, vec![spec]);
+    let started = LateRow::start(ctx, "sup_kept", family, &what, false, extra, &ov);
+    let Some((mut run, eng)) = started.await? else {
+        return Ok(());
+    };
+    let shadow = format!("{view}__lv_new");
+    // 1.
+    eng.stop().await?;
+    run.far.switch(REFUSES);
+    let left = format!("CREATE TABLE {shadow} (id INT)");
+    match (&run.far_db, &run.pgdb) {
+        (Some(db), _) => {
+            let mut c = db.conn().await?;
+            exec(&mut c, &left).await?;
+            c.disconnect().await.ok();
+        }
+        (_, Some(pgdb)) => pgdb.client().await?.batch_execute(&left).await?,
+        _ => unreachable!("a leg has one far target"),
+    }
+    let mut env = run.env.clone();
+    env.push(("LAZYVIEW_TEST_CATCHUP_PARK".into(), view.into()));
+    let mut eng = ctx.start_engine(&run.src, &ov_refs(&env))?;
+    // Inside the replay window of the restart every target is asked anyway (#393).
+    run.change(&[], true).await?;
+    eng.wait_log_line("replay window closed", t_ready()).await?;
+    let held = FarLock::take(&run, &shadow).await?;
+    run.far.switch(&run.upstream);
+    held.met("far's build to stand before it makes its table")
+        .await?;
+    let mut lock = run.src.conn().await?;
+    exec(&mut lock, "LOCK TABLES pz WRITE").await?;
+    held.release().await?;
+    let reads = format!(
+        "DB = '{}' AND INFO LIKE '%pz%' AND STATE LIKE 'Waiting for table%'",
+        run.src.name
+    );
+    let watch = tokio::sync::Mutex::new(run.src.conn().await?);
+    wait_until("far's build to stand with its read", t_ready(), || {
+        let (watch, reads) = (&watch, &reads);
+        async move {
+            Ok(!session_ids(&mut *watch.lock().await, reads)
+                .await?
+                .is_empty())
+        }
+    })
+    .await?;
+    let held = FarLock::take(&run, &shadow).await?;
+    exec(&mut lock, "UNLOCK TABLES").await?;
+    lock.disconnect().await.ok();
+    held.met("far's build to stand before its first write")
+        .await?;
+    let moves = [
+        "UPDATE px SET zid = zid + 1000 WHERE cid = 1".to_string(),
+        "UPDATE pz SET w = w + 1 WHERE id = 3".to_string(),
+    ];
+    run.change(&moves, true).await?;
+    let moved = server_position(&mut run.c).await?;
+    // The live version forgets those images, and the position is saved, in the flushes after it.
+    for _ in 0..4 {
+        run.flushed().await?;
+        run.change(&[], true).await?;
+    }
+    // 2.
+    held.release().await?;
+    let parked = "the catch-up stands parked inside its lookup phase";
+    eng.wait_log_line(parked, t_ready()).await?;
+    let there = run
+        .count_on_far(&format!("{shadow} WHERE {before}"))
+        .await?;
+    ensure!(
+        there == 1,
+        "{}: the case did not form: far's build did not read the source before row 1 moved",
+        run.leg
+    );
+    let gone = [
+        "DELETE FROM pz WHERE id IN (1, 2)".to_string(),
+        "UPDATE ctr SET grp = 5 WHERE id = 14".to_string(),
+    ];
+    run.change(&gone, true).await?;
+    run.flushed().await?;
+    // 3.
+    if crash {
+        let hold = run.stand().await?;
+        let sent = ["catch-up report: sending", &format!("view={view} ")];
+        eng.release_catchup_park()?;
+        wait_until(
+            "the run to apply what the build buffered",
+            t_ready(),
+            || {
+                let done = log_lines(&eng, &sent) > 0;
+                async move { Ok(done) }
+            },
+        )
+        .await?;
+        let held = FarLock::take(&run, &shadow).await?;
+        hold.release().await?;
+        held.met("the swap to stand").await?;
+        let hold = run.stand().await?;
+        held.release().await?;
+        wait_until("far's new table to be swapped in", t_ready(), || {
+            let left = run.count_on_far(&format!(
+                "information_schema.tables WHERE table_name = '{shadow}' AND table_schema = {}",
+                match family {
+                    Family::Mysql => "DATABASE()",
+                    Family::Pg => "current_schema()",
+                }
+            ));
+            async move { Ok(left.await? == 0) }
+        })
+        .await?;
+        let held = FarLock::take(&run, view).await?;
+        hold.release().await?;
+        held.met("the first write to far's new table to stand")
+            .await?;
+        let states = view_state(&mut run.c, view).await?;
+        ensure!(
+            states
+                .iter()
+                .any(|s| s.target.as_deref() == Some("far") && s.state == "ready"),
+            "{}: the case did not form: far is written before its row says ready: {states:?}",
+            run.leg
+        );
+        let saved = common::recovery::saved_position_on(&mut run.c).await?;
+        ctx.log(format!(
+            "{}: dies with far ready; saved {saved:?}, row 1 moved before {moved:?}",
+            run.leg
+        ));
+        eng.crash().await?;
+        held.end_waiters().await?;
+        held.release().await?;
+        eng = ctx.start_engine(&run.src, &ov_refs(&run.env))?;
+    } else {
+        eng.release_catchup_park()?;
+    }
+    wait_ready_tolerant(&mut run.c, &mut eng, &[view], t_ready()).await?;
+    run.verify(ctx, &mut eng, "far has what its build buffered")
+        .await?;
+    run.finish(eng).await
+}
+
+/// [`build_keeps`], over both target families.
+#[test]
+fn sup_a_build_for_one_target_keeps_what_it_buffered() {
+    let name = "sup_a_build_for_one_target_keeps_what_it_buffered";
+    scenario(name, |ctx| async move {
+        for crash in [false, true] {
+            let legs = Family::ALL.map(|f| KEPT.map(|view| (f, view)));
+            late_row_legs(legs.into_iter().flatten().map(|(family, view)| {
+                let ctx = ctx.clone();
+                async move { build_keeps(&ctx, family, view, crash).await }
+            }))
+            .await?;
+        }
+        Ok(())
+    });
+}
+
+/// The tables of the two cases below: a parent whose rows take their children with them, which the
+/// server does not log (MySQL before 9.6, MariaDB), and a table grouped by a generated column, which
+/// some servers leave out of an UPDATE's images ([`ViewSpec`] `l_gen`).
+const ALONE_DDL: &[&str] = &[
+    "CREATE TABLE par (id INT PRIMARY KEY)",
+    "CREATE TABLE ch (pid INT NOT NULL, n INT NOT NULL, grp INT NOT NULL, val INT NOT NULL, \
+     PRIMARY KEY (pid, n), FOREIGN KEY (pid) REFERENCES par (id) ON DELETE CASCADE)",
+    "CREATE TABLE gen (id INT PRIMARY KEY, a INT NOT NULL, grp INT NOT NULL, \
+     s INT AS (a + 2) STORED)",
+    "INSERT INTO par VALUES (1), (2), (3), (4)",
+    "INSERT INTO ch SELECT p.id, g.id, g.id, 0 FROM par p JOIN grps g ON g.id <= 3",
+    "INSERT INTO gen (id, a, grp) SELECT id, id, 1 FROM grps WHERE id <= 6",
+];
+
+/// A view that only `far` has, so a round in which `far` is behind has no target at all.
+fn alone(name: &str, sql: &str) -> ViewSpec {
+    ViewSpec::new(name, Kind::Incremental, sql).with_targets("far")
+}
+
+/// A round that finds every target of a view behind keeps what it could not hand to them as units.
+/// `far` refuses connects and loses a write, so it is behind. The next round carries, beside units, the
+/// base values of a generated group (`l_gen`), and for `l_casc` the key of a lookup table alone. `far`
+/// answers again and must get both. Then a parent goes: the children the server took are found through
+/// the rows the view keeps of them, which that round must have left in place.
+async fn round_without_a_target(ctx: &Arc<Ctx>) -> Result<()> {
+    let views = vec![
+        alone(
+            "l_casc",
+            "SELECT h.pid, h.n, h.val, g.name FROM ch h JOIN grps g ON g.id = h.grp",
+        ),
+        alone(
+            "l_gen",
+            "SELECT t.s, COUNT(*) AS n FROM gen t JOIN grps g ON g.id = t.grp GROUP BY t.s",
+        ),
+    ];
+    let (tag, extra) = ("sup_alone", (ALONE_DDL, views));
+    let started = LateRow::start(ctx, tag, Family::Mysql, "round", false, extra, &[]).await?;
+    let (mut run, mut eng) = started.expect("the MySQL family is always there");
+    run.far.switch(REFUSES);
+    let sql = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    run.change(
+        &sql(&[
+            "UPDATE ch SET val = val + 1 WHERE pid = 1",
+            "INSERT INTO gen (id, a, grp) VALUES (7, 7, 1)",
+        ]),
+        false,
+    )
+    .await?;
+    wait_until("far to lose a write of both views", t_ready(), || {
+        let lost = ["view=l_casc ", "view=l_gen "]
+            .iter()
+            .all(|v| log_lines(&eng, &["write failed", v, "target=far"]) > 0);
+        async move { Ok(lost) }
+    })
+    .await?;
+    run.change(
+        &sql(&[
+            "UPDATE grps SET name = 'renamed' WHERE id = 2",
+            "INSERT INTO gen (id, a, grp) VALUES (8, 8, 1)",
+            "UPDATE gen SET a = 20 WHERE id = 1",
+        ]),
+        false,
+    )
+    .await?;
+    // The second flush has begun, so the first one is over.
+    for _ in 0..2 {
+        run.flushed().await?;
+        run.change(&[], false).await?;
+    }
+    run.far.switch(&run.upstream);
+    run.verify(ctx, &mut eng, "far has what the round without it carried")
+        .await?;
+    run.change(&sql(&["DELETE FROM par WHERE id = 3"]), false)
+        .await?;
+    run.verify(ctx, &mut eng, "the children a parent took are gone on far")
+        .await?;
+    run.finish(eng).await
+}
+
+/// [`round_without_a_target`] for the children only the view's own rows can name: a parent deleted
+/// while the engine was down took them, so neither the source nor the rows kept of them have them.
+/// Three transactions wait for the engine, each a flush of its own (`LAZYVIEW_BATCH_MAX_KEYS`): the loop
+/// stands at `l_after` in the first one while `far` starts to refuse connects, the second loses its
+/// write to `far`, and the third carries the parent beside units.
+async fn round_without_a_target_replayed(ctx: &Arc<Ctx>) -> Result<()> {
+    let views = vec![alone("l_named", "SELECT pid, n, val FROM ch")];
+    let ov = [("LAZYVIEW_BATCH_MAX_KEYS", "1")];
+    let (tag, extra) = ("sup_alone", (ALONE_DDL, views));
+    let started = LateRow::start(ctx, tag, Family::Mysql, "replay", false, extra, &ov).await?;
+    let (mut run, eng) = started.expect("the MySQL family is always there");
+    eng.stop().await?;
+    let hold = RowLock::take(&run.src, "l_after").await?;
+    run.change(&[], true).await?;
+    let first = run.v;
+    let units = "UPDATE ch SET val = val + 1 WHERE pid = ";
+    exec(&mut run.c, &format!("{units}1")).await?;
+    run.change(
+        &[
+            "DELETE FROM par WHERE id = 2".to_string(),
+            format!("{units}3"),
+        ],
+        false,
+    )
+    .await?;
+    let mut eng = ctx.start_engine(&run.src, &ov_refs(&run.env))?;
+    run.shows(first).await?;
+    run.far.switch(REFUSES);
+    hold.release().await?;
+    for _ in 0..2 {
+        run.flushed().await?;
+        run.change(&[], false).await?;
+    }
+    let of = |what| log_lines(&eng, &[what, "view=l_named "]);
+    let (lost, failed) = (of("write failed"), of("refresh failed"));
+    ensure!(
+        lost > 0 && failed == 0,
+        "{}: the case did not form: far lost {lost} write(s) before the parent's round, and {failed} \
+         round(s) still asked far",
+        run.leg
+    );
+    run.far.switch(&run.upstream);
+    run.verify(ctx, &mut eng, "the children a parent took are gone on far")
+        .await?;
+    run.finish(eng).await
+}
+
+/// [`round_without_a_target`] and [`round_without_a_target_replayed`]. What is kept is the engine's, not
+/// the target's, so the MySQL family alone.
+#[test]
+fn sup_a_round_without_a_target_keeps_what_it_carried() {
+    let name = "sup_a_round_without_a_target_keeps_what_it_carried";
+    scenario(name, |ctx| async move {
+        let replayed = ctx.clone();
+        let legs: [futures_util::future::BoxFuture<'static, Result<()>>; 2] = [
+            Box::pin(async move { round_without_a_target(&ctx).await }),
+            Box::pin(async move { round_without_a_target_replayed(&replayed).await }),
+        ];
+        late_row_legs(legs).await
     });
 }
 
