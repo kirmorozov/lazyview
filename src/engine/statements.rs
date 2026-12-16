@@ -1,0 +1,381 @@
+//! Byte identity: every statement lazyview sends to a MySQL-family source for the view definitions
+//! of `statements.sql`, against the hashes kept there. The file is a script: a `CREATE TABLE`
+//! (re)defines a table, a `CREATE VIEW` is planned over the tables before it, and the `-- =` lines
+//! after it hold its mode and one hash per kind of statement.
+//!
+//! `LAZYVIEW_STATEMENTS=<file>` writes the script with the hashes of this tree, and the texts
+//! themselves to `<file>.txt`: run it on two trees to see what differs.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use mysql_async::Value;
+use sqlparser::ast::{
+    ColumnOption, GeneratedExpressionMode, Ident, ObjectName, ObjectNamePart, ReferentialAction,
+    Statement, TableConstraint,
+};
+
+use super::read::LookupRun;
+use crate::access::{AccessPlan, Path};
+use crate::accumulate::{derive_site, Derivation, KeySet, UnitChunk};
+use crate::analyze::{definition_hash, ident_name, parse_definition, parse_sql, Mode, ViewPlan};
+use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
+use crate::datum::{Datum, Key};
+use crate::exec::Dedup;
+use crate::mv::{self, Layout, MvCol};
+use crate::source::mysql::generated_deps;
+
+type Tables = HashMap<TableRef, Arc<TableInfo>>;
+
+const SCRIPT: &str = include_str!("statements.sql");
+
+/// Most tables whose lookups are combined in every way; above it one by one, in pairs and all.
+const ALL_WAYS: usize = 4;
+
+#[test]
+fn statements_are_byte_identical() {
+    let (script, texts) = run(SCRIPT);
+    if let Ok(path) = std::env::var("LAZYVIEW_STATEMENTS") {
+        std::fs::write(&path, &script).unwrap();
+        std::fs::write(format!("{path}.txt"), &texts).unwrap();
+        return;
+    }
+    let views = SCRIPT.lines().filter(|l| l.starts_with("-- = ")).count();
+    assert!(views > 500, "only {views} views in the script");
+    let differ: Vec<String> = SCRIPT
+        .lines()
+        .zip(script.lines())
+        .filter(|(want, got)| want != got)
+        .map(|(want, got)| format!("want {want}\n got {got}"))
+        .collect();
+    assert!(
+        differ.is_empty() && SCRIPT.lines().count() == script.lines().count(),
+        "{} lines differ:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+}
+
+/// The script with the hashes of this tree, and the text behind every hash.
+fn run(script: &str) -> (String, String) {
+    let (mut out, mut texts) = (String::new(), String::new());
+    let mut tables = Tables::new();
+    for st in script.lines().filter(|l| !l.starts_with("-- = ")) {
+        writeln!(out, "{st}").unwrap();
+        if st.starts_with("CREATE TABLE") {
+            let t = table(st);
+            tables.insert((t.schema.clone(), t.name.clone()), Arc::new(t));
+        } else if st.starts_with("CREATE") {
+            let (mode, statements) = match planned(st, &tables) {
+                Ok(p) => (format!("{:?}", p.mode), statements(&p)),
+                Err(e) => (format!("error {e:#}"), Vec::new()),
+            };
+            writeln!(texts, "{st}\n  {mode}").unwrap();
+            let mut kinds: Vec<(&str, String)> = Vec::new();
+            for (kind, text) in &statements {
+                writeln!(texts, "  {kind}: {text}").unwrap();
+                match kinds.iter_mut().find(|(k, _)| k == kind) {
+                    Some((_, all)) => all.push_str(text),
+                    None => kinds.push((kind, text.clone())),
+                }
+            }
+            let hashes: Vec<String> = kinds
+                .iter()
+                .map(|(k, t)| format!(" {k}={}", definition_hash(t)))
+                .collect();
+            let mode = mode.replace('\n', " ");
+            writeln!(out, "-- = {mode}{}", hashes.concat()).unwrap();
+        }
+    }
+    (out, texts)
+}
+
+fn planned(view: &str, tables: &Tables) -> anyhow::Result<ViewPlan> {
+    // A line of the script is one statement: `␊` stands for a line break in it.
+    let def = parse_definition(&view.replace('␊', "\n"))?;
+    crate::analyzer::plan(&def, "db", tables)
+}
+
+/// Every statement for `p`, by kind, with its parameters.
+fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if matches!(p.mode, Mode::Full(_)) {
+        out.push(("full", p.full_select.clone()));
+        return out;
+    }
+    let bound = |(sql, params): (String, Vec<Value>)| format!("{sql} {params:?}");
+    // The types of the columns are the server's answer: each type that is read its own way, for
+    // every column at once.
+    for ty in ["int", "timestamp", "json"] {
+        let l = layout(p, ty);
+        out.push(("build", l.source_sql(p, None)));
+        for c in chunks(p.unit_exprs.len()) {
+            let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
+            out.push(("refresh", bound((l.source_sql(p, Some(&f)), ps))));
+            if mv::streamable(p, &l).is_ok() {
+                let (sql, ps, _) = mv::chunk_units_sql(p, &l, &c);
+                out.push(("chunk-units", bound((sql, ps))));
+            }
+        }
+        for set in &p.partial.sets {
+            for c in chunks(set.len()) {
+                let c = UnitChunk::Partial(set.clone(), Box::new(c));
+                let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
+                out.push(("partial", bound((l.source_sql(p, Some(&f)), ps))));
+            }
+        }
+        if let Ok((sql, _)) = mv::units_sql(p, &l) {
+            out.push(("units", sql));
+        }
+    }
+    for k in &p.lineage {
+        for c in chunks(k.exprs.len()) {
+            let (f, ps) = c.filter(&k.exprs);
+            out.push(("keys", bound((p.key_lookup_sql(&f), ps))));
+        }
+    }
+    for x in &p.presence {
+        let v = Datum::Int(7);
+        out.push(("presence", p.key_lookup_sql(&x.holds(&v))));
+    }
+    lookups(p, &mut out);
+    for site in 0..p.aliases.len() + p.cascades.len() {
+        let Some((t, cols, _)) = derive_site(p, site) else {
+            continue;
+        };
+        if cols.iter().any(|&c| t.columns[c].generated.is_some()) {
+            out.push((
+                "derive",
+                match Derivation::of(t, cols) {
+                    Ok(d) => format!("{} / {}", d.sql(1), d.sql(3)),
+                    Err(why) => why,
+                },
+            ));
+        }
+    }
+    for o in AccessPlan::of(p).occurrences {
+        if let Path::Hop(hop) = o.path {
+            for d in [|i| Datum::Int(i), |i: i64| {
+                Datum::Bytes(i.to_string().into())
+            }] {
+                let links: Vec<Key> = (0..2)
+                    .map(|i| (0..hop.partner.len()).map(|j| d(i + j as i64)).collect())
+                    .collect();
+                out.push(("hop", bound(Dedup::hop_sql(&hop, &links))));
+            }
+        }
+    }
+    for c in &p.cascades {
+        out.extend(crate::cascade::seed_sql(c).map(|s| ("seed", s)));
+    }
+    out
+}
+
+/// The lookups of the tables that are neither unit, lineage nor partial, in every combination.
+fn lookups(p: &ViewPlan, out: &mut Vec<(&'static str, String)>) {
+    let plain: Vec<usize> = (0..p.aliases.len())
+        .filter(|&a| {
+            let t = &p.aliases[a];
+            p.is_incremental()
+                && t.direct_unit.is_none()
+                && p.lineage_of(a).is_none()
+                && p.partial_of(a).is_none()
+                && !t.image_cols.is_empty()
+                && (t.semi.is_some() || t.pos.0 != usize::MAX)
+        })
+        .collect();
+    let images = |rows: i64| -> Vec<KeySet> {
+        p.aliases
+            .iter()
+            .enumerate()
+            .map(|(a, t)| {
+                (0..rows)
+                    .map(|r| {
+                        (0..t.image_cols.len())
+                            .map(|c| Datum::Int(100 * a as i64 + 10 * r + c as i64))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let (one, three) = (images(1), images(3));
+    for m in 1u32..1 << plain.len() {
+        let n = m.count_ones() as usize;
+        if plain.len() > ALL_WAYS && n > 2 && n < plain.len() {
+            continue;
+        }
+        let of = |images: &'_ [KeySet]| -> Vec<(String, Vec<Value>)> {
+            let set = plain.iter().enumerate().filter(|(b, _)| m >> b & 1 == 1);
+            let parts: Vec<_> = set.map(|(_, &a)| (a, &images[a])).collect();
+            LookupRun::new(p, &parts, usize::MAX)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let kind = if n == 1 { "lookup" } else { "combination" };
+        out.extend(of(&one).iter().map(|s| (kind, format!("{s:?}"))));
+        // (The keys of a set come in no order: the text alone.)
+        out.extend(of(&three).into_iter().map(|(sql, _)| (kind, sql)));
+    }
+}
+
+/// Chunks of `n`-column keys with every shape of key filter.
+fn chunks(n: usize) -> Vec<UnitChunk> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let key = |f: &dyn Fn(usize) -> Datum| -> Key { (0..n).map(f).collect() };
+    let mut out = vec![
+        UnitChunk::Keys(vec![key(&|i| Datum::Int(i as i64))]),
+        UnitChunk::Keys(vec![
+            key(&|i| Datum::Int(i as i64)),
+            key(&|i| Datum::Int(10 + i as i64)),
+            key(&|i| match i {
+                0 => Datum::Null,
+                _ => Datum::Int(20 + i as i64),
+            }),
+            key(&|i| Datum::Date(2024, 1, 2, 3, 4, i as u8, 0)),
+            key(&|i| Datum::Time(false, 0, 1, 2, i as u8, 5)),
+        ]),
+    ];
+    if n == 1 {
+        out.push(UnitChunk::Ints(vec![1, 2, 3, 4, 5, 9]));
+    }
+    out
+}
+
+/// The layout of `p` on a server that answers `ty` for every column.
+fn layout(p: &ViewPlan, ty: &str) -> Layout {
+    let hidden = p.unit_in_projection.iter().filter(|u| u.is_none()).count();
+    let names = (0..p.projection.len() + hidden)
+        .map(|i| format!("c{i}"))
+        .chain(p.lineage.iter().flat_map(|k| k.cols.clone()))
+        .chain(p.presence.iter().map(|x| x.name.clone()));
+    let cols = names
+        .map(|name| MvCol {
+            src_name: name.clone(),
+            name,
+            column_type: ty.into(),
+            data_type: ty.into(),
+            charset: None,
+            collation: None,
+            nullable: true,
+        })
+        .collect();
+    mv::layout_from(p, cols).unwrap()
+}
+
+/// The table a `CREATE TABLE` of the script makes, in schema `db`.
+fn table(ddl: &str) -> TableInfo {
+    let Some(Statement::CreateTable(ct)) = parse_sql(ddl, |p| p.parse_statement()) else {
+        panic!("not a CREATE TABLE: {ddl}");
+    };
+    let word = |o: &ObjectName| match o.0.last() {
+        Some(ObjectNamePart::Identifier(i)) => ident_name(i),
+        _ => panic!("{o}"),
+    };
+    let names: Vec<String> = ct.columns.iter().map(|c| ident_name(&c.name)).collect();
+    let at = |i: &Ident| {
+        let n = ident_name(i);
+        names.iter().position(|x| x.eq_ignore_ascii_case(&n)).unwrap()
+    };
+    let action = |a: &Option<ReferentialAction>| match a {
+        Some(ReferentialAction::Cascade) => FkAction::Cascade,
+        Some(ReferentialAction::SetNull) => FkAction::SetNull,
+        _ => FkAction::Restrict,
+    };
+    let mut t = TableInfo {
+        schema: "db".into(),
+        name: word(&ct.name),
+        columns: Vec::new(),
+        pk: Vec::new(),
+        unique_keys: Vec::new(),
+        cascades: Vec::new(),
+        is_view: false,
+        view_bases: Vec::new(),
+    };
+    for (i, c) in ct.columns.iter().enumerate() {
+        let ty = c.data_type.to_string().to_lowercase();
+        let data_type = ty.split(['(', ' ']).next().unwrap();
+        let text = ["char", "text", "enum", "set"]
+            .iter()
+            .any(|x| data_type.ends_with(x));
+        let (mut charset, mut collation) = (text.then(|| "utf8mb4".to_string()), None);
+        let (mut nullable, mut generated) = (true, None);
+        for o in &c.options {
+            match &o.option {
+                ColumnOption::NotNull => nullable = false,
+                ColumnOption::PrimaryKey(_) => t.pk = vec![i],
+                ColumnOption::Unique(_) => t.unique_keys.push(vec![i]),
+                ColumnOption::CharacterSet(x) => charset = Some(word(x)),
+                ColumnOption::Collation(x) => collation = Some(word(x)),
+                ColumnOption::Generated {
+                    generation_expr: Some(e),
+                    generation_expr_mode: mode,
+                    ..
+                } => {
+                    let expr = e.to_string();
+                    generated = Some(Generated {
+                        deps: generated_deps(&expr, &names),
+                        stored: matches!(mode, Some(GeneratedExpressionMode::Stored)),
+                        expr,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // (The default collation of a character set is the one the parameter leaves out.)
+        let default = charset.as_ref().map(|cs| format!("{cs}_general_ci"));
+        let collation = collation.or(default.clone());
+        let octets = ty.split(['(', ')']).nth(1).and_then(|n| n.parse().ok());
+        let mut col = Column::new(
+            &names[i],
+            data_type,
+            &ty,
+            charset.as_deref(),
+            collation.as_deref(),
+            octets,
+            false,
+        )
+        .with_default_collation(default.as_deref());
+        (col.nullable, col.generated) = (nullable, generated);
+        t.columns.push(col);
+    }
+    for c in &ct.constraints {
+        let cols = |cs: &[sqlparser::ast::IndexColumn]| -> Vec<usize> {
+            cs.iter()
+                .filter_map(|c| match &c.column.expr {
+                    sqlparser::ast::Expr::Identifier(i) => Some(at(i)),
+                    _ => None,
+                })
+                .collect()
+        };
+        match c {
+            TableConstraint::PrimaryKey(k) => t.pk = cols(&k.columns),
+            TableConstraint::Unique(k) => t.unique_keys.push(cols(&k.columns)),
+            TableConstraint::ForeignKey(k) => {
+                let (on_delete, on_update) = (action(&k.on_delete), action(&k.on_update));
+                if (on_delete, on_update) != (FkAction::Restrict, FkAction::Restrict) {
+                    t.cascades.push(ForeignKey {
+                        parent: ("db".into(), word(&k.foreign_table)),
+                        child_cols: k.columns.iter().map(at).collect(),
+                        parent_cols: k.referred_columns.iter().map(ident_name).collect(),
+                        on_delete,
+                        on_update,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for &k in &t.pk {
+        t.columns[k].nullable = false;
+    }
+    // Only a key of NOT NULL columns identifies a row.
+    let columns = &t.columns;
+    t.unique_keys
+        .retain(|k| k.iter().all(|&c| !columns[c].nullable));
+    t
+}
