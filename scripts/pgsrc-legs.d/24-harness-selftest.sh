@@ -2,7 +2,7 @@
 # ci-run-block: integration-pgsrc harness self-test (pg17 + pg18 + pg19, blocking)
 # HARNESS SELF-TEST
 #
-# (23) The harness itself (tests/pgsrc_harness.rs, PR S5a of the PostgreSQL source, #57): the same
+# (24) The harness itself (tests/pgsrc_harness.rs, PR S5a of the PostgreSQL source, #57): the same
 # three pins as the rows above, the same require-by-name gate. Every leg before this one drives a
 # piece of `src/pgsrc/` against a live server; this one drives the thing those legs and PR S5b's
 # five suites will stand on — `tests/common/pgsrc.rs`, the harness that hands a test a PostgreSQL
@@ -49,12 +49,23 @@
 #                           PR S5b's suites are built on ("the oracle is read from PG itself, so no
 #                           cross-engine type-map noise"), proved with no engine in sight so a later
 #                           red can only be about the views.
+#   the failed case       — the sentence this file makes about itself, tested: a case that PANICS —
+#                           the only shape a red leg has, since an assert is a `panic!` — still leaves
+#                           the server with no schema, no relation, no publication and no slot. The
+#                           case runs inside `pgsrc::with_fixture`, which copied the three names out
+#                           before the case began and drops them whatever the case did, then resumes
+#                           the panic; this row asserts BOTH halves, that the panic arrives with the
+#                           test's own message and that nothing of the case survives it. It is the
+#                           row that makes the paragraph below a fact rather than an intention, and
+#                           PR S5b's five suites are built on the same entry point.
 #
-# All six need a PostgreSQL SOURCE, so all six are legs of `pgsrc` alone: a group cell has no source
+# All seven need a PostgreSQL SOURCE, so all seven are legs of `pgsrc` alone: a group cell has no source
 # to create a slot on, and there each would only print a SKIP for the guard of #285 to turn red.
 # REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip of any one of them is a failure. Objects are
-# named per run (`lvt_<tag>_<6>`, `lvpub_<tag>_<6>`, and the slot of `slot_name`) and dropped before
-# the asserts, so a failure leaves no schema, publication or slot behind on the shared servers.
+# named per run (`lvt_<tag>_<6>`, `lvpub_<tag>_<6>`, and the slot of `slot_name`), so two legs on one
+# shared server never collide; and they are taken away by `pgsrc::with_fixture` around the case rather
+# than by each test after its asserts, which is what keeps a FAILURE from leaving a schema, a
+# publication or a WAL-pinning slot behind on those shared servers (the row above is the proof).
 #
 # One row of the PostgreSQL-as-source matrix. The step this file replaces is gone from
 # .github/workflows/ci.yml: scripts/ci-pgsrc-legs.sh sources this file for the generic
@@ -64,7 +75,7 @@
 PGSRC_LEG=harness-selftest
 PGSRC_MAJORS=(pg17 pg18 pg19)
 PGSRC_STRICT=pgsrc_
-PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_harness -- --color never --exact pgsrc_harness_descriptor_matches_the_server pgsrc_harness_trio_carries_the_full_old_image pgsrc_harness_slot_is_created_and_dropped pgsrc_harness_teardown_leaves_the_schema_clean pgsrc_harness_run_batches_writes_the_neutral_trio pgsrc_harness_oracle_view_reads_the_trio "
+PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_harness -- --color never --exact pgsrc_harness_descriptor_matches_the_server pgsrc_harness_trio_carries_the_full_old_image pgsrc_harness_slot_is_created_and_dropped pgsrc_harness_teardown_leaves_the_schema_clean pgsrc_harness_run_batches_writes_the_neutral_trio pgsrc_harness_oracle_view_reads_the_trio pgsrc_harness_a_failed_case_leaves_nothing_behind "
 PGSRC_UNITS="pgsrc"
 PGSRC_PATHS=(tests/pgsrc_harness.rs tests/common/pgsrc.rs)
 PGSRC_PATH_UNITS="base lts pgsrc"

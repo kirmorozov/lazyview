@@ -1,7 +1,7 @@
 //! The PostgreSQL-source harness itself (issue #57, PR S5a): the self-tests that make
 //! `tests/common/pgsrc.rs` a harness rather than a set of promises.
 //!
-//! A harness is the thing every later suite trusts, so what these six tests falsify is the
+//! A harness is the thing every later suite trusts, so what these seven tests falsify is the
 //! harness's own claims, asked of the SERVER — never against the module's own constants:
 //!
 //! - **the capability descriptor is the server's answer.** `pgsrc_harness_descriptor_matches_the_server`
@@ -29,16 +29,26 @@
 //!   not drifted apart, which is the day one view set stops meaning the same thing on both sides.
 //! - **the oracle reads a PostgreSQL source** (`pgsrc_harness_oracle_view_reads_the_trio`): the
 //!   view is created there, read there, and compared with what the same rows group to in Rust.
+//! - **a case that FAILS leaves nothing behind**
+//!   (`pgsrc_harness_a_failed_case_leaves_nothing_behind`): the one test here that panics on purpose,
+//!   because every promise above is worth nothing on the run that goes red — an assertion is a
+//!   `panic!`, so a test that cleans up after its asserts cleans up only when it passes. The case
+//!   runs inside [`common::pgsrc::with_fixture`], which holds the object names outside the case, so
+//!   the schema, the publication and the slot are gone before the panic is resumed; this test proves
+//!   the panic still arrives AND that the server then holds none of the four.
 //!
 //! The two corpus tests run through [`common::pgsrc::scenario_pg`], so they are also the wiring
 //! proof of that entry point: one run per PostgreSQL entry, side by side, a failure named with its
-//! flavor. Every test prints the descriptor of the server it ran on; every one SKIPs when the source
-//! list is empty, which is why `scripts/pgsrc-legs.d/24-harness-selftest.sh` pins
-//! `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=pgsrc_` — there, a skip is red.
+//! flavor. Each prints the descriptor of the server it ran on — which libtest shows on a red run, and
+//! on a green one only under `--nocapture`, the same way it treats a `println!` anywhere else. Every
+//! test SKIPs when the source list is empty, which is why
+//! `scripts/pgsrc-legs.d/24-harness-selftest.sh` pins `LAZYVIEW_TEST_REQUIRE_PG=1` and
+//! `LAZYVIEW_TEST_STRICT=pgsrc_` — there, a skip is red.
 
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
 use common::benchwork;
@@ -256,93 +266,93 @@ async fn pgsrc_harness_trio_carries_the_full_old_image() {
 /// The trio half of [`pgsrc_harness_trio_carries_the_full_old_image`], on one source's fixture.
 async fn trio_on_one_source(src: Source, fx: Fixture) -> Result<()> {
     let tables = fx.tables().await.unwrap();
-        assert_eq!(
-            tables, NEUTRAL_TABLES,
-            "[{}] {} holds {tables:?}, expected the neutral trio {NEUTRAL_TABLES:?}",
-            src.flavor, fx.schema
-        );
+    assert_eq!(
+        tables, NEUTRAL_TABLES,
+        "[{}] {} holds {tables:?}, expected the neutral trio {NEUTRAL_TABLES:?}",
+        src.flavor, fx.schema
+    );
 
-        // The PostgreSQL side of the trio, column by column, against the list the corpus writes
-        // from — the generator and the DDL have to name the same columns, in order.
-        for (table, cols) in NEUTRAL_COLUMNS {
-            let read = pgsrc::columns(fx.client(), &fx.schema, table)
-                .await
-                .with_context(|| format!("[{}] the columns of {}.{}", src.flavor, fx.schema, table))
-                .unwrap();
-            let names: Vec<String> = read.iter().map(|c| c.name.clone()).collect();
-            assert_eq!(
-                names,
-                cols.to_vec(),
-                "[{}] {}.{} has columns {names:?}, the corpus writes {cols:?}",
-                src.flavor,
-                fx.schema,
-                table
+    // The PostgreSQL side of the trio, column by column, against the list the corpus writes
+    // from — the generator and the DDL have to name the same columns, in order.
+    for (table, cols) in NEUTRAL_COLUMNS {
+        let read = pgsrc::columns(fx.client(), &fx.schema, table)
+            .await
+            .with_context(|| format!("[{}] the columns of {}.{}", src.flavor, fx.schema, table))
+            .unwrap();
+        let names: Vec<String> = read.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(
+            names,
+            cols.to_vec(),
+            "[{}] {}.{} has columns {names:?}, the corpus writes {cols:?}",
+            src.flavor,
+            fx.schema,
+            table
+        );
+    }
+
+    // The drift pin of the two spellings: every column the corpus writes has to be in the
+    // MySQL DDL of the same table too, or the two families' "neutral trio" have quietly become
+    // two schemas — and a view set that runs on one stops meaning anything on the other.
+    let mysql = benchwork::ddl();
+    for (table, cols) in NEUTRAL_COLUMNS {
+        let ddl = mysql
+            .iter()
+            .find(|d| d.contains(&format!("CREATE TABLE {table} (")))
+            .with_context(|| format!("benchwork's MySQL DDL has no {table}"))
+            .unwrap();
+        for col in cols {
+            // A WORD boundary, not the substring `" {col} "`: the first column of a table is
+            // preceded by `(` in this DDL text, so a substring test would miss exactly the one
+            // column every view's `WHERE id IN (…)` needs — and a pin that always passes on the
+            // column most likely to be renamed is worse than no pin.
+            let named = ddl
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|w| w == *col);
+            assert!(
+                named,
+                "{table}.{col} is in the PostgreSQL trio and in the corpus, but not a column of \
+                     benchwork's MySQL DDL of {table}: {ddl}"
             );
         }
+    }
 
-        // The drift pin of the two spellings: every column the corpus writes has to be in the
-        // MySQL DDL of the same table too, or the two families' "neutral trio" have quietly become
-        // two schemas — and a view set that runs on one stops meaning anything on the other.
-        let mysql = benchwork::ddl();
-        for (table, cols) in NEUTRAL_COLUMNS {
-            let ddl = mysql
-                .iter()
-                .find(|d| d.contains(&format!("CREATE TABLE {table} (")))
-                .with_context(|| format!("benchwork's MySQL DDL has no {table}"))
-                .unwrap();
-            for col in cols {
-                // A WORD boundary, not the substring `" {col} "`: the first column of a table is
-                // preceded by `(` in this DDL text, so a substring test would miss exactly the one
-                // column every view's `WHERE id IN (…)` needs — and a pin that always passes on the
-                // column most likely to be renamed is worse than no pin.
-                let named = ddl
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|w| w == *col);
-                assert!(
-                    named,
-                    "{table}.{col} is in the PostgreSQL trio and in the corpus, but not a column of \
-                     benchwork's MySQL DDL of {table}: {ddl}"
-                );
-            }
-        }
-
-        // The identity, from the server: `f` is the whole old row. Asked of every table the schema
-        // holds, which is how "on every created table" is checked instead of asserted.
-        let identities = fx.replica_identities().await.unwrap();
-        let named: Vec<String> = identities.keys().cloned().collect();
+    // The identity, from the server: `f` is the whole old row. Asked of every table the schema
+    // holds, which is how "on every created table" is checked instead of asserted.
+    let identities = fx.replica_identities().await.unwrap();
+    let named: Vec<String> = identities.keys().cloned().collect();
+    assert_eq!(
+        named, NEUTRAL_TABLES,
+        "[{}] relreplident answers for {named:?}; the fixture created {NEUTRAL_TABLES:?}",
+        src.flavor
+    );
+    for (table, ident) in &identities {
         assert_eq!(
-            named, NEUTRAL_TABLES,
-            "[{}] relreplident answers for {named:?}; the fixture created {NEUTRAL_TABLES:?}",
-            src.flavor
-        );
-        for (table, ident) in &identities {
-            assert_eq!(
-                ident, "f",
-                "[{}] {}.{} has relreplident {ident:?}, not 'f' (FULL): its UPDATE and DELETE \
+            ident, "f",
+            "[{}] {}.{} has relreplident {ident:?}, not 'f' (FULL): its UPDATE and DELETE \
                  records carry the key alone, so a feed on this stream cannot answer for the old \
                  row (D2.6, and the refusal in src/pgsrc/preflight.rs)",
-                src.flavor, fx.schema, table
-            );
-        }
-
-        // And the publication covers the trio, as the server sees it rather than as the fixture
-        // believes it.
-        let reader = fx.fresh_client().await.unwrap();
-        let published = published_tables(&reader, &fx.publication)
-            .await
-            .with_context(|| format!("[{}] who {} publishes", src.flavor, fx.publication))
-            .unwrap();
-        drop(reader);
-        assert_eq!(
-            published,
-            NEUTRAL_TABLES
-                .iter()
-                .map(|t| format!("{}.{}", fx.schema, t))
-                .collect::<Vec<String>>(),
-            "[{}] the publication covers {published:?}, expected the trio of {}",
-            src.flavor,
-            fx.schema
+            src.flavor, fx.schema, table
         );
+    }
+
+    // And the publication covers the trio, as the server sees it rather than as the fixture
+    // believes it.
+    let reader = fx.fresh_client().await.unwrap();
+    let published = published_tables(&reader, &fx.publication)
+        .await
+        .with_context(|| format!("[{}] who {} publishes", src.flavor, fx.publication))
+        .unwrap();
+    drop(reader);
+    assert_eq!(
+        published,
+        NEUTRAL_TABLES
+            .iter()
+            .map(|t| format!("{}.{}", fx.schema, t))
+            .collect::<Vec<String>>(),
+        "[{}] the publication covers {published:?}, expected the trio of {}",
+        src.flavor,
+        fx.schema
+    );
     Ok(())
 }
 
@@ -407,10 +417,7 @@ async fn pgsrc_harness_slot_is_created_and_dropped() {
             src.flavor
         );
         if let Err(e) = gone {
-            panic!(
-                "[{}] the fixture's teardown failed: {e:#}",
-                src.flavor
-            );
+            panic!("[{}] the fixture's teardown failed: {e:#}", src.flavor);
         }
         let (plugin, kind, database, active) = while_alive.unwrap_or_else(|| {
             panic!(
@@ -706,7 +713,7 @@ fn pgsrc_harness_oracle_view_reads_the_trio() {
 }
 
 /// The grouped shape — the one every grouped view of the plan's shape list rests on — over the trio.
-async fn oracle_over_the_trio(src: Source, fx: Fixture) -> Result<()> {
+async fn oracle_over_the_trio(src: Source, mut fx: Fixture) -> Result<()> {
     let mut run = NeutralRun::new(common::derive_seed(common::base_seed(), "orcl-corpus"));
     let ops = pgsrc::run_batches(fx.client_mut(), &mut run, 2, pgsrc::rows(30)).await?;
 
@@ -796,4 +803,147 @@ async fn oracle_over_the_trio(src: Source, fx: Fixture) -> Result<()> {
         items.rows.len()
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. The promise the leg's own header makes: a failed case leaves nothing behind
+// ---------------------------------------------------------------------------------------------
+
+/// The sentence in `scripts/pgsrc-legs.d/24-harness-selftest.sh` that says a failure "leaves no
+/// schema, publication or slot behind", tested against the server.
+///
+/// This is the one test here that fails ON PURPOSE, and the only one that tests the harness's
+/// behaviour under its own red: every other test passes or fails on what the server says about the
+/// objects, and none of them notices a teardown that never ran. A leaked slot is the expensive
+/// failure of a shared test server — it pins WAL for every other leg on that machine — and it is
+/// invisible on the run that causes it, which is why this promise is proven by a `panic!` rather
+/// than asserted in a comment.
+///
+/// It drives [`pgsrc::with_fixture`] and not `Fixture::teardown` directly: `teardown` is what
+/// [`pgsrc_harness_teardown_leaves_the_schema_clean`] covers on the happy path, and the helper is
+/// the door PR S5b's five suites walk through, so a guarantee that only holds when a test remembers
+/// to call something is worth nothing.
+#[tokio::test]
+async fn pgsrc_harness_a_failed_case_leaves_nothing_behind() {
+    const TEST: &str = "pgsrc_harness_a_failed_case_leaves_nothing_behind";
+    /// In the panic's own message, and then in what this test looks for: the resumed panic has to
+    /// carry the case's words, or a harness that swallowed failures would still look clean.
+    const LEAK_PROBE: &str = "leak-probe: this case fails on purpose";
+
+    let Some(sources) = pgsrc::servers_or_skip(TEST).await else {
+        return;
+    };
+    for src in sources {
+        // What the case saw before it died. It has to live out here: a panic destroys everything the
+        // case owned, including the fixture whose names this test must then go and look for.
+        let seen: Arc<Mutex<Option<Left>>> = Arc::new(Mutex::new(None));
+        let seen_in = Arc::clone(&seen);
+        let body_src = src.clone();
+        // The case runs in a task of its own on purpose: the panic `with_fixture` resumes then
+        // arrives as a `JoinError`, which is how this test can be handed the panic and still go on
+        // to ask the server what survived.
+        let spawned = tokio::spawn(async move {
+            // Annotated, because the case's last statement is a `panic!` and `with_fixture` is
+            // generic over what the case returns: without this the compiler is left guessing what
+            // the never-type of a deliberately failing case should become.
+            let outcome: Result<()> = pgsrc::with_fixture(&body_src, "leak", move |mut fx| {
+                let seen_in = Arc::clone(&seen_in);
+                async move {
+                    *seen_in.lock().unwrap() = Some(Left {
+                        schema: fx.schema.clone(),
+                        publication: fx.publication.clone(),
+                        slot: fx.slot.clone(),
+                    });
+                    // Rows first: an empty schema is easy to leave behind, a schema holding a corpus
+                    // is what makes "left nothing" a claim instead of a tautology.
+                    let mut run =
+                        NeutralRun::new(common::derive_seed(common::base_seed(), "leak-corpus"));
+                    pgsrc::run_batches(fx.client_mut(), &mut run, 1, pgsrc::rows(10)).await?;
+                    panic!("{LEAK_PROBE}");
+                }
+            })
+            .await;
+            outcome
+        })
+        .await;
+
+        // (1) the case's panic reached the caller, with its own message.
+        let err = spawned.err().expect(
+            "the panicking case returned Ok: with_fixture swallowed the failure, so a leg could \
+             go green on a body that never finished",
+        );
+        assert!(
+            err.is_panic(),
+            "the case's failure reached the caller as {err}, not as a panic — the teardown still \
+             ran, but libtest would never have shown the test's own message"
+        );
+        let said = common::panic_msg(err.into_panic());
+        assert!(
+            said.contains(LEAK_PROBE),
+            "the resumed panic lost what the case said (looking for {LEAK_PROBE:?} in {said:?})"
+        );
+
+        // (2) and the server holds none of what it made.
+        let seen = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the case died before it recorded its own objects: nothing was checked");
+        let c = src.client().await.unwrap();
+        let schemas = leftover(
+            &c,
+            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_namespace WHERE nspname = $1::text",
+            &seen.schema,
+            "schema",
+        )
+        .await
+        .unwrap();
+        let rels = leftover(
+            &c,
+            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1::text",
+            &seen.schema,
+            "relation",
+        )
+        .await
+        .unwrap();
+        let pubs = leftover(
+            &c,
+            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication WHERE pubname = $1::text",
+            &seen.publication,
+            "publication",
+        )
+        .await
+        .unwrap();
+        let slots = leftover(
+            &c,
+            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots \
+              WHERE slot_name = $1::text",
+            &seen.slot,
+            "slot",
+        )
+        .await
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            (schemas, rels, pubs, slots),
+            (0, 0, 0, 0),
+            "[{}] a case that panicked left {schemas} schema row(s), {rels} relation(s), {pubs} \
+             publication(s) and {slots} slot(s) of {} behind: the slot is the one that pins WAL for \
+             every other leg on this server",
+            src.flavor, seen.schema
+        );
+        println!(
+            "[{}/leak] a case that panicked ({} row operations written) left 0 of 4 objects behind",
+            src.flavor, LEAK_PROBE
+        );
+    }
+}
+
+/// The three names of the fixture the panicking case made, kept by the test rather than by the case.
+#[derive(Clone)]
+struct Left {
+    schema: String,
+    publication: String,
+    slot: String,
 }

@@ -464,7 +464,7 @@ impl Fixture {
             slot: slot.clone(),
         };
         let client = source.client().await?;
-        match build(client, source, &schema, &publication, &slot).await {
+        match Self::build(client, source, &schema, &publication, &slot).await {
             Ok(client) => Ok(Fixture {
                 source: source.clone(),
                 schema,
@@ -765,7 +765,11 @@ impl Teardown {
         // caller's stays usable for the schema below.
         match self.reopen().await {
             Ok(own) => {
-                if let Err(e) = self.drop_slot(own).await.context("dropping the harness slot during teardown") {
+                if let Err(e) = self
+                    .drop_slot(own)
+                    .await
+                    .context("dropping the harness slot during teardown")
+                {
                     if first.is_none() {
                         first = Some(e);
                     }
@@ -810,9 +814,9 @@ impl Teardown {
             || {
                 let (dsn, slot) = (dsn.clone(), slot.clone());
                 async move {
-                    let c = connect(&dsn)
-                        .await
-                        .map_err(|e| anyhow!("a session to read the slot's active column: {e:#}"))?;
+                    let c = connect(&dsn).await.map_err(|e| {
+                        anyhow!("a session to read the slot's active column: {e:#}")
+                    })?;
                     let row = c
                         .query_one(
                             "SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots \
