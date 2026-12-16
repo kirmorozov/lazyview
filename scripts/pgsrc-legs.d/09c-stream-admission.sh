@@ -12,8 +12,11 @@
 # trusting the code that just produced it. The reader asks the two gates in
 # `PgReader::connect` in one fixed order — `resume::verdict` on the cluster the saved cursor names,
 # then `slot::admission` on the row — both before `START_REPLICATION`, one function and one call site
-# each (lv-super's ruling of 2026-12-15), which is why three of the legs below refuse to let the SLOT
-# gate be the thing that stopped their stream.
+# each: the identity check runs in front of the slot check, so the two can never disagree about what a
+# saved position means. That order is why the two legs below ask the product's own `slot::admission`
+# about the same row and position FIRST and pin that it answered `Usable` — the stop they assert cannot
+# be the slot gate's doing, and a stream resumed on another cluster's position is exactly what the
+# identity gate alone stands between.
 #
 #   - `pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made`: a saved cursor and no row of
 #     our name. The half that needs the server is the second assert — before S3c this reader CREATED the

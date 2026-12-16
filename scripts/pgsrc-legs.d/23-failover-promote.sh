@@ -7,7 +7,7 @@
 # physical standby, and the standby is then PROMOTED FOR REAL with `pg_promote`. What is asserted is
 # the gap: rows written on the primary and NEVER consumed there must still decode out of the resumed
 # slot on the NEW primary, at or past the position the old primary confirmed, with `wal_status` still
-# reservable — the silent-gap class finding A-01 exists to catch, and the reason the primary keeps its
+# reservable — the silent-gap class the resume gates exist to catch, and the reason the primary keeps its
 # own half of `synchronized_standby_slots` (it is what retains the WAL the standby's synchronized copy
 # still needs). Server identity is proven with it: the promoted node's timeline id grows by exactly
 # one and its `NNNNNNNN.history` file names the timeline it branched from and the switch-point LSN.

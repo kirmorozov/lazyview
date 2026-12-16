@@ -19,10 +19,12 @@
 #     side" is a position that exists rather than a number the test made up), and the leg reads that row
 #     back ABSENT from the new primary, which is what makes the stop the right answer instead of a
 #     precaution. Its line names the switch point, the gone position, and the rebuild-once way out;
-#   - and the ORDER of the gates is pinned, not assumed: the same row and the same position asked of
-#     `slot::admission` alone answer `Recreated` — "someone advanced the slot behind lazyview's back",
-#     the wrong diagnosis for a topology change — so the leg asserts the run got the IDENTITY's line.
-#     lv-super's ruling of 2026-12-15, in one assert.
+#   - and the ORDER of the gates is pinned, not assumed: asked about that same row and position ALONE,
+#     `slot::admission` answers `Usable` — the row is there, it is ours, its WAL is reservable and its
+#     flush position sits BEHIND the saved one, which is the shape a resume wants. The slot says nothing
+#     about another branch, so without the identity gate in front of it the run would have sent
+#     `START_REPLICATION ... AT <pos>` for a position this timeline does not mean. The leg pins that
+#     `Usable` beside the branch line the run actually got, which is the only proof the order is real.
 #
 # WHY A ROW OF ITS OWN, WHEN 23 ALREADY PROMOTES. A standby is promotable once per pair: the trio has to
 # come back from scratch (`scripts/pg-ha-pair.sh reset`), so 23 and this row cannot share a bring-up,
