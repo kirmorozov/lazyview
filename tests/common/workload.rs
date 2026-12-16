@@ -1804,3 +1804,353 @@ pub async fn run_until_stopped(
     }
     Ok(total)
 }
+
+// ---------------------------------------------------------------------------------------------
+// The neutral trio — the corpus a PostgreSQL source writes (issue #57, PR S5a)
+// ---------------------------------------------------------------------------------------------
+
+/// The three neutral tables a live corpus writes when it does not need the e-commerce schema:
+/// `entities` the parent, `items` and `links` its `ON DELETE CASCADE` children. The names are the
+/// owner's rule (PR1: neutral names, nothing that reads like a customer's domain), and they are the
+/// same three [`super::benchwork`]'s throughput shapes drive, so ONE view set describes a workload on
+/// either side of the family seam: the suites over a PostgreSQL source (PR S5b) and the bench shapes
+/// over a MySQL-family one read the same tables.
+///
+/// The DDL is each family's own (types and quoting differ), so this file holds the PostgreSQL
+/// spelling next to these names and [`super::benchwork::ddl`] holds the MySQL one. What must not
+/// drift between the two is the SHAPE — the three names, the column names, the two cascades — and
+/// `tests/pgsrc_harness.rs::pgsrc_harness_run_batches_writes_the_neutral_trio` is what pins it: every
+/// column this list declares has to appear in the MySQL DDL text of the same table.
+pub const NEUTRAL_TABLES: [&str; 3] = ["entities", "items", "links"];
+
+/// The trio's column names in declaration order — the list a view's `SELECT` may read on either
+/// family, and the list the harness pins the server's own columns against.
+pub const NEUTRAL_COLUMNS: [(&str, &[&str]); 3] = [
+    ("entities", &["id", "name", "region", "score"]),
+    ("items", &["id", "entity_id", "cat", "price", "qty", "note"]),
+    ("links", &["id", "entity_id", "item_id", "kind"]),
+];
+
+/// The value pools the trio draws from. Deliberately ASCII and quote-free: the statements are
+/// portable text both families' servers run verbatim, and a quote would need a spelling difference
+/// the corpus has no reason to carry.
+const TRIO_CATS: [&str; 8] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
+const TRIO_REGIONS: [&str; 6] = ["r1", "r2", "r3", "r4", "r5", "r6"];
+const TRIO_KINDS: [&str; 4] = ["k1", "k2", "k3", "k4"];
+const TRIO_NOTES: [&str; 4] = ["new", "held", "sent", "x"];
+
+/// The trio's DDL for a PostgreSQL source, schema-qualified: the same columns as
+/// [`super::benchwork::ddl`]'s MySQL text (`DECIMAL(10,2)` → `numeric(10,2)`, `TINYINT`/`INT` →
+/// `integer`/`bigint`, nothing else changes) and the same two cascades — deleting an `entities` row
+/// takes its `items` and their `links`; deleting an `items` row takes its `links`. A PostgreSQL
+/// server logs those cascades as rows of its own in the stream
+/// (`SourceCaps::cascades_logged`, `src/source/postgres/mod.rs`), which is one reason the corpus
+/// writes through cascades rather than only beside them.
+///
+/// `REPLICA IDENTITY FULL` is NOT in here: a table's identity is the source harness's business
+/// ([`super::pgsrc::Fixture`] sets it on every table it creates, and a self-test reads it back off
+/// the server), not the workload's.
+pub fn neutral_ddl_pg(schema: &str) -> Vec<String> {
+    let s = super::pgsrc::qid(schema);
+    vec![
+        format!(
+            "CREATE TABLE {s}.entities (id bigint PRIMARY KEY, name varchar(24) NOT NULL, \
+             region varchar(6) NOT NULL, score integer NOT NULL DEFAULT 0)"
+        ),
+        format!(
+            "CREATE TABLE {s}.items (id bigint PRIMARY KEY, entity_id bigint NOT NULL, \
+             cat varchar(4) NOT NULL, price numeric(10,2) NOT NULL, qty integer NOT NULL, \
+             note varchar(24) NULL, \
+             CONSTRAINT lv_items_entity FOREIGN KEY (entity_id) \
+             REFERENCES {s}.entities (id) ON DELETE CASCADE)"
+        ),
+        format!(
+            "CREATE TABLE {s}.links (id bigint PRIMARY KEY, entity_id bigint NOT NULL, \
+             item_id bigint NOT NULL, kind varchar(6) NOT NULL, \
+             CONSTRAINT lv_links_entity FOREIGN KEY (entity_id) \
+             REFERENCES {s}.entities (id) ON DELETE CASCADE, \
+             CONSTRAINT lv_links_item FOREIGN KEY (item_id) \
+             REFERENCES {s}.items (id) ON DELETE CASCADE)"
+        ),
+    ]
+}
+
+/// What the trio holds after a round: the generator's own bookkeeping, which a suite compares with
+/// the server's counts. `i64` because that is what `count(*)` answers on either side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeutralCounts {
+    pub entities: i64,
+    pub items: i64,
+    pub links: i64,
+}
+
+/// One round's write: the statements, in the order they must run, and what they are worth.
+pub struct NeutralBatch {
+    /// The round's statements, WITHOUT any `BEGIN`/`COMMIT`: the caller wraps them in one
+    /// transaction, because for a PostgreSQL source the transaction boundary is what the stream's
+    /// `Begin`/`Commit` records carry — a corpus that wrote each statement in its own transaction
+    /// would be exercising a shape no engine ever sees.
+    pub stmts: Vec<String>,
+    /// The row-level operations the round performs, cascade rows included (the number a suite prints
+    /// as its write budget, and the number of rows the stream then has to carry).
+    pub row_ops: usize,
+    /// What the three tables hold after the round.
+    pub live: NeutralCounts,
+}
+
+/// The trio's writer, seeded once: [`NeutralRun::round`] hands out round after round, and two runs
+/// of one seed write the same rows in the same order. That determinism is the point — it is what
+/// lets PR S5b compare two engines' views of one stream, and what makes a failed leg reproducible
+/// from `LAZYVIEW_TEST_SEED` alone.
+///
+/// Ids are monotonic per table and never reused after a delete (the rule [`super::benchwork`]'s write
+/// plans keep too: a reused id lets a stale view look right by colliding with an old row).
+pub struct NeutralRun {
+    rng: Gen,
+    next_entity: i64,
+    next_item: i64,
+    next_link: i64,
+    /// Live ids in insertion order, so a round's victims are a function of the seed and the round
+    /// and never of a hash map's iteration order.
+    entities: Vec<i64>,
+    items: Vec<i64>,
+    /// Each live entity's live items, and each live item's live links: what a cascade takes, which
+    /// is why [`NeutralBatch::live`] can be the generator's answer rather than a second query.
+    items_of: BTreeMap<i64, Vec<i64>>,
+    links_of: BTreeMap<i64, Vec<i64>>,
+}
+
+impl NeutralRun {
+    /// A writer whose first round follows from `seed` alone.
+    pub fn new(seed: u64) -> NeutralRun {
+        NeutralRun {
+            rng: Gen::new(seed ^ 0x9E37_79B9_7F4A_7C15),
+            next_entity: 1,
+            next_item: 1,
+            next_link: 1,
+            entities: Vec::new(),
+            items: Vec::new(),
+            items_of: BTreeMap::new(),
+            links_of: BTreeMap::new(),
+        }
+    }
+
+    /// What the three tables hold right now, per this writer's own bookkeeping.
+    pub fn counts(&self) -> NeutralCounts {
+        NeutralCounts {
+            entities: self.entities.len() as i64,
+            items: self.items.len() as i64,
+            links: self.links_of.values().map(|v| v.len() as i64).sum::<i64>(),
+        }
+    }
+
+    /// The next round: fresh rows in all three tables, updates in two of them, and deletes that
+    /// cross both cascades. `rows` is the round's target size (the caller scales it), not a promise:
+    /// every table gets at least one row either way, so a run with `LAZYVIEW_TEST_SCALE` below 1
+    /// still exercises every table, both cascades and the nullable `items.note`.
+    pub fn round(&mut self, rows: usize) -> NeutralBatch {
+        let rows = rows.max(1);
+        let n_entities = (rows / 10).max(1);
+        let n_items = (rows / 4).max(1);
+        let n_links = (rows / 4).max(1);
+        let mut stmts: Vec<String> = Vec::new();
+        let mut row_ops = 0usize;
+
+        // 1. Parents first: a child's FK has to find its entity inside this same transaction.
+        let mut fresh_entities: Vec<i64> = Vec::with_capacity(n_entities);
+        let mut values = Vec::with_capacity(n_entities);
+        for _ in 0..n_entities {
+            let id = self.next_entity;
+            self.next_entity += 1;
+            let region = *self.rng.pick(&TRIO_REGIONS);
+            let score = self.rng.range(0, 999);
+            values.push(format!("({id}, 'e{id}', '{region}', {score})"));
+            self.entities.push(id);
+            self.items_of.insert(id, Vec::new());
+            fresh_entities.push(id);
+        }
+        stmts.push(format!(
+            "INSERT INTO entities (id, name, region, score) VALUES {}",
+            values.join(", ")
+        ));
+        row_ops += fresh_entities.len();
+
+        // 2. Items: half hung on this round's entities, half on an older one, so a fresh parent and
+        //    a long-lived one both stand in front of the stream in the same transaction.
+        let older = self.entities.len() - fresh_entities.len();
+        let mut fresh_items: Vec<(i64, i64)> = Vec::with_capacity(n_items);
+        let mut values = Vec::with_capacity(n_items);
+        for i in 0..n_items {
+            let id = self.next_item;
+            self.next_item += 1;
+            let parent = if i % 2 == 0 || older == 0 {
+                let idx = self.rng.range(0, (fresh_entities.len() - 1) as i64) as usize;
+                fresh_entities[idx]
+            } else {
+                let idx = self.rng.range(0, (older - 1) as i64) as usize;
+                self.entities[idx]
+            };
+            let cat = *self.rng.pick(&TRIO_CATS);
+            let price = format!("{}.{}", self.rng.range(1, 999), self.rng.range(0, 99));
+            let qty = self.rng.range(0, 500);
+            // The nullable column, driven every round: the first row of every batch leaves `note`
+            // NULL (lv-super's rule that a nullable column has a live case — and the shape the
+            // old-image path cares about most, since a NULL is the value a short image cannot hide).
+            let note = if i == 0 || self.rng.chance(0.3) {
+                "NULL".to_string()
+            } else {
+                format!("'{}'", self.rng.pick(&TRIO_NOTES))
+            };
+            values.push(format!("({id}, {parent}, '{cat}', {price}, {qty}, {note})"));
+            self.items.push(id);
+            if let Some(v) = self.items_of.get_mut(&parent) {
+                v.push(id);
+            }
+            self.links_of.insert(id, Vec::new());
+            fresh_items.push((id, parent));
+        }
+        stmts.push(format!(
+            "INSERT INTO items (id, entity_id, cat, price, qty, note) VALUES {}",
+            values.join(", ")
+        ));
+        row_ops += fresh_items.len();
+
+        // 3. Links, each pointing at an item of this round or an older one — and at that item's own
+        //    entity, so the two cascades of one row are the same cascade.
+        let live_items = self.live_items();
+        let mut values = Vec::with_capacity(n_links);
+        for i in 0..n_links {
+            let id = self.next_link;
+            self.next_link += 1;
+            let pool: &[(i64, i64)] = if i % 2 == 0 || fresh_items.is_empty() {
+                &live_items
+            } else {
+                &fresh_items
+            };
+            let (item_id, entity_id) = *self.rng.pick(pool);
+            let kind = *self.rng.pick(&TRIO_KINDS);
+            values.push(format!("({id}, {entity_id}, {item_id}, '{kind}')"));
+            if let Some(v) = self.links_of.get_mut(&item_id) {
+                v.push(id);
+            }
+        }
+        stmts.push(format!(
+            "INSERT INTO links (id, entity_id, item_id, kind) VALUES {}",
+            values.join(", ")
+        ));
+        row_ops += n_links;
+
+        // 4. Updates: the columns a grouped view reads, in both parent and child.
+        let items_now = self.items.clone();
+        for _ in 0..(n_items / 3).max(1) {
+            let id = self.pick(&items_now);
+            let qty = self.rng.range(0, 500);
+            let price = format!("{}.{}", self.rng.range(1, 999), self.rng.range(0, 99));
+            stmts.push(format!(
+                "UPDATE items SET qty = {qty}, price = {price} WHERE id = {id}"
+            ));
+            row_ops += 1;
+        }
+        let entities_now = self.entities.clone();
+        for _ in 0..(n_entities / 2).max(1) {
+            let id = self.pick(&entities_now);
+            let score = self.rng.range(0, 999);
+            stmts.push(format!(
+                "UPDATE entities SET score = {score} WHERE id = {id}"
+            ));
+            row_ops += 1;
+        }
+
+        // 5. Deletes across both cascades: some items on their own (their links go with them) and
+        //    one entity whose whole subtree goes. `row_ops` counts the cascade rows because the
+        //    stream carries them as rows of its own, and [`NeutralBatch::live`] is the bookkeeping
+        //    a suite compares with the server's own counts.
+        let mut gone_items: Vec<i64> = Vec::new();
+        let item_pool = self.items.clone();
+        for _ in 0..(n_items / 8).max(1) {
+            if item_pool.is_empty() {
+                break;
+            }
+            let id = self.pick(&item_pool);
+            if gone_items.contains(&id) {
+                continue;
+            }
+            row_ops += 1 + self.links_of.remove(&id).unwrap_or_default().len();
+            gone_items.push(id);
+        }
+        if !gone_items.is_empty() {
+            stmts.push(format!(
+                "DELETE FROM items WHERE id IN ({})",
+                joined(&gone_items)
+            ));
+            self.items.retain(|i| !gone_items.contains(i));
+            for v in self.items_of.values_mut() {
+                v.retain(|i| !gone_items.contains(i));
+            }
+        }
+        // Never the last entity: a later round's child needs a parent to hang on.
+        let mut gone_entities: Vec<i64> = Vec::new();
+        let mut cascaded: Vec<i64> = Vec::new();
+        let entity_pool = self.entities.clone();
+        for _ in 0..(n_entities / 5).max(1) {
+            if entity_pool.len() - gone_entities.len() < 2 {
+                break;
+            }
+            let id = self.pick(&entity_pool);
+            if gone_entities.contains(&id) {
+                continue;
+            }
+            let items = self.items_of.remove(&id).unwrap_or_default();
+            for it in &items {
+                row_ops += 1 + self.links_of.remove(it).unwrap_or_default().len();
+            }
+            row_ops += 1; // the entity row itself
+            gone_entities.push(id);
+            cascaded.extend(items);
+        }
+        if !gone_entities.is_empty() {
+            stmts.push(format!(
+                "DELETE FROM entities WHERE id IN ({})",
+                joined(&gone_entities)
+            ));
+            self.entities.retain(|e| !gone_entities.contains(e));
+            self.items.retain(|i| !cascaded.contains(i));
+            for v in self.items_of.values_mut() {
+                v.retain(|i| !cascaded.contains(i));
+            }
+        }
+
+        NeutralBatch {
+            stmts,
+            row_ops,
+            live: self.counts(),
+        }
+    }
+
+    /// `(item id, its entity id)` for every live item — the pool a link draws from.
+    fn live_items(&self) -> Vec<(i64, i64)> {
+        self.items_of
+            .iter()
+            .flat_map(|(e, items)| items.iter().map(move |i| (*i, *e)))
+            .collect()
+    }
+
+    /// One id of `pool`, chosen by the run's own rng (so a victim list is reproducible). Callers
+    /// pass a copy: `pool` may not borrow `self` while the rng half of `self` is being advanced.
+    fn pick(&mut self, pool: &[i64]) -> i64 {
+        debug_assert!(!pool.is_empty(), "a victim pool is never empty here");
+        if pool.is_empty() {
+            return 0;
+        }
+        let i = self.rng.random_range(0..pool.len());
+        pool[i]
+    }
+}
+
+/// A `WHERE id IN (…)` list, spelled the same way on both families.
+fn joined(ids: &[i64]) -> String {
+    ids.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
