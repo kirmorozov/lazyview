@@ -1197,12 +1197,13 @@ mod tests {
         let host_text = meminfo(1024 * 1024);
         let (m, log) = captured_logs(|| {
             let mut host = Host::with(Some(&host_text));
+            let mut host_reader = host.reader();
             MemoryBudget::resolve_from(
                 Some(over),
                 &CgroupPaths::default(),
                 Path::new(MEMINFO_PATH),
                 &mut reader(&[]),
-                &mut host.reader(),
+                &mut host_reader,
             )
         });
         assert_eq!(
@@ -1238,12 +1239,13 @@ mod tests {
         // the deviation, not about the setting existing.
         let (_, log) = captured_logs(|| {
             let mut host = Host::with(Some(&host_text));
+            let mut host_reader = host.reader();
             MemoryBudget::resolve_from(
                 Some(512 * MIB),
                 &CgroupPaths::default(),
                 Path::new(MEMINFO_PATH),
                 &mut reader(&[]),
-                &mut host.reader(),
+                &mut host_reader,
             )
         });
         assert!(
@@ -1253,12 +1255,13 @@ mod tests {
         // And a host that cannot answer cannot object either: kept, and silent.
         let (m, log) = captured_logs(|| {
             let mut host = Host::with(None);
+            let mut host_reader = host.reader();
             MemoryBudget::resolve_from(
                 Some(over),
                 &CgroupPaths::default(),
                 Path::new(MEMINFO_PATH),
                 &mut reader(&[]),
-                &mut host.reader(),
+                &mut host_reader,
             )
         });
         assert_eq!((m.source, m.total), (BudgetSource::Env, over));
@@ -1348,7 +1351,7 @@ mod tests {
     #[test]
     fn the_meminfo_path_is_injectable() {
         let asked = RefCell::new(Vec::new());
-        let answer = {
+        let mut answer = {
             let asked = &asked;
             move |p: &Path| {
                 asked.borrow_mut().push(p.to_path_buf());
