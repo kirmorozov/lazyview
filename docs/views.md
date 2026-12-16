@@ -846,9 +846,15 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    does not carry is built; one lazyview built and the definition no longer declares is dropped;
    and the hand-made indexes a rebuild of the previous run read off the table it replaced and had
    not created yet are created from `_lazyview_state.carry_indexes`, with the one line above
-   naming them. A declaration the target refused is not tried again — its `failed_indexes` record
-   says so — but it is said again: one `ERROR` line per broken declaration per target, in the same
-   words the pass used when the declaration first appeared, so grepping one phrase finds both
+   naming them. On a PostgreSQL target a start only reads the table's index set and records what it
+   lacks in `pending_indexes`; the statements are the live pass's, sent while the service already
+   serves (`reconcile_target`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)). `CREATE INDEX
+   CONCURRENTLY` and `DROP INDEX CONCURRENTLY` wait for other sessions' transactions, up to the
+   session's `lock_timeout` (60 s) per statement, and a start that waited with them would answer
+   nothing for that long ([`prepare_session`](../src/target/decls.rs), #782). A declaration the target
+   refused is not tried again — its `failed_indexes` record says so — but it is said again: one
+   `ERROR` line per broken declaration per target, in the same words the pass used when the
+   declaration first appeared, so grepping one phrase finds both
    (`load_idx_records`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)).
 4. **While it runs, on a period.** The recheck period (8 s, `RECHECK`,
    [`src/engine/indexes.rs`](../src/engine/indexes.rs)) is what
@@ -1062,7 +1068,9 @@ target's record stands, the pass is retried on its backoff, and the other target
 It names every declaration the table does not carry, the `FULLTEXT` and the declared key awaiting
 their rebuild included; an index the view no longer declares is not owed (the pass drops an extra
 key in silence, and a removed declaration clears its record); and a record survives the restart, so
-a run that died with one of its statements in flight still names what it owes after the start.
+a run that died with one of its statements in flight still names what it owes after the start. The
+record of a start is written before the service serves, so `GET /stats` names an index owed at a
+start from the first answer that lists the view.
 Three readouts say the same thing:
 
 | Readout | What it says |
