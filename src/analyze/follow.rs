@@ -9,9 +9,7 @@ use sqlparser::ast::{
 };
 
 use super::*;
-use crate::analyzer::{
-    binary, call, cast, exists, is_in, number, table_factor,
-};
+use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
 use crate::dialect::text::{
     keys_place, nth_place, rows as changed_rows, select, template, Statement, Template,
 };
@@ -320,9 +318,10 @@ pub(crate) fn alias_column(a: &AliasPlan, c: usize) -> Expr {
 /// hops at once, its rows labelled with the branch.
 pub(crate) fn labelled(hop: Statement) -> Statement {
     let name = || qident(&format!("t{}", nth_place()));
-    let all = SelectItemQualifiedWildcardKind::ObjectName(ObjectName(vec![
-        ObjectNamePart::Identifier(name()),
-    ]));
+    let all =
+        SelectItemQualifiedWildcardKind::ObjectName(ObjectName(vec![ObjectNamePart::Identifier(
+            name(),
+        )]));
     let items = vec![
         SelectItem::ExprWithAlias {
             expr: nth_place(),

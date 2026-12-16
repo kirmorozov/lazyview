@@ -20,7 +20,9 @@ use sqlparser::ast::{
 use super::read::LookupRun;
 use crate::access::{AccessPlan, Path};
 use crate::accumulate::{KeySet, UnitChunk};
-use crate::analyze::{definition_hash, follow, ident_name, parse_definition, parse_sql, Mode, ViewPlan};
+use crate::analyze::{
+    definition_hash, follow, ident_name, parse_definition, parse_sql, Mode, ViewPlan,
+};
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
 use crate::datum::{Datum, Key};
 use crate::exec::Dedup;

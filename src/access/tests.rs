@@ -9,7 +9,6 @@ fn plan(sql: &str) -> ViewPlan {
     plan_block(&d, "db", &linked_catalog()).unwrap()
 }
 
-
 /// `alias`.`col`.
 fn column(alias: &str, col: &str) -> sqlparser::ast::Expr {
     let part = |s: &str| crate::analyze::qident(s);
@@ -178,16 +177,24 @@ fn one_hop_reaches_the_full_id() {
             assert_eq!(h.positions, vec![0]);
             assert_eq!(h.aliases, vec![0]);
             assert!(
-                h.select.to_string().starts_with("SELECT DISTINCT `i`.`kind_id`"),
+                h.select
+                    .to_string()
+                    .starts_with("SELECT DISTINCT `i`.`kind_id`"),
                 "{}",
                 h.select
             );
             assert!(
-                h.select.to_string().ends_with("FROM `db`.`items` AS `i` WHERE true AND ?"),
+                h.select
+                    .to_string()
+                    .ends_with("FROM `db`.`items` AS `i` WHERE true AND ?"),
                 "{}",
                 h.select
             );
-            assert!(!h.select.to_string().contains("`item_links`"), "{}", h.select);
+            assert!(
+                !h.select.to_string().contains("`item_links`"),
+                "{}",
+                h.select
+            );
             assert_eq!(h.partner_cols, vec![(0, 1)]);
         }
         other => panic!("expected a hop, got {other:?}"),
@@ -215,7 +222,9 @@ fn two_hops_through_two_tables() {
             );
             assert!(!h.select.to_string().contains("`owners`"), "{}", h.select);
             assert!(
-                h.select.to_string().contains("`l`.`parent_id` = `i`.`kind_id`"),
+                h.select
+                    .to_string()
+                    .contains("`l`.`parent_id` = `i`.`kind_id`"),
                 "{}",
                 h.select
             );
@@ -724,7 +733,9 @@ fn three_hops_depth_three_chain() {
                 h.select
             );
             assert!(
-                h.select.to_string().contains("`l`.`child_id` = `v`.`key_id`"),
+                h.select
+                    .to_string()
+                    .contains("`l`.`child_id` = `v`.`key_id`"),
                 "{}",
                 h.select
             );
@@ -734,7 +745,9 @@ fn three_hops_depth_three_chain() {
                 h.select
             );
             assert!(
-                h.select.to_string().starts_with("SELECT DISTINCT `l`.`parent_id`"),
+                h.select
+                    .to_string()
+                    .starts_with("SELECT DISTINCT `l`.`parent_id`"),
                 "{}",
                 h.select
             );

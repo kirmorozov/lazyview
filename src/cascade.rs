@@ -185,13 +185,19 @@ pub fn seed_sql(c: &CascadeRoute) -> Option<String> {
     let col = |&k: &usize| Expr::Identifier(qident(&t.columns[k].name));
     let names = m.key.iter().chain(&c.child_cols).map(col);
     let items = names.chain(m.cols.iter().map(|&k| seed_expr(&t.columns[k])));
-    let held = c.child_cols.iter().map(|k| Expr::IsNotNull(Box::new(col(k))));
+    let held = c
+        .child_cols
+        .iter()
+        .map(|k| Expr::IsNotNull(Box::new(col(k))));
     let paren = |e: Expr| Expr::Nested(Box::new(e));
     let join = |op: BinaryOperator| move |a, b| binary(a, op.clone(), b);
     // (A filter list without a filter keeps every row.)
     let kept = m.filters.iter().map(|fs| {
         let of = |f: &ConstFilter| is_in(col(&f.col), f.values.iter().map(|d| number(int_sql(d))));
-        fs.iter().map(of).reduce(join(BinaryOperator::And)).map(paren)
+        fs.iter()
+            .map(of)
+            .reduce(join(BinaryOperator::And))
+            .map(paren)
     });
     let kept: Option<Vec<Expr>> = kept.collect();
     let kept = kept.and_then(|any| any.into_iter().reduce(join(BinaryOperator::Or)));
@@ -206,7 +212,8 @@ pub fn seed_sql(c: &CascadeRoute) -> Option<String> {
     let s = text::select(
         items.map(SelectItem::UnnamedExpr).collect(),
         vec![from],
-        held.chain(kept.map(paren)).reduce(join(BinaryOperator::And)),
+        held.chain(kept.map(paren))
+            .reduce(join(BinaryOperator::And)),
     );
     Some(text::Statement::new(s).template(&[]).with_keys(""))
 }
@@ -554,7 +561,8 @@ mod tests {
         assert_eq!(
             seed_expr(&Column::new(
                 "flag", "bit", "bit(4)", None, None, None, false
-            )).to_string(),
+            ))
+            .to_string(),
             "CAST(`flag` AS UNSIGNED)"
         );
         // Every other kind is selected as is.
