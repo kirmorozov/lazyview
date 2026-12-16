@@ -1682,12 +1682,12 @@ async fn src_blackhole_mid_build_read(
     toxi.wait_listening(&p).await?;
     let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
     ov.push((
-        "LAZYview_TEST_QUERY_DSN".into(),
+        "LAZYVIEW_TEST_QUERY_DSN".into(),
         proxied_engine_dsn(&db, p.listen)?,
     ));
     // The liveness probe's period (#379): a silent source is found within one period plus the
     // engine's connect bound.
-    ov.push(("LAZYview_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
     verify_targets(

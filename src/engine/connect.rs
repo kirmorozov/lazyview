@@ -502,10 +502,17 @@ impl std::fmt::Display for SourceLost {
 impl std::error::Error for SourceLost {}
 
 /// Whether `e` says that a server went away or fell silent under the work, whichever family and
-/// role it has: nothing about the view, and over when the server answers again. The one network-edge
-/// list ([`supervisor::is_overload`]) and this module's [`SourceLost`].
+/// role it has: nothing about the view, and over when the server answers again. Narrower than
+/// [`supervisor::is_overload`], whose codes include answers of a server that is there (a statement
+/// over its time limit, a read-only server, a lock wait): repeating those may never help. So a
+/// server's own answer counts only with a code that ends the session; without one it is a silence,
+/// a closed connection, or a [`SourceLost`].
 pub(super) fn server_gone(e: &anyhow::Error) -> bool {
-    supervisor::is_overload(e) || e.chain().any(|c| c.is::<SourceLost>())
+    const SESSION_ENDED: [u16; 6] = [1053, 1927, 2006, 2013, 3169, 4031];
+    match crate::source::server_errors(e).next() {
+        Some(answer) => SESSION_ENDED.contains(&answer.code),
+        None => supervisor::is_overload(e) || e.chain().any(|c| c.is::<SourceLost>()),
+    }
 }
 
 impl SourceConn {

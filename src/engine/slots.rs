@@ -481,4 +481,30 @@ pub(super) mod tests {
         ));
         assert!(binlog::is_transient(&closed));
     }
+
+    /// Gone or silent, never "there and answering": a server that refuses a statement for its
+    /// length, its read-only mode or a lock is transient for the retry of one statement, but a build
+    /// may meet the same answer every time.
+    #[test]
+    fn a_server_that_answers_is_not_gone() {
+        use crate::engine::connect::{server_gone, SourceLost};
+        for code in [1053, 1927, 2006, 2013, 3169, 4031] {
+            assert!(server_gone(&server(code)), "{code}");
+        }
+        for code in [1040, 1203, 1205, 1213, 1290, 1317, 1969, 3024, 1146] {
+            assert!(!server_gone(&server(code)), "{code}");
+        }
+        let closed = mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed);
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        for e in [
+            anyhow::Error::new(closed),
+            anyhow::Error::new(mysql_async::Error::Io(mysql_async::IoError::Io(refused))),
+            anyhow::Error::new(supervisor::Timeout(Duration::from_secs(10))),
+            anyhow::Error::new(SourceLost),
+        ] {
+            let e = e.context("the source read stopped after 0 row(s)");
+            assert!(server_gone(&e), "{e:#}");
+        }
+        assert!(!server_gone(&anyhow::anyhow!("no target to build on")));
+    }
 }

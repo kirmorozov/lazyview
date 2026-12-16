@@ -36,6 +36,19 @@ pub(super) const OTEL_CORE: usize = usize::MAX;
 /// move, so housekeeping republishes on this cadence. One batch per interval, never per event.
 pub(super) const STATS_PUBLISH_INTERVAL: u64 = 15;
 
+/// The failure in a row of one view's builds that makes a server that is gone the operator's
+/// business. The retries before it have waited a good three minutes ([`Engine::schedule_replan`]:
+/// 1, 2, 4 … 64 s), and a server that is only too slow for the build looks the same from here and
+/// would stay "in the way" for ever. From then on the view is in `error`, which also stops it from
+/// holding the saved position of the whole instance ([`Engine::slot_error`]).
+const OUTAGE_FAILURES: u32 = 9;
+
+/// The third case of [`Engine::retry_is_enough`]. `failed` is how many builds of the view have
+/// failed in a row before this one.
+fn outage_is_short(err: &anyhow::Error, live: bool, failed: u32) -> bool {
+    live && failed + 1 < OUTAGE_FAILURES && server_gone(err)
+}
+
 impl Engine {
     pub(super) async fn set_state(
         &mut self,
@@ -188,12 +201,15 @@ impl Engine {
     /// * The leadership gate held the build: that says nothing about the view, and the row must not
     ///   read `error` while another instance maintains the very same view happily.
     /// * A server went away or fell silent under the work while the live table goes on serving: a
-    ///   database restart is not the operator's to fix in lazyview (lv-super ruling 2026-12-16). A
-    ///   view without a live version serves nothing, so its failed build stays an error.
+    ///   database restart is not the operator's to fix in lazyview (lv-super ruling 2026-12-16). Not
+    ///   for a view without a live version, which serves nothing, and not for ever
+    ///   ([`OUTAGE_FAILURES`]).
     pub(super) fn retry_is_enough(&self, idx: usize, err: &anyhow::Error) -> bool {
+        let s = &self.slots[idx];
+        let failed = self.failures.get(&s.def_id).copied().unwrap_or(0);
         target::is_lock_wait_timeout(err)
             || is_leader_hold(err)
-            || (self.slots[idx].live.is_some() && server_gone(err))
+            || outage_is_short(err, s.live.is_some(), failed)
     }
 
     /// The view is being built and a transient cause is in the way ([`Self::retry_is_enough`]):
@@ -1018,6 +1034,18 @@ pub(super) mod tests {
     use crate::engine::lag::*;
     use crate::engine::startup::*;
     use crate::engine::*;
+
+    /// A server that is gone is waited for only while the view's live table serves, and only for so
+    /// many failures in a row: the ninth is an error again, whatever it says.
+    #[test]
+    fn an_outage_is_waited_for_with_a_live_table_and_a_bound() {
+        let gone = crate::engine::slots::tests::server(1053);
+        assert!((0..8).all(|failed| outage_is_short(&gone, true, failed)));
+        assert!((8..12).all(|failed| !outage_is_short(&gone, true, failed)));
+        assert!(!outage_is_short(&gone, false, 0), "nothing serves the view");
+        let refused = crate::engine::slots::tests::server(1146);
+        assert!(!outage_is_short(&refused, true, 0), "the server answered");
+    }
 
     /// The served-rebuild floor a restart keeps covers exactly the rows `meta::serve_rebuild`
     /// acknowledges (guard R1 of #320): a leftover of a rename, a row of a dropped target or a
