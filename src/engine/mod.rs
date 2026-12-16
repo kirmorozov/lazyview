@@ -1327,6 +1327,10 @@ struct Engine {
     state_check: bool,
     /// Last state written per (name, target), to write a row deleted by hand back.
     shown: HashMap<(String, String), ShownState>,
+    /// The rows of `shown` the server does not have: their write met a lost metadata connection or a
+    /// closed leadership gate. They go before the next position save
+    /// ([`Engine::write_owed_rows`]).
+    owed_rows: BTreeSet<(String, String)>,
     /// (target, table) → (when it was read, its index set as the catalog reported it). The engine's
     /// side of the owner's bound on the reconcile of 2026-12-04 — **one catalog read per target per
     /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger

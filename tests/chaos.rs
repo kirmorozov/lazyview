@@ -1929,6 +1929,133 @@ fn chaos_src_blackhole_mid_full_rebuild() {
     });
 }
 
+/// A failed rebuild that could not write its state row loses nothing over a restart.
+///
+/// A full-mode view owes a row to its next rebuild. The rebuild fails for good (its probe view's name
+/// is taken), so the view goes into `error` and stops holding the saved position: the `error` row is
+/// what makes the next start rebuild it. The metadata link is down at that moment, so the row cannot
+/// be written. Once the link is back, the engine must not save a position past the owed row while the
+/// state row still says `ready`: a restart would resume the view from there without the row, and say
+/// nothing (lv-super, 2026-12-16).
+///
+/// The engine is killed at the first moment either of the two is visible in the source's own tables:
+/// the saved position past the row, or a state row that no longer says `ready`. Whichever came first,
+/// the next engine must show the row. Three failures come first, so that the retry after the kill
+/// point is four seconds away and cannot write the row on its own meanwhile.
+async fn meta_lost_state_row(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_owed";
+    let tag = "chaos_msr";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut c = db.conn().await?;
+    exec_all(
+        &mut c,
+        &[
+            "CREATE TABLE entities (id INT PRIMARY KEY)",
+            "CREATE TABLE items (id INT PRIMARY KEY)",
+            "INSERT INTO entities VALUES (1), (2)",
+            "INSERT INTO items VALUES (1)",
+        ],
+    )
+    .await?;
+    let spec = ViewSpec::new(
+        VIEW,
+        Kind::Full,
+        "SELECT 'e' AS src, id FROM entities UNION SELECT 'i', id FROM items",
+    )
+    .with_targets("t1");
+    let specs = std::slice::from_ref(&spec);
+    let p = toxi
+        .proxy(&db.name, "meta", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_META_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    // The lock stays provable, so that its gate is not what holds the writes back.
+    ov.push(("LAZYVIEW_TEST_LOCK_DSN".into(), engine_dsn(&db)));
+    ov.push(("LAZYVIEW_POSITION_PERSIST_MS".into(), "50".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    let none = HashMap::new();
+    verify_targets(ctx, &mut eng, &db, &tmysql, &none, specs, "initial build").await?;
+
+    let probe = format!(
+        "_lv_probe_{}",
+        lazyview::analyze::definition_hash(&rename_for(&db, &spec.definition)?)
+    );
+    exec(&mut c, &format!("CREATE TABLE {} (x INT)", ident(&probe))).await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    toxi.disable(&p).await?;
+    exec(&mut c, "INSERT INTO items VALUES (990001)").await?;
+    let owed_at = server_position(&mut c).await?;
+    let log = eng.log_path.clone();
+    let unwritten = format!("writing _lazyview_state for {VIEW}@t1");
+    wait_until(
+        "three failed rebuilds whose state row could not be written",
+        FAULT_BUDGET,
+        || {
+            let (log, unwritten) = (&log, &unwritten);
+            async move {
+                Ok(log_lines_about(log, VIEW, "build failed") >= 3
+                    && log_lines_about(log, VIEW, unwritten) >= 3)
+            }
+        },
+    )
+    .await?;
+    toxi.enable(&p).await?;
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let seen = std::sync::Mutex::new(String::new());
+    wait_until(
+        "the saved position to pass the owed row, or the state row to say what happened",
+        FAULT_BUDGET,
+        || {
+            let (poll, db, owed_at, seen) = (&poll, &db, &owed_at, &seen);
+            async move {
+                let saved = soakchaos::saved_position(db).await?;
+                let rows = view_state(&mut *poll.lock().await, VIEW).await?;
+                let state = rows.first().map_or("no row", |r| r.state.as_str());
+                *seen.lock().unwrap() =
+                    format!("saved {saved}, the owed row ends at {owed_at}, the view is `{state}`");
+                Ok(saved >= *owed_at || state != "ready")
+            }
+        },
+    )
+    .await?;
+    eng.crash().await?;
+    ctx.log(format!("killed with {}", seen.lock().unwrap()));
+    exec(&mut c, &format!("DROP TABLE {}", ident(&probe))).await?;
+    let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
+    wait_ready(&mut c, &mut eng, &[VIEW], t_ready()).await?;
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &none,
+        specs,
+        "after the restart",
+    )
+    .await
+    .with_context(|| format!("{tag}: killed with {}", seen.lock().unwrap()))?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_src_meta_lost_state_row() {
+    let _one = toxi::exclusive();
+    scenario("chaos_src_meta_lost_state_row", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        meta_lost_state_row(&ctx, &toxi).await
+    });
+}
+
 /// #542: the binlog loop's own round trips on its query role run while the source answers, and no
 /// longer. The loop keeps one connection of that role for itself: the lookups and hop queries of a
 /// flush, its fences, the catalog and position reads of a replan, the housekeeping ping. Before

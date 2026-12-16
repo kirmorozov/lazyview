@@ -785,6 +785,7 @@ impl Engine {
             defs_dirty: false,
             state_check: false,
             shown: HashMap::new(),
+            owed_rows: BTreeSet::new(),
             replan: HashMap::new(),
             failures: HashMap::new(),
             defs_recheck: None,

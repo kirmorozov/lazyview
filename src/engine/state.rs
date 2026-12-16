@@ -16,7 +16,7 @@ use crate::metrics::Metrics;
 use crate::otel;
 use crate::source::Cursor;
 use crate::target;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
@@ -62,69 +62,121 @@ impl Engine {
     ) {
         let (mode, detail) = plan.map(mode_name).unwrap_or(("unknown", None));
         let ap = plan.map(crate::access::AccessPlan::of);
-        let route_text = ap.as_ref().map(|a| a.route_name().to_string());
-        let access_text = ap.as_ref().map(|a| a.to_string());
-        self.shown.insert(
-            (name.to_string(), target.to_string()),
-            ShownState {
-                definition_id: def_id,
-                hash: hash.to_string(),
-                mode: mode.to_string(),
-                detail: detail.clone(),
-                route: route_text.clone(),
-                access: access_text.clone(),
-                state: state.to_string(),
-                error: err.map(str::to_string),
-            },
-        );
+        let key = (name.to_string(), target.to_string());
+        let row = ShownState {
+            definition_id: def_id,
+            hash: hash.to_string(),
+            mode: mode.to_string(),
+            detail,
+            route: ap.as_ref().map(|a| a.route_name().to_string()),
+            access: ap.as_ref().map(|a| a.to_string()),
+            state: state.to_string(),
+            error: err.map(str::to_string),
+        };
+        self.shown.insert(key.clone(), row.clone());
         // The leadership gate (ruling 1) on the one path that writes `_lazyview_state`: what the
         // views look like from here is recorded for the operator-facing reads, but the row itself
         // is the new leader's to write — it owns the same instance id, and a replaced instance that
-        // kept writing them would make the state rows say what only this instance knows.
+        // kept writing them would make the state rows say what only this instance knows. An
+        // instance that proves its lock again owes the row.
         if self.leader_holds_writes() {
             debug!("state row of {name}@{target} held: the leadership lock does not allow new writes right now");
+            self.owe_row(key);
             return;
         }
+        let written = self.write_row(&key, &row, state == "ready").await;
+        if state == "ready" {
+            self.owned.insert(key.clone(), hash.to_string());
+        }
+        match written {
+            Ok(()) => {
+                self.owed_rows.remove(&key);
+            }
+            Err(e) => {
+                warn!("writing _lazyview_state for {name}@{target}: {e:#}");
+                // A row the server refuses is refused again: only one that did not get there is owed.
+                if self.meta.gone(&e) {
+                    self.owe_row(key);
+                }
+            }
+        }
+    }
+
+    /// Writes one state row as `shown`, and drops the rows the view's definition has under other
+    /// names once the new one says more than an error. `managed`: our table is in place under the
+    /// name (a row that says so already keeps it).
+    async fn write_row(
+        &mut self,
+        key: &(String, String),
+        row: &ShownState,
+        managed: bool,
+    ) -> Result<()> {
         let u = StateUpdate {
-            name,
-            target,
-            definition_id: def_id,
-            hash,
-            mode,
-            detail: detail.as_deref(),
-            route: ap.as_ref().map(|a| a.route_name()),
-            access: access_text.as_deref(),
-            state,
-            error: err,
-            // Ownership is recorded only once our table is in place under `name`.
-            managed: state == "ready",
+            name: &key.0,
+            target: &key.1,
+            definition_id: row.definition_id,
+            hash: &row.hash,
+            mode: &row.mode,
+            detail: row.detail.as_deref(),
+            route: row.route.as_deref(),
+            access: row.access.as_deref(),
+            state: &row.state,
+            error: row.error.as_deref(),
+            managed,
             // A row INSERTed here (a first build, a rename's new name, a retarget's new
-            // target) is written at the request value the view is built at, so it does not
-            // ask for a rebuild at the next start; an existing row keeps the value
+            // target, a row deleted by hand) is written at the request value the view is built at,
+            // so it does not ask for a rebuild at the next start; an existing row keeps the value
             // `serve_rebuild` gave it (the column is not in the UPDATE list).
             rebuild_served: self
                 .slots
                 .iter()
-                .find(|s| s.def_id == def_id)
+                .find(|s| s.def_id == row.definition_id)
                 .map_or(0, |s| s.rebuild_served),
         };
-        let r = self.meta.run(async |c| meta::set_state(c, u).await).await;
-        if let Err(e) = r {
-            warn!("writing _lazyview_state for {name}@{target}: {e:#}");
+        self.meta.run(async |c| meta::set_state(c, u).await).await?;
+        if row.state != "error" {
+            self.meta
+                .run(async |c| meta::delete_stale_state(c, row.definition_id, &key.0).await)
+                .await
+                .context("deleting the stale state rows of the view")?;
         }
-        if state == "ready" {
-            self.owned
-                .insert((name.to_string(), target.to_string()), hash.to_string());
-        }
-        if state != "error" {
-            let deleted = self
-                .meta
-                .run(async |c| meta::delete_stale_state(c, def_id, name).await)
-                .await;
-            if let Err(e) = deleted {
-                warn!("deleting stale state rows of {name}: {e:#}");
+        Ok(())
+    }
+
+    /// The row `key` has to be written before the next position save, which this asks for.
+    fn owe_row(&mut self, key: (String, String)) {
+        self.owed_rows.insert(key);
+        self.persist_needed = true;
+    }
+
+    /// Writes the state rows that are owed ([`Engine::owed_rows`]), for the position save that waits
+    /// for them. The row may be all that makes a restart rebuild its view: a view in `error` does not
+    /// hold the position ([`crate::engine::lag::floor_pins_of`]), so a save that passed a lost
+    /// `error` row left a `ready` view without the change it was owed, for good and without a word.
+    /// The row goes as last shown, so a view that recovered meanwhile owes its `ready`.
+    async fn write_owed_rows(&mut self) -> Result<()> {
+        while let Some(key) = self.owed_rows.first().cloned() {
+            // The rows of a view or a target that is gone went with it.
+            let current = self
+                .slots
+                .iter()
+                .any(|s| s.name == key.0 && s.targets.contains(&key.1));
+            if let Some(row) = self.shown.get(&key).filter(|_| current).cloned() {
+                match self.write_row(&key, &row, row.state == "ready").await {
+                    Ok(()) => info!(view = %key.0, target = %key.1, state = %row.state,
+                        "the state row that could not be written is written now"),
+                    Err(e) if self.meta.gone(&e) => {
+                        return Err(e.context(format!(
+                            "writing the owed _lazyview_state row of {}@{}",
+                            key.0, key.1
+                        )))
+                    }
+                    Err(e) => warn!("writing _lazyview_state for {}@{}: {e:#}", key.0, key.1),
+                }
             }
+            self.owed_rows.remove(&key);
         }
+        Ok(())
     }
 
     /// A failed metadata statement: connection-class errors heal the connection and are retried
@@ -328,27 +380,9 @@ impl Engine {
             .collect();
         for ((name, target), v) in missing {
             info!(view = %name, %target, "state row was deleted; writing it again");
-            let u = StateUpdate {
-                name: &name,
-                target: &target,
-                definition_id: v.definition_id,
-                hash: &v.hash,
-                mode: &v.mode,
-                detail: v.detail.as_deref(),
-                route: v.route.as_deref(),
-                access: v.access.as_deref(),
-                state: &v.state,
-                error: v.error.as_deref(),
-                managed: self.owned.contains_key(&(name.clone(), target.clone())),
-                // The row is INSERTed again as it was last written: the value the view was
-                // built at, not a request for a fresh rebuild.
-                rebuild_served: self
-                    .slots
-                    .iter()
-                    .find(|s| s.def_id == v.definition_id)
-                    .map_or(0, |s| s.rebuild_served),
-            };
-            self.meta.run(async |c| meta::set_state(c, u).await).await?;
+            let key = (name, target);
+            let managed = self.owned.contains_key(&key);
+            self.write_row(&key, &v, managed).await?;
         }
         Ok(())
     }
@@ -687,6 +721,9 @@ impl Engine {
         if self.leader_holds_writes() {
             debug!("position save held: the leadership lock does not allow new writes right now");
             return Ok(());
+        }
+        if !self.owed_rows.is_empty() {
+            self.write_owed_rows().await?;
         }
         // The holds of the XA transactions still open or prepared (see [`save_floor_of`]): their
         // rows sit in memory and a source read cannot see them, so the save waits for the cursor
