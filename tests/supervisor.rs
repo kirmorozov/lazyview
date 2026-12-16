@@ -1255,7 +1255,7 @@ async fn missed_version_case(
         "CREATE TABLE mc (pid INT NOT NULL, grp INT NOT NULL, v INT NOT NULL, \
          FOREIGN KEY (pid) REFERENCES mp (id) ON DELETE CASCADE)",
         "INSERT INTO mp VALUES (1), (2), (3), (4), (9)",
-        "INSERT INTO mc VALUES (1, 11, 1), (2, 12, 1), (3, 13, 1), (4, 14, 1), (9, 1, 5), (9, 2, 7)",
+        "INSERT INTO mc VALUES (1, 11, 7), (2, 12, 7), (3, 13, 7), (4, 14, 7), (9, 1, 5), (9, 2, 7)",
     ] {
         exec(&mut c, sql).await?;
     }
@@ -1297,28 +1297,32 @@ async fn missed_version_case(
     };
     let rebuilt = || lines_with(&log, &["rebuilt", "view=m_grp"]);
     let traced = "INSERT INTO mc VALUES (9, 1, 1)";
-    // The fifth failure in a row reports a target down.
-    let down = ["lagged target refresh failed", "failures=5 "];
+    // The fifth failure in a row reports a target down: of the retry of its units, or of the build that
+    // it is owed instead.
+    let down = || {
+        let units = said(&["lagged target refresh failed", "failures=5 "]);
+        units + said(&["it is reported down"]) > 0
+    };
 
     match missed {
         Missed::Definition => {
             far.switch(REFUSES);
             exec(&mut c, traced).await?;
             wait_until("far to be reported down", t_ready(), || {
-                let is = said(&down) > 0;
+                let is = down();
                 async move { Ok(is) }
             })
             .await?;
-            // Every row of the old tables is wrong now. A row for the new `m_grp`, `m_mode` and `m_gone`
-            // fits the old table all the same, one for `m_cols` does not. `m_mode` becomes a full-mode
-            // view, and `m_gone` no longer wants `far`.
+            // Every row of the old tables is wrong now, and only `m_cols` shows it in its columns: the sum
+            // of the others keeps its name and its type. `m_mode` becomes a full-mode view, and `m_gone`
+            // no longer wants `far`.
             let (cond, inc) = (" WHERE grp <> 2", Kind::Incremental);
             let full = format!("{cond} AND NOW() > '2000-01-01'");
             specs = vec![
-                view("m_grp", inc, "SUM(v) * 10 AS s", cond, both),
-                view("m_cols", inc, "SUM(v) * 10 AS s, MAX(v) AS top", cond, both),
-                view("m_mode", Kind::Full, "SUM(v) * 10 AS s", &full, both),
-                view("m_gone", inc, "SUM(v) * 10 AS s", cond, "source"),
+                view("m_grp", inc, "SUM(pid) AS s", cond, both),
+                view("m_cols", inc, "SUM(pid) AS s, MAX(v) AS top", cond, both),
+                view("m_mode", Kind::Full, "SUM(pid) AS s", &full, both),
+                view("m_gone", inc, "SUM(pid) AS s", cond, "source"),
             ];
             for s in &specs {
                 let sql = format!(
@@ -1375,7 +1379,7 @@ async fn missed_version_case(
             })
             .await?;
             wait_until("far to be reported down", t_ready(), || {
-                let is = said(&down) > 0;
+                let is = down();
                 async move { Ok(is) }
             })
             .await?;
