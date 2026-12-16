@@ -19,10 +19,8 @@ use sqlparser::ast::{
 
 use super::read::LookupRun;
 use crate::access::{AccessPlan, Path};
-use crate::accumulate::{derive_site, Derivation, KeySet, UnitChunk};
-use crate::analyze::{
-    definition_hash, follow, ident_name, parse_definition, parse_sql, Mode, ViewPlan,
-};
+use crate::accumulate::{KeySet, UnitChunk};
+use crate::analyze::{definition_hash, follow, ident_name, parse_definition, parse_sql, Mode, ViewPlan};
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
 use crate::datum::{Datum, Key};
 use crate::exec::Dedup;
@@ -157,19 +155,11 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
         out.push(("presence", p.key_lookup_sql(&x.holds(&v))));
     }
     lookups(p, &mut out);
-    for site in 0..p.aliases.len() + p.cascades.len() {
-        let Some((t, cols, _)) = derive_site(p, site) else {
-            continue;
-        };
-        if cols.iter().any(|&c| t.columns[c].generated.is_some()) {
-            out.push((
-                "derive",
-                match Derivation::of(t, cols, p.family) {
-                    Ok(d) => format!("{} / {}", d.sql(1), d.sql(3)),
-                    Err(why) => why,
-                },
-            ));
-        }
+    for site in 0..p.sql.derive.len() {
+        out.extend(p.sql.derive[site].as_ref().map(|d| match d {
+            Ok(d) => ("derive", format!("{} / {}", d.sql(1), d.sql(3))),
+            Err(why) => ("derive", why.clone()),
+        }));
     }
     for o in AccessPlan::of(p).occurrences {
         if let Path::Hop(hop) = o.path {

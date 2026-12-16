@@ -866,15 +866,19 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
         if dirty.derive[site].is_empty() {
             continue;
         }
-        let Some((t, targets, sink)) = accumulate::derive_site(plan, site) else {
+        let Some((t, _, sink)) = accumulate::derive_site(plan, site) else {
             bail!(
                 "internal: view `{}` has no derivation site {site}",
                 plan.name
             );
         };
-        let d = match accumulate::Derivation::of(t, targets, plan.family) {
-            Ok(d) => d,
-            Err(why) => {
+        let d = match plan.sql.derive.get(site).and_then(Option::as_ref) {
+            None => bail!(
+                "internal: site {site} of view `{}` has nothing to derive",
+                plan.name
+            ),
+            Some(Ok(d)) => d,
+            Some(Err(why)) => {
                 warn!(view = %plan.name, table = %t.name, reason = %why,
                     "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
                 dirty.derive[site].clear();
