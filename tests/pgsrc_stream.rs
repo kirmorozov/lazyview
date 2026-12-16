@@ -932,7 +932,7 @@ fn another_cluster(system_identifier: &str) -> String {
 #[tokio::test]
 async fn pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing() {
     const TEST: &str = "pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing";
-    let Some(src) = Src::new(TEST, "other-cluster").await else {
+    let Some(src) = Src::new(TEST, "othercluster").await else {
         return;
     };
     let no_rebuild = NoRebuild::start();
@@ -1018,7 +1018,7 @@ async fn pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing(
 async fn pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_saves_it() {
     const TEST: &str =
         "pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_saves_it";
-    let Some(src) = Src::new(TEST, "no-identity").await else {
+    let Some(src) = Src::new(TEST, "noidentity").await else {
         return;
     };
     let no_rebuild = NoRebuild::start();
@@ -1080,7 +1080,7 @@ async fn pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_
 #[tokio::test]
 async fn pgsrc_stream_an_older_cursor_without_a_timeline_resumes() {
     const TEST: &str = "pgsrc_stream_an_older_cursor_without_a_timeline_resumes";
-    let Some(src) = Src::new(TEST, "pre-timeline").await else {
+    let Some(src) = Src::new(TEST, "pretimeline").await else {
         return;
     };
     let no_rebuild = NoRebuild::start();
