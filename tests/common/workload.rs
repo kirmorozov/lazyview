@@ -1745,7 +1745,15 @@ async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
                 let present = loop {
                     match xa_kill_branch(conn, xid).await {
                         Ok(present) => break present,
-                        Err(_) => reconnect(conn).await.context("xa recovery")?,
+                        Err(_) if attempt < 30 => {
+                            attempt += 1;
+                            reconnect(conn).await.context("xa recovery")?;
+                        }
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("transaction '{}' failed (attempt {attempt})", t.label)
+                            })
+                        }
                     }
                 };
                 let committed = at == last && !present && two_phase_commit;
