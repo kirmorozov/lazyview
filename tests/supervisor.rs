@@ -2070,16 +2070,22 @@ async fn build_keeps(
         .await?;
         let held = FarLock::take(&run, view).await?;
         hold.release().await?;
+        // First `ready`, then the write: the swap's own last statement, the DROP of the old table, names
+        // the view too and may be the session that waits until then. A write before `ready` would stand
+        // at the lock, and the row would never say it.
+        let c = tokio::sync::Mutex::new(&mut run.c);
+        wait_until("far's row to say ready", t_ready(), || {
+            let c = &c;
+            async move {
+                let states = view_state(&mut **c.lock().await, view).await?;
+                Ok(states
+                    .iter()
+                    .any(|s| s.target.as_deref() == Some("far") && s.state == "ready"))
+            }
+        })
+        .await?;
         held.met("the first write to far's new table to stand")
             .await?;
-        let states = view_state(&mut run.c, view).await?;
-        ensure!(
-            states
-                .iter()
-                .any(|s| s.target.as_deref() == Some("far") && s.state == "ready"),
-            "{}: the case did not form: far is written before its row says ready: {states:?}",
-            run.leg
-        );
         let saved = common::recovery::saved_position_on(&mut run.c).await?;
         ctx.log(format!(
             "{}: dies with far ready; saved {saved:?}, row 1 moved before {moved:?}",
