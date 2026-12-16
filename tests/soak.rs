@@ -530,9 +530,12 @@ async fn soak_run(
 /// samples, and the per-view table (the last check's, which is the state the run ended in).
 fn fold(report: &mut Report, row: &CheckRow, began: Instant) {
     report.lag_secs.push(row.lag.settle_s);
-    report
-        .rss
-        .push((began.elapsed().as_secs_f64(), row.mem.rss_kib));
+    // An event whose check failed has no sample: a 0 would bend the memory trend.
+    if row.mem.rss_kib > 0 {
+        report
+            .rss
+            .push((began.elapsed().as_secs_f64(), row.mem.rss_kib));
+    }
     report.views = row.views.clone();
 }
 

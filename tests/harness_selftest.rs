@@ -619,16 +619,26 @@ fn selftest_warns_of_a_source_outage() {
             "recording refresh times: connection closed",
         ),
         line("1:30", " WARN", "something nobody expected"),
+        line(
+            "1:31",
+            " WARN",
+            "the target stopped answering, its own retry takes over",
+        ),
+        line(
+            "1:32",
+            " WARN",
+            "the swap's lock wait timed out after 5 s per try",
+        ),
     ];
     let warns = scan_warn_text(&open.join("\n"), "synthetic", run.outages()).unwrap();
     assert_eq!(
         unexpected_warns(&warns).len(),
-        2,
-        "the line before the outage and the one with another cause: {warns:?}"
+        3,
+        "the line before the outage and the two with another cause: {warns:?}"
     );
     assert_eq!(
         warns.get("source outage: 2026-11-12T11:01:00"),
-        Some(&2),
+        Some(&3),
         "one bucket per outage, named after its beginning: {warns:?}"
     );
     run.source_outage_ended(1_794_481_260 + 40); // 11:01:40

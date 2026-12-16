@@ -1491,17 +1491,26 @@ pub const EXPECTED_WARNS: &[&str] = &[
 /// list of lines. An ERROR is never one of them.
 pub const SOURCE_OUTAGE: &str = "source outage: ";
 
-/// Whether a WARN names a server that went away: a closed or refused connection, the shutdown and
-/// kill codes, or the leadership lock, whose session is on that server.
+/// Whether a WARN names a server that went away: the words of the errors the engine itself takes for
+/// that (`server_gone`, src/engine/connect.rs), and the leadership lock, whose session is on that
+/// server. A connect that timed out reads `…: timed out after`; the colon keeps out the swap's lock
+/// wait, which "timed out after" too and is another cause.
 fn names_a_lost_server(msg: &str) -> bool {
-    const WORDS: [&str; 8] = [
+    const WORDS: [&str; 15] = [
         "connection closed",
         "Connection to the server is closed",
         "Connection refused",
         "Connection reset",
         "Broken pipe",
+        "unexpected end of file",
+        "stopped answering",
+        ": timed out after",
         "ERROR 1053",
         "ERROR 1927",
+        "ERROR 2006",
+        "ERROR 2013",
+        "ERROR 3169",
+        "ERROR 4031",
         "leadership lock",
     ];
     WORDS.iter().any(|w| msg.contains(w))
