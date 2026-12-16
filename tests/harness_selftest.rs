@@ -14,7 +14,8 @@ use anyhow::{bail, ensure};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    percentiles, scan_warn_text, slope_kib_per_hour, unexpected_warns, Attribution, RssTrend,
+    percentiles, scan_warn_text, slope_kib_per_hour, unexpected_warns, Attribution, Check, Report,
+    RssTrend,
 };
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
@@ -482,6 +483,20 @@ fn selftest_slope_flat_and_growing() {
     assert_eq!(slope_kib_per_hour(&[(0.0, 1)]), 0.0);
     assert_eq!(slope_kib_per_hour(&[]), 0.0);
     assert!(slope_kib_per_hour(&growing) > slope_kib_per_hour(&flat));
+}
+
+/// A chaos event that failed its own check fails the run, though every scheduled check passed.
+#[test]
+fn selftest_a_failed_event_fails_the_run() {
+    let mut r = Report {
+        checks: vec![Check::ok("check", "exact")],
+        events: vec![Check::ok("stop", "caught up")],
+        ..Default::default()
+    };
+    assert_eq!(r.done_line(), "ALL_OK");
+    r.events
+        .push(Check::failed("target_down", "never caught up"));
+    assert_eq!(r.done_line(), "FAILED target_down");
 }
 
 /// The leak check of a long run, on 48 hours of samples five minutes apart: noise is steady, a climb
