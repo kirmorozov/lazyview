@@ -589,8 +589,9 @@ pub async fn run_event(
             eng = run.start_engine()?;
             let mut c = run.src.conn().await?;
             wait_ready(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
-            // Three rounds: one per chained level plus margin (`engine.rs:205`).
-            eng.wait_caught_up_rounds(&mut c, t_catchup(), 3)
+            // Three rounds: one per chained level plus margin (`engine.rs:205`). The writers go on
+            // meanwhile, so an engine on a loaded host is let run on while it gains (#248).
+            eng.wait_caught_up_rounds_progressive(&mut c, t_catchup(), 3)
                 .await
                 .with_context(|| format!("{what}: the catch-up after the restart"))?;
             let d = counters(&eng, &Snapshot::default());
@@ -774,13 +775,8 @@ pub async fn run_event(
             // The burst is what a whole-view refresh of one of these views is credited to from now
             // on (`soakcheck::Ledger::in_wave`), so a scheduled check that runs beside this event
             // holds an owned view to its bar + the event's own wave and not to a bar the ledger has
-            // not re-read yet. It closes when the loop below has seen the wave end.
-            let burst = unix_now();
-            run.approved.open_wave(
-                stale.clone(),
-                burst,
-                burst + LEDGER_READS as u64 + LEDGER_QUIET_S + WAVE_TAIL_S,
-            );
+            // not re-read yet. It closes when the engine has every rebuild of the wave in.
+            run.approved.open_wave(stale.clone(), unix_now(), u64::MAX);
             let mut c = run.src.conn().await?;
             exec(&mut c, "ALTER TABLE items ADD COLUMN spare INT NULL").await?;
             exec(&mut c, "ALTER TABLE items DROP COLUMN spare").await?;
@@ -796,6 +792,15 @@ pub async fn run_event(
                 .await
                 .ok();
             wait_ready_tolerant(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
+            // The wave is over when the engine says so: a view a DDL makes stale holds the reported
+            // position at that DDL until a rebuild that started after it is swapped in
+            // (`Slot::stale_since`, src/engine/plan.rs). A chained view is stale from its upstream's
+            // swap on, one round later per level; the fourth round is margin. Until 2026-12-16 this
+            // was a clock (20 s, then five equal reads), and a loaded host had not swapped the first
+            // rebuild when it ran out, so every rebuild of the wave failed the checks after it.
+            eng.wait_caught_up_rounds_progressive(&mut c, t_catchup(), 4)
+                .await
+                .with_context(|| format!("{what}: the rebuilds after the source DDL"))?;
             c.disconnect().await.ok();
             let all = counters(&eng, &before);
             let d = eng.snapshot().since(&before);
@@ -812,9 +817,8 @@ pub async fn run_event(
             // The per-view rule (F5) on the deltas of this event: `/stats` numbers are cumulative
             // since the engine started, so the event compares against its own baseline, approves
             // the plan-reading incremental views up to what it observed (the number the later
-            // scheduled checks hold them to), and fails any other incremental view that moved.
-            let mut rebuilt: Vec<String> = Vec::new();
-            let mut stray: Vec<String> = Vec::new();
+            // scheduled checks hold them to). Any other incremental view that moved is judged by the
+            // check that ends this event, which knows the documented reasons too.
             let mut kind_total = 0usize;
             let mut kind_built = 0usize;
             let mut approved_rows = 0usize;
@@ -832,64 +836,9 @@ pub async fn run_event(
                 if stale.contains(&key) {
                     approved_rows += 1;
                     run.approved.approve(&key, v.whole_view_refreshes);
-                    if delta > 0 {
-                        rebuilt.push(format!("{key} +{delta}"));
-                        if kind_reading.contains(&key) {
-                            kind_built += 1;
-                        }
+                    if delta > 0 && kind_reading.contains(&key) {
+                        kind_built += 1;
                     }
-                } else if delta > 0 {
-                    stray.push(format!(
-                        "{key} +{delta} (its plan references neither `items` nor `entities`)"
-                    ));
-                }
-            }
-            if !stray.is_empty() {
-                problems.push(format!(
-                    "whole-view refreshes outside the plan-derived set: {}",
-                    stray.join(", ")
-                ));
-            }
-            // A rebuild of F5 can land while this event reads its numbers: in the f1 run the wave
-            // arrived 1–11 s after `wait_ready` had returned, both of the event's reads had
-            // reported no movement, and every refresh after them was held to that stale bar; in the
-            // mariadb1011 smoke of 2026-11-16 `w_chain_a`'s dependent rebuild landed ~40 s after
-            // the burst, past a ledger that had closed on five equal (all-zero) reads. So the ledger
-            // does not close on quiet alone: it re-reads the bars of the views this event may
-            // rebuild once a second and closes only after the wave has had its floor of time
-            // ([`LEDGER_MIN_WAVE_S`] since the burst) and the engine has then reported no whole-view
-            // refresh of an owned view for [`LEDGER_QUIET_S`] s, on [`LEDGER_STABLE_READS`]
-            // consecutive such reads (at most [`LEDGER_READS`] reads). The last read is the bar the
-            // event's check and the scheduled ones hold them to, and the window in which a check
-            // may still credit this event with a refresh closes with it, plus its tail.
-            let mut prev: Option<HashMap<String, u64>> = None;
-            let mut same = 0usize;
-            for _ in 0..LEDGER_READS {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let now = unix_now();
-                let mut bar: HashMap<String, u64> = HashMap::new();
-                let mut quiet = now.saturating_sub(burst) >= LEDGER_MIN_WAVE_S;
-                for v in view_rows(&eng, run.src, run.specs).await? {
-                    let key = format!("{}@{}", v.name, v.target);
-                    if stale.contains(&key) && v.mode.eq_ignore_ascii_case("incremental") {
-                        bar.insert(key, v.whole_view_refreshes);
-                        // A refresh of an owned view that is still recent: the wave is landing.
-                        if let Some((_, at)) = v.last_whole_view_refresh.as_ref() {
-                            quiet &= now.saturating_sub(*at) >= LEDGER_QUIET_S;
-                        }
-                    }
-                }
-                same = if quiet && prev.as_ref() == Some(&bar) {
-                    same + 1
-                } else {
-                    0
-                };
-                for (key, count) in &bar {
-                    run.approved.approve(key, *count);
-                }
-                prev = Some(bar);
-                if same >= LEDGER_STABLE_READS {
-                    break;
                 }
             }
             run.approved.close_wave(unix_now(), WAVE_TAIL_S);
@@ -1090,29 +1039,6 @@ pub async fn run_event(
 // ---------------------------------------------------------------------------------------------
 // The event helpers
 // ---------------------------------------------------------------------------------------------
-
-/// How often the `SourceDdl` event re-reads the `/stats` bars while it waits for its own rebuild
-/// wave to settle before it closes the ledger (one read per second, so this is also its budget in
-/// seconds). Reads only agree meaningfully once the wave is over: the 28-view soak rebuilds serially
-/// at ~1.5 s per view (the f1 burst's wave ran ~45 s), and a completion gap of a few seconds lets
-/// seconds-apart reads agree mid-wave — which is how `w_chain_a@source = 1` was still held to a bar
-/// of 0 in the mariadb1011 smoke of 2026-11-16 (its dependent rebuild landed ~40 s after the
-/// burst, past a ledger that had closed on five equal all-zero reads). So the loop wants
-/// [`LEDGER_STABLE_READS`] consecutive reads that are equal *and* [`LEDGER_QUIET_S`] after the last
-/// refresh of an owned view, and never before [`LEDGER_MIN_WAVE_S`] of the burst.
-const LEDGER_READS: usize = 180;
-
-/// Consecutive quiet, equal reads that close the ledger: the last one is the bar.
-const LEDGER_STABLE_READS: usize = 5;
-
-/// The wave's floor: the ledger may not close before this many seconds since the burst. The
-/// rebuilds of a 28-view wave land over tens of seconds, and `wait_ready` returns when the *queued*
-/// work of the DDL is done, not when the last dependent view has been swapped.
-const LEDGER_MIN_WAVE_S: u64 = 20;
-
-/// An owned view counts as quiet once its `last_whole_view_refresh` is this many seconds old: a
-/// refresh more recent than this is the wave still landing (`src/stats.rs:337`).
-const LEDGER_QUIET_S: u64 = 5;
 
 /// How long after the ledger has closed a check may still credit a whole-view refresh to this
 /// event (`soakcheck::Ledger::close_wave`): the race between the ledger's last read and the
