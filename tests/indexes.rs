@@ -8539,20 +8539,36 @@ async fn pg_open_snapshot_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
 ///
 /// (a) one `REPEATABLE READ` transaction that has read a table this view has never seen, open on the
 /// target before the view exists and held open for the whole build; (b) corpus `B`, `lock_wait_s` 1,
-/// and a definition that declares three indexes: `i_total` plain, `u_owner` UNIQUE on the group key,
-/// and `u_dup` UNIQUE on `n`, whose values corpus `B` repeats. The table the view builds into is new
-/// and nobody has read it, yet `CREATE INDEX CONCURRENTLY` waits for every snapshot older than
-/// itself — that transaction's included, though it holds nothing of the table — so the build meets
-/// its `lock_timeout`, is retried, and meets it again: the state row sits in `building` for as long
-/// as the stranger is open, and the view first serves seconds after it ends (measured pg17: 10
-/// failed builds in 45 s, `ready` 15.8 s after the transaction committed).
+/// and a definition that declares four indexes, one per thing the first build owes:
+///
+/// * `i_total` — a plain index, which the build must create;
+/// * `u_owner` — a `UNIQUE` over **exactly** the table's key (`owner_id`, the group key of
+///   `SEL_TOTALS`), which rule (d) of the owner's ruling of 2026-12-03 says the key already IS: it is
+///   never created, and `/stats` reports it satisfied (`covered_keys`, `covered_by_pk` in
+///   `src/target/decls.rs`) rather than pending or failed;
+/// * `u_owner_total` — a `UNIQUE` the key does **not** cover (two columns) and the rows satisfy, which
+///   is the plain `CREATE UNIQUE INDEX` the build must actually send;
+/// * `u_dup` — a `UNIQUE` on `n` (the rows per owner), whose values corpus `B` repeats: 2, 2, 1.
+///
+/// The table the view builds into is new and nobody has read it, yet `CREATE INDEX CONCURRENTLY`
+/// waits for every snapshot older than itself — that transaction's included, though it holds nothing
+/// of the table — so the build meets its `lock_timeout`, is retried, and meets it again: the state
+/// row sits in `building` for as long as the stranger is open, and the view first serves seconds
+/// after it ends (measured pg17: 10 failed builds in 45 s, `ready` 15.8 s after the transaction
+/// committed).
 ///
 /// * **(c) the view is `ready`** with that snapshot still open, and its table carries `i_total` and
-///   `u_owner`, both valid: the shadow table has no readers, so its statements are the plain ones
-///   and pay no wait for a snapshot of no concern to them.
+///   `u_owner_total`, both valid: the shadow table has no readers, so its statements are the plain
+///   ones and pay no wait for a snapshot of no concern to them. `u_owner` is the one thing the build
+///   must NOT send: no second structure over the key's own columns, and `/stats` says it is satisfied
+///   by the key — the plain form changes which statements a wanted index costs, never what is wanted.
+///   The definition declares no `PRIMARY KEY` itself (the engine derived it from the group key), so
+///   that key is read off the table (`pg_index.indisprimary`, `pg_pk` below) and `/stats` carries exactly
+///   the declaration's own entry.
 /// * **(d) a UNIQUE the rows violate is refused once**: the view is `ready` without `u_dup`, the
-///   record names it with the server's duplicate key in ONE ERROR line, and the plain build leaves
-///   nothing INVALID behind it — the same refusal rule as the online form, with no leftover to sweep.
+///   record names it with the server's own verdict on that build (`could not create unique index`,
+///   23505) in ONE ERROR line, and the plain build leaves nothing INVALID behind it — the same refusal
+///   rule as the online form, with no leftover to sweep.
 /// * **(e) the view serves all the while**: a row written on the source arrives, and the state row
 ///   stays `ready`.
 /// * **(f) nothing ever waited**: no `gave up after waiting` WARN in the log, the line a statement
@@ -8609,35 +8625,110 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
         .await?
         .get(0);
 
-    // (b) the view and its three declarations, all in the one definition: this is the FIRST build,
-    // there is no live table whose copy of a name could collide with it.
+    // (b) the view and its four declarations, all in the one definition: this is the FIRST build,
+    // there is no live table whose copy of a name could collide with it. One per thing the build owes:
+    // build a plain one, build a UNIQUE, leave the key's own columns to the key, refuse what the rows
+    // refuse.
     let mut spec = ViewSpec::new(VIEW, Kind::Incremental, SEL_TOTALS);
     spec.definition = script(
         VIEW,
         SEL_TOTALS,
         &[
             "CREATE INDEX i_total ON item_totals (total)",
+            // Over EXACTLY the table's primary key (`owner_id`, the group key), so the key already IS
+            // it: never built, reported satisfied (rule (d), `covered_by_pk`).
             "CREATE UNIQUE INDEX u_owner ON item_totals (owner_id)",
+            // A UNIQUE the key does not cover (two columns) and the rows satisfy: the plain
+            // `CREATE UNIQUE INDEX` the build must really send.
+            "CREATE UNIQUE INDEX u_owner_total ON item_totals (owner_id, total)",
             // `n` is the number of rows per owner: corpus `B` gives 2, 2, 1, so the rows refuse it.
             "CREATE UNIQUE INDEX u_dup ON item_totals (n)",
         ],
     );
     let spec = spec.with_targets("pg");
-    let (_db, mut eng, mut sc) = open(ctx, &tag, B, &spec, &ov).await?;
+    let (db, mut eng, mut sc) = open(ctx, &tag, B, &spec, &ov).await?;
 
     // (c) `ready`, both buildable indexes valid, (a) still open.
     settle(&mut eng, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
     let got = pg_idx(&cl, &schema, VIEW).await?;
     ensure!(
-        pg_has(&got, &["total"], false).is_some() && pg_has(&got, &["owner_id"], true).is_some(),
+        pg_has(&got, &["total"], false).is_some()
+            && pg_has(&got, &["owner_id", "total"], true).is_some(),
         "{CASE} (c) [{}]: the first build made `{VIEW}` `ready` without the indexes its definition \
-         declares: {got:?}. The transaction of pid {pid} (it read {rows} rows of `public.stranger`) \
-         is still open: a CREATE INDEX CONCURRENTLY waits for every snapshot older than itself, and \
-         a table nobody has read yet has no reader to buy that wait for",
+         declares that its key does not already serve (`i_total`, `u_owner_total`): {got:?}. The \
+         transaction of pid {pid} (it read {rows} rows of `public.stranger`) is still open: a CREATE \
+         INDEX CONCURRENTLY waits for every snapshot older than itself, and a table nobody has read \
+         yet has no reader to buy that wait for",
         server.flavor,
     );
+    // The declaration over the key's own columns is the one thing this build must NOT send, and it is
+    // not a refusal either: `/stats` says the key covers it. The form of the statements changes what
+    // they cost, never what the definition asked for.
+    ensure!(
+        got.iter().all(|(name, ..)| name != "u_owner"),
+        "{CASE} (c) [{}]: `u_owner` is over exactly the table's key, which already enforces those \
+         columns in that order, so the build must not put a second structure there: {got:?}",
+        server.flavor,
+    );
+    let deadline = std::time::Instant::now() + t_ready();
+    let st = loop {
+        eng.check_alive()?;
+        let st = eng.stats_of(&db, VIEW)?;
+        if st.covered_keys.iter().any(|k| k.name == "u_owner") {
+            break st;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{CASE} (c) [{}]: /stats never reported `u_owner` covered by the key (it is over exactly \
+             those columns): covered {:?}",
+            server.flavor,
+            st.covered_keys,
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    ensure!(
+        st.covered_keys.iter().any(|k| k.name == "u_owner"
+            && !k.primary
+            && k.columns == vec!["owner_id".to_string()]),
+        "{CASE} (c) [{}]: `u_owner` is not reported as the declaration the key serves (name, not the \
+         key itself, over `owner_id`): {:?}",
+        server.flavor,
+        st.covered_keys,
+    );
+    // The key that serves it is read from the SERVER, not from `/stats`: this definition declares no
+    // `PRIMARY KEY` of its own (the engine derived the key from the group key), so `pk_state` answers
+    // `None` and `/stats` promises only the declaration's own entry — `covered_by_pk`, never
+    // `PkState::Satisfied`. What must be true is on the table: its key is over `owner_id`.
+    let key = pg_pk(&cl, &schema, VIEW).await?;
+    ensure!(
+        key == vec!["owner_id".to_string()],
+        "{CASE} (c) [{}]: `u_owner` is left to the table's key, so that key must be exactly over \
+         `owner_id` (`pg_index.indisprimary`): the table's key is {key:?}",
+        server.flavor,
+    );
+    ensure!(
+        st.covered_keys.len() == 1,
+        "{CASE} (c) [{}]: the definition declares no key of its own, so `/stats` covers exactly the \
+         one declaration the derived key serves: {:?}",
+        server.flavor,
+        st.covered_keys,
+    );
+    ensure!(
+        !st.covered_keys
+            .iter()
+            .any(|k| k.name == "u_owner_total" || k.name == "i_total" || k.name == "u_dup"),
+        "{CASE} (c) [{}]: a built or refused index is covered by nothing: {:?}",
+        server.flavor,
+        st.covered_keys,
+    );
 
-    // (d) the declaration the rows refuse: recorded once, the build goes on without it.
+    // (d) the declaration the rows refuse: recorded once, the build goes on without it. The words are
+    // the server's own verdict on THIS build: a `CREATE UNIQUE INDEX` over duplicated rows answers
+    // `ERROR: could not create unique index "u_dup"` + `DETAIL: Key (n)=(2) is duplicated.` (23505),
+    // which is not the INSERT wording (`duplicate key value violates unique constraint`) — the reason
+    // the phrase pinned here is the errmsg, the one shape stable across the majors this case runs on.
+    // It reaches the record because `tokio_postgres::Error` carries the `DbError` as its cause, whose
+    // Display is `severity: message` plus DETAIL and HINT.
     let rec = expect_recorded(
         &mut eng,
         &mut sc,
@@ -8645,12 +8736,12 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
         VIEW,
         "pg",
         &["u_dup"],
-        &["duplicate key"],
+        &["could not create unique index"],
     )
     .await?;
     ensure!(
         rec.iter()
-            .all(|f| f.index != "i_total" && f.index != "u_owner"),
+            .all(|f| f.index != "i_total" && f.index != "u_owner" && f.index != "u_owner_total"),
         "{CASE} (d) [{}]: the record refuses more than the UNIQUE the rows violate: {rec:?}",
         server.flavor,
     );
@@ -8701,8 +8792,9 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
         server.flavor,
     );
     engineproc::measured(format!(
-        "{CASE} [{}]: `ready` with i_total and u_owner valid and u_dup refused once, all of it while \
-         the transaction of pid {pid} held its snapshot",
+        "{CASE} [{}]: `ready` with i_total and u_owner_total valid, u_dup refused once and u_owner \
+         left to the key (covered_keys), all of it while the transaction of pid {pid} held its \
+         snapshot",
         server.flavor,
     ));
     eng.stop().await?;
