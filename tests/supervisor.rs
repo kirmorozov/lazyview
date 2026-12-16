@@ -20,6 +20,9 @@
 //! `tests/indexes.rs:1221` and `:1250` — so the two legs of a case cannot drift apart, and a leg
 //! that cannot reach its PostgreSQL server FAILS instead of quietly running nothing
 //! (`pg_target_or_note` below, the owner's rule of pg-parity row 2).
+//!
+//! Two more cases run over both families (#789, [`dead_target_case`]): a target that is down while it
+//! owes a full-mode view must not hold up that view's rebuild for the healthy targets.
 
 mod common;
 
@@ -1007,6 +1010,194 @@ fn sup_a_lost_target_is_one_line_not_one_per_view() {
         c.disconnect().await.ok();
         eng.stop().await?;
         Ok(())
+    });
+}
+
+/// How the target of [`dead_target_case`] comes to owe the whole view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dies {
+    /// It was maintained and dies under the running engine: it lags the whole view.
+    Running,
+    /// It dies while the engine is down, so the next run cannot resume it and builds it again.
+    Stopped,
+}
+
+/// #789: the build that brings one target back must not hold the view's only build slot while that
+/// target does not even answer a connect. A full-mode view on two healthy targets (`source` and `t2`)
+/// and on `dead`, whose name takes connections and answers none ([`endpoint::Endpoint::silence`]).
+///
+/// What is asserted is an order of events: a change committed while a connect to `dead` is pending
+/// shows on both healthy targets while that same connect is still pending. The regular rebuild that
+/// carries the change needs the slot, so an engine that holds the slot for the connect can never
+/// pass, however fast it is. The engine's own connect bound ends a connect after 10 s; on a host
+/// where one tiny rebuild takes longer than that, the next connect is the next try.
+///
+/// Then the connect runs out, `dead` answers again, and all three targets must be exact: what it is
+/// owed was kept.
+async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies) -> Result<()> {
+    let leg = family.label();
+    let (far, pgdb, base) = match family {
+        Family::Mysql => {
+            let db = ctx.new_db(&format!("{tag}_dead")).await?;
+            (Some(db.clone()), None, db.dsn)
+        }
+        Family::Pg => {
+            let Some(server) = pg_target_or_note(ctx, tag) else {
+                return Ok(());
+            };
+            let pgdb = pg::new_pg_db(&server, tag).await?;
+            pg::leg_ran(&ctx.test, leg, &server);
+            (None, Some(pgdb.clone()), pgdb.dsn)
+        }
+    };
+    let upstream = endpoint::host_port(&base)?;
+    let dead = endpoint::Endpoint::bind(&upstream)?;
+    let t2 = ctx.new_db(&format!("{tag}_t2_{leg}")).await?;
+    let src = ctx.new_db(&format!("{tag}_{leg}")).await?;
+    setup(&src).await?;
+    let specs = [ViewSpec::new(
+        "s_full",
+        Kind::Full,
+        // NOW() keeps it a full-mode view.
+        "SELECT grp, MAX(seq) AS mseq FROM ctr WHERE NOW() > '2000-01-01' GROUP BY grp",
+    )
+    .with_targets("source,t2,dead")];
+    let env = target_env(&[("t2", &t2.dsn), ("dead", &dead.dsn(&base)?)]);
+    let ov = ov_refs(&env);
+    let mut tmap: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
+    tmap.extend(far.map(|db| ("dead".to_string(), db)));
+    let pgmap: HashMap<String, pg::PgDb> = pgdb
+        .map(|db| ("dead".to_string(), db))
+        .into_iter()
+        .collect();
+
+    let (mut eng, _) = start_with_views(ctx, &src, &specs, &ov).await?;
+    let what = format!("{leg}: built on all three targets");
+    verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
+
+    let mut c = src.conn().await?;
+    let on = [
+        tokio::sync::Mutex::new(src.conn().await?),
+        tokio::sync::Mutex::new(t2.conn().await?),
+    ];
+    // The change `seq`, on both healthy targets.
+    let shown = |seq: i64| {
+        let on = &on;
+        async move {
+            let sql = format!("SELECT COUNT(*) FROM s_full WHERE mseq = {seq}");
+            for c in on {
+                if scalar_i64(&mut *c.lock().await, &sql).await? == 0 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    };
+    let change = |seq: i64| format!("UPDATE ctr SET seq = {seq} WHERE id = 1");
+
+    match dies {
+        Dies::Running => {
+            dead.silence();
+            // The rebuild that finds out still has `dead` among its targets and waits for it.
+            exec(&mut c, &change(1)).await?;
+            wait_until("the rebuild that finds out", t_ready(), || shown(1)).await?;
+        }
+        Dies::Stopped => {
+            eng.stop().await?;
+            dead.silence();
+            eng = ctx.start_engine(&src, &ov)?;
+        }
+    }
+    let mut seen = 0;
+    let mut tries = Vec::new();
+    // A slot held by the connect makes every change late, so one in time is the proof. On a loaded
+    // host a rebuild can take longer than the connect's 10 s: that costs another change.
+    for seq in 2..14 {
+        let mut pending = None;
+        wait_until("a new connect to the dead target", t_ready(), || {
+            pending = dead.newest().filter(|n| *n > seen);
+            let found = pending.is_some();
+            async move { Ok(found) }
+        })
+        .await?;
+        seen = pending.expect("the wait above found one");
+        let t0 = std::time::Instant::now();
+        exec(&mut c, &change(seq)).await?;
+        wait_until("the healthy targets to show the change", t_ready(), || {
+            shown(seq)
+        })
+        .await?;
+        let still = dead.waits(seen);
+        ctx.log(format!(
+            "{leg} {dies:?}: change {seq} on both healthy targets after {:?}, connect {seen} to the \
+             dead target still pending: {still}",
+            t0.elapsed()
+        ));
+        tries.push(still);
+        if still {
+            break;
+        }
+    }
+    ensure!(
+        tries.last() == Some(&true),
+        "{leg} {dies:?}: {} changes in a row reached the healthy targets only after the connect to \
+         the dead target had ended: its catch-up build held the view's build slot while it connected",
+        tries.len()
+    );
+    // A connect that is out schedules nothing (the spins of #405 and #419, thousands of empty
+    // flushes a second): what is left of its 10 s costs the idle engine next to no flush.
+    let before = eng.snapshot();
+    wait_until("the pending connect to run out", t_ready(), || {
+        let over = !dead.waits(seen);
+        async move { Ok(over) }
+    })
+    .await?;
+    let flushes = eng.snapshot().since(&before).flushes;
+    ctx.log(format!(
+        "{leg} {dies:?}: {flushes} flush(es) until connect {seen} ran out"
+    ));
+    ensure!(
+        flushes < 100,
+        "{leg} {dies:?}: {flushes} flushes while one connect was pending"
+    );
+    eng.check_alive()?;
+
+    dead.switch(&upstream);
+    // A target the view has no table on does not hold the reported position: its row says when the
+    // table is there.
+    wait_ready_tolerant(&mut c, &mut eng, &["s_full"], t_ready()).await?;
+    let what = format!("{leg}: the dead target answers again");
+    verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
+    c.disconnect().await.ok();
+    eng.stop().await
+}
+
+/// [`dead_target_case`] over both target families at once (each has its own source schema and
+/// engine, and what they wait for is the same connect bound). A red names every family it found.
+async fn dead_target_both(ctx: &Arc<Ctx>, tag: &str, dies: Dies) -> Result<()> {
+    let legs = Family::ALL.map(|family| dead_target_case(ctx, tag, family, dies));
+    let red: Vec<String> = futures_util::future::join_all(legs)
+        .await
+        .into_iter()
+        .filter_map(|r| r.err().map(|e| format!("{e:#}")))
+        .collect();
+    ensure!(red.is_empty(), "{}", red.join("\n"));
+    Ok(())
+}
+
+/// #789, a maintained target that dies under the running engine ([`dead_target_case`]).
+#[test]
+fn sup_a_dead_targets_catch_up_holds_no_build_slot() {
+    scenario("sup_dead_lag", |ctx| async move {
+        dead_target_both(&ctx, "sup_dead_lag", Dies::Running).await
+    });
+}
+
+/// #789, a target the engine finds dead when it starts ([`dead_target_case`]).
+#[test]
+fn sup_a_target_dead_at_the_start_holds_no_build_slot() {
+    scenario("sup_dead_start", |ctx| async move {
+        dead_target_both(&ctx, "sup_dead_start", Dies::Stopped).await
     });
 }
 

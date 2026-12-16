@@ -33,7 +33,7 @@
 //! The two corpus tests run through [`common::pgsrc::scenario_pg`], so they are also the wiring
 //! proof of that entry point: one run per PostgreSQL entry, side by side, a failure named with its
 //! flavor. Every test prints the descriptor of the server it ran on; every one SKIPs when the source
-//! list is empty, which is why `scripts/pgsrc-legs.d/23-harness-selftest.sh` pins
+//! list is empty, which is why `scripts/pgsrc-legs.d/24-harness-selftest.sh` pins
 //! `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=pgsrc_` — there, a skip is red.
 
 mod common;

@@ -139,7 +139,7 @@ async fn read_one_commit(
             }
             // The transaction's own boundaries ride along since S2g; what this helper asks is
             // only where the row arrived and which commit closes it.
-            Event::Begin { .. } | Event::Heartbeat => {}
+            Event::Begin { .. } | Event::Heartbeat { .. } => {}
         }
     }
     let start = insert_start.expect("the insert's row image arrived as an XLogData payload");
@@ -382,7 +382,7 @@ async fn read_transaction(stream: &mut ReplicationStream, tbl: &str, value: &str
                 }
                 txn.orphan_commit = true;
             }
-            Event::Heartbeat => txn.beats += 1,
+            Event::Heartbeat { .. } => txn.beats += 1,
         }
     }
     panic!(
@@ -408,7 +408,7 @@ async fn wait_for_beats(stream: &mut ReplicationStream, wanted: usize) -> Vec<Ev
                 "the server does not end the session: a 1 s wal_sender_timeout resets a walsender \
                  whose requested keepalives go unanswered",
             );
-        let is_beat = event == Event::Heartbeat;
+        let is_beat = matches!(event, Event::Heartbeat { .. });
         seen.push(event);
         if !is_beat || seen.len() >= wanted {
             return seen;
@@ -597,7 +597,7 @@ async fn pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits(
         txn2.end
     );
     assert!(
-        between.len() >= 2 && between.iter().all(|e| *e == Event::Heartbeat),
+        between.len() >= 2 && between.iter().all(|e| matches!(e, Event::Heartbeat { .. })),
         "between the two commits the session said nothing but {between:?} — it must have said \
          only that it is alive, at least twice (wal_sender_timeout=1s on a session with nothing to \
          send)"

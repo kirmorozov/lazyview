@@ -3365,6 +3365,14 @@ jobs:
         # the gate below refuses (the harness's own `SKIP <full test name>:` shape, src/livetest.rs),
         # so a leg that ran no statement is red on the SKIP gate first and never a green that measured
         # nothing.
+        #
+        # Since #786 six more legs ride the same list (`pool_red`/`pool_live`): the write pool keeps a
+        # healthy backend for the next write (the count leg, red on the build before it, where every
+        # write connected), never hands out one that timed out / was fenced / died / is inside a
+        # transaction block, bounds how many exist, ages idle ones out, publishes the gauges it claims
+        # for itself, and counts its reuses and the reconnects that cost a connect and never a write.
+        # They live in `pool_red`/`pool_live`, so the verification loop names every leg by its FULL
+        # path, not under one module.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success'
         timeout-minutes: 15
         run: |
@@ -3381,16 +3389,30 @@ jobs:
               target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
               target::postgres::live::write_statements_update_and_read_a_live_table \
               target::postgres::live::fence_terminates_the_fenced_backend \
-              target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk 2>&1 | tee "$log"
-            for t in pool_backends_carry_the_session_and_their_pid \
-                     a_held_row_answers_the_write_at_the_bound \
-                     catalog_probes_read_a_built_table \
-                     hand_made_indexes_are_classified declared_indexes_converge_and_invalid_ones_are_swept \
-                     write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend \
-                     write_tx_defers_a_23505_and_keeps_the_chunk; do
-              grep -qF "SKIP target::postgres::live::$t:" "$log" \
+              target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk \
+              target::postgres::pool_red::fifty_writes_run_on_the_backends_the_pool_holds \
+              target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
+              target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
+              target::postgres::pool_live::a_backend_that_is_not_known_good_is_never_handed_out_again \
+              target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out \
+              target::postgres::pool_live::the_counters_say_what_the_pool_did 2>&1 | tee "$log"
+            for t in target::postgres::live::pool_backends_carry_the_session_and_their_pid \
+                     target::postgres::live::a_held_row_answers_the_write_at_the_bound \
+                     target::postgres::live::catalog_probes_read_a_built_table \
+                     target::postgres::live::hand_made_indexes_are_classified \
+                     target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
+                     target::postgres::live::write_statements_update_and_read_a_live_table \
+                     target::postgres::live::fence_terminates_the_fenced_backend \
+                     target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk \
+                     target::postgres::pool_red::fifty_writes_run_on_the_backends_the_pool_holds \
+                     target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
+                     target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
+                     target::postgres::pool_live::a_backend_that_is_not_known_good_is_never_handed_out_again \
+                     target::postgres::pool_live::the_pool_bounds_its_backends_publishes_them_and_ages_them_out \
+                     target::postgres::pool_live::the_counters_say_what_the_pool_did; do
+              grep -qF "SKIP $t:" "$log" \
                 && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
-              grep -q "^test target::postgres::live::$t \.\.\. ok$" "$log" \
+              grep -q "^test $t \.\.\. ok$" "$log" \
                 || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
             done
           }
@@ -3407,7 +3429,7 @@ jobs:
       # group sets `rds.force_ssl=1`) would not have failed loudly — the startup would die in a way no
       # reader recognises as "your client is plaintext", and the row would bill for its hours anyway.
       # tests/common/pg.rs now reads the DSN with the product's own parser and builds its client with
-      # the product's own rustls builder, and these six cases are what proves that, each assertion made
+      # the product's own rustls builder, and these cases are what proves that, each assertion made
       # on the SERVER rather than in the client: four on `pg_stat_ssl` against pg17-tls (TLS for a DSN
       # that asks, plaintext for one that does not — the case every other PostgreSQL leg is in, so the
       # change is provably additive — a host the certificate does not name refused, and
@@ -3445,7 +3467,7 @@ jobs:
           # --nocapture, the same belt the #521 leg above wears: a SKIP that somehow survived both
           # switches must land in the log the gate below reads, where the other cells' runs of this
           # binary never see it (they do not run it at all — its legs name no cell). The two filters are
-          # the two LEGS lines of `tls_harness` in scripts/ci-cells.sh, verbatim: this step runs the six
+          # the two LEGS lines of `tls_harness` in scripts/ci-cells.sh, verbatim: this step runs, by name, the
           # cases and nothing else — not tests/common's own unit tests, which are compiled into this
           # binary too (28 of its 34 tests) and belong to the cells, as that file's `common::` leg says.
           # A seventh case that no leg names is the self-test's error, not an unrun here.
@@ -3454,7 +3476,7 @@ jobs:
             | tee "$LV_TEST_LOGS/harness-tls.log"
           log="$LV_TEST_LOGS/harness-tls.log"
           # Every case of the leg, by name, in this step's own log — the zero-SKIP proof of the leg is
-          # these six running, not a "6 passed" a filtered run could also print — and the run's count
+          # every one of these running, not a "6 passed" a filtered run could also print — and the run's count
           # pinned to that list the way the otel-off and public_surface steps pin theirs: a case renamed
           # out of the list, or one a `--skip` moved out of the run (which libtest reports as
           # "filtered out"), is red here instead of shrinking the proof.
@@ -3477,7 +3499,7 @@ jobs:
           # SKIP, which their SKIP gate refuses first; here the case prints while passing, so the pass
           # belongs to the run's own verdict line and the NAME only has to have STARTED. The two halves
           # are the whole proof, and neither is enough alone: that line cannot be printed unless every
-          # case of the run passed, none ignored and none of these six missing from the count, and an
+          # case of the run passed, none ignored and none of these names missing from the count, and an
           # aborted or lost binary prints another line or none; a case that never started leaves no
           # `test NAME ` line, which is what a lost filter or a renamed case looks like.
           grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in " "$log" \
@@ -3844,28 +3866,28 @@ jobs:
           grep -q '"leg": "pg"' "$LAZYVIEW_TEST_BENCH_JSON" \
             || { echo "::error::throughput (postgres target): $LAZYVIEW_TEST_BENCH_JSON holds no window of leg \"pg\": the leg measured nothing (see $bench)"; exit 1; }
           exit "$rc"
-      # pg-parity inventory row 7 (P4, 2026-12-14): the six efficiency_* budgets with the views on a
+      # pg-parity inventory row 7 (P4, 2026-12-14): the efficiency_* budgets with the views on a
       # PostgreSQL target, for real. Before row 7 these budgets judged ONE apply path only:
       # mv_queries is bumped both by the MySQL write path of src/mv.rs and by the tokio-postgres write
       # path of src/target/postgres.rs, and nothing here ever set the second one running, so a
       # PostgreSQL target that quietly issued one statement more per change than a MySQL one was
       # outside the reach of the number these tests are named for (the P4 finding of the inventory).
       # tests/efficiency.rs now runs every case body twice — the case_both / with_pg shape of
-      # tests/indexes.rs — so this step runs the six names where a PostgreSQL target sits next to the
+      # tests/indexes.rs — so this step runs them by name where a PostgreSQL target sits next to the
       # mysql84 source, the pair the three steps above use (pg17 on the full tier, pg19 on the fast
-      # one). LEGS gives the six names to BOTH jobs (scripts/ci-cells.sh: efficiency efficiency_
+      # one). LEGS gives these names to BOTH jobs (scripts/ci-cells.sh: efficiency efficiency_
       # cells pg): the integration cells keep them for their MySQL-family legs, exactly as before row
       # 7, and the same filter is a leg of this job for the PostgreSQL one — which is why a cell that
       # lost them would be caught by the LEGS self-test, and why the cells never print a SKIP for
       # them (tests/efficiency.rs pg_target_or_note logs a note, the shape of tests/indexes.rs, and
       # the skip guard at the end of this job has nothing to read). The discipline is the throughput
       # step's: REQUIRE_PG=1 plus STRICT=efficiency_ turn a lost server or a lost opt-in into a FAILED
-      # test, the six names are required BY NAME and all six must pass (a step that ran five of them
-      # proves five, not the six the row promises), and the PG-LEG count pin of the indexes step above
+      # test, the names are required BY NAME and every one of them must pass (a step that ran all but one
+      # proves all but one, not the list the row promises), and the PG-LEG count pin of the indexes step above
       # (tests/common/pg.rs leg_ran) must hold one line per case, so a case that measured zero
       # statements against a target that was never there cannot read green.
       - name: efficiency (postgres target)
-        # six cases, each one engine and two target families: the seeded corpus, the build of every
+        # every case of the suite, each one engine and two target families: the seeded corpus, the build of every
         # view on both target kinds, the writes and the exact oracle compares at convergence. Above
         # the indexes, XA and throughput legs, under the job's own bound.
         timeout-minutes: 40
@@ -3903,30 +3925,39 @@ jobs:
           rc=0
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv efficiency -- \
             --test-threads=1 --color never --exact \
-            efficiency_dedup_30_writes_one_unit efficiency_unreferenced_columns_cost_nothing \
-            efficiency_one_row_fans_out_once_per_view efficiency_output_neutral_updates_write_nothing \
-            efficiency_big_transaction efficiency_full_refresh_cadence \
+            efficiency_dedup_30_writes_one_unit \
+            efficiency_unreferenced_columns_cost_nothing \
+            efficiency_one_row_fans_out_once_per_view \
+            efficiency_output_neutral_updates_write_nothing \
+            efficiency_big_transaction \
+            efficiency_full_refresh_cadence \
             >"$log" 2>"$eff" || rc=$?
           cat "$log" "$eff"   # the step's console output: both streams, one after the other
           # Required by name, the gate of the XA and throughput steps above: REQUIRE_PG plus STRICT
           # must have turned a missing server or a missing opt-in into a failure, so a printed SKIP
           # here means a leg did not run for real (skip_scenario writes to the process stderr, so the
-          # line can only be in $eff; both files are asked so no stream can hide it). ALL SIX: the
-          # row's acceptance is that these six budgets hold on a PostgreSQL target.
-          for t in efficiency_dedup_30_writes_one_unit efficiency_unreferenced_columns_cost_nothing \
-                   efficiency_one_row_fans_out_once_per_view efficiency_output_neutral_updates_write_nothing \
-                   efficiency_big_transaction efficiency_full_refresh_cadence; do
+          # line can only be in $eff; both files are asked so no stream can hide it). EVERY ONE of them:
+          # the row's acceptance is that these budgets hold on a PostgreSQL target. One name per line, here
+          # and in the --exact list above, so a budget that joins or leaves this step is one added line --
+          # never a wrapped paragraph that two pull requests each reflowed, which is what made every PR
+          # that touched this job conflict with every other PR that touched it.
+          for t in efficiency_dedup_30_writes_one_unit \
+                   efficiency_unreferenced_columns_cost_nothing \
+                   efficiency_one_row_fans_out_once_per_view \
+                   efficiency_output_neutral_updates_write_nothing \
+                   efficiency_big_transaction \
+                   efficiency_full_refresh_cadence; do
             grep -qF "SKIP $t:" "$log" "$eff" \
               && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=efficiency_ must fail, not skip (see $log, $eff)"; exit 1; }
             grep -q "^test $t \.\.\. ok\$" "$log" \
               || { echo "::error::$t did not run and pass on the PostgreSQL target (see $log)"; exit 1; }
           done
-          # The libtest summary beside the by-name greps: six passed and none failed, so no name
+          # The libtest summary beside the by-name greps: every case passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
           grep -q 'test result: ok\. 6 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the six budget cases did not all pass (no 'test result: ok. 6 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+            || { echo "::error::the budget cases of this step did not all pass (no 'test result: ok. 6 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
-          # server. Zero means the target was never there; fewer than the six names above means the
+          # server. Zero means the target was never there; fewer than the names above means the
           # case measured its budgets against its MySQL leg alone — the vacuous green the P4 finding
           # is, in the step instead of the test.
           legs=$(grep -oE 'PG-LEG [A-Za-z0-9_]+ [^:]+: ran on [a-z0-9]+' "$eff" | sort -u) || true
@@ -3935,7 +3966,7 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "efficiency (postgres target): ${n} PostgreSQL leg(s) executed"
-          [ "$n" -eq 6 ] || { echo "::error::efficiency (postgres target): ${n} PG-LEG line(s), not one per case for the six names (LAZYVIEW_TEST_PG_DSNS lost?) (see $eff)"; exit 1; }
+          [ "$n" -eq 6 ] || { echo "::error::efficiency (postgres target): ${n} PG-LEG line(s), not one per case of this step (LAZYVIEW_TEST_PG_DSNS lost?) (see $eff)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 9 (V2, 2026-12-14): the supervisor's own suite with the views on a
       # PostgreSQL target, for real. Before row 9 nothing in tests/supervisor.rs named a PostgreSQL
@@ -3945,7 +3976,8 @@ jobs:
       # src/supervisor.rs:1788 reaches it) — only the *unsupervised* arm had a PG leg
       # (tests/targets.rs' targets_pg_unsupervised_refresh). tests/supervisor.rs now runs the two
       # cases whose subject is the write path over BOTH target families — the case_both / with_pg
-      # shape of tests/indexes.rs, one case body for both — so this step runs those two names where a
+      # shape of tests/indexes.rs, one case body for both — and, since #789, the two cases of a target
+      # that is dead while it owes a whole view. This step runs those four names where a
       # PostgreSQL target sits next to the mysql84 source, the pair the four steps above use (pg17 on
       # the full tier, pg19 on the fast one). LEGS gives the sup_ filter to BOTH jobs
       # (scripts/ci-cells.sh: `supervisor sup_ cells pg`): the integration cells keep every sup_* name
@@ -3954,9 +3986,8 @@ jobs:
       # self-test, and why the cells never print a SKIP for them (tests/supervisor.rs
       # pg_target_or_note logs a note through Ctx::log, the shape of tests/indexes.rs, and the skip
       # guard at the end of this job has nothing to read). The discipline is the throughput step's:
-      # REQUIRE_PG=1 plus STRICT=sup_ turn a lost server or a lost opt-in into a FAILED test, the two
-      # names are required BY NAME and both must pass (a step that ran one of them proves one, not the
-      # two the row promises), and the PG-LEG count pin of the indexes step above
+      # REQUIRE_PG=1 plus STRICT=sup_ turn a lost server or a lost opt-in into a FAILED test, the
+      # names are required BY NAME and all must pass (a step that ran one of them proves one), and the PG-LEG count pin of the indexes step above
       # (tests/common/pg.rs leg_ran) must hold one line per case, so a case whose PostgreSQL leg
       # quietly ran nothing cannot read green — the vacuous-green class row 1 found, in the step
       # instead of the test. The whole-view refresh strategy is deliberately not here:
@@ -3964,10 +3995,11 @@ jobs:
       # MySQL-family, and this suite's chunked-cursor case asserts the chunked form, so that leg is
       # row 6's and not a green that measured the refusal.
       - name: supervisor (postgres target)
-        # two cases, each over both families: the seeded corpus, the build of every view on both
+        # four cases, each over both families: the seeded corpus, the build of every view on both
         # target kinds, the writers, the lock holder on the leg's own target, the monitor that fails
-        # on a reordering, the fenced timeout, and the exact oracle compares at convergence. Above the
-        # indexes, XA and throughput legs in cost, under the job's own bound.
+        # on a reordering, the fenced timeout, the two ways a dead target comes to owe a whole view
+        # (#789), and the exact oracle compares at convergence. Above the indexes, XA and throughput
+        # legs in cost, under the job's own bound.
         timeout-minutes: 30
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
@@ -3983,7 +4015,7 @@ jobs:
           # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
-        # --color never: the greps below read these files as plain text. --exact with the two names:
+        # --color never: the greps below read these files as plain text. --exact with the four names:
         # only this suite's both-family cases run, so no other test of the binary can put a line into
         # the files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
         # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
@@ -4003,29 +4035,38 @@ jobs:
           rc=0
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv supervisor -- \
             --test-threads=1 --color never --exact \
-            sup_hot_units_converge_without_reordering sup_timed_out_writes_are_fenced \
+            sup_hot_units_converge_without_reordering \
+            sup_timed_out_writes_are_fenced \
+            sup_a_dead_targets_catch_up_holds_no_build_slot \
+            sup_a_target_dead_at_the_start_holds_no_build_slot \
             >"$log" 2>"$sup" || rc=$?
           cat "$log" "$sup"   # the step's console output: both streams, one after the other
-          # Required by name, the gate of the XA, indexes and throughput steps above. BOTH names: the
-          # row's acceptance is the two legs, and a step that ran one proves one. The two greps ask
+          # Required by name, the gate of the XA, indexes and throughput steps above. ALL names: a
+          # step that ran one of them proves one. The two greps ask
           # BOTH files so no stream can hide a line: the libtest prefix is stdout's, and a SKIP of a
           # case is the harness's — tests/common/mod.rs skip_scenario writes "SKIP <label>: ..." to the
           # process stderr, keyed by the scenario LABEL (the name LAZYVIEW_TEST_STRICT matches,
           # tests/common/mod.rs strict_spec), which is why the two lists below are the labels for one
           # gate and the libtest names for the other. REQUIRE_PG plus STRICT must have turned a lost
           # server or a lost opt-in into a failure, so a SKIP at all means a leg did not run for real.
-          for s in sup_hot sup_fence; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start; do
             grep -qF "SKIP $s:" "$log" "$sup" \
               && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
           done
-          for t in sup_hot_units_converge_without_reordering sup_timed_out_writes_are_fenced; do
+          # the same four names as the --exact list above, one per line here too: this loop is what turns
+          # a filtered-out or skipped case into a RED step, so the two lists have to read side by side, and
+          # only lines with one name each make that a comparison of names rather than of paragraphs
+          for t in sup_hot_units_converge_without_reordering \
+                   sup_timed_out_writes_are_fenced \
+                   sup_a_dead_targets_catch_up_holds_no_build_slot \
+                   sup_a_target_dead_at_the_start_holds_no_build_slot; do
             grep -q "^test $t \.\.\. ok\$" "$log" \
               || { echo "::error::$t did not run and pass on the PostgreSQL target (see $log)"; exit 1; }
           done
-          # The libtest summary beside the by-name greps: two passed and none failed, so no name
+          # The libtest summary beside the by-name greps: four passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 2 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the two both-family cases did not all pass (no 'test result: ok. 2 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 4 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the four both-family cases did not all pass (no 'test result: ok. 4 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server, keyed by the case's own scenario label (tests/common/mod.rs Ctx::test). Zero means
           # the target was never there; one means a case ran its MySQL leg alone.
@@ -4035,24 +4076,24 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "supervisor (postgres target): ${n} PostgreSQL leg(s) executed"
-          for s in sup_hot sup_fence; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start; do
             printf '%s\n' "$legs" | grep -qE "^PG-LEG $s pg: ran on [a-z0-9]+$" \
               || { echo "::error::the $s case left no PG-LEG line: its PostgreSQL leg never reached a server, so the case proved its MySQL leg only (LAZYVIEW_TEST_PG_DSNS lost?) (see $sup)"; exit 1; }
           done
-          [ "$n" -eq 2 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the two names (see $sup)"; exit 1; }
+          [ "$n" -eq 4 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the four names (see $sup)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 8 (O2/P5, 2026-12-14): the lag gauge and the shipped behind-source
-      # alert over a PostgreSQL target. The three tests of the health binary that measure seconds
+      # alert over a PostgreSQL target. The tests of the health binary that measure seconds
       # behind the source -- lag_grows_while_the_reader_is_held, lag_reports_the_gap_after_a_restart
       # and alert_rules_behind_source_and_paused_reader -- now run each scenario twice: once with
       # the fan on the source (their MySQL legs, unchanged, still run by the cells' shard A on
-      # every flavor) and once with the view's table on a PostgreSQL target. The figure all three
+      # every flavor) and once with the view's table on a PostgreSQL target. The figure all of them
       # judge is the age of the SOURCE position the view has not applied, so the family of the fan
       # must not move it -- and the only job with the pair for that proof (mysql84 next to pg17)
-      # is this one. LEGS gives the three names to this job (scripts/ci-cells.sh: health ... pg,
+      # is this one. LEGS gives this job its names (scripts/ci-cells.sh: health ... pg,
       # cells included so no cell ever stops running their MySQL legs), and the step keeps every
-      # discipline of the XA, bench and indexes legs above: REQUIRE_PG=1 plus a STRICT naming the
-      # three turns a lost server or opt-in into a FAILED test (tests/health.rs
+      # discipline of the XA, bench and indexes legs above: REQUIRE_PG=1 plus a STRICT naming these
+      # cases turns a lost server or opt-in into a FAILED test (tests/health.rs
       # pg_target_or_note), the tests are required BY NAME, one PG-LEG line per test (the
       # tests/common/pg.rs leg_ran of each PostgreSQL leg) is the pin that the legs reached a
       # real server, and a SKIP line for any of them is an error, never a green. stdout is
@@ -4086,11 +4127,16 @@ jobs:
           rc=0
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv health -- \
             --test-threads=1 --color never --exact \
-            lag_grows_while_the_reader_is_held lag_reports_the_gap_after_a_restart \
+            lag_grows_while_the_reader_is_held \
+            lag_reports_the_gap_after_a_restart \
             alert_rules_behind_source_and_paused_reader \
             >"$log" 2>"$err" || rc=$?
           cat "$log" "$err"   # the step's console output: both streams, one after the other
-          for t in lag_grows_while_the_reader_is_held lag_reports_the_gap_after_a_restart \
+          # the same names as the --exact list above, one per line here too: this loop is what turns a
+          # filtered-out or skipped case into a RED step, so the two lists have to read side by side, and
+          # only lines with one name each make that a comparison of names rather than of paragraphs
+          for t in lag_grows_while_the_reader_is_held \
+                   lag_reports_the_gap_after_a_restart \
                    alert_rules_behind_source_and_paused_reader; do
             grep -qF "SKIP $t:" "$log" "$err" \
               && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT must fail, not skip (see $log, $err)"; exit 1; }
@@ -4116,7 +4162,7 @@ jobs:
       # claim are compared on the target (the oracle of issue #56) so a balance over rows that
       # are not there cannot read green. The same discipline as the step above (REQUIRE_PG, STRICT,
       # by name, PG-LEG pin, no SKIP). Its LEGS row (scripts/ci-cells.sh) names `pg` ALONE, the way
-      # the xa and throughput rows do and unlike the three health rows beside it: this test has no
+      # the xa and throughput rows do and unlike the health rows beside it: this test has no
       # MySQL leg at all -- with no target published it notes why and returns Ok, and Ctx::log is
       # the harness's captured stdout (hidden for a passing test) -- so the cells --skip it and the
       # only run it has is this step, where REQUIRE_PG=1 makes a missing target a FAILED test.
@@ -4659,7 +4705,7 @@ jobs:
       # exact command of its row (the header of scripts/ci-pgsrc-legs.sh is the format). A new
       # PostgreSQL-source PR adds a file there and touches no shared list: neither this job's steps
       # nor the tables of scripts/ci-cells.sh (#707's `# ci-run-block:` convention, extended to
-      # this job). The prose of the twenty-three steps this one replaces lives in the files, above
+      # this job). The prose of the steps this one replaces lives in the files, above
       # each row's fields; the readers scripts/ci-cells.sh and scripts/named-flakes-check.sh parse
       # those files the same way they parsed the step bodies here, so what runs, what the map
       # routes and which names must be green are still read from CI's own text.

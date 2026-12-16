@@ -360,7 +360,8 @@ impl LockStore {
             Ok(LockStore::Postgres)
         } else {
             bail!(
-                "the leadership lock server must be a mysql:// or postgres:// endpoint, got `{dsn}`"
+                "the leadership lock server must be a mysql:// or postgres:// endpoint, got `{}`",
+                crate::config::safe_dsn(dsn)
             )
         }
     }
@@ -411,6 +412,15 @@ impl<F: FencingRow> PgAdvisory<F> {
         }
     }
 
+    /// The refusal of a server without the lease's GUC.
+    fn too_old(&self, version: i64) -> anyhow::Error {
+        anyhow::anyhow!(
+            "the leadership lock on the control store needs PostgreSQL 14 or newer for \
+             `idle_session_timeout` ({} is {version})",
+            crate::config::safe_dsn(&self.dsn)
+        )
+    }
+
     /// The key the lock is held under (the same one [`advisory_key`] and [`PG_LOCK_OWNED`] use).
     pub fn key(&self) -> i64 {
         self.key
@@ -435,7 +445,7 @@ impl<F: FencingRow> LockBackend for PgAdvisory<F> {
             crate::supervisor::CONNECT_TIMEOUT,
         )
         .await
-        .with_context(|| format!("the lock server at {}", self.dsn))?;
+        .with_context(|| format!("the lock server at {}", crate::config::safe_dsn(&self.dsn)))?;
         // The lease is a GUC only PG 14 has, so the version is asked first: a 13 server gets the
         // settings error that explains itself, not an "unrecognized configuration parameter".
         let version: i64 = conn
@@ -445,12 +455,7 @@ impl<F: FencingRow> LockBackend for PgAdvisory<F> {
             .context("lock session: server version")?
             .get(0);
         if version < MIN_PG_SERVER_VERSION {
-            bail!(
-                "the leadership lock on the control store needs PostgreSQL 14 or newer for \
-                 `idle_session_timeout` ({} is {})",
-                self.dsn,
-                version
-            );
+            return Err(self.too_old(version));
         }
         for stmt in self.lease_statements() {
             conn.client
@@ -1310,6 +1315,26 @@ mod tests {
                 e.to_string().contains("mysql:// or postgres://"),
                 "{d}: {e}"
             );
+        }
+    }
+
+    /// The three errors that name the lock server name it without its password. Nothing listens on
+    /// port 1, so the connect fails at once.
+    #[tokio::test]
+    async fn no_error_about_the_lock_server_carries_its_password() {
+        let mut b = PgAdvisory::new(
+            "postgres://lv:s3cr3t@127.0.0.1:1/lvtest",
+            "testdb",
+            "default",
+            pg_lease(),
+            TestRow::default(),
+        );
+        let refused = LockStore::from_dsn("redis://lv:s3cr3t@127.0.0.1:1/lvtest").unwrap_err();
+        let unreachable = b.open().await.err().expect("nothing listens there");
+        for e in [refused, unreachable, b.too_old(130_000)] {
+            let e = format!("{e:#} {e:?}");
+            assert!(e.contains("://lv@127.0.0.1:1/lvtest"), "{e}");
+            assert!(!e.contains("s3cr3t"), "{e}");
         }
     }
 }
