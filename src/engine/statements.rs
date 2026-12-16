@@ -1,10 +1,11 @@
 //! Byte identity: every statement lazyview sends to a MySQL-family source for the view definitions
 //! of `statements.sql`, against the hashes kept there. The file is a script: a `CREATE TABLE`
-//! (re)defines a table, a `CREATE VIEW` is planned over the tables before it, and the `-- =` lines
-//! after it hold its mode and one hash per kind of statement.
+//! (re)defines a table, a `CREATE VIEW` is planned over the tables before it, and the `-- =` line
+//! after it holds its mode and one hash per kind of statement; the views below an `-- in full` line
+//! keep the statements themselves too (`-- >`).
 //!
-//! `LAZYVIEW_STATEMENTS=<file>` writes the script with the hashes of this tree, and the texts
-//! themselves to `<file>.txt`: run it on two trees to see what differs.
+//! `LAZYVIEW_STATEMENTS=<file>` writes `<file>.new`, the script in `<file>` with the hashes of this
+//! tree, and `<file>.txt`, the statements themselves: run it on two trees to see what differs.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -31,16 +32,20 @@ type Tables = HashMap<TableRef, Arc<TableInfo>>;
 const SCRIPT: &str = include_str!("statements.sql");
 
 /// Most tables whose lookups are combined in every way; above it one by one, in pairs and all.
-const ALL_WAYS: usize = 4;
+const ALL_WAYS: usize = 5;
+
+/// Most statements of one kind that a view kept in full shows.
+const IN_FULL: usize = 4;
 
 #[test]
 fn statements_are_byte_identical() {
-    let (script, texts) = run(SCRIPT);
     if let Ok(path) = std::env::var("LAZYVIEW_STATEMENTS") {
-        std::fs::write(&path, &script).unwrap();
-        std::fs::write(format!("{path}.txt"), &texts).unwrap();
+        let (script, texts) = run(&std::fs::read_to_string(&path).unwrap());
+        std::fs::write(format!("{path}.new"), script).unwrap();
+        std::fs::write(format!("{path}.txt"), texts).unwrap();
         return;
     }
+    let (script, _) = run(SCRIPT);
     let views = SCRIPT.lines().filter(|l| l.starts_with("-- = ")).count();
     assert!(views > 500, "only {views} views in the script");
     let differ: Vec<String> = SCRIPT
@@ -60,10 +65,13 @@ fn statements_are_byte_identical() {
 /// The script with the hashes of this tree, and the text behind every hash.
 fn run(script: &str) -> (String, String) {
     let (mut out, mut texts) = (String::new(), String::new());
-    let mut tables = Tables::new();
-    for st in script.lines().filter(|l| !l.starts_with("-- = ")) {
+    let (mut tables, mut in_full) = (Tables::new(), false);
+    let answer = |l: &str| l.starts_with("-- = ") || l.starts_with("-- > ");
+    for st in script.lines().filter(|l| !answer(l)) {
         writeln!(out, "{st}").unwrap();
-        if st.starts_with("CREATE TABLE") {
+        if st.starts_with("-- ") {
+            in_full = st.starts_with("-- in full");
+        } else if st.starts_with("CREATE TABLE") {
             let t = table(st);
             tables.insert((t.schema.clone(), t.name.clone()), Arc::new(t));
         } else if st.starts_with("CREATE") {
@@ -86,6 +94,14 @@ fn run(script: &str) -> (String, String) {
                 .collect();
             let mode = mode.replace('\n', " ");
             writeln!(out, "-- = {mode}{}", hashes.concat()).unwrap();
+            let mut shown: Vec<(&str, &str)> = Vec::new();
+            for (kind, text) in statements.iter().filter(|_| in_full) {
+                let of_kind = shown.iter().filter(|(k, _)| k == kind).count();
+                if of_kind < IN_FULL && !shown.contains(&(kind, text)) {
+                    writeln!(out, "-- > {kind}: {}", text.replace('\n', "␊")).unwrap();
+                    shown.push((kind, text));
+                }
+            }
         }
     }
     (out, texts)
@@ -156,9 +172,10 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
     }
     for o in AccessPlan::of(p).occurrences {
         if let Path::Hop(hop) = o.path {
-            for d in [|i| Datum::Int(i), |i: i64| {
-                Datum::Bytes(i.to_string().into())
-            }] {
+            for d in [
+                |i| Datum::Int(i),
+                |i: i64| Datum::Bytes(i.to_string().into()),
+            ] {
                 let links: Vec<Key> = (0..2)
                     .map(|i| (0..hop.partner.len()).map(|j| d(i + j as i64)).collect())
                     .collect();
@@ -279,7 +296,10 @@ fn table(ddl: &str) -> TableInfo {
     let names: Vec<String> = ct.columns.iter().map(|c| ident_name(&c.name)).collect();
     let at = |i: &Ident| {
         let n = ident_name(i);
-        names.iter().position(|x| x.eq_ignore_ascii_case(&n)).unwrap()
+        names
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(&n))
+            .unwrap()
     };
     let action = |a: &Option<ReferentialAction>| match a {
         Some(ReferentialAction::Cascade) => FkAction::Cascade,
