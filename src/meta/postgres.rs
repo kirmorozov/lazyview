@@ -1030,7 +1030,10 @@ pub async fn delete_stale_state(
 ) -> Result<()> {
     let definition_id = definition_id as i64;
     client
-        .execute(&delete_stale_state_sql(schema), &[&definition_id, &keep_name])
+        .execute(
+            &delete_stale_state_sql(schema),
+            &[&definition_id, &keep_name],
+        )
         .await?;
     Ok(())
 }
@@ -1324,8 +1327,16 @@ mod tests {
         let at = Flavor::Postgres
             .parse_cursor(&longest)
             .expect("the longest legitimate cursor");
-        assert_eq!(at.to_string(), longest, "the longest cursor must survive whole");
-        assert_eq!(longest.len(), 105, "the longest legitimate cursor is 105 bytes");
+        assert_eq!(
+            at.to_string(),
+            longest,
+            "the longest cursor must survive whole"
+        );
+        assert_eq!(
+            longest.len(),
+            105,
+            "the longest legitimate cursor is 105 bytes"
+        );
         // Refused, each before anything is sent: another family's coordinate, a coordinate with no
         // slash, a half with a ninth hex digit (`pg_lsn` cannot hold it), an unterminated `[g=…]`.
         for not_a_cursor in [
@@ -1478,7 +1489,10 @@ mod tests {
             );
         }
         let touch = touch_refreshed_sql("app");
-        assert!(touch.contains("\"refreshed_at\" = pg_catalog.now()"), "{touch}");
+        assert!(
+            touch.contains("\"refreshed_at\" = pg_catalog.now()"),
+            "{touch}"
+        );
         assert!(touch.contains("\"name\" = ANY($1::text[])"), "{touch}");
         assert!(touch.contains("\"state\" = 'ready'"), "{touch}");
     }
@@ -1491,15 +1505,23 @@ mod tests {
     fn pg_set_state_upsert_is_postgres_dialect() {
         let sql = set_state_sql("app");
         assert!(
-            sql.starts_with("INSERT INTO \"app\".\"_lazyview_state\" AS \"s\" (\"name\", \"target\""),
+            sql.starts_with(
+                "INSERT INTO \"app\".\"_lazyview_state\" AS \"s\" (\"name\", \"target\""
+            ),
             "{sql}"
         );
-        assert!(sql.contains("ON CONFLICT (\"name\", \"target\") DO UPDATE SET"), "{sql}");
+        assert!(
+            sql.contains("ON CONFLICT (\"name\", \"target\") DO UPDATE SET"),
+            "{sql}"
+        );
         assert!(
             sql.contains("pg_catalog.greatest(\"s\".\"managed\", EXCLUDED.\"managed\")"),
             "managed must stay sticky: {sql}"
         );
-        assert!(sql.contains("CASE WHEN $12 THEN pg_catalog.now() ELSE NULL END"), "{sql}");
+        assert!(
+            sql.contains("CASE WHEN $12 THEN pg_catalog.now() ELSE NULL END"),
+            "{sql}"
+        );
         assert!(
             sql.contains("CASE WHEN $12 THEN pg_catalog.now() ELSE \"s\".\"refreshed_at\" END"),
             "{sql}"
@@ -1541,10 +1563,16 @@ mod tests {
             !pair.contains("binlog_cursor") && !pair.contains("binlog_file"),
             "the pair save must not touch the cursor or a pre-cursor column: {pair}"
         );
-        assert!(pair.contains("WHERE \"instance_id\" = $1 AND \"epoch\" = $2"), "{pair}");
+        assert!(
+            pair.contains("WHERE \"instance_id\" = $1 AND \"epoch\" = $2"),
+            "{pair}"
+        );
 
         let reread = save_position_pair_epoch_sql("app");
-        assert!(reread.contains("SELECT \"epoch\" FROM \"app\".\"_lazyview_status\""), "{reread}");
+        assert!(
+            reread.contains("SELECT \"epoch\" FROM \"app\".\"_lazyview_status\""),
+            "{reread}"
+        );
         assert!(reread.contains("WHERE \"instance_id\" = $1"), "{reread}");
     }
 }

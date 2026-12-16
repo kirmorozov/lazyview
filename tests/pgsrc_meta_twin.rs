@@ -166,7 +166,8 @@ impl Fam<'_> {
                 meta::serve_rebuild(&mut **conn, definition_id, name, targets, served).await?
             }
             Fam::Pg { client, schema } => {
-                postgres::serve_rebuild(client, schema, definition_id, name, targets, served).await?
+                postgres::serve_rebuild(client, schema, definition_id, name, targets, served)
+                    .await?
             }
         }
         Ok(())
@@ -180,7 +181,12 @@ impl Fam<'_> {
         Ok(())
     }
 
-    async fn set_last_error(&mut self, name: &str, target: &str, error: Option<&str>) -> Result<()> {
+    async fn set_last_error(
+        &mut self,
+        name: &str,
+        target: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
         match self {
             Fam::Mysql { conn, .. } => {
                 meta::set_last_error(&mut **conn, name, target, error).await?
@@ -192,7 +198,12 @@ impl Fam<'_> {
         Ok(())
     }
 
-    async fn set_pending_indexes(&mut self, name: &str, target: &str, list: &[PendingIndex]) -> Result<()> {
+    async fn set_pending_indexes(
+        &mut self,
+        name: &str,
+        target: &str,
+        list: &[PendingIndex],
+    ) -> Result<()> {
         match self {
             Fam::Mysql { conn, .. } => {
                 meta::set_pending_indexes(&mut **conn, name, target, list).await?
@@ -204,9 +215,16 @@ impl Fam<'_> {
         Ok(())
     }
 
-    async fn set_built_indexes(&mut self, name: &str, target: &str, list: &[BuiltIndex]) -> Result<()> {
+    async fn set_built_indexes(
+        &mut self,
+        name: &str,
+        target: &str,
+        list: &[BuiltIndex],
+    ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_built_indexes(&mut **conn, name, target, list).await?,
+            Fam::Mysql { conn, .. } => {
+                meta::set_built_indexes(&mut **conn, name, target, list).await?
+            }
             Fam::Pg { client, schema } => {
                 postgres::set_built_indexes(client, schema, name, target, list).await?
             }
@@ -214,9 +232,16 @@ impl Fam<'_> {
         Ok(())
     }
 
-    async fn set_carry_indexes(&mut self, name: &str, target: &str, list: &[CarryIndex]) -> Result<()> {
+    async fn set_carry_indexes(
+        &mut self,
+        name: &str,
+        target: &str,
+        list: &[CarryIndex],
+    ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_carry_indexes(&mut **conn, name, target, list).await?,
+            Fam::Mysql { conn, .. } => {
+                meta::set_carry_indexes(&mut **conn, name, target, list).await?
+            }
             Fam::Pg { client, schema } => {
                 postgres::set_carry_indexes(client, schema, name, target, list).await?
             }
@@ -224,9 +249,16 @@ impl Fam<'_> {
         Ok(())
     }
 
-    async fn set_failed_indexes(&mut self, name: &str, target: &str, list: &[FailedIndex]) -> Result<()> {
+    async fn set_failed_indexes(
+        &mut self,
+        name: &str,
+        target: &str,
+        list: &[FailedIndex],
+    ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_failed_indexes(&mut **conn, name, target, list).await?,
+            Fam::Mysql { conn, .. } => {
+                meta::set_failed_indexes(&mut **conn, name, target, list).await?
+            }
             Fam::Pg { client, schema } => {
                 postgres::set_failed_indexes(client, schema, name, target, list).await?
             }
@@ -334,8 +366,13 @@ async fn run_sequence(fam: &mut Fam<'_>) -> Result<String> {
     .await?;
     // `serve_rebuild` moves `rebuild_served` to 9 for the rows of this definition and name among
     // the listed targets (the `mv_b` target has no row, so it stays untouched).
-    fam.serve_rebuild(DEF_ID, NAME, &[TARGET.to_string(), OTHER_TARGET.to_string()], 9)
-        .await?;
+    fam.serve_rebuild(
+        DEF_ID,
+        NAME,
+        &[TARGET.to_string(), OTHER_TARGET.to_string()],
+        9,
+    )
+    .await?;
     // The four index records, one each.
     fam.set_pending_indexes(
         NAME,
@@ -382,7 +419,8 @@ async fn run_sequence(fam: &mut Fam<'_>) -> Result<String> {
     )
     .await?;
     // A late error on the `ready` row, then a refresh tick.
-    fam.set_last_error(NAME, TARGET, Some("late failure")).await?;
+    fam.set_last_error(NAME, TARGET, Some("late failure"))
+        .await?;
     fam.touch_refreshed(&[NAME.to_string()]).await?;
     // `managed` is sticky: an update that turns it on and one that tries to turn it off leave it on.
     fam.set_state(update(NAME, TARGET, "ready", true)).await?;
@@ -392,7 +430,8 @@ async fn run_sequence(fam: &mut Fam<'_>) -> Result<String> {
     fam.set_pending_indexes(NAME, TARGET, &[]).await?;
     // Two more rows of the same definition under other names — one lazyview-managed, one not —
     // then drop the leftovers that are not managed and not this name.
-    fam.set_state(update(STALE1, TARGET, "error", false)).await?;
+    fam.set_state(update(STALE1, TARGET, "error", false))
+        .await?;
     fam.set_state(update(STALE2, TARGET, "error", true)).await?;
     fam.delete_stale_state(DEF_ID, NAME).await?;
     // Everything that survives is then stopped with one reason.
@@ -438,10 +477,7 @@ async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
             ),
         );
     }
-    Ok(lines
-        .into_values()
-        .collect::<Vec<_>>()
-        .join("\n"))
+    Ok(lines.into_values().collect::<Vec<_>>().join("\n"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -703,12 +739,20 @@ async fn pgsrc_meta_twin_cursor_identity_survives_save_and_load() {
         assert_eq!(pos.pos, 0, "a PostgreSQL source has no binlog_pos");
 
         // Refused, each before the server sees it, and the row keeps what it held.
-        for bad in ["binlog.000003:4", "1C298628", "123456789/0", "0/1C298628[g=open"] {
+        for bad in [
+            "binlog.000003:4",
+            "1C298628",
+            "123456789/0",
+            "0/1C298628[g=open",
+        ] {
             let err = postgres::save_position(client, schema, INSTANCE, bad, 0)
                 .await
                 .expect_err("the save must refuse a text the source's grammar refuses");
             let msg = format!("{err:#}");
-            assert!(msg.contains("LSN") || msg.contains("binlog coordinate"), "{bad}: {msg}");
+            assert!(
+                msg.contains("LSN") || msg.contains("binlog coordinate"),
+                "{bad}: {msg}"
+            );
             assert_eq!(
                 stored_cursor(client, schema).await.unwrap().as_deref(),
                 Some(want),
@@ -722,7 +766,9 @@ async fn pgsrc_meta_twin_cursor_identity_survives_save_and_load() {
         // out, so a row another build left broken cannot hand the next start a fake resume point.
         set_cursor(client, schema, "nonsense").await.unwrap();
         assert!(
-            postgres::load_position(client, schema, INSTANCE).await.is_err(),
+            postgres::load_position(client, schema, INSTANCE)
+                .await
+                .is_err(),
             "text that is no LSN was read as a position"
         );
         set_cursor(client, schema, "").await.unwrap();
