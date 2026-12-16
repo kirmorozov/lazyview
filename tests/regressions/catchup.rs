@@ -701,6 +701,68 @@ fn reg_saved_position_purged_while_down() {
     });
 }
 
+/// #844: the saved set needs binlogs the server has purged, and the saved file position does not. The
+/// position alone is a complete resume point, so the engine goes on from it: no stop, no rebuild, and
+/// the rows written meanwhile are there. (A row could get into this state when the set lagged the
+/// position; builds from before the fix have written such rows.)
+/// Opt-in (purges the server's binlogs): LAZYVIEW_TEST_PURGE_BINLOGS=1.
+#[test]
+fn reg_only_the_saved_set_is_purged() {
+    scenario("reg_set_purged", |ctx| async move {
+        if std::env::var("LAZYVIEW_TEST_PURGE_BINLOGS")
+            .map(|v| v != "1")
+            .unwrap_or(true)
+        {
+            ctx.skip(
+                "purges the server's binlogs; set LAZYVIEW_TEST_PURGE_BINLOGS=1 to run it (only on a server no other binlog reader uses)",
+            );
+            return Ok(());
+        }
+        let specs = vec![join_view()];
+        let (db, mut eng) = setup(&ctx, "reg_set_purged", &[], &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        let cursor = "SELECT CAST(binlog_cursor AS CHAR) FROM _lazyview_status";
+        // The old set: what the row holds once the first write is applied.
+        exec(&mut c, "UPDATE customers SET name = 'one' WHERE id = 1").await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        eng.stop().await?;
+        let old = scalar(&mut c, cursor).await?.unwrap_or_default();
+        // More writes, of which the old set knows nothing, and a position in a newer file.
+        exec(&mut c, "UPDATE customers SET name = 'two' WHERE id = 1").await?;
+        exec(&mut c, "FLUSH BINARY LOGS").await?;
+        exec(&mut c, "UPDATE customers SET name = 'three' WHERE id = 1").await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        eng.stop().await?;
+        let new = scalar(&mut c, cursor).await?.unwrap_or_default();
+        let Some((_, old_set)) = old.split_once("[g=") else {
+            ensure!(!new.contains("[g="), "a set appeared without GTIDs: {new}");
+            ctx.log("no GTIDs here: the row holds a file position only, nothing to mix");
+            return Ok(());
+        };
+        let at = new.split("[g=").next().unwrap_or_default().to_string();
+        let file = at.split(':').next().unwrap_or_default().to_string();
+        exec(&mut c, &format!("PURGE BINARY LOGS TO '{file}'")).await?;
+        let mixed = format!("{at}[g={old_set}");
+        exec(
+            &mut c,
+            &format!("UPDATE _lazyview_status SET binlog_cursor = {}", q(&mixed)),
+        )
+        .await?;
+        exec(&mut c, "UPDATE customers SET name = 'four' WHERE id = 1").await?;
+        ctx.log(format!(
+            "resuming from {mixed}; purged up to {file}; the engine had saved {new}"
+        ));
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "resumed at the file position").await?;
+        let rebuilt = eng.snapshot().full_rebuilds;
+        ensure!(rebuilt == 0, "the resume rebuilt {rebuilt} view(s)");
+        eng.stop().await
+    });
+}
+
 /// E6, lookup table without a primary key: its whole row is the lineage key. Equal duplicate
 /// rows, membership moves and an ENUM predicate in numeric context (`p.e + 0 >= 2`, which a
 /// row image bound as a label string evaluated wrongly) stay exact.
