@@ -831,6 +831,16 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    which is what lets you drop one of those indexes for good: a carried index is the operator's
    from the moment it is on the table, and lazyview never records it as one it built
    (`fold_converged`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)).
+
+   A carried index the target itself refuses — the `CREATE INDEX` comes back with the server's own
+   error, because the new table cannot take the key the old one held — is the same case: ONE
+   `ERROR` line naming the index, the view, the target and the server's reason (`hand-made index …
+   failed on target …; the view operates without it …`, `fold_converged`,
+   [`src/engine/indexes.rs`](../src/engine/indexes.rs)), and the carry is forgotten with it: the
+   entry leaves `carry_indexes` in that same pass, so the statement the server refused is never
+   sent again at a recheck or after a restart. Nothing joins `failed_indexes`, which is keyed by a
+   declaration statement a hand-made index never had: the refusal is said, not tracked. The entries
+   the pass did not refuse stay in the record and are created by the next pass (#627).
 3. **Every start.** The resume takes the same turn the live pass takes, on the pass's own
    connection (`try_resume`, [`src/engine/startup.rs`](../src/engine/startup.rs)): an index the definition declares and the table
    does not carry is built; one lazyview built and the definition no longer declares is dropped;
@@ -943,7 +953,11 @@ thing on MySQL, MariaDB and PostgreSQL, even where one server would accept what 
 **A declared index that cannot be built is recorded and forgotten.** Whatever the reason — text
 this grammar cannot read at all, a declaration the cross-checks refuse (a table other than the
 view, one of the engine's reserved `_lv_*` names, a column the view does not define, an index with
-no name), the target refusing it (an over-budget key, an index kind the target has not got, a
+no name, a `FULLTEXT` over a column the product does not index — InnoDB builds one over `CHAR`,
+`VARCHAR` and the `TEXT` family only, so a `BLOB` or any binary type is refused by lazyview's own
+rule, the same named `ERROR` an `INT` column earns and naming the product that answers it, with no
+statement ever sent to the server (#627)), the target refusing it (an over-budget key, an index
+kind the target has not got, a
 UNIQUE the rows do not satisfy, with the duplicate key the server names), or a later write breaking
 a UNIQUE that was built (that index is dropped) — lazyview logs ONE `ERROR` line naming the view,
 the target, the index and the reason, records it in `_lazyview_state.failed_indexes`, and keeps
@@ -989,14 +1003,35 @@ is what decides whether the index sees a duplicate (`src/mv/order.rs`, #650):
   one is deleted first; rows passing values along a chain are written in the order that frees each
   value first. Only a table with a declared UNIQUE pays for this (one statement per moved row, and
   a fresh round of the chunk's statements for each link of a chain that cannot share the round
-  before it); every other table is written exactly as before.
+  before it); every other table is written exactly as before. A refusal costs a second look at the
+  chunk's writes, nothing else: the refused statement's rows go one at a time (the statement rolled
+  back as a whole), and every write that waits is sent once per round until it lands. A chunk the
+  target accepts pays nothing for the possibility — the counter `lazyview_mv_writes_deferred_total`
+  counts the writes that waited, and it does not move on a view that converges.
+* **The target decides when two values are equal, not lazyview.** The order above compares values
+  itself, as far as a client can: lower case, trailing spaces trimmed, and — for a column whose
+  collation says so in its name, like MySQL 8's `utf8mb4_0900_ai_ci` and MariaDB 11.4+'s
+  `uca1400_ai_ci` — with the marks over the letters dropped, so `'café'` and `'cafe'` are one value
+  there too. A collation that makes an equality its name does not state (`utf8mb4_unicode_520_ci`
+  and `utf8mb4_polish_ci` fold accents, an expansion like `ä` = `ae` is one collation's and not
+  another's, a nondeterministic ICU collation of a PostgreSQL target deems spellings equal that
+  differ at all) is outside what any client can read from a catalog. So a hand-over of a value
+  between two rows in one batch of changes can still look to lazyview like two unrelated changes and
+  be written take-first. The target then refuses it, and that refusal is not the last word: the
+  write that was refused waits, the chunk's other statements run (which is where the row that held
+  the value gives it up), and the write is sent again — in rounds, until a round writes nothing.
+  What the target still refuses after the whole chunk is a value nothing in it frees, and that is
+  the swap below. A refusal of a row's OWN key is never a matter of order: that is the
+  collation-equal rename below, and the row is upserted in place as before.
 * **What no order can apply is a swap**: two rows that exchange their values (or more rows that
   pass them round) within one batch. Without a transaction one of them always takes a value the
   other still holds, so the index is dropped and recorded, and its one `ERROR` line names the
   swap — both rows and both values — instead of the view's rows. It cannot be split across two
   batches either: every refresh reads the source's current state, where the exchange is already
   complete, so there is no state in between to write. The same holds for a row that takes a value
-  from a vanishing row of its own unit while that unit keeps its other rows.
+  from a vanishing row of its own unit while that unit keeps its other rows. The same answer covers
+  a value the target refuses for a row that is not in the chunk at all: waiting changes nothing
+  there, and the refusal the write met first is the one the view answers with.
 
 Declare a UNIQUE on columns whose values the source does not swap between rows in one transaction.
 Views without a declared UNIQUE are written exactly as before, and on PostgreSQL targets the upsert
