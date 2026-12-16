@@ -1566,7 +1566,7 @@ async fn late_row_build(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()>
     exec(&mut lock, "LOCK TABLES grps WRITE").await?;
     run.far.switch(&run.upstream);
     let waits = format!(
-        "INFO LIKE '%{}%grps%' AND STATE LIKE 'Waiting for table%'",
+        "DB = '{}' AND INFO LIKE '%grps%' AND STATE LIKE 'Waiting for table%'",
         run.src.name
     );
     let watch = tokio::sync::Mutex::new(run.src.conn().await?);
