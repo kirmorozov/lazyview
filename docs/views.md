@@ -609,6 +609,19 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   same debt any behind target has: a maintained `full`-mode target catches up the whole view on
   its own streamed build, and any other is reported down and rebuilt once it answers again
   ([metrics](operations.md#metrics)). Each failure is that target's alone.
+* A view has one build at a time, and a target owed the whole view gets a catch-up build of its own:
+  owed everything because its kept keys reached the lag deadline, because the change could not be
+  traced to keys so the view was rebuilt on the answering targets anyway, or because resume did not
+  find it live at the start. That build asks the target for a connection first, on a task
+  outside the build slot, and takes the slot only once the target has answered — so a target that
+  accepts no connection holds nothing up, and the view's other targets are rebuilt while its connect
+  is still pending. A silent target is asked again on the attempt's own growing backoff; an answer
+  that arrives while another build of the view holds the slot is kept and goes next, so there is
+  still one build per view at a time. Nothing is configured or counted for it — no setting, no
+  metric — and the one visible difference is the state row: a target that was never built keeps
+  `error` in `_lazyview_state` while it stays down, where it used to read `building` for the length of
+  every attempt. The start is the exception — a target resume did not find live is marked `building`
+  there until its first attempt has ended.
 * The online pass that converges a view's declared indexes follows the same rule. Each of its
   statements on a target — the read of the table's index set, and each online `CREATE INDEX` or
   `DROP INDEX` — runs for as long as the target answers a connection of its own, opened every
