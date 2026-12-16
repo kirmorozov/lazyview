@@ -5,7 +5,7 @@ use crate::binlog::{self, Position};
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
-    connect_retry_delay, connect_source, connect_target, TARGET_CONNECT_TIMEOUT,
+    connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
@@ -2079,7 +2079,7 @@ async fn dial_target(
     let dial = connect_target(opts, kind, lock_wait_s, row_lock_wait, metrics);
     match tokio::time::timeout(TARGET_CONNECT_TIMEOUT * 3, dial).await {
         Ok(r) => r.with_context(|| format!("connecting to target {t}")),
-        Err(_) => bail!("connecting to target {t}: timed out"),
+        Err(_) => Err(no_answer(format!("connecting to target {t}: timed out"))),
     }
 }
 
@@ -2193,7 +2193,7 @@ pub(super) async fn swap_task(
             .await
             {
                 Ok(r) => r?,
-                Err(_) => bail!("connecting to target {t}: timed out"),
+                Err(_) => return Err(no_answer(format!("connecting to target {t}: timed out"))),
             };
             // A reader holding the old table's metadata lock: the swap waits for it only its
             // own operator setting, `swap_lock_wait_s`, a bounded number of tries
