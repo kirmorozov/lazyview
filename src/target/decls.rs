@@ -76,10 +76,14 @@ pub(crate) async fn prepare_session(conn: &mut Conn, metrics: &Metrics) -> Resul
             let sql = format!("SET SESSION lock_wait_timeout = {MDL_WAIT_S}");
             mysql_stmt(c, "setting the reconcile lock wait", sql, metrics).await
         }
-        // PostgreSQL has no `lock_wait_timeout` to lower: `CREATE INDEX CONCURRENTLY` never asks
-        // for the table-exclusive lock the MySQL-family statement does (its own
-        // `lock_timeout`-bounded steps are in `target::postgres::converge_declarations`), and the
-        // pass's reads are plain SELECTs, which a parked reader's lock does not queue behind.
+        // No short bound on PostgreSQL, on purpose (#782). `CREATE INDEX CONCURRENTLY` blocks no
+        // writer, but it WAITS: for the table's writers before the build, and for every older
+        // snapshot in the database after it. A bound like `MDL_WAIT_S` would expire in that second
+        // wait, so one long query or a `pg_dump` would cost a full build, an INVALID index, its
+        // drop and a new build, over and over. The waits are bounded by the session's general
+        // `lock_timeout` (`lock_wait_s`), and what keeps them harmless is that nobody waits behind
+        // them: a start sends no index DDL here (`Engine::reconcile_target`), and a live turn runs
+        // on its own task.
         Conn::Postgres(_) => Ok(()),
     }
 }

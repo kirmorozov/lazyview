@@ -1936,14 +1936,18 @@ impl Engine {
         // backoff, and a FULLTEXT the family cannot add online is left to the rebuild that the
         // live pass plans.
         //
+        // A PostgreSQL target is the exception to "converged before the install" (#782): its
+        // `CONCURRENTLY` statements wait for other sessions' transactions, so a start only reads
+        // and records what the table lacks, and the live pass sends them while the service serves.
+        //
         // #278 (PR-4): the pass has the live pass's shape and its connection, and the rule that
         // made that connection is the reason this one exists. `converge` sends an online `ALTER`,
         // which waits for the table's exclusive metadata lock; on the writer connection
         // (`target_conn`) it paid the session's general `lock_wait_timeout` — 60 s of the config
         // default — with the flush thread stopped, so one declaration whose lock was held kept the
         // whole service from serving at all. On the pass's own connection ([`Self::decl_conn`]) the
-        // wait costs `MDL_WAIT_S` and the retry is the live pass's (`idx_resume_never_ready_before_
-        // declared_index` measured the difference: a minute of a service that answered nothing).
+        // wait costs `MDL_WAIT_S` and the retry is the live pass's
+        // (`idx_resume_pending_record_keeps_ready` holds the lock across a restart).
         //
         // And it asks BEFORE it sends: the table's index set is read while the question can still be
         // answered, recorded as what the view runs without, and the row is never written for an index
@@ -1988,12 +1992,17 @@ impl Engine {
                 outcome
             });
             match r {
-                Ok(target::decls::Outcome::Changed) | Ok(target::decls::Outcome::Current) => {
+                Ok(Some(target::decls::Outcome::Changed | target::decls::Outcome::Current)) => {
                     self.set_decl_owed(idx, t, &[]).await;
                 }
                 // A FULLTEXT the family will not add to a live table: owed, and the rebuild the live
                 // pass plans is the one that adds it. The record says so until then.
-                Ok(target::decls::Outcome::Shadow) => {}
+                Ok(Some(target::decls::Outcome::Shadow)) => {}
+                // Read and recorded, not sent (PostgreSQL): the live pass converges it.
+                Ok(None) => {
+                    info!(view = %name, target = %t, "the table's index set differs from the declared one; the online pass converges it while the view serves");
+                    retry = true;
+                }
                 Err(e) if target::decls::is_mdl_wait(&e) => {
                     debug!(view = %name, target = %t, "declared index reconcile at resume waits on a metadata lock: {e:#}");
                     retry = true;
