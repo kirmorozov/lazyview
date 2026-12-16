@@ -9,19 +9,21 @@
 //! dedicated `PgConn`.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::error::Error;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use mysql_async::{Conn, Value};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::{private::BytesMut, Format, IsNull, ToSql, Type};
 use tokio_postgres::GenericClient;
 
 use crate::accumulate::{UnitChunk, UnitKind};
 use crate::analyze::Presence;
 use crate::datum::{Datum, Key};
-use crate::metrics::Metrics;
+use crate::metrics::{self, Metrics, PoolGauges};
 use crate::mv::{Applied, Diff, Layout, MvCol, Upsert, WriteOpts};
 // The PostgreSQL text parsers, called from their one home (`src/source/pgtext.rs`) rather than
 // kept here: the source's row decode reads the same text and must not grow a second codec (§0.2).
@@ -58,6 +60,15 @@ pub struct PgConn {
     /// [`PgConn::connect_target`], which refuses a backend below [`connect::MIN_TARGET_MAJOR`]; a
     /// leg that has to know which major it is writing to reads it here rather than asking again.
     pub(crate) server_version_num: u32,
+    /// Whether the SERVER still thinks this session is inside something: an explicit transaction
+    /// block ([`PgConn::tx_block`]) or a COPY. The write pool of issue #786 never hands such a
+    /// connection to a second write (a backend whose status byte is not `idle` would run the next
+    /// write's statements inside the previous one's transaction), and nothing resets the session
+    /// behind the pool's back — the same reason the MySQL pool runs `reset_connection(false)` and
+    /// the same reason it can: the write path opens no transaction at all (see [`PgConn::write_tx`],
+    /// autocommit since #331), so the flag is set by the ONE statement family that does
+    /// ([`PgConn::tx_block`]) and by whatever COPY a future path adds.
+    pub(crate) session_open: AtomicBool,
 }
 
 impl PgConn {
@@ -84,6 +95,24 @@ impl PgConn {
             upsert: Upsert::OnConflict,
             kind,
         })
+    }
+
+    /// One explicit transaction block (`BEGIN; …; COMMIT;`), sent as a single simple query, with
+    /// the pool's view of the session kept truthful while it runs: [`PgConn::session_open`] says
+    /// "inside a transaction" for the duration and is cleared only when the whole block answered
+    /// `Ok`. A block that failed midway left the server's transaction ABORTED, and that session is
+    /// exactly what [`PgPool`] must never hand to another write. The only caller today is
+    /// [`PgConn::swap`], on a build connection; the write path itself runs autocommit statements
+    /// (#331), which is why a reused write connection meets an idle session.
+    pub(crate) async fn tx_block(&self, sql: &str) -> Result<()> {
+        self.session_open.store(true, Ordering::SeqCst);
+        match self.client.simple_query(sql).await {
+            Ok(_) => {
+                self.session_open.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => Err(anyhow::Error::new(e).context("running the transaction block")),
+        }
     }
 }
 
@@ -529,60 +558,402 @@ pub(crate) async fn write_opts(
 }
 
 // ---------------------------------------------------------------------------
-// The write pool and the zombie fence (PR T5). The pool is thin (D10): the permits,
-// gauges and zombie list stay `Endpoint`'s (`src/supervisor.rs`); this connects one
-// dedicated backend per checked-out permit and holds nothing else.
+// The write pool and the zombie fence (PR T5; the reuse of issue #786). The pool owns its
+// backends: a healthy one goes back after its write and the next write takes it again, and
+// `max` is a bound on the backends that EXIST, not on the writes that are in flight. The
+// permits, gauges and zombie list stay `Endpoint`'s (`src/supervisor.rs`).
 // ---------------------------------------------------------------------------
 
-/// The PostgreSQL write pool: every [`PgPool::conn`] is a fresh **dedicated** backend
-/// (so [`fence_and_wait`] terminates exactly the op it fences — one backend per in-flight
-/// write, as MySQL has one `Conn` per `Conn::new` in `kill_and_wait`). The limiter is the
-/// `Endpoint`'s own `Semaphore`, reused unchanged, so at most `max` backends exist at any
-/// moment; the pool itself holds no connection (the op's [`PgConn`] is the only owner, and
-/// dropping it ends the driver task and closes the backend — there is nothing idle to
-/// keep, unlike the MySQL pool). The session settings run at connect (T1.4,
-/// [`PgConn::connect_target`]), which is also where the target's version floor is answered: every
-/// backend this pool hands out has passed it. The analogue of the MySQL pool's `.setup(setup)`.
+/// One backend the pool holds and nobody is using: what [`PgPool::conn`] hands out again before
+/// it connects a new one, and what [`PgPool::disconnect`] closes.
+struct Parked {
+    conn: PgConn,
+    /// The slot of [`PgPool::slots`] this backend occupies for as long as it exists, parked or
+    /// checked out: that is what makes "`max` backends in total" true rather than hopeful.
+    slot: OwnedSemaphorePermit,
+    /// When it came back, on the runtime's clock. The list is oldest at the front, so the reaper
+    /// closes from the front and a checkout takes from the back (the newest: the one most likely
+    /// still alive), and the least-used backends are the ones that expire.
+    at: tokio::time::Instant,
+}
+
+/// A [`PgConn`] checked out of a [`PgPool`] **exclusively**: while a write holds one it is the
+/// only owner of that backend, which is what makes [`fence_and_wait`] on its `pid` end exactly
+/// one operation — the property decision D10 bought with a new backend per write, and which
+/// issue #786 keeps with a *never shared* backend instead of a new one.
+///
+/// It goes back through [`PgPool::recycle`] and nowhere else. Any other end — the future dropped
+/// mid-statement, a `?` that returned early, a cancelled run — leaves the wrapper to `Drop`, which
+/// closes the backend and corrects the pool's count: a connection whose fate the pool cannot vouch
+/// for is not handed to anyone, and is not left counted as open either.
+pub(crate) struct Pooled {
+    /// `Some` until the write is over: [`PgPool::recycle`] takes both halves out, and the `Drop`
+    /// below finds them gone. (Options rather than plain fields so `Drop` can tell the two ends
+    /// apart — a type with a `Drop` impl cannot be destructured.)
+    conn: Option<PgConn>,
+    slot: Option<OwnedSemaphorePermit>,
+    /// The pool's generation when this was checked out: a pool disconnected in between
+    /// ([`PgPool::disconnect`]) does not take it back.
+    generation: u64,
+    /// Only to publish the gauges on the end nobody hands back: `recycle` publishes itself.
+    pool: Arc<PgPool>,
+}
+
+impl std::ops::Deref for Pooled {
+    type Target = PgConn;
+    fn deref(&self) -> &PgConn {
+        self.conn
+            .as_ref()
+            .expect("a checked-out backend is live until its write has ended")
+    }
+}
+
+impl std::ops::DerefMut for Pooled {
+    fn deref_mut(&mut self) -> &mut PgConn {
+        self.conn
+            .as_mut()
+            .expect("a checked-out backend is live until its write has ended")
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        // The end that never reached `recycle`: the operation was dropped before it finished (its
+        // future cancelled, a `?` on the way to `fenced`). Whatever the backend was mid-way
+        // through, nobody knows whether it committed, so it closes here — its own `Drop` ends the
+        // driver task — and its slot goes with it. Then the pool's numbers follow, so an operation
+        // that never reported cannot leave the pool claiming a backend the server no longer has.
+        self.conn.take();
+        self.slot.take();
+        self.pool.publish();
+    }
+}
+
+/// The PostgreSQL write pool (#786). A write checks a backend out with [`PgPool::conn`]; on a
+/// clean end it comes back through [`PgPool::recycle`] and the next write runs on it, so a target
+/// at rest costs no connect per write (the issue measured 2461 connects for 2418 writes in 100 s:
+/// every one of them a TCP handshake, TLS, password auth, the version read and the session
+/// settings). A backend that is NOT healthy never goes back — see [`PgPool::recycle`] — and the
+/// one that meets a server which closed it while it sat idle costs a reconnect, never a failed
+/// write ([`PgPool::conn`] checks the driver task's own closed flag, so that costs no round trip).
+///
+/// What it guarantees instead of freshness:
+/// * **Exclusive**: the checked-out [`Pooled`] is the only owner while the write runs.
+/// * **Bounded**: `max` slots cover the backends that exist, idle and in use together — the
+///   `Endpoint`'s semaphore bounds the writes, this bounds the server processes.
+/// * **Idle, not forever**: a backend idle for `idle_ttl` is closed, the MySQL pool's
+///   [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL) rule; [`PgPool::disconnect`] closes them
+///   all now.
+/// * **Same session**: the session settings and the version floor run once per backend, at
+///   connect ([`PgConn::connect_target`]) — the analogue of the MySQL pool's `.setup(setup)` with
+///   `reset_connection(false)`, which is the pool this one copies. Nothing else in the write path
+///   touches session state (`session_setup`'s five `SET`s are the only ones, and the write path
+///   opens no transaction, no temp table, no `PREPARE` and no COPY — see [`PgConn::session_open`]
+///   for what is watched anyway).
 pub(crate) struct PgPool {
     dsn: String,
     lock_wait_s: u64,
     /// The #416 row-lock bound this pool's backends carry (see
     /// [`session_setup`](super::session_setup)); the write pool of a target always has one.
     row_lock_wait: Option<std::time::Duration>,
+    /// `max` permits, one per backend that EXISTS. A checkout takes a parked backend's permit with
+    /// it; a fresh connect claims one before it dials, so a backend that failed to connect gives
+    /// its slot back by itself.
+    slots: Arc<Semaphore>,
+    max: usize,
+    idle_ttl: std::time::Duration,
+    /// Oldest first (see [`Parked::at`]): a `std` mutex, held for a push or a pop and across no
+    /// await, as [`Endpoint::writing`](crate::supervisor::Endpoint) is.
+    idle: Mutex<VecDeque<Parked>>,
+    /// Bumped by [`PgPool::disconnect`], so a backend checked out before it is closed rather than
+    /// parked into a pool that was just emptied.
+    generation: AtomicU64,
+    /// Whether the reaper task of [`PgPool::ensure_reaper`] is alive.
+    reaper: AtomicBool,
+    metrics: Arc<Metrics>,
+    gauges: Arc<PoolGauges>,
 }
 
 impl PgPool {
+    /// The pool of one write [`Endpoint`](crate::supervisor::Endpoint): `Endpoint::new` hands it
+    /// the same `max` it gives `PoolConstraints::new(0, max)` on the MySQL side and the same
+    /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL) it gives `with_inactive_connection_ttl`,
+    /// and publishes into the `gauges` it registered. A leg that builds a pool for itself
+    /// (`mod live`, the two `pool_*` modules) passes its own numbers to this one constructor.
     pub(crate) fn new(
         dsn: String,
         lock_wait_s: u64,
         row_lock_wait: Option<std::time::Duration>,
+        max: usize,
+        idle_ttl: std::time::Duration,
+        metrics: Arc<Metrics>,
+        gauges: Arc<PoolGauges>,
     ) -> Arc<PgPool> {
+        let max = max.max(1);
         Arc::new(PgPool {
             dsn,
             lock_wait_s,
             row_lock_wait,
+            slots: Arc::new(Semaphore::new(max)),
+            max,
+            idle_ttl,
+            idle: Mutex::new(VecDeque::new()),
+            generation: AtomicU64::new(0),
+            reaper: AtomicBool::new(false),
+            metrics,
+            gauges,
         })
     }
 
-    /// One dedicated backend for a write op; the caller fences it with its `pid` and
-    /// drops it when the op is done. `Endpoint::conn` wraps this in
-    /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), as it wraps `get_conn`.
-    /// This is the TARGET's connect, so every backend this pool hands out has already
-    /// passed the target's version floor.
-    pub(crate) async fn conn(&self) -> Result<PgConn> {
-        PgConn::connect_target(
+    /// One backend for a write op: a parked one when the pool has a healthy one, a fresh connect
+    /// otherwise. The backend it hands over is the caller's alone ([`Pooled`]), and so is its
+    /// `pid` for [`fence_and_wait`]. `Endpoint::conn` wraps this in
+    /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), as it wraps `get_conn`. This is
+    /// the TARGET's connect, so every backend this pool hands out has already passed the
+    /// target's version floor, and its session settings ran there — once per backend, not per
+    /// write (#786). Takes the `Arc` because the wrapper it returns keeps one: the end nobody hands
+    /// back (`Pooled::drop`) still has to correct the pool's numbers.
+    pub(crate) async fn conn(self: &Arc<Self>) -> Result<Pooled> {
+        let generation = self.generation.load(Ordering::Relaxed);
+        // Every pass of this loop takes one backend OFF the list, so it ends: either one is
+        // handed over, or the list ran out and the connect below follows.
+        while let Some(parked) = self.take_idle() {
+            let Parked { conn, slot, .. } = parked;
+            if conn.client.is_closed() {
+                // The server closed this backend while it waited — a restart,
+                // `idle_session_timeout`, someone's `pg_terminate_backend`. The driver task's own
+                // closed flag answers that with NO round trip (no ping per checkout), and the
+                // write pays a reconnect instead of a failure. If the socket dies one beat later
+                // than this read, the first statement says so before anything was sent to commit
+                // and the op follows the same retry policy the network edge already has
+                // (`supervisor::is_overload`'s `pg_backend_lost` arm).
+                Metrics::add(&self.metrics.supervisor_pg_reconnects, 1);
+                // `pid` only: `conn.dsn` is the DSN this backend came from, password included, and a
+                // debug line is not where that belongs. The pid names the backend in the server's own
+                // logs, which is all a reader of this line needs.
+                tracing::debug!(
+                    pid = conn.pid,
+                    "a parked PostgreSQL target backend was closed by the server: reconnecting"
+                );
+                drop(conn); // ends the driver task; `slot` goes with it
+                self.publish();
+                continue;
+            }
+            Metrics::add(&self.metrics.supervisor_pg_reuses, 1);
+            self.publish();
+            return Ok(Pooled {
+                conn: Some(conn),
+                slot: Some(slot),
+                generation,
+                pool: self.clone(),
+            });
+        }
+        // Nothing idle. The slot is what bounds the backends, and the claim is before the dial:
+        // a connect that fails returns its slot with it. In practice this never waits — every
+        // writer holds an `Endpoint` permit and there are `max` of those, so at most `max - 1`
+        // slots can be held by others while we are one of at most `max` writers.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the pool's slots are never closed");
+        let conn = PgConn::connect_target(
             &self.dsn,
             self.lock_wait_s,
             self.row_lock_wait,
             crate::supervisor::CONNECT_TIMEOUT,
         )
-        .await
+        .await?;
+        self.publish();
+        Ok(Pooled {
+            conn: Some(conn),
+            slot: Some(slot),
+            generation,
+            pool: self.clone(),
+        })
     }
 
-    /// Closes the pool's backends: the pool holds none (a dedicated backend lives exactly
-    /// as long as the op that owns it, and every op has finished before the engine
-    /// disconnects — invariant I1), so this is the "all of them, which is none" close.
-    pub(crate) fn disconnect(&self) {}
+    /// Hands a backend back. `clean` is the caller's verdict on the operation that owned it, and
+    /// means it FINISHED: its statements returned `Ok` inside the write's timeout. Everything the
+    /// contract never returns is closed here, and the default is the close:
+    ///
+    /// * timed out, cancelled or dropped before it finished — those never reach this call (the
+    ///   [`Pooled`] is simply dropped, which closes the backend),
+    /// * fenced, or ended with a connection-level error — the caller's `clean` is `false` for
+    ///   every failed op, and a connection-level error is decided by type, not by message
+    ///   (`supervisor::is_conn_lost`),
+    /// * inside a transaction or a COPY: [`PgConn::session_open`], which the server's status byte
+    ///   is what it says,
+    /// * a socket that died while the write ran: `is_closed()`,
+    /// * checked out before a [`PgPool::disconnect`]: its generation is the pool's old one.
+    pub(crate) fn recycle(self: &Arc<Self>, mut c: Pooled, clean: bool) {
+        // The two halves come OUT of the wrapper here: the `Drop` of `Pooled` then finds them gone
+        // and does nothing but republish, which is what tells "handed back by an operation that
+        // finished" from "abandoned on the way to it".
+        let (conn, slot, generation) = (
+            c.conn
+                .take()
+                .expect("a live backend until its write has ended"),
+            c.slot
+                .take()
+                .expect("the slot of a checked-out backend is there until its write has ended"),
+            c.generation,
+        );
+        let pid = conn.pid;
+        // Decided here, in one place: anything the pool cannot vouch for is closed, and the
+        // question is never asked of an error MESSAGE (`is_closed`, `session_open`, and the
+        // caller's verdict — which for a connection-level failure came from
+        // `supervisor::is_conn_lost`, a classifier by type).
+        let why = if !clean {
+            Some("its write did not finish")
+        } else if generation != self.generation.load(Ordering::Relaxed) {
+            Some("the pool was disconnected while the write ran")
+        } else if conn.client.is_closed() {
+            Some("its socket died while the write ran")
+        } else if conn.session_open.load(Ordering::Relaxed) {
+            Some("the session is inside a transaction block or a COPY")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::debug!(
+                pid,
+                "closed a PostgreSQL target backend instead of reusing it: {why}"
+            );
+            drop(conn); // the driver task ends, the backend closes; `slot` goes with it
+            drop(slot);
+            self.publish();
+            return;
+        }
+        // The hot end (the back): the backend most likely still alive, and the one the TTL reaper
+        // will therefore reach last.
+        metrics::lock(&self.idle).push_back(Parked {
+            conn,
+            slot,
+            at: tokio::time::Instant::now(),
+        });
+        self.publish();
+        self.ensure_reaper();
+    }
+
+    /// Closes every backend the pool holds, and makes any backend still checked out close when it
+    /// comes back (its generation is the pool's old one). The MySQL pool's `disconnect` is the
+    /// same question — "all of them" — and for this pool all of them are a list.
+    pub(crate) fn disconnect(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let left: VecDeque<Parked> = {
+            let mut idle = metrics::lock(&self.idle);
+            std::mem::take(&mut *idle)
+        };
+        let n = left.len();
+        drop(left); // each one's `Client` drop ends its driver task and closes the backend
+        self.publish();
+        if n > 0 {
+            tracing::debug!("closed {n} idle PostgreSQL target backend(s) with the pool");
+        }
+    }
+
+    /// Takes the newest parked backend that is still inside `idle_ttl`, closing whatever it finds
+    /// expired on the way. The lock is held for the pops and nothing else: no await inside it, no
+    /// allocation on a checkout that finds a live backend (the backend and its slot move).
+    fn take_idle(&self) -> Option<Parked> {
+        let mut expired: Vec<Parked> = Vec::new();
+        let hot = {
+            let mut idle = metrics::lock(&self.idle);
+            loop {
+                match idle.pop_back() {
+                    None => break None,
+                    Some(p) => {
+                        if p.at.elapsed() >= self.idle_ttl {
+                            expired.push(p);
+                            continue;
+                        }
+                        break Some(p);
+                    }
+                }
+            }
+        };
+        // Closed outside the lock: dropping a `Client` wakes its driver task, and nothing of that
+        // belongs inside the pool's list.
+        let n = expired.len();
+        drop(expired);
+        if n > 0 {
+            tracing::debug!(
+                "closed {n} PostgreSQL target backend(s) idle past {ttl:?}",
+                ttl = self.idle_ttl
+            );
+            self.publish();
+        }
+        hot
+    }
+
+    /// Closes the backends idle past `idle_ttl`, oldest first. How many it closed.
+    fn reap_idle(&self) -> usize {
+        let expired: Vec<Parked> = {
+            let mut idle = metrics::lock(&self.idle);
+            let mut out: Vec<Parked> = Vec::new();
+            while matches!(idle.front(), Some(p) if p.at.elapsed() >= self.idle_ttl) {
+                out.push(idle.pop_front().expect("just checked"));
+            }
+            out
+        };
+        let n = expired.len();
+        drop(expired);
+        if n > 0 {
+            self.publish();
+        }
+        n
+    }
+
+    /// Starts the task that closes the parked backends while the target is quiet (a checkout
+    /// sweeps them itself, so this is only for the pool nobody is using). One at a time, and it
+    /// holds the pool weakly so it can keep nothing alive: when the last `Arc<PgPool>` goes, the
+    /// backends go with it and the task leaves.
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self.reaper.swap(true, Ordering::AcqRel) {
+            return; // one is already running
+        }
+        let weak = Arc::downgrade(self);
+        // The MySQL pool checks its idle list every 5 s (`ttl_check_interval`); a short test TTL
+        // ticks with itself, so a leg does not wait a real 5 s for a 100 ms rule.
+        let tick = (self.idle_ttl / 4).clamp(
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(5),
+        );
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(pool) = weak.upgrade() else { break };
+                pool.reap_idle();
+                if !metrics::lock(&pool.idle).is_empty() {
+                    continue; // still something to close later
+                }
+                // Nothing left. Say so, then look again: a `recycle` that saw this task alive and
+                // so started no other one is caught here rather than left unwatched.
+                pool.reaper.store(false, Ordering::Release);
+                if metrics::lock(&pool.idle).is_empty() {
+                    break;
+                }
+                if pool.reaper.swap(true, Ordering::AcqRel) {
+                    break; // another reaper owns the list now
+                }
+            }
+        });
+    }
+
+    /// Republishes the two gauges this pool owns. Open = the slots that are taken, which is every
+    /// backend that exists (parked, checked out, or being connected — a connect in flight holds
+    /// its slot, so the number never claims fewer backends than the server has); idle = the list.
+    /// In use is the endpoint's own `inflight` gauge: every op in flight holds one backend, and
+    /// every backend belongs to an op in flight.
+    fn publish(&self) {
+        Metrics::set(
+            &self.gauges.connections,
+            (self.max - self.slots.available_permits()) as u64,
+        );
+        Metrics::set(&self.gauges.idle, metrics::lock(&self.idle).len() as u64);
+    }
 }
 
 /// The two statements [`fence_and_wait`] sends, as constants so `fence_statement_forms`
@@ -1511,10 +1882,8 @@ impl PgConn {
             .map(|r| r.get::<_, String>(0))
             .collect();
         let renames = index_renames(schema, name, &found);
-        self.client
-            .simple_query(&swap_block(schema, name, live, &renames, lock_wait_s))
-            .await?;
-        Ok(())
+        self.tx_block(&swap_block(schema, name, live, &renames, lock_wait_s))
+            .await
     }
 
     /// `DROP TABLE IF EXISTS` (the analogue of `crate::target::mysql::drop_table`). Reached
@@ -3667,6 +4036,14 @@ mod tests {
 // `LAZYVIEW_TEST_PG_DSNS` (CI `integration-pg`), skip-quietly without them, panic with
 // `LAZYVIEW_TEST_REQUIRE_PG=1` (`crate::livetest`). Teardown runs BEFORE the assertions (the
 // pgsrc convention: a red leaves no objects on a shared server).
+// The issue #786 proof, in two files apart from `mod live`: the legs a build of `origin/main` can
+// run too (so the backend count is genuinely red there — see their headers) and the legs only a
+// build that keeps its backends has. Same gating, same harness, same servers.
+#[cfg(all(test, feature = "service"))]
+mod pool_live;
+#[cfg(all(test, feature = "service"))]
+mod pool_red;
+
 // ---------------------------------------------------------------------------------------------
 #[cfg(all(test, feature = "service"))]
 mod live {
@@ -3764,6 +4141,22 @@ mod live {
             .unwrap()
     }
 
+    /// A write pool for a leg: `Endpoint::new`'s shape with the two numbers a leg has no reason to
+    /// argue with — 4 backends (no leg here holds more than two at once) and the MySQL pool's own
+    /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL), 30 s. The gauges are the leg's own: these
+    /// legs prove sessions and pids, not `/metrics`.
+    fn pool_for(server: &Server, row_lock_wait: Option<Duration>) -> Arc<PgPool> {
+        PgPool::new(
+            server.dsn.clone(),
+            0,
+            row_lock_wait,
+            4,
+            Duration::from_secs(30),
+            Arc::new(Metrics::default()),
+            Arc::new(PoolGauges::new("write", "postgres").owns_connections()),
+        )
+    }
+
     /// Every dedicated backend the pool hands out really carries the session of
     /// [`session_setup`] and its own `pg_backend_pid()` (T1.4/T5.1): the settings answer from
     /// the backend itself, and the pid names exactly that backend in `pg_stat_activity`.
@@ -3775,7 +4168,7 @@ mod live {
             return;
         };
         for server in &servers {
-            let pool = PgPool::new(server.dsn.clone(), 0, None);
+            let pool = pool_for(server, None);
             let p = pool.conn().await.unwrap();
             let tz: String = p
                 .client
@@ -3797,7 +4190,9 @@ mod live {
                 .get(0);
             let admin = Db::new(server, "tgt_sess").await.unwrap();
             // The fence's existence probe for exactly this pid (`LISTED_SQL`'s shape), and the
-            // pool's `disconnect` (the "all of them, which is none" close).
+            // pool's `disconnect` under a live checkout: it closes what is parked and moves the
+            // generation, so THIS backend — still held by the leg, not parked — is closed when the
+            // leg ends instead of being taken back for the next write (#786).
             let listed = admin
                 .rows(&format!(
                     "SELECT 'x' FROM pg_stat_activity WHERE pid = {}",
@@ -3821,7 +4216,7 @@ mod live {
             // server's display formatting cannot move the assertion. `lock_wait_s` was 0 here, so
             // without the second `SET` of `session_setup` this session would answer 1000 ms (the
             // `max(1)` seconds bound above): the row-lock bound has to WIN for this session.
-            let bound_pool = PgPool::new(server.dsn.clone(), 0, Some(Duration::from_millis(5_000)));
+            let bound_pool = pool_for(server, Some(Duration::from_millis(5_000)));
             let bound_conn = bound_pool.conn().await.unwrap();
             let row = bound_conn
                 .client
@@ -3883,7 +4278,7 @@ mod live {
             .unwrap();
             // The holder: a real transaction that has the row locked and stays open — the premise
             // the MySQL leg of `reg_one_lag_retry_per_target_at_a_time` sets the same way.
-            let holders = PgPool::new(server.dsn.clone(), 0, None);
+            let holders = pool_for(server, None);
             let h = holders.conn().await.unwrap();
             // Two statements, never one: a simple query of several statements commits its implicit
             // transaction when it ends, which would release the row before the write arrives.
@@ -3893,7 +4288,7 @@ mod live {
                 .await
                 .unwrap();
             // The writer: a backend of the pool that carries the bound.
-            let pool = PgPool::new(server.dsn.clone(), 0, Some(Duration::from_millis(1_000)));
+            let pool = pool_for(server, Some(Duration::from_millis(1_000)));
             let w = pool.conn().await.unwrap();
             let r = w
                 .client

@@ -14,8 +14,17 @@
 #                                      Prints the FINAL scope output lines: the same keys plus
 #                                      `covered=true|false` (+ covered_by/covered_tier/covered_url) and
 #                                      `base_covered=true|false` (+ base_covered_by/base_covered_url),
-#                                      with the run keys emptied when a completed successful run on
-#                                      this head sha already proved this run's checks. `base_covered`
+#                                      with the run keys emptied when the completed successful runs of this
+#                                      workflow on this head sha already proved this run's checks. The proof
+#                                      is read PER CHECK over ALL of them together (#790): a check counts
+#                                      when SOME such run has its SUCCESS check-run, so the checks this run
+#                                      needs may sit in different runs of the head (a draft's base run and
+#                                      the `ci:selected` dispatch that skipped those base jobs on #647).
+#                                      `covered_by` names EVERY run the decision used, comma-separated
+#                                      newest-first, and `covered_url` links the newest; the job summary
+#                                      links each separately. A red, cancelled or in-progress run proves
+#                                      nothing and enters neither the union nor `covered_by`.
+#                                      `base_covered`
 #                                      is the cheaper half of the same evidence, read per check rather
 #                                      than for the whole run: the six cheap base jobs (`lint`, `helm`,
 #                                      `supply-chain`, `library shape`, the two `optional features`)
@@ -46,16 +55,32 @@
 #                                      base check missing from the proof NOT covering them, and a red proof
 #                                      covering nothing; then `ci ok`'s must-list, driven over ci.yml's own
 #                                      verdict step for every combination of covered and base_covered (#654:
-#                                      a fully covered run asked its skipped `unit tests` for a SUCCESS)
+#                                      a fully covered run asked its skipped `unit tests` for a SUCCESS);
+#                                      then the UNION over every candidate of the head (#790, the shape of
+#                                      PR #790's head d3bfd98b: a draft's base run and the `ci:selected`
+#                                      dispatch that skipped those base jobs on #647 together cover the
+#                                      ready run, EVERY run they used named newest-first), a check missing
+#                                      from every candidate not covering, a check green only in a FAILED run
+#                                      not covering, a check green only on ANOTHER sha not covering, and the
+#                                      union over 3 fat candidates of 60 jobs each (the first try's jq
+#                                      program ate 6.6 GiB building this union; the shell split must not)
 #
 # THE RULE, exactly:
 #   * a candidate is a run of THIS workflow (ci.yml) with head_sha == this run's head sha, status
 #     completed, conclusion success, event pull_request or workflow_dispatch, and not this run. A push
 #     to main is not a candidate: it proves main's tree, not the pull request's merge ref.
-#   * it covers when EVERY check this run must pass is among the checks that PASSED in it -- so a
-#     candidate that ran more than this run needs (a full run covering a fast one) covers, and one
-#     that ran less does not. The tiers order as full >= ready >= fast, as lv-super's task states them,
-#     and `workflow_dispatch` and a `ci:full` pull request's run are `full`.
+#   * it is COVERED when EVERY check this run must pass has a SUCCESS check-run in at least ONE usable
+#     candidate -- the checks may sit in DIFFERENT runs of the head, so the whole-run cover is decided
+#     PER CHECK over the union of every usable candidate at once, not run by run (#790). A single candidate
+#     that ran more than this run needs (a full run covering a fast one) still covers on its own and is
+#     named alone; when no run covers alone but their union does, EVERY run the decision used is named. A
+#     check NO candidate passed leaves the WHOLE set running here: skipped or executed as a whole, never
+#     half. The tiers order as full >= ready >= fast, as lv-super's task states them, and `workflow_dispatch`
+#     and a `ci:full` pull request's run are `full`; the cover names the tier read off the union used.
+#   * A run that did not finish green carries NOTHING: a red, cancelled, in-progress or queued candidate
+#     contributes no check to the union, exactly as it never covered on its own. This is the whole safety
+#     of the union -- it is the same per-check statement #647's `base_covered` already makes, and a run
+#     contributes a check only where it PASSED that check.
 #   * in-progress and queued runs never cover (they can still go red), and neither does a failed one.
 #   * a run older than LV_COVER_MAX_AGE_HOURS (24) never covers, and neither does one that started
 #     before this PR's base commit existed: both proved an OLDER merge base, and main has moved.
@@ -73,12 +98,18 @@
 #   * THE DRAFT PROVES THE READY RUN (owner 2026-12-06 "will it speed up ci/cd?"): a DRAFT pull request
 #     labelled `ci:selected` (scripts/ci-cells.sh scope) or a `selected=true` dispatch runs the path-
 #     selected required set on the head, so its check-runs sit there. When the lander marks the PR ready,
-#     the ready_for_review run finds that completed successful pull_request/workflow_dispatch run of the
-#     SAME head sha as a candidate and is COVERED by it -- ready costs the two cheap jobs (scope + `ci ok`)
-#     instead of the path-selected set again. This is the same all-or-nothing rule, not a per-check one:
-#     the ready run is skipped ONLY when a single green run on the exact head passed EVERY check it needs;
-#     any red, pending or missing check, or a proof on a different sha, forces the ready run to run. So no
-#     required check is ever skipped without a SUCCESS on the exact head (self_test cases 15-16).
+#     the ready_for_review run finds those completed successful pull_request/workflow_dispatch runs of the
+#     SAME head sha as candidates and is COVERED by them -- ready costs the two cheap jobs (scope + `ci ok`)
+#     instead of the path-selected set again. The decision is PER CHECK over the WHOLE set of usable
+#     candidates, not per run: the ready run is skipped ONLY when every check it needs has its own SUCCESS
+#     check-run on the exact head, whichever run carried it. That is what #790's head d3bfd98b needed -- the
+#     draft's run carried `lint`, `helm`, `supply-chain`, `library shape` and the two `optional features`
+#     and the `ci:selected` dispatch carried the path-selected cells (having SKIPPED those base jobs on
+#     #647's `base_covered`), so the two together proved every check the ready run needed and the ready run
+#     re-ran 33 jobs for over an hour for nothing. Any check with no SUCCESS on the exact head -- no run of
+#     the head ran it, the only run that did went red or was cancelled, or its green sits on a different
+#     sha -- forces the ready run to execute its whole set. So no required check is ever skipped without a
+#     SUCCESS on the exact head (self_test cases 15-16, and 23-26 for the union).
 #   * THE SAME EVIDENCE PER BASE JOB (owner 2026-12-08, #647, measured on PR #644 head 4d9cac0): the
 #     `ci:selected` proof ran the path-selected set green on the head and the ready run still EXECUTED
 #     the base jobs (lint, build test binaries, library shape, the two optional features, helm,
@@ -88,20 +119,24 @@
 #         EVERY candidate list held only the LAST run the API returned -- newest-first, so the OLDEST run
 #         of the head: the draft's pre-label base run, which covers no ready run needing cells. The
 #         covering `ci:selected` run was invisible and nothing short-circuited (case 17).
-#       - the all-or-nothing cover is the right rule for the run as a whole, but it left no way to honour
-#         a check-run that DID succeed on the exact head: one red cell sent the whole ready run, base jobs
-#         included, back to the queue. So `base_covered` decides the six cheap, self-contained base jobs
-#         per check: they skip when SOME completed successful run of this workflow on the EXACT head sha
-#         has the SUCCESS check-run of EVERY one of them (case 18). A check with no SUCCESS there is never
-#         skipped: one of the six missing from every candidate leaves the whole group running (case 19),
-#         and so does a red or in-progress or foreign-sha or stale candidate (case 20) -- `--jobs base`
-#         names the group, `--base-need` prints the six names for this run.
+#       - a run is always skipped or executed AS A WHOLE (never half), which is the right shape for the
+#         run; but while that cover was decided over ONE run, a candidate short of any one check sent the
+#         whole ready run, base jobs included, back to the queue even when those checks had already
+#         SUCCEEDED on the head in another green run of the same sha. #790 later lifted that single-run
+#         limit for the whole-run cover too (the union above). So `base_covered` decides the six cheap,
+#         self-contained base jobs per check: they skip when SOME completed successful run of this
+#         workflow on the EXACT head sha has the SUCCESS check-run of EVERY one of them (case 18). A check
+#         with no SUCCESS there is never skipped: one of the six missing from every candidate leaves the
+#         whole group running (case 19), and so does a red or in-progress or foreign-sha or stale candidate
+#         (case 20) -- `--jobs base` names the group, `--base-need` prints the six names for this run.
 #     `build test binaries` and `unit tests` are deliberately NOT in that group, and that is not an
 #     oversight: the cells and `unit tests` download THIS run's `test-bins` artifact
 #     (actions/download-artifact carries no run-id), so a run that executes a cell must build them. They
 #     are skipped only by the whole-run cover, where nothing runs at all.
-#   * nothing here weakens what a landing needs: the covering run is a green run of this workflow on
-#     the exact head sha, which is the proof lv-super's landing pass already reads (tmp/lvs-land-ready.sh).
+#   * nothing here weakens what a landing needs: every check the cover skips has its SUCCESS check-run in
+#     a completed successful run of this workflow on the EXACT head sha -- the same proof lv-super's landing
+#     pass already reads (tmp/lvs-land-ready.sh). The union only changes WHICH green run of the head
+#     carried each check, never WHERE it was proven: always this head sha, always a green run of ci.yml.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -347,6 +382,9 @@ decide() {
   local c id st jobs seen=0
   local best_id='' best_url='' best_st='' best_jobs='' near_id='' near_missing=''
   local bbest_id='' bbest_url='' bbest_st=''
+  # #790: the passed job names of EVERY usable candidate, folded into one union, and one line per usable
+  # run (`<started_at>\t<id>\t<url>`) so a cover the union makes can name every run it used, newest first.
+  local union_jobs='' usable_recs='' proofs=''
   while read -r c; do
     [ -n "$c" ] || continue
     id=$(jq -r '.id' <<<"$c")
@@ -359,6 +397,12 @@ decide() {
     seen=$(( seen + 1 ))
     usable "$st" || continue
     jobs=$(jq -r '.jobs[]?' <<<"$c")
+    # #790: fold this candidate's PASSED jobs into the union the whole-run decision reads below, and
+    # remember the run itself. Only runs that cleared every filter above (this workflow, the exact head
+    # sha, completed, successful, the right event, recent, after our base commit) ever reach here, so the
+    # union can never take a check from a red, cancelled, in-progress, foreign-sha or stale run.
+    union_jobs+=$'\n'"$jobs"
+    usable_recs+="${st}"$'\t'"${id}"$'\t'"$(jq -r '.html_url // ""' <<<"$c")"$'\n'
     # the per-check half of the same evidence (#647): the candidate that carries EVERY base check this
     # run would run, newest first. Independent of the whole-run cover below: a run whose cells must run
     # still honours the base check-runs that already SUCCEEDED on this exact head.
@@ -376,19 +420,42 @@ decide() {
     fi
   done < <(jq -c '.[]?' <<<"$cands")
 
-  local covered=false by='' tier='' url='' base_covered=false base_by='' base_url=''
+  local covered=false by='' tier='' url='' base_covered=false base_by='' base_url='' proofs=''
   if [ -n "$best_id" ]; then
     covered=true; by=$best_id; url=$best_url
     tier=$(tier_of <<<"$best_jobs")
+    proofs=$best_id$'\t'$best_url
     # the run that covers the whole run carries its base check-runs too (`covers` proved every name this
     # run needs, the base six among them), so the jobs that gate on base_covered skip with it.
+    [ -n "$bneed" ] && { base_covered=true; base_by=$by; base_url=$url; }
+  elif [ -n "$union_jobs" ] && covers "$need" "$union_jobs"; then
+    # THE UNION OVER EVERY CANDIDATE OF THE HEAD (#790, PR #790's head d3bfd98b). No SINGLE green run of
+    # this head carried every check this run needs, but the green runs of the head TOGETHER do, so the
+    # whole-run cover is decided PER CHECK over all of them at once: `covers` just read the union and it
+    # found every check `need` has its SUCCESS in at least one of them. This is the shape that cost the
+    # ready run of #790 over an hour and 33 jobs: the draft's run carried `lint`, `helm`, `supply-chain`,
+    # `library shape` and the two `optional features`, the `ci:selected` dispatch carried the path-selected
+    # cells and had SKIPPED those base jobs on #647's `base_covered`, so neither run alone covered the
+    # ready run although EVERY check it needed had a SUCCESS on its own exact head. The guarantee is the
+    # one the single-run rule always made and `base_covered` (#647) makes per check already: a run
+    # contributes a check only where it PASSED that check, and it contributed NOTHING at all unless it
+    # finished green (a red, cancelled, in-progress or queued candidate never entered the union), so no
+    # required check is ever skipped without a SUCCESS check-run on the exact head sha. A check NO green
+    # run of the head passed leaves the whole set running here, exactly as before. Name every run the
+    # union used, newest first; `covered_url` and the summary link the newest one, and the summary links
+    # each separately.
+    covered=true
+    by=$(printf '%s\n' "$usable_recs"   | LC_ALL=C sort -r | awk -F'\t' 'NF{print $2}' | paste -sd, -)
+    url=$(printf '%s\n' "$usable_recs"  | LC_ALL=C sort -r | awk -F'\t' 'NF{print $3; exit}')
+    proofs=$(printf '%s\n' "$usable_recs" | LC_ALL=C sort -r | awk -F'\t' 'NF{print $2"\t"$3}')
+    tier=$(tier_of <<<"$union_jobs")
     [ -n "$bneed" ] && { base_covered=true; base_by=$by; base_url=$url; }
   elif [ -n "$bbest_id" ]; then
     base_covered=true; base_by=$bbest_id; base_url=$bbest_url
   fi
   emit "$scope" "$covered" "$by" "$tier" "$url" "$base_covered" "$base_by" "$base_url"
   summary "$covered" "$by" "$tier" "$url" "$scope" "$need" "$seen" "$near_id" "$near_missing" \
-          "$base_covered" "$base_by" "$base_url"
+          "$base_covered" "$base_by" "$base_url" "$proofs"
 }
 
 # the scope output lines: the map's keys (what this run WANTED, kept for the record) plus the covered
@@ -414,10 +481,10 @@ emit() { # <scope> <covered> <by> <tier> <url> [base-covered] [base-by] [base-ur
   echo "base_covered=$bcovered"; echo "base_covered_by=$bby"; echo "base_covered_url=$burl"
 }
 
-summary() { # <covered> <by> <tier> <url> <scope> <need> <seen> <near-id> <near-missing> [base-cov] [base-by] [base-url]
+summary() { # <covered> <by> <tier> <url> <scope> <need> <seen> <near-id> <near-missing> [base-cov] [base-by] [base-url] [proofs]
   [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
   local covered=$1 by=$2 tier=$3 url=$4 scope=$5 need=$6 seen=$7 near=$8 near_missing=$9
-  local bcovered=${10:-false} bby=${11:-} burl=${12:-}
+  local bcovered=${10:-false} bby=${11:-} burl=${12:-} proofs=${13:-}
   local n bn repo=${REPO:-${GITHUB_REPOSITORY:-}}
   n=$(printf '%s\n' "$need" | grep -cv '^$' || true)
   bn=$(printf '%s\n' "$(base_need <<<"$scope")" | grep -cv '^$' || true)
@@ -425,9 +492,25 @@ summary() { # <covered> <by> <tier> <url> <scope> <need> <seen> <near-id> <near-
     echo "### one proof per commit"
     echo
     if [ "$covered" = true ]; then
-      echo "Covered by run [$by]($url) ($tier tier, the same head sha \`${SHA:0:8}\`): its $n checks passed there, so this run started none of them."
-      echo
-      echo "Read the logs and the artifacts of that run, not this one: \`ci ok\` is green on this head sha with run \`$by\` as its evidence."
+      # one run carried the whole set, or (#790) the checks are spread over several green runs of the
+      # exact head -- then every run the decision used is named and linked, newest first.
+      local nproof pid purl prf
+      prf=${proofs:-$by$'\t'$url}
+      nproof=$(printf '%s\n' "$prf" | grep -cv '^$' || true)
+      if [ "$nproof" = 1 ]; then
+        IFS=$'\t' read -r pid purl <<<"$prf"
+        echo "Covered by run [$pid](${purl:-$url}) ($tier tier, the same head sha \`${SHA:0:8}\`): its $n checks passed there, so this run started none of them."
+        echo
+        echo "Read the logs and the artifacts of that run, not this one: \`ci ok\` is green on this head sha with run \`$pid\` as its evidence."
+      else
+        echo "Covered by $n checks spread over $nproof completed successful $tier runs of this workflow on the same head sha \`${SHA:0:8}\`: every check this run needed had a SUCCESS there, so it started none of them. The runs the proof used, newest first:"
+        while IFS=$'\t' read -r pid purl; do
+          [ -n "$pid" ] || continue
+          echo "- [$pid](${purl:-https://github.com/${repo}/actions/runs/$pid})"
+        done <<<"$proofs"
+        echo
+        echo "Read the logs and the artifacts of those runs, not this one: \`ci ok\` is green on this head sha with them as its evidence."
+      fi
     else
       echo "No covering run on \`${SHA:0:8}\`: this run proves its own $n checks (tier: full=$(key full <<<"$scope"), $(key heavy <<<"$scope")=heavy means the heavy set runs)."
       if [ "$bcovered" = true ]; then
@@ -455,6 +538,11 @@ self_test() {
   NOW=$(date -u -d '-30 minutes' +%FT%TZ)
   OLD=$(date -u -d "$(( MAX_AGE_HOURS + 6 )) hours ago" +%FT%TZ)
   FUTURE=$(date -u -d '+2 hours' +%FT%TZ)
+  # distinct recent times (all usable) so a union cover's newest-first `covered_by` order is pinned
+  local AGO2 AGO3 AGOBASE
+  AGO2=$(date -u -d '-90 minutes' +%FT%TZ)
+  AGO3=$(date -u -d '-150 minutes' +%FT%TZ)
+  AGOBASE=$(date -u -d '-6 hours' +%FT%TZ)
   local SHA=1111111111111111111111111111111111111111 OTHER=2222222222222222222222222222222222222222 RUN=1
   local FILES=$'src/engine.rs\ntests/regressions.rs'
   local EV=pull_request
@@ -996,7 +1084,108 @@ TAIL
   # base_covered=false under a whole-run cover): the same `scope`-only list.
   ok_case 'covered run with no base job to cover (covered=true, base_covered=false)' true false 'scope' 0 - scope
 
-  [ $rc = 0 ] && echo "ci-cover self-test: ok (22 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run owns no nightly check and a PR's full run covers it (#327) / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run / every candidate of the head reaches the decision (#647) / the six base jobs covered per check while the cells still run / one base check short covers nothing / a red-or-in-progress-or-foreign proof covers nothing / the ci.yml base gates / ci ok's must-list over all three cover shapes, driven over ci.yml's own step (#654))"
+  # ---- THE UNION OVER EVERY CANDIDATE OF THE HEAD (#790) --------------------------------------------
+  # PR #790's head d3bfd98b: a draft's base run carried `lint`, `helm`, `supply-chain`, `library shape`
+  # and the two `optional features`, the `ci:selected` dispatch carried the path-selected cells and had
+  # SKIPPED those base jobs on #647's `base_covered`. Neither run covers a ready run alone; TOGETHER they
+  # prove every check it needs. Before this change the ready run re-ran 33 jobs for over an hour anyway.
+  grep -v '^$' "$dir/ready" | LC_ALL=C sort -u > "$dir/ready.u"
+  grep -v '^$' "$dir/base"  | LC_ALL=C sort -u > "$dir/base.u"
+  LC_ALL=C comm -23 "$dir/ready.u" "$dir/base.u" > "$dir/nonbase"   # integration + cluster + soak (the cells side)
+  grep -v '^helm chart' "$dir/base" > "$dir/base-no-helm"           # base minus one base-only check
+  # fat <out> <mod>: the lines of the comprehensive set whose 1-based index %3 == <mod>, padded to 60
+  # distinct filler names (in no need set) so each candidate is a heavy 60-job payload.
+  fat() {
+    local out=$1 mod=$2 n=0 l i
+    : > "$out"
+    while IFS= read -r l; do
+      [ -n "$l" ] || continue
+      n=$(( n + 1 ))
+      if [ $(( (n - 1) % 3 )) -eq "$mod" ]; then printf '%s\n' "$l" >> "$out"; fi
+    done < "$dir/full"
+    i=0
+    while [ "$(grep -c . "$out" || true)" -lt 60 ]; do printf 'stress filler (%d)\n' "$i" >> "$out"; i=$(( i + 1 )); done
+  }
+  local fscope='units=full
+code=true
+heavy=true
+full=true
+cells=[]
+pg=full
+multi=true
+pgsrc=true
+e2e=true
+soak=true
+soak30=false
+cluster=true'
+
+  # 23. THE UNION COVERS THE READY RUN, and names every run it used (newest first). First the pre-change
+  #     red: NEITHER run covers the ready run on its own (the single-candidate path), so this is exactly
+  #     the case the old one-run rule left uncovered; then the two green runs of the head together do.
+  sc=$(scope_of false '[]' "$FILES")   # the ready run's need: the base jobs + the path-selected set
+  grep -qxF 'code=true' <<<"$sc" || err "the union cases run on a non-code scope: they would prove nothing"
+  fixture "$(cand 60 "$SHA" pull_request completed success "$AGO3" "$dir/base")"
+  [ "$(BASE_DATE_OVERRIDE=$AGOBASE covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "the base run alone covered a ready run that still owes its cells (case 6's rule, kept on purpose)"
+  fixture "$(cand 61 "$SHA" workflow_dispatch completed success "$NOW" "$dir/nonbase")"
+  [ "$(BASE_DATE_OVERRIDE=$AGOBASE covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "the cells-only run alone covered the ready run: it ran none of the cheap base jobs"
+  fixture "$(cand 60 "$SHA" pull_request completed success "$AGO3" "$dir/base")" \
+          "$(cand 61 "$SHA" workflow_dispatch completed success "$NOW" "$dir/nonbase")"
+  cov=$(BASE_DATE_OVERRIDE=$AGOBASE out_of "$sc" "$dir/c.json")
+  [ "$(sed -n 's/^covered=//p' <<<"$cov")" = true ] \
+    || err "#790: the draft's base run and the ci:selected dispatch did NOT cover the ready run TOGETHER, although every check it needs has a SUCCESS on the exact head -- the ready run would re-run 33 jobs for over an hour (this is the #790 bug)"
+  [ "$(sed -n 's/^covered_by=//p' <<<"$cov")" = "61,60" ] \
+    || err "#790: the union cover did not name EVERY run it used, newest first (expected 61,60, got [$(sed -n 's/^covered_by=//p' <<<"$cov")])"
+  [ "$(sed -n 's/^covered_url=//p' <<<"$cov")" = "https://github.com/o/r/actions/runs/61" ] \
+    || err "#790: covered_url did not link the newest run of the union (expected the run 61 url)"
+  [ "$(sed -n 's/^covered_tier=//p' <<<"$cov")" = ready ] \
+    || err "#790: the union of a base run and the path-selected cells was not named tier ready"
+
+  # 24. SAFETY: a check NO candidate ever passed (here `helm chart` in neither run) keeps the WHOLE set
+  #     running -- the union is still short of it, so a required check is never skipped without a SUCCESS.
+  fixture "$(cand 70 "$SHA" pull_request completed success "$AGO3" "$dir/base-no-helm")" \
+          "$(cand 71 "$SHA" workflow_dispatch completed success "$NOW" "$dir/nonbase")"
+  [ "$(BASE_DATE_OVERRIDE=$AGOBASE covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "#790: the union covered the ready run although NO candidate ever passed \`helm chart\` -- a check with no SUCCESS on the head is never skipped"
+
+  # 25. SAFETY: a check whose ONLY success sits in a run that did NOT finish green proves nothing -- the
+  #     cells are green only in a FAILED dispatch, which never enters the union, so the ready run runs them.
+  fixture "$(cand 72 "$SHA" pull_request completed success "$AGO3" "$dir/base")" \
+          "$(cand 73 "$SHA" workflow_dispatch completed failure "$NOW" "$dir/nonbase")"
+  [ "$(BASE_DATE_OVERRIDE=$AGOBASE covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "#790: a check green only in a FAILED run covered the ready run -- a run that did not finish green contributes no check to the union"
+
+  # 26. SAFETY: a check whose only success sits on ANOTHER head sha proves nothing about THIS head -- the
+  #     cells are green only on a foreign sha, so the ready run still executes them here.
+  fixture "$(cand 74 "$SHA" pull_request completed success "$AGO3" "$dir/base")" \
+          "$(cand 75 "$OTHER" workflow_dispatch completed success "$NOW" "$dir/nonbase")"
+  [ "$(BASE_DATE_OVERRIDE=$AGOBASE covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "#790: a check green only on another head sha covered the ready run -- success must be on the exact head"
+
+  # 27. THE UNION AT VOLUME (3 candidates of 60 jobs each), through the candidate loop itself. Three green
+  #     runs of the head, 60 passed jobs each, NONE covering the comprehensive set on its own -- the union
+  #     must still prove it. This drives `candidates` (out_of_api), not the LVS_COVER_JSON shortcut, and it
+  #     runs under lv-super's ulimit cap: the first try's jq program ate 6.6 GiB building exactly this
+  #     union in jq; the shell split must not.
+  EV=workflow_dispatch
+  fat "$dir/fat3" 0; fat "$dir/fat2" 1; fat "$dir/fat1" 2
+  [ "$(wc -l < "$dir/fat1")" = 60 ] && [ "$(wc -l < "$dir/fat2")" = 60 ] && [ "$(wc -l < "$dir/fat3")" = 60 ] \
+    || err "#790 stress: the fat fixtures are not 60 jobs each ($(wc -l < "$dir/fat1")/$(wc -l < "$dir/fat2")/$(wc -l < "$dir/fat3"))"
+  runs_fixture "$(runrec 53 "$SHA" workflow_dispatch "$NOW")" \
+               "$(runrec 52 "$SHA" workflow_dispatch "$AGO2")" \
+               "$(runrec 51 "$SHA" workflow_dispatch "$AGO3")"
+  jobs_fixture 53 "$dir/fat1"; jobs_fixture 52 "$dir/fat2"; jobs_fixture 51 "$dir/fat3"
+  cov=$(BASE_DATE_OVERRIDE=$AGOBASE out_of_api "$fscope")
+  [ "$(sed -n 's/^covered=//p' <<<"$cov")" = true ] \
+    || err "#790 stress: three green runs of 60 jobs each did not cover the comprehensive set TOGETHER (the union path over the real candidate loop)"
+  [ "$(sed -n 's/^covered_by=//p' <<<"$cov")" = "53,52,51" ] \
+    || err "#790 stress: the union over three runs did not name every run newest-first (expected 53,52,51, got [$(sed -n 's/^covered_by=//p' <<<"$cov")])"
+  [ "$(sed -n 's/^covered_tier=//p' <<<"$cov")" = full ] \
+    || err "#790 stress: the union of three runs that together ran the comprehensive set was not named tier full"
+  EV=pull_request
+
+  [ $rc = 0 ] && echo "ci-cover self-test: ok (27 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run owns no nightly check and a PR's full run covers it (#327) / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run / every candidate of the head reaches the decision (#647) / the six base jobs covered per check while the cells still run / one base check short covers nothing / a red-or-in-progress-or-foreign proof covers nothing / the ci.yml base gates / ci ok's must-list over all three cover shapes, driven over ci.yml's own step (#654) / the #790 UNION: two green runs of the head cover the ready run together and every run used is named, while a check missing from every candidate, green only in a failed run, or green only on another sha covers nothing, and three fat candidates of 60 jobs each cover the comprehensive set through the candidate loop)"
   return $rc
 }
 

@@ -1,6 +1,6 @@
 //! Counters exposed for logs and tests.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::binlog::Position;
@@ -118,6 +118,13 @@ counters!(
     supervisor_retries,
     supervisor_zombie_kills,
     supervisor_cpu_offloads,
+    // The PostgreSQL write pool of issue #786, per CHECKOUT (never per row): a write that took
+    // back an idle backend instead of opening one (`supervisor_pg_reuses` — the number that was
+    // impossible while every write connected, the 2461 connects for 2418 writes of the issue), and
+    // one that found the server had closed its idle backend while it sat in the pool and paid a
+    // reconnect for it (`supervisor_pg_reconnects`, which costs a connect and never a write).
+    supervisor_pg_reuses,
+    supervisor_pg_reconnects,
     flushes_overlapped,
     binlog_backpressure,
     // DML that arrived as a statement-format QUERY event (a session twisted binlog_format away
@@ -640,6 +647,14 @@ pub struct PoolGauges {
     pub queued: AtomicU64,
     /// Open connections of the pool (in use + idle).
     pub connections: AtomicU64,
+    /// Idle connections of the pool, waiting for the next write to take one back (#786).
+    pub idle: AtomicU64,
+    /// Whether THIS pool maintains `connections` and `idle`. It is a decision of who owns the
+    /// backends: the PostgreSQL write pool of #786 keeps its own list and publishes both, while
+    /// `mysql_async`'s pool keeps its connection count inside itself and exposes no hook, so its
+    /// two would be a number nobody computed — and an unmaintained gauge is not shown at all
+    /// (see [`PoolGauges::values`]), the same rule the limiter's round statistics follow.
+    pub maintains_connections: AtomicBool,
     /// Median op time of the last limiter round (float seconds).
     pub rtt_seconds: AtomicU64,
     /// Baseline of the bucket with the most samples in the last round (float seconds).
@@ -657,33 +672,63 @@ impl PoolGauges {
         }
     }
 
-    /// `(name, help, value)` of every gauge that is maintained: with fixed limits the
-    /// connection count and the limiter's round statistics (`connections`, `rtt_seconds`,
-    /// `rtt_baseline_seconds`, `gradient`) are not, so they are not shown either.
-    pub fn values(&self) -> Vec<(&'static str, &'static str, f64)> {
+    /// Says "this pool owns its backends, so it maintains `connections` and `idle` itself"
+    /// (#786 — the PostgreSQL write pool; `mysql_async`'s pool has no such hook and leaves the
+    /// two unpublished). Set before the gauges are shared, never read as a race.
+    pub fn owns_connections_if(self, owned: bool) -> Self {
+        self.maintains_connections.store(owned, Ordering::Relaxed);
+        self
+    }
+
+    /// [`PoolGauges::owns_connections_if`] with the answer already known to be yes.
+    pub fn owns_connections(self) -> Self {
+        self.owns_connections_if(true)
+    }
+
+    /// `(name, help, value)` of every gauge that is maintained. With fixed limits the limiter's
+    /// round statistics (`rtt_seconds`, `rtt_baseline_seconds`, `gradient`) are not maintained, so
+    /// they are not shown either; `connections` and `idle` join them for a pool that does not own
+    /// its backends (the `maintains_connections` of the two is exactly that question, #786).
+    /// `None` is "this pool has no such number", never "this pool has zero of them": every pool's
+    /// list has the SAME shape, because `/metrics` takes the names from the first pool's list and
+    /// indexes every other pool's by position (src/health/prometheus.rs), and a series with no
+    /// value is left out of the output rather than published as a `0` nobody measured.
+    pub fn values(&self) -> Vec<(&'static str, &'static str, Option<f64>)> {
         let f = |g: &AtomicU64| Metrics::get_f64(g);
         let u = |g: &AtomicU64| Metrics::get(g) as f64;
+        let owned = self.maintains_connections.load(Ordering::Relaxed);
+        let kept = |g: &AtomicU64| owned.then_some(u(g));
         vec![
             (
                 "limit",
                 "Current concurrency limit of the pool.",
-                f(&self.limit),
+                Some(f(&self.limit)),
             ),
-            ("max", "Maximum concurrency (pool size).", u(&self.max)),
+            ("max", "Maximum concurrency (pool size).", Some(u(&self.max))),
             (
                 "inflight",
                 "Operations running on the pool.",
-                u(&self.inflight),
+                Some(u(&self.inflight)),
             ),
             (
                 "peak_inflight",
                 "Most operations running on the pool at once since start.",
-                u(&self.peak),
+                Some(u(&self.peak)),
             ),
             (
                 "queued",
                 "Operations waiting for a permit.",
-                u(&self.queued),
+                Some(u(&self.queued)),
+            ),
+            (
+                "connections",
+                "Open backends of the pool: in use plus idle. Only a pool that owns its backends (the PostgreSQL write pool) maintains it.",
+                kept(&self.connections),
+            ),
+            (
+                "idle",
+                "Backends the pool holds for the next write to reuse (#786): connections minus the ones in use. Only a pool that owns its backends maintains it.",
+                kept(&self.idle),
             ),
         ]
     }

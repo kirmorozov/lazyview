@@ -77,6 +77,11 @@
 #            panic) or read into an `Option<T>`; anything else fails with its file:line. A map or a DSN
 #            (`params.get("user")`, `self.by_rel.get(&k)`) and `rows.get(i)` (a Vec::get, which returns
 #            an Option and cannot panic) are not row reads and are not reported.
+#  DSN FAIL  a connection string printed with its password. In added non-test `src/` lines, a log, error
+#            or format macro may not take a name that is `dsn` or ends in `_dsn` (`dsn`, `self.dsn`,
+#            `conn.dsn`, `read_dsn`), as an argument, a tracing field or a `{dsn}` capture. What it may
+#            take is `safe_dsn(..)` (src/config.rs). A DSN handed to a function inside the macro is that
+#            function's business and is not reported.
 #
 # Exit: 0 clean · 1 at least one FAIL-severity finding · 2 usage or an unreadable repository.
 # A pull_request event that yields no base commit FAILS (the step refuses to pass vacuously on a diff it
@@ -154,6 +159,10 @@ PG_PATHS='(^src/(pgsrc|meta)/)|(^src/(pgsrc|meta|pgoutput|pgwalsender)\.rs$)|(^s
 ROW_GET='(^|[^A-Za-z0-9_.`])[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\.get(::<?[^();]*>)?\('
 ROW_RECV='(^|[^A-Za-z0-9_.`])([A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?)\.get(::<?[^();]*>)?\('
 ROW_NAME='^(r|row|rec|rr|rowi|rowref|record|one_row|first_row)$|_row[0-9]*$'
+# A DSN in a macro that prints (DSN): captured by the format string, or an argument of the macro itself
+# (after `name!(`, `,`, `=` or at the start of the line), not of a function called in it.
+DSN_NAME='([a-z0-9_]+\.)*([a-z0-9_]+_)?dsn'
+DSN_PRINT='\{([a-z0-9_]+_)?dsn(:[^}]*)?\}|(!\(|,|=|^)[[:space:]]*[%?&]*'$DSN_NAME'(\.[a-z_]+\(\))*[[:space:]]*(,|\)|$)'
 # Removed assertions and refusals (RM).
 RM_PAT='(^|[^A-Za-z0-9_])(assert|debug_assert|prop_assert|ensure|bail)[a-z0-9_]*!'
 COMMENT_RE='^[[:space:]]*(//|/\*|\*|#)'
@@ -171,9 +180,12 @@ is_test_file() {
 
 declare -A RANGES_SEEN=()                    # file -> 1 once its region map is loaded
 declare -A RANGES=()                         # file -> "start-end start-end ..." (1-based, HEAD)
+declare -A PRINTS=()                         # the same, of the macros that print (DSN)
 
 # The #[cfg(test)] modules and #[test] fn bodies of one file at HEAD, as line ranges: a brace walk of
-# the file with its strings and comments stripped (a raw string of SQL is full of braces).
+# the file with its strings and comments stripped (a raw string of SQL is full of braces). The same walk
+# finds the log, error and format macros, whose arguments may each have a line of their own: their
+# ranges come out with a P in front.
 load_ranges() {                              # load_ranges <path>
   local f=$1
   [ -n "${RANGES_SEEN[$f]:-}" ] && return 0
@@ -226,23 +238,37 @@ load_ranges() {                              # load_ranges <path>
         c = substr(code, i, 1)
         if (c == "{") depth++
         else if (c == "}") { depth--; close_regions(NR) }
+        else if (c == "(") {
+          paren++
+          if (!print_at && substr(code, 1, i - 1) ~ /(^|[^A-Za-z0-9_])(trace|debug|info|warn|error|event|format|print|println|eprint|eprintln|write|writeln|anyhow|bail|ensure|panic)!$/) {
+            print_at = paren; print_from = NR
+          }
+        }
+        else if (c == ")") {
+          if (print_at == paren && print_at) { printf "P%d%s%d\n", print_from, US, NR; print_at = 0 }
+          paren--
+        }
       }
     }
     END { while (top > 0) { printf "%d%s%d\n", start[top], US, NR; top-- } }
   ' | tr "$US" '-')
-  RANGES[$f]=$r
+  RANGES[$f]=$(grep -v '^P' <<<"$r" || true)
+  PRINTS[$f]=$(sed -n 's/^P//p' <<<"$r")
 }
 
+in_ranges() {                                # in_ranges <line> <start-end>...
+  local line=$1 r; shift
+  for r in "$@"; do
+    [ "$line" -ge "${r%%-*}" ] && [ "$line" -le "${r##*-}" ] && return 0
+  done
+  return 1
+}
 # is <line> of <file> inside a test region at HEAD?
 in_code_test() {                             # in_code_test <path> <line>
   is_test_file "$1" && return 0
   load_ranges "$1"
-  local r span s e
-  for r in ${RANGES[$1]:-}; do
-    s=${r%%-*}; e=${r##*-}
-    [ "$2" -ge "$s" ] && [ "$2" -le "$e" ] && return 0
-  done
-  return 1
+  # shellcheck disable=SC2086  # one word per range
+  in_ranges "$2" ${RANGES[$1]:-}
 }
 
 # ---- the diff record stream -----------------------------------------------------------------------
@@ -420,6 +446,18 @@ check_pgr() {                                # check_pgr (added PostgreSQL row r
   done < <(records_add | PG_PATHS="$PG_PATHS" awk -F"$US" '$2 ~ ENVIRON["PG_PATHS"]' | grep -E -- "$ROW_GET" || true)
 }
 
+check_dsn() {                                # check_dsn (added non-test src lines)
+  local kind file line content
+  while IFS="$US" read -r kind file line content; do
+    [ -n "${file:-}" ] || continue
+    is_comment "$content" && continue
+    in_code_test "$file" "$line" && continue
+    # shellcheck disable=SC2086  # one word per range
+    in_ranges "$line" ${PRINTS[$file]:-} || continue
+    finding DSN "$file" "$line" "a connection string goes into a log, an error or a text with its password: ${content:0:150} -> print crate::config::safe_dsn(..) of it"
+  done < <(records_add '^src/' | DSN_PRINT="$DSN_PRINT" awk -F"$US" '{ c = $0; sub(/^[^\037]*\037[^\037]*\037[^\037]*\037/, "", c) } c ~ ENVIRON["DSN_PRINT"]')
+}
+
 # record selectors over the parsed diff
 records_add() {                              # records_add [path-regex]
   printf '%s\n' "$RECORDS" | awk -F"$US" -v k="${1:-}" '$1 == "+" && (k == "" || $2 ~ k)'
@@ -461,7 +499,7 @@ emit_summary() {
   {
     printf '## Guard (mechanical) `%s..%s`\n\n' "$BASE_DISPLAY" "$HEAD_DISPLAY"
     printf '| check | result | findings | listed |\n|---|---|---:|---:|\n'
-    for c in H1 H2 H3 R2 RM PGR; do
+    for c in H1 H2 H3 R2 RM PGR DSN; do
       printf '| %s | %s | %d | %d |\n' "$c" \
         "$( [ "${FAILS[$c]:-0}" != 0 ] && echo '**FAIL**' || echo ok )" \
         "${FAILS[$c]:-0}" "${NOTES_N[$c]:-0}"
@@ -503,6 +541,7 @@ run_checks() {
   check_r2
   check_rm
   check_pgr
+  check_dsn
   finish
 }
 
@@ -779,6 +818,60 @@ EOF
   s_pgr_map() {
     printf '%s\n' 'pub fn params(p: &std::collections::HashMap<String, String>) -> Option<&String> { p.get("user") }' >>src/pgsrc/catalog.rs
   }
+  s_dsn_argument() {
+    printf '%s\n' 'pub fn at(c: &Conn) -> String { format!("the server at {}", c.dsn) }' >>src/store.rs
+  }
+  s_dsn_capture() {
+    printf '%s\n' 'pub fn at(read_dsn: &str) -> String { format!("the server at {read_dsn:?}") }' >>src/store.rs
+  }
+  s_dsn_field() {                            # the shape of #57's connect line: the field has a line of its own
+    cat >>src/store.rs <<'EOF'
+pub fn connected(conn: &Conn) {
+    tracing::debug!(
+        dsn = %conn.dsn,
+        "connected (to a target)"
+    );
+}
+EOF
+  }
+  s_dsn_own_line() {
+    cat >>src/store.rs <<'EOF'
+pub fn refuse(&self) -> Result<()> {
+    bail!(
+        "the server is too old ({} is {})",
+        self.dsn,
+        self.version
+    );
+}
+EOF
+  }
+  s_dsn_allowed() {
+    cat >>src/store.rs <<'EOF'
+// a comment may name it: format!("{}", self.dsn)
+pub fn open(&self) -> Result<Conn> {
+    let host = format!("{} of {}", host_of(&self.dsn), self.name);
+    connect(
+        &self.dsn,
+        self.bound,
+    )
+    .with_context(|| format!("the server at {}", crate::config::safe_dsn(&self.dsn)))
+}
+pub fn connected(conn: &Conn) {
+    tracing::debug!(
+        dsn = %crate::config::safe_dsn(&conn.dsn),
+        "connected"
+    );
+}
+#[cfg(test)]
+mod dsn_tests {
+    #[test]
+    fn a_fixture_prints_its_dsn() {
+        let dsn = "mysql://lv:lv@h/db";
+        println!("{dsn}");
+    }
+}
+EOF
+  }
   s_nothing() { :; }
 
   # ---- the runners --------------------------------------------------------------------------------
@@ -833,7 +926,7 @@ EOF
 
   # ---- GREEN: the clean diff, carrying the definitions exceptions
   expect "a clean diff (comment citation, product exception, VOCAB comparisons, fixtures)" 0 \
-    'guard-mechanical: ok' '!guard H1' '!guard H2' '!guard H3' '!guard R2' '!guard PGR' \
+    'guard-mechanical: ok' '!guard H1' '!guard H2' '!guard H3' '!guard R2' '!guard PGR' '!guard DSN' \
     -- s_clean
   expect "the two safe spellings of a PostgreSQL row read" 0 'guard-mechanical: ok' '!guard PGR' -- s_row_safe_two_forms
   expect "a removed assertion is listed, never a failure" 0 \
@@ -871,6 +964,13 @@ EOF
   expect "PGR red: the same read with an explicit type argument" 1 'guard PGR:' 'get::<_, i64>' -- s_pgr_typed_panics
   expect "PGR note: the same read through try_get" 0 'guard-mechanical: ok' '!guard PGR' -- s_pgr_try_get
   expect "PGR note: a map read in the same file is not a row read" 0 'guard-mechanical: ok' '!guard PGR' -- s_pgr_map
+  # ---- RED / GREEN: DSN
+  expect "DSN red: a DSN as an argument of format!" 1 'guard DSN: src/store.rs:' 'c.dsn' -- s_dsn_argument
+  expect "DSN red: a DSN captured by the format string" 1 'guard DSN:' '{read_dsn:?}' -- s_dsn_capture
+  expect "DSN red: a tracing field on a line of its own" 1 'guard DSN:' 'dsn = %conn.dsn' -- s_dsn_field
+  expect "DSN red: an argument of bail! on a line of its own" 1 'guard DSN:' 'self.dsn,' -- s_dsn_own_line
+  expect "DSN green: the safe form, a DSN handed to a function, a comment, a test" 0 \
+    'guard-mechanical: ok' '!guard DSN' -- s_dsn_allowed
   # ---- the range itself
   expect "an empty diff is clean" 0 'adds and removes no src/' -- s_nothing
   expect_env "no base commit fails closed on a pull_request" 1 'no base commit' -- GUARD_BASE=refs/heads/no-such-base

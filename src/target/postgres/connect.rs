@@ -20,6 +20,7 @@
 //!   `idle_session_timeout` and not a support rule). Neither is a target, so neither inherits the
 //!   target's floor, and none of the three rules is written in the other's words.
 
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -104,6 +105,7 @@ impl PgConn {
             pid,
             dsn,
             server_version_num,
+            session_open: AtomicBool::new(false),
         })
     }
 
@@ -122,7 +124,7 @@ impl PgConn {
         let conn = Self::connect(dsn, lock_wait_s, row_lock_wait, connect_timeout).await?;
         check_target_version(conn.server_version_num)?;
         tracing::debug!(
-            dsn = %conn.dsn,
+            dsn = %crate::config::safe_dsn(&conn.dsn),
             server_version_num = conn.server_version_num,
             "connected to a PostgreSQL target"
         );

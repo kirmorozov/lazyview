@@ -360,6 +360,45 @@ these two gauges are how an operator sees the bound being reached while the inst
 running (`observe_slot`, [`src/pgsrc/stream.rs`](../src/pgsrc/stream.rs); `KeepSize`,
 [`src/pgsrc/slot.rs`](../src/pgsrc/slot.rs)).
 
+What the two of them say while the *source* is quiet is the part worth reading. pgoutput sends
+nothing for a transaction that touches no published table, so on a busy server whose published
+tables are idle no commit ever arrives and the slot stays at the last published commit, pinning
+every segment written since. The server's keepalives answer that: between transactions the stream
+follows a keepalive's `wal_end`, but only once the server is a whole WAL segment beyond the saved
+position, and never inside a transaction whose rows are still arriving ([`follow`](../src/pgsrc/stream.rs)
+— the segment is the server's own `wal_segment_size`, read once when the stream connects, 16 MB
+unless the cluster was created with another `--wal-segsize`). So the WAL a quiet source's slot pins is
+on the scale of what the server writes between two keepalives plus one segment — one or two segments
+on a normally-beaten stream — rather than every segment written since the last published change;
+`confirmed_flush_lsn` moves in whole-segment steps and stands still in between, which is normal — a
+slot that has not moved while the server wrote less than one segment is not stuck; and the step is
+what keeps a save from feeding the next one, because lazyview's own tables can sit on the source and
+every save writes WAL there. That is why a source nobody writes to gets no saves, and nothing written
+to it, from lazyview at all. What the advance never crosses is a position the consumer cannot save: it
+stands still, for as long as it lasts, while a view is built for the first time and while a target is
+down — the flush's floor moves, not the reader's position — and while lazyview itself is stopped.
+There the server keeps all WAL from that point on, and that is the case `max_slot_wal_keep_size` has
+to be sized for: set it to what the disk can spare, and to more than the server writes during your
+longest planned outage or your first build. Growing lag on a *running* instance is not that case and
+raising the bound does not fix it: it is a consumer that is not keeping up, as above. None of this is
+reachable from the environment today — the source is refused at startup — so the whole of it
+describes a slot nobody can start yet (#57).
+
+What a stopped instance reads back from its PostgreSQL source is one stream, whatever the number of
+transactions: each delivered transaction is proven against the server's own snapshot, one
+`SELECT pg_catalog.pg_current_snapshot()::text` per 8192 of them
+([`MAX_UNPROVEN`, `verdict_from`](../src/pgsrc/fence.rs)), and what one snapshot sees leaves the
+batch for good, so a backlog drains on the stream it is already on. One WARN can appear whenever a
+full batch waits, and it speaks about the source, not about lazyview:
+
+> 8192 transactions were committed on the source and are visible to nobody yet, which is what a
+> synchronous standby that does not answer looks like: the stream waits for them
+
+The server committed that many transactions whose commit its synchronous standby has not
+acknowledged, so no snapshot shows them yet and no position can pass them; the reader asks the server
+again every 100 ms (a wait its own loop may drop) and logs the line once per episode. Check the
+standby: the stream goes on by itself once it answers.
+
 The leadership lock ([duplicate instances](#duplicate-instances-and-hot-standby)) keeps its own
 counters: `leader_beat_failures` (beats of the lock's own session that were not answered: the
 session is dropped, re-opened and the lock confirmed again, so a GC pause or a proxy blip shows here
@@ -660,6 +699,14 @@ per line. The default level `info` logs lifecycle events and problems only:
 `RUST_LOG=lazyview=debug` adds a summary every 60 s (`last 60s: N binlog events, …`) and the
 routine full-mode rebuilds.
 
+A connection string is printed as `scheme://user@host:port/db` — never its password, never its
+parameters ([`safe_dsn`](../src/config.rs)). That covers every place one is printed: the debug line of
+a PostgreSQL target connect, the three errors that name the leadership lock's server, the hint about a
+secret reference that was not percent-encoded, and the `Debug` of `Config` (the source, every target,
+the read endpoint, the test endpoints). A string that cannot be split for certain prints as
+`scheme://...`, because an unencoded `#`, `?` or `://` in a password moves a piece of it to where the
+host would be read.
+
 ## Status from the database
 
 Without touching the container:
@@ -822,6 +869,28 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   lazyview neither made nor moved is the operator's decision. None of this is reachable from the
   environment today: a PostgreSQL source cannot be configured yet (#57), its DSN is refused at
   startup ([server setup](server-setup.md#postgresql-as-a-target)).
+
+* The same question has a second half the slot row cannot answer: *is this even the server the saved
+  position came from?* A promoted standby carries the slot row, the slot's name and a
+  `confirmed_flush_lsn` that still matches the saved cursor, while the WAL that made those changes
+  arrived only on the primary it left behind. The server is what answers that, and
+  [`src/pgsrc/resume.rs`](../src/pgsrc/resume.rs) (#57's H3) asks it two commands on the replication
+  session — `IDENTIFY_SYSTEM` (which cluster, which timeline, where its WAL stands) and
+  `TIMELINE_HISTORY` (when this timeline forked from which older one) — through
+  [`server_facts`](../src/pgsrc/resume.rs) on the transport's own connection, and
+  [`verdict`](../src/pgsrc/resume.rs) decides: another `system_identifier` stops, naming both
+  clusters; the same cluster and timeline goes on; a newer timeline goes on while the saved position
+  is at or before the point the history names as that timeline's fork, and stops past it, naming the
+  point. A stop is a clean stop in exactly the shape above — no `mark_unusable`, no rebuild, the
+  views and the saved cursor left exactly as they were — and its way out is the same one: start ONCE
+  by hand with `LAZYVIEW_START_MODE=rebuild`, since a stop that quietly rebuilt is the bug the guard
+  exists to catch. Two things keep this half quieter than the slot half today. Nothing in a running
+  engine asks it yet: the module is the guard, and the wiring of it into the stream is the rest of
+  #57. And the saved cursor carries no timeline to compare: a PostgreSQL cursor row is the LSN plus a
+  `[g=…]` field holding `system_identifier:database` (the `TEXT` column
+  [`save_position_sql`](../src/meta/postgres.rs) writes into `_lazyview_status.binlog_cursor`), so
+  the identity comparison has a live side to check against from the first start while the timeline
+  rule has no cursor to fire on until a row carries `:timeline=N`.
 
 ## Duplicate instances and hot standby
 
