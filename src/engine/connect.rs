@@ -501,6 +501,13 @@ impl std::fmt::Display for SourceLost {
 
 impl std::error::Error for SourceLost {}
 
+/// Whether `e` says that a server went away or fell silent under the work, whichever family and
+/// role it has: nothing about the view, and over when the server answers again. The one network-edge
+/// list ([`supervisor::is_overload`]) and this module's [`SourceLost`].
+pub(super) fn server_gone(e: &anyhow::Error) -> bool {
+    supervisor::is_overload(e) || e.chain().any(|c| c.is::<SourceLost>())
+}
+
 impl SourceConn {
     pub(super) fn new(conn: Conn, opts: &Opts, every: Duration, metrics: &Arc<Metrics>) -> Self {
         SourceConn {

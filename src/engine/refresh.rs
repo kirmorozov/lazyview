@@ -3,7 +3,6 @@ use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
-use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
     kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
@@ -193,12 +192,7 @@ impl Engine {
             .map(|l| l.frozen)
             .unwrap_or(false);
         self.rebuild_routes();
-        // A swap that only spent its bounded wait on a table's metadata lock is transient (guard
-        // R1 on #254): the row says `building` with the reason, not `error`. So is a build this
-        // instance was not allowed to run: the leadership gate held it, which says nothing about the
-        // view and nothing about the peer, and the row must not read `error` while another instance
-        // is maintaining the very same view happily.
-        if target::is_lock_wait_timeout(&e) || is_leader_hold(&e) {
+        if self.retry_is_enough(i, &e) {
             // The retry is what this view is still waiting for, so the floor the failed build held
             // at its read stays where it was until a build started at or after it swaps in
             // (`finish_next` releases `stale_since`). Without the pin a failed first build left the

@@ -402,7 +402,7 @@ impl Next {
 /// nothing to swap in, and the position of the buffer the task holds.
 struct Catch {
     layout: Layout,
-    first_err: Option<String>,
+    first_err: Option<anyhow::Error>,
     /// The position of the oldest change in the buffer the task was handed: it travels with
     /// that buffer, and comes back with the part of it the run did not apply (`Buffered::rest`).
     /// `Next::since` meanwhile is the position of what arrives for the version while the task

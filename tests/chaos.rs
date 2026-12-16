@@ -1634,9 +1634,9 @@ fn chaos_src_refresh_result_cut() {
 ///    A transaction of the test reads it, so the rebuild's `DROP TABLE` parks on its metadata
 ///    lock. By then the rebuild has read the view's layout from the source, and has not started
 ///    its read. (A lock on `items` alone would park that layout probe first: it opens the table.)
-/// 2. With the `DROP` parked, the test locks `items` (`LOCK TABLES items WRITE`), and only then
-///    ends the transaction. The rebuild creates its shadow table, and its `SELECT` parks on the
-///    lock of `items`, which the test waits for in `information_schema.PROCESSLIST`.
+/// 2. With the `DROP` parked, the test locks a table of the view (`LOCK TABLES items WRITE`), and
+///    only then ends the transaction. The rebuild creates its shadow table, and its `SELECT` parks
+///    on that lock, which the test waits for in `information_schema.PROCESSLIST`.
 /// 3. The query role's link goes silent in both directions, and the arm is read back.
 /// 4. The test checks again that the `SELECT` is still parked, and only then releases the lock.
 ///    The server runs the read, and its answer never reaches lazyview.
@@ -1650,30 +1650,44 @@ fn chaos_src_refresh_result_cut() {
 /// The build must give up on its silent source and say so. Its `build failed` line is written by
 /// the build task itself, so whatever the binlog loop is waiting on cannot hide it. Once the source
 /// answers again, the normal retry must serve the request, and the view must take new rows.
-async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    const VIEW: &str = "w_items_direct";
-    let tag = "chaos_bhbr";
+///
+/// The live table serves all the while and the retry needs nobody, so nothing of it may page an
+/// operator: the state row says `building` and names the silence, and no line about the view is an
+/// ERROR (lv-super ruling 2026-12-16: every database restart would otherwise be one).
+///
+/// `locked` is the table of the view the test locks. `owed` is a row the view reads from another
+/// table, committed under the parked read, and how to find it in the view. Only a full-mode view
+/// owes it to the interrupted rebuild (an incremental one applies it to its live table), and until
+/// the view shows it the reported position must stay below it.
+async fn src_blackhole_mid_build_read(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    tag: &str,
+    view: &str,
+    locked: &str,
+    owed: Option<(&str, &str)>,
+) -> Result<()> {
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
     let specs: Vec<ViewSpec> = chaos_specs("t1")
         .into_iter()
-        .filter(|s| s.name == VIEW)
+        .filter(|s| s.name == view)
         .collect();
-    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {view}");
     let p = toxi
         .proxy(&db.name, "query", &toxi::upstream(&db.flavor))
         .await?;
     toxi.wait_listening(&p).await?;
     let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
     ov.push((
-        "LAZYVIEW_TEST_QUERY_DSN".into(),
+        "LAZYview_TEST_QUERY_DSN".into(),
         proxied_engine_dsn(&db, p.listen)?,
     ));
     // The liveness probe's period (#379): a silent source is found within one period plus the
     // engine's connect bound.
-    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    ov.push(("LAZYview_TARGET_TIMEOUT_MS".into(), "2000".into()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
     verify_targets(
@@ -1686,12 +1700,12 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         "initial build",
     )
     .await?;
-    let failed_before = log_lines_about(&eng.log_path, VIEW, "build failed");
-    let shadow = lazyview::target::shadow_name(VIEW);
+    let failed_before = log_lines_about(&eng.log_path, view, "build failed");
+    let shadow = lazyview::target::shadow_name(view);
     let mut left = t1.conn().await?;
     exec(
         &mut left,
-        &format!("CREATE TABLE {} LIKE {}", ident(&shadow), ident(VIEW)),
+        &format!("CREATE TABLE {} LIKE {}", ident(&shadow), ident(view)),
     )
     .await?;
     exec(&mut left, "START TRANSACTION").await?;
@@ -1701,7 +1715,7 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     )
     .await?;
     let mut c = db.conn().await?;
-    request_rebuild(&mut c, VIEW).await?;
+    request_rebuild(&mut c, view).await?;
     let poll = tokio::sync::Mutex::new(db.conn().await?);
     let drop_sql = format!(
         "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
@@ -1740,17 +1754,22 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
     }
     let mut gate = db.conn().await?;
-    exec(&mut gate, "LOCK TABLES items WRITE").await?;
+    exec(&mut gate, &format!("LOCK TABLES {} WRITE", ident(locked))).await?;
     exec(&mut left, "COMMIT").await?;
     left.disconnect().await.ok();
     if let Err(e) = wait_until(
-        "the rebuild's read of the source to park on the test's lock of items",
+        "the rebuild's read of the source to park on the test's lock of its table",
         FAULT_BUDGET,
         read_parked,
     )
     .await
     {
         return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    let mut owed_at = None;
+    if let Some((insert, _)) = owed {
+        exec(&mut c, insert).await?;
+        owed_at = Some(server_position(&mut c).await?);
     }
     // Longer than every wait the test takes while it is armed, so the silence never ends on its
     // own: the test ends it.
@@ -1761,8 +1780,8 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     }
     ensure!(
         read_parked().await?,
-        "{tag}: the build's read left the lock of items before the silence was read back, so this \
-         run proves nothing"
+        "{tag}: the build's read left the lock before the silence was read back, so this run \
+         proves nothing"
     );
     exec(&mut gate, "UNLOCK TABLES").await?;
     gate.disconnect().await.ok();
@@ -1772,13 +1791,13 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         FAULT_BUDGET,
         || {
             let log = &log;
-            async move { Ok(log_lines_about(log, VIEW, "build failed") > failed_before) }
+            async move { Ok(log_lines_about(log, view, "build failed") > failed_before) }
         },
     )
     .await?;
     let line = std::fs::read_to_string(&log)?
         .lines()
-        .rfind(|l| l.contains(VIEW) && l.contains("build failed"))
+        .rfind(|l| l.contains(view) && l.contains("build failed"))
         .unwrap_or_default()
         .to_string();
     ensure!(
@@ -1789,7 +1808,60 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     for name in ["hole_up", "hole_down"] {
         toxi.remove_toxic(&p, name).await?;
     }
-    let id = definition_id(&mut c, VIEW).await?;
+    // The row says so from the round that takes the report in until the retry starts, no sooner than
+    // the first re-plan backoff (1 s) later. The position is read before the view, so a change the
+    // engine claims and the view does not show is one it really claimed too early.
+    let said = std::sync::atomic::AtomicBool::new(false);
+    let tc = tokio::sync::Mutex::new(t1.conn().await?);
+    wait_until(
+        "the interrupted rebuild to be reported as `building`, and the view to show the row owed",
+        FAULT_BUDGET,
+        || {
+            let applied = eng.applied();
+            let (poll, tc, said, owed_at) = (&poll, &tc, &said, &owed_at);
+            async move {
+                for r in view_state(&mut *poll.lock().await, view).await? {
+                    ensure!(
+                        r.state != "error",
+                        "{tag}: the interrupted rebuild put the view in error: {r:?}"
+                    );
+                    if r.state == "building"
+                        && r.last_error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("stopped answering"))
+                    {
+                        said.store(true, Ordering::Relaxed);
+                    }
+                }
+                let said = said.load(Ordering::Relaxed);
+                let Some((_, shown_sql)) = owed else {
+                    return Ok(said);
+                };
+                let shown = scalar_i64(&mut *tc.lock().await, shown_sql).await? > 0;
+                ensure!(
+                    shown || applied < *owed_at,
+                    "{tag}: the engine reports {applied:?} applied, past the row committed before \
+                     {owed_at:?}, and the view does not show that row"
+                );
+                Ok(said && shown)
+            }
+        },
+    )
+    .await?;
+    let errors: Vec<String> = std::fs::read_to_string(&log)?
+        .lines()
+        .filter(|l| l.contains(view))
+        .filter(|l| {
+            l.split_once(": ")
+                .is_some_and(|(head, _)| common::soakcheck::word(head, "ERROR"))
+        })
+        .map(str::to_string)
+        .collect();
+    ensure!(
+        errors.is_empty(),
+        "{tag}: an interrupted rebuild of a view that went on serving logged {errors:?}"
+    );
+    let id = definition_id(&mut c, view).await?;
     let asked = scalar_i64(
         &mut c,
         &format!("SELECT `rebuild` FROM `_lazyview` WHERE `id` = {id}"),
@@ -1830,7 +1902,30 @@ fn chaos_src_blackhole_mid_build_read() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        src_blackhole_mid_build_read(&ctx, &toxi).await
+        src_blackhole_mid_build_read(&ctx, &toxi, "chaos_bhbr", "w_items_direct", "items", None)
+            .await
+    });
+}
+
+#[test]
+fn chaos_src_blackhole_mid_full_rebuild() {
+    let _one = toxi::exclusive();
+    scenario("chaos_src_blackhole_mid_full_rebuild", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_build_read(
+            &ctx,
+            &toxi,
+            "chaos_bhfr",
+            "w_union_kinds",
+            "entities",
+            Some((
+                "INSERT INTO sets (id, name) VALUES (990001, 'owed')",
+                "SELECT COUNT(*) FROM w_union_kinds WHERE src = 's' AND id = 990001",
+            )),
+        )
+        .await
     });
 }
 

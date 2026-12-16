@@ -2,7 +2,8 @@
 use crate::accumulate::{KeySet, UnitSet};
 use crate::analyze::ViewPlan;
 use crate::binlog::Position;
-use crate::engine::fence::XA_PIN_MAX;
+use crate::engine::connect::server_gone;
+use crate::engine::fence::{is_leader_hold, XA_PIN_MAX};
 use crate::engine::lag::{
     pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
     set_write_hold_bound,
@@ -14,6 +15,7 @@ use crate::meta::{self, StateUpdate};
 use crate::metrics::Metrics;
 use crate::otel;
 use crate::source::Cursor;
+use crate::target;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
@@ -178,10 +180,27 @@ impl Engine {
         self.update_blocked(&name, 0).await;
     }
 
-    /// The view is being built and a transient cause is delaying the swap of its new table (a
-    /// reader holds the table's metadata lock, guard R1 on #254): state `building` with the
-    /// reason in `last_error`, never `error` — that state tells an operator to act, and the
-    /// stall alerts key on it. The retry that follows (`schedule_replan`) is what swaps it.
+    /// A build of slot `idx`, the apply of what it buffered, or the re-plan that retries it failed
+    /// with `err`, and the caller has the retry scheduled. Whether that retry is all it takes:
+    /// [`Self::slot_building`] then, [`Self::slot_error`] otherwise.
+    ///
+    /// * The swap only spent its bounded wait on the table's metadata lock (guard R1 on #254).
+    /// * The leadership gate held the build: that says nothing about the view, and the row must not
+    ///   read `error` while another instance maintains the very same view happily.
+    /// * A server went away or fell silent under the work while the live table goes on serving: a
+    ///   database restart is not the operator's to fix in lazyview (lv-super ruling 2026-12-16). A
+    ///   view without a live version serves nothing, so its failed build stays an error.
+    pub(super) fn retry_is_enough(&self, idx: usize, err: &anyhow::Error) -> bool {
+        target::is_lock_wait_timeout(err)
+            || is_leader_hold(err)
+            || (self.slots[idx].live.is_some() && server_gone(err))
+    }
+
+    /// The view is being built and a transient cause is in the way ([`Self::retry_is_enough`]):
+    /// state `building` with the reason in `last_error`, never `error` — that state tells an
+    /// operator to act, and the stall alerts key on it. The retry that follows
+    /// (`schedule_replan`) is what swaps the new table in. Unlike [`Self::slot_error`] it leaves the
+    /// slot's holds on the saved position alone: the work is still owed from there.
     pub(super) async fn slot_building(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
         warn!(view = %self.slots[idx].name, "{msg}");

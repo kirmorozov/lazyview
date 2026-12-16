@@ -877,13 +877,12 @@ impl Engine {
             n.buffering = false;
             let Some(Catch {
                 layout,
-                first_err,
+                mut first_err,
                 since: handed,
             }) = n.catch.take()
             else {
                 unreachable!("checked above")
             };
-            let mut first_err = first_err.map(|s| anyhow!(s));
             // What the run's own statements cost, from the task's own tally. Not folded into the
             // view's per-refresh statistics: this version does not serve yet, and `note_refresh`
             // belongs to a live refresh's round with its lag and floor bookkeeping (the inline
@@ -1054,7 +1053,7 @@ impl Engine {
                 n.buffering = true;
                 n.catch = Some(Catch {
                     layout: layout.clone(),
-                    first_err: first_err.map(|e| format!("{e:#}")),
+                    first_err,
                     since: since.clone(),
                 });
                 n.task = self
@@ -2016,11 +2015,10 @@ impl Engine {
                 break;
             }
         }
-        if self
-            .slots
-            .iter()
-            .any(|s| s.error.is_some() || !s.down.is_empty())
-        {
+        if self.slots.iter().any(|s| {
+            // A failure whose retry is enough leaves no `error`, but this mode runs no retry.
+            s.error.is_some() || !s.down.is_empty() || self.failures.contains_key(&s.def_id)
+        }) {
             bail!("some views failed to build; see _lazyview_state");
         }
         Ok(())
