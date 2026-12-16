@@ -8560,15 +8560,18 @@ async fn pg_open_snapshot_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
 ///   reason `CONCURRENTLY` is there at all.
 #[test]
 fn idx_pg_first_build_waits_for_no_stranger() {
-    scenario("idx_pg_first_build_waits_for_no_stranger", |ctx| async move {
-        let Some(servers) = pg::servers_or_skip(&ctx.test) else {
-            return Ok(());
-        };
-        for server in servers {
-            pg_first_build_leg(&ctx, &server).await?;
-        }
-        Ok(())
-    });
+    scenario(
+        "idx_pg_first_build_waits_for_no_stranger",
+        |ctx| async move {
+            let Some(servers) = pg::servers_or_skip(&ctx.test) else {
+                return Ok(());
+            };
+            for server in servers {
+                pg_first_build_leg(&ctx, &server).await?;
+            }
+            Ok(())
+        },
+    );
 }
 
 /// One PostgreSQL major of [`idx_pg_first_build_waits_for_no_stranger`].
@@ -8635,10 +8638,19 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     );
 
     // (d) the declaration the rows refuse: recorded once, the build goes on without it.
-    let rec =
-        expect_recorded(&mut eng, &mut sc, CASE, VIEW, "pg", &["u_dup"], &["duplicate key"]).await?;
+    let rec = expect_recorded(
+        &mut eng,
+        &mut sc,
+        CASE,
+        VIEW,
+        "pg",
+        &["u_dup"],
+        &["duplicate key"],
+    )
+    .await?;
     ensure!(
-        rec.iter().all(|f| f.index != "i_total" && f.index != "u_owner"),
+        rec.iter()
+            .all(|f| f.index != "i_total" && f.index != "u_owner"),
         "{CASE} (d) [{}]: the record refuses more than the UNIQUE the rows violate: {rec:?}",
         server.flavor,
     );

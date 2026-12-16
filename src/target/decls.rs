@@ -32,7 +32,8 @@
 //!   online (online-ddl-research.md item 1), and the shadow path is the only place it may be.
 //!   PostgreSQL sends its plain form there too (#819), not the `CONCURRENTLY` one: that statement
 //!   waits for every snapshot older than itself, so a transaction on some other table of the
-//!   database would hold a first build to its `lock_timeout` for no readers that do not exist yet.
+//!   database would hold a first build to its `lock_timeout`, although the table has no readers
+//!   yet.
 //! * the **live** table ([`converge`], `online = true`): every statement carries the product's
 //!   online clause explicitly — `CREATE [UNIQUE|FULLTEXT] INDEX … ON t (…)` and
 //!   `DROP INDEX … ON t` with `ALGORITHM=INPLACE, LOCK=NONE` on MySQL/Percona, and on MariaDB

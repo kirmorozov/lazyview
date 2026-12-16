@@ -4203,9 +4203,12 @@ mod tests {
             /// A `CREATE … CONCURRENTLY` that was sent and gave up left its INVALID index behind; a
             /// plain build that failed left nothing at all.
             async fn invalid_index_on(&self, _: &str, _: &str, name: &str) -> Result<bool> {
-                Ok(self.ddl.lock().unwrap().iter().any(|s| {
-                    s.starts_with("CREATE ") && s.contains(&format!("\"{name}\" ON"))
-                }))
+                Ok(self
+                    .ddl
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.starts_with("CREATE ") && s.contains(&format!("\"{name}\" ON"))))
             }
 
             async fn index_wait_holder(
@@ -4256,13 +4259,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            e.chain().any(|c| c.downcast_ref::<IndexWait>().is_some()),
+            e.downcast_ref::<IndexWait>().is_some(),
             "a concurrent build that met its lock bound must carry its `IndexWait`, the pass's cue \
              to pause this index and name what it waited for: {e:#}"
         );
         assert!(
-            s.ddl.lock().unwrap().iter().any(|d| d
-                == "DROP INDEX CONCURRENTLY IF EXISTS \"sc\".\"i_total\""),
+            s.ddl
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d == "DROP INDEX CONCURRENTLY IF EXISTS \"sc\".\"i_total\""),
             "the INVALID index the abandoned concurrent build left goes at once: {:?}",
             s.ddl.lock().unwrap()
         );
@@ -4293,7 +4299,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            !e.chain().any(|c| c.downcast_ref::<IndexWait>().is_some()),
+            e.downcast_ref::<IndexWait>().is_none(),
             "the plain form waits for no snapshot and so names no one to wait for: {e:#}"
         );
         assert_eq!(
