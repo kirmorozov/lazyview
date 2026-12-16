@@ -98,31 +98,24 @@ One total decides every byte budget, resolved once at startup
 cgroup v2 limit (`memory.max`), else the v1 limit, else the historical fallback of
 **1152 MiB** (`FALLBACK_TOTAL_BYTES` in [`src/mem.rs`](../src/mem.rs)) **capped by the
 memory the host actually has** — the lesser of that and `MemTotal` of `/proc/meminfo`
-times **3/8** (`PHYS_MEM_SHARE_NUM`/`PHYS_MEM_SHARE_DEN`), read once at startup. A host
-with no container limit and less RAM than the fallback — a 1 GB VM, a small VPS, a
-Raspberry Pi — is a correct, healthy configuration, and the cap is what stops its budgets
-being cut from memory that does not exist: an overflow there costs the engine a
-backpressure pause, not the host a trip to the OOM killer. It is a `min` and never a
-raise, so every host of **3 GiB and above still gets the 1152 MiB whole**. From the
-total, a reserve `R = clamp(total / 8, 32 MiB, 128 MiB)` is kept for everything the
-budgets do not police (pools, in-flight rows, the stats task, allocator slack), and
+times **3/8**, read once at startup: a `min`, never a raise, so every host of **3 GiB
+and above still gets the 1152 MiB whole** and one with less RAM gets the smaller share.
+From the total, a reserve `R = clamp(total / 8, 32 MiB, 128 MiB)` is kept for everything
+the budgets do not police (pools, in-flight rows, the stats task, allocator slack), and
 `U = total − R` is what the budgets are cut from. The startup log names the total, where
 it came from and the budgets it gave; below 3 GiB it says so
 (`from fallback capped by host memory (3/8 of MemTotal)`). The setting and its syntax:
 [`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes).
 
-The share is 3/8 for one reason: the only place it applies is a host with no container
-limit, where lazyview is a guest of the database whose binlog or WAL it reads, and that
-database is what the machine was bought for — it keeps at least half the RAM, the kernel
-and the rest of the box an eighth, lazyview what is left. It takes that as a **ceiling,
-not a claim**: the holds are only reached under a backlog, and a process that is keeping
-up sits far under the total. `MemAvailable` is never consulted, because it moves with
-every allocation on the box and a budget that moved with it would make each start a
-different process. One deviation is not capped: an explicit `LAZYVIEW_MEMORY_BUDGET_BYTES`
-is the operator's number and is kept whole, even one larger than `MemTotal` — the host's
-one objection is a single `WARN` at startup naming both figures, and lazyview carries on.
-If that line is in your log, either the setting or the host is wrong; the engine will not
-decide which.
+The share is 3/8 because the only place it applies is a host with no container limit,
+where lazyview is a guest of the database whose binlog or WAL it reads and that database
+is what the machine was bought for: it keeps at least half the RAM, the kernel and the
+rest of the box an eighth, lazyview what is left. It takes that as a **ceiling, not a
+claim** — the holds are reached only under a backlog, and a process that is keeping up
+sits far under the total.
+
+On such a host a 1 GiB machine budgets a **384 MiB** total (queue 10 MiB, each hold
+84 MiB, 48 MiB kept outside them), not the 1152 MiB a 3 GiB host gets.
 
 Two facts of the rule matter when you size the total: every budget has a floor of **1 MiB**,
 so a limit too small for the split still starts — with buffers a fraction of what the rule
@@ -138,14 +131,6 @@ budget** — they cannot disagree. The chart ships `requests.memory: 128Mi` and
 `limits.memory: 512Mi` (the service container's `resources` block in
 [`deploy/helm/lazyview/values.yaml`](../deploy/helm/lazyview/values.yaml)); raise `limits.memory` before a large first build or a workload with
 wide rows, since the limit is what every bound below derives from.
-
-On a bare host or a systemd unit there is no container limit to read, so the total is the
-fallback above, capped by 3/8 of the machine's RAM — and a 1 GiB host therefore runs on a
-**384 MiB** total (queue 10 MiB, each hold 84 MiB, 48 MiB kept outside them), not on the
-1152 MiB a 3 GiB host gets. That is the number to compare your `E` (the distinct ids an
-outage touches) against in the rule above, and it is the number to raise deliberately
-with `LAZYVIEW_MEMORY_BUDGET_BYTES` — on a host that has the RAM for it, and not beside a
-database that needs it.
 
 | buffer | bound | where it acts |
 |---|---|---|
