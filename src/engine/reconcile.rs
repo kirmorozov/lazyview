@@ -28,11 +28,12 @@
 //! `ready`); a turn that got no answer is retried on a backoff and says nothing on the row; a
 //! metadata lock parks the view's next round briefly; an index a PostgreSQL target gave up waiting
 //! for is paused, longer each time ([`IdxWaits`], #807), while the view's others go on; a key or a
-//! FULLTEXT the family cannot serve online plans the one rebuild that does. What the table lacks is reported by the turn BEFORE its
-//! statement goes out ([`IdxMsg::Owed`]), and a turn that is about to add an index waits for the
-//! loop to have recorded it: the pending record names an index before the `ALTER` that adds it is on
-//! the server, as it did when the pass ran in line (#484, #530 — a target that goes silent under
-//! that statement leaves the record saying what the view runs without there).
+//! FULLTEXT the family cannot serve online plans the one rebuild that does. What the table lacks is
+//! reported by the turn BEFORE its statement goes out ([`IdxMsg::Owed`]), and a turn that is about
+//! to add an index waits for the loop to have recorded it: the pending record names an index before
+//! the `ALTER` that adds it is on the server, as it did when the pass ran in line (#484, #530 — a
+//! target that goes silent under that statement leaves the record saying what the view runs without
+//! there).
 use crate::analyze::{self, ViewPlan};
 use crate::engine::connect::{connect_retry_delay, server_code};
 use crate::engine::indexes::{covered_keys, decl_connect, RECHECK};
@@ -903,7 +904,11 @@ impl Engine {
                             }
                         }
                         Outcome::Changed => {
-                            info!(view = %job.name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
+                            if waiting.is_empty() {
+                                info!(view = %job.name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
+                            } else {
+                                info!(view = %job.name, target = %t, "changed the declared indexes online; still waiting for other transactions: {}", waiting.join(", "));
+                            }
                             rd.changed = true;
                             // A write a declared UNIQUE refused is retried now that the index is
                             // gone (`declared_collision`): its lag entry waited for this pass.
