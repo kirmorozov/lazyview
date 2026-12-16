@@ -16,10 +16,59 @@ pub enum StartMode {
     Once,
 }
 
+/// `LAZYVIEW_ON_MISSING_BINLOG`: what a source's lost read position costs. ONE knob for both
+/// families (lv-super's ruling for PR S3c: no second name like `LAZYVIEW_ON_MISSING_SLOT` — the two
+/// families' "the position the stream wanted is not there" are one question, and two names for it
+/// are two knobs an operator has to know which of them their source reads).
+///
+/// The MySQL family answers both arms. The PostgreSQL family answers `fail` only: the name says
+/// binlog, and a PostgreSQL source has none — its changes live in the WAL its slot pins, so a
+/// missing position there is a missing (or lost, or recreated) **slot**, and no re-read of the
+/// source tables can produce the transactions that went by while it was gone. [`check_missing_binlog`]
+/// refuses `rebuild` for a PostgreSQL source at config time, so an operator never believes they
+/// armed an automatic recovery that would only replace correct views with a snapshot the missing
+/// slot says nothing about. What a PostgreSQL source does on a missing slot is one clean stop
+/// ([`crate::pgsrc::slot::ResumeVerdict`]), and the explicit `LAZYVIEW_START_MODE=rebuild` stays
+/// allowed: the refusal is of the *automatic* arm, never of an operator asking for a rebuild.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingBinlog {
+    /// Stop with an error, leaving the views and the saved position untouched. The default, and the
+    /// only arm a PostgreSQL source has.
     Fail,
+    /// Rebuild every view from a fresh snapshot and continue from the source's current position. The
+    /// MySQL family's arm; refused for PostgreSQL by [`check_missing_binlog`].
     Rebuild,
+}
+
+/// The one place this knob is refused for a family, so the rule cannot be missed by a caller that
+/// reads `Config::on_missing_binlog` (PR S3c).
+///
+/// `Mysql` answers `Ok` for both arms — nothing here takes anything from the binlog family, whose
+/// purged-binlog rebuild is what the knob was written for. `Postgres` refuses `Rebuild` with the
+/// reason, and accepts `Fail` (its only arm, and the default). Called by [`Config::from_lookup_with_mem_read`]
+/// right after the value is parsed, so the refusal is a start-up configuration error: one line, no
+/// views touched, nothing streamed.
+///
+/// Until PR S5d-2 lifts the `postgres://` `LAZYVIEW_DSN` refusal, [`crate::dialect::Family::from_source_dsn`]
+/// refuses a PostgreSQL source upstream, so `Postgres` cannot reach this from `Config`; the arm is
+/// not dead code to delete with that lift, it is the rule the lift leaves in place, and
+/// `on_missing_rebuild_is_refused_for_postgres` pins it by the family directly for exactly that
+/// reason.
+pub(crate) fn check_missing_binlog(family: crate::dialect::Family, v: MissingBinlog) -> Result<()> {
+    if family == crate::dialect::Family::Postgres && v == MissingBinlog::Rebuild {
+        bail!(
+            "LAZYVIEW_ON_MISSING_BINLOG=rebuild is not an option for a PostgreSQL source: that \
+             source has no binlog to re-read — its changes live in the WAL its replication slot \
+             pins, so a missing position there is a missing, lost or recreated slot, and the \
+             changes after it are never streamed again by anything a rebuild can do. Rebuilding \
+             then would replace views that are correct with a snapshot the missing slot says \
+             nothing about, and report them fresh. A PostgreSQL source stops instead, with the \
+             line src/pgsrc/slot.rs's ResumeVerdict prints: fix why the slot is gone, then start \
+             ONCE with LAZYVIEW_START_MODE=rebuild, which is an operator's decision and stays \
+             allowed"
+        );
+    }
+    Ok(())
 }
 
 /// `LAZYVIEW_LAG_OVER_BUDGET`: the bound that acts on the keys kept for targets that are behind
@@ -114,6 +163,38 @@ pub const DEFAULT_SWAP_LOCK_WAIT_S: u64 = 5;
 /// [`Config::target_timeout`]: Config::target_timeout
 pub const DEFAULT_TARGET_TIMEOUT_MS: u64 = 60_000;
 
+/// `LAZYVIEW_TARGET_LOCK_WAIT_MS` ([`Config::target_lock_wait`]) when the operator sets nothing:
+/// the bound on one row-lock wait of a target write session (#416), far below the servers' own
+/// defaults (MySQL-family `innodb_lock_wait_timeout` 50 s, PostgreSQL waits indefinitely), so one
+/// target whose rows a foreign transaction holds costs a bounded attempt and the lag backoff's
+/// retry, never a frozen flush.
+///
+/// Where 5 s comes from (owner rule 2026-11-15: no unmeasured durations). It is not a new number:
+/// it is [`DEFAULT_SWAP_LOCK_WAIT_S`], the patience the engine already gives ONE try of a *table*
+/// lock, read at the row lock — the same question ("is this a queue, or a lock someone is holding
+/// on purpose?") gets the same answer, from the same operator-facing family of knobs. Three
+/// existing bounds say the size is right:
+///
+/// - **below it is what a queue costs.** A write that is merely queued behind a transaction doing
+///   its work resolves when that transaction commits, and every lock wait this service waits on
+///   *by design* is far shorter than 5 s — the first backoff between two attempts is
+///   `Policy::CONNECT`'s base of 1 s, so a real queue gets its retry before the bound is even
+///   noticed. What the bound answers for is a hold: the 50 s wait the scenario measured
+///   (`refresh r_lag_units 50005ms, refresh r_lag_hold 50004ms … elapsed=100.011s`), where no
+///   commit is coming.
+/// - **above it are the two waits #416 replaces**: the 50 s `innodb_lock_wait_timeout` default
+///   (10× the bound) and PostgreSQL, which bounds a row-lock wait at nothing at all.
+/// - **and below [`DEFAULT_TARGET_TIMEOUT_MS`]**, the client's own bound on the statement (12×
+///   that), so the wait is ended by the SERVER's answer — 1205 / 55P03, the transient contention
+///   of [`crate::target::is_lock_wait_timeout`] — and never by a client cancel the engine cannot
+///   classify.
+///
+/// The 1 s floor is `target_timeout`'s floor: the MySQL variable is whole seconds (the rendering
+/// rounds up, never to 0), so a bound under a second could not be expressed on that family at all.
+///
+/// [`Config::target_lock_wait`]: Config::target_lock_wait
+pub const DEFAULT_TARGET_LOCK_WAIT_MS: u64 = 5_000;
+
 /// Whether this build honours the `LAZYVIEW_TEST_*` hooks. They belong to the integration
 /// suites, which cargo always builds in the dev profile (`debug_assertions` on), so the tests
 /// keep every hook; a shipped binary has no test that could set one and reads none of them
@@ -155,7 +236,7 @@ pub fn default_cpu_workers() -> usize {
 /// The engine's settings, all from the environment. The `test_*` fields are the test hooks
 /// (`LAZYVIEW_TEST_*`): only a build with hooks reads them, so a shipped binary runs on the
 /// defaults (`TEST_HOOKS_ON`, `test_hook_get`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub dsn: String,
     /// The family the source DSN's scheme chose, once at `from_lookup`; read at connect.
@@ -226,6 +307,31 @@ pub struct Config {
     /// Upper bound for one write round-trip to a target (an unresponsive target must not stall
     /// the binlog loop).
     pub target_timeout: Duration,
+    /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (default [`DEFAULT_TARGET_LOCK_WAIT_MS`], floor 1000): the
+    /// bound on one **row-lock wait** of a target write session (#416). A target whose rows another
+    /// transaction holds must cost one bounded attempt plus the lag backoff's retry, not the
+    /// server's own lock wait (MySQL-family `innodb_lock_wait_timeout`, default 50 s) with the whole
+    /// sequential flush frozen behind it. Set per connection at its session setup (`SET SESSION
+    /// innodb_lock_wait_timeout`, the MySQL family; `SET lock_timeout`, PostgreSQL), never per
+    /// statement, and only on the sessions that carry target WRITES — a source, a target's read
+    /// pool, the liveness probe, a sweep's unit cursors, the declared-index DDL and the swap keep
+    /// the family's own bounds (`lock_wait_s`, `swap_lock_wait_s`).
+    ///
+    /// On PostgreSQL this is a deliberate **narrowing** of [`Config::lock_wait_s`] for those
+    /// sessions alone: the family has one `lock_timeout` for row and table waits alike, so a write
+    /// session that used the general 60 s of `lock_wait_s` would still wait 60 s for a row. It is
+    /// the last `SET lock_timeout` of the session, so the swap's own `SET LOCAL` inside its block
+    /// still wins there.
+    ///
+    /// What a write that meets the bound DOES: the peer answers with 1205 (MySQL family) / 55P03
+    /// (PostgreSQL), which [`crate::target::is_lock_wait_timeout`] calls transient contention. The
+    /// statement is not applied, the target keeps every owed unit in `lag` / `behind` (#214), the
+    /// state row stays `building` rather than `error`, and the same capped backoff retries it on the
+    /// next flush — `failures`, the counter that reports a target down at `LAG_MAX_FAILURES`
+    /// (engine::lag), does not grow for it: a target whose rows are held is busy, not down
+    /// (`lag::met_row_lock_bound`). The client-side bound stays
+    /// [`Config::target_timeout`].
+    pub target_lock_wait: Duration,
     /// Upper bound for planning one definition (`LAZYVIEW_PLAN_TIMEOUT_MS`). Planning runs off
     /// the binlog loop; a definition that takes longer goes into error and is not planned again
     /// until it changes.
@@ -408,6 +514,29 @@ pub struct Config {
     pub server_id_fixed: bool,
     /// Refresh supervisor (`LAZYVIEW_SUPERVISOR`, pool sizes, budgets).
     pub supervisor: SupervisorConfig,
+}
+
+/// The endpoints alone, each in its printable form ([`safe_dsn`]): every one of them can carry a
+/// password, the targets' included. A field that is not listed shows as `..`, so a DSN added later is
+/// left out until someone prints it on purpose.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe = |dsn: &Option<String>| dsn.as_deref().map(safe_dsn);
+        let targets: BTreeMap<_, _> = self
+            .targets
+            .iter()
+            .map(|(name, dsn)| (name, safe_dsn(dsn)))
+            .collect();
+        f.debug_struct("Config")
+            .field("dsn", &safe_dsn(&self.dsn))
+            .field("targets", &targets)
+            .field("read_dsn", &safe(&self.read_dsn))
+            .field("test_binlog_dsn", &safe(&self.test_binlog_dsn))
+            .field("test_query_dsn", &safe(&self.test_query_dsn))
+            .field("test_meta_dsn", &safe(&self.test_meta_dsn))
+            .field("test_lock_dsn", &safe(&self.test_lock_dsn))
+            .finish_non_exhaustive()
+    }
 }
 
 /// One test override of a byte budget of [`Config::mem`], and the ONE shape all of them share
@@ -664,6 +793,9 @@ impl Config {
                     _ => bail!("LAZYVIEW_ON_MISSING_BINLOG must be fail|rebuild"),
                 },
             };
+        // The one knob of this kind, for both families (PR S3c): refused for a PostgreSQL source
+        // before anything is opened, so a wrong setting is a configuration error and not a run.
+        check_missing_binlog(source_family, on_missing_binlog)?;
         // The bound that acts on the keys kept for a target that is behind (review R-01). Both
         // arms exist now (M2b): the drop arm ends in the bounded whole-view refresh that
         // 03-stream-refresh landed (PR D engine-sweep + PR E sup-sweep), so the value is no
@@ -898,6 +1030,9 @@ impl Config {
             target_timeout: Duration::from_millis(
                 num("LAZYVIEW_TARGET_TIMEOUT_MS", DEFAULT_TARGET_TIMEOUT_MS)?.max(1_000),
             ),
+            target_lock_wait: Duration::from_millis(
+                num("LAZYVIEW_TARGET_LOCK_WAIT_MS", DEFAULT_TARGET_LOCK_WAIT_MS)?.max(1_000),
+            ),
             plan_timeout: Duration::from_millis(num("LAZYVIEW_PLAN_TIMEOUT_MS", 10_000)?.max(1)),
             test_plan_delay: marker_delay("LAZYVIEW_TEST_PLAN_DELAY")?,
             test_build_delay: marker_delay("LAZYVIEW_TEST_BUILD_DELAY")?,
@@ -1090,6 +1225,40 @@ fn dsn_parts(dsn: &str) -> Option<DsnParts<'_>> {
     })
 }
 
+/// A DSN as it may be printed, in a log line, an error or a `Debug`: `scheme://user@host:port/db`,
+/// with neither the password nor the parameters. Nothing is decoded. A DSN that cannot be split for
+/// certain is `scheme://...` only: an unencoded `#`, `?` or `://` in a password moves a piece of it
+/// to where the host is read ([`dsn_parts`]), so a host that is not one, or an `@` after the `#` or
+/// the `?`, is not printed.
+pub(crate) fn safe_dsn(dsn: &str) -> String {
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let Some(p) = dsn_parts(dsn).filter(|p| is_scheme(p.head.trim_end_matches("://"))) else {
+        return "...".to_string();
+    };
+    // `host`, `host:port` and `[v6]:port`; PostgreSQL takes a list of them.
+    let is_host = |h: &str| {
+        let port = match h.strip_prefix('[') {
+            Some(v6) => v6.split_once(']').map(|(_, port)| port),
+            None => Some(h.find(':').map_or("", |i| &h[i..])),
+        };
+        port.is_some_and(|p| {
+            p.is_empty()
+                || p.strip_prefix(':')
+                    .is_some_and(|n| n.parse::<u16>().is_ok())
+        })
+    };
+    let hosts = p.host.split('/').next().unwrap_or_default();
+    if p.query.contains('@') || !hosts.split(',').all(is_host) {
+        return format!("{}...", p.head);
+    }
+    let at = if p.user.is_empty() { "" } else { "@" };
+    format!("{}{}{at}{}", p.head, p.user, p.host)
+}
+
 /// The host of a DSN with the port and the brackets gone, percent-decoded (`None` when there is
 /// no `://`). An empty host means the DSN carries no host at all.
 fn dsn_host(dsn: &str) -> Option<(String, String)> {
@@ -1213,8 +1382,9 @@ fn resolve_dsn_password(dsn: &str, var: &str) -> Result<String> {
 }
 
 fn cleartext_reference_hint(dsn: &str, var: &str) -> String {
+    let shown = safe_dsn(dsn);
     format!(
-        "{var}: {dsn} has a secret reference in its password that is not percent-encoded, so its \
+        "{var}: {shown} has a secret reference in its password that is not percent-encoded, so its \
          `://` or `#` cannot be told apart from the host; write it as \
          {var}=…:file%3A%2F%2F… / …:aws-secret%3A%2F%2F… (or put the password in \
          <PREFIX>_PASSWORD / <PREFIX>_PASSWORD_FILE, which needs no encoding)"
@@ -1368,6 +1538,87 @@ mod tests {
         Config::from_lookup(|k| m.get(k).cloned())
     }
 
+    /// What may be printed of a DSN, per shape. Every password here contains `s3` and nothing else
+    /// does, so one rule holds for all of them.
+    #[test]
+    fn a_printed_dsn_never_carries_its_password() {
+        let cases = [
+            ("mysql://lv:s3cr3t@h:3306/db", "mysql://lv@h:3306/db"),
+            ("mariadb://lv:s3cr3t@h/db", "mariadb://lv@h/db"),
+            (
+                "postgres://lv:s3cr3t@h:5432/db?sslmode=require&password=s3",
+                "postgres://lv@h:5432/db",
+            ),
+            // `@` and `/` in the password, encoded and raw
+            ("mysql://lv:s3%40s3%2Fs3@h/db", "mysql://lv@h/db"),
+            ("mysql://lv:s3@s3/s3@h:3306/db", "mysql://lv@h:3306/db"),
+            // an empty password, none, no user, nothing but a host
+            ("mysql://lv:@h/db", "mysql://lv@h/db"),
+            ("mysql://lv@h/db", "mysql://lv@h/db"),
+            ("mysql://:s3@h/db", "mysql://h/db"),
+            ("mysql://h", "mysql://h"),
+            // IPv6, and the host list PostgreSQL takes
+            (
+                "postgres://lv:s3@[::1]:5432/db",
+                "postgres://lv@[::1]:5432/db",
+            ),
+            (
+                "postgres://lv:s3@[fe80::1]/db",
+                "postgres://lv@[fe80::1]/db",
+            ),
+            (
+                "postgres://lv:s3@a:1,b,[::1]:2/db",
+                "postgres://lv@a:1,b,[::1]:2/db",
+            ),
+            // a secret reference, encoded and raw; raw with a `#` or without a host it is not split
+            (
+                "mysql://lv:aws-secret%3A%2F%2Fs3%23key@h/db",
+                "mysql://lv@h/db",
+            ),
+            ("mysql://lv:file:///run/s3@h/db", "mysql://lv@h/db"),
+            ("mysql://lv:aws-secret://s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:file:///run/s3", "mysql://..."),
+            // a raw `#` or `?` in the password: what is left of it would read as the host
+            ("mysql://lv:s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:s3?s3@h/db", "mysql://..."),
+            ("mysql://lv:s3@s3#s3@h/db", "mysql://..."),
+            ("mysql://lv:s3", "mysql://..."),
+            ("postgres://lv@[::1/s3", "postgres://..."),
+            // no scheme
+            ("lv:s3@h/db?next=http://x", "..."),
+            ("host=h user=lv password=s3", "..."),
+            ("", "..."),
+        ];
+        for (dsn, want) in cases {
+            let got = safe_dsn(dsn);
+            assert_eq!(got, want, "from `{dsn}`");
+            assert!(!got.contains("s3"), "`{got}` from `{dsn}`");
+        }
+    }
+
+    /// A printed `Config` names every endpoint and no password.
+    #[test]
+    fn a_printed_config_carries_no_password() {
+        let dsn = |host: &str| format!("mysql://lv:s3cr3t@{host}/db");
+        let mut c = cfg(&[("LAZYVIEW_DSN", &dsn("source"))]).unwrap();
+        c.targets = [("t1".to_string(), dsn("target"))].into();
+        c.read_dsn = Some(dsn("read"));
+        c.test_binlog_dsn = Some(dsn("binlog"));
+        c.test_query_dsn = Some(dsn("query"));
+        c.test_meta_dsn = Some(dsn("meta"));
+        c.test_lock_dsn = Some(dsn("lock"));
+        let printed = format!("{c:?}");
+        for host in [
+            "source", "target", "read", "binlog", "query", "meta", "lock",
+        ] {
+            assert!(
+                printed.contains(&format!("mysql://lv@{host}/db")),
+                "{printed}"
+            );
+        }
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+    }
+
     /// The fourth role the network tests can aim a fault at (review A-06): the leadership lock's
     /// own session. Unset, `Config` says nothing and `Engine::start` falls back to the metadata
     /// endpoint (the lock must stay on the server of the epoch row it fences); set, it moves alone.
@@ -1485,6 +1736,10 @@ mod tests {
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         assert_eq!(c.swap_lock_wait_s, DEFAULT_SWAP_LOCK_WAIT_S);
         assert_eq!(
+            c.target_lock_wait,
+            Duration::from_millis(DEFAULT_TARGET_LOCK_WAIT_MS)
+        );
+        assert_eq!(
             (
                 c.test_build_delay.clone(),
                 c.test_build_hold_bytes,
@@ -1510,11 +1765,22 @@ mod tests {
             ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1500"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3"),
+            ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "9000"),
         ])
         .unwrap();
         assert_eq!(c.plan_timeout, Duration::from_millis(1500));
         assert_eq!(c.lock_wait_s, 2);
         assert_eq!(c.swap_lock_wait_s, 3);
+        assert_eq!(c.target_lock_wait, Duration::from_millis(9000));
+        // The floor, like `target_timeout`'s: a bound below 1 s would fail a write before the
+        // server's whole-second `innodb_lock_wait_timeout` can even mean anything (#416). A
+        // separate binding: the asserts below read the hooks' config, not this one.
+        let floored = cfg(&[
+            ("LAZYVIEW_DSN", "x"),
+            ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "500"),
+        ])
+        .unwrap();
+        assert_eq!(floored.target_lock_wait, Duration::from_millis(1_000));
         assert_eq!(
             c.test_plan_delay,
             Some(("/*slow:x*/".to_string(), Duration::from_millis(250)))
@@ -1869,6 +2135,80 @@ mod tests {
                 e.to_string(),
                 "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)",
                 "{dsn}"
+            );
+        }
+    }
+
+    /// PR S3c: `LAZYVIEW_ON_MISSING_BINLOG` is ONE knob for both sources, and the PostgreSQL family
+    /// answers `fail` only.
+    ///
+    /// Pinned by the family rather than by a `postgres://` DSN, on purpose: until PR S5d-2 lifts the
+    /// `LAZYVIEW_DSN` refusal, `Config::from_lookup` cannot get as far as this check with a
+    /// PostgreSQL source (the DSN's scheme is refused upstream, and the last asserts below pin that
+    /// too). The rule must nevertheless exist before the lift and not be written again after it, so
+    /// it is a function of the family and the value, called from `from_lookup` the moment the value
+    /// is parsed. What the test insists on:
+    ///
+    /// - the MySQL family keeps BOTH arms — nothing here takes back the purged-binlog rebuild the
+    ///   knob was written for, which is the regression the S3c contract cares most about;
+    /// - `fail`, the default and the PostgreSQL source's only arm, is accepted by both families, so a
+    ///   PostgreSQL run with the knob unset (or set to `fail`) starts normally;
+    /// - `rebuild` for PostgreSQL is refused, and its line says WHY (no binlog to re-read, the slot's
+    ///   WAL is where the changes live), what it would have done instead (replace correct views with
+    ///   a snapshot the slot says nothing about), and that the operator's explicit
+    ///   `LAZYVIEW_START_MODE=rebuild` stays allowed — the refusal is of the automatic arm only.
+    #[test]
+    fn on_missing_rebuild_is_refused_for_postgres() {
+        use crate::dialect::Family;
+        // The MySQL family: both arms, as before this check existed.
+        assert!(check_missing_binlog(Family::Mysql, MissingBinlog::Fail).is_ok());
+        assert!(check_missing_binlog(Family::Mysql, MissingBinlog::Rebuild).is_ok());
+        // PostgreSQL: its one arm, which is also the default — a PostgreSQL source with the knob
+        // unset is never touched by this rule.
+        assert!(check_missing_binlog(Family::Postgres, MissingBinlog::Fail).is_ok());
+        let e = check_missing_binlog(Family::Postgres, MissingBinlog::Rebuild)
+            .expect_err("the automatic rebuild is not a PostgreSQL option");
+        let w = format!("{e:#}");
+        assert!(
+            w.contains("LAZYVIEW_ON_MISSING_BINLOG=rebuild"),
+            "the line names the setting it refuses: {w}"
+        );
+        assert!(
+            w.contains("PostgreSQL source"),
+            "…and the family it refuses it for: {w}"
+        );
+        assert!(w.contains("binlog"), "…and why: {w}");
+        assert!(
+            w.contains("slot"),
+            "…what the PostgreSQL source has instead: {w}"
+        );
+        assert!(
+            w.contains("LAZYVIEW_START_MODE=rebuild"),
+            "…and the explicit route that stays allowed: {w}"
+        );
+        // One knob: there is no second name for the same question, and the config reads exactly one.
+        assert_eq!(
+            cfg(&[("LAZYVIEW_DSN", "mysql://lv:p@h:3306/db")])
+                .unwrap()
+                .on_missing_binlog,
+            MissingBinlog::Fail,
+            "unset is fail, for both families"
+        );
+        // And a `postgres://` source is refused at config time today, before the knob is consulted:
+        // the lift's PR has the check above to inherit, and nothing re-decides it.
+        for (dsn, mode) in [
+            ("postgres://a@b/d", "rebuild"),
+            ("postgresql://a@b/d", "rebuild"),
+        ] {
+            let e = cfg(&[("LAZYVIEW_DSN", dsn), ("LAZYVIEW_ON_MISSING_BINLOG", mode)])
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{dsn} is no source yet, with the knob set or without it")
+                });
+            assert!(
+                e.to_string()
+                    .contains("PostgreSQL sources are not supported yet"),
+                "{dsn}: {e:#}"
             );
         }
     }

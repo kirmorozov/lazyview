@@ -6900,367 +6900,18 @@ fn idx_pg_concurrently_invalid_swept() {
 // here already by `idx_pg_concurrently_invalid_swept`.
 // ---------------------------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------------------------
-// TEMPORARY COPY of the shared PostgreSQL witnesses lv-super assigned to `lv-worker-pgt-ra`
-// (pg-parity row 2, row R-A) in `tests/common/pg.rs`, where they were assigned on 2026-12-14: this
-// branch needs them today, so they are carried here byte-identical to that branch's shared module
-// — the ten names of the block (`PgDdlRow`, `pg_ddl_in_flight`, `pg_index_ident`, `pg_park_gate`,
-// `pg_build_is_waiting`, `pg_index_ddl_any`, `pg_build_phase`, `pg_wait_build_parked`,
-// `pg_release_gate`, `pg_count`), re-synced to its head 7b1e55ca (the block as of its `ToSql` fix at
-// 7f371781, on lv-super's ruling that the witnesses belong to the R-A PR and that a shared gate
-// takes the zero-row UPDATE form; their branch was force-pushed once, so the head is not trusted
-// from memory) —
-// delete this block and take them from `tests/common/pg.rs` when row R-A lands in main; the texts
-// are identical, so that merge deletes this with it. The identity is machine-checked, not asserted by
-// hand: the copy is taken verbatim from their head, and a check script re-compares the whole span
-// against that ref and fails on any difference beyond the one marker below — a
-// `#[allow(dead_code)]` on `pg_index_ident`, dead here until R-A's case uses it, which pgt-ra
-// asked me to keep until then. Their fix of the one thing
-// that did not compile in the block (tokio-postgres 0.7.19 keeps `ToSql` out of the crate root, so
-// the parameter line needed the public `types::` path, reported here and fixed in 7f371781) is in
-// this copy now, so no deviation of mine is recorded anywhere in it.
-//
-// They are the family's equivalents of what the MySQL cases read off
-// `information_schema.PROCESSLIST` and `scalar_i64`: what the engine's own index DDL is doing on the
-// server right now (either statement of the pair, and which phase the server says it is in), the
-// parked idle transaction the lock cases gate on, and one count off the target's own table. What
-// THIS file adds on top of them — the session settings that keep a gate alive for a whole case — is
-// `pg_park_gate_held` below, and belongs to the test.
-// ---------------------------------------------------------------------------------------------
-
-/// One row of the server's process list describing an index build the engine has in flight:
-/// `pid`, `query_start`, the seconds that ONE statement has been running, `wait_event_type` and
-/// `wait_event` (both `-` when the backend is not waiting at all). Named because three helpers
-/// speak it, and because a five-tuple written out twice is how a field order stops being obvious.
-pub type PgDdlRow = (i32, String, f64, String, String);
-
-/// The engine's own index DDL for `table`, as the target's process list shows it: one row per
-/// session running a `CREATE INDEX CONCURRENTLY` against this table right now, with how long that
-/// ONE statement has been running and what its backend is waiting for. The PostgreSQL twin of the
-/// MySQL cases' `information_schema.PROCESSLIST` poll (`DECL_DDL_LIKE`), and the witness for any
-/// case that interrupts a build: that the statement the engine sent is really sitting on the server
-/// (so a `kill -9` interrupts a build in flight and not a finished one), and which backend a crash
-/// orphaned (`pg_terminate_backend` needs its pid). A statement that inherits the session's general
-/// `lock_timeout` (the config's `lock_wait_s`, 60 s by default — `target::postgres::session_setup`)
-/// ages to that ceiling; the case reads the age so a failure message can say what it watched.
-///
-/// Only the `CREATE` is matched by the table name: `DROP INDEX CONCURRENTLY`
-/// (`target::postgres::converge_declarations`) names the INDEX, not its table, so a parked drop is
-/// not attributable to a table from the statement text alone — and the pass that drops always owes
-/// the `CREATE` of the same name right after it, which is the statement that carries the wait.
-pub async fn pg_ddl_in_flight(client: &Client, schema: &str, table: &str) -> Result<Vec<PgDdlRow>> {
-    let rows = client
-        .query(
-            "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
-                    EXTRACT(EPOCH FROM (now() - query_start))::float8, \
-                    coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
-             FROM pg_stat_activity \
-             WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' \
-               AND query ~* '^[[:space:]]*CREATE[[:space:]]+INDEX[[:space:]]+CONCURRENTLY' \
-               AND query LIKE $1 \
-             ORDER BY pid",
-            &[&format!("%\"{schema}\".\"{table}\"%")],
-        )
-        .await
-        .with_context(|| {
-            format!("the in-flight index DDL of {schema}.{table} (pg_stat_activity)")
-        })?;
-    Ok(rows
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
-        .collect())
-}
-
-/// `(oid, relfilenode)` of the index `name` of `schema`.`table`, or `None` when the table does not
-/// carry it. Reading the PAIR and not the name is what pins "the sweep built it ONCE": a pass that
-/// drops and re-creates the index on every period leaves the same name on the table while the
-/// physical build underneath it changes, which is the loop-shaped failure such a case rules out.
-/// A catalog read, and for the same reason every other catalog read here is one: never
-/// `pg_indexes`, whose `pg_get_indexdef(oid)` opens each index outside the snapshot.
-// Carried whole with the block until row R-A lands and uses it in the shared module.
-#[allow(dead_code)]
-pub async fn pg_index_ident(
-    client: &Client,
-    schema: &str,
-    table: &str,
-    name: &str,
-) -> Result<Option<(i64, i64)>> {
-    let row = client
-        .query_opt(
-            "SELECT c.oid::int8, c.relfilenode::int8 \
-             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid \
-             JOIN pg_class t ON t.oid = i.indrelid \
-             JOIN pg_namespace n ON n.oid = t.relnamespace \
-             WHERE n.nspname = $1 AND t.relname = $2 AND c.relname = $3",
-            &[&schema.to_string(), &table.to_string(), &name.to_string()],
-        )
-        .await
-        .with_context(|| format!("the physical identity of index `{name}` of {schema}.{table}"))?;
-    Ok(row.map(|r| (r.get(0), r.get(1))))
-}
-
-/// The parked idle transaction a case gates a concurrent index build on: an open transaction that
-/// **writes the table the build is building**, in a form that locks NO row. The caller must confirm
-/// the park with [`pg_wait_build_parked`] before believing it.
-///
-/// What parks a `CREATE INDEX CONCURRENTLY` is a lock on *that table* strong enough that the build's
-/// own first phase waits it out. The server names that phase — `pg_stat_progress_create_index.phase`
-/// reads `waiting for writers before build`, with `lockers_total = 1`, `lockers_done = 0` and
-/// `current_locker_pid` = the gate's backend — measured on pg17, and pg18 and pg19 print the same
-/// row from this case's own green log. The process list shows the same backend as `Lock/virtualxid`.
-/// It waits out the transactions holding a lock on the table that CONFLICTS WITH `SHARE`, which is
-/// exactly what separates the six shapes measured for this helper, each build carrying its own session
-/// `lock_timeout`, so a parked one ends as a `55P03` cancellation with the INVALID index left, which
-/// is how each row tells "parked" from "finished":
-///
-/// * an idle-in-transaction session that wrote only some OTHER (scratch) table — the shape this
-///   helper had until the measurement — does **not** park it (0.47 s, no wait event ever sampled;
-///   pgt-rb measured the same shape at 0.04 s `IO/WalSync`, and an earlier run of this file's own
-///   case killed a build that had waited 0.0 s on `IO/WalSync`, i.e. the table scan, not a wait). It
-///   holds nothing on the built table, so it is not one of its lockers.
-/// * `SELECT ... FOR NO KEY UPDATE` (0.44 s) and `LOCK TABLE ... IN ROW SHARE` (0.50 s) do **not**
-///   park it either: `ROW SHARE` does not conflict with `SHARE`, so a `ROW SHARE` holder is not a
-///   locker that phase waits for.
-/// * A WRITE on the built table parks it, because `INSERT`/`UPDATE`/`DELETE` take `ROW EXCLUSIVE`,
-///   which does conflict: `UPDATE ... SET col = col` on one existing row, `INSERT` of a new row, and
-///   the shape used here all reached `Lock/virtualxid` and stayed there until the statement's
-///   `lock_timeout` cancelled it, leaving the INVALID index behind.
-///
-/// The write deliberately matches ZERO rows (`WHERE 1 = 0`, and the server's own lock list says one
-/// `ROW EXCLUSIVE` relation lock and `0` tuple locks), which is what keeps this gate honest for the
-/// cases that use it: they all have to keep the engine's own flush flowing while the build is parked,
-/// and a gate holding a row lock could stall a write on that row. Measured with this shape: a new
-/// row landed in 0.16 s and an `UPDATE` of an existing row in 0.18 s while the build sat in that
-/// phase. A parked `DROP INDEX CONCURRENTLY` (what a restarted engine's pass sends first) waits too
-/// — `Lock/relation` — so a service that comes up behind it is coming up behind a real DDL wait, not
-/// behind a wait that was never there.
-///
-/// No `pg_sleep` and no timer: the session simply stays `idle in transaction` until the caller rolls
-/// it back. The column is whatever the table's first user column is — the assignment writes it back
-/// to itself, so the statement could not change a value even if its `WHERE` matched.
-pub async fn pg_park_gate(client: &Client, schema: &str, table: &str) -> Result<()> {
-    let col: String = client
-        .query_opt(
-            "SELECT attname FROM pg_attribute \
-             WHERE attrelid = ($1 || '.' || $2)::regclass AND attnum > 0 AND NOT attisdropped \
-             ORDER BY attnum LIMIT 1",
-            &[&schema.to_string(), &table.to_string()],
-        )
-        .await
-        .with_context(|| format!("pg gate: a column of {schema}.{table} to write"))?
-        .with_context(|| format!("pg gate: {schema}.{table} has no column to write"))?
-        .get(0);
-    client
-        .batch_execute("BEGIN")
-        .await
-        .context("pg gate: BEGIN")?;
-    client
-        .batch_execute(&format!(
-            "UPDATE \"{schema}\".\"{table}\" SET \"{col}\" = \"{col}\" WHERE 1 = 0"
-        ))
-        .await
-        .with_context(|| format!("pg gate: the parked write on {schema}.{table}"))?;
-    Ok(())
-}
-
-/// Whether a process-list row of a build (`pg_ddl_in_flight`'s shape) says the build is **waiting**
-/// rather than working: `CREATE INDEX CONCURRENTLY`'s wait-for-WRITERS phases park on the server's
-/// `Lock` wait event, on the virtual (or real) transaction id of the locker it is waiting out —
-/// `pg_stat_progress_create_index` calls the first of them `waiting for writers before build` and
-/// names the locker in `current_locker_pid` ([`pg_build_phase`]). Anything else — `IO/WalSync` in
-/// particular — is the build doing its own work (the table scan), which is not a park and not what a
-/// gated case means to interrupt.
-pub fn pg_build_is_waiting(wait_event_type: &str, wait_event: &str) -> bool {
-    wait_event_type == "Lock"
-        || wait_event.contains("virtualxid")
-        || wait_event.contains("transactionid")
-}
-
-/// Every index DDL the engine has in flight on `schema`.`table` — the `CREATE`s **and** the
-/// `DROP INDEX CONCURRENTLY`s — as [`PgDdlRow`]s, for a case that must know whether a pass is alive.
-///
-/// [`pg_ddl_in_flight`] matches the `CREATE` by table name and nothing else, because `DROP INDEX
-/// CONCURRENTLY` names the INDEX and not its table: a parked drop is not attributable to a table
-/// from its statement text alone. That is right for asking "is a build in flight?" and wrong for
-/// asking "is the pass doing anything?", because the pass that owes an INVALID index spends its time
-/// cycling on exactly that DROP. pgt-rb measured the difference on pg17 (msg_542dde6a7775): with a
-/// gate held and a 4 s `lock_timeout`, the `CREATE` parked and was cancelled, the pass then correctly
-/// owed the orphan's drop-and-recreate, and the DROP parked behind the same gate — so a
-/// `CREATE`-only witness showed ONE statement in 90 s and a healthy pass read as a dead one.
-///
-/// So this one matches either statement, attributed by the table (`"%schema"."table"%`, which a
-/// `CREATE` carries and a qualified `DROP` may) or by any of `names`, the physical index names the
-/// table is expected to be named in DDL for (`DROP INDEX CONCURRENTLY "schema"."i_total"`). Pass the
-/// names you can predict; the table match stands on its own, so an empty `names` is the `CREATE`s
-/// plus any `DROP` that happens to be qualified.
-pub async fn pg_index_ddl_any(
-    client: &Client,
-    schema: &str,
-    table: &str,
-    names: &[String],
-) -> Result<Vec<PgDdlRow>> {
-    // One regex for both statements, and one LIKE-list built from the names: OR of patterns, so a
-    // pass in either statement answers in one round trip (a case polling this from a wait_until
-    // cannot afford two queries per poll and a gap between them).
-    let mut params: Vec<String> = vec![format!("%\"{schema}\".\"{table}\"%")];
-    let mut ors: Vec<String> = Vec::new();
-    for (i, n) in names.iter().enumerate() {
-        params.push(format!("%\"{n}\"%"));
-        ors.push(format!("query LIKE ${}", i + 2));
-    }
-    let by_name = if ors.is_empty() {
-        String::new()
-    } else {
-        format!(" OR {}", ors.join(" OR "))
-    };
-    let rows = client
-        .query(
-            &format!(
-                "SELECT pid, to_char(query_start, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')::text, \
-                        EXTRACT(EPOCH FROM (now() - query_start))::float8, \
-                        coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
-                 FROM pg_stat_activity \
-                 WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' \
-                   AND query ~* '^[[:space:]]*(CREATE|DROP)[[:space:]]+INDEX[[:space:]]+CONCURRENTLY' \
-                   AND (query LIKE $1{by_name}) \
-                 ORDER BY pid"
-            ),
-            &params
-                .iter()
-                .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
-                .collect::<Vec<_>>(),
-        )
-        .await
-        .with_context(|| format!("the engine's index DDL (either kind) on {schema}.{table}"))?;
-    Ok(rows
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
-        .collect())
-}
-
-/// The phase the server itself says the engine's build on `schema`.`table` is in, as
-/// `pg_stat_progress_create_index.phase` names it, or `None` when no build of that table is in
-/// progress. The join to the process list is what attributes a progress row to a TABLE: the progress
-/// view has no table name of its own, only a pid, and the statement text is where the schema and
-/// table appear.
-///
-/// This is the server's own word for what the case is interrupting, so a gated case quotes it instead
-/// of paraphrasing a wait event: `waiting for writers before build` is the phase a table write holds
-/// a build in, and `building index: loading tuples in tree` is the build working (the difference
-/// between "the crash interrupted a wait" and "the crash interrupted a scan", which is the whole
-/// premise of such a case).
-pub async fn pg_build_phase(client: &Client, schema: &str, table: &str) -> Result<Option<String>> {
-    let row = client
-        .query_opt(
-            "SELECT string_agg(p.phase, ' / ' ORDER BY p.pid) \
-             FROM pg_stat_progress_create_index p JOIN pg_stat_activity a ON a.pid = p.pid \
-             WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() \
-               AND a.query ~* '^[[:space:]]*CREATE[[:space:]]+INDEX[[:space:]]+CONCURRENTLY' \
-               AND a.query LIKE $1",
-            &[&format!("%\"{schema}\".\"{table}\"%")],
-        )
-        .await
-        .with_context(|| {
-            format!("the build phase of {schema}.{table} (pg_stat_progress_create_index)")
-        })?;
-    Ok(row.and_then(|r| r.get(0)))
-}
-
-/// Waits until the engine's build on `schema`.`table` is provably PARKED behind [`pg_park_gate`],
-/// and returns that process-list row (`pid`, `query_start`, seconds running, wait type, wait event)
-/// so the caller can name the backend it is about to orphan and how long the wait had already been.
-///
-/// This is the half of a gated case that makes the gate mean something, and it believes a park on TWO
-/// server-side facts rather than on one caller's hope: the process list must report a `Lock` wait
-/// ([`pg_build_is_waiting`]) AND the progress view must say the build is in a wait-for-writers phase
-/// ([`pg_build_phase`]). A build that merely APPEARS on the process list proves only that a statement
-/// arrived, and on a small table it is on that list for milliseconds, so a case that kills (or
-/// measures) at that moment interrupts the table scan while believing it interrupted a lock wait —
-/// which is exactly the wrong thing to have measured, and the thing an earlier run of this file's own
-/// case did. Nothing believes "parked" without both.
-pub async fn pg_wait_build_parked(
-    client: &Client,
-    schema: &str,
-    table: &str,
-    timeout: std::time::Duration,
-) -> Result<PgDdlRow> {
-    // A Mutex, not a RefCell: the poll's future has to stay `Send` (the harness runs cases on a
-    // multi-threaded runtime), and this is the harness's own idiom for state a test thread updates
-    // (`Ctx::note`). The guard never crosses an `await` — it is taken, written and dropped in one
-    // statement after each query has returned.
-    let seen: std::sync::Mutex<(Vec<PgDdlRow>, Option<String>)> =
-        std::sync::Mutex::new((Vec::new(), None));
-    let parked = wait_until(
-        "the engine's CREATE INDEX CONCURRENTLY to be WAITING behind the gate",
-        timeout,
-        || async {
-            let rows = pg_ddl_in_flight(client, schema, table).await?;
-            let phase = pg_build_phase(client, schema, table).await?;
-            let waiting = rows
-                .iter()
-                .any(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev));
-            // Both, from the same poll: a `Lock` wait event while the progress view still says the
-            // build is scanning would be a transient lock wait, not the park this waits for.
-            let parked = waiting
-                && phase
-                    .as_deref()
-                    .is_some_and(|p| p.contains("waiting for writers"));
-            *seen.lock().unwrap() = (rows, phase);
-            Ok(parked)
-        },
-    )
-    .await;
-    let (rows, phase) = seen
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match parked {
-        Ok(()) => rows
-            .into_iter()
-            .find(|(_, _, _, ty, ev)| pg_build_is_waiting(ty, ev))
-            .context("the parked build left the process list between polls"),
-        Err(e) => bail!(
-            "the build of {schema}.{table} was never parked (the gate held nothing, or the pass \
-             never ran): last process-list rows {rows:?} (want wait_event_type Lock, e.g. \
-             Lock/virtualxid) and last server phase {phase:?} (want a \"waiting for writers\" \
-             phase): {e}"
-        ),
-    }
-}
-
-/// Releases the gate (it locked no row, so nothing has been waiting on it but index DDL).
-pub async fn pg_release_gate(client: &Client) -> Result<()> {
-    client
-        .batch_execute("ROLLBACK")
-        .await
-        .context("pg gate: ROLLBACK")?;
-    Ok(())
-}
-
-/// One count on the target's own table — the PostgreSQL twin of the MySQL cases' `scalar_i64`
-/// probe, and the way a PG leg asks "did the write I took on the source reach the view?".
-pub async fn pg_count(client: &Client, sql: &str) -> Result<i64> {
-    let v: i64 = client
-        .query_one(sql, &[])
-        .await
-        .with_context(|| format!("the target probe: {sql}"))?
-        .get(0);
-    Ok(v)
-}
-
-// ── What THIS file adds to the blessed gate: the settings that keep a gate session alive ───────
-// The gate itself is the blessed `pg_park_gate`, on lv-super's ruling about the shared gate and
-// pgt-ra's 7eddb32f: an open transaction that has WRITTEN the built table and never finishes,
-// `WHERE 1 = 0` so it holds a
-// `ROW EXCLUSIVE` relation lock and ZERO tuple locks — the shape measured to park a
-// `CREATE INDEX CONCURRENTLY` on `Lock/virtualxid` while a new row still lands in 0.15 s and an
-// `UPDATE` of an existing row in 0.21 s. What is this file's own: the three session settings that
-// keep a server default from ending the gate mid-case, and the `application_name` `pg_gate_parked`
-// reads back. Everything the case OBSERVES is shared, including `pg_index_ddl_any`, the witness
-// that also sees the `DROP INDEX CONCURRENTLY` the pass sends for the INVALID orphan a cancelled
-// build leaves — `pg_ddl_in_flight` matches CREATE only, and after the first build is cancelled
-// that DROP is the statement the pass is really on (it too parks behind the gate), so a
-// CREATE-only witness calls a healthy, cycling pass dead. pgt-ra added it to the shared module for
-// exactly that reason, which is why my earlier copy is gone.
+// ── What THIS file adds to the shared gate: the settings that keep a gate session alive ─────────
+// The gate itself is the shared `pg::pg_park_gate` of `tests/common/pg.rs`: an open transaction that
+// has WRITTEN the built table and never finishes, `WHERE 1 = 0` so it holds a `ROW EXCLUSIVE`
+// relation lock and ZERO tuple locks — the shape measured to park a `CREATE INDEX CONCURRENTLY` on
+// `Lock/virtualxid` while a new row still lands in 0.15 s and an `UPDATE` of an existing row in
+// 0.21 s. What is this file's own: the three session settings that keep a server default from ending
+// the gate mid-case, and the `application_name` `pg_gate_parked` reads back. Everything the case
+// OBSERVES is shared too, including `pg::pg_index_ddl_any`, the witness that also sees the
+// `DROP INDEX CONCURRENTLY` the pass sends for the INVALID orphan a cancelled build leaves —
+// `pg::pg_ddl_in_flight` matches CREATE only, and after the first build is cancelled that DROP is
+// the statement the pass is really on (it too parks behind the gate), so a CREATE-only witness calls
+// a healthy, cycling pass dead.
 // ---------------------------------------------------------------------------------------------
 
 /// The `application_name` the gate of this case sets on its own session, so the case can ask
@@ -7269,9 +6920,10 @@ const PG_GATE_APP: &str = "lazyview-pg-park-gate";
 
 /// The gate of `idx_pg_index_ddl_lock_wait_does_not_stall_writes`: the settings that make a gate
 /// session survive the case (no server default may end the open transaction out from under it), then
-/// the blessed [`pg_park_gate`] write on `{schema}`.`{table}` that is the actual blocker. The gate
+/// the shared [`pg::pg_park_gate`] write on `{schema}`.`{table}` that is the actual blocker. The gate
 /// locks no row, so the writes this case takes on the source during the park are the case's probe
-/// and not something the gate could have queued: `pg_park_gate`'s own doc carries that measurement.
+/// and not something the gate could have queued: `pg::pg_park_gate`'s own doc carries that
+/// measurement.
 async fn pg_park_gate_held(client: &Client, schema: &str, table: &str) -> Result<()> {
     client
         .batch_execute(&format!("SET application_name = '{PG_GATE_APP}'"))
@@ -7287,7 +6939,7 @@ async fn pg_park_gate_held(client: &Client, schema: &str, table: &str) -> Result
             .await
             .with_context(|| format!("pg gate: its own session setting ({set})"))?;
     }
-    pg_park_gate(client, schema, table).await
+    pg::pg_park_gate(client, schema, table).await
 }
 
 /// Whether the gate a case planted is still doing its job: the session that ran
@@ -7401,11 +7053,11 @@ where
 ///   `is_mdl_wait` routes it to `MDL_PARK`, the prompt retry the reconciler keeps armed while a
 ///   statement is waiting on a lock.
 ///
-/// The gate is the blessed [`pg_park_gate`] (its own doc carries the measurement that chose its
+/// The gate is the blessed [`pg::pg_park_gate`] (its own doc carries the measurement that chose its
 /// shape): an open transaction that has written the gated table with `WHERE 1 = 0` and never
 /// finishes — a `ROW EXCLUSIVE` relation lock and zero tuple locks, enough for the build's
 /// wait-for-lockers phase to park on (`Lock/virtualxid`) and none for it to queue a writer behind.
-/// So (c) SEES the build waiting at the lock manager — [`pg_wait_build_parked`], the family's process
+/// So (c) SEES the build waiting at the lock manager — [`pg::pg_wait_build_parked`], the family's process
 /// list, which refuses to call a build parked without a `Lock` sample — instead of inferring a park
 /// from a timer; a build that was never held would make every bound below vacuous, and one that only
 /// waits on a scratch-table writer would too (this case's first run measured the engine walking past
@@ -7507,7 +7159,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // nothing. Everything the bounds below rest on is behind that.
         append_statement(&mut sc, VA, "CREATE INDEX i_parked ON parked (amount)").await?;
         let parked =
-            match pg_wait_build_parked(&cl, &pgdb.schema, VA, Duration::from_secs(40)).await {
+            match pg::pg_wait_build_parked(&cl, &pgdb.schema, VA, Duration::from_secs(40)).await {
                 Ok(p) => p,
                 Err(e) => {
                     // The evidence of a park that never happened, read at the moment of failure: the
@@ -7528,7 +7180,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // gate's write holding the build, `pg_stat_progress_create_index` reads
         // `waiting for writers before build`; `building index: loading tuples in tree` would be the
         // build WORKING, which is the moment no bound in this case could be attributed to the gate.
-        let p_phase = pg_build_phase(&cl, &pgdb.schema, VA)
+        let p_phase = pg::pg_build_phase(&cl, &pgdb.schema, VA)
             .await?
             .unwrap_or_else(|| "-".to_string());
         engineproc::measured(format!(
@@ -7600,7 +7252,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
                     polls,
                 );
                 let owed = vec!["i_parked".to_string()];
-                let in_flight = pg_index_ddl_any(&cl, &pgdb.schema, VA, &owed).await?;
+                let in_flight = pg::pg_index_ddl_any(&cl, &pgdb.schema, VA, &owed).await?;
                 for s in &in_flight {
                     let key = (s.0, s.1.clone());
                     if !sends.contains(&key) {
@@ -7715,7 +7367,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // index, VALID, with nothing INVALID left on the table. (`idx_pg_concurrently_invalid_swept`
         // covers the aftermath of a build the SERVER refused; the aftermath of one whose engine
         // process was killed is the row's other PR's case.)
-        pg_release_gate(&gate)
+        pg::pg_release_gate(&gate)
             .await
             .with_context(|| format!("{CASE} (e): releasing the gate"))?;
         let got_a = pg_wait_idx_where(
@@ -7746,7 +7398,7 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         // The settled moment: every row the source has taken reached both tables exactly, so the
         // park cost the views nothing but the time its own statement waited.
         for (rel, gated) in [(&rel_a, "the gated view's"), (&rel_b, "the other view's")] {
-            let rows = pg_count(&cl, &format!("SELECT count(*) FROM {rel}")).await?;
+            let rows = pg::pg_count(&cl, &format!("SELECT count(*) FROM {rel}")).await?;
             ensure!(
                 rows == 8,
                 "{CASE} (e): {rel} — {gated} table — carries {rows} rows instead of the 8 the \
@@ -7767,6 +7419,677 @@ fn idx_pg_index_ddl_lock_wait_does_not_stall_writes() {
         pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
         Ok(())
     });
+}
+
+/// Research seed 3 + 4, PostgreSQL target — the aftermath of an interrupted
+/// `CREATE INDEX CONCURRENTLY` is detected and converges, with `RECHECK`s in between and no stall.
+/// `edge · PG` (pg17, pg18, pg19; the PostgreSQL twin of
+/// `idx_resume_after_interrupted_reconcile`, whose kill is the same `kill -9` of the real binary).
+///
+/// Why this is not the model case again: `idx_pg_concurrently_invalid_swept` PLANTS the INVALID
+/// index (a `UNIQUE` build the server refuses, while no engine runs) and asks the next pass to sweep
+/// it. That proves the sweep, not the interruption. Here the INVALID index is the aftermath of the
+/// ENGINE's own build, killed half-way: a parked idle transaction holds the build in its
+/// "waiting for writers" phase (where `target::postgres::converge_declarations`'s statement sits
+/// until the session's `lock_timeout` expires), and the engine process is `kill -9`'d while the
+/// server itself reports that statement WAITING on the transaction — `wait_event_type = 'Lock'`
+/// (`virtualxid`) on `pg_stat_activity`, asked for by name, so the kill lands in the wait and not in
+/// the table scan (which on a table this size is over in milliseconds). What each half saw is printed
+/// with `engineproc::measured`, so a GREEN run's log carries the numbers too. What the case then owes the operator is the answer to "did my index
+/// come back, or did the view silently stop needing one":
+///
+/// * **(d) the aftermath is real**: the build left exactly one INVALID index behind, and no valid
+///   one over the declared key — the state a `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would skip.
+/// * **(e) the restart serves while its own pass is parked** (#782): the crash orphan's backend is
+///   terminated (a backend parked in a lock wait does not notice its dead client), the gate stays
+///   HELD, and the restarted engine answers `/readyz` well inside the one `lock_timeout` its parked
+///   statement may wait, reports the view `ready`, lands the row taken while it was down, and
+///   resumes from its saved position (`full_rebuilds == 0`). The server's process list shows the
+///   pass's own statement waiting behind the gate, so the serve is "while" and not merely "fast".
+///   Before #782 the start sent that statement itself and answered nothing until it gave up.
+///
+/// * **(f)+(g) it converges, ONCE, and never loops**: after the gate is released the INVALID index
+///   is gone, exactly one valid index over the declared key is there under the SAME physical name
+///   the killed build had — the invariant (g) holds is that **physical build**, `(pg_class.oid,
+///   pg_class.relfilenode)`: it must not change while the engine's own periodic pass runs at least two
+///   ANSWERED rounds (`index_catalog_reads`, the counter the recheck-period cases read) with rows
+///   landing. Waiting for rounds rather than for a window is the point: a recheck clock that never woke
+///   up leaves the same quiet table as one that found nothing to do, and a pass that dropped and rebuilt
+///   the index every period would keep the view "converging" forever, which is the stall this half pins.
+/// * **the crash costs the view nothing else**: the restart resumed from its saved position
+///   (`full_rebuilds == 0`, asserted with (e), where the restart is measured) — the same assertion the
+///   MySQL twin makes.
+#[test]
+fn idx_pg_interrupted_index_build_converges_after_restart() {
+    scenario(
+        "idx_pg_interrupted_index_build_converges_after_restart",
+        |ctx| async move {
+            let Some(servers) = pg::servers_or_skip(&ctx.test) else {
+                return Ok(());
+            };
+            for server in servers {
+                pg_interrupted_build_leg(&ctx, &server).await?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// One PostgreSQL major of `idx_pg_interrupted_index_build_converges_after_restart`: the whole
+/// case against one target server (the step's `LAZYVIEW_TEST_PG_DSNS` lists the majors the grid
+/// blocks on, so one leg per published server is what "on pg17 + pg18 + pg19" means here).
+async fn pg_interrupted_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
+    const CASE: &str = "PG-intb";
+    const VIEW: &str = "item_totals";
+    const DECL: &str = "CREATE INDEX i_total ON item_totals (total)";
+    /// The engine's own period: "once" is only a claim across more than two of them.
+    const RECHECK: Duration = Duration::from_secs(8);
+    /// (g)'s bound on **waiting for the engine's own rounds**, not a window it concludes from: two
+    /// answered rounds at RECHECK=8s need >= 16 s, and 60 s leaves room for a slow round trip or a
+    /// scrape behind a busy pass. The loop leaves as soon as the two rounds and the landed row are
+    /// there, so the number is only ever what a STALLED recheck clock pays before it is refused.
+    const RECHECK_BUDGET: Duration = Duration::from_secs(60);
+    /// The general bound every target session carries (`target::postgres::session_setup`'s
+    /// `SET lock_timeout`, from the config's `lock_wait_s`), pinned here so the case cannot drift with
+    /// a later default — the env override below sends this same number and the two have to agree.
+    ///
+    /// 60 s, the config's default: the build this case interrupts must still be PARKED when the
+    /// `kill -9` lands, and a start that waited for its own parked statement would cost (e) this long.
+    const LOCK_WAIT_S: &str = "60";
+    /// (e)'s budget for a start with the gate held: an ordinary "the service comes up" budget, the one
+    /// the MySQL sibling `idx_resume_pending_record_keeps_ready` uses, and a third of the one
+    /// `lock_timeout` a start that waits for its index DDL pays.
+    const SERVE_BUDGET: Duration = Duration::from_secs(20);
+
+    pg::leg_ran(&ctx.test, "PG-interrupted", server);
+    let tag = format!("idx_pg_intb_{}", server.flavor);
+    let pgdb = pg::new_pg_db(server, &tag).await?;
+    let mut spec = ViewSpec::new(VIEW, Kind::Incremental, SEL_TOTALS).with_targets("pg");
+    spec.definition = script(VIEW, SEL_TOTALS, &[]);
+    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let mut ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+    ov.push(("LAZYVIEW_POSITION_PERSIST_MS", "200"));
+    ov.push(("LAZYVIEW_TEST_LOCK_WAIT_S", LOCK_WAIT_S));
+
+    let (db, mut eng, mut sc) = open(ctx, &tag, B, &spec, &ov).await?;
+    settle(&mut eng, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
+    // (b) the view runs with no declared index yet, so the build this case interrupts is the one the
+    // declaration owes — and the engine is the REAL BINARY, because "interrupted" here is `kill -9`.
+    let cl = pgdb.client().await?;
+    eng.stop().await?;
+    let mut p = engineproc::EngineProc::start_with(ctx, &db, &ov, &[]).await?;
+    p.wait_ready(Duration::from_secs(120)).await?;
+
+    // (c) the gate parks the build, the declaration arrives, and the kill is on the engine's own
+    // statement: the wait ends on the server's process list, never on a pause.
+    let gate = pgdb.client().await?;
+    let schema = pgdb.schema.clone();
+    pg::pg_park_gate(&gate, &schema, VIEW).await?;
+    append_statement(&mut sc, VIEW, DECL).await?;
+    // WAITING, not merely running: a build that is still scanning its table would also be interrupted
+    // by the kill, but it is not the interruption this case is about (and on a table this small the
+    // scan is over in milliseconds, so a "is it there?" poll alone would usually kill the wrong
+    // phase — an earlier run of this case did exactly that and its log said so: 0.0 s on IO/WalSync).
+    // The shared waiter returns the process-list row it sampled a `Lock` wait on, so the kill is
+    // taken in the wait and the evidence names the backend and how long the wait had already been.
+    let (bpid, _, bsecs, bwait_type, bwait) =
+        pg::pg_wait_build_parked(&cl, &schema, VIEW, Duration::from_secs(120))
+            .await
+            .with_context(|| {
+                format!(
+                    "{CASE} (c): the declaration never reached the server as a build WAITING \
+                     behind the gate; engine log tail:\n{}",
+                    p.log_tail(20)
+                )
+            })?;
+    // The server's own name for the phase the kill lands in, quoted rather than inferred from the
+    // wait event's shape: `waiting for writers before build` is the phase a table write holds a
+    // build in, and `building index: loading tuples in tree` would have been the build working.
+    let bphase = pg::pg_build_phase(&cl, &schema, VIEW)
+        .await
+        .unwrap_or(None)
+        .unwrap_or_else(|| "(the progress view gave no row)".to_string());
+    let pid = p.pid();
+    p.kill_now()?;
+    engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
+    drop(p);
+
+    // (d) the orphan goes with its client. A backend parked in a LOCK WAIT does not notice that the
+    // socket closed — the crash does not end the build, and the build is what holds the INVALID
+    // index's name. An operator's restart leaves it too, so the case ends it the way the operator
+    // does, by name, and only then reads the aftermath.
+    wait_until(
+        "the killed build's backend gone from the server",
+        Duration::from_secs(60),
+        || async {
+            let stuck = pg::pg_ddl_in_flight(&cl, &schema, VIEW).await?;
+            for (pid, _, _, _, _) in &stuck {
+                cl.query("SELECT pg_terminate_backend($1)", &[pid])
+                    .await
+                    .with_context(|| format!("pg_terminate_backend({pid})"))?;
+            }
+            Ok(stuck.is_empty())
+        },
+    )
+    .await?;
+    let invalid = pg_invalid(&cl, &schema, VIEW).await?;
+    let got = pg_idx(&cl, &schema, VIEW).await?;
+    ensure!(
+        invalid.len() == 1 && (invalid[0] == "i_total" || invalid[0].ends_with("_i_total")),
+        "{CASE} (d): the killed build left {invalid:?} behind on `{schema}`.`{VIEW}` (the table \
+         carries {got:?}): the interruption did not produce the INVALID aftermath this case exists \
+         to converge, so it would prove nothing about the sweep",
+    );
+    let dead_name = invalid[0].clone();
+    ensure!(
+        pg_has(&got, &["total"], false).is_none(),
+        "{CASE} (d): `{schema}`.`{VIEW}` already carries a VALID index over (total) ({got:?}) \
+         although the only build of it was killed while it waited — the aftermath this case plants \
+         is not there",
+    );
+    engineproc::measured(format!(
+        "{CASE} (c,d) [{}]: the engine's own build of `{dead_name}` had waited {bsecs:.1} s on \
+         {bwait_type}/{bwait}, in the server's phase {bphase:?}, when the engine was `kill -9`'d \
+         (backend {bpid}); the aftermath is exactly one INVALID index and no valid one over (total) \
+         (the table carries {got:?})",
+        server.flavor,
+    ));
+
+    // (e) rows are taken while the engine is down, and the restart serves behind the SAME held gate.
+    // Taken while the engine is still down, so its landing on the target is a real test of the flush
+    // after a crash — and the view is `GROUP BY owner_id`, so the aggregate over that one group can
+    // only have grown by this row.
+    exec(&mut sc, "INSERT INTO items VALUES (201,3,3.75)").await?;
+    let mut p2 = engineproc::EngineProc::start_with(ctx, &db, &ov, &[]).await?;
+    let served = p2.wait_ready(SERVE_BUDGET).await.with_context(|| {
+        format!(
+            "{CASE} (e): the restarted engine did not serve within {SERVE_BUDGET:?} while a writer's \
+             open transaction holds the view table. The interrupted build is an INDEX, and an index \
+             is an optimisation: a start records what it owes and leaves the statement to the live \
+             pass, because on PostgreSQL it waits for other sessions' transactions, up to \
+             lock_wait_s = {LOCK_WAIT_S} s each (#782); log tail:\n{}",
+            p2.log_tail(25)
+        )
+    })?;
+    ensure!(
+        engineproc::pid_alive(p2.pid()),
+        "{CASE} (e): the engine died on the interrupted build's aftermath; log tail:\n{}",
+        p2.log_tail(25)
+    );
+    let mut sc2 = db.conn().await?;
+    settle_proc(&mut sc2, VIEW, "ready", SERVE_BUDGET)
+        .await
+        .with_context(|| {
+            format!(
+                "{CASE} (e): the restarted engine answered /readyz but left `{VIEW}` out of `ready`: a \
+                 resumed view says `ready` (src/engine/startup.rs) and an owed index is a pending \
+                 record, not a view state"
+            )
+        })?;
+    wait_until(
+        "the row taken during the restart to reach the target",
+        Duration::from_secs(45),
+        || async {
+            Ok(pg::pg_count(
+                &cl,
+                &format!(
+                    "SELECT count(*) FROM \"{schema}\".\"{VIEW}\" WHERE owner_id = 3 AND \
+                          total >= 11.50"
+                ),
+            )
+            .await?
+                >= 1)
+        },
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "{CASE} (e): writes stopped reaching the view while its index pass waited behind the \
+             gate — the index is an optimisation, the flush is not"
+        )
+    })?;
+    let scraped = p2.scrape().await?;
+    ensure!(
+        scraped.counter("full_rebuilds") == 0,
+        "{CASE} (e): the restart rebuilt the view instead of resuming from the saved position \
+         (full_rebuilds {}): a lost index is not a reason to re-read the source; log tail:\n{}",
+        scraped.counter("full_rebuilds"),
+        p2.log_tail(25)
+    );
+    // "While": the live pass's own statement waits behind the gate right now. Either statement counts
+    // ([`pg::pg_index_ddl_any`]): a pass that owes an INVALID index sends the orphan's `DROP INDEX
+    // CONCURRENTLY` first, and that names the index and not its table.
+    let pass_ddl = std::sync::Mutex::new(Vec::new());
+    wait_until(
+        "the live pass's index DDL to wait behind the held gate",
+        Duration::from_secs(60),
+        || async {
+            let ddl = pg::pg_index_ddl_any(&cl, &schema, VIEW, std::slice::from_ref(&dead_name))
+                .await?;
+            let waiting = ddl
+                .iter()
+                .any(|(_, _, _, ty, ev)| pg::pg_build_is_waiting(ty, ev));
+            *pass_ddl.lock().unwrap() = ddl;
+            Ok(waiting)
+        },
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "{CASE} (e): the restarted engine serves, but no index DDL of its own ever waited behind \
+             the gate: the live pass never took over what the start recorded; log tail:\n{}",
+            p2.log_tail(25)
+        )
+    })?;
+    let served_idx = pg_idx(&cl, &schema, VIEW).await?;
+    ensure!(
+        pg_has(&served_idx, &["total"], false).is_none(),
+        "{CASE} (e): the declared key over (total) is on the table ({served_idx:?}) although the gate \
+         was never released: the wait this bullet serves behind was not there",
+    );
+    let pass_ddl = pass_ddl.into_inner().unwrap_or_default();
+    engineproc::measured(format!(
+        "{CASE} (e) [{}]: serving {} ms after the spawn with the gate HELD (lock_wait_s \
+         {LOCK_WAIT_S}); the live pass's own statement waits on the server: {pass_ddl:?}",
+        server.flavor,
+        served.as_millis()
+    ));
+
+    // (f) the gate goes and the sweep runs: the INVALID index is dropped and the declared key is built
+    // valid, under the SAME physical name the killed build had.
+    let t_sweep = std::time::Instant::now();
+    pg::pg_release_gate(&gate).await?;
+    let swept = wait_until(
+        "the INVALID index swept and the declared index built valid",
+        t_ready(),
+        || async {
+            let got = pg_idx(&cl, &schema, VIEW).await?;
+            let invalid = pg_invalid(&cl, &schema, VIEW).await?;
+            Ok(invalid.is_empty() && pg_has(&got, &["total"], false).is_some())
+        },
+    )
+    .await;
+    if let Err(e) = swept {
+        let still = pg_invalid(&cl, &schema, VIEW).await?;
+        let got = pg_idx(&cl, &schema, VIEW).await?;
+        bail!(
+            "{CASE} (f): the reconciler never swept the INVALID `{dead_name}` and re-built the \
+             declared key (a `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would skip it forever): \
+             {e:#}; still invalid {still:?}, indexes {got:?}; log tail:\n{}",
+            p2.log_tail(25)
+        );
+    }
+    let got = pg_idx(&cl, &schema, VIEW).await?;
+    let (name, _, _, _) = pg_has(&got, &["total"], false)
+        .with_context(|| format!("{CASE} (f): no valid index over (total) in {got:?}"))?
+        .clone();
+    ensure!(
+        name == dead_name,
+        "{CASE} (f): the sweep built the declared key as `{name}` while the interrupted build had \
+         left `{dead_name}`: the same declaration must converge under one physical name, or every \
+         interrupted build leaves a differently-named index behind ({got:?})",
+    );
+    engineproc::measured(format!(
+        "{CASE} (f) [{}]: `{dead_name}` swept and `{name}` built valid {} ms after the gate was \
+         released",
+        server.flavor,
+        t_sweep.elapsed().as_millis(),
+    ));
+
+    // (g) ONCE, and not again: proven against the engine's periodic pass HAVING RUN, never against a
+    // quiet stretch of wall clock. `index_catalog_reads` counts one per answered round trip of that
+    // pass (`src/engine/reconcile.rs`, the Ok arm of its catalog read) — the same oracle
+    // `idx_the_recheck_asks_a_target_once_per_period` and the two idempotence cases read. A fixed
+    // window here would stay green with a recheck clock that never woke up: no round, no rebuild,
+    // "converged once" by pure silence, which is the failure this part exists to catch. So the part
+    // waits for at least two answered rounds AND for the row taken in the window to have landed.
+    let ident = pg::pg_index_ident(&cl, &schema, VIEW, &name)
+        .await?
+        .with_context(|| format!("{CASE} (g): `{name}` vanished from `{schema}`.`{VIEW}`"))?;
+    exec(&mut sc, "INSERT INTO items VALUES (202,3,1.25)").await?;
+    let reads_at_convergence = p2.scrape().await?.counter("index_catalog_reads");
+    let started = std::time::Instant::now();
+    // Deliberately uninitialized: every poll assigns it from a scrape before the break or the refusal
+    // reads it, so the number a refusal prints is always a number the engine actually answered with.
+    let mut rounds;
+    let mut polls = 0usize;
+    let mut landed = false;
+    loop {
+        // Three checks on every poll: the engine is still the process we started, the identity
+        // underneath the name has not moved, and nothing on the table has turned INVALID.
+        ensure!(
+            engineproc::pid_alive(p2.pid()),
+            "{CASE} (g): the engine died while its periodic pass was being watched for rechecks; \
+             log tail:\n{}",
+            p2.log_tail(25)
+        );
+        let now_ident = pg::pg_index_ident(&cl, &schema, VIEW, &name).await?;
+        ensure!(
+            now_ident == Some(ident),
+            "{CASE} (g): the pass rebuilt `{name}` again while the table needed nothing from it \
+             (was {ident:?}, now {now_ident:?}): convergence is one build, not a drop-and-rebuild \
+             loop the view never settles out of",
+        );
+        let invalid = pg_invalid(&cl, &schema, VIEW).await?;
+        ensure!(
+            invalid.is_empty(),
+            "{CASE} (g): `{name}` turned INVALID again after it had converged ({invalid:?})",
+        );
+        if !landed {
+            // 7.75 (corpus `B`) + 3.75 (during the restart) + 1.25 (in this window) = 12.75.
+            landed = pg::pg_count(
+                &cl,
+                &format!(
+                    "SELECT count(*) FROM \"{schema}\".\"{VIEW}\" WHERE owner_id = 3 AND total >= \
+                     12.75"
+                ),
+            )
+            .await?
+                >= 1;
+        }
+        rounds = p2
+            .scrape()
+            .await?
+            .counter("index_catalog_reads")
+            .saturating_sub(reads_at_convergence);
+        polls += 1;
+        if rounds >= 2 && landed {
+            break;
+        }
+        ensure!(
+            started.elapsed() < RECHECK_BUDGET,
+            "{CASE} (g): within {RECHECK_BUDGET:?} the engine's periodic pass answered only {rounds} \
+             catalog read(s) since the sweep, and the row taken here {}landed on \
+             `{schema}`.`{VIEW}` ({polls} polls): this part owes at least two RECHECK rounds of \
+             RECHECK={RECHECK:?} to have RUN, because a recheck that never woke up leaves exactly the \
+             same quiet table as one that found nothing to do",
+            if landed { "has " } else { "has not " },
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    ensure!(
+        engineproc::pid_alive(p2.pid()),
+        "{CASE} (g): the engine died after converging the interrupted build; log tail:\n{}",
+        p2.log_tail(25)
+    );
+    engineproc::measured(format!(
+        "{CASE} (g) [{}]: {rounds} of the engine's own RECHECK rounds (index_catalog_reads) in {:.1} \
+         s of polling ({polls} polls): `{name}` still (oid {}, relfilenode {}), no INVALID index, rows \
+         still landing",
+        server.flavor,
+        started.elapsed().as_secs_f64(),
+        ident.0,
+        ident.1,
+    ));
+    p2.stop()?;
+    drop(gate);
+    drop(cl);
+    pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
+    Ok(())
+}
+
+/// #782 — a start never waits for index DDL on a PostgreSQL target, whatever it owes.
+/// `edge · PG` (pg17, pg18, pg19)
+///
+/// (a) two views on one target, each with an index declared while the engine was down; (b) corpus
+/// `B`; a transaction that writes each view's table stays open across every restart, so no
+/// `CREATE INDEX CONCURRENTLY` on either can get past its first wait.
+///
+/// * **(c) serves at once**: `/readyz` answers well inside ONE `lock_timeout` although the target
+///   owes two builds, and both indexes are in the pending record on the state rows and in the first
+///   `/stats` answer that lists their view.
+/// * **(d) the live pass took the work over**: its `CREATE INDEX CONCURRENTLY` is on the server,
+///   `waiting for writers before build` ([`pg::pg_wait_build_parked`]), while a row written on the
+///   source still reaches the target.
+/// * **(e) a crash loses nothing**: `kill -9` before either index exists, and the next start serves
+///   as fast, with the same two records — `since_unix` included, so an operator still reads how long
+///   the view has run without its index.
+/// * **(f) both converge** once the transactions end: one valid index per declaration, nothing
+///   INVALID, both records empty, no rebuild.
+#[test]
+fn idx_pg_restart_serves_while_owed_builds_wait() {
+    scenario(
+        "idx_pg_restart_serves_while_owed_builds_wait",
+        |ctx| async move {
+            let Some(servers) = pg::servers_or_skip(&ctx.test) else {
+                return Ok(());
+            };
+            for server in servers {
+                pg_owed_builds_leg(&ctx, &server).await?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// What the state rows of `views` say the `pg` target is owed: each view's `pending_indexes` text.
+async fn pg_owed_records(c: &mut Conn, views: &[(&str, &str, &str)]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (view, _, _) in views {
+        out.push(
+            pending_record(c, view, "pg")
+                .await?
+                .flatten()
+                .unwrap_or_default(),
+        );
+    }
+    Ok(out)
+}
+
+/// One PostgreSQL major of `idx_pg_restart_serves_while_owed_builds_wait`.
+async fn pg_owed_builds_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
+    const CASE: &str = "PG-owed";
+    /// View, declared index, its column.
+    const VIEWS: &[(&str, &str, &str)] = &[
+        ("item_totals", "i_total", "total"),
+        ("entity_names", "i_name", "name"),
+    ];
+    /// The bound of one parked statement, the config's default. A start that waits for its own index
+    /// DDL pays it once per owed table.
+    const LOCK_WAIT_S: &str = "60";
+    /// An ordinary start, a third of ONE parked statement.
+    const SERVE_BUDGET: Duration = Duration::from_secs(20);
+
+    pg::leg_ran(&ctx.test, "PG-owed", server);
+    let tag = format!("idx_pg_owed_{}", server.flavor);
+    let pgdb = pg::new_pg_db(server, &tag).await?;
+    let schema = pgdb.schema.clone();
+    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let mut ov = ov_refs(&env);
+    ov.push(("LAZYVIEW_POSITION_PERSIST_MS", "200"));
+    ov.push(("LAZYVIEW_TEST_LOCK_WAIT_S", LOCK_WAIT_S));
+
+    // (a) both tables built with nothing declared, then the declarations while the engine is down.
+    let spec = ViewSpec::new(VIEWS[0].0, Kind::Incremental, SEL_TOTALS).with_targets("pg");
+    let names = ViewSpec::new(VIEWS[1].0, Kind::Incremental, SEL_NAMES).with_targets("pg");
+    let (db, mut eng, mut sc) = open(ctx, &tag, B, &spec, &ov).await?;
+    add_views(&mut sc, std::slice::from_ref(&names)).await?;
+    for (view, _, _) in VIEWS {
+        settle(&mut eng, &mut sc, CASE, view, "pg", "ready", t_ready()).await?;
+    }
+    eng.stop().await?;
+    for (view, index, col) in VIEWS {
+        append_statement(
+            &mut sc,
+            view,
+            &format!("CREATE INDEX {index} ON {view} ({col})"),
+        )
+        .await?;
+    }
+    let cl = pgdb.client().await?;
+    let mut gates = Vec::new();
+    for (view, _, _) in VIEWS {
+        let gate = pgdb.client().await?;
+        pg::pg_park_gate(&gate, &schema, view).await?;
+        gates.push(gate);
+    }
+
+    let mut first: Option<Vec<String>> = None;
+    for start in ["first start", "start after the crash"] {
+        // (c) the service answers, and both debts are on record by then.
+        let mut p = engineproc::EngineProc::start_with(ctx, &db, &ov, &[]).await?;
+        let served = p.wait_ready(SERVE_BUDGET).await.with_context(|| {
+            format!(
+                "{CASE} (c) {start}: no /readyz within {SERVE_BUDGET:?} with two index builds owed \
+                 on tables a writer's open transaction holds: the start waited for index DDL, which \
+                 may take lock_wait_s = {LOCK_WAIT_S} s per table; log tail:\n{}",
+                p.log_tail(25)
+            )
+        })?;
+        let records = pg_owed_records(&mut sc, VIEWS).await?;
+        for ((view, index, _), rec) in VIEWS.iter().zip(&records) {
+            ensure!(
+                rec.contains(index),
+                "{CASE} (c) {start}: the service answers but `{view}`'s pending record is {rec:?} \
+                 and does not name `{index}`, which its table does not carry",
+            );
+        }
+        for (view, index, _) in VIEWS {
+            // The statistics arrive with a view's first flush: the first answer that lists the view
+            // is the one that must already name the index.
+            let key = format!("{}.{view}", db.name);
+            let seen = std::sync::Mutex::new(None);
+            wait_until(
+                &format!("/stats to list `{view}`"),
+                SERVE_BUDGET,
+                || async {
+                    let (code, body) = p.get("/stats", true).await?;
+                    ensure!(code == 200, "/stats answered {code}: {body}");
+                    let doc: serde_json::Value = serde_json::from_str(&body)?;
+                    let listed = doc["views"].get(&key).map(|v| v["pending_indexes"].clone());
+                    let found = listed.is_some();
+                    *seen.lock().unwrap() = listed;
+                    Ok(found)
+                },
+            )
+            .await?;
+            let pending = seen.into_inner().unwrap_or_default().unwrap_or_default();
+            ensure!(
+                pending.to_string().contains(index),
+                "{CASE} (c) {start}: the first /stats answer that lists `{view}` names {pending} as \
+                 pending, not `{index}`",
+            );
+        }
+
+        // (d) the live pass's build really waits, and the flush does not wait with it. Each start has
+        // its own row, so a landed one says that this start's flush wrote it.
+        let parked = if first.is_none() {
+            let row = pg::pg_wait_build_parked(&cl, &schema, VIEWS[0].0, Duration::from_secs(60))
+                .await
+                .with_context(|| format!("{CASE} (d) {start}: log tail:\n{}", p.log_tail(25)))?;
+            format!("its CREATE waits {:.1} s on {}/{}", row.2, row.3, row.4)
+        } else {
+            "its orphan's DROP comes first".to_string()
+        };
+        let id = if first.is_none() { 301 } else { 302 };
+        exec(
+            &mut sc,
+            &format!("INSERT INTO entities VALUES ({id},'owed_{id}')"),
+        )
+        .await?;
+        wait_until(
+            "a row written during the parked pass to reach the target",
+            Duration::from_secs(45),
+            || async {
+                let sql = format!(
+                    "SELECT count(*) FROM \"{schema}\".\"{}\" WHERE id = {id}",
+                    VIEWS[1].0
+                );
+                Ok(pg::pg_count(&cl, &sql).await? == 1)
+            },
+        )
+        .await?;
+        for (view, _, col) in VIEWS {
+            let got = pg_idx(&cl, &schema, view).await?;
+            ensure!(
+                pg_has(&got, &[col], false).is_none(),
+                "{CASE} (d) {start}: `{view}` carries a valid index over ({col}) ({got:?}) while its \
+                 gate is held: nothing was parked",
+            );
+        }
+        engineproc::measured(format!(
+            "{CASE} (c,d) [{}] {start}: serving {} ms after the spawn, two builds owed, both gates \
+             held (lock_wait_s {LOCK_WAIT_S}); {parked}; records {records:?}",
+            server.flavor,
+            served.as_millis(),
+        ));
+
+        match &first {
+            // (e) the crash, with both indexes still owed.
+            None => {
+                first = Some(records);
+                let pid = p.pid();
+                p.kill_now()?;
+                engineproc::EngineProc::wait_pid_gone(pid, Duration::from_secs(30))?;
+                drop(p);
+                // A backend parked in a lock wait does not notice its dead client.
+                wait_until(
+                    "the killed engine's build gone from the server",
+                    Duration::from_secs(60),
+                    || async {
+                        let mut left = 0;
+                        for (view, _, _) in VIEWS {
+                            for row in pg::pg_ddl_in_flight(&cl, &schema, view).await? {
+                                cl.query("SELECT pg_terminate_backend($1)", &[&row.0])
+                                    .await?;
+                                left += 1;
+                            }
+                        }
+                        Ok(left == 0)
+                    },
+                )
+                .await?;
+                let kept = pg_owed_records(&mut sc, VIEWS).await?;
+                ensure!(
+                    first.as_ref() == Some(&kept),
+                    "{CASE} (e): the crash changed the pending records from {first:?} to {kept:?}",
+                );
+            }
+            // (e) the same debt, with the same stamp; (f) the transactions end and both converge.
+            Some(before) => {
+                ensure!(
+                    *before == records,
+                    "{CASE} (e): the start after the crash records {records:?}, the one before it \
+                     {before:?}: the debt and the moment it began must survive",
+                );
+                for gate in &gates {
+                    pg::pg_release_gate(gate).await?;
+                }
+                let t0 = std::time::Instant::now();
+                let state = tokio::sync::Mutex::new(db.conn().await?);
+                wait_until("both owed indexes built", t_ready(), || async {
+                    for (view, _, col) in VIEWS {
+                        let got = pg_idx(&cl, &schema, view).await?;
+                        if pg_has(&got, &[col], false).is_none()
+                            || !pg_invalid(&cl, &schema, view).await?.is_empty()
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    let left = pg_owed_records(&mut *state.lock().await, VIEWS).await?;
+                    Ok(left.iter().all(|r| r.is_empty()))
+                })
+                .await
+                .with_context(|| format!("{CASE} (f): log tail:\n{}", p.log_tail(25)))?;
+                let rebuilds = p.scrape().await?.counter("full_rebuilds");
+                ensure!(
+                    rebuilds == 0,
+                    "{CASE} (f): an owed index cost {rebuilds} rebuild(s) of its view",
+                );
+                engineproc::measured(format!(
+                    "{CASE} (f) [{}]: both indexes valid and both records empty {} ms after the \
+                     gates were released",
+                    server.flavor,
+                    t0.elapsed().as_millis(),
+                ));
+                p.stop()?;
+            }
+        }
+    }
+    drop(gates);
+    drop(cl);
+    pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
+    Ok(())
 }
 
 /// Research seed 5 — a metadata-lock wait must not stall the writer.
@@ -8020,30 +8343,18 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 /// reads. Nothing in this case waits on a fixed pause: the window is bounded by the config's own
 /// numbers, and each wait ends on an observable.
 ///
-/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13), for the MDL case's reason:**
-/// the whole
-/// case is that device — an idle MySQL transaction holding the view table's metadata lock, a
-/// resume pass
-/// whose `ALTER` is provably stuck behind it (`alter_in_flight`, from MySQL's own process list),
-/// and the
-/// config's `MDL_WAIT_S` / `LAZYVIEW_TEST_LOCK_WAIT_S` numbers that make the wait bounded.
-/// PostgreSQL has no `lock_wait_timeout` for the pass to lower (`prepare_session`'s
-/// `Conn::Postgres` arm, src/target/decls.rs), and it forms no pending-exclusive-lock queue: what a
-/// concurrent build does instead is wait inside its own statement. That wait IS parkable (the open
-/// write transaction `pg_park_gate_held` of the row 2 case of 2026-12-14) and IS visible from
-/// the server (`pg_ddl_in_flight`, the family's own process list), but exactly one number bounds it —
-/// `session_setup`'s `lock_timeout`, which that case, `idx_pg_index_ddl_lock_wait_does_not_stall_writes`,
-/// measures — so there is no second number
-/// to hold the service's resume against. What the case *concludes* is proven on PostgreSQL where
-/// it is
-/// observable: a start with an index it owes and cannot build keeps the view out of `error` and
-/// the owed
-/// index in the record (`idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start`, whose
-/// (c) PG
-/// reads the record a dead engine left), and a build the server refuses is a recorded refusal and
-/// not a
-/// state (`idx_pg_concurrently_invalid_swept`, and `idx_unique_violated_reports_and_survives` (c)
-/// PG).
+/// **No PostgreSQL leg, on purpose (pg-parity row 2, 2026-12-13):** the device is MySQL's — a
+/// metadata lock, the resume pass's own `ALTER` queued behind it, and `MDL_WAIT_S`. A start sends a
+/// PostgreSQL target no index DDL at all (#782), so what this case concludes is proven there by
+/// `idx_pg_restart_serves_while_owed_builds_wait`: two owed builds, both parked, the service serves.
+/// The other half of the reason is PostgreSQL's own: it has no `lock_wait_timeout` for the pass to
+/// lower (`prepare_session`'s `Conn::Postgres` arm, src/target/decls.rs) and it forms no
+/// pending-exclusive-lock queue — what a concurrent build does instead is wait inside its own
+/// statement. That wait IS parkable (the open write transaction `pg_park_gate_held`) and IS visible
+/// from the server (`pg::pg_ddl_in_flight`, the family's own process list), but exactly one number
+/// bounds it — `session_setup`'s `lock_timeout`, which the row 2 case
+/// `idx_pg_index_ddl_lock_wait_does_not_stall_writes` measures — so there is no second number to
+/// hold this case's resume against.
 #[test]
 fn idx_resume_pending_record_keeps_ready() {
     scenario("idx_resume_pending_record_keeps_ready", |ctx| async move {
@@ -12544,4 +12855,565 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
             eng.stop().await
         },
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// #661: a unique value the write order cannot see — the target, not the client, is the authority
+// ---------------------------------------------------------------------------------------------
+//
+// Three legs, one per answer the write layer gives when the target refuses a value:
+//
+// * [`idx_unique_accent_insensitive_handover_keeps_the_index`] — a collation whose NAME says the
+//   accents do not matter: the plan compares values that way too, orders the hand-over, and the
+//   target refuses nothing (`mv_writes_deferred` stays 0).
+// * [`idx_unique_accent_insensitive_handover_waits_for_the_value`] — the same traffic under an
+//   accent-insensitive collation whose name says nothing of the kind, which no client comparison can
+//   know: the take is refused and WAITS, the chunk's other statements free the value, and the index
+//   is kept (`mv_writes_deferred` at least 1). This is the leg #661 is about.
+// * [`idx_unique_accent_insensitive_refused_no_frees`] — a value nothing in the chunk frees: the
+//   wait ends with nothing more written, and the target's own refusal is the answer, with the index
+//   dropped and recorded once as before #661.
+//
+// All three run over both write shapes (keyed rows upserted in place, keyless rows written as a
+// multiset) and on the MySQL family only: a table lazyview creates on a PostgreSQL target carries
+// the database's default collation, so `'cafe'` and `'café'` are two values there and no engine-level
+// leg over a PostgreSQL target can meet the refusal. The same hand-over on a hand-made
+// nondeterministic ICU collation — `'café'`, `'cafe'` and `'CAFE'` one value, verified on the pinned
+// pg17 server — is `live::write_tx_defers_a_23505_and_keeps_the_chunk`, in the target's own module,
+// where the statements are counted.
+
+/// The corpus of the three #661 legs: a table whose `code` column is compared under an
+/// accent-insensitive collation the leg probed ([`ai_collation`]) — `keyed` only decides whether the
+/// source has a primary key, which is what decides whether the view's rows have a row key at all
+/// (docs/internals.md: one without a primary key is written as a multiset, #399). No UNIQUE on the
+/// source: the index that can be broken is the one the view declares, and the equality that breaks it
+/// is the server's own, not one the write layer computes.
+fn aic_corpus(coll: &str, keyed: bool) -> Vec<String> {
+    vec![
+        format!(
+            "CREATE TABLE notes (id INT{}, code VARCHAR(16) CHARACTER SET utf8mb4 COLLATE {coll} \
+             NOT NULL, w INT NOT NULL) ENGINE=InnoDB",
+            if keyed { " PRIMARY KEY" } else { "" },
+        ),
+        "INSERT INTO notes VALUES (1,'x',5),(2,'café',5)".to_string(),
+    ]
+}
+
+/// Whether the leg wants a collation the plan's own comparison knows ([`Ai::Folded`]) or one it
+/// cannot know ([`Ai::Blind`]) — the two halves of the answer to a refused value (see the banner of
+/// this section, and `crate::mv::is_accent_insensitive` for what lazyview vouches for).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ai {
+    /// The name says the accents do not matter (`utf8mb4_0900_ai_ci`, `uca1400_ai_ci`, …) and lazyview
+    /// reads that name: the plan compares `'café'` and `'cafe'` as one value and orders the chunk.
+    Folded,
+    /// The server deems the two spellings one value while the name says nothing about accents
+    /// (`utf8mb4_unicode_520_ci`, `utf8mb4_polish_ci`, …): no client comparison can know it, so the
+    /// write layer must learn it from the refusal ([`crate::mv::defer`]).
+    Blind,
+}
+
+/// Whether this server compares `a` and `b` as ONE value under `name` — asked of the server itself,
+/// never read from the name's shape (`'café'` vs `'cafe'` for accents, `'cafe'` vs `'CAFE'` for case).
+async fn ai_eq(c: &mut Conn, name: &str, a: &str, b: &str) -> bool {
+    rows(
+        c,
+        &format!("SELECT _utf8mb4'{a}' COLLATE {name} = _utf8mb4'{b}' COLLATE {name}"),
+    )
+    .await
+    .unwrap_or_default()
+    .first()
+    .and_then(|r| r.first())
+    .and_then(|x| x.as_deref())
+        == Some("1")
+}
+
+/// An accent-insensitive, case-insensitive utf8mb4 collation of this server of the kind `want`
+/// asks for, probed rather than named per flavor: the names differ across the family and across
+/// versions (`uca1400_ai_ci` is MariaDB 11.4+), and a corpus that silently got a collation which
+/// does NOT deem the two spellings equal would leave the leg passing on nothing. Two things are
+/// asked of the server itself, never assumed from the name: that it compares `'café'` with `'cafe'`
+/// and `'cafe'` with `'CAFE'` as one value. `None` is a server with no such collation of the wanted
+/// kind, which the leg reports instead of pretending to prove.
+///
+/// A name lazyview's folding rule claims ([`lazyview::mv::is_accent_insensitive`], the `Folded` list)
+/// is held to that claim on every server that has it: a server that does not fold accents the way the
+/// rule says fails here, where the reason is named, rather than letting the plan order a chunk against
+/// an equality the target does not make. A `Blind` name the rule has come to claim is passed over —
+/// the rule widening is not this leg's business, it only loses that one candidate.
+async fn ai_collation(c: &mut Conn, want: Ai) -> Result<Option<String>> {
+    // Names whose meaning lazyview states in `is_accent_insensitive`, and names whose accent folding
+    // only the server can confirm. The two lists must not overlap.
+    let names: &[&str] = match want {
+        Ai::Folded => &[
+            "utf8mb4_0900_ai_ci",
+            "uca1400_ai_ci",
+            "utf8mb4_unicode_ci",
+            "utf8mb4_general_ci",
+        ],
+        Ai::Blind => &[
+            "utf8mb4_unicode_520_ci",
+            "utf8mb4_polish_ci",
+            "utf8mb4_roman_ci",
+            "utf8mb4_spanish_ci",
+            "utf8mb4_czech_ci",
+            "utf8mb4_estonian_ci",
+            "utf8mb4_latvian_ci",
+            "utf8mb4_slovenian_ci",
+        ],
+    };
+    let mut found: Option<String> = None;
+    for name in names {
+        let has = rows(
+            c,
+            &format!(
+                "SELECT COUNT(*) FROM information_schema.COLLATIONS WHERE COLLATION_NAME = {}",
+                q(name),
+            ),
+        )
+        .await?
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|x| x.as_deref())
+            == Some("1");
+        if !has {
+            continue; // a name this family or version does not have: not a contradiction, no proof
+        }
+        let folded = ai_eq(c, name, "café", "cafe").await && ai_eq(c, name, "cafe", "CAFE").await;
+        let claimed = lazyview::mv::is_accent_insensitive(Some(*name));
+        if want == Ai::Folded {
+            ensure!(
+                claimed && folded,
+                "`{name}` is on the folded list of `ai_collation` because \
+                 `lazyview::mv::is_accent_insensitive` (src/mv.rs) reads its name as accent- and \
+                 case-insensitive, and this server says otherwise (accents folded: {folded}): the \
+                 plan would order a chunk against an equality the target does not make"
+            );
+        } else if claimed {
+            continue; // the rule has come to claim this name: it is no longer one the plan cannot see
+        }
+        // Past the two checks above, this name is of the kind the leg wants and the server folds
+        // accents and case under it: it is the corpus's collation.
+        if folded && found.is_none() {
+            found = Some((*name).to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// The keyless shape over corpus `AIC` ([`aic_corpus`], whose collation is the server's own): the
+/// source has no primary key and the view projects no key either, so a unit is the multiset of its
+/// rows and a changed unit's new values are written before its old ones go (#399) — with `u_code`
+/// declared on the view.
+const CASE_AIC_GRID: Case = Case {
+    id: "E12-aic",
+    tag: "idx_e12_aic",
+    // The corpus is what [`aic_corpus`] builds from the server's own accent-insensitive collation
+    // (the name differs across the family and across versions), so nothing here pins a name the
+    // server may not have.
+    ddl: &[],
+    view: "note_codes",
+    select: "SELECT code, w FROM notes",
+    decls: &["CREATE UNIQUE INDEX u_code ON note_codes (code)"],
+    declared: &[unique("u_code", &["code"])],
+    err: &[],
+    pg: false,
+};
+
+/// The keyed shape over the same corpus (with its primary key) and declaration: the view projects
+/// the source's primary key, so each unit is one row, upserted in place by its row key, and the
+/// chunk writes its rows in row key order — the taker (id 1) before the row that still holds the
+/// value (id 2). `ddl` is empty in both cases: each shape is opened over the corpus [`aic_corpus`]
+/// builds for the server's collation and the shape.
+const CASE_AIC_KEYED: Case = Case {
+    id: "E12-aic-keyed",
+    tag: "idx_e12_aic_k",
+    // The corpus is what [`aic_corpus`] builds from the server's own accent-insensitive collation
+    // (the name differs across the family and across versions), so nothing here pins a name the
+    // server may not have.
+    ddl: &[],
+    view: "note_rows",
+    select: "SELECT id, code, w FROM notes",
+    decls: &["CREATE UNIQUE INDEX u_code ON note_rows (code)"],
+    declared: &[unique("u_code", &["code"])],
+    err: &[],
+    pg: false,
+};
+
+/// What a #661 hand-over leg costs the target, which is what the leg is really about: the plan's
+/// comparison saw the equality (`Ai::Folded`) or it did not and the target had to say so
+/// ([`Deferred::Waited`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Deferred {
+    /// No statement was refused: the plan ordered the chunk.
+    Never,
+    /// At least the take was refused, waited for, and written again.
+    Waited,
+}
+
+/// #661, the case the plan can see: the target's collation says in its NAME that accents do not
+/// matter, so lazyview compares values that way too ([`crate::mv::is_accent_insensitive`]) and the
+/// order of #650 puts the free before the take. `edge · MYF`
+/// (a) both shapes ([`CASE_AIC_GRID`], [`CASE_AIC_KEYED`]) over corpus `AIC` with `u_code (code)`
+///     declared and built, the table's `code` column asserted to carry the probed collation (a leg
+///     that quietly got a byte comparison would prove nothing);
+/// (b) ONE source transaction that hands the accent-equal value across: row 1 takes `'cafe'` while
+///     row 2 still holds `'café'`, and row 2 gives that value up for `'tea'` in the same transaction
+///     — the state between the two statements is one the source never holds, so the chunk that writes
+///     it is the one that has to order it;
+/// (c) the view reaches the source's rows (`'cafe'` and `'tea'` both there), the index is STILL on
+///     the table, nothing is recorded, no ERROR line names it, nothing is rebuilt — and the chunk
+///     paid NOTHING for the hand-over: `mv_writes_deferred` does not move, because the plan ordered
+///     it. That zero is not the leg passing vacuously: the sibling leg
+///     [`idx_unique_accent_insensitive_handover_waits_for_the_value`] runs the same traffic under a
+///     collation whose name says nothing, and there the same assertion is `>= 1`.
+#[test]
+fn idx_unique_accent_insensitive_handover_keeps_the_index() {
+    scenario(
+        "idx_unique_accent_insensitive_handover_keeps_the_index",
+        |ctx| async move { aic_handover(&ctx, Ai::Folded, Deferred::Never).await },
+    );
+}
+
+/// #661, the case no client comparison can see, and the leg the issue is about: an
+/// accent-insensitive collation whose name says nothing of the kind (`utf8mb4_unicode_520_ci`,
+/// `utf8mb4_polish_ci`, … — the server itself confirms `'café' = 'cafe'` under it, lazyview's folding
+/// rule refuses to claim it). Nothing in the write layer can know the equality before the target
+/// speaks, so the chunk writes the take first and the target refuses it; the refusal is a question
+/// back to the schedule, not the end of the index. `edge · MYF`
+/// (a), (b) and (c) as [`idx_unique_accent_insensitive_handover_keeps_the_index`], with (c) answered
+/// differently: the value moved and the index stayed, and the chunk paid the one wait that answers a
+/// refusal (`mv_writes_deferred >= 1`, `src/mv/defer.rs`) — the refused write ran again after the
+/// statements that free its value, which is what a plan that cannot see the equality must do.
+///
+/// RED before #661: the take is the first statement of the chunk and the server refuses it —
+/// `Duplicate entry 'cafe' for key '<view>.u_code'` (measured on mysql84 and mariadb118, for both
+/// the batch upsert and the plain INSERT) — the chunk fails, the declared UNIQUE is dropped and
+/// recorded, and the failure is the case's ONE ERROR line, exactly the shape
+/// [`idx_unique_swap_within_flush_is_named_and_drops_the_index`] expects of a UNIQUE no order keeps.
+#[test]
+fn idx_unique_accent_insensitive_handover_waits_for_the_value() {
+    scenario(
+        "idx_unique_accent_insensitive_handover_waits_for_the_value",
+        |ctx| async move { aic_handover(&ctx, Ai::Blind, Deferred::Waited).await },
+    );
+}
+
+/// [`idx_unique_accent_insensitive_handover_keeps_the_index`] and
+/// [`idx_unique_accent_insensitive_handover_waits_for_the_value`] on one server: probe the collation
+/// of the kind the leg wants, then run both write shapes over it.
+async fn aic_handover(ctx: &Ctx, want: Ai, paid: Deferred) -> Result<()> {
+    let mut probe = connect(&ctx.server().base_dsn).await?;
+    let coll = ai_collation(&mut probe, want)
+        .await
+        .with_context(|| "probing the accent-insensitive collations")?;
+    drop(probe);
+    let Some(coll) = coll else {
+        skip_scenario(
+            &ctx.test,
+            &format!(
+                "{} has no accent-insensitive utf8mb4 collation lazyview {}claims, so no UNIQUE \
+                 there can refuse a value on an accent-only difference this leg answers",
+                ctx.label(),
+                if want == Ai::Folded { "" } else { "cannot" },
+            ),
+        );
+        return Ok(());
+    };
+    for (case, keyed) in [(&CASE_AIC_GRID, false), (&CASE_AIC_KEYED, true)] {
+        // The two shapes differ in the corpus as much as in the view: projecting a source table that
+        // has a primary key gives the view a PRIMARY KEY of its own, whose rows are upserted in place,
+        // and one without it leaves the view's rows keyed by nothing but their own values, so a changed
+        // unit is written as a multiset (docs/internals.md, #399).
+        let corpus = aic_corpus(&coll, keyed);
+        let ddl: Vec<&str> = corpus.iter().map(String::as_str).collect();
+        let (_db, mut eng, mut sc) = open(ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
+        aic_kept(&mut eng, &mut sc, case, keyed, &coll, paid).await?;
+        eng.stop().await?;
+    }
+    Ok(())
+}
+
+/// One shape of the #661 hand-over, on the source target, `coll` the collation the corpus was built
+/// with (named in every failure message: a leg that fails on one collation and passes on another is
+/// the collation's answer, not the engine's) and `paid` what the chunk owed the target for it.
+async fn aic_kept(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    case: &Case,
+    keyed: bool,
+    coll: &str,
+    paid: Deferred,
+) -> Result<()> {
+    let (id, view) = (case.id, case.view);
+    settle(eng, sc, id, view, "source", "ready", t_ready()).await?;
+    idx_built(eng, sc, id, None, view, "u_code").await?;
+    // The two shapes, asserted where they are visible. Projecting the source's primary key gives the
+    // view table its OWN PRIMARY KEY (`PRIMARY`), which is the shape whose rows are upserted in place
+    // and whose vanished keys go last; a source with no primary key leaves the view's rows keyed by
+    // nothing but their own values, so a changed unit is written as a multiset (#399). `_lv_row` is
+    // neither of the two: it is the row key lazyview adds when it needs an identity it cannot derive
+    // (through a JOIN, a GROUP BY), and this corpus needs it in neither shape.
+    let names: Vec<String> = myf_idx(sc, view)
+        .await?
+        .into_iter()
+        .map(|(n, ..)| n)
+        .collect();
+    ensure!(
+        names.iter().any(|n| n == "PRIMARY") == keyed
+            && !names.iter().any(|n| n.ends_with("lv_row")),
+        "{id} (a): the view was meant to be {} and its table carries {names:?}",
+        if keyed {
+            "keyed, by a PRIMARY KEY of its own"
+        } else {
+            "keyless, with no row key at all"
+        },
+    );
+    // The precondition the whole leg stands on, asserted where it can be seen: the target's own
+    // column compares under the accent-insensitive collation (lazyview renders the source column's
+    // charset and collation onto its table, `crate::target::mysql::create_sql_marked`), so the declared
+    // UNIQUE is one the server enforces on the server's equality, not on bytes.
+    let got = rows(
+        sc,
+        &format!(
+            "SELECT CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {} AND COLUMN_NAME = 'code'",
+            q(view),
+        ),
+    )
+    .await?;
+    let row = got.first();
+    let (got_cs, got_coll) = (
+        row.and_then(|r| r.first()).and_then(|x| x.as_deref()),
+        row.and_then(|r| r.get(1)).and_then(|x| x.as_deref()),
+    );
+    // Compare the COLLATION, not its spelling. MariaDB 10.10/10.11 list a collation under its short
+    // name in `information_schema.COLLATIONS` (what [`ai_collation`] probes and the corpus is built
+    // with, `uca1400_ai_ci`) yet report that same column under the full, charset-prefixed name in
+    // `information_schema.COLUMNS` (`utf8mb4_uca1400_ai_ci`); 11.4+ and MySQL use the short name in
+    // both. One collation, two spellings: a bare string equality would fail a leg the server DOES
+    // compare accent-insensitively. Accept either spelling of the corpus's collation for the column's
+    // OWN charset (never a different collation, never a mismatched charset) — the same rule the product
+    // reads, whose `is_accent_insensitive` and `collate::rule` answer the same for both (pinned in
+    // `src/mv/collate.rs`'s tests).
+    let same_collation = match (got_cs, got_coll) {
+        (Some(cs), Some(got_coll)) => {
+            got_coll == coll
+                || got_coll == format!("{cs}_{coll}")
+                || coll == format!("{cs}_{got_coll}")
+        }
+        _ => false,
+    };
+    ensure!(
+        same_collation,
+        "{id} (a): `{view}`.code is compared under {got_coll:?} (charset {got_cs:?}), not under the \
+         corpus's `{coll}`: the declared UNIQUE would then compare bytes and this leg would prove \
+         nothing",
+    );
+    aic_converged(eng, sc, case).await?;
+    let snap = eng.snapshot();
+    // (b) the hand-over, in one source transaction.
+    for sql in [
+        "START TRANSACTION",
+        "UPDATE notes SET code = 'cafe' WHERE id = 1",
+        "UPDATE notes SET code = 'tea' WHERE id = 2",
+        "COMMIT",
+    ] {
+        exec(sc, sql).await?;
+    }
+    // (c) the value moved, the index stayed, and the engine never said a word about it.
+    aic_converged(eng, sc, case)
+        .await
+        .with_context(|| format!("{id} (c): the accent-equal hand-over never converged"))?;
+    idx_kept(
+        sc,
+        id,
+        None,
+        view,
+        "source",
+        "u_code",
+        "the accent-equal hand-over",
+    )
+    .await?;
+    idx_kept_quietly(eng, sc, id, view, "source", "u_code", &snap).await?;
+    // (c) and the price, which is the half that says which of the two answers the write layer gave.
+    let d = eng.snapshot().since(&snap);
+    match paid {
+        Deferred::Never => ensure!(
+            d.mv_writes_deferred == 0,
+            "{id} (c): `{coll}` is a collation whose name lazyview reads, so the plan was meant to \
+             order this hand-over itself and refuse nothing; the chunk deferred {} write(s) instead: \
+             {d:?}",
+            d.mv_writes_deferred,
+        ),
+        Deferred::Waited => ensure!(
+            d.mv_writes_deferred >= 1,
+            "{id} (c): the hand-over of `{coll}`-equal value converged without the write layer ever \
+             being refused ({}), so the deferral of #661 is not what made this case pass and the leg \
+             proves nothing: {d:?}",
+            d.mv_writes_deferred,
+        ),
+    }
+    Ok(())
+}
+
+/// #661's other half: a refusal that waiting cannot answer, because nothing in the chunk frees the
+/// value. The source's own rows come to hold two spellings of one value — `code` carries no UNIQUE,
+/// so `INSERT INTO notes VALUES (3,'cafe',5)` beside the row that holds `'café'` is legal there, and
+/// it is the VIEW's declared `u_code` that cannot hold both. The chunk's INSERT is refused, no
+/// statement of the chunk gives the value up, so the wait writes nothing more and ends; the target's
+/// own refusal is the answer, exactly as before #661, one round later. `edge · MYF`
+/// (a) both shapes over corpus `AIC` with `u_code (code)` declared and built;
+/// (b) that INSERT;
+/// (c) the UNIQUE is dropped and recorded ONCE, the ONE ERROR line names the index, nothing is
+///     rebuilt, and the view still reaches the source's rows — both spellings and the `'x'` row, the
+///     chunk writing them once the index that could not hold them is gone. This is the answer #661
+///     did NOT change (docs/views.md: a UNIQUE the rows do not satisfy is recorded and forgotten);
+///     it is a guard against a wait that never ends, and against a wait that retires an index a chunk
+///     could have written.
+#[test]
+fn idx_unique_accent_insensitive_refused_no_frees() {
+    scenario(
+        "idx_unique_accent_insensitive_refused_no_frees",
+        |ctx| async move {
+            let mut probe = connect(&ctx.server().base_dsn).await?;
+            let coll = ai_collation(&mut probe, Ai::Folded)
+                .await
+                .with_context(|| "probing the accent-insensitive collations")?;
+            drop(probe);
+            let Some(coll) = coll else {
+                skip_scenario(
+                    &ctx.test,
+                    &format!(
+                        "{} has no accent-insensitive utf8mb4 collation lazyview claims, so the \
+                         view's rows cannot disagree on an accent alone",
+                        ctx.label(),
+                    ),
+                );
+                return Ok(());
+            };
+            for (case, keyed) in [(&CASE_AIC_GRID, false), (&CASE_AIC_KEYED, true)] {
+                let corpus = aic_corpus(&coll, keyed);
+                let ddl: Vec<&str> = corpus.iter().map(String::as_str).collect();
+                let (_db, mut eng, mut sc) =
+                    open(&ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
+                aic_no_frees(&mut eng, &mut sc, case, keyed).await?;
+                eng.stop().await?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// [`idx_unique_accent_insensitive_refused_no_frees`] on one shape of one server.
+async fn aic_no_frees(eng: &mut Engine, sc: &mut Conn, case: &Case, keyed: bool) -> Result<()> {
+    let (id, view) = (case.id, case.view);
+    settle(eng, sc, id, view, "source", "ready", t_ready()).await?;
+    idx_built(eng, sc, id, None, view, "u_code").await?;
+    // The two shapes, asserted where they are visible. Projecting the source's primary key gives the
+    // view table its OWN PRIMARY KEY (`PRIMARY`), which is the shape whose rows are upserted in place
+    // and whose vanished keys go last; a source with no primary key leaves the view's rows keyed by
+    // nothing but their own values, so a changed unit is written as a multiset (#399). `_lv_row` is
+    // neither of the two: it is the row key lazyview adds when it needs an identity it cannot derive
+    // (through a JOIN, a GROUP BY), and this corpus needs it in neither shape.
+    let names: Vec<String> = myf_idx(sc, view)
+        .await?
+        .into_iter()
+        .map(|(n, ..)| n)
+        .collect();
+    ensure!(
+        names.iter().any(|n| n == "PRIMARY") == keyed
+            && !names.iter().any(|n| n.ends_with("lv_row")),
+        "{id} (a): the view was meant to be {} and its table carries {names:?}",
+        if keyed {
+            "keyed, by a PRIMARY KEY of its own"
+        } else {
+            "keyless, with no row key at all"
+        },
+    );
+    aic_converged(eng, sc, case).await?;
+    let snap = eng.snapshot();
+    // (b) the source holds both spellings of the value, which its own column allows (no UNIQUE
+    // there) and the view's declared UNIQUE does not: the chunk's INSERT is the one that meets the
+    // refusal, and no other statement of the chunk gives `'café'` up.
+    exec(sc, "INSERT INTO notes VALUES (3,'cafe',5)").await?;
+    // (c) the index that cannot hold the view's rows is dropped and recorded once, with ONE ERROR
+    // line naming it, and nothing is rebuilt.
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        let gone = myf_idx(sc, view)
+            .await?
+            .into_iter()
+            .filter(|(n, ..)| n.ends_with("u_code"))
+            .count();
+        if gone == 0 {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < until,
+            "{id} (c): the UNIQUE the view's own rows do not satisfy must be dropped, `u_code` is \
+             still on `{view}`; the wait either never ended or never answered. Record: {:?}, state: \
+             {:?}",
+            failed_record(sc, view, "source").await.unwrap_or_default(),
+            view_state(sc, view).await.unwrap_or_default(),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    expect_recorded(eng, sc, id, view, "source", &["u_code"], &[])
+        .await
+        .with_context(|| format!("{id} (c): the refusal must be recorded once"))?;
+    let needle = "declared index `u_code`".to_string();
+    let lines: Vec<String> = std::fs::read_to_string(&eng.log_path)?
+        .lines()
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "ERROR") && l.contains(&needle)
+        })
+        .map(str::to_string)
+        .collect();
+    ensure!(
+        lines.len() == 1,
+        "{id} (c): the failure of the value nothing frees must be ONE ERROR line naming the index; \
+         it is {lines:?}"
+    );
+    // (c) and the rows are all there: the chunk that could not finish its INSERT wrote every one of
+    // them once the index that could not hold them was gone.
+    aic_converged(eng, sc, case)
+        .await
+        .with_context(|| format!("{id} (c): the view never reached the source's three rows"))?;
+    let some = |a: &str, b: &str| vec![Some(a.to_string()), Some(b.to_string())];
+    let want = rows(sc, "SELECT code, w FROM notes ORDER BY w, code").await?;
+    ensure!(
+        want == vec![some("café", "5"), some("cafe", "5"), some("x", "5")],
+        "{id} (c): the source must hold both spellings and the `'x'` row, it holds {want:?}"
+    );
+    let d = eng.snapshot().since(&snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{id} (c): the refused value rebuilt the view ({})",
+        d.full_rebuilds
+    );
+    Ok(())
+}
+
+/// Waits (bounded, 50 ms polls) until the view holds exactly the source's `(code, w)` rows. Every
+/// caller writes the source and then asks, so the comparison happens only at convergence.
+async fn aic_converged(eng: &mut Engine, c: &mut Conn, case: &Case) -> Result<()> {
+    let view = case.view;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        let want = rows(c, "SELECT code, w FROM notes ORDER BY code, w").await?;
+        let got = rows(c, &format!("SELECT code, w FROM {view} ORDER BY code, w")).await?;
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{} (c): the view never reached the source's rows: view {got:?}, source {want:?}",
+            case.id,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

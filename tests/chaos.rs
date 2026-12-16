@@ -40,11 +40,13 @@ use common::workload::Sizes;
 use common::*;
 use lazyview::Snapshot;
 use mysql_async::prelude::Queryable;
+use mysql_async::Conn;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio_postgres::Client as PgClient;
 
 /// Every bounded wait in this file: patient enough for a proxy to bind and for bytes to cross,
 /// small enough that a chaos test can never outlast `run_timeout()` (F5).
@@ -2935,7 +2937,33 @@ fn chaos_refresh_failing_while_ready_is_visible() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        refresh_failing_while_ready(&ctx, &toxi).await
+        refresh_failing_while_ready(&ctx, &toxi, None).await
+    });
+}
+
+/// The same alert-state scenario over a PostgreSQL target (pg-parity inventory row 5, C11):
+/// the fault stays the engine's read link on the source — what the family switches is the fan,
+/// and the property under test is that a refresh failing on every attempt is VISIBLE (the rule's
+/// streak climbs, `/readyz` and the old rules stay green, the state rows say why) with the view
+/// kept on `pg17` instead of a MySQL `t1`, and that the recovery applies the kept changes
+/// exactly, never by a rebuild. The MySQL leg above stays byte-identical (its tag, its `t1`, its
+/// narrowed set); the `pgall` step `chaos scenarios (postgres target)` picks this name up by its
+/// `chaos_tgt_pg_` prefix (`scripts/ci-cells.sh` LEGS), with `LAZYVIEW_TEST_STRICT` and
+/// `LAZYVIEW_TEST_REQUIRE_PG=1` — a lost server fails this leg, it never skips.
+#[test]
+fn chaos_tgt_pg_refresh_failing_while_ready_is_visible() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_ref_fail") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_ref_fail", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            refresh_failing_while_ready(&ctx, &toxi, pgs.first()).await
+        }
     });
 }
 
@@ -2944,12 +2972,27 @@ fn chaos_refresh_failing_while_ready_is_visible() {
 /// changes, never re-planned, never rebuilt (owner rule). Everything the probes and the six old
 /// rules read must stay green while the new gauge and the backstop counter climb; after the link
 /// recovers the gauge must clear and the oracle must be exact.
-async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    let tag = "chaos_ref_fail";
+///
+/// Parameterised over the target family (the `tgt_reset`/`tgt_blackhole`/`tgt_bandwidth` shape):
+/// `pg_server: Some` runs the identical fault with the fan on a PostgreSQL target instead of
+/// the MySQL `t1` (pg-parity row 5, C11). The fault is a SOURCE read link, so nothing below the
+/// fan construction, the target env and the final comparison changes with the family.
+async fn refresh_failing_while_ready(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    let (tag, tname) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_ref_fail", PG_TARGET),
+        None => ("chaos_ref_fail", "t1"),
+    };
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name); // the §2.2 guard, before the first proxy
     let ids = setup_soak(&db, ctx.sub_seed(tag), small_sizes()).await?;
-    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let (t1, pgdb) = match pg_server {
+        Some(s) => (None, Some(pg::new_pg_db(s, "cx_tpgrf").await?)),
+        None => (Some(ctx.new_db(&format!("{tag}_t1")).await?), None),
+    };
     // The narrowed neutral set on two direct targets: the fault is only the engine's read link,
     // so a failing refresh must still leave everything else advancing.
     let specs: Vec<ViewSpec> = chaos_views()?
@@ -2958,7 +3001,7 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
             if s.kind == Kind::Chained {
                 s
             } else {
-                s.with_targets("source,t1")
+                s.with_targets(&format!("source,{tname}"))
             }
         })
         .collect();
@@ -2967,7 +3010,11 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         .await?;
     toxi.wait_listening(&p).await?;
     let qdsn = dsn_via_proxy(&engine_dsn(&db), p.listen)?;
-    let mut env: Vec<(String, String)> = target_env(&[("t1", t1.dsn.as_str())]);
+    let mut env: Vec<(String, String)> = match (&t1, &pgdb) {
+        (Some(t1), None) => target_env(&[("t1", t1.dsn.as_str())]),
+        (None, Some(pgdb)) => target_env(&[(tname, pgdb.dsn.as_str())]),
+        _ => return Err(anyhow::anyhow!("{tag}: exactly one target family is built")),
+    };
     for (k, v) in [
         // The same knobs `setup` pins: the engine's own timeouts decide how long a fault lasts.
         ("LAZYVIEW_HEARTBEAT_MS", "200"),
@@ -2985,6 +3032,14 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         HEALTH_ADDR_ANY.to_string(),
     ));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&env)).await?;
+    let tmysql = match &t1 {
+        Some(t1) => tmap(t1),
+        None => HashMap::new(),
+    };
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(tname.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
     // The port is the endpoint's to choose (`:0`, issue #431): the address is what it bound, read
     // back from its own log.
     let health = eng.wait_health_addr().await?;
@@ -3147,8 +3202,8 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         ctx,
         &mut eng,
         &db,
-        &tmap(&t1),
-        &HashMap::new(),
+        &tmysql,
+        &tpg,
         &specs,
         "after the refresh link recovered",
     )
@@ -3932,29 +3987,34 @@ fn chaos_tgt_blackhole_during_flush() {
 ///
 /// The view's new rows must reach `source` and `t2` while `t1` is still black-holed. Once `t1`
 /// answers again, it must catch up too.
+///
+/// `pg_server` moves the target seat onto a PostgreSQL database (`pg`, proxied to
+/// [`toxi::pg_upstream`]) while everything above — the MySQL source, the direct `t2`, the gate's
+/// session shape, every check — stays exactly as written. What changes hands between the families is
+/// [`Target`]'s business (which live-state view shows a parked statement, and in whose words), and
+/// [`PgGate`] records the measurement that says the one gate shape holds both statements on both
+/// families. The MySQL legs are the runs they were before row 3 of pg-parity.
 async fn tgt_blackhole_mid_swap(
     ctx: &Ctx,
     toxi: &Toxi,
     tag: &str,
     view: &str,
     change: Option<&str>,
+    pg_server: Option<&pg::Server>,
 ) -> Result<()> {
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
     let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
-    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut tgt = Target::open(ctx, toxi, &db, tag, pg_server).await?;
+    let tname = tgt.tname();
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
-    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+    let specs: Vec<ViewSpec> = chaos_specs(&format!("source,{tname},t2"))
         .into_iter()
         .filter(|s| s.name == view)
         .collect();
     ensure!(specs.len() == 1, "{tag}: no chaos view named {view}");
-    let p1 = toxi
-        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
-        .await?;
-    toxi.wait_listening(&p1).await?;
     let mut ov =
-        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+        toxi::proxied_target_env(&[(tname, tgt.dsn(), Some(tgt.proxy())), ("t2", &t2.dsn, None)])?;
     for (k, v) in [
         ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
         // The swap's own lock wait on the server. It only has to outlast the arm and its read-back
@@ -3964,6 +4024,256 @@ async fn tgt_blackhole_mid_swap(
     ] {
         ov.push((k.to_string(), v.to_string()));
     }
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let mut tmysql: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
+    if let Some(t1) = tgt.mysql_db() {
+        tmysql.insert(tname.to_string(), t1.clone());
+    }
+    let tpg: HashMap<String, pg::PgDb> = match tgt.pg_db() {
+        Some(pgdb) => [(tname.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &tpg,
+        &specs,
+        "initial build on all three targets",
+    )
+    .await?;
+    tgt.open_gate(view, tag).await?;
+    let mut c = db.conn().await?;
+    match change {
+        Some(sql) => exec(&mut c, sql).await?,
+        None => request_rebuild(&mut c, view).await?,
+    }
+    wait_until(
+        &format!(
+            "the rebuild's swap on {tname} to park on the test's lock ({} target)",
+            if tgt.pg_db().is_some() {
+                "PostgreSQL"
+            } else {
+                "MySQL-family"
+            }
+        ),
+        FAULT_BUDGET,
+        || tgt.parked(view, &ParkKind::Swap),
+    )
+    .await?;
+    for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
+        toxi.arm(tgt.proxy(), &Toxic::timeout(0).on(dir).named(name))
+            .await?;
+    }
+    ensure!(
+        tgt.parked(view, &ParkKind::Swap).await?,
+        "{tag}: the swap on {tname} left the gate before the black hole was read back, so this run \
+         proves nothing (the arm outlasted LAZYVIEW_SWAP_LOCK_WAIT_S)"
+    );
+    tgt.release().await?;
+    // New rows for both views, written after the swap's link died: the healthy targets owe them.
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    exec(
+        &mut c,
+        "INSERT INTO sets (id, name) VALUES (900379, 'bh379')",
+    )
+    .await?;
+    wait_target_exact(
+        &db,
+        "t2",
+        &t2,
+        &specs,
+        "the view's healthy targets to take the new rows while the proxied target is black-holed \
+         (the rebuild never reported)",
+        FAULT_BUDGET,
+    )
+    .await?;
+    for name in ["bh_up", "bh_down"] {
+        toxi.remove_toxic(tgt.proxy(), name).await?;
+    }
+    // The proxied target's own catch-up, compared the same strict way on either family.
+    if let Some(t1) = tgt.mysql_db() {
+        wait_target_exact(
+            &db,
+            tname,
+            t1,
+            &specs,
+            &format!("{tname} to catch up once it answers again"),
+            FAULT_BUDGET,
+        )
+        .await?;
+    } else {
+        wait_pg_target_exact(
+            &db,
+            &tpg,
+            &specs,
+            &format!("{tname} to catch up once it answers again"),
+            FAULT_BUDGET,
+        )
+        .await?;
+    }
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &tpg,
+        &specs,
+        "final, the proxied target answering again",
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    tgt.drop_dbs().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_tgt_blackhole_mid_swap_full() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhsw_f", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        let change = "INSERT INTO sets (id, name) VALUES (900378, 'bh379_gate')";
+        tgt_blackhole_mid_swap(
+            &ctx,
+            &toxi,
+            "chaos_bhsw_f",
+            "w_union_kinds",
+            Some(change),
+            None,
+        )
+        .await
+    });
+}
+
+/// #379 on a PostgreSQL target, the twin of [`chaos_tgt_blackhole_mid_swap_full`]: the same black
+/// hole swallowed under the swap's `ALTER TABLE ... RENAME TO`, on `target/postgres`'s executor
+/// instead of `target/mysql`'s — a one-round-trip transactional swap block, a different pool, the
+/// same "the answer never comes back" fault. See [`tgt_blackhole_mid_swap`] for the scenario and
+/// [`Target`] for what the two families do differently.
+///
+/// The name starts with `chaos_tgt_pg_` (and so does the scenario's), which is what makes the step
+/// `chaos scenarios (postgres target)` of the `integration-pg` job run it with
+/// `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=chaos_tgt_pg_`: there, a missing server or
+/// proxy is a red leg, never a printed SKIP, and `scripts/chaos-gate.sh` counts the legs from this
+/// step's own output.
+#[test]
+fn chaos_tgt_pg_blackhole_mid_swap_full() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_bhsw_f") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_bhsw_f", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            let change = "INSERT INTO sets (id, name) VALUES (900378, 'bh379_gate')";
+            tgt_blackhole_mid_swap(
+                &ctx,
+                &toxi,
+                "chaos_pg_bhsw_f",
+                "w_union_kinds",
+                Some(change),
+                pgs.first(),
+            )
+            .await
+        }
+    });
+}
+
+#[test]
+fn chaos_tgt_blackhole_mid_swap_incremental() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhsw_i", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_blackhole_mid_swap(&ctx, &toxi, "chaos_bhsw_i", "w_items_direct", None, None).await
+    });
+}
+
+/// #379 on a PostgreSQL target, the twin of [`chaos_tgt_blackhole_mid_swap_incremental`]: the
+/// incremental view's rebuild, asked for by the management user (`request_rebuild`), swapped by the
+/// swap task on a target that stops answering mid-statement. See
+/// [`chaos_tgt_pg_blackhole_mid_swap_full`] for what the PostgreSQL legs of this family are and how
+/// CI runs them.
+#[test]
+fn chaos_tgt_pg_blackhole_mid_swap_incremental() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_bhsw_i") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_bhsw_i", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_blackhole_mid_swap(
+                &ctx,
+                &toxi,
+                "chaos_pg_bhsw_i",
+                "w_items_direct",
+                None,
+                pgs.first(),
+            )
+            .await
+        }
+    });
+}
+
+/// #785: a target that dies while it holds a write of ours must cost the healthy targets nothing but
+/// the write that found out. A statement that was cut off may still be applied by the server, so
+/// nothing more may be written to that target until it is fenced, and a fence of a target that does
+/// not answer takes its whole bound (15 s). Main waited for that fence inside the flush, once for the
+/// lost write and again before the next view's write, and every target of every view waited with it.
+///
+/// The gate is the write's own wait: a transaction on `t1`, opened directly and not through the
+/// proxy, locks the rows of two views, so the engine's next write there parks at the server (the
+/// process list shows it). `t1` is then black-holed in both directions, and the test checks that the
+/// write is still parked: it is provably open when its link dies, and no fence can get through.
+///
+/// 1. A change committed after the cut must be on `t2` before any fence of `t1` has ended. That is
+///    an order of events and no measure of speed: on main the flush that carries the change starts
+///    only after the fence line, on any host.
+/// 2. What `t1` is owed is kept: its keys are on the lag buffer's gauge, and the reported position
+///    stays before the change whose write was lost.
+/// 3. The engine crashes there, with the write parked and not fenced. `t1` answers again and the lost
+///    write goes through, late. The next run has to replay it from the saved position, and every
+///    target is compared at convergence.
+///
+/// With `LAZYVIEW_SUPERVISOR=off` a target's retry runs inside the flush and nothing is fenced, so
+/// the flush does wait there and step 1 has no order to look at. That leg says so and checks the
+/// rest: the healthy targets still get the change, nothing owed is lost, and the replay is exact.
+async fn tgt_lost_write(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    let tag = "chaos_lostw";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    // Without the full-mode view: its rebuilds are builds, and what they wait for on a dead target
+    // is another question than what a flush waits for.
+    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+        .into_iter()
+        .filter(|s| s.kind == Kind::Incremental)
+        .collect();
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    // The server's own wait on the gate's row locks only has to outlast the arm and its read-back,
+    // which the check after the arm proves for this run.
+    ov.push(("LAZYVIEW_TARGET_LOCK_WAIT_MS".into(), "60000".into()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let tmysql: HashMap<String, Db> = [
         ("t1".to_string(), t1.clone()),
@@ -3982,25 +4292,27 @@ async fn tgt_blackhole_mid_swap(
     .await?;
     let mut gate = t1.conn().await?;
     exec(&mut gate, "START TRANSACTION").await?;
-    scalar_i64(&mut gate, &format!("SELECT COUNT(*) FROM {}", ident(view))).await?;
-    let mut c = db.conn().await?;
-    match change {
-        Some(sql) => exec(&mut c, sql).await?,
-        None => request_rebuild(&mut c, view).await?,
+    for view in ["w_items_direct", "w_item_entity_grp"] {
+        // Every row of the table and the gap behind the last one: an insert waits too.
+        let sql = format!("SELECT * FROM {} FOR UPDATE", ident(view));
+        let _: Vec<mysql_async::Row> = gate.query(sql).await?;
     }
-    let parked_sql = format!(
-        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-         WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'RENAME TABLE%' \
-           AND p.`INFO` LIKE {} AND p.`STATE` LIKE '%metadata lock%'",
-        q(&format!("%{}%{view}%", t1.name)),
-    );
+    let mut c = db.conn().await?;
+    let (stmts, _) = items_txn(&ids, 5);
+    exec_all(&mut c, &stmts).await?;
+    let lost_at = server_position(&mut c).await?;
+    let filter = format!("DB = {} AND INFO LIKE 'INSERT%'", q(&t1.name));
     let poll = tokio::sync::Mutex::new(db.conn().await?);
     let parked = || {
-        let (poll, sql) = (&poll, &parked_sql);
-        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+        let (poll, filter) = (&poll, &filter);
+        async move {
+            Ok(!session_ids(&mut *poll.lock().await, filter)
+                .await?
+                .is_empty())
+        }
     };
     wait_until(
-        "the rebuild's swap on t1 to park on the test's metadata lock",
+        "a write of t1 to park on the test's row lock",
         FAULT_BUDGET,
         parked,
     )
@@ -4011,41 +4323,72 @@ async fn tgt_blackhole_mid_swap(
     }
     ensure!(
         parked().await?,
-        "{tag}: the swap on t1 left the gate before the black hole was read back, so this run \
-         proves nothing (the arm outlasted LAZYVIEW_SWAP_LOCK_WAIT_S)"
+        "{tag}: the write on t1 left the gate before the black hole was read back, so this run \
+         proves nothing"
     );
-    exec(&mut gate, "COMMIT").await?;
-    gate.disconnect().await.ok();
-    // New rows for both views, written after the swap's link died: the healthy targets owe them.
-    let (stmts, _) = items_txn(&ids, 50);
+
+    // 1. The next change reaches t2 while the lost write is still unfenced.
+    let cut = Instant::now();
+    let (stmts, _) = items_txn(&ids, 5);
     exec_all(&mut c, &stmts).await?;
-    exec(
-        &mut c,
-        "INSERT INTO sets (id, name) VALUES (900379, 'bh379')",
-    )
-    .await?;
     wait_target_exact(
         &db,
         "t2",
         &t2,
         &specs,
-        "the view's healthy targets to take the new rows while t1 is black-holed (the rebuild \
-         never reported)",
+        "t2 to take the change committed after t1 died with a write open",
         FAULT_BUDGET,
     )
     .await?;
+    let fenced = log_lines_about(&eng.log_path, "endpoint=t1", "could not confirm");
+    measured(format!(
+        "{tag}: t2 exact {:.1} s after t1 was cut off with a write open; fences of t1 that had \
+         ended by then: {fenced}",
+        cut.elapsed().as_secs_f64()
+    ));
+    let supervised = std::env::var("LAZYVIEW_SUPERVISOR").as_deref() != Ok("off");
+    if !supervised {
+        measured(format!(
+            "{tag}: the supervisor is off: no fence and no detached retry, so what the flush waits \
+             for is not asserted on this leg"
+        ));
+    }
+    ensure!(
+        !supervised || fenced == 0,
+        "{tag}: the change reached t2 only after {fenced} fence(s) of the dead t1 had run out: the \
+         flush waited for them, and every healthy target with it"
+    );
+
+    // 2. t1 is owed what it missed, on the buffer the lag budget bounds, and the position says so.
+    let m = eng.metrics.clone();
+    wait_until(
+        "the keys t1 is owed to show on the lag buffer's gauge",
+        FAULT_BUDGET,
+        || {
+            let m = m.clone();
+            async move { Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) > 0) }
+        },
+    )
+    .await?;
+    let applied = eng.applied();
+    ensure!(
+        applied.as_ref().is_some_and(|a| a < &lost_at),
+        "{tag}: the reported position {applied:?} passed {lost_at:?}, the end of the change whose \
+         write t1 lost"
+    );
+
+    // 3. A crash with the write parked. The lost write lands late, and the next run replays.
+    eng.check_alive()?;
+    eng.crash().await?;
     for name in ["bh_up", "bh_down"] {
         toxi.remove_toxic(&p1, name).await?;
     }
-    wait_target_exact(
-        &db,
-        "t1",
-        &t1,
-        &specs,
-        "t1 to catch up once it answers again",
-        FAULT_BUDGET,
-    )
-    .await?;
+    exec(&mut gate, "COMMIT").await?;
+    gate.disconnect().await.ok();
+    let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
+    let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    wait_ready(&mut c, &mut eng, &names, t_ready()).await?;
+    let before = eng.snapshot();
     verify_targets(
         ctx,
         &mut eng,
@@ -4053,35 +4396,27 @@ async fn tgt_blackhole_mid_swap(
         &tmysql,
         &HashMap::new(),
         &specs,
-        "final, t1 answering again",
+        "after the crash, t1 answering again",
     )
     .await?;
+    assert_no_rebuilds(&eng, &db, &specs, &before, tag)?;
     eng.check_alive()?;
     eng.stop().await?;
     Ok(())
 }
 
 #[test]
-fn chaos_tgt_blackhole_mid_swap_full() {
+fn chaos_tgt_lost_write_holds_no_healthy_target() {
     let _one = toxi::exclusive();
-    scenario("chaos_bhsw_f", |ctx| async move {
-        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
-            return Ok(());
-        };
-        let change = "INSERT INTO sets (id, name) VALUES (900378, 'bh379_gate')";
-        tgt_blackhole_mid_swap(&ctx, &toxi, "chaos_bhsw_f", "w_union_kinds", Some(change)).await
-    });
-}
-
-#[test]
-fn chaos_tgt_blackhole_mid_swap_incremental() {
-    let _one = toxi::exclusive();
-    scenario("chaos_bhsw_i", |ctx| async move {
-        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
-            return Ok(());
-        };
-        tgt_blackhole_mid_swap(&ctx, &toxi, "chaos_bhsw_i", "w_items_direct", None).await
-    });
+    scenario(
+        "chaos_tgt_lost_write_holds_no_healthy_target",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_lost_write(&ctx, &toxi).await
+        },
+    );
 }
 
 /// #530: a target that stops answering while the declared-index pass has a statement in flight on
@@ -4103,15 +4438,22 @@ fn chaos_tgt_blackhole_mid_swap_incremental() {
 /// target. The view's new rows must reach `t2` while `t1` is still black-holed, and `t1`'s pending
 /// record must still name the index the pass owes it (#484). Once `t1` answers again, it must catch
 /// up, carry the index, and its record must clear.
-async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    const TAG: &str = "chaos_bhix";
+async fn tgt_blackhole_mid_index_pass(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
     const VIEW: &str = "w_items_bh";
     const INDEX: &str = "i_bh530";
-    let db = ctx.new_db(TAG).await?;
+    let (tag, tname) = match pg_server {
+        Some(_) => ("chaos_pg_bhix", PG_TARGET),
+        None => ("chaos_bhix", "t1"),
+    };
+    let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
-    let t2 = ctx.new_db(&format!("{TAG}_t2")).await?;
-    let t1 = ctx.new_db(&format!("{TAG}_t1")).await?;
-    let ids = setup_soak(&db, ctx.sub_seed(TAG), Sizes::tiny()).await?;
+    let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    let mut tgt = Target::open(ctx, toxi, &db, tag, pg_server).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
     // `w_items_direct`'s own SELECT, without its column list: the index is declared over a column
     // the view projects under the name the SELECT gives it.
     let specs = vec![ViewSpec::new(
@@ -4119,33 +4461,30 @@ async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         Kind::Incremental,
         "SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0",
     )
-    .with_targets("source,t1,t2")];
-    let p1 = toxi
-        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
-        .await?;
-    toxi.wait_listening(&p1).await?;
+    .with_targets(&format!("source,{tname},t2"))];
     let mut ov =
-        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+        toxi::proxied_target_env(&[(tname, tgt.dsn(), Some(tgt.proxy())), ("t2", &t2.dsn, None)])?;
     ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "2000".to_string()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
-    let tmysql: HashMap<String, Db> = [
-        ("t1".to_string(), t1.clone()),
-        ("t2".to_string(), t2.clone()),
-    ]
-    .into();
+    let mut tmysql: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
+    if let Some(t1) = tgt.mysql_db() {
+        tmysql.insert(tname.to_string(), t1.clone());
+    }
+    let tpg: HashMap<String, pg::PgDb> = match tgt.pg_db() {
+        Some(pgdb) => [(tname.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
         "initial build on all three targets",
     )
     .await?;
-    let mut gate = t1.conn().await?;
-    exec(&mut gate, "START TRANSACTION").await?;
-    scalar_i64(&mut gate, &format!("SELECT COUNT(*) FROM {}", ident(VIEW))).await?;
+    tgt.open_gate(VIEW, tag).await?;
     // The user's own edit: a follow-up statement appended to the definition, which the engine
     // reconciles online (no rebuild), on every target of the view.
     let mut c = db.conn().await?;
@@ -4158,34 +4497,29 @@ async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         ),
     )
     .await?;
-    let parked_sql = format!(
-        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-         WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'CREATE %INDEX%' \
-           AND p.`INFO` LIKE {} AND p.`STATE` LIKE '%metadata lock%'",
-        q(&format!("%{INDEX}%{}%{VIEW}%", t1.name)),
-    );
-    let poll = tokio::sync::Mutex::new(db.conn().await?);
-    let parked = || {
-        let (poll, sql) = (&poll, &parked_sql);
-        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
-    };
     wait_until(
-        "the index pass's CREATE INDEX on t1 to park on the test's metadata lock",
+        &format!(
+            "the index pass's build of {INDEX} on {tname} to park on the test's lock ({} target)",
+            if tgt.pg_db().is_some() {
+                "PostgreSQL"
+            } else {
+                "MySQL-family"
+            }
+        ),
         FAULT_BUDGET,
-        parked,
+        || tgt.parked(VIEW, &ParkKind::Index { name: INDEX }),
     )
     .await?;
     for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
-        toxi.arm(&p1, &Toxic::timeout(0).on(dir).named(name))
+        toxi.arm(tgt.proxy(), &Toxic::timeout(0).on(dir).named(name))
             .await?;
     }
     ensure!(
-        parked().await?,
-        "{TAG}: the CREATE INDEX on t1 left the gate before the black hole was read back, so this \
-         run proves nothing (the arm outlasted the pass's own lock_wait_timeout)"
+        tgt.parked(VIEW, &ParkKind::Index { name: INDEX }).await?,
+        "{tag}: the build of {INDEX} on {tname} left the gate before the black hole was read back, \
+         so this run proves nothing (the arm outlasted the pass's own lock_wait_timeout)"
     );
-    exec(&mut gate, "COMMIT").await?;
-    gate.disconnect().await.ok();
+    tgt.release().await?;
     // New rows, written after the pass's link died: the healthy targets owe them.
     let (stmts, _) = items_txn(&ids, 50);
     exec_all(&mut c, &stmts).await?;
@@ -4194,44 +4528,65 @@ async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         "t2",
         &t2,
         &specs,
-        "the view's healthy targets to take the new rows while t1 is black-holed (the index pass \
-         on t1 never returned)",
+        "the view's healthy targets to take the new rows while the proxied target is black-holed \
+         (the index pass on it never returned)",
         FAULT_BUDGET,
     )
     .await?;
-    // The pass asked t1 what it lacks before it sent the statement, and a target that went silent
-    // is no verdict: the record still says what the view runs without there.
+    // The state table is the source's, in both families: it is where the engine records what each
+    // target runs without, and a target that went silent mid-statement is no verdict about it.
+    let state = tokio::sync::Mutex::new(db.conn().await?);
     let pending_sql = format!(
         "SELECT COALESCE(CAST(`pending_indexes` AS CHAR), '') FROM `_lazyview_state` \
-         WHERE `name` = {} AND `target` = 't1'",
+         WHERE `name` = {} AND `target` = {}",
         q(VIEW),
+        q(tname),
     );
     let pending = || {
-        let (poll, sql) = (&poll, &pending_sql);
+        let (state, sql) = (&state, &pending_sql);
         async move {
-            let r = rows(&mut *poll.lock().await, sql).await?;
+            let r = rows(&mut *state.lock().await, sql).await?;
             Ok::<_, anyhow::Error>(r.into_iter().flatten().flatten().any(|v| v.contains(INDEX)))
         }
     };
     ensure!(
         pending().await?,
-        "{TAG}: t1's pending record does not name {INDEX} while t1 is black-holed: the index the \
-         pass owes a silent target must stay recorded (#484)"
+        "{tag}: {tname}'s pending record does not name {INDEX} while {tname} is black-holed: the \
+         index the pass owes a silent target must stay recorded (#484)"
     );
     for name in ["bh_up", "bh_down"] {
-        toxi.remove_toxic(&p1, name).await?;
+        toxi.remove_toxic(tgt.proxy(), name).await?;
     }
-    wait_target_exact(
-        &db,
-        "t1",
-        &t1,
-        &specs,
-        "t1 to catch up once it answers again",
+    if let Some(t1) = tgt.mysql_db() {
+        wait_target_exact(
+            &db,
+            tname,
+            t1,
+            &specs,
+            &format!("{tname} to catch up once it answers again"),
+            FAULT_BUDGET,
+        )
+        .await?;
+    } else {
+        wait_pg_target_exact(
+            &db,
+            &tpg,
+            &specs,
+            &format!("{tname} to catch up once it answers again"),
+            FAULT_BUDGET,
+        )
+        .await?;
+    }
+    wait_until(
+        &format!("{tname} to carry the declared index and its pending record to clear"),
         FAULT_BUDGET,
+        || async { Ok(tgt.carried(VIEW, INDEX).await? && !pending().await?) },
     )
     .await?;
-    let carried = |schema: &str| {
-        let (poll, schema) = (&poll, schema.to_string());
+    // The two MySQL-family seats, asked in the same way as the MySQL leg's target: they are schemas
+    // of the source's own server, so the catalog is read there.
+    let mysql_carried = |schema: String| {
+        let state = &state;
         async move {
             let sql = format!(
                 "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} \
@@ -4240,19 +4595,13 @@ async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
                 q(VIEW),
                 q(INDEX),
             );
-            Ok::<_, anyhow::Error>(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+            Ok::<_, anyhow::Error>(scalar_i64(&mut *state.lock().await, &sql).await? > 0)
         }
     };
-    wait_until(
-        "t1 to carry the declared index and its pending record to clear",
-        FAULT_BUDGET,
-        || async { Ok(carried(&t1.name).await? && !pending().await?) },
-    )
-    .await?;
     for (t, schema) in [("source", &db.name), ("t2", &t2.name)] {
         ensure!(
-            carried(schema).await?,
-            "{TAG}: {t} never got the declared {INDEX}"
+            mysql_carried(schema.clone()).await?,
+            "{tag}: {t} never got the declared {INDEX}"
         );
     }
     verify_targets(
@@ -4260,13 +4609,14 @@ async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "final, t1 answering again",
+        "final, the proxied target answering again",
     )
     .await?;
     eng.check_alive()?;
     eng.stop().await?;
+    tgt.drop_dbs().await?;
     Ok(())
 }
 
@@ -4277,14 +4627,39 @@ fn chaos_tgt_blackhole_mid_index_pass() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        tgt_blackhole_mid_index_pass(&ctx, &toxi).await
+        tgt_blackhole_mid_index_pass(&ctx, &toxi, None).await
+    });
+}
+
+/// #530 on a PostgreSQL target, the twin of [`chaos_tgt_blackhole_mid_index_pass`]: the declared-index
+/// pass's `CREATE INDEX CONCURRENTLY` swallowed by a black hole on the target that answers it (a
+/// `CONCURRENTLY` build is its own round trip on PostgreSQL and cannot run inside a transaction, so
+/// the statement that never returns is the same shape of debt there as MySQL's online `CREATE INDEX`
+/// is here — and an interrupted one leaves an INVALID index behind, which the pass that owes the index
+/// sweeps: see [`PgGate::carried`]).
+#[test]
+fn chaos_tgt_pg_blackhole_mid_index_pass() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_bhix") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_bhix", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_blackhole_mid_index_pass(&ctx, &toxi, pgs.first()).await
+        }
     });
 }
 
 /// #530 on the resume side (#542): the declared-index pass a START takes on the tables it resumes
-/// runs while its target answers, as the live pass does. Both passes are one function,
-/// `Engine::reconcile_target`, and #544 proved the live one; this proves the resume one, which a
-/// start reaches before the view is installed and before the loop runs.
+/// runs while its target answers, as the live pass does: this proves the resume one
+/// (`Engine::reconcile_target`), which a start reaches before the view is installed and before the
+/// loop runs. On a PostgreSQL target a start sends no index DDL (#782): it records the index as owed
+/// and the parked statement is the live pass's first one, so there the same body proves that the
+/// debt a START recorded survives a target that goes silent under it.
 ///
 /// The engine is stopped, a declaration is appended to the definition (a resume, not a rebuild,
 /// #471), and an open transaction on `t1`, opened directly and not through the proxy, reads the
@@ -4293,44 +4668,51 @@ fn chaos_tgt_blackhole_mid_index_pass() {
 /// [`tgt_blackhole_mid_index_pass`]: `t1` goes silent in both directions, the arm is read back, the
 /// statement is checked again to be still parked, and only then is the gate released.
 ///
-/// The start must go on without `t1`: the resume pass logs that `t1` gave no answer (the resume
-/// pass's own line, so the live pass cannot stand in for it), the view's new rows reach `t2` while
+/// The start must go on without `t1`: the pass that sent the statement logs that `t1` gave no answer
+/// (the resume pass's own line, so the live pass cannot stand in for it; on PostgreSQL the live
+/// pass's, and the resume pass's must be absent), the view's new rows reach `t2` while
 /// `t1` is black-holed, and `t1`'s pending record names the index. Once `t1` answers again, it must
 /// catch up, carry the index, and its record must clear.
-async fn tgt_blackhole_mid_resume_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    const TAG: &str = "chaos_bhrx";
+async fn tgt_blackhole_mid_resume_index_pass(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
     const VIEW: &str = "w_items_bhr";
     const INDEX: &str = "i_bh542";
-    let db = ctx.new_db(TAG).await?;
+    let (tag, tname) = match pg_server {
+        Some(_) => ("chaos_pg_bhrx", PG_TARGET),
+        None => ("chaos_bhrx", "t1"),
+    };
+    let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
-    let t2 = ctx.new_db(&format!("{TAG}_t2")).await?;
-    let t1 = ctx.new_db(&format!("{TAG}_t1")).await?;
-    let ids = setup_soak(&db, ctx.sub_seed(TAG), Sizes::tiny()).await?;
+    let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    let mut tgt = Target::open(ctx, toxi, &db, tag, pg_server).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
     let specs = vec![ViewSpec::new(
         VIEW,
         Kind::Incremental,
         "SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0",
     )
-    .with_targets("source,t1,t2")];
-    let p1 = toxi
-        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
-        .await?;
-    toxi.wait_listening(&p1).await?;
+    .with_targets(&format!("source,{tname},t2"))];
     let mut ov =
-        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+        toxi::proxied_target_env(&[(tname, tgt.dsn(), Some(tgt.proxy())), ("t2", &t2.dsn, None)])?;
     ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "2000".to_string()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
-    let tmysql: HashMap<String, Db> = [
-        ("t1".to_string(), t1.clone()),
-        ("t2".to_string(), t2.clone()),
-    ]
-    .into();
+    let mut tmysql: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
+    if let Some(t1) = tgt.mysql_db() {
+        tmysql.insert(tname.to_string(), t1.clone());
+    }
+    let tpg: HashMap<String, pg::PgDb> = match tgt.pg_db() {
+        Some(pgdb) => [(tname.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
         "initial build on all three targets",
     )
@@ -4348,55 +4730,55 @@ async fn tgt_blackhole_mid_resume_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<(
         ),
     )
     .await?;
-    let mut gate = t1.conn().await?;
-    exec(&mut gate, "START TRANSACTION").await?;
-    scalar_i64(&mut gate, &format!("SELECT COUNT(*) FROM {}", ident(VIEW))).await?;
+    // The gate opens before the start, so the first statement the resume pass sends to this target is
+    // the one that parks. On the PostgreSQL leg the gate session is the test's own connection to the
+    // target's database, which an engine restart cannot reach or disturb.
+    tgt.open_gate(VIEW, tag).await?;
     let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
-    let parked_sql = format!(
-        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-         WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'CREATE %INDEX%' \
-           AND p.`INFO` LIKE {} AND p.`STATE` LIKE '%metadata lock%'",
-        q(&format!("%{INDEX}%{}%{VIEW}%", t1.name)),
-    );
-    let poll = tokio::sync::Mutex::new(db.conn().await?);
-    let parked = || {
-        let (poll, sql) = (&poll, &parked_sql);
-        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
-    };
     wait_until(
-        "the resume pass's CREATE INDEX on t1 to park on the test's metadata lock",
+        &format!(
+            "the resume pass's build of {INDEX} on {tname} to park on the test's lock ({} target)",
+            if tgt.pg_db().is_some() {
+                "PostgreSQL"
+            } else {
+                "MySQL-family"
+            }
+        ),
         FAULT_BUDGET,
-        parked,
+        || tgt.parked(VIEW, &ParkKind::Index { name: INDEX }),
     )
     .await?;
     for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
-        toxi.arm(&p1, &Toxic::timeout(0).on(dir).named(name))
+        toxi.arm(tgt.proxy(), &Toxic::timeout(0).on(dir).named(name))
             .await?;
     }
     ensure!(
-        parked().await?,
-        "{TAG}: the CREATE INDEX on t1 left the gate before the black hole was read back, so this \
-         run proves nothing (the arm outlasted the pass's own lock_wait_timeout)"
+        tgt.parked(VIEW, &ParkKind::Index { name: INDEX }).await?,
+        "{tag}: the build of {INDEX} on {tname} left the gate before the black hole was read back, \
+         so this run proves nothing (the arm outlasted the pass's own lock_wait_timeout)"
     );
-    exec(&mut gate, "COMMIT").await?;
-    gate.disconnect().await.ok();
+    tgt.release().await?;
     let log = eng.log_path.clone();
+    const AT_RESUME: &str = "declared index reconcile at resume got no answer";
+    let gave_up = if tgt.pg_db().is_some() {
+        "declared index reconcile got no answer, retrying"
+    } else {
+        AT_RESUME
+    };
     wait_until(
-        "the resume pass to give up on the silent t1 (its own `got no answer` line)",
+        &format!("the pass to give up on the silent {tname} (its own `{gave_up}` line)"),
         FAULT_BUDGET,
         || {
             let log = &log;
-            async move {
-                Ok(log_lines_about(
-                    log,
-                    "target=t1",
-                    "declared index reconcile at resume got no answer",
-                ) > 0)
-            }
+            async move { Ok(log_lines_about(log, &format!("target={tname}"), gave_up) > 0) }
         },
     )
     .await
-    .with_context(|| format!("{TAG}: the start never got past t1's resume pass"))?;
+    .with_context(|| format!("{tag}: the start never got past {tname}'s index pass"))?;
+    ensure!(
+        tgt.pg_db().is_none() || log_lines_about(&log, &format!("target={tname}"), AT_RESUME) == 0,
+        "{tag}: the start itself sent index DDL to the PostgreSQL target {tname} (#782)"
+    );
     // New rows, written after the pass's link died: the healthy targets owe them.
     let (stmts, _) = items_txn(&ids, 50);
     exec_all(&mut c, &stmts).await?;
@@ -4405,42 +4787,61 @@ async fn tgt_blackhole_mid_resume_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<(
         "t2",
         &t2,
         &specs,
-        "the view's healthy targets to take the new rows while t1 is black-holed (the resume pass \
-         on t1 never returned)",
+        "the view's healthy targets to take the new rows while the proxied target is black-holed \
+         (the resume pass on it never returned)",
         FAULT_BUDGET,
     )
     .await?;
+    let state = tokio::sync::Mutex::new(db.conn().await?);
     let pending_sql = format!(
         "SELECT COALESCE(CAST(`pending_indexes` AS CHAR), '') FROM `_lazyview_state` \
-         WHERE `name` = {} AND `target` = 't1'",
+         WHERE `name` = {} AND `target` = {}",
         q(VIEW),
+        q(tname),
     );
     let pending = || {
-        let (poll, sql) = (&poll, &pending_sql);
+        let (state, sql) = (&state, &pending_sql);
         async move {
-            let r = rows(&mut *poll.lock().await, sql).await?;
+            let r = rows(&mut *state.lock().await, sql).await?;
             Ok::<_, anyhow::Error>(r.into_iter().flatten().flatten().any(|v| v.contains(INDEX)))
         }
     };
     ensure!(
         pending().await?,
-        "{TAG}: t1's pending record does not name {INDEX} while t1 is black-holed: the index the \
-         resume pass owes a silent target must stay recorded (#484)"
+        "{tag}: {tname}'s pending record does not name {INDEX} while {tname} is black-holed: the \
+         index the resume pass owes a silent target must stay recorded (#484)"
     );
     for name in ["bh_up", "bh_down"] {
-        toxi.remove_toxic(&p1, name).await?;
+        toxi.remove_toxic(tgt.proxy(), name).await?;
     }
-    wait_target_exact(
-        &db,
-        "t1",
-        &t1,
-        &specs,
-        "t1 to catch up once it answers again",
+    if let Some(t1) = tgt.mysql_db() {
+        wait_target_exact(
+            &db,
+            tname,
+            t1,
+            &specs,
+            &format!("{tname} to catch up once it answers again"),
+            FAULT_BUDGET,
+        )
+        .await?;
+    } else {
+        wait_pg_target_exact(
+            &db,
+            &tpg,
+            &specs,
+            &format!("{tname} to catch up once it answers again"),
+            FAULT_BUDGET,
+        )
+        .await?;
+    }
+    wait_until(
+        &format!("{tname} to carry the declared index and its pending record to clear"),
         FAULT_BUDGET,
+        || async { Ok(tgt.carried(VIEW, INDEX).await? && !pending().await?) },
     )
     .await?;
-    let carried = |schema: &str| {
-        let (poll, schema) = (&poll, schema.to_string());
+    let mysql_carried = |schema: String| {
+        let state = &state;
         async move {
             let sql = format!(
                 "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} \
@@ -4449,19 +4850,13 @@ async fn tgt_blackhole_mid_resume_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<(
                 q(VIEW),
                 q(INDEX),
             );
-            Ok::<_, anyhow::Error>(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+            Ok::<_, anyhow::Error>(scalar_i64(&mut *state.lock().await, &sql).await? > 0)
         }
     };
-    wait_until(
-        "t1 to carry the declared index and its pending record to clear",
-        FAULT_BUDGET,
-        || async { Ok(carried(&t1.name).await? && !pending().await?) },
-    )
-    .await?;
     for (t, schema) in [("source", &db.name), ("t2", &t2.name)] {
         ensure!(
-            carried(schema).await?,
-            "{TAG}: {t} never got the declared {INDEX}"
+            mysql_carried(schema.clone()).await?,
+            "{tag}: {t} never got the declared {INDEX}"
         );
     }
     verify_targets(
@@ -4469,13 +4864,14 @@ async fn tgt_blackhole_mid_resume_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<(
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "final, t1 answering again",
+        "final, the proxied target answering again",
     )
     .await?;
     eng.check_alive()?;
     eng.stop().await?;
+    tgt.drop_dbs().await?;
     Ok(())
 }
 
@@ -4486,7 +4882,28 @@ fn chaos_tgt_blackhole_mid_resume_index_pass() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        tgt_blackhole_mid_resume_index_pass(&ctx, &toxi).await
+        tgt_blackhole_mid_resume_index_pass(&ctx, &toxi, None).await
+    });
+}
+
+/// #542 on a PostgreSQL target, the twin of [`chaos_tgt_blackhole_mid_resume_index_pass`]: the index
+/// a START owes a resumed target, on `target/postgres`, its build parked by the test's gate and then
+/// swallowed by a black hole. The start only records the index (#782), so the statement and the
+/// `got no answer` line are the live pass's.
+#[test]
+fn chaos_tgt_pg_blackhole_mid_resume_index_pass() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_bhrx") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_bhrx", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_blackhole_mid_resume_index_pass(&ctx, &toxi, pgs.first()).await
+        }
     });
 }
 
@@ -4525,6 +4942,429 @@ async fn wait_target_exact(
         return Err(anyhow::anyhow!("{e}: {why}"));
     }
     Ok(())
+}
+
+/// [`check_views_pg_targets`] as a poll, the PostgreSQL twin of [`wait_target_exact`]: the same one
+/// bounded wait (one `wait_until`, the shared 50 ms cadence of `tests/common`), and the same "run the
+/// comparison once more at the deadline" so a failure names the rows the target is missing instead of
+/// only saying it disagreed. The rows themselves are compared by the oracle, never by a count read off
+/// a server view: `check_views_pg_targets` fetches the oracle from the source and the materialized
+/// table from the target's schema and diffs them as multisets.
+async fn wait_pg_target_exact(
+    src: &Db,
+    tpg: &HashMap<String, pg::PgDb>,
+    specs: &[ViewSpec],
+    what: &str,
+    budget: Duration,
+) -> Result<()> {
+    if let Err(e) = wait_until(what, budget, || async {
+        Ok(oracle::check_views_pg_targets(src, tpg, specs)
+            .await
+            .is_ok())
+    })
+    .await
+    {
+        let why = oracle::check_views_pg_targets(src, tpg, specs)
+            .await
+            .err()
+            .map_or_else(
+                || "it agrees again on the last check".to_string(),
+                |e| format!("{e:#}"),
+            );
+        return Err(anyhow::anyhow!("{e}: {why}"));
+    }
+    Ok(())
+}
+
+/// A PostgreSQL string literal, for the probes of [`PgGate`] and [`Target`]. Everything handed here
+/// is this file's own vocabulary — a schema from `pg::new_pg_db`, a view or index name from a
+/// constant, a `LIKE` pattern of letters, digits, `_`, `%` and spaces — so the literal needs no
+/// escape rules at all, and the assert is what lets the file say that instead of quietly reusing
+/// MySQL's [`q`], whose doubled backslashes a PostgreSQL standard-conforming string would read
+/// literally.
+fn pgq(s: &str) -> String {
+    assert!(
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b' ')),
+        "pgq is for this file's own identifiers and patterns, not for arbitrary text: {s:?}"
+    );
+    format!("'{s}'")
+}
+
+/// A PostgreSQL *identifier*, quoted for a position that wants one (`FROM {schema}.{view}`) rather
+/// than a string literal: the two are different productions, and `'schema'.'view'` in a `FROM` is a
+/// syntax error, not a name. Double-quoting is also what the engine's own DDL uses for this file's
+/// names, so the gate reads exactly the relation the run created. Same no-escape-rules vocabulary as
+/// [`pgq`].
+fn pgqi(s: &str) -> String {
+    assert!(
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "pgqi is for this file's own relation names, not for arbitrary text: {s:?}"
+    );
+    format!("\"{s}\"")
+}
+
+/// The gate and the parked-statement probe of a leg whose target answers on PostgreSQL — the twin of
+/// the `START TRANSACTION` + `SELECT COUNT(*)` session the `chaos_tgt_blackhole_mid_*` bodies open on
+/// a MySQL-family target.
+///
+/// One session shape serves both the swap and the index-build leg, exactly as it does on MySQL, and
+/// that is a measured fact and not an assumption: the probes in
+/// `tmp/lv-worker-pgt-03-pglock-probe*.sh` (2026-12-14, `postgres:17.12`, the digest CI pins) found
+/// an open transaction that only *reads* the table parks the swap's `ALTER TABLE ... RENAME TO` (which
+/// needs `ACCESS EXCLUSIVE`) on the relation lock, and parks `CREATE INDEX CONCURRENTLY` on its
+/// snapshot wait (`virtualxid`, the build waiting for a transaction older than its first pass). Both
+/// waits name the gate's backend in `pg_stat_activity`'s `pg_blocking_pids`, and the un-gated control
+/// of each finished inside the same window, so the probe below asks the precise question and not the
+/// loose one.
+///
+/// `pg_stat_activity` is a live-state view of the statements in flight, used here to prove that a
+/// statement exists and waits — never to count rows, which is the rule of `tests/common/pg.rs`; the
+/// view's *rows* are compared only by [`oracle::check_views_pg_targets`].
+struct PgGate {
+    /// The session that holds the table: `BEGIN` plus one read of the view's live table.
+    gate: PgClient,
+    /// Its backend's pid, so the probe can ask whether *this* session is the blocker.
+    pid: i32,
+    /// The probe's own session on the same database: `pg_stat_activity` reports only the backends of
+    /// the calling backend's database, so a session on `lvtest` would see neither this gate nor the
+    /// engine's statement for the run's target database.
+    poll: tokio::sync::Mutex<PgClient>,
+    schema: String,
+    view: String,
+}
+
+impl PgGate {
+    /// Opens the gate and its probe. `app` names both sessions in `pg_stat_activity` and in the
+    /// server's log, the way every other leg of this harness names its own backends
+    /// ([`pg::connect_named`]), which is what makes a backend that outlives a hung leg traceable to
+    /// the leg that opened it.
+    async fn open(pgdb: &pg::PgDb, view: &str, app: &str) -> Result<Self> {
+        let (s, v) = (pgqi(&pgdb.schema), pgqi(view));
+        let gate = pg::connect_named(&pgdb.dsn, &format!("{app}_gate"), false).await?;
+        // The statement is the MySQL leg's own, in the target family's quoting: a read of the live
+        // table, inside a transaction the leg keeps open until `commit`.
+        gate.batch_execute("BEGIN").await?;
+        gate.batch_execute(&format!("SELECT COUNT(*) FROM {s}.{v}"))
+            .await
+            .with_context(|| format!("reading {s}.{v} open, to hold it"))?;
+        let poll = pg::connect_named(&pgdb.dsn, &format!("{app}_poll"), true)
+            .await
+            .context("opening the pg_stat_activity probe session")?;
+        // Which backend the gate is, asked of the server itself: `pg_stat_activity` and
+        // `pg_blocking_pids` speak in pids, and the probe is only as strong as its ability to name
+        // the blocker. A statement of its own inside the gate's transaction, so it costs one round
+        // trip and no lock.
+        let pid: i32 = gate
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .context("asking the gate session which backend it is")?
+            .get(0);
+        Ok(Self {
+            gate,
+            pid,
+            poll: tokio::sync::Mutex::new(poll),
+            schema: pgdb.schema.clone(),
+            view: view.to_string(),
+        })
+    }
+
+    /// One look: does the target show the engine's statement for this view parked on *this* gate?
+    ///
+    /// The claim is as strong as the MySQL leg's `STATE LIKE '%metadata lock%'` and no weaker: an
+    /// active backend waiting on a lock, whose `pg_blocking_pids` include the gate's backend. The
+    /// measured un-gated control is what makes the second half necessary — a
+    /// `CREATE INDEX CONCURRENTLY` that nothing holds is briefly an active row of this very view, so
+    /// "some lock wait for that statement" would have let the leg pass on a gate that held nothing.
+    async fn parked(&self, pats: &[&str]) -> Result<bool> {
+        let mut sql = String::from(
+            "SELECT COUNT(*) FROM pg_catalog.pg_stat_activity a \
+             WHERE a.pid <> pg_backend_pid() AND a.state = 'active' \
+               AND a.wait_event_type = 'Lock' AND a.query LIKE ",
+        );
+        sql.push_str(&pgq(&format!("%{}%", self.view)));
+        for p in pats {
+            sql.push_str(" AND a.query LIKE ");
+            sql.push_str(&pgq(&format!("%{p}%")));
+        }
+        sql.push_str(&format!(
+            " AND pg_blocking_pids(a.pid) @> ARRAY[{}]::int[]",
+            self.pid
+        ));
+        let n: i64 = self.poll.lock().await.query_one(&sql, &[]).await?.get(0);
+        Ok(n > 0)
+    }
+
+    /// Whether the target's table carries the index, from the target's own catalog, under the name the
+    /// pass put it there under: a declaration reaches the server under the name it declares, and the
+    /// table's name only goes in front of it when another view of the same schema declares that name
+    /// too (`Naming::shared_for` in `target::decls`, the render of a shared name) — never for the
+    /// engine's own indexes, which is what `index_name` in `target::postgres` names. These legs declare
+    /// one index in a schema of one view, so the name here is the bare declaration, exactly as the
+    /// MySQL arm asks `information_schema` for it.
+    /// It asks for a *valid* index, not merely a row in the catalog: an interrupted
+    /// `CREATE INDEX CONCURRENTLY` leaves an INVALID one behind and the pass that owes the index is the
+    /// one that sweeps it (`converge_declarations`), so an INVALID leftover is the debt still owed,
+    /// not the debt paid.
+    async fn carried(&self, index: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT COUNT(*) FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = {} AND t.relname = {} AND c.relname = {} AND i.indisvalid",
+            pgq(&self.schema),
+            pgq(&self.view),
+            pgq(index),
+        );
+        let n: i64 = self.poll.lock().await.query_one(&sql, &[]).await?.get(0);
+        Ok(n > 0)
+    }
+
+    /// Releases the gate: the mirror of the MySQL leg's `COMMIT`. The server completes the parked
+    /// statement now, and its answer travels the link the scenario has already black-holed — which is
+    /// the whole point of the leg. The session itself ends with the leg, holding nothing.
+    async fn commit(&self) -> Result<()> {
+        self.gate
+            .batch_execute("COMMIT")
+            .await
+            .with_context(|| format!("committing the gate on {}.{}", self.schema, self.view))
+    }
+}
+
+/// Which of the engine's statements a `chaos_tgt_blackhole_mid_*` leg parks on its target, asked in
+/// the words each family uses for it: MySQL's `RENAME TABLE` and `CREATE INDEX` in
+/// `PROCESSLIST.INFO`, PostgreSQL's `ALTER TABLE ... RENAME TO` and `CREATE INDEX CONCURRENTLY` in
+/// `pg_stat_activity.query`.
+enum ParkKind {
+    /// The swap of a freshly built table into the view's name.
+    Swap,
+    /// The declared-index pass's online build of one declared index. The name is the declared one;
+    /// PostgreSQL's physical name carries it behind the table's name, so one name serves both.
+    Index { name: &'static str },
+}
+
+/// The target seat of a `chaos_tgt_blackhole_mid_*` leg, of either family: the target's own database,
+/// the proxy the engine reaches it through, the transaction that parks the engine's statement, and the
+/// probes that read the target's live-state view. The three `tgt_blackhole_mid_*` bodies drive one of
+/// these and say nothing about which family is under them — the split lives here, which is the shape
+/// [`tgt_blackhole`] and [`tgt_bandwidth`] have used since T8, taken far enough that the gates and the
+/// probes live on this side too.
+///
+/// The MySQL-family target is a schema of the source's own server (as it has always been in these
+/// bodies, which is why its `PROCESSLIST` is read on the source's connection); its PostgreSQL twin is
+/// a database of its own on the PostgreSQL server, which is why its probes ride a session of *that*
+/// database ([`PgGate`]) instead.
+enum Target {
+    /// `t1`: a second schema of the source's server, proxied under the label `t1`.
+    Mysql {
+        t1: Db,
+        p1: Proxy,
+        /// The source's connection: the server that hosts `t1`'s schema is the source's server, and
+        /// `information_schema.PROCESSLIST` is read there, as these bodies have always read it.
+        poll: tokio::sync::Mutex<Conn>,
+        /// The open transaction holding the view table's metadata lock.
+        gate: Option<Conn>,
+    },
+    /// `pg` ([`PG_TARGET`]): a database of the PostgreSQL server, proxied under the label `pgt1`
+    /// (the label [`tgt_blackhole`] gives its proxied PostgreSQL target).
+    Pg {
+        pgdb: pg::PgDb,
+        p1: Proxy,
+        /// Boxed for size, not for ownership: the gate holds two PostgreSQL clients, which would make
+        /// this variant the large one of the two (clippy's `large_enum_variant`), and a leg holds
+        /// exactly one `Target` and never copies it — the same reason the two readers of
+        /// `src/source/mod.rs` are allowed their size.
+        gate: Option<Box<PgGate>>,
+    },
+}
+
+impl Target {
+    /// Builds the seat: `t1` on the source's server, or — with a PostgreSQL server given — the
+    /// target's own database on that server, and the proxy the engine's connection to it goes
+    /// through. The gate is *not* opened here: the bodies open it at the moment their scenario needs
+    /// the engine's statement to be parkable ([`Target::open_gate`]).
+    async fn open(
+        ctx: &Ctx,
+        toxi: &Toxi,
+        db: &Db,
+        tag: &str,
+        pg_server: Option<&pg::Server>,
+    ) -> Result<Self> {
+        match pg_server {
+            None => {
+                let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+                let p1 = toxi
+                    .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+                    .await?;
+                toxi.wait_listening(&p1).await?;
+                Ok(Self::Mysql {
+                    t1,
+                    p1,
+                    poll: tokio::sync::Mutex::new(db.conn().await?),
+                    gate: None,
+                })
+            }
+            Some(s) => {
+                let pgdb = pg::new_pg_db(s, tag).await?;
+                let p1 = toxi.proxy(&db.name, "pgt1", &toxi::pg_upstream()).await?;
+                toxi.wait_listening(&p1).await?;
+                Ok(Self::Pg {
+                    pgdb,
+                    p1,
+                    gate: None,
+                })
+            }
+        }
+    }
+
+    /// What the engine calls this target, in `LAZYVIEW_TARGETS`, in `_lazyview_state.target` and in
+    /// its own log lines.
+    fn tname(&self) -> &'static str {
+        match self {
+            Self::Mysql { .. } => "t1",
+            Self::Pg { .. } => PG_TARGET,
+        }
+    }
+
+    /// The target's DSN, for `LAZYVIEW_TARGET_<NAME>_DSN` (through [`toxi::proxied_target_env`]).
+    fn dsn(&self) -> &str {
+        match self {
+            Self::Mysql { t1, .. } => &t1.dsn,
+            Self::Pg { pgdb, .. } => &pgdb.dsn,
+        }
+    }
+
+    fn proxy(&self) -> &Proxy {
+        match self {
+            Self::Mysql { p1, .. } | Self::Pg { p1, .. } => p1,
+        }
+    }
+
+    /// The MySQL-family seat, for the oracle's target map.
+    fn mysql_db(&self) -> Option<&Db> {
+        match self {
+            Self::Mysql { t1, .. } => Some(t1),
+            Self::Pg { .. } => None,
+        }
+    }
+
+    /// The PostgreSQL seat, for the same map's PostgreSQL half.
+    fn pg_db(&self) -> Option<&pg::PgDb> {
+        match self {
+            Self::Pg { pgdb, .. } => Some(pgdb),
+            Self::Mysql { .. } => None,
+        }
+    }
+
+    /// Opens the gate: the transaction that holds the view's table so the engine's statement queues
+    /// behind it. Both families are opened by reading the live table inside a transaction; what each
+    /// read holds is the target server's business and is [`PgGate`]'s measured fact on the PostgreSQL
+    /// side, not this file's assumption.
+    async fn open_gate(&mut self, view: &str, app: &str) -> Result<()> {
+        match self {
+            Self::Mysql { t1, gate, .. } => {
+                let mut c = t1.conn().await?;
+                exec(&mut c, "START TRANSACTION").await?;
+                scalar_i64(&mut c, &format!("SELECT COUNT(*) FROM {}", ident(view))).await?;
+                *gate = Some(c);
+            }
+            Self::Pg { pgdb, gate, .. } => {
+                *gate = Some(Box::new(PgGate::open(pgdb, view, app).await?));
+            }
+        }
+        Ok(())
+    }
+
+    /// Is the engine's statement parked on the gate? One look at the family's own live-state view.
+    async fn parked(&self, view: &str, kind: &ParkKind) -> Result<bool> {
+        match self {
+            Self::Mysql { t1, poll, .. } => {
+                let (info, like) = match kind {
+                    ParkKind::Swap => ("RENAME TABLE%", format!("%{}%{view}%", t1.name)),
+                    ParkKind::Index { name } => {
+                        ("CREATE %INDEX%", format!("%{name}%{}%{view}%", t1.name))
+                    }
+                };
+                let sql = format!(
+                    "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+                     WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE {} AND p.`INFO` LIKE {} \
+                       AND p.`STATE` LIKE '%metadata lock%'",
+                    q(info),
+                    q(&like),
+                );
+                Ok(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+            }
+            Self::Pg { gate, .. } => {
+                let Some(g) = gate.as_ref() else {
+                    anyhow::bail!("{}: the gate was never opened", self.tname());
+                };
+                let pats: Vec<&str> = match kind {
+                    ParkKind::Swap => vec!["ALTER TABLE", "RENAME TO"],
+                    ParkKind::Index { name } => vec!["CREATE INDEX CONCURRENTLY", name],
+                };
+                g.parked(&pats).await
+            }
+        }
+    }
+
+    /// Releases the gate, which is the moment the scenario's fault becomes real: the server completes
+    /// the parked statement and its answer goes into the black hole.
+    ///
+    /// The MySQL leg's session is closed with the release, as it always was. The PostgreSQL leg's is
+    /// not: the same session carries the leg's probes (`carried` below runs after the release, when the
+    /// leg waits for the index to appear), and a committed, idle-in-transaction-free session holds
+    /// nothing, so keeping it open costs the server one backend and buys the leg one less connection
+    /// race to reason about.
+    async fn release(&mut self) -> Result<()> {
+        match self {
+            Self::Mysql { gate, .. } => {
+                if let Some(mut c) = gate.take() {
+                    exec(&mut c, "COMMIT").await?;
+                    c.disconnect().await.ok();
+                }
+                Ok(())
+            }
+            Self::Pg { gate, .. } => {
+                if let Some(g) = gate.as_ref() {
+                    g.commit().await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the target's own table carries the declared index (see [`PgGate::carried`] for the
+    /// PostgreSQL side, and `information_schema.STATISTICS` for the MySQL one — both read where the
+    /// index lives, never from an engine-side promise).
+    async fn carried(&self, view: &str, index: &str) -> Result<bool> {
+        match self {
+            Self::Mysql { poll, t1, .. } => {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} \
+                     AND TABLE_NAME = {} AND INDEX_NAME = {}",
+                    q(&t1.name),
+                    q(view),
+                    q(index),
+                );
+                Ok(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+            }
+            Self::Pg { gate, .. } => match gate.as_ref() {
+                // The gate session is also the probe's, and it outlives the release (see
+                // `release`), so a leg that never opened one has nothing to ask.
+                Some(g) => g.carried(index).await,
+                None => Ok(false),
+            },
+        }
+    }
+
+    /// Drops what the leg created on the PostgreSQL server. MySQL-family schemas go with the run.
+    async fn drop_dbs(&self) -> Result<()> {
+        match self {
+            Self::Pg { pgdb, .. } => pg::drop_dbs(std::slice::from_ref(pgdb)).await,
+            Self::Mysql { .. } => Ok(()),
+        }
+    }
 }
 
 /// #7 against a PostgreSQL target (T8, plan §6): the black hole on `lv_<s>_pgt1`, upstream
@@ -4771,6 +5611,26 @@ fn chaos_tgt_pg_bandwidth_starvation() {
     });
 }
 
+/// The row poll of the #768 arming gate: does the engine's cursor carry `marker` — the GTID of
+/// the last transaction the injector committed? It owns its connection for the same reason the
+/// row polls of `lifecycle`'s whole-cursor leg do: `wait_until` polls an `FnMut() -> Fut`, and
+/// a future cannot borrow out of the closure call that produced it, so a poll reconnects on a
+/// DSN it owns and reads the row once more per 50 ms turn.
+async fn cursor_carries(
+    dsn: String,
+    instance: String,
+    marker: String,
+    flavor: lazyview::source::Flavor,
+) -> Result<bool> {
+    let mut c = connect(&dsn).await?;
+    let back = lazyview::meta::load_position(&mut c, &instance, flavor).await?;
+    c.disconnect().await.ok();
+    Ok(back
+        .as_ref()
+        .and_then(|cur| cur.gtid())
+        .is_some_and(|g| g.contains(marker.as_str())))
+}
+
 /// CI run 45446296665's `chaos_both_sides` red, made deliberate: the fragmentation that matters
 /// there is not only the link's, it is the **set's**. `chaos_both_sides_fragmented` below puts a
 /// one-byte-per-2 ms link in front of an engine whose consumed set is a fresh server's — a few
@@ -4840,6 +5700,7 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
         .await?;
         let mut c = db.conn().await?;
         let maria = db.flavor.starts_with("mariadb");
+        let _mysql = !maria;
         let flavor = if maria {
             lazyview::source::Flavor::MariaDb
         } else {
@@ -4902,6 +5763,84 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
                 "the saved cursor reached only {saved} bytes after {groups} transactions: below the \
                  size the CI leg was carrying, so this leg would be pricing a save anyone could afford"
             );
+            // #768, and the owner's convergence rule for reliability tests (2026-11-26): a toxic
+            // does not go in mid-catch-up. `fragment_gtid_stream` stops on the row's size, checked
+            // every 200 injected transactions, while the engine saves every
+            // `LAZYVIEW_POSITION_PERSIST_MS` = 200 ms — so when it returns, the run has usually
+            // consumed the last of the fragmentation into memory but not yet written it, and its
+            // next flush owes a whole-cursor rewrite of the now 75–92 KB set. That rewrite is
+            // priced by the probe [`Engine::price_set_write`] takes for it on the link as it is
+            // *before* the statement, and `Engine::persist_position` waits for the statement at
+            // the end of the flush (`src/engine/flush.rs`). Arming the slicer in the few
+            // milliseconds between the probe's answer and the statement's bytes reaching the link
+            // leaves a rewrite priced at ~0.6 s to pay 2 ms a byte (~167 s) with the apply loop
+            // waiting on it: `flushes` frozen, `applied` never reaching the soak — CI run
+            // 49215128465's red, forced 3/3 red by the widened-gap diagnosis. So the writers are
+            // stopped here (the injector is done, the soak has not started) and the leg waits for
+            // the run to converge before arming — bounded, on the shared poll helpers, no sleep:
+            // the engine applies through the server's position, and the row carries the last
+            // transaction the injector committed. The row carrying it is the engine's own word
+            // that the rewrite is over: the whole row goes in one statement (ruling:
+            // `pair_publishes_the_rows_set`), so the row can name that GTID only once the
+            // whole-cursor statement has committed — its bytes are already across the honest
+            // link. And nothing arms a rewrite after that: only a foreign commit does (#587 — the
+            // run's own saves and fence heartbeats do not), and no foreign commit follows before
+            // the soak. From here the engine is silent until the slicer is in, and every rewrite
+            // the soak then owes is priced by a probe taken on the sliced link — exactly the
+            // question ruling (A) of #356 asks. Neither wait is a courtesy: a run that never
+            // catches up fails this leg here, with the numbers it waited on.
+            let pos = server_position(&mut c).await?;
+            let pos_txt = pos.to_string();
+            eng.wait_applied(&pos, t_catchup()).await.with_context(|| {
+                format!(
+                    "chaos_frag_cursor: after the fragmentation stopped ({groups} transactions, a \
+                     {saved}-byte cursor) the engine never applied through the server's position \
+                     {pos_txt} within {:?} — the slicer may only be armed at convergence (#768), \
+                     and the floor this wait tracks is the one the save takes: a run parked behind \
+                     a rewrite it cannot afford, or one holding a rewrite in flight, fails here \
+                     with the numbers it waited on",
+                    t_catchup()
+                )
+            })?;
+            // The marker the row has to name: the MySQL family's injector committed the odd gnos
+            // `1, 3, …` of one uuid, so the last transaction is `{FRAG_INJECT_UUID}:{gno}`; the
+            // MariaDB half takes one fresh domain per transaction, so the last is the interval
+            // the row renders as `{base}-<server>-1-1` — the domain alone is the word to look
+            // for. Each appears in the row's `[g=…]` only once a save has rendered the set the
+            // reader holds after consuming it (rendering happens at the save, in order).
+            let marker = if maria {
+                format!("{}-", FRAG_DOMAIN_BASE + groups as u64 - 1)
+            } else {
+                format!("{FRAG_INJECT_UUID}:{}", groups * 2 - 1)
+            };
+            let (dsn, inst) = (db.dsn.clone(), instance.clone());
+            let (marker_in, marker_what, marker_after) =
+                (marker.clone(), marker.clone(), marker.clone());
+            wait_until(
+                &format!("the row's cursor to carry the last injected transaction ({marker_what})"),
+                t_catchup(),
+                move || {
+                    let (dsn, inst, marker) = (dsn.clone(), inst.clone(), marker_in.clone());
+                    async move { cursor_carries(dsn, inst, marker, flavor).await }
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "chaos_frag_cursor: the engine applied through {pos_txt} but the row never \
+                     carried the whole consumed set (no save naming the last injected transaction \
+                     {marker_after} arrived within {:?}): the run still owed its whole-cursor \
+                     rewrite, and arming the slicer now is the race of #768 — the rewrite would be \
+                     priced on the honest link and paid at 2 ms a byte on the sliced one",
+                    t_catchup()
+                )
+            })?;
+            ctx.log(format!(
+                "chaos_frag_cursor: at convergence before the arm — applied through {pos_txt}, \
+                 the row's {saved}-byte cursor carries the last injected transaction ({marker}): \
+                 no rewrite is owed, so every rewrite the run now owes is priced by a probe on \
+                 the sliced link"
+            ));
         } else {
             ctx.log(format!(
                 "no GTIDs on this server, so there is no set to grow: this leg prices the {}-byte \
@@ -4909,6 +5848,19 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
                 saved,
                 row_cursor.map_or_else(|| "no cursor yet".to_string(), |c| c.to_string())
             ));
+            // The same convergence rule, as far as it reaches with no set: nothing multi-kilobyte
+            // can be owed (the only save here is the ~60-byte file/pos pair the leg below proves
+            // moved), but the toxic still goes in only with the writers stopped and the run
+            // applied through the server's position — the owner's rule, not a courtesy.
+            let pos = server_position(&mut c).await?;
+            eng.wait_applied(&pos, t_catchup())
+                .await
+                .with_context(|| format!(
+                    "chaos_frag_cursor: with no GTIDs on this server the engine still never applied \
+                     through the server's position {pos} within {:?} before the slicer was armed \
+                     (#768's convergence rule: no toxic mid-catch-up)",
+                    t_catchup()
+                ))?;
         }
         let before = eng.snapshot();
         // One byte every 2 ms, both ways, on the link the saves ride.
@@ -5039,21 +5991,13 @@ const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 /// not need to prove twice. 200 rows are 200 unit keys = 3200 B at the engine's own estimate.
 const LAG_BULK_ROWS: usize = 200;
 
-/// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
-/// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
-/// (view, target, where) and printed with the total against the gauge. Read back from the log and not
-/// from the maps on purpose: the question a red asks is "who holds these bytes according to the
-/// engine", and run 3 of issue #335 is the case this pins — the gauge said 10 432 B, the named holders
-/// said 8 288 B, and the 2 144 B between them were the group a detached catch-up holds OUTSIDE the
-/// map, which the old per-entry line never printed. A residual in this string is the tick's cadence
-/// (the gauge moved since the last line), which is why the engine's own measure is pinned by the unit
-/// test `every_held_byte_is_attributed_to_its_view_and_target`, where the two are one computation.
-fn lag_holders(eng: &Engine) -> String {
-    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
-    // The LAST tick's block only: one tick prints its holders as consecutive lines, and the union of
-    // every tick since the process started would count the same target twice once its group moved from
-    // the map to a claim (`at Map` and `at Claim` for the same (view, target)), which is not what the
-    // gauge holds at any one moment.
+/// The rows of the engine's own attribution, read from the LAST tick's block only: one tick prints
+/// its holders as consecutive lines, and the union of every tick since the process started would
+/// count the same target twice once its group moved from the map to a claim (`at Map` and `at Claim`
+/// for the same (view, target)), which is not what the gauge holds at any one moment. One entry per
+/// (view, target, where) with the most bytes it was seen holding in that tick, zero-byte entries
+/// dropped (an entry that holds nothing is not a holder).
+fn lag_tick_rows(log: &str) -> Vec<((String, String, String), usize)> {
     let mut block: Vec<String> = Vec::new();
     let mut last: Vec<String> = Vec::new();
     for line in log.lines() {
@@ -5081,17 +6025,33 @@ fn lag_holders(eng: &Engine) -> String {
         let key = (field("view="), field("target="), field("held_at="));
         best.insert(key.clone(), best.get(&key).copied().unwrap_or(0).max(bytes));
     }
-    let mut rows: Vec<String> = best
-        .iter()
-        .map(|((v, t, at), b)| format!("{v}/{t} {b} B at {at}"))
-        .collect();
+    let mut rows: Vec<((String, String, String), usize)> = best.into_iter().collect();
     rows.sort();
-    let named: usize = best.values().sum();
+    rows
+}
+
+/// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
+/// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), as [`lag_tick_rows`] reads
+/// them, printed with the total against the gauge. Read back from the log and not from the maps on
+/// purpose: the question a red asks is "who holds these bytes according to the engine", and run 3 of
+/// issue #335 is the case this pins — the gauge said 10 432 B, the named holders said 8 288 B, and the
+/// 2 144 B between them were the group a detached catch-up holds OUTSIDE the map, which the old
+/// per-entry line never printed. A `RESIDUAL` in this string is the tick's cadence (the two are read
+/// one after the other, so the gauge moved since the last line), which is why the engine's own measure
+/// is pinned by the unit test `every_held_byte_is_attributed_to_its_view_and_target`, where the two
+/// are one computation.
+fn lag_holders(eng: &Engine) -> String {
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    let rows = lag_tick_rows(&log);
+    let named: usize = rows.iter().map(|(_, b)| b).sum();
     let gauge = lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held) as usize;
     let mut s = if rows.is_empty() {
         "the engine named no holder".to_string()
     } else {
-        rows.join(", ")
+        rows.iter()
+            .map(|((v, t, at), b)| format!("{v}/{t} {b} B at {at}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     s.push_str(&format!(
         " = {named} B named of {gauge} B on the gauge{}",
@@ -5102,6 +6062,30 @@ fn lag_holders(eng: &Engine) -> String {
         }
     ));
     s
+}
+
+/// Whether the engine's own attribution lines name `target` as holding keys right now (the last
+/// tick). This is where a fan of two families is judged: the keys a cut link is holding must be
+/// printed against the target that owns the cut link, and the target that answers must never appear
+/// as their holder. A bound that cannot say whose keys these are cannot blame the right one for them
+/// either — which is the property the PostgreSQL twins of the lag trio ask for.
+fn lag_holds_for(eng: &Engine, target: &str) -> bool {
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    lag_tick_rows(&log)
+        .iter()
+        .any(|((_, t, _), _)| t.as_str() == target)
+}
+
+/// How many times the engine's own lines ended a behind entry's whole-view debt for THIS target by
+/// name (`lag_release`, `src/engine/lag.rs`). Beside [`lag_shed_report`] this is the bound's account
+/// of whom it acted on: a release naming the target that answers is the bound ending the wait of an
+/// entry it was never asked about.
+fn lag_releases_for(log: &str, target: &str) -> usize {
+    log.lines()
+        .filter(|l| {
+            l.contains("its catch-up build never landed") && l.contains(&format!("target={target}"))
+        })
+        .count()
 }
 
 /// The bound's own decisions for this engine, in the order it made them, one `view/target action`
@@ -5208,20 +6192,54 @@ fn lag_decision_summary(eng: &Engine) -> String {
 /// returns, the behind target catches up from what it was kept (`target caught up` for t1,
 /// `target_catchups` >= 1, the buffer back to zero) and BOTH targets are exact, with no incremental
 /// view rebuilt.
-async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    let tag = "chaos_tgt_lag_bound";
+/// The PG leg's own two lines, both about the target that ANSWERS: the engine's attribution names the
+/// cut MySQL target and never the PostgreSQL one (`lag_holds_for`: keys held for a dead link must be
+/// printed against the target that owns it), and with the writers stopped and the fault still in
+/// place the PostgreSQL target is exact against the oracle — the same claim the MySQL leg makes about
+/// `t2`, for the family whose write path is `tokio-postgres`. Both are bounded condition waits on the
+/// engine's own observables; nothing here compares while writes are running.
+async fn tgt_lag_bound_keeps_the_reader(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    let (tag, seats) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_lag_bound", "source,t1,t2,pg"),
+        None => ("chaos_tgt_lag_bound", "source,t1,t2"),
+    };
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    // The bystander of the other family (pg-parity row 4): in the fan, healthy, never faulted. The
+    // scenario's claim is that the bound's keep half is taken against ONE target and nobody else
+    // pays for it, and with a PostgreSQL target beside `t1` that claim covers the family whose write
+    // path is not `mysql_async`.
+    let pgdb = match pg_server {
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tplb").await?;
+            // The line the grid counts as a PostgreSQL leg that ran for real (tests/common/pg.rs):
+            // this scenario's whole point is the seat of the other family, so its absence would mean
+            // the case ran as the MySQL scenario under a PostgreSQL name.
+            pg::leg_ran(tag, PG_TARGET, s);
+            Some(pgdb)
+        }
+        None => None,
+    };
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
-    let specs = chaos_specs("source,t1,t2");
+    let specs = chaos_specs(seats);
     let p1 = toxi
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
     toxi.wait_listening(&p1).await?;
-    let mut ov =
-        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    let mut targets: Vec<(&str, &str, Option<&Proxy>)> = vec![
+        ("t1", t1.dsn.as_str(), Some(&p1)),
+        ("t2", t2.dsn.as_str(), None),
+    ];
+    if let Some(pgdb) = &pgdb {
+        targets.push((PG_TARGET, pgdb.dsn.as_str(), None));
+    }
+    let mut ov = toxi::proxied_target_env(&targets)?;
     for (k, v) in [
         ("LAZYVIEW_HEARTBEAT_MS", "200"),
         ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
@@ -5260,14 +6278,39 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         ("t2".to_string(), t2.clone()),
     ]
     .into();
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(PG_TARGET.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
+    // The witness of the bystander: which seats the engine was told to maintain at all. A PG leg
+    // whose PostgreSQL seat was lost to a bad name would run this whole scenario on two MySQL
+    // targets and still be green, so the fan is printed, not assumed — past the capture, so a CI
+    // PASS of this case carries it too.
+    measured(format!(
+        "{tag}: fan — LAZYVIEW_TARGETS={}, oracle seats: mysql [{}]{}",
+        targets
+            .iter()
+            .map(|(n, _, _)| *n)
+            .collect::<Vec<_>>()
+            .join(","),
+        tmysql.keys().cloned().collect::<Vec<_>>().join(","),
+        if tpg.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", postgresql [{}]",
+                tpg.keys().cloned().collect::<Vec<_>>().join(",")
+            )
+        }
+    ));
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "initial build on both targets",
+        "initial build on every seat",
     )
     .await?;
     let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_w"), 400);
@@ -5354,6 +6397,26 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         eng.applied()
     ));
     eng.check_alive()?;
+    // The bystander's own half of the row's property, from the engine's own account of the bytes:
+    // whoever holds the keys a dead link is owed, it is NOT the PostgreSQL target of the same fan.
+    // Bounded wait on the engine's attribution (the housekeeping tick prints it while the cut holds),
+    // never a fixed window: `t1` is behind for the whole of it and the writers still run.
+    if !tpg.is_empty() {
+        wait_until(
+            "the engine to attribute the held keys to t1 and never to the PostgreSQL target (a \
+             bound that cannot say whose keys these are will blame the wrong one for them)",
+            FAULT_BUDGET,
+            || async { Ok(lag_holds_for(&eng, "t1") && !lag_holds_for(&eng, PG_TARGET)) },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "{tag}: the engine never named t1 as the holder of the behind-target keys without \
+                 also naming the PostgreSQL target: {}",
+                lag_holders(&eng)
+            )
+        })?;
+    }
     // The writers stop, `t1` stays cut: what the healthy target was owed over the whole stream is
     // now a fixed amount, and this is the assertion the first version of the scenario tried to say
     // with `applied` (which `lag_floor` pins at t1's position by design, so it cannot move while t1
@@ -5376,6 +6439,29 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         },
     )
     .await?;
+    // …and the same claim for the seat of the other family, compared at convergence (the writers are
+    // stopped, and the engine has applied what the stream carried): the PostgreSQL target is exact
+    // while the MySQL target beside it is still owed its keys. Red here means the flush stopped
+    // serving the target that answers as soon as a target of the OTHER family fell behind.
+    if let Some(pgseat) = &pgdb {
+        let tpg_only: HashMap<String, pg::PgDb> = [(PG_TARGET.to_string(), pgseat.clone())].into();
+        wait_until(
+            "the PostgreSQL target to be exact with the MySQL target still cut (a MySQL target's \
+             lag may not hold anything back from the target that answers)",
+            FAULT_BUDGET,
+            || {
+                let db = db.clone();
+                let specs = specs.clone();
+                let tpg_only = tpg_only.clone();
+                async move {
+                    Ok(oracle::check_views_pg_targets(&db, &tpg_only, &specs)
+                        .await
+                        .is_ok())
+                }
+            },
+        )
+        .await?;
+    }
     let d = eng.snapshot().since(&before);
     ensure!(
         d.lag_keys_dropped == 0,
@@ -5420,19 +6506,47 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         "{tag}: the bound's keep half was not observed end to end: {}",
         fmt_snapshot(&d)
     );
+    // And the bystander stayed a bystander to the end: the bound never dropped a key set for it and
+    // never ended a whole-view debt of its own — every action it took named `t1`, the target whose
+    // link was cut. (The counters above already say nothing was shed or released at all; this is the
+    // same rule read from the lines the engine is REQUIRED to write, per target by name.)
+    if !tpg.is_empty() {
+        let (pg_sets, pg_released) = (
+            lag_shed_report(&log, PG_TARGET).0,
+            lag_releases_for(&log, PG_TARGET),
+        );
+        measured(format!(
+            "{tag}: the bystander end to end — {PG_TARGET} shed {pg_sets} key set(s) and released \
+             {pg_released} whole-view debt(s) while t1 was behind and then caught up; shed for t1 \
+             {}; held at the end by: {}",
+            lag_shed_report(&log, "t1").0,
+            lag_holders(&eng),
+        ));
+        ensure!(
+            pg_sets == 0 && pg_released == 0,
+            "{tag}: the bound acted on the PostgreSQL target of a fan in which only t1's link was \
+             cut: {pg_sets} key set(s) shed for it, {pg_released} whole-view debt(s) released for \
+             it. Held at the end by: {}; decisions: {}",
+            lag_holders(&eng),
+            lag_decisions(&eng)
+        );
+    }
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "both targets exact after the catch-up",
+        "every seat exact after the catch-up",
     )
     .await?;
     assert_no_rebuilds(&eng, &db, &specs, &before, "chaos_tgt_lag_bound")?;
     eng.check_alive()?;
     eng.stop().await?;
+    if let Some(pgdb) = &pgdb {
+        pg::drop_dbs(std::slice::from_ref(pgdb)).await?;
+    }
     Ok(())
 }
 
@@ -5444,7 +6558,31 @@ fn chaos_tgt_lag_bound_keeps_healthy_targets() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        tgt_lag_bound_keeps_the_reader(&ctx, &toxi).await
+        tgt_lag_bound_keeps_the_reader(&ctx, &toxi, None).await
+    });
+}
+
+/// pg-parity row 4 (C19), the same keep half with a PostgreSQL target in the fan: `t1`'s link is the
+/// one cut, so the scenario's question is what the bound does about the target that ANSWERS. The
+/// engine must attribute the behind target's keys to `t1` alone, keep `pg` applied as the stream
+/// comes (compared at convergence, writers stopped, `t1` still cut), and shed and release nothing for
+/// it. Skips, not fails, with no server in `LAZYVIEW_TEST_PG_DSNS` (C1's shape); the
+/// `chaos scenarios (postgres target)` step runs it with `LAZYVIEW_TEST_REQUIRE_PG=1`, where a
+/// missing target is a FAILED test.
+#[test]
+fn chaos_tgt_pg_lag_bound_keeps_healthy_targets() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_lag_bound") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_lag_bound", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_lag_bound_keeps_the_reader(&ctx, &toxi, pgs.first()).await
+        }
     });
 }
 
@@ -5458,20 +6596,53 @@ fn chaos_tgt_lag_bound_keeps_healthy_targets() {
 /// reader, and the saved position is not pinned behind keys that no longer exist), ends with the
 /// buffer at zero (`lag_keys_dropped` >= 1 says who emptied it), keeps `t2` exact against its
 /// oracle, answers the drop with no rebuild of any incremental view, and keeps beating.
-async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    let tag = "chaos_tgt_lag_never";
+async fn tgt_lag_never_returns(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    let (tag, seats) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_lag_never", "source,t1,t2,pg"),
+        None => ("chaos_tgt_lag_never", "source,t1,t2"),
+    };
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    // The second target that never comes back (pg-parity row 4, C20): the same fault on the seat
+    // whose write path is `tokio-postgres`, so the shed and the release are decisions the engine must
+    // take FOR a PostgreSQL target and say by name — while `t2`, still answering, is the bystander
+    // none of those lines may name.
+    let pgdb = match pg_server {
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tpln").await?;
+            // Here the PostgreSQL seat is the target that never comes back, so the line says whose
+            // keys the bound is required to shed and release by name.
+            pg::leg_ran(tag, PG_TARGET, s);
+            Some(pgdb)
+        }
+        None => None,
+    };
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
-    let specs = chaos_specs("source,t1,t2");
+    let specs = chaos_specs(seats);
     let p1 = toxi
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
     toxi.wait_listening(&p1).await?;
-    let mut ov =
-        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    let mut targets: Vec<(&str, &str, Option<&Proxy>)> = vec![
+        ("t1", t1.dsn.as_str(), Some(&p1)),
+        ("t2", t2.dsn.as_str(), None),
+    ];
+    // Proxied, because here the PostgreSQL seat is a cut target and not a bystander.
+    let p2 = match &pgdb {
+        Some(_) => Some(toxi.proxy(&db.name, "pgt1", &toxi::pg_upstream()).await?),
+        None => None,
+    };
+    if let (Some(p2), Some(pgdb)) = (&p2, &pgdb) {
+        toxi.wait_listening(p2).await?;
+        targets.push((PG_TARGET, pgdb.dsn.as_str(), Some(p2)));
+    }
+    let mut ov = toxi::proxied_target_env(&targets)?;
     for (k, v) in [
         ("LAZYVIEW_HEARTBEAT_MS", "200"),
         ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
@@ -5495,14 +6666,36 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         ("t2".to_string(), t2.clone()),
     ]
     .into();
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(PG_TARGET.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
+    measured(format!(
+        "{tag}: fan — LAZYVIEW_TARGETS={}, cut seats [t1{}]{}; oracle seat that must keep working: \
+         t2",
+        targets
+            .iter()
+            .map(|(n, _, _)| *n)
+            .collect::<Vec<_>>()
+            .join(","),
+        if tpg.is_empty() {
+            String::new()
+        } else {
+            format!(",{PG_TARGET}")
+        },
+        match pgdb.as_ref() {
+            Some(d) => format!(" (its seat: {PG_TARGET} → {})", d.schema),
+            None => String::new(),
+        }
+    ));
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "initial build on both targets",
+        "initial build on every seat",
     )
     .await?;
     let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_w"), 400);
@@ -5526,6 +6719,16 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         &Toxic::reset_peer(300).on(Dir::Upstream).named("never"),
     )
     .await?;
+    // The second seat gone forever, on the same rule and the same arm (pg-parity row 4): from here
+    // the bound has to act on a target whose write path is `tokio-postgres`, and say whose keys it
+    // took. `t2` is the seat that keeps answering, and it is the one none of those lines may name.
+    if let Some(p2) = &p2 {
+        toxi.arm(
+            p2,
+            &Toxic::reset_peer(300).on(Dir::Upstream).named("neverpg"),
+        )
+        .await?;
+    }
     // The bound acts on that one target: its key sets are shed, once per set, and reported.
     wait_until(
         "the never-returning target's keys to be shed by the executor hook (the bound does not \
@@ -5537,6 +6740,25 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         },
     )
     .await?;
+    // …and in the PostgreSQL leg, on EACH of the two gone targets by name: the counter alone cannot
+    // tell a bound that shed both from one that shed only the MySQL target and silently held the
+    // other's keys until the release. The line is the one `Engine::lag_shed_to_build` must write.
+    if !tpg.is_empty() {
+        wait_until(
+            &format!(
+                "the bound to shed the PostgreSQL target's own key sets and name {PG_TARGET} doing \
+                 it (the bound does not act on a target of the other family, or its fault never \
+                 landed)"
+            ),
+            FAULT_BUDGET,
+            || {
+                let eng_log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+                let sets = lag_shed_report(&eng_log, PG_TARGET).0;
+                async move { Ok(sets >= 1) }
+            },
+        )
+        .await?;
+    }
     let d = eng.snapshot().since(&before);
     ctx.log(format!(
         "{tag}: t1 never returns — {} key set(s) shed, {} B still held, held by: {}, per-target budget \
@@ -5550,6 +6772,22 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         lag_decisions(&eng),
         lag_decision_summary(&eng)
     ));
+    // The PostgreSQL seat's own account of the same cut, in the record whether or not the assertions
+    // below pass: what the engine said about `pg`, beside what it said about `t1`. `measured` writes
+    // past libtest's capture, so a PASSING run carries it too — the number a reader needs to judge
+    // the leg without re-running it.
+    if !tpg.is_empty() {
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
+        measured(format!(
+            "{tag}: the second gone seat — {PG_TARGET}: {pg_sets} key set(s) shed for it, \
+             {pg_bytes} B freed on the lines that name it, released for it {}; for t1 released {}; \
+             held now by: {}",
+            lag_releases_for(&log, PG_TARGET),
+            lag_releases_for(&log, "t1"),
+            lag_holders(&eng),
+        ));
+    }
     eng.check_alive()?;
     // The stream is still running and the healthy target is still being applied: the whole rest of
     // it lands, with `t1` gone forever. This is the assertion the unbounded hold could not pass —
@@ -5604,8 +6842,40 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         named_releases >= 1,
         "{tag}: the held bytes drained to zero with t1 still gone, but no line named the target whose          whole-view debt was dropped: the wait can only end by a release the engine said out loud"
     );
+    // The PostgreSQL seat of the same fault, held to the same two requirements: the keys it was owed
+    // were dropped FOR IT by name, and its whole-view debt ended by a line that says so. A leg that
+    // only proves the MySQL side of a mixed fan is the gap this row exists to close.
+    if !tpg.is_empty() {
+        let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
+        ensure!(
+            pg_sets >= 1 && pg_bytes > 0,
+            "{tag}: the PostgreSQL target was cut for the whole scenario and the bound shed \
+             {pg_sets} key set(s) ({pg_bytes} B) for it: either the fault never landed on its link \
+             or its keys were never counted as held. Decisions: {}",
+            lag_decisions(&eng)
+        );
+        ensure!(
+            lag_releases_for(&log, PG_TARGET) >= 1,
+            "{tag}: the held bytes drained to zero with the PostgreSQL target still gone, but no \
+             line named whose whole-view debt was dropped there: the wait can only end by a \
+             release the engine said out loud"
+        );
+    }
+    // Neither stage of the bound ever touched the seat that kept answering. This is the row's
+    // property in its sharpest form: with another family's target lagging (and here, gone) beside
+    // it, a shed or a release naming `t2` would be the bound blaming a bystander.
+    let (t2_sets, t2_released) = (lag_shed_report(&log, "t2").0, lag_releases_for(&log, "t2"));
+    ensure!(
+        t2_sets == 0 && t2_released == 0,
+        "{tag}: the bound acted on t2, the one target whose link was never cut: {t2_sets} key \
+         set(s) shed for it, {t2_released} whole-view debt(s) released for it. Held at the end by: \
+         {}; decisions: {}",
+        lag_holders(&eng),
+        lag_decisions(&eng)
+    );
     // The target that never faulted is exact against its oracle, and no incremental view was
-    // rebuilt to get there: a dropped key set is reported, never answered with a build.
+    // rebuilt to get there: a dropped key set is reported, never answered with a build. The two gone
+    // seats are NOT compared — their links stayed cut, so their tables are owed what they never got.
     let t2only: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
     wait_until(
         "t2 to be exact with t1 gone forever",
@@ -5620,7 +6890,13 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         &t2only,
         &HashMap::new(),
         &specs,
-        "t2 exact with t1 gone",
+        if tpg.is_empty() {
+            "t2 exact with t1 gone"
+        } else {
+            // The PostgreSQL seat is NOT compared here: its link stayed cut for the whole scenario,
+            // so its tables are owed what they never got — like t1's, which no leg compares either.
+            "t2 exact with t1 and pg gone"
+        },
     )
     .await?;
     let d = eng.snapshot().since(&before);
@@ -5640,6 +6916,9 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     assert_no_rebuilds(&eng, &db, &specs, &before, "chaos_tgt_lag_never")?;
     eng.check_alive()?;
     eng.stop().await?;
+    if let Some(pgdb) = &pgdb {
+        pg::drop_dbs(std::slice::from_ref(pgdb)).await?;
+    }
     Ok(())
 }
 
@@ -5651,7 +6930,32 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        tgt_lag_never_returns(&ctx, &toxi).await
+        tgt_lag_never_returns(&ctx, &toxi, None).await
+    });
+}
+
+/// pg-parity row 4 (C20): the never-returning half with a PostgreSQL target in the fan, cut beside
+/// `t1`. Two things the MySQL leg cannot say: the bound takes its decisions FOR a PostgreSQL target
+/// too (its key sets are shed and its whole-view debt released, each named in the engine's own
+/// lines — a counter that moved would not say whose they were), and the seat that keeps answering is
+/// never the one blamed: `t2` appears in no shed and no release line, absorbs the whole stream after
+/// both cuts, and is exact against its oracle with both gone. Skips, not fails, with no server in
+/// `LAZYVIEW_TEST_PG_DSNS`; the `chaos scenarios (postgres target)` step runs it under
+/// `LAZYVIEW_TEST_REQUIRE_PG=1`, where a missing target is a FAILED test.
+#[test]
+fn chaos_tgt_pg_lag_never_returns_sheds_one_target() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_lag_never") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_lag_never", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_lag_never_returns(&ctx, &toxi, pgs.first()).await
+        }
     });
 }
 
@@ -5704,23 +7008,34 @@ fn lag_shed_report(log: &str, target: &str) -> (usize, u64) {
 /// size that bulk makes them; the `Full`-mode view of [`chaos_specs`] is filtered out of the
 /// scenario's set (see the note at its `specs`), because the drop arm is never asked about a whole
 /// view's entry and that view's own catch-up is an engine question of its own.
-#[test]
-fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
-    let _one = toxi::exclusive();
-    scenario("chaos_tgt_lag_drop", |ctx| async move {
-        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
-            return Ok(());
-        };
-        tgt_lag_drop_refresh_sheds(&ctx, &toxi).await
-    });
-}
-
-async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    let tag = "chaos_tgt_lag_drop";
+async fn tgt_lag_drop_refresh_sheds(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    let (tag, seats) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_lag_drop", "source,t1,t2,pg"),
+        None => ("chaos_tgt_lag_drop", "source,t1,t2"),
+    };
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    // The bystander of the other family (pg-parity row 4, C21): the sharpest arm of the row's
+    // property. This is the one arm that throws a lagging target's refresh away at the INSTANT its
+    // keys pass the budget rather than at the next tick, so it is where a bound that mistook a
+    // healthy PostgreSQL target for the behind one would show up first — as a refresh lost and a
+    // view sitting at stale rows on the seat that never faulted.
+    let pgdb = match pg_server {
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tpld").await?;
+            // The seat that must never be blamed by the arm that acts on the instant (pg-parity
+            // row 4, C21): the line says it was really in the fan for this run.
+            pg::leg_ran(tag, PG_TARGET, s);
+            Some(pgdb)
+        }
+        None => None,
+    };
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
     // The `Full`-mode views are not part of this premise and are not in this scenario's set:
     // their entry is owed the WHOLE view (`all`), the bound is never asked for such an entry
@@ -5732,7 +7047,7 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     // pins the reported position for as long as the engine is willing to wait. A view this
     // scenario can neither drop nor fill has no business deciding whether its `wait_applied`
     // passes, so it is filtered here and the wedge is reported as the engine finding it is.
-    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+    let specs: Vec<ViewSpec> = chaos_specs(seats)
         .into_iter()
         .filter(|s| s.kind != Kind::Full)
         .collect();
@@ -5745,8 +7060,14 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
     toxi.wait_listening(&p1).await?;
-    let mut ov =
-        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    let mut targets: Vec<(&str, &str, Option<&Proxy>)> = vec![
+        ("t1", t1.dsn.as_str(), Some(&p1)),
+        ("t2", t2.dsn.as_str(), None),
+    ];
+    if let Some(pgdb) = &pgdb {
+        targets.push((PG_TARGET, pgdb.dsn.as_str(), None));
+    }
+    let mut ov = toxi::proxied_target_env(&targets)?;
     for (k, v) in [
         ("LAZYVIEW_HEARTBEAT_MS", "200"),
         ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
@@ -5776,14 +7097,32 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         ("t2".to_string(), t2.clone()),
     ]
     .into();
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(PG_TARGET.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
+    measured(format!(
+        "{tag}: fan — LAZYVIEW_TARGETS={}, cut seat [t1], oracle seats that must never be blamed: \
+         t2{}",
+        targets
+            .iter()
+            .map(|(n, _, _)| *n)
+            .collect::<Vec<_>>()
+            .join(","),
+        if tpg.is_empty() {
+            String::new()
+        } else {
+            format!(", {PG_TARGET} (→ {})", pgdb.as_ref().unwrap().schema)
+        }
+    ));
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "initial build on both targets",
+        "initial build on every seat",
     )
     .await?;
     let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_w"), 400);
@@ -5904,6 +7243,44 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         eng.cfg.lag_hold_max,
         lag_decisions(&eng),
     ));
+    // The moment the row is about, for the seat of the other family: this is the instant the bound
+    // throws a lagging target's refresh away WITHOUT waiting for its share or its deadline, so it is
+    // where a bound that mistook a healthy PostgreSQL target for the behind one would land. Nothing
+    // it writes may name `pg`, and the engine's attribution of the held bytes must name t1 alone.
+    // Bounded wait on the attribution (the housekeeping tick prints it while the cut holds) — no
+    // fixed window.
+    if !tpg.is_empty() {
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
+        measured(format!(
+            "{tag}: the drop at the bystander — t1 shed {sets} key set(s) / {freed} B at the cut; \
+             {PG_TARGET} shed {pg_sets} key set(s) / {pg_bytes} B, and the held bytes are \
+             attributed to: {}",
+            lag_holders(&eng),
+        ));
+        ensure!(
+            pg_sets == 0 && pg_bytes == 0,
+            "{tag}: the drop arm shed {pg_sets} key set(s) ({pg_bytes} B) for {PG_TARGET}, the seat \
+             whose link was never cut — a refresh thrown away for a target that is not behind. \
+             Decisions: {}",
+            lag_decisions(&eng)
+        );
+        wait_until(
+            "the engine to attribute the held keys to t1 and never to the PostgreSQL target (the \
+             drop arm acts on the instant, so a bound that cannot say whose keys these are will \
+             drop a healthy seat's refresh with it)",
+            FAULT_BUDGET,
+            || async { Ok(lag_holds_for(&eng, "t1") && !lag_holds_for(&eng, PG_TARGET)) },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "{tag}: the engine never named t1 as the holder of the behind-target keys without \
+                 also naming the PostgreSQL target: {}",
+                lag_holders(&eng)
+            )
+        })?;
+    }
     // The stream runs beside the drop: one target behind never holds the shared reader (guard
     // S4) — events and flushes keep advancing while t1 is owed its fill. The pressure starts
     // again here, AFTER the shed was measured: it is what the guard watches the pipeline for, and
@@ -6014,20 +7391,77 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         "{tag}: the drop-and-refresh arm was not observed end to end: {}",
         fmt_snapshot(&d)
     );
+    // The bystander's own line for the sharpest arm of the row: the drop acted on the instant, and
+    // still named only the target whose link was cut — no key set of the PostgreSQL seat thrown
+    // away, and none of its whole-view debts ended by a release. Its rows are compared below: a
+    // refresh dropped for a target that is not behind would sit there at stale values.
+    if !tpg.is_empty() {
+        let (pg_sets, pg_bytes) = lag_shed_report(&log, PG_TARGET);
+        let pg_released = lag_releases_for(&log, PG_TARGET);
+        ensure!(
+            pg_sets == 0 && pg_bytes == 0 && pg_released == 0,
+            "{tag}: the drop arm acted on {PG_TARGET}, the seat whose link was never cut: \
+             {pg_sets} key set(s) ({pg_bytes} B) shed for it, {pg_released} whole-view debt(s) \
+             released for it. Held at the end by: {}; decisions: {}",
+            lag_holders(&eng),
+            lag_decisions(&eng)
+        );
+    }
     verify_targets(
         ctx,
         &mut eng,
         &db,
         &tmysql,
-        &HashMap::new(),
+        &tpg,
         &specs,
-        "both targets exact after the dropped target's fill",
+        "every seat exact after the dropped target's fill",
     )
     .await?;
     assert_no_rebuilds(&eng, &db, &specs, &before, "chaos_tgt_lag_drop")?;
     eng.check_alive()?;
     eng.stop().await?;
+    if let Some(pgdb) = &pgdb {
+        pg::drop_dbs(std::slice::from_ref(pgdb)).await?;
+    }
     Ok(())
+}
+
+/// R-01 / M3: `drop_refresh` decides at the moment the budget is passed, not one tick later.
+#[test]
+fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
+    let _one = toxi::exclusive();
+    scenario("chaos_tgt_lag_drop", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_lag_drop_refresh_sheds(&ctx, &toxi, None).await
+    });
+}
+
+/// pg-parity row 4 (C21): the `drop_refresh` arm — the one that throws a lagging target's refresh
+/// away the INSTANT its keys pass the budget, without waiting for its share or its deadline — with a
+/// PostgreSQL target seated beside the cut one. That instant is where a bound that mistook a healthy
+/// target of the other family for the behind one would land, so the PG leg demands of it: the shed
+/// lines name `t1` alone, the engine's attribution of the held bytes names `t1` alone, `pg` is shed
+/// and released nothing in the engine's own lines, and `pg` is exact against the oracle at
+/// convergence — a refresh dropped for a target that is not behind would sit at stale rows. Skips,
+/// not fails, with no server in `LAZYVIEW_TEST_PG_DSNS`; the `chaos scenarios (postgres target)`
+/// step runs it under `LAZYVIEW_TEST_REQUIRE_PG=1`, where a missing target is a FAILED test.
+#[test]
+fn chaos_tgt_pg_lag_drop_refresh_sheds_at_once() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_lag_drop") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_lag_drop", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_lag_drop_refresh_sheds(&ctx, &toxi, pgs.first()).await
+        }
+    });
 }
 
 /// #645: the whole-view catch-up of a Full-mode view onto a target that answers, but slowly.

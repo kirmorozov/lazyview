@@ -163,7 +163,20 @@ tests/soak.rs                            base lts slow soak soak30
 tests/targets.rs                         base lts slow multi pgall
 tests/regressions.rs                     base lts slow multi
 tests/regressions/*                      base lts slow multi
-tests/supervisor.rs                      base lts slow supoff
+# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): four of its cases run
+# over BOTH target families -- sup_hot_units_converge_without_reordering (the hot-unit convergence
+# case the row names), sup_timed_out_writes_are_fenced (the zombie fence, whose PostgreSQL form
+# is pg_terminate_backend) and the two dead-target cases of #789 -- so the route is the one tests/indexes.rs, tests/xa.rs and
+# tests/bench_throughput.rs below use. The LEGS line further down keeps every sup_* name in the
+# cells (their MySQL-family legs, exactly as before row 9 -- the row names cells, so the cells never
+# --skip them) and hands the same filter to integration-pg, whose step supervisor (postgres target)
+# runs those legs with the views materialized on a PostgreSQL server; where no such server exists
+# the leg logs a note through tests/common/mod.rs Ctx::log instead of printing a SKIP, so the skip
+# guard of #285 has nothing to read in a cell. Rule 2 of the self-test fails a rule narrowed back to
+# base lts slow supoff: a change to this suite would then stop running the PostgreSQL legs while the
+# cells stayed green (the #588 shard-D class seen from the other side). No apostrophe in this block:
+# it sits inside the single-quoted MAP assignment.
+tests/supervisor.rs                      base lts slow supoff pg
 tests/binlog_stream.rs                   base lts slow cluster
 tests/failover_source.rs                 base cluster
 # the read endpoint suite (PR G2, read-endpoint plan section 7): every case of this binary
@@ -331,6 +344,42 @@ tests/xa.rs                              base lts slow pg
 # base lts slow, because a change to this suite would then stop running the leg while the cells
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/bench_throughput.rs                base lts slow pg
+# the exclusive suite (pg-parity inventory row 5, R9): one leg of it,
+# exclusive_tgt_pg_target_server_restart_is_not_fatal, restarts a PostgreSQL TARGET container,
+# and the only job with the pair for it (mysql84 next to pg17) is integration-pg: the LEGS line
+# below hands the name there and the ci.yml step "exclusive suite (postgres target)" runs it
+# by name with a PG-LEG count pin (the tests/common/pg.rs leg_ran line, the indexes/bench
+# shape). The rest of the binary stays in the cells excl shard (its per-flavor loop) exactly as
+# before, and the rule is widened past the tests/* line because rule 2 fails a rule narrowed
+# back to base lts slow: a change to the suite would then stop running the leg while the cells
+# stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
+tests/exclusive.rs                       base lts slow pgall
+# the efficiency budgets (pg-parity inventory row 7, P4, 2026-12-14): each of the six cases now
+# measures the same work over BOTH target families, so the route is the one tests/indexes.rs,
+# tests/xa.rs and tests/bench_throughput.rs above use. The LEGS line below keeps the six names in
+# the cells (their MySQL-family legs, exactly as before row 7 -- the row names cells, so the cells
+# never --skip them) and hands the same filter to integration-pg, whose step efficiency (postgres
+# target) runs them with the views materialized on a PostgreSQL server; where no such server
+# exists the leg logs a note through tests/common/mod.rs Ctx::log instead of printing a SKIP, so
+# the skip guard of #285 has nothing to read in a cell. Rule 2 of the self-test fails a rule
+# narrowed back to base lts slow: a change to this suite would then stop running the PostgreSQL
+# leg while the cells stayed green (the #588 shard-D class seen from the other side, as for
+# tests/xa.rs above). No apostrophe in this block: it sits inside a single-quoted assignment.
+tests/efficiency.rs                      base lts slow pg
+# the lag trio and the statistics contract (pg-parity row 8, O2/P5, 2026-12-14): four tests of
+# two suites gained a PostgreSQL-TARGET family leg (the fan writes to pg, the source stays MySQL),
+# and the only job with that pair (mysql84 next to pg17) is integration-pg: the LEGS lines below
+# hand the four names to it and the two ci.yml steps "health (postgres target)" and
+# "view_stats (postgres target)" run them by name with the PG-LEG pins. The units split by the
+# shape of each test, and the LEGS comment above tells the whole story: the three health rows keep
+# cells in their units (their MySQL leg is a full scenario that must keep running in every cell,
+# so --skips leaves them alone), while view_stats_balance_follows_a_postgres_target names pg alone
+# the way tests/xa.rs above does, because that test has no MySQL leg at all and a cell would read
+# its note-only pass as a green that measured nothing. Rule 2 refuses a rule narrowed back to
+# base lts slow: a change to either suite would then stop running the pg legs while the cells
+# stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
+tests/health.rs                          base lts slow pg
+tests/view_stats.rs                      base lts slow pg
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -384,6 +433,13 @@ src/mv.rs                                base groups pg multi
 # orders a chunk, so the same routes as src/mv.rs above (self-test rule 1 needs a line here)
 src/mv/order.rs                          base groups pg multi
 src/mv/collate.rs                        base groups pg multi
+# the write the target refused for a duplicate key while the chunk still holds the write that frees
+# its value (#661): the half of the same write path as src/mv/order.rs above -- the chunk ordered by
+# the target index, the refused row written again after the statements that freed its value -- so the
+# same routes as its two siblings, and the live proof of it on a real target is the by-name leg
+# target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk of integration-pg (self-test
+# rule 1 needs a line here, the same way the collate pair two lines up does)
+src/mv/defer.rs                          base groups pg multi
 src/exec.rs                              base groups pg multi
 src/accumulate.rs                        base groups pg
 src/cascade.rs                           base groups pg
@@ -624,10 +680,13 @@ src/lib.rs                               base lts
 # The SQL audit (task_e8ea84d243ab, 2026-12-10) adds the lib leg row below:
 # `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
 # setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
-# reconcile and its INVALID sweep, the write statements, the fence), run by name per major by the
-# ci.yml step "target-side live SQL leg" of integration-pg with LAZYVIEW_TEST_REQUIRE_PG=1 (every
-# major on the full tier, the newest GA on fast). `pg` and not `pgall`: integration-pg-multi runs
-# no such step, and naming it would claim a cell that does not read these tests.
+# reconcile and its INVALID sweep, the write statements, the fence, and the write of a declared
+# UNIQUE the target refuses on a value the chunk frees (#661) — the one leg of the row that needs a
+# nondeterministic collation and so says SKIP when a server cannot make one — run by name per major
+# by the ci.yml step "target-side live SQL leg" of integration-pg with LAZYVIEW_TEST_REQUIRE_PG=1
+# (every major on the full tier, the newest GA on fast). `pg` and not `pgall`:
+# integration-pg-multi runs no such step, and naming it would claim a cell that does not read these
+# tests.
 # The PostgreSQL-as-source rows (the `pgsrc_*` suite legs and the `lib pgsrc::*::`,
 # `lib dialect::postgres::tests::` and `lib source::postgres::cursor::tests::` filters of the same
 # job) are NOT written here: each leg is a file of scripts/pgsrc-legs.d/ and legs() splices
@@ -661,6 +720,98 @@ src/lib.rs                               base lts
 # suite, and the nightly table (nightly.yml) stays the advisory report it is. The suite's own rule
 # gained `pg` (the shape of tests/indexes.rs and tests/xa.rs above) so rule 2 routes a change to
 # this suite to the job that runs its PostgreSQL leg.
+# exclusive_tgt_pg_target_server_restart_is_not_fatal (pg-parity inventory row 5, R9) is the same
+# shape one step further: the PostgreSQL TARGET server restart, proven where the pair exists —
+# mysql84 next to pg17 in integration-pg, the ci.yml step "exclusive suite (postgres target)",
+# require-by-name plus a PG-LEG count pin (the shape of the indexes, XA and bench legs above) and a
+# refusal of any SKIP line for the test. The excl shard loop of the cells keeps the rest of
+# tests/exclusive.rs exactly as it was and runs this name with it skipped, because a cell has no
+# PostgreSQL server at all: tests/exclusive.rs gates the leg on
+# LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container> and, in a run that claims a PostgreSQL target
+# (LAZYVIEW_TEST_REQUIRE_PG=1), skipping is what strict turns into a failure — the leg cannot pass
+# vacuously. The file's rule above gained `pgall` for the same reason rule 2 asks it of
+# tests/indexes.rs.
+# efficiency_* (pg-parity inventory row 7, P4, 2026-12-14): the six statement-count and work-budget
+# cases of tests/efficiency.rs, measured over BOTH target families. Unlike every other row here the
+# SAME filter is a leg of two jobs, because each case body now runs twice: once with the views on the
+# MySQL-family source — what these budgets judged before row 7, and what the integration cells still
+# run, which is why the row names `cells` (skips() above drops a leg from the cells only when a `*`
+# row of that binary lacks `cells`, and neither applies here) — and once with the views on a
+# PostgreSQL target, which is the ci.yml step "efficiency (postgres target)" of integration-pg:
+# mysql84 next to pg17 on the full tier and pg19 on the fast one, the pair the throughput leg above
+# uses, with LAZYVIEW_TEST_STRICT=efficiency_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is
+# a FAILED test instead of a skip, the six names required BY NAME, and the PG-LEG count pin of the
+# indexes step above (tests/common/pg.rs leg_ran) refusing a run where no case ever reached a server
+# — the vacuous-green class row 1 found, which a budget test is exactly the tool to catch, since
+# mv_queries is bumped both by src/mv.rs and by src/target/postgres.rs and only this step sets the
+# second path running. A cell has no PostgreSQL target to point a view at, and there the leg must say
+# so WITHOUT a SKIP line: the cells hold these six names for their MySQL proof, and the skip guard of
+# #285 reads a SKIP in a job that holds the test as a red with no allowlist (run 47557707367), so
+# tests/efficiency.rs pg_target_or_note logs a note through Ctx::log — the shape of tests/indexes.rs
+# pg_target_or_note, whose own rule gained `pg` the same way.
+# sup_* (pg-parity inventory row 9, V2, 2026-12-14): the supervisor suite, whose decisions -- which
+# units to refresh, in which order, with how many writes in flight -- have never been made for a
+# PostgreSQL target, because nothing in tests/supervisor.rs named one. Two cases now run one shared
+# case body over BOTH families (the case_both / with_pg shape of tests/indexes.rs, its
+# pg_target_or_note included): the hot-unit convergence case the row names and the zombie-fence case.
+# The two dead-target cases of #789 joined them the same way.
+# The ci.yml step "supervisor (postgres target)" of integration-pg runs them -- mysql84 next to pg17
+# on the full tier and pg19 on the fast one, the pair the throughput leg above uses -- with
+# LAZYVIEW_TEST_STRICT=sup_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is a FAILED test, the
+# libtest names required BY NAME, and the PG-LEG count pin of the indexes step above
+# (tests/common/pg.rs leg_ran) refusing a run where neither case ever reached a server: the
+# vacuous-green class row 1 found, which this suite is exactly the tool to catch, because
+# supervisor_zombie_kills is bumped from the same supervisor tail for both target families
+# (src/supervisor.rs:1818) and only this step puts a PostgreSQL target behind it. Unlike every other
+# row here the SAME filter is a leg of two jobs, because each of the two case bodies runs twice: once
+# with the views on the MySQL-family source -- what every cell of the grid has always run, and what
+# the integration cells still run, which is why the row names `cells` (skips() above drops a leg from
+# the cells only when a `*` row of that binary lacks `cells`, and neither row here does) -- and once
+# with them on a PostgreSQL target. A cell has no PostgreSQL target to point a view at, and there the
+# leg must say so WITHOUT a SKIP line: the cells hold these names for their MySQL proof, and the skip
+# guard of #285 reads a SKIP in a job that holds the test as a red with no allowlist (run
+# 47557707367), so tests/supervisor.rs pg_target_or_note logs a note through Ctx::log -- the shape of
+# tests/indexes.rs pg_target_or_note, whose own rule gained `pg` the same way. The whole-view refresh
+# strategy has no leg here on purpose: src/engine/sweep.rs still answers
+# SweepRound::Whole(NonMysqlTarget) for a target that is not MySQL-family, so the chunked-cursor case
+# of this suite cannot hold on a PostgreSQL target until row 6 lands, and a leg that asserted it would
+# be a green that measured the refusal.
+# The lag trio and the statistics contract (pg-parity inventory row 8, O2/P5, 2026-12-14): the
+# four rows at the bottom of this table hand one PostgreSQL-TARGET family leg of each of four
+# tests to integration-pg — lag_grows_while_the_reader_is_held, lag_reports_the_gap_after_a_restart
+# and alert_rules_behind_source_and_paused_reader (the lag gauge, the held reader and the shipped
+# LazyviewViewBehindSource rule with the view's table on PostgreSQL) and
+# view_stats_balance_follows_a_postgres_target (scripts/stats-check.sh's balance contract over a
+# PostgreSQL target). The ci.yml steps "health (postgres target)" and "view_stats (postgres
+# target)" run them by name with REQUIRE_PG=1 plus a STRICT naming them (a lost server or opt-in
+# is a FAILED test, tests/health.rs and tests/view_stats.rs pg_target_or_note), each required BY
+# NAME, and one PG-LEG line per test (tests/common/pg.rs leg_ran) pinned — the discipline of the
+# XA, bench and indexes legs above. The units differ between the two halves, and the difference is
+# the shape of each test. The three health rows keep `cells` IN them: those tests are MySQL
+# subjects first, their MySQL leg is a full scenario that must keep running in every cell on every
+# flavor (the --skips rule above leaves a row whose units name cells alone), and the PostgreSQL
+# leg is the added family dimension beside it. The view_stats row names `pg` ALONE, the way tests/xa.rs
+# and bench_throughput_pg_target above do: view_stats_balance_follows_a_postgres_target has NO
+# MySQL leg — its whole body is the target leg — so with no target published it notes why and
+# returns Ok, and Ctx::log is the harness's captured stdout (a passing test's notes are hidden), so
+# in a MySQL cell it would be a green that measured nothing. --skips therefore filters it out of
+# the cells (a harness ctx.skip would print SKIP and red this job's own skip guard instead: the #285
+# rule, run 47557707367), and the only run of it is the step above, where LAZYVIEW_TEST_REQUIRE_PG=1
+# turns a missing target into a FAILED test instead of a note. The two suites' MAP rows above gained
+# `pg` for rule 2, which is what keeps each of these four legs running somewhere on a change.
+
+# idx_pg_interrupted_index_build_converges_after_restart (#278 pg-parity row 2, 2026-12-14) is the
+# twin of idx_pg_concurrently_invalid_swept two rows below and takes the same routing for the same
+# reason: its subject is a CREATE INDEX CONCURRENTLY on a PostgreSQL TARGET that the engine loses to
+# kill -9, so no cell has a server it could run against. A cell would only print a SKIP, and
+# STRICT=idx_ (the indexes step of shard D) turns a SKIP of an idx_ test into a FAILED one — a red
+# that says nothing about the feature, the run 47557707367 class of the xa leg above. It is a leg of
+# pg and pgall: the ci.yml step "indexes (postgres target)" of integration-pg runs it for real, on
+# the mysql84 next to pg17 (full tier) or pg19 (fast tier) pair that step already boots, and counts
+# its PG-LEG line with the rest (tests/common/pg.rs leg_ran, and the n > 0 refusal of that step).
+# Shard D filters it by name in its own step, where the comment at the step says why.
+# idx_pg_restart_serves_while_owed_builds_wait (#782) is routed the same way for the same reason: its
+# subject is the index DDL a restarted engine owes a PostgreSQL TARGET.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -693,6 +844,8 @@ read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
+indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
+indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 indexes             idx_pg_index_ddl_lock_wait_does_not_stall_writes  pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
@@ -700,6 +853,13 @@ tls_harness         common::                                        none tests/c
 tls_harness         *                                               -
 xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
 bench_throughput    bench_throughput_pg_target                                          pg
+exclusive             exclusive_tgt_pg_target_server_restart_is_not_fatal                 pgall
+efficiency          efficiency_                                                          cells pg
+supervisor          sup_                                                    cells pg
+health                lag_grows_while_the_reader_is_held                            cells pg
+health                lag_reports_the_gap_after_a_restart                           cells pg
+health                alert_rules_behind_source_and_paused_reader                   cells pg
+view_stats            view_stats_balance_follows_a_postgres_target                  pg
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -765,6 +925,32 @@ pgsrc_rules_table() {
   done | awk '!seen[$1]++'
 }
 rules() { pgsrc_rules_table; printf '%s\n' "$MAP" | sed -e 's/#.*//' -e '/^[[:space:]]*$/d'; }
+
+# The pinned leg set, READ FROM THE RUNNER: the PGSRC_LEGS_PINNED array of scripts/ci-pgsrc-legs.sh,
+# one name per line. This self-test used to keep its own copy of these names, and a second copy of a
+# list is a second place for a leg to be lost from and a second file for every PostgreSQL PR to edit --
+# two wrapped paragraphs that reflow whenever anyone adds a leg, which is what made every such PR
+# conflict with every other one. It is still a PIN, not a mirror, because the teeth are here and they
+# read the DIRECTORY: a pinned name with no leg file is an error, a leg file with no pinned name is an
+# error, and scripts/ci-pgsrc-legs.sh --check has to report this same set again from its own side. A leg
+# therefore leaves the contract only by deleting its file *AND* its line in scripts/ci-pgsrc-legs.sh --
+# one explicit change one reviewer sees in one file -- and never through the shape this had, where a
+# merge that resolved one copy and not the other moved the contract quietly. What the pin rests on is a
+# list reviewed as data in the diff, and a list that exists once.
+#
+# The read is textual because sourcing the runner would RUN it. A line counts as a name only when it is
+# one bare word between the parentheses, so a comment or a stray token is never read as a leg; a
+# renamed, emptied or reformatted list (two names on one line, say) reads as FEWER legs, which the "a
+# leg file with no pinned name" case below turns red rather than green -- a pin that stops reading
+# fails, it never passes.
+pgsrc_pinned_names() {
+  awk '
+    !pin && /^PGSRC_LEGS_PINNED=\(/ { pin = 1; next }
+    pin && /^\)/ { exit }
+    pin && /^[[:space:]]*[A-Za-z0-9][A-Za-z0-9._-]*[[:space:]]*$/ {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }
+  ' scripts/ci-pgsrc-legs.sh
+}
 
 # The LEGS rows of the PostgreSQL-as-source job, read from scripts/pgsrc-legs.d/ (one file per leg,
 # the same files scripts/ci-pgsrc-legs.sh runs and scripts/named-flakes-check.sh reads). A row is
@@ -1108,7 +1294,7 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) and the target floor's own lib test on the same pair"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the four both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, and the two dead-target cases of #789 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
@@ -1130,10 +1316,13 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
   CI_REF=$2 jobs_of $u | grep -v ', advisory)$' | sort -u
 }
 
-# Every run of a test binary in the CI files: "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one
-# line per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...`
-# command (continuation lines joined; names held in shell variables, like the cells' own shard list, are
-# not read: the cells are checked through --binaries and --skips instead).
+# Every run of a test binary in the CI files:
+# "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>\t<step label>", one line per binary of each
+# `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...` command (continuation
+# lines joined; names held in shell variables, like the cells' own shard list, are not read: the cells
+# are checked through --binaries and --skips instead). The filters are libtest's substring filters,
+# whether they sit before or after `--`; the step label is the step's `name:` (a script's own path for a
+# step body that lives in scripts/), so a rule that refuses a step can NAME it and not only its job.
 #
 # Two kinds of file hold a step's commands. The workflow files, and the scripts a step CALLS: a run:
 # block that contains an interpolation is parsed by GitHub as one expression with a length cap (quoted
@@ -1155,13 +1344,26 @@ step_scripts() {
   return 0
 }
 
-invocations() {
-  awk '
-    function flush(l,   w, n, i, bins, nb, args, exact, filt, skip, mode, k, tok) {
+invocations() { # [FORCED_ID FORCED_FILE] -- one extra file read as ONE step of that job id (rule 6b
+  # uses this for scripts/coverage.sh, whose suites run through the script's own ci_run helper; it is
+  # not a step body of ci.yml, so it stays out of the default list and out of rules 3, 3a and 5)
+  local forced_id=${1:-} forced_file=${2:-}
+  awk -v forced_id="$forced_id" -v forced_file="$forced_file" '
+    function flush(l,   w, n, i, bins, nb, args, exact, filt, skip, mode, k, tok, lbl) {
       if (l ~ /^[[:space:]]*#/ || l ~ /^[[:space:]]*-?[[:space:]]*name:/ || id == "") return
+      # scripts/coverage.sh runs every suite through its own helper, `ci_run <log> <suite>... -- <libtest
+      # args>`: the log it tees is the name of that step, and the suites are the tokens after it. Read here so
+      # a rule that refuses a run of a binary reaches the nightly coverage workflow too: rule 6b. (The
+      # comment sits ABOVE the chain, not between its branches: awk reads a comment there as the end of
+      # the if, and `else` after it is a syntax error.)
       if (l ~ /ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/) { sub(/.*ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/, "", l); mode = "run" }
       else if (l ~ /cargo test / && l !~ /--no-run/) { sub(/.*cargo test /, "", l); mode = "cargo" }
+      else if (l ~ /(^|[[:space:]])ci_run[[:space:]]+/) { sub(/.*ci_run[[:space:]]+/, "", l); mode = "cirun" }
       else return
+      # A step body may wrap its whole command in quotes (the copy-set run of the lint job does), so take
+      # both quote kinds off before tokenizing: a quote glued to the last token would otherwise be read as
+      # part of a filter name. An interpolation is not a name and stays out of the record below.
+      gsub(/["\047]/, "", l)
       n = split(l, w, /[[:space:]]+/); nb = 0; args = 0; exact = 0; filt = ""; skip = ""
       for (i = 1; i <= n; i++) {
         tok = w[i]
@@ -1169,26 +1371,42 @@ invocations() {
         if (tok ~ /^(2>&1|\||>|;|&&|\|\|)$/) break
         if (!args) {
           if (tok == "--") { args = 1; continue }
-          if (mode == "run") { if (tok !~ /[$"]/) bins[++nb] = tok; continue }
+          # the first token of a ci_run line is the log it tees: that is the name of that step for a
+          # message, not a binary, and the suites are the tokens after it
+          if (mode == "cirun" && lbl == "") { lbl = tok; gsub(/["\047$]/, "", lbl); continue }
+          if (mode == "run" || mode == "cirun") { if (tok !~ /[$"]/ && (mode == "run" || tok !~ /^-/)) bins[++nb] = tok; continue }
           if (tok == "--test") { bins[++nb] = w[++i]; continue }
           if (tok == "--lib") { bins[++nb] = "lib"; continue }
           if (tok == "--bins") { bins[++nb] = "lazyview"; continue }
-          continue }
+          # cargo takes its libtest filters BEFORE `--` as well (`cargo test --lib otel::`, the copy-set
+          # guard of the lint job), and a filter is the difference between running a binary and running
+          # one module of it: read here, or one filtered run would stand in the rules below for the whole
+          # binary. A flag that takes a value eats that value instead -- all of it when the value is a
+          # `${{ ... }}` expression, which is a token per word.
+          if (tok ~ /^--(features|package|bin|jobs|target|profile|color|format|logfile|manifest-path)$/) {
+            if (i < n) { i++; if (w[i] ~ /^\$\{\{/) while (i < n && w[i] !~ /\}\}/) i++ }
+            continue }
+          if (tok ~ /^-/) continue
+          if (tok ~ /[$]/) continue
+          filt = filt (filt == "" ? "" : " ") tok; continue }
         if (tok ~ /[$"]/) continue
         if (tok == "--skip") { skip = skip (skip == "" ? "" : " ") w[++i]; continue }
         if (tok == "--color" || tok == "--format" || tok == "--logfile") { i++; continue }
         if (tok == "--exact") { exact = 1; continue }
         if (tok ~ /^-/) continue
         filt = filt (filt == "" ? "" : " ") tok }
-      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\n", id, bins[k], exact, filt, skip }
-    FNR == 1 { j = 0; id = ""; cont = 0 }        # each file starts outside jobs:
+      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\t%s\n", id, bins[k], exact, filt, skip, (lbl != "" ? lbl : stp) }
+    FNR == 1 { j = 0; id = ""; cont = 0; stp = FILENAME }   # each file starts outside jobs; a script IS one step
+    FNR == 1 && forced_file != "" && FILENAME == forced_file { id = forced_id; next }
     /^jobs:/ { j = 1; next }
-    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); stp = ""; next }
+    /^[[:space:]]*-?[[:space:]]*name:[[:space:]]/ { stp = $0
+      sub(/^[[:space:]]*-?[[:space:]]*name:[[:space:]]*/, "", stp); sub(/^"/, "", stp); sub(/"$/, "", stp); next }
     /^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+/ { id = $3; next }   # a step body that lives in a script
     { line = (cont ? line " " : "") $0
       if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
       cont = 0; flush(line) }
-  ' "$CI_YML" "$SOAK_YML" $(step_scripts)
+  ' "$CI_YML" "$SOAK_YML" $(step_scripts) ${forced_file:+"$forced_file"}
 }
 
 # The teeth of #717's guard, read by rule 6. soak.yml's `soak-proved` is the one job that reddens a
@@ -1354,24 +1572,22 @@ self_test() {
   #     something the *.sh glob does not match, makes the three of them agree the leg never existed --
   #     one fewer leg runs, the map loses its row, the by-name gate is gone, and lint stays GREEN. The
   #     leg count in this self-test's ok line is a number nobody reads (measured 2026-12-12: a leg file
-  #     moved out of the directory printed 65 -> 63 and exited 0). So the list below is the contract,
-  #     and it is DATA here, in the self-test: one name per PGSRC_LEG= of that directory, sorted.
-  #     ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN scripts/pgsrc-legs.d/ -- scripts/ci-pgsrc-legs.sh
-  #     holds the same names as its PGSRC_LEGS_PINNED so the CI step refuses a shortened directory and
-  #     not only the gate, and the two cases after this one fail when the lists drift from each other or
-  #     from the directory. Nothing here is a formality: the rule the twenty-three step bodies this job
-  #     moved out of .github/workflows/ci.yml used to state in their own comments was "a leg that stops
-  #     running turns that step red instead of vanishing quietly", and the two false greens of
-  #     2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the same
-  #     class of hole -- a gate that reads what is there instead of what must be there.
-  local leg_pin='
-    build-read                boundaries                  cursor                    ddl-check
-    fence                     flags                       generic                   items
-    metrics                   pg-source-tests             pgsrc-catalog             pgsrc-fn-vocab
-    pgsrc-group-scope         pgsrc-jsonb-units           pgsrc-walsender-tests     preflight
-    publication-truncate      ready                       row-decode                slot
-    smoke                     transport                   transport-tls-pg17-tls    truncation
-  '
+  #     moved out of the directory printed 65 -> 63 and exited 0). So the contract is a LIST, and it
+  #     lives ONCE: the PGSRC_LEGS_PINNED array of scripts/ci-pgsrc-legs.sh, one name per line, which
+  #     pgsrc_pinned_names() reads here. This self-test used to carry its own copy (four names to a
+  #     wrapped line, two files, every PostgreSQL PR reflowing both); the copy is gone and the pin is
+  #     not, because what makes it a pin is these two loops over the DIRECTORY, not where the names are
+  #     written down. ADDING A LEG MEANS ITS FILE IN scripts/pgsrc-legs.d/ *AND* ITS LINE IN THAT ARRAY,
+  #     and the cases after this one fail when the directory and the list drift apart in either
+  #     direction, in the map and in the runner. Nothing here is a formality: the rule the step bodies
+  #     this job moved out of .github/workflows/ci.yml used to state in their own comments was "a leg
+  #     that stops running turns that step red instead of vanishing quietly", and the two false greens
+  #     of 2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the
+  #     same class of hole -- a gate that reads what is there instead of what must be there.
+  local leg_pin
+  leg_pin=$(pgsrc_pinned_names)
+  [ -n "$leg_pin" ] \
+    || err "scripts/ci-pgsrc-legs.sh carries no PGSRC_LEGS_PINNED=( ... ) list this self-test can read (one bare name per line between the parentheses): a contract that reads as nothing names no leg, and every leg of the directory would then be an unreviewed one"
   local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
   # the names as the directory declares them: the same lines the readers parse, with any quoting the
   # author used taken off (the runner sources the file and would still see the value, so a quoted
@@ -1383,16 +1599,16 @@ self_test() {
   leg_want=$(printf '%s\n' $leg_pin | sed '/^$/d' | sort)
   leg_dupes=$(printf '%s\n' "$leg_want" | uniq -d)      # already sorted, so uniq -d needs no sort
   [ -z "$leg_dupes" ] \
-    || err "the pinned leg set of this self-test names '$(tr '\n' ' ' <<<"$leg_dupes")' twice: the list is the contract, and a name in it twice (the usual shape is a merge that kept both sides) makes the pin accept a directory that has lost the other leg"
+    || err "PGSRC_LEGS_PINNED in scripts/ci-pgsrc-legs.sh, which this self-test reads, names '$(tr '\n' ' ' <<<"$leg_dupes")' twice: the list is the contract, and a name in it twice (the usual shape is a merge that kept both sides) makes the pin accept a directory that has lost the other leg (scripts/ci-pgsrc-legs.sh --check refuses this too)"
   while read -r leg_name; do
     [ -n "$leg_name" ] || continue
     grep -qx -- "$leg_name" <<<"$leg_have" \
-      || err "no leg file of scripts/pgsrc-legs.d/ declares PGSRC_LEG=$leg_name: this self-test pins that leg as one integration-pgsrc runs, and the directory does not hold it. Every reader of that directory reads what is there -- pgsrc_legs_table(), scripts/ci-pgsrc-legs.sh, scripts/named-flakes-check.sh -- so a deleted or renamed leg file drops the leg, its map row and its by-name gate and leaves lint green: that is exactly what this pin exists to stop. Put the file back, or take the name out of the list above (and out of scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED) when the leg was really retired."
+      || err "no leg file of scripts/pgsrc-legs.d/ declares PGSRC_LEG=$leg_name: this self-test pins that leg as one integration-pgsrc runs, and the directory does not hold it. Every reader of that directory reads what is there -- pgsrc_legs_table(), scripts/ci-pgsrc-legs.sh, scripts/named-flakes-check.sh -- so a deleted or renamed leg file drops the leg, its map row and its by-name gate and leaves lint green: that is exactly what this pin exists to stop. Put the file back, or take the name out of PGSRC_LEGS_PINNED in scripts/ci-pgsrc-legs.sh -- the ONE list, which this self-test reads through pgsrc_pinned_names() -- when the leg was really retired."
   done <<<"$leg_want"
   while read -r leg_name; do
     [ -n "$leg_name" ] || continue
     grep -qx -- "$leg_name" <<<"$leg_want" \
-      || err "scripts/pgsrc-legs.d/ holds a leg file declaring PGSRC_LEG=$leg_name that the pinned set of this self-test does not name: a leg nobody reviewed, whose map row and by-name gate nothing was ever asked to cover. Add the name to the list above and to scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED in the same commit as the file."
+      || err "scripts/pgsrc-legs.d/ holds a leg file declaring PGSRC_LEG=$leg_name that the pinned set of this self-test does not name: a leg nobody reviewed, whose map row and by-name gate nothing was ever asked to cover. Add the name to PGSRC_LEGS_PINNED in scripts/ci-pgsrc-legs.sh in the same commit as the file (this self-test reads that one list, so there is nothing else to edit)."
   done <<<"$leg_have"
   leg_dupes=$(printf '%s\n' "$leg_declared" | sort | uniq -d)
   [ -z "$leg_dupes" ] \
@@ -1413,9 +1629,11 @@ self_test() {
     [ -n "$prow" ] \
       || err "the leg file that declares PGSRC_PATHS $pp no longer routes it to '$pu': pgsrc_rules_table() stopped splicing it, or the leg file is gone -- the MAP table no longer holds these rows, so this pin is their only proof"
   done 3< <(pgsrc_rules_table)
-  #     The same set, as the RUNNER sees it. scripts/ci-pgsrc-legs.sh carries PGSRC_LEGS_PINNED for its
-  #     own --check and run mode, so (a) the two lists may not drift -- one file's list is not a contract
-  #     -- and (b) the runner may not see a different directory than the map does: --check runs against
+  #     The same set, as the RUNNER sees it. scripts/ci-pgsrc-legs.sh carries PGSRC_LEGS_PINNED -- the
+  #     one list, the one this self-test just read -- for its own --check and run mode, so (a) the
+  #     contract is not a file the gate alone consults: the CI step itself refuses a shortened directory
+  #     before a leg runs, and (b) the runner may not see a different directory than the map does:
+  #     --check runs against
   #     the tree here, in the way ci.yml calls the script, with the --self-test fixture override removed
   #     from the environment (that variable exists so the runner's own fixtures can name their four legs).
   leg_chk=$(env -u PGSRC_LEGS_EXPECTED scripts/ci-pgsrc-legs.sh --check 2>&1) || leg_chk_rc=$?
@@ -1625,6 +1843,53 @@ self_test() {
       *)         err "soak.yml's soak-proved guard's verdict could not be read ('$gv'): the step that decides whether the smoke ran is not a shape the map can check, and an unchecked guard is an absent one (#717)";;
     esac
   fi
+  # 6b. no run of ci.yml pays for the nightly's benchmark of the dedup core. 'scale_check::core_scale'
+  #     (src/scale_check.rs) is the sweep .github/workflows/nightly.yml's 'scale' job exists to MEASURE,
+  #     in release and on the schedule; its leg in this file is 'none', so rule 5 never asks a pull
+  #     request to run it, and the three debug steps that take the whole lib binary -- unit, features and
+  #     nodefault -- each carry '--skip scale_check::core_scale'. It came back once: the library-shape job
+  #     was written without that skip, and one debug run of the sweep is 823 s of an 841 s lib run locally
+  #     and 15-22 min of that job's 25-minute cap in CI -- two runs died at the cap and turned two green
+  #     PRs red (runs 49325750656 of #773 and 49474327750 of #778, measured 2026-12-14/15). Rule 6 keeps
+  #     the 30-minute SOAK off a pull request the same way; this keeps the benchmark off. A step that runs
+  #     the lib binary without --exact runs everything its filters select, so it has to skip the
+  #     benchmark; a step that pins its tests with --exact states on its own line what it runs (that is
+  #     the shape of nightly.yml's 'scale' run, on the benchmark itself), and a filter that cannot match
+  #     the name never reaches it. What is refused here is exactly the shape that cost those two PRs: an
+  #     unfiltered lib run whose skip list forgot the benchmark. invocations() reads the step bodies that
+  #     live under scripts/ as well, so moving a step out of ci.yml does not move it out of this rule --
+  #     and it reads scripts/coverage.sh as the nightly coverage workflow's unit category (that script
+  #     runs every suite through its own ci_run helper, which no reader of ci.yml sees), because
+  #     `coverage.sh --unit` runs the SAME whole lib binary the `unit tests` job does: the benchmark
+  #     belongs out of that number for the same reason it belongs out of this one, and a skip lost from
+  #     there is 13 instrumented minutes of a 30-minute job that buys no line the unit tests do not
+  #     already reach. The check under the loop pins the REACH of it: a rule that guards a run it can no
+  #     longer read guards nothing.
+  # The judgement is awk over the same record rules 3 and 5 read: a filter or a skip is a SUBSTRING of
+  # the test name to libtest, so "does this step reach the benchmark" and "does its skip stop it" are both
+  # substring questions, and a step with no filters and no skip is the one that costs a pull request 15
+  # minutes. awk emits the (job, step) of each offender, joined by a tab that cannot collapse in `read`.
+  local lbad lb lstp
+  lbad=$(invocations "coverage.yml's unit category" scripts/coverage.sh | awk -F'\t' -v T=scale_check::core_scale '
+      $2 != "lib" || $3 == 1 { next }                                        # --exact: it names what it runs
+      { sel = 0
+        if ($4 == "") sel = 1                                                 # no filter: the whole binary
+        else { n = split($4, F, " "); for (i = 1; i <= n; i++) if (index(T, F[i])) sel = 1 }
+        if (!sel) next
+        hit = 0; m = split($5, S, " "); for (i = 1; i <= m; i++) if (index(T, S[i])) hit = 1
+        if (hit) next
+        printf "%s\t%s\n", $1, ($6 == "" ? $1 : $6) }')
+  while IFS=$'\t' read -r lb lstp; do
+    [ -n "$lb" ] || continue
+    err "the '$lb' job's step '$lstp' runs the lib test binary without --exact and with nothing filtering scale_check::core_scale out, so every pull request pays for the nightly's benchmark of the dedup core: src/scale_check.rs is measured in release by .github/workflows/nightly.yml's 'scale' job, its leg in this file is 'none', and one debug run of it is 15-22 min of a 25-minute job -- it timed the nodefault job out twice on 2026-12-14/15 (runs 49325750656 of #773, 49474327750 of #778). Add '--skip scale_check::core_scale' to the step, as unit, features and nodefault do, or pin what it runs with --exact"
+  done <<<"$lbad"
+  #     And the negative side of the coverage half: the reader has to still SEE that run, or the rule
+  #     above guards a step it cannot read (the shape every rule here fears: a gate that reads nothing
+  #     and stays green). One record with binary lib, its skip list naming the benchmark.
+  invocations "coverage.yml's unit category" scripts/coverage.sh \
+    | awk -F'\t' -v T=scale_check::core_scale '$2 == "lib" && $3 == 0 && index($5, T) { ok = 1 }
+                  END { exit ok ? 0 : 1 }' \
+    || err "scripts/coverage.sh --unit is no longer read as a run of the lib test binary that skips the scale_check::core_scale benchmark (either the skip came off that ci_run line, and the nightly coverage job would pay 13 instrumented minutes for a measurement its own report job makes in release, or the helper's shape changed and invocations()'s ci_run branch no longer matches it -- the rule above would then be guarding a run it cannot see)"
   # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
   #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
   #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the

@@ -23,6 +23,18 @@
 //! * **The rules are the product's rules.** `sslmode=verify-ca` is refused here with the engine's own
 //!   message, and a host the certificate does not name is refused — the two refusals a parser written
 //!   next to this one would quietly not make, since the engine has no unverified path at all.
+//! * **One process, one provider (pg-parity row 10, T3).** The MySQL-family TLS case is not a lone
+//!   half any more: after its own session stands up, the same process dials BOTH PostgreSQL TLS
+//!   endpoints — the target through the product's target connector, and the walsender through the
+//!   product's own client loop (`src/pgsrc/transport.rs`), both built from the one
+//!   `crate::tls::client_config` the 2026-12-02 ruling named. All three sessions (mysql_async's
+//!   TLS, the target's, the walsender's) must therefore coexist on the process's single rustls
+//!   `CryptoProvider`: a second provider in the tree is exactly what broke MySQL-family TLS in CI
+//!   run 46887816894 (#482), and `mysql_async` — the one client that picks the provider itself
+//!   through `CryptoProvider::get_default()` — is the one that panics when rustls cannot choose.
+//!   Each PostgreSQL half that ran prints a `PG-LEG` line (tests/common/pg.rs) and reports the
+//!   server's own `pg_stat_ssl`, and the CI step counts those lines: a run that dialled only
+//!   MySQL cannot pass this case as a green.
 //!
 //! What each side's TLS actually is, stated here because it decides how the managed lane is built.
 //! The PostgreSQL side verifies with the product's own root store — `sslmode=verify-full`, and no
@@ -53,8 +65,11 @@
 
 mod common;
 
+use std::time::Duration;
+
 use anyhow::Result;
 use common::pg;
+use lazyview::pgsrc::transport::{Options, ReplicationStream};
 use mysql_async::prelude::Queryable;
 
 /// The TLS pair this leg needs, and the require switches that turn a missing pair into a failure:
@@ -197,6 +212,16 @@ async fn pg_ssl_state(client: &tokio_postgres::Client) -> Result<(bool, String)>
     Ok((row.get::<_, bool>(0), row.get::<_, String>(1)))
 }
 
+/// The one spelling of "the server negotiated a real TLS session": `pg_stat_ssl.version` spells
+/// the protocol the way the server's OpenSSL does (`TLSv1.3`), which is not how rustls names it,
+/// so the number is matched, not the dialect. Every `pg_stat_ssl` leg in this file judges the
+/// version by this rule.
+fn tls_negotiated(version: &str) -> bool {
+    let digits: String = version.chars().filter(|c| c.is_ascii_digit()).collect();
+    version.to_ascii_lowercase().starts_with("tls")
+        && (digits.starts_with("13") || digits.starts_with("12"))
+}
+
 #[tokio::test]
 async fn harness_pg_tls_connect_negotiates_tls_on_the_server() {
     let Some((base, ca)) =
@@ -215,12 +240,8 @@ async fn harness_pg_tls_connect_negotiates_tls_on_the_server() {
         ssl,
         "the server itself must report this session as TLS (pg_stat_ssl.ssl)"
     );
-    // `pg_stat_ssl.version` spells the protocol the server's OpenSSL does (`TLSv1.3`), which is not
-    // how rustls names it: match the number, not the dialect.
-    let digits: String = version.chars().filter(|c| c.is_ascii_digit()).collect();
     assert!(
-        version.to_ascii_lowercase().starts_with("tls")
-            && (digits.starts_with("13") || digits.starts_with("12")),
+        tls_negotiated(&version),
         "a negotiated TLS 1.2 or 1.3 session, got {version:?}"
     );
 }
@@ -297,10 +318,37 @@ async fn harness_pg_tls_connect_leaves_a_dsn_without_sslmode_in_plaintext() {
     );
 }
 
+/// The MySQL-family TLS session — and, in the same process, both PostgreSQL TLS endpoints.
+///
+/// This is the file's one-process-one-provider case (pg-parity row 10, T3). The MySQL half is the
+/// case as it always was: `require_ssl=true` in the DSN and a non-empty `Ssl_cipher` from the
+/// server. Then, without leaving this future's task, the same process dials the two PostgreSQL
+/// TLS endpoints on the grid's one TLS server:
+///
+/// * the TARGET through the product's target connector — `pg::connect` reads the DSN with
+///   `target::postgres::parse_target_dsn` and builds the client with `client_config` from the
+///   same module, i.e. `crate::tls::client_config`, the ring-named builder the 2026-12-02
+///   ruling made the single config path;
+/// * the WALSENDER through the product's own client loop, `lazyview::pgsrc::transport`
+///   (`src/pgsrc/transport.rs`), whose TLS also comes from `crate::tls::client_config`.
+///
+/// `ReplicationStream::open` is the whole establishment proof for the walsender: `SSLRequest`
+/// answered `S`, the handshake, the `replication=database` startup, authentication and the
+/// `IDENTIFY_SYSTEM` round trip all complete inside it. Nothing is created — no slot, no
+/// publication — so nothing needs tearing down beyond `close` (an unstarted session is aborted,
+/// which is what ends the backend).
+///
+/// Every assertion is made on the server, not in the client: `Ssl_cipher` for the MySQL session,
+/// `pg_stat_ssl` for the target session and (joined to `pg_stat_activity` on this session's own
+/// `application_name`) for the walsender backend. If a second rustls `CryptoProvider` ever re-enters
+/// the tree, the `mysql_async` handshake panics on the ambiguous default provider (#482's failure)
+/// and this case goes red before any of the halves below runs; the halves' `PG-LEG` lines are what
+/// the CI step counts, so the case cannot pass by dialling MySQL alone. A missing server is a
+/// failure whenever a require switch is set (the two `*_or_skip` helpers), never a silent pass.
 #[tokio::test]
 async fn harness_mysql_tls_dsn_negotiates_tls_on_the_server() {
-    let Some(dsn) = mysql_tls_server_or_skip("harness_mysql_tls_dsn_negotiates_tls_on_the_server")
-    else {
+    const TEST: &str = "harness_mysql_tls_dsn_negotiates_tls_on_the_server";
+    let Some(dsn) = mysql_tls_server_or_skip(TEST) else {
         return;
     };
     let mut conn = common::connect(&dsn)
@@ -321,7 +369,116 @@ async fn harness_mysql_tls_dsn_negotiates_tls_on_the_server() {
         !cipher.trim().is_empty(),
         "the server must report a cipher for a session the DSN asked to secure, got {cipher:?}"
     );
+    println!("[tls-endpoints] MySQL: Ssl_cipher={cipher}");
     drop(conn);
+
+    // --- the same process dials both PostgreSQL TLS endpoints (T3) ---
+    let Some((base, ca)) = tls_server_or_skip(TEST) else {
+        return;
+    };
+    let server = pg::Server {
+        flavor: "pg-tls".to_string(),
+        base_dsn: base.clone(),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let tls_dsn = format!("{base}{sep}sslmode=verify-full&sslrootcert={}", encode(&ca));
+
+    // (a) The TARGET half: the product's target connector — parse_target_dsn + the shared
+    // `crate::tls::client_config` — must stand up a verified session next to the MySQL TLS
+    // session this process just closed. `pg::connect` IS that path (tests/common/pg.rs).
+    let target = pg::connect(&tls_dsn).await.expect(
+        "the PostgreSQL TARGET half of the three-endpoint leg: a verify-full connect through the \
+         product's own rustls builder, in the process that just spoke MySQL TLS",
+    );
+    let (ssl, version, target_cipher) = {
+        let row = target
+            .query_one(
+                "select ssl, coalesce(version, ''), coalesce(cipher, '') from pg_stat_ssl \
+                 where pid = pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("reading pg_stat_ssl for the TLS target session");
+        (
+            row.get::<_, bool>(0),
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
+        )
+    };
+    assert!(
+        ssl && tls_negotiated(&version) && !target_cipher.trim().is_empty(),
+        "the server must report the TARGET session as a negotiated TLS session with a cipher \
+         (pg_stat_ssl said ssl={ssl} version={version:?} cipher={target_cipher:?})"
+    );
+    println!("[tls-endpoints] PG target: ssl={ssl} version={version} cipher={target_cipher}");
+    pg::leg_ran(TEST, "pg-target-tls", &server);
+
+    // (b) The WALSENDER half: the product's own client loop over TLS, same server, same process,
+    // one provider. The `application_name` in the DSN goes into the startup packet and is what
+    // finds this backend in `pg_stat_activity` (the same handle `tests/pgsrc_transport.rs`'s TLS
+    // leg reads itself by).
+    let admin = pg::connect(&base)
+        .await
+        .expect("plaintext admin session to the TLS server (the half that reads pg_stat_ssl)");
+    let sfx: u32 = rand::random();
+    let app = format!("lvharness_tls_{sfx}");
+    let opts = Options {
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+    };
+    let stream = ReplicationStream::open(
+        &format!("{tls_dsn}&application_name={app}"),
+        &format!("lvharness_tls_slot_{sfx}"),
+        "lvharness_tls_pub",
+        &opts,
+    )
+    .await
+    .expect(
+        "the WALSENDER half of the three-endpoint leg: SSLRequest answered `S`, handshake, \
+         startup and IDENTIFY_SYSTEM, in the process that already holds MySQL and target TLS \
+         sessions",
+    );
+    // The server's own word that this backend is encrypted, taken while the session is open — and
+    // read directly, not waited for: `open` has already completed the startup and an
+    // `IDENTIFY_SYSTEM` round trip on this backend, so its `pg_stat_activity` row (and with it the
+    // `pg_stat_ssl` row) exists before it returned — the same direct read `tests/pgsrc_transport.rs`
+    // makes for the same endpoint. The `application_name` is interpolated, not bound, for the reason
+    // that file gives: the literal-scanning suites under tests/ rename object names found in plain
+    // SQL literals, and a `format!` template is their own exclusion; `app` is our own constant.
+    let row = admin
+        .query_opt(
+            &format!(
+                "select s.ssl, coalesce(s.version, ''), coalesce(s.cipher, '') \
+                 from pg_stat_ssl s join pg_stat_activity a on a.pid = s.pid \
+                 where a.backend_type = 'walsender' and a.application_name = '{app}'"
+            ),
+            &[],
+        )
+        .await
+        .expect("reading pg_stat_ssl for the TLS walsender backend")
+        .expect(
+            "this session's walsender backend is in pg_stat_activity (the startup packet's \
+             application_name is what identifies it); the session is open until `close` below",
+        );
+    let (ssl, version, ws_cipher) = (
+        row.get::<_, bool>(0),
+        row.get::<_, String>(1),
+        row.get::<_, String>(2),
+    );
+    assert!(
+        ssl && tls_negotiated(&version) && !ws_cipher.trim().is_empty(),
+        "the server must report the WALSENDER session as a negotiated TLS session with a cipher \
+         (pg_stat_ssl said ssl={ssl} version={version:?} cipher={ws_cipher:?}) — a transport that \
+         fell back to plaintext still streams and would otherwise pass"
+    );
+    println!("[tls-endpoints] PG walsender: ssl={ssl} version={version} cipher={ws_cipher}");
+    pg::leg_ran(TEST, "pg-walsender-tls", &server);
+    stream.close().await.expect(
+        "closing the never-started walsender session (abort drops the socket, which \
+                 ends the backend)",
+    );
+    drop(target);
+    drop(admin);
 }
 
 #[tokio::test]

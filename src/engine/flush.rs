@@ -4,18 +4,18 @@ use crate::analyze::Mode;
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
-use crate::engine::liveness::Liveness;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::*;
-use crate::engine::{BuildDone, Drained};
+use crate::engine::{BuildReport, Drained};
 use crate::lookback::Lookback;
 use crate::meta;
 use crate::metrics::Metrics;
 use crate::otel;
 use crate::pgsrc::ddl_check::Verdict;
 use crate::pgsrc::stream::PgItem;
+use crate::source::liveness::Liveness;
 use crate::source::{mysql, Reader, SourceItem};
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -224,7 +224,7 @@ impl Engine {
                             read,
                             Ok(Some(
                                 SourceItem::Mysql(Item::Heartbeat)
-                                    | SourceItem::Postgres(PgItem::Heartbeat)
+                                    | SourceItem::Postgres(PgItem::Heartbeat { .. })
                             ))
                         );
                         let b = drained.push(read, &file);
@@ -510,7 +510,7 @@ impl Engine {
         reader: &mut Reader,
         drained: &mut Drained,
         live: &mut Liveness,
-        build_rx: &mut mpsc::UnboundedReceiver<BuildDone>,
+        build_rx: &mut mpsc::UnboundedReceiver<BuildReport>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<bool> {
         Metrics::add(&self.metrics.binlog_backpressure, 1);
@@ -527,7 +527,7 @@ impl Engine {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => if *shutdown.borrow() { return Ok(false); },
-                Some(done) = build_rx.recv() => self.on_build_done(done),
+                Some(report) = build_rx.recv() => self.on_report(report),
                 _ = tokio::time::sleep_until(wake.into()) => {}
             }
             self.metrics.beat();
@@ -558,7 +558,7 @@ impl Engine {
         }
         due.extend(self.replan.values().map(|(t, _)| *t));
         due.extend(self.defs_recheck);
-        for s in &self.slots {
+        for (i, s) in self.slots.iter().enumerate() {
             // A whole-view sweep in flight wakes the loop (R-02): its chunks are applied one round
             // per flush, and while the cursors run nothing else about the slot may be due — the
             // view's buffer holds only `all`, which no other deadline reads. The round is bounded
@@ -575,11 +575,32 @@ impl Engine {
                 && s.waiting.is_none()
                 && !self.replan.contains_key(&s.def_id)
             {
-                // Targets the view could not be built on (retried as in `retry_down`).
+                // Targets the view could not be built on (retried as in `retry_down`). One skip is
+                // the consumer's own rule, which the scheduler here must mirror: `retry_down`
+                // leaves a down target alone while it has a `lag` entry (refresh.rs) — that
+                // entry's own `retry_at`, below, is what schedules its next attempt — and
+                // nothing else ever advances this entry's. Including one once its backoff had
+                // passed pinned the deadline in the past for as long as the target was behind:
+                // this is the ~1 kHz of empty flushes a fast-failing target costs the shared
+                // flush after its fifth failed write (#419, 63 164 per 60 s, 7 events).
+                // Cost (guard R3): per CALL, and the read loop calls this at every item boundary
+                // of the binlog stream — once for its wake and again through `flush_due` /
+                // `flush_due_within` (stream.rs) — so this work is on the per-item path, never a
+                // per-flush-round one. It is one pass over `s.down` per call: two borrowed set
+                // reads per entry (`s.targets`, then the slot's `lag` map), no allocation, over
+                // the slot's target list fixed at plan time — O(the slot's targets) per item.
+                // A third read for a target whose connect is out (#789): its answer wakes the loop.
                 due.extend(
                     s.down
                         .iter()
-                        .filter(|(t, _)| s.targets.contains(t))
+                        .filter(|(t, _)| {
+                            s.targets.contains(t)
+                                && !s.asked.contains_key(t.as_str())
+                                && !s
+                                    .live
+                                    .as_ref()
+                                    .is_some_and(|l| l.lag.contains_key(t.as_str()))
+                        })
                         .map(|(_, d)| d.retry_at),
                 );
             }
@@ -605,12 +626,33 @@ impl Engine {
             if rebuild && s.next.is_none() && !self.replan.contains_key(&s.def_id) {
                 due.push(self.full_due(s).unwrap_or(now));
             }
-            // Failed refreshes and lagging targets are retried after their backoff.
+            // A failed refresh retries after its backoff (the lag arms below carry the targets).
             if let Some(t) = s.retry_at.filter(|_| !l.dirty.is_empty()) {
                 due.push(t);
             }
-            due.extend(l.lag.values().map(|g| g.retry_at));
-            due.extend(l.behind.values().copied());
+            // The two arms below schedule exactly what `lag_service` can act on: it skips a slot
+            // whose rebuild is parked (`lag_due` holds its targets for the swap) and, through
+            // [`Engine::lag_schedules`], an entry the bound reported `shed` (nothing claims it:
+            // its `retry_at` would return `now` for the rest of the run) and an entry whose
+            // retry is running — that one keeps the `retry_at` of the backoff that scheduled it,
+            // already in the past for the whole life of the task (only the fold moves it), while
+            // the task's own result message is what must wake the loop. Including it is what kept
+            // the flush loop from sleeping at ~1 400 empty rounds a second while a black-holed
+            // target's retry hung (#405, 20 512 flushes in a 14.7 s run).
+            // Cost (guard R3): per CALL, and the read loop calls this at every item boundary of
+            // the binlog stream (see the down arm above), so it is the per-item path. One pass
+            // over the slot's `lag` map plus one borrowed `&str` read of that slot's claim map
+            // per entry ([`Engine::lag_schedules`]), and a pass over its `behind` map: no
+            // allocation anywhere, and all three hold the slot's targets, the list fixed at plan
+            // time — O(the slot's targets) per item boundary.
+            if !s.next.as_ref().is_some_and(|n| n.parked()) {
+                for (t, g) in &l.lag {
+                    if self.lag_schedules(i, t, g) {
+                        due.push(g.retry_at);
+                    }
+                }
+                due.extend(l.behind.values().copied());
+            }
         }
         // Core targets (guard R3, lead 2026-11-13): the flush trigger is the running row count
         // in exec::Dedup that `feed_core` bumps, plus the retry hold `drained` cached at the
@@ -745,7 +787,7 @@ impl Engine {
                     })
                     .unwrap_or(false)
                     || s.next.as_ref().map(|n| n.done.is_some()).unwrap_or(false)
-                    || (s.next.is_none() && s.down.values().any(|d| d.retry_at <= now))
+                    || (s.next.is_none() && s.asked.values().any(Option::is_some))
             });
         if has_reads && !self.fence().await? {
             // Not visible yet: everything stays buffered for the next flush.
@@ -757,7 +799,7 @@ impl Engine {
                     self.replan_slot(i, freeze).await;
                 }
             }
-            self.retry_down().await;
+            self.retry_down();
             let _now = Instant::now();
             // Supervised: the live views refresh together (below), each after its swap.
             let together = self.sup.is_some();
@@ -786,6 +828,8 @@ impl Engine {
                     self.finish_next(i).await;
                     slow.push((t0.elapsed(), "swap", i));
                 }
+                // Before the view's next regular rebuild can take the slot (#789).
+                self.take_answers(i).await;
                 if !together {
                     let t1 = Instant::now();
                     self.refresh_live(i).await;
@@ -815,6 +859,7 @@ impl Engine {
                 self.rebuild_routes();
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
+            self.report_outages();
         }
         // #278 (P7): the declared-index rounds start here, on the engine's own clock, after the
         // refreshes have been applied. Started, never waited for: each target's turn runs off the

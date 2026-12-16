@@ -9,19 +9,21 @@
 //! dedicated `PgConn`.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::error::Error;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use mysql_async::{Conn, Value};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::{private::BytesMut, Format, IsNull, ToSql, Type};
 use tokio_postgres::GenericClient;
 
 use crate::accumulate::{UnitChunk, UnitKind};
 use crate::analyze::Presence;
 use crate::datum::{Datum, Key};
-use crate::metrics::Metrics;
+use crate::metrics::{self, Metrics, PoolGauges};
 use crate::mv::{Applied, Diff, Layout, MvCol, Upsert, WriteOpts};
 // The PostgreSQL text parsers, called from their one home (`src/source/pgtext.rs`) rather than
 // kept here: the source's row decode reads the same text and must not grow a second codec (§0.2).
@@ -58,6 +60,15 @@ pub struct PgConn {
     /// [`PgConn::connect_target`], which refuses a backend below [`connect::MIN_TARGET_MAJOR`]; a
     /// leg that has to know which major it is writing to reads it here rather than asking again.
     pub(crate) server_version_num: u32,
+    /// Whether the SERVER still thinks this session is inside something: an explicit transaction
+    /// block ([`PgConn::tx_block`]) or a COPY. The write pool of issue #786 never hands such a
+    /// connection to a second write (a backend whose status byte is not `idle` would run the next
+    /// write's statements inside the previous one's transaction), and nothing resets the session
+    /// behind the pool's back — the same reason the MySQL pool runs `reset_connection(false)` and
+    /// the same reason it can: the write path opens no transaction at all (see [`PgConn::write_tx`],
+    /// autocommit since #331), so the flag is set by the ONE statement family that does
+    /// ([`PgConn::tx_block`]) and by whatever COPY a future path adds.
+    pub(crate) session_open: AtomicBool,
 }
 
 impl PgConn {
@@ -84,6 +95,24 @@ impl PgConn {
             upsert: Upsert::OnConflict,
             kind,
         })
+    }
+
+    /// One explicit transaction block (`BEGIN; …; COMMIT;`), sent as a single simple query, with
+    /// the pool's view of the session kept truthful while it runs: [`PgConn::session_open`] says
+    /// "inside a transaction" for the duration and is cleared only when the whole block answered
+    /// `Ok`. A block that failed midway left the server's transaction ABORTED, and that session is
+    /// exactly what [`PgPool`] must never hand to another write. The only caller today is
+    /// [`PgConn::swap`], on a build connection; the write path itself runs autocommit statements
+    /// (#331), which is why a reused write connection meets an idle session.
+    pub(crate) async fn tx_block(&self, sql: &str) -> Result<()> {
+        self.session_open.store(true, Ordering::SeqCst);
+        match self.client.simple_query(sql).await {
+            Ok(_) => {
+                self.session_open.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => Err(anyhow::Error::new(e).context("running the transaction block")),
+        }
     }
 }
 
@@ -482,14 +511,31 @@ fn presence_marks(p: &Presence, value: &Datum) -> String {
 /// the text forms are stable even under an `ALTER ROLE ... SET`; `lock_timeout` bounds the
 /// general statement's wait for a table lock, the analogue of MySQL's `lock_wait_timeout` —
 /// the swap itself waits only its own `swap_lock_wait_s`, `SET LOCAL` inside its block.
-pub(crate) fn session_setup(lock_wait_s: u64) -> Vec<String> {
-    vec![
+/// `row_lock_wait` (#416) is the bound on one row-lock wait of a session that CARRIES TARGET
+/// WRITES: PostgreSQL's `lock_timeout` is native milliseconds and covers both lock kinds, so
+/// the write session's last `SET` narrows the general one to the (#416) bound — the swap stays
+/// unaffected (its `SET LOCAL` runs inside its own block), and a contended write expires at the
+/// bound (55P03) to be retried on the lag backoff instead of freezing the flush on the server's
+/// unbounded wait. `None` (every non-write session: the fence's own connect, the lock session,
+/// the source's catalog) keeps the general bound alone.
+pub(crate) fn session_setup(
+    lock_wait_s: u64,
+    row_lock_wait: Option<std::time::Duration>,
+) -> Vec<String> {
+    let mut stmts = vec![
         "SET TimeZone = 'UTC'".into(),
         "SET DateStyle = 'ISO'".into(),
         "SET bytea_output = 'hex'".into(),
         "SET extra_float_digits = 1".into(),
         format!("SET lock_timeout = '{}s'", lock_wait_s.max(1)),
-    ]
+    ];
+    if let Some(bound) = row_lock_wait {
+        stmts.push(format!(
+            "SET lock_timeout = '{}ms'",
+            bound.as_millis().max(1)
+        ));
+    }
+    stmts
 }
 
 /// Applies [`session_setup`] to a fresh connection — the pool's `setup` of PR T5 runs the same
@@ -512,48 +558,402 @@ pub(crate) async fn write_opts(
 }
 
 // ---------------------------------------------------------------------------
-// The write pool and the zombie fence (PR T5). The pool is thin (D10): the permits,
-// gauges and zombie list stay `Endpoint`'s (`src/supervisor.rs`); this connects one
-// dedicated backend per checked-out permit and holds nothing else.
+// The write pool and the zombie fence (PR T5; the reuse of issue #786). The pool owns its
+// backends: a healthy one goes back after its write and the next write takes it again, and
+// `max` is a bound on the backends that EXIST, not on the writes that are in flight. The
+// permits, gauges and zombie list stay `Endpoint`'s (`src/supervisor.rs`).
 // ---------------------------------------------------------------------------
 
-/// The PostgreSQL write pool: every [`PgPool::conn`] is a fresh **dedicated** backend
-/// (so [`fence_and_wait`] terminates exactly the op it fences — one backend per in-flight
-/// write, as MySQL has one `Conn` per `Conn::new` in `kill_and_wait`). The limiter is the
-/// `Endpoint`'s own `Semaphore`, reused unchanged, so at most `max` backends exist at any
-/// moment; the pool itself holds no connection (the op's [`PgConn`] is the only owner, and
-/// dropping it ends the driver task and closes the backend — there is nothing idle to
-/// keep, unlike the MySQL pool). The session settings run at connect (T1.4,
-/// [`PgConn::connect_target`]), which is also where the target's version floor is answered: every
-/// backend this pool hands out has passed it. The analogue of the MySQL pool's `.setup(setup)`.
+/// One backend the pool holds and nobody is using: what [`PgPool::conn`] hands out again before
+/// it connects a new one, and what [`PgPool::disconnect`] closes.
+struct Parked {
+    conn: PgConn,
+    /// The slot of [`PgPool::slots`] this backend occupies for as long as it exists, parked or
+    /// checked out: that is what makes "`max` backends in total" true rather than hopeful.
+    slot: OwnedSemaphorePermit,
+    /// When it came back, on the runtime's clock. The list is oldest at the front, so the reaper
+    /// closes from the front and a checkout takes from the back (the newest: the one most likely
+    /// still alive), and the least-used backends are the ones that expire.
+    at: tokio::time::Instant,
+}
+
+/// A [`PgConn`] checked out of a [`PgPool`] **exclusively**: while a write holds one it is the
+/// only owner of that backend, which is what makes [`fence_and_wait`] on its `pid` end exactly
+/// one operation — the property decision D10 bought with a new backend per write, and which
+/// issue #786 keeps with a *never shared* backend instead of a new one.
+///
+/// It goes back through [`PgPool::recycle`] and nowhere else. Any other end — the future dropped
+/// mid-statement, a `?` that returned early, a cancelled run — leaves the wrapper to `Drop`, which
+/// closes the backend and corrects the pool's count: a connection whose fate the pool cannot vouch
+/// for is not handed to anyone, and is not left counted as open either.
+pub(crate) struct Pooled {
+    /// `Some` until the write is over: [`PgPool::recycle`] takes both halves out, and the `Drop`
+    /// below finds them gone. (Options rather than plain fields so `Drop` can tell the two ends
+    /// apart — a type with a `Drop` impl cannot be destructured.)
+    conn: Option<PgConn>,
+    slot: Option<OwnedSemaphorePermit>,
+    /// The pool's generation when this was checked out: a pool disconnected in between
+    /// ([`PgPool::disconnect`]) does not take it back.
+    generation: u64,
+    /// Only to publish the gauges on the end nobody hands back: `recycle` publishes itself.
+    pool: Arc<PgPool>,
+}
+
+impl std::ops::Deref for Pooled {
+    type Target = PgConn;
+    fn deref(&self) -> &PgConn {
+        self.conn
+            .as_ref()
+            .expect("a checked-out backend is live until its write has ended")
+    }
+}
+
+impl std::ops::DerefMut for Pooled {
+    fn deref_mut(&mut self) -> &mut PgConn {
+        self.conn
+            .as_mut()
+            .expect("a checked-out backend is live until its write has ended")
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        // The end that never reached `recycle`: the operation was dropped before it finished (its
+        // future cancelled, a `?` on the way to `fenced`). Whatever the backend was mid-way
+        // through, nobody knows whether it committed, so it closes here — its own `Drop` ends the
+        // driver task — and its slot goes with it. Then the pool's numbers follow, so an operation
+        // that never reported cannot leave the pool claiming a backend the server no longer has.
+        self.conn.take();
+        self.slot.take();
+        self.pool.publish();
+    }
+}
+
+/// The PostgreSQL write pool (#786). A write checks a backend out with [`PgPool::conn`]; on a
+/// clean end it comes back through [`PgPool::recycle`] and the next write runs on it, so a target
+/// at rest costs no connect per write (the issue measured 2461 connects for 2418 writes in 100 s:
+/// every one of them a TCP handshake, TLS, password auth, the version read and the session
+/// settings). A backend that is NOT healthy never goes back — see [`PgPool::recycle`] — and the
+/// one that meets a server which closed it while it sat idle costs a reconnect, never a failed
+/// write ([`PgPool::conn`] checks the driver task's own closed flag, so that costs no round trip).
+///
+/// What it guarantees instead of freshness:
+/// * **Exclusive**: the checked-out [`Pooled`] is the only owner while the write runs.
+/// * **Bounded**: `max` slots cover the backends that exist, idle and in use together — the
+///   `Endpoint`'s semaphore bounds the writes, this bounds the server processes.
+/// * **Idle, not forever**: a backend idle for `idle_ttl` is closed, the MySQL pool's
+///   [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL) rule; [`PgPool::disconnect`] closes them
+///   all now.
+/// * **Same session**: the session settings and the version floor run once per backend, at
+///   connect ([`PgConn::connect_target`]) — the analogue of the MySQL pool's `.setup(setup)` with
+///   `reset_connection(false)`, which is the pool this one copies. Nothing else in the write path
+///   touches session state (`session_setup`'s five `SET`s are the only ones, and the write path
+///   opens no transaction, no temp table, no `PREPARE` and no COPY — see [`PgConn::session_open`]
+///   for what is watched anyway).
 pub(crate) struct PgPool {
     dsn: String,
     lock_wait_s: u64,
+    /// The #416 row-lock bound this pool's backends carry (see
+    /// [`session_setup`](super::session_setup)); the write pool of a target always has one.
+    row_lock_wait: Option<std::time::Duration>,
+    /// `max` permits, one per backend that EXISTS. A checkout takes a parked backend's permit with
+    /// it; a fresh connect claims one before it dials, so a backend that failed to connect gives
+    /// its slot back by itself.
+    slots: Arc<Semaphore>,
+    max: usize,
+    idle_ttl: std::time::Duration,
+    /// Oldest first (see [`Parked::at`]): a `std` mutex, held for a push or a pop and across no
+    /// await, as [`Endpoint::writing`](crate::supervisor::Endpoint) is.
+    idle: Mutex<VecDeque<Parked>>,
+    /// Bumped by [`PgPool::disconnect`], so a backend checked out before it is closed rather than
+    /// parked into a pool that was just emptied.
+    generation: AtomicU64,
+    /// Whether the reaper task of [`PgPool::ensure_reaper`] is alive.
+    reaper: AtomicBool,
+    metrics: Arc<Metrics>,
+    gauges: Arc<PoolGauges>,
 }
 
 impl PgPool {
-    pub(crate) fn new(dsn: String, lock_wait_s: u64) -> Arc<PgPool> {
-        Arc::new(PgPool { dsn, lock_wait_s })
+    /// The pool of one write [`Endpoint`](crate::supervisor::Endpoint): `Endpoint::new` hands it
+    /// the same `max` it gives `PoolConstraints::new(0, max)` on the MySQL side and the same
+    /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL) it gives `with_inactive_connection_ttl`,
+    /// and publishes into the `gauges` it registered. A leg that builds a pool for itself
+    /// (`mod live`, the two `pool_*` modules) passes its own numbers to this one constructor.
+    pub(crate) fn new(
+        dsn: String,
+        lock_wait_s: u64,
+        row_lock_wait: Option<std::time::Duration>,
+        max: usize,
+        idle_ttl: std::time::Duration,
+        metrics: Arc<Metrics>,
+        gauges: Arc<PoolGauges>,
+    ) -> Arc<PgPool> {
+        let max = max.max(1);
+        Arc::new(PgPool {
+            dsn,
+            lock_wait_s,
+            row_lock_wait,
+            slots: Arc::new(Semaphore::new(max)),
+            max,
+            idle_ttl,
+            idle: Mutex::new(VecDeque::new()),
+            generation: AtomicU64::new(0),
+            reaper: AtomicBool::new(false),
+            metrics,
+            gauges,
+        })
     }
 
-    /// One dedicated backend for a write op; the caller fences it with its `pid` and
-    /// drops it when the op is done. `Endpoint::conn` wraps this in
-    /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), as it wraps `get_conn`.
-    /// This is the TARGET's connect, so every backend this pool hands out has already
-    /// passed the target's version floor.
-    pub(crate) async fn conn(&self) -> Result<PgConn> {
-        PgConn::connect_target(
+    /// One backend for a write op: a parked one when the pool has a healthy one, a fresh connect
+    /// otherwise. The backend it hands over is the caller's alone ([`Pooled`]), and so is its
+    /// `pid` for [`fence_and_wait`]. `Endpoint::conn` wraps this in
+    /// [`CONNECT_TIMEOUT`](crate::supervisor::CONNECT_TIMEOUT), as it wraps `get_conn`. This is
+    /// the TARGET's connect, so every backend this pool hands out has already passed the
+    /// target's version floor, and its session settings ran there — once per backend, not per
+    /// write (#786). Takes the `Arc` because the wrapper it returns keeps one: the end nobody hands
+    /// back (`Pooled::drop`) still has to correct the pool's numbers.
+    pub(crate) async fn conn(self: &Arc<Self>) -> Result<Pooled> {
+        let generation = self.generation.load(Ordering::Relaxed);
+        // Every pass of this loop takes one backend OFF the list, so it ends: either one is
+        // handed over, or the list ran out and the connect below follows.
+        while let Some(parked) = self.take_idle() {
+            let Parked { conn, slot, .. } = parked;
+            if conn.client.is_closed() {
+                // The server closed this backend while it waited — a restart,
+                // `idle_session_timeout`, someone's `pg_terminate_backend`. The driver task's own
+                // closed flag answers that with NO round trip (no ping per checkout), and the
+                // write pays a reconnect instead of a failure. If the socket dies one beat later
+                // than this read, the first statement says so before anything was sent to commit
+                // and the op follows the same retry policy the network edge already has
+                // (`supervisor::is_overload`'s `pg_backend_lost` arm).
+                Metrics::add(&self.metrics.supervisor_pg_reconnects, 1);
+                // `pid` only: `conn.dsn` is the DSN this backend came from, password included, and a
+                // debug line is not where that belongs. The pid names the backend in the server's own
+                // logs, which is all a reader of this line needs.
+                tracing::debug!(
+                    pid = conn.pid,
+                    "a parked PostgreSQL target backend was closed by the server: reconnecting"
+                );
+                drop(conn); // ends the driver task; `slot` goes with it
+                self.publish();
+                continue;
+            }
+            Metrics::add(&self.metrics.supervisor_pg_reuses, 1);
+            self.publish();
+            return Ok(Pooled {
+                conn: Some(conn),
+                slot: Some(slot),
+                generation,
+                pool: self.clone(),
+            });
+        }
+        // Nothing idle. The slot is what bounds the backends, and the claim is before the dial:
+        // a connect that fails returns its slot with it. In practice this never waits — every
+        // writer holds an `Endpoint` permit and there are `max` of those, so at most `max - 1`
+        // slots can be held by others while we are one of at most `max` writers.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the pool's slots are never closed");
+        let conn = PgConn::connect_target(
             &self.dsn,
             self.lock_wait_s,
+            self.row_lock_wait,
             crate::supervisor::CONNECT_TIMEOUT,
         )
-        .await
+        .await?;
+        self.publish();
+        Ok(Pooled {
+            conn: Some(conn),
+            slot: Some(slot),
+            generation,
+            pool: self.clone(),
+        })
     }
 
-    /// Closes the pool's backends: the pool holds none (a dedicated backend lives exactly
-    /// as long as the op that owns it, and every op has finished before the engine
-    /// disconnects — invariant I1), so this is the "all of them, which is none" close.
-    pub(crate) fn disconnect(&self) {}
+    /// Hands a backend back. `clean` is the caller's verdict on the operation that owned it, and
+    /// means it FINISHED: its statements returned `Ok` inside the write's timeout. Everything the
+    /// contract never returns is closed here, and the default is the close:
+    ///
+    /// * timed out, cancelled or dropped before it finished — those never reach this call (the
+    ///   [`Pooled`] is simply dropped, which closes the backend),
+    /// * fenced, or ended with a connection-level error — the caller's `clean` is `false` for
+    ///   every failed op, and a connection-level error is decided by type, not by message
+    ///   (`supervisor::is_conn_lost`),
+    /// * inside a transaction or a COPY: [`PgConn::session_open`], which the server's status byte
+    ///   is what it says,
+    /// * a socket that died while the write ran: `is_closed()`,
+    /// * checked out before a [`PgPool::disconnect`]: its generation is the pool's old one.
+    pub(crate) fn recycle(self: &Arc<Self>, mut c: Pooled, clean: bool) {
+        // The two halves come OUT of the wrapper here: the `Drop` of `Pooled` then finds them gone
+        // and does nothing but republish, which is what tells "handed back by an operation that
+        // finished" from "abandoned on the way to it".
+        let (conn, slot, generation) = (
+            c.conn
+                .take()
+                .expect("a live backend until its write has ended"),
+            c.slot
+                .take()
+                .expect("the slot of a checked-out backend is there until its write has ended"),
+            c.generation,
+        );
+        let pid = conn.pid;
+        // Decided here, in one place: anything the pool cannot vouch for is closed, and the
+        // question is never asked of an error MESSAGE (`is_closed`, `session_open`, and the
+        // caller's verdict — which for a connection-level failure came from
+        // `supervisor::is_conn_lost`, a classifier by type).
+        let why = if !clean {
+            Some("its write did not finish")
+        } else if generation != self.generation.load(Ordering::Relaxed) {
+            Some("the pool was disconnected while the write ran")
+        } else if conn.client.is_closed() {
+            Some("its socket died while the write ran")
+        } else if conn.session_open.load(Ordering::Relaxed) {
+            Some("the session is inside a transaction block or a COPY")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::debug!(
+                pid,
+                "closed a PostgreSQL target backend instead of reusing it: {why}"
+            );
+            drop(conn); // the driver task ends, the backend closes; `slot` goes with it
+            drop(slot);
+            self.publish();
+            return;
+        }
+        // The hot end (the back): the backend most likely still alive, and the one the TTL reaper
+        // will therefore reach last.
+        metrics::lock(&self.idle).push_back(Parked {
+            conn,
+            slot,
+            at: tokio::time::Instant::now(),
+        });
+        self.publish();
+        self.ensure_reaper();
+    }
+
+    /// Closes every backend the pool holds, and makes any backend still checked out close when it
+    /// comes back (its generation is the pool's old one). The MySQL pool's `disconnect` is the
+    /// same question — "all of them" — and for this pool all of them are a list.
+    pub(crate) fn disconnect(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let left: VecDeque<Parked> = {
+            let mut idle = metrics::lock(&self.idle);
+            std::mem::take(&mut *idle)
+        };
+        let n = left.len();
+        drop(left); // each one's `Client` drop ends its driver task and closes the backend
+        self.publish();
+        if n > 0 {
+            tracing::debug!("closed {n} idle PostgreSQL target backend(s) with the pool");
+        }
+    }
+
+    /// Takes the newest parked backend that is still inside `idle_ttl`, closing whatever it finds
+    /// expired on the way. The lock is held for the pops and nothing else: no await inside it, no
+    /// allocation on a checkout that finds a live backend (the backend and its slot move).
+    fn take_idle(&self) -> Option<Parked> {
+        let mut expired: Vec<Parked> = Vec::new();
+        let hot = {
+            let mut idle = metrics::lock(&self.idle);
+            loop {
+                match idle.pop_back() {
+                    None => break None,
+                    Some(p) => {
+                        if p.at.elapsed() >= self.idle_ttl {
+                            expired.push(p);
+                            continue;
+                        }
+                        break Some(p);
+                    }
+                }
+            }
+        };
+        // Closed outside the lock: dropping a `Client` wakes its driver task, and nothing of that
+        // belongs inside the pool's list.
+        let n = expired.len();
+        drop(expired);
+        if n > 0 {
+            tracing::debug!(
+                "closed {n} PostgreSQL target backend(s) idle past {ttl:?}",
+                ttl = self.idle_ttl
+            );
+            self.publish();
+        }
+        hot
+    }
+
+    /// Closes the backends idle past `idle_ttl`, oldest first. How many it closed.
+    fn reap_idle(&self) -> usize {
+        let expired: Vec<Parked> = {
+            let mut idle = metrics::lock(&self.idle);
+            let mut out: Vec<Parked> = Vec::new();
+            while matches!(idle.front(), Some(p) if p.at.elapsed() >= self.idle_ttl) {
+                out.push(idle.pop_front().expect("just checked"));
+            }
+            out
+        };
+        let n = expired.len();
+        drop(expired);
+        if n > 0 {
+            self.publish();
+        }
+        n
+    }
+
+    /// Starts the task that closes the parked backends while the target is quiet (a checkout
+    /// sweeps them itself, so this is only for the pool nobody is using). One at a time, and it
+    /// holds the pool weakly so it can keep nothing alive: when the last `Arc<PgPool>` goes, the
+    /// backends go with it and the task leaves.
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self.reaper.swap(true, Ordering::AcqRel) {
+            return; // one is already running
+        }
+        let weak = Arc::downgrade(self);
+        // The MySQL pool checks its idle list every 5 s (`ttl_check_interval`); a short test TTL
+        // ticks with itself, so a leg does not wait a real 5 s for a 100 ms rule.
+        let tick = (self.idle_ttl / 4).clamp(
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(5),
+        );
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(pool) = weak.upgrade() else { break };
+                pool.reap_idle();
+                if !metrics::lock(&pool.idle).is_empty() {
+                    continue; // still something to close later
+                }
+                // Nothing left. Say so, then look again: a `recycle` that saw this task alive and
+                // so started no other one is caught here rather than left unwatched.
+                pool.reaper.store(false, Ordering::Release);
+                if metrics::lock(&pool.idle).is_empty() {
+                    break;
+                }
+                if pool.reaper.swap(true, Ordering::AcqRel) {
+                    break; // another reaper owns the list now
+                }
+            }
+        });
+    }
+
+    /// Republishes the two gauges this pool owns. Open = the slots that are taken, which is every
+    /// backend that exists (parked, checked out, or being connected — a connect in flight holds
+    /// its slot, so the number never claims fewer backends than the server has); idle = the list.
+    /// In use is the endpoint's own `inflight` gauge: every op in flight holds one backend, and
+    /// every backend belongs to an op in flight.
+    fn publish(&self) {
+        Metrics::set(
+            &self.gauges.connections,
+            (self.max - self.slots.available_permits()) as u64,
+        );
+        Metrics::set(&self.gauges.idle, metrics::lock(&self.idle).len() as u64);
+    }
 }
 
 /// The two statements [`fence_and_wait`] sends, as constants so `fence_statement_forms`
@@ -588,7 +988,7 @@ pub(crate) async fn fence_and_wait(
             || async {
                 // The two statements take no locks, so this connection needs no session settings
                 // beyond what connect applies — `kill_and_wait`'s bare `Conn::new`, the PG form.
-                let c = PgConn::connect(dsn, 0, crate::supervisor::CONNECT_TIMEOUT).await?;
+                let c = PgConn::connect(dsn, 0, None, crate::supervisor::CONNECT_TIMEOUT).await?;
                 let pid = id as i32;
                 // false (not an error) when the backend is already gone.
                 c.client
@@ -1409,6 +1809,9 @@ impl PgConn {
         };
         began.store(true, Ordering::SeqCst);
         let c = &self.client;
+        // #661 (see `crate::mv::defer`): the writes this chunk was refused for a value another of
+        // its rows holds, which run again after the chunk's other statements.
+        let mut park = crate::mv::defer::Parked::new(layout, d, Kind::Postgres, metrics);
         if d.by_unit {
             // A keyless unit is written as a multiset and is never absent in between (the #399
             // invariant, owner ruling 2026-11-26, the same order as `crate::mv::write_tx_mysql`):
@@ -1421,7 +1824,7 @@ impl PgConn {
             // value is moved in place between the two, and a value one unit gives up is taken in
             // a later group; without one there is one group and no moves.
             for g in d.groups() {
-                write_rows(c, schema, table, layout, d, &g, w, metrics)
+                write_rows(c, schema, table, layout, d, &g, w, metrics, &mut park)
                     .await
                     .map_err(|e| d.explain(e))?;
             }
@@ -1430,11 +1833,22 @@ impl PgConn {
             // One group after the other (a table without a declared UNIQUE has one group and no
             // moves; #650, see `crate::mv::order`), each in the order of `crate::mv::write_tx_mysql`.
             for g in d.groups() {
-                write_group(c, schema, table, layout, &g, w, metrics)
+                write_group(c, schema, table, layout, &g, w, metrics, &mut park)
                     .await
                     .map_err(|e| d.explain(e))?;
             }
             Metrics::add(&metrics.mv_rows_deleted, d.deleted_rows);
+        }
+        // #661: the writes the target refused for a value another row of this chunk holds, run
+        // again now that every statement that could free such a value has run. What it still
+        // refuses is its own answer, with the cycle the plan named attached to it (#650).
+        if !park.empty() {
+            let key = (!d.by_unit)
+                .then(|| layout.row_key_for(Kind::Postgres))
+                .flatten();
+            flush_parked(c, schema, table, layout, key, w, metrics, &mut park)
+                .await
+                .map_err(|e| d.explain(e))?;
         }
         Metrics::add(&metrics.units_changed, out.units_changed);
         Ok(out)
@@ -1468,10 +1882,8 @@ impl PgConn {
             .map(|r| r.get::<_, String>(0))
             .collect();
         let renames = index_renames(schema, name, &found);
-        self.client
-            .simple_query(&swap_block(schema, name, live, &renames, lock_wait_s))
-            .await?;
-        Ok(())
+        self.tx_block(&swap_block(schema, name, live, &renames, lock_wait_s))
+            .await
     }
 
     /// `DROP TABLE IF EXISTS` (the analogue of `crate::target::mysql::drop_table`). Reached
@@ -1573,9 +1985,21 @@ async fn write_rows<C: GenericClient>(
     g: &crate::mv::Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
+    park: &mut crate::mv::defer::Parked<'_>,
 ) -> Result<()> {
-    insert_rows_on(c, schema, table, layout, g.inserts, w, false, metrics).await?;
-    move_rows_exact_on(c, schema, table, layout, g.moves, metrics).await?;
+    insert_rows_each_on(
+        c,
+        schema,
+        table,
+        layout,
+        g.inserts,
+        w,
+        false,
+        metrics,
+        Some(park),
+    )
+    .await?;
+    move_rows_exact_on(c, schema, table, layout, g.moves, metrics, park).await?;
     if !g.delete_rows.is_empty() {
         let plan = crate::mv::row_deletes(layout, w, g.delete_rows);
         // The cost line per chunk: the row-value deletes are the price of the order.
@@ -1599,6 +2023,10 @@ async fn write_rows<C: GenericClient>(
 /// no `LIMIT`). One statement per moved row (cost line: changed rows of a keyless table with a
 /// declared UNIQUE only, bounded by the chunk; each replaces its row's share of an INSERT and a
 /// DELETE).
+///
+/// #661: a move the target refuses for a value another row holds waits
+/// (`crate::mv::defer`); the count is the rows it wrote, which is what tells a pass of the flush
+/// whether it progressed.
 async fn move_rows_exact_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -1606,9 +2034,11 @@ async fn move_rows_exact_on<C: GenericClient>(
     layout: &Layout,
     moves: &[crate::mv::Move],
     metrics: &Metrics,
-) -> Result<()> {
+    park: &mut crate::mv::defer::Parked<'_>,
+) -> Result<usize> {
+    let mut wrote = 0;
     if moves.is_empty() {
-        return Ok(());
+        return Ok(wrote);
     }
     let mut all_cols: Vec<String> = Vec::with_capacity(layout.cols.len());
     let mut all_types: Vec<&MvCol> = Vec::with_capacity(layout.cols.len());
@@ -1665,11 +2095,21 @@ async fn move_rows_exact_on<C: GenericClient>(
             quote_ident(schema),
             quote_ident(table),
         );
-        exec(c, &sql, bound).await?;
+        let r = exec(c, &sql, bound).await;
+        if let Err(e) = r {
+            // #661: the target refused the value, not the row — it goes back to the flush unless
+            // it is a write that may not wait. `mv_queries` counts the statements the target
+            // answered, as it did before #661; what a refusal cost is `mv_writes_deferred`.
+            if let Some(e) = park.wait(layout, crate::mv::defer::Write::Move(m.clone()), e) {
+                return Err(e);
+            }
+            continue;
+        }
         Metrics::add(&metrics.mv_queries, 1);
         Metrics::add(&metrics.mv_rows_inserted, 1);
+        wrote += 1;
     }
-    Ok(())
+    Ok(wrote)
 }
 
 /// The statements of one keyed group of [`PgConn::write_tx`] (see `crate::mv::Group`).
@@ -1681,6 +2121,7 @@ async fn write_group<C: GenericClient>(
     g: &crate::mv::Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
+    park: &mut crate::mv::defer::Parked<'_>,
 ) -> Result<()> {
     // Sorted by row key; the order is only for lock consistency across chunks.
     let sorted_rows;
@@ -1712,15 +2153,30 @@ async fn write_group<C: GenericClient>(
     let mut replaced = g.delete_keys.to_vec();
     replaced.sort_unstable();
     delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
-    insert_rows_on(c, schema, table, layout, rows, w, true, metrics).await?;
+    // #661: a statement the target refuses for a value another row holds goes one row at a time
+    // and each row it refuses again waits for the rest of the chunk (`crate::mv::defer`). The
+    // statements are the same ones while the target accepts them, so an accepted chunk pays
+    // nothing for the possibility of a refusal.
+    insert_rows_each_on(c, schema, table, layout, rows, w, true, metrics, Some(park)).await?;
     // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): the rows whose key is
     // new to the table, which the MySQL family writes as plain INSERTs
     // ([`crate::mv::Diff::inserts_new`], already in row-key order). The upsert serves here: its
     // `ON CONFLICT` names the row key alone, so a collision through a declared index is the
     // server's 23505 naming it, never an overwrite of the other row.
-    insert_rows_on(c, schema, table, layout, g.inserts_new, w, true, metrics).await?;
+    insert_rows_each_on(
+        c,
+        schema,
+        table,
+        layout,
+        g.inserts_new,
+        w,
+        true,
+        metrics,
+        Some(park),
+    )
+    .await?;
     // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
-    move_rows_on(c, schema, table, layout, g.moves, metrics).await?;
+    move_rows_on(c, schema, table, layout, g.moves, metrics, park).await?;
     let mut gone = g.delete_vanished.to_vec();
     gone.sort_unstable();
     delete_keys_on(c, schema, table, layout, &gone, w, metrics).await
@@ -1730,6 +2186,10 @@ async fn write_group<C: GenericClient>(
 /// column to the new row's value, its old row found by the exact row key (PostgreSQL compares
 /// keys by their bytes, so no other row can match). One statement per moved row (cost line:
 /// re-keyed rows of a table with a declared UNIQUE only, bounded by the chunk).
+///
+/// #661: a move the target refuses for a value another row holds waits (`crate::mv::defer`, and
+/// see its module docs for the one move shape that keeps meeting the refusal); the count is the
+/// rows it wrote.
 async fn move_rows_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -1737,9 +2197,11 @@ async fn move_rows_on<C: GenericClient>(
     layout: &Layout,
     moves: &[crate::mv::Move],
     metrics: &Metrics,
-) -> Result<()> {
+    park: &mut crate::mv::defer::Parked<'_>,
+) -> Result<usize> {
+    let mut wrote = 0;
     if moves.is_empty() {
-        return Ok(());
+        return Ok(wrote);
     }
     let Some(key) = layout.row_key_for(Kind::Postgres) else {
         bail!("internal: rows of `{table}` have no row key");
@@ -1771,9 +2233,110 @@ async fn move_rows_on<C: GenericClient>(
             quote_ident(schema),
             quote_ident(table)
         );
-        exec(c, &sql, bound).await?;
+        let r = exec(c, &sql, bound).await;
+        if let Err(e) = r {
+            // #661: the target refused the value, not the row — it goes back to the flush unless
+            // it is a write that may not wait. `mv_queries` counts the statements the target
+            // answered, as it did before #661; what a refusal cost is `mv_writes_deferred`.
+            if let Some(e) = park.wait(layout, crate::mv::defer::Write::Move(m.clone()), e) {
+                return Err(e);
+            }
+            continue;
+        }
         Metrics::add(&metrics.mv_queries, 1);
         Metrics::add(&metrics.mv_rows_inserted, 1);
+        wrote += 1;
+    }
+    Ok(wrote)
+}
+
+/// One pass over the writes the chunk was refused (#661, see `crate::mv::defer`): every one of
+/// them its own statement, in the order the chunk would have written them, and the pass runs again
+/// while it still writes a row — each pass is one more set of values freed by the statements that
+/// ran since the row was refused. A pass that writes nothing means nothing left in the chunk frees
+/// these values: the target's own refusal answers, as it did before #661, and the engine retires
+/// the index with the one ERROR (`crate::mv::Diff::explain`).
+async fn flush_parked<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    key: Option<&[usize]>,
+    w: &WriteOpts,
+    metrics: &Metrics,
+    park: &mut crate::mv::defer::Parked<'_>,
+) -> Result<()> {
+    while !park.empty() {
+        let mut wrote = 0usize;
+        for wt in park.pass() {
+            let r = match &wt.write {
+                // The write's own statement shape, which is what `insert_rows_on` and the two
+                // kinds of move send for it in the chunk.
+                crate::mv::defer::Write::Upsert(r) => insert_rows_on(
+                    c,
+                    schema,
+                    table,
+                    layout,
+                    std::slice::from_ref(r),
+                    w,
+                    true,
+                    metrics,
+                )
+                .await
+                .map(|()| true),
+                crate::mv::defer::Write::Insert(r) => insert_rows_on(
+                    c,
+                    schema,
+                    table,
+                    layout,
+                    std::slice::from_ref(r),
+                    w,
+                    false,
+                    metrics,
+                )
+                .await
+                .map(|()| true),
+                crate::mv::defer::Write::Move(m) => match key {
+                    // A keyed move finds its row by its row key, a keyless one by its values:
+                    // which of the two it is, the flush never needs the key itself.
+                    Some(_) => move_rows_on(
+                        c,
+                        schema,
+                        table,
+                        layout,
+                        std::slice::from_ref(m),
+                        metrics,
+                        park,
+                    )
+                    .await
+                    .map(|n| n > 0),
+                    None => move_rows_exact_on(
+                        c,
+                        schema,
+                        table,
+                        layout,
+                        std::slice::from_ref(m),
+                        metrics,
+                        park,
+                    )
+                    .await
+                    .map(|n| n > 0),
+                },
+            };
+            match r {
+                Ok(true) => wrote += 1,
+                // Put back for the next pass: a move the writer parked, its row still held.
+                Ok(false) => {}
+                Err(e) => {
+                    if let Some(e) = park.wait(layout, wt.write, e) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if wrote == 0 {
+            return Err(crate::mv::defer::Parked::first(park.pass()));
+        }
     }
     Ok(())
 }
@@ -1792,27 +2355,102 @@ async fn insert_rows_on<C: GenericClient>(
     upsert: bool,
     metrics: &Metrics,
 ) -> Result<()> {
+    insert_rows_each_on(c, schema, table, layout, rows, w, upsert, metrics, None).await
+}
+
+/// [`insert_rows_on`], with the writes a refused statement answers to (#661, see
+/// `crate::mv::defer`). The statements are the same and so is their number while the target
+/// accepts them; a statement the target refuses for a value another row holds is written again
+/// one row at a time (every PostgreSQL statement is its own transaction, so the refused one left
+/// nothing behind and every row of THAT statement goes — and no row of one it had already
+/// written, which a keyless chunk has no row key to recognize a duplicate by), and each row it
+/// refuses again waits for the chunk's later statements. `None` is the shape of every write that
+/// has no declared UNIQUE to refuse it: one statement per batch, the failure returned as it came.
+#[allow(clippy::too_many_arguments)]
+async fn insert_rows_each_on<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    rows: &[Vec<Value>],
+    w: &WriteOpts,
+    upsert: bool,
+    metrics: &Metrics,
+    mut park: Option<&mut crate::mv::defer::Parked<'_>>,
+) -> Result<()> {
     let per = crate::mv::rows_per_insert(layout, w.batch_rows);
     let text = 3 + 2 * layout.cols.len();
     let row_bytes = |r: &Vec<Value>| text + r.iter().map(crate::mv::value_bytes).sum::<usize>();
     let key = upsert.then(|| layout.row_key_for(Kind::Postgres)).flatten();
     for chunk in crate::mv::batches(rows, per, w.batch_bytes, row_bytes) {
-        let sql = insert_sql(schema, table, layout, chunk.len(), key);
-        let mut bound: Vec<Option<String>> = Vec::with_capacity(chunk.len() * layout.cols.len());
+        let Err(e) = insert_batch_on(c, schema, table, layout, chunk, key, upsert, metrics).await
+        else {
+            continue;
+        };
+        let Some(park) = park.as_deref_mut() else {
+            return Err(e);
+        };
+        if !park.is_refusal(layout, &e) {
+            return Err(e);
+        }
         for r in chunk {
-            for (i, col) in layout.cols.iter().enumerate() {
-                bound.push(
-                    r.get(i)
-                        .and_then(|v| param_text(v, col).map(Cow::into_owned)),
-                );
+            if let Err(e) = insert_batch_on(
+                c,
+                schema,
+                table,
+                layout,
+                std::slice::from_ref(r),
+                key,
+                upsert,
+                metrics,
+            )
+            .await
+            {
+                let write = if upsert {
+                    crate::mv::defer::Write::Upsert(r.clone())
+                } else {
+                    crate::mv::defer::Write::Insert(r.clone())
+                };
+                if let Some(e) = park.wait(layout, write, e) {
+                    return Err(e);
+                }
             }
         }
-        exec(c, &sql, bound).await?;
-        Metrics::add(&metrics.mv_queries, 1);
-        Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
-        if upsert {
-            Metrics::add(&metrics.mv_rows_upserted, chunk.len() as u64);
+    }
+    Ok(())
+}
+
+/// One multi-row INSERT (upsert with `key`) of [`insert_rows_each_on`]: its statement and its
+/// parameters, sent as one autocommit. `upsert` is what the counters call it, as it was before #661
+/// refactored this out of `insert_rows_on`: the rows of an upsert-shaped write are counted as
+/// upserted whether or not this target had a row key to upsert them by.
+async fn insert_batch_on<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    chunk: &[Vec<Value>],
+    key: Option<&[usize]>,
+    upsert: bool,
+    metrics: &Metrics,
+) -> Result<()> {
+    let sql = insert_sql(schema, table, layout, chunk.len(), key);
+    let mut bound: Vec<Option<String>> = Vec::with_capacity(chunk.len() * layout.cols.len());
+    // `vals`, not `row`: these are the statement's bound parameters (one `Vec<Value>` per row of the
+    // batch, in column order), values lazyview made — nothing here reads a row the target returned.
+    for vals in chunk {
+        for (i, col) in layout.cols.iter().enumerate() {
+            bound.push(
+                vals.get(i)
+                    .and_then(|v| param_text(v, col).map(Cow::into_owned)),
+            );
         }
+    }
+    exec(c, &sql, bound).await?;
+    Metrics::add(&metrics.mv_queries, 1);
+    Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
+    if upsert {
+        Metrics::add(&metrics.mv_rows_upserted, chunk.len() as u64);
     }
     Ok(())
 }
@@ -2599,7 +3237,7 @@ mod tests {
 
     #[test]
     fn session_setup_lists_the_five_settings() {
-        let s = session_setup(30);
+        let s = session_setup(30, None);
         assert_eq!(s.len(), 5);
         assert_eq!(s[0], "SET TimeZone = 'UTC'");
         assert_eq!(s[1], "SET DateStyle = 'ISO'");
@@ -2607,7 +3245,14 @@ mod tests {
         assert_eq!(s[3], "SET extra_float_digits = 1");
         assert_eq!(s[4], "SET lock_timeout = '30s'");
         // The analogue of MySQL's `lock_wait_timeout` never waits zero seconds.
-        assert_eq!(session_setup(0)[4], "SET lock_timeout = '1s'");
+        assert_eq!(session_setup(0, None)[4], "SET lock_timeout = '1s'");
+        // #416: the write session's last `SET lock_timeout` is the row-lock bound, in native
+        // milliseconds, narrowing the general one for that session alone (the swap's own
+        // `SET LOCAL` still wins inside its block).
+        let s = session_setup(30, Some(std::time::Duration::from_millis(5_000)));
+        assert_eq!(s.len(), 6);
+        assert_eq!(s[4], "SET lock_timeout = '30s'");
+        assert_eq!(s[5], "SET lock_timeout = '5000ms'");
     }
 
     fn layout(cols: Vec<MvCol>, n_visible: usize, unit_pos: Vec<usize>, primary: bool) -> Layout {
@@ -3391,6 +4036,14 @@ mod tests {
 // `LAZYVIEW_TEST_PG_DSNS` (CI `integration-pg`), skip-quietly without them, panic with
 // `LAZYVIEW_TEST_REQUIRE_PG=1` (`crate::livetest`). Teardown runs BEFORE the assertions (the
 // pgsrc convention: a red leaves no objects on a shared server).
+// The issue #786 proof, in two files apart from `mod live`: the legs a build of `origin/main` can
+// run too (so the backend count is genuinely red there — see their headers) and the legs only a
+// build that keeps its backends has. Same gating, same harness, same servers.
+#[cfg(all(test, feature = "service"))]
+mod pool_live;
+#[cfg(all(test, feature = "service"))]
+mod pool_red;
+
 // ---------------------------------------------------------------------------------------------
 #[cfg(all(test, feature = "service"))]
 mod live {
@@ -3483,9 +4136,25 @@ mod live {
     /// A fresh [`PgConn`] on the leg's DSN (the write pool's own connect: session settings,
     /// `pg_backend_pid()`, the server's version and the target floor included, T1.4).
     async fn conn(server: &Server) -> PgConn {
-        PgConn::connect_target(&server.dsn, 0, Duration::from_secs(30))
+        PgConn::connect_target(&server.dsn, 0, None, Duration::from_secs(30))
             .await
             .unwrap()
+    }
+
+    /// A write pool for a leg: `Endpoint::new`'s shape with the two numbers a leg has no reason to
+    /// argue with — 4 backends (no leg here holds more than two at once) and the MySQL pool's own
+    /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL), 30 s. The gauges are the leg's own: these
+    /// legs prove sessions and pids, not `/metrics`.
+    fn pool_for(server: &Server, row_lock_wait: Option<Duration>) -> Arc<PgPool> {
+        PgPool::new(
+            server.dsn.clone(),
+            0,
+            row_lock_wait,
+            4,
+            Duration::from_secs(30),
+            Arc::new(Metrics::default()),
+            Arc::new(PoolGauges::new("write", "postgres").owns_connections()),
+        )
     }
 
     /// Every dedicated backend the pool hands out really carries the session of
@@ -3499,7 +4168,7 @@ mod live {
             return;
         };
         for server in &servers {
-            let pool = PgPool::new(server.dsn.clone(), 0);
+            let pool = pool_for(server, None);
             let p = pool.conn().await.unwrap();
             let tz: String = p
                 .client
@@ -3521,7 +4190,9 @@ mod live {
                 .get(0);
             let admin = Db::new(server, "tgt_sess").await.unwrap();
             // The fence's existence probe for exactly this pid (`LISTED_SQL`'s shape), and the
-            // pool's `disconnect` (the "all of them, which is none" close).
+            // pool's `disconnect` under a live checkout: it closes what is parked and moves the
+            // generation, so THIS backend — still held by the leg, not parked — is closed when the
+            // leg ends instead of being taken back for the next write (#786).
             let listed = admin
                 .rows(&format!(
                     "SELECT 'x' FROM pg_stat_activity WHERE pid = {}",
@@ -3540,6 +4211,108 @@ mod live {
             );
             assert!(p.pid > 0, "{f}: pg_backend_pid() read at connect");
             assert_eq!(listed.len(), 1, "{f}: the backend is listed while it lives");
+            // #416: the write pool that carries the row-lock bound really carries it — the
+            // backend's own answer, read from `pg_settings` in the GUC's base unit (ms), so the
+            // server's display formatting cannot move the assertion. `lock_wait_s` was 0 here, so
+            // without the second `SET` of `session_setup` this session would answer 1000 ms (the
+            // `max(1)` seconds bound above): the row-lock bound has to WIN for this session.
+            let bound_pool = pool_for(server, Some(Duration::from_millis(5_000)));
+            let bound_conn = bound_pool.conn().await.unwrap();
+            let row = bound_conn
+                .client
+                .query_one(
+                    "SELECT setting, unit FROM pg_settings WHERE name = 'lock_timeout'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            // Read as the guard's PGR rule asks — `try_get` into an `Option<String>`, so a column
+            // that is not the text this test expects, or a NULL `unit`, is an Err the assertion
+            // prints instead of a panic (#667's two panics were exactly this read).
+            let got = (
+                row.try_get::<_, Option<String>>(0)
+                    .map_err(|e| format!("{f}: pg_settings.setting: {e}")),
+                row.try_get::<_, Option<String>>(1)
+                    .map_err(|e| format!("{f}: pg_settings.unit: {e}")),
+            );
+            drop(row);
+            bound_pool.disconnect();
+            assert_eq!(
+                got,
+                (Ok(Some("5000".to_string())), Ok(Some("ms".to_string()))),
+                "{f}: the #416 row-lock bound of the write session, as `pg_settings` answers it"
+            );
+        }
+    }
+
+    /// What the #416 bound DOES, on the family whose server bounds a row-lock wait at nothing
+    /// (PostgreSQL has no `innodb_lock_wait_timeout`): a write of the session that carries
+    /// `row_lock_wait` meets a row a foreign transaction holds and the SERVER refuses it at the
+    /// bound — SQLSTATE 55P03 — and [`crate::target::is_lock_wait_timeout`] calls that contention,
+    /// which is exactly what keeps the write out of `Lag::failures`
+    /// (`engine::lag::met_row_lock_bound`) instead of marching a busy target to a down
+    /// report, its state row's `error` and its exclusion from the refresh's targets.
+    ///
+    /// The assertion is the ANSWER itself: with the session's second `SET lock_timeout` gone, the
+    /// statement would not return at all and this test would not finish (which is the frozen flush
+    /// of #416, quoted in `reg_one_lag_retry_per_target_at_a_time`). The bound is 1 s, so the 30 s
+    /// table-lock bound of [`session_setup`] cannot explain the answer either.
+    #[tokio::test]
+    async fn a_held_row_answers_the_write_at_the_bound() {
+        let Some(servers) =
+            servers("target::postgres::live::a_held_row_answers_the_write_at_the_bound")
+        else {
+            return;
+        };
+        for server in &servers {
+            let f = &server.flavor;
+            let db = Db::new(server, "tgt_lwb").await.unwrap();
+            let s = db.schema.clone();
+            // Schema-qualified, like every table of this module: `Db::new` creates the schema the
+            // run cleans up, it does not point the session's search_path at it.
+            db.exec(&[
+                &format!("CREATE TABLE {s}.gated (id integer PRIMARY KEY, v text)"),
+                &format!("INSERT INTO {s}.gated VALUES (1, 'x')"),
+            ])
+            .await
+            .unwrap();
+            // The holder: a real transaction that has the row locked and stays open — the premise
+            // the MySQL leg of `reg_one_lag_retry_per_target_at_a_time` sets the same way.
+            let holders = pool_for(server, None);
+            let h = holders.conn().await.unwrap();
+            // Two statements, never one: a simple query of several statements commits its implicit
+            // transaction when it ends, which would release the row before the write arrives.
+            h.client.batch_execute("BEGIN").await.unwrap();
+            h.client
+                .batch_execute(&format!("UPDATE {s}.gated SET v = 'held' WHERE id = 1"))
+                .await
+                .unwrap();
+            // The writer: a backend of the pool that carries the bound.
+            let pool = pool_for(server, Some(Duration::from_millis(1_000)));
+            let w = pool.conn().await.unwrap();
+            let r = w
+                .client
+                .execute(
+                    &format!("UPDATE {s}.gated SET v = 'written' WHERE id = 1"),
+                    &[],
+                )
+                .await;
+            // Everything released before the assertions (and before `cleanup`): a red here must not
+            // leave a row locked or a schema held on a server the next flavor shares.
+            drop(w);
+            pool.disconnect();
+            drop(h);
+            holders.disconnect();
+            db.cleanup().await;
+            let e = anyhow::Error::new(r.expect_err(&format!(
+                "{f}: a write whose row another transaction holds must ANSWER at the \
+                     bound, not wait it out"
+            )));
+            assert!(
+                crate::target::is_lock_wait_timeout(&e),
+                "{f}: the refused write is the server answering at the row-lock bound (55P03), \
+                 the contention the engine retries and never counts against its target: {e:#}"
+            );
         }
     }
 
@@ -3701,6 +4474,244 @@ mod live {
             );
             assert_eq!(dropped, None, "{f}: drop_table removed the table");
         }
+    }
+
+    /// #661 on a PostgreSQL target: the hand-over of a value the write layer cannot see, on the
+    /// only table that can show it. A target table lazyview creates itself carries the database's
+    /// default (deterministic) collation, so `'cafe'` and `'café'` are two values there and the
+    /// chunk never meets a refusal — the leg belongs here, where the table is hand-made: `code`
+    /// under a NONDETERMINISTIC ICU collation (`und-u-ks-level1`: `'café'`, `'cafe'` and `'CAFE'`
+    /// are one value), a UNIQUE index over it, and the UNIQUE index the rows are upserted by.
+    ///
+    /// Two rows change in one chunk and the taker is written first, which is what no order the
+    /// client computes can prevent: an accent-insensitive equality is not one it can see. The
+    /// seam is `crate::metrics::Metrics::mv_writes_deferred` beside `mv_queries`: the chunk the
+    /// target accepts is ONE statement and costs no deferral at all; the refused one completes in
+    /// TWO statements (the accepted row of the refused batch, then the flush's re-send of the row
+    /// that waited) and parks ONE write; a value nothing in the chunk frees answers with the
+    /// server's own refusal and writes nothing. RED before #661: the 23505 of the first leg is the
+    /// chunk's error, its table keeps the old rows, and the second leg counts a deferral that
+    /// could not exist.
+    #[tokio::test]
+    async fn write_tx_defers_a_23505_and_keeps_the_chunk() {
+        let Some(servers) =
+            servers("target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "tgt_d").await.unwrap();
+            let s = db.schema.clone();
+            let f = &server.flavor;
+            // The collation of the issue's PostgreSQL side. A server that cannot make one has no
+            // shape left for this leg (its UNIQUE would never refuse an accent-only change), and
+            // the leg says so instead of passing on nothing.
+            let nd = db
+                .exec(&[&format!(
+                    "CREATE COLLATION {s}.nd (provider = icu, locale = 'und-u-ks-level1', \
+                     deterministic = false)"
+                )])
+                .await;
+            if let Err(e) = nd {
+                // The harness shape of a skip (`SKIP <full test name>: <why>`, what `servers` above
+                // writes for a missing server): the CI step that runs this leg by name refuses that
+                // line, so a server without a nondeterministic collation is a RED leg and never a
+                // green that ran no statement (.github/workflows/ci.yml, "target-side live SQL leg").
+                println!(
+                    "SKIP target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk: \
+                     {f} — no nondeterministic collation on this server: {e:#}"
+                );
+                db.cleanup().await;
+                continue;
+            }
+            let mut c = conn(server).await;
+            let w = c.write_opts(Kind::Postgres, 1000, 1 << 20).await.unwrap();
+            let keyed = Layout {
+                cols: vec![
+                    mvc_nn("id", "integer", "int"),
+                    mvc_nn("code", "text", "text"),
+                ],
+                n_visible: 2,
+                hidden: vec![],
+                unit_pos: vec![0],
+                primary: false,
+                lineage: vec![],
+                epoch: vec![],
+                identity: vec![0],
+                partial: vec![],
+                key_budget: PG_KEY_BYTES,
+                // The declared UNIQUE, as `diff` and the writers see it: the row whose value moves
+                // is written by the upsert, and the refusal names this index.
+                declared_unique: vec![crate::mv::UniqueCols {
+                    name: "wd_u_code".into(),
+                    pos: vec![1],
+                }],
+                decl_pk: None,
+            };
+            for t in ["wd", "we"] {
+                db.exec(&[
+                    &format!(
+                        "CREATE TABLE {s}.{t} (id integer NOT NULL, code text COLLATE {s}.nd NOT \
+                         NULL)"
+                    ),
+                    &format!("CREATE UNIQUE INDEX {t}_pkey ON {s}.{t} (id)"),
+                    &format!("CREATE UNIQUE INDEX {t}_u_code ON {s}.{t} (code)"),
+                ])
+                .await
+                .unwrap();
+            }
+            db.exec(&[
+                &format!("INSERT INTO {s}.wd VALUES (1,'x'),(2,'caf\u{e9}')"),
+                &format!("INSERT INTO {s}.we VALUES (1,'x'),(2,'zulu')"),
+            ])
+            .await
+            .unwrap();
+
+            // One chunk, two changed rows, the taker first: row 1 takes `'cafe'`, the value row 2
+            // gives up for `'tea'`. The plan writes them in this order because its own comparison
+            // of `'caf\u{e9}'` and `'cafe'` says they are different values.
+            let hand_over = || Diff {
+                changed: vec![k([Datum::Int(1)]), k([Datum::Int(2)])],
+                by_unit: false,
+                delete_keys: vec![],
+                delete_vanished: vec![],
+                delete_rows: vec![],
+                deleted_rows: 0,
+                updated_rows: 0,
+                unchanged_rows: 0,
+                inserts: vec![
+                    vec![Value::Int(1), Value::Bytes(b"cafe".to_vec())],
+                    vec![Value::Int(2), Value::Bytes(b"tea".to_vec())],
+                ],
+                inserts_new: vec![],
+                compared: 2,
+                ..Default::default()
+            };
+
+            // (a) the refused chunk: it converges, and it costs one write that waited.
+            let m = Metrics::default();
+            let began = AtomicBool::new(false);
+            let d0 = m.snapshot();
+            let applied = c
+                .write_tx(&s, "wd", &keyed, &hand_over(), &w, &m, &began)
+                .await
+                .unwrap();
+            assert_eq!(
+                applied.inserted, 2,
+                "{f}: the chunk reports the rows it declares written — the table's own rows below \
+                 are the proof that both of them were"
+            );
+            let d = m.snapshot().since(&d0);
+            assert_eq!(
+                d.mv_writes_deferred, 1,
+                "{f}: exactly the row the target refused waited, once"
+            );
+            assert_eq!(
+                d.mv_queries, 2,
+                "{f}: the accepted row of the refused batch and the flush's re-send of the row \
+                 that waited; the refused statements are not counted"
+            );
+            assert_eq!(
+                view_rows(&db, &s, "wd").await.unwrap(),
+                vec![
+                    vec!["1".to_string(), "cafe".to_string()],
+                    vec!["2".to_string(), "tea".to_string()],
+                ],
+                "{f}: the accent-equal value moved from row 2 to row 1",
+            );
+
+            // (b) the same chunk where nothing is equal but bytes: the target accepts the batch,
+            // and the deferral is not in the bill at all (owner rule: nothing per row).
+            let m = Metrics::default();
+            let d0 = m.snapshot();
+            c.write_tx(&s, "we", &keyed, &hand_over(), &w, &m, &began)
+                .await
+                .unwrap();
+            let d = m.snapshot().since(&d0);
+            assert_eq!(
+                d.mv_queries, 1,
+                "{f}: one upsert statement for the accepted chunk"
+            );
+            assert_eq!(
+                d.mv_writes_deferred, 0,
+                "{f}: a chunk the target accepts pays nothing for the possibility of a refusal"
+            );
+            assert_eq!(
+                view_rows(&db, &s, "we").await.unwrap(),
+                vec![
+                    vec!["1".to_string(), "cafe".to_string()],
+                    vec!["2".to_string(), "tea".to_string()],
+                ],
+                "{f}: the accepted chunk wrote both rows",
+            );
+
+            // (c) a value NOTHING in the chunk frees: the write waits, the flush writes nothing,
+            // and the target's own refusal answers, as it did before #661 (the engine retires the
+            // index with the one ERROR; `Diff::explain` attaches the cycle the plan named).
+            db.exec(&[
+                &format!("TRUNCATE {s}.wd"),
+                &format!("INSERT INTO {s}.wd VALUES (1,'x'),(2,'caf\u{e9}')"),
+            ])
+            .await
+            .unwrap();
+            let m = Metrics::default();
+            let d0 = m.snapshot();
+            let takes_only = Diff {
+                inserts: vec![vec![Value::Int(1), Value::Bytes(b"cafe".to_vec())]],
+                changed: vec![k([Datum::Int(1)])],
+                compared: 1,
+                ..Default::default()
+            };
+            let e = c
+                .write_tx(&s, "wd", &keyed, &takes_only, &w, &m, &began)
+                .await
+                .expect_err("the server must keep refusing a value no write frees");
+            let e = format!("{e:#}");
+            assert!(
+                e.contains("wd_u_code") && e.contains("duplicate key"),
+                "{f}: the chunk must answer with the target's own refusal, it says {e}"
+            );
+            let d = m.snapshot().since(&d0);
+            assert_eq!(
+                d.mv_queries, 0,
+                "{f}: no statement of the refused chunk completed"
+            );
+            assert_eq!(
+                d.mv_writes_deferred, 2,
+                "{f}: the write waited once in the chunk and once in the pass that gave up"
+            );
+            assert_eq!(
+                view_rows(&db, &s, "wd").await.unwrap(),
+                vec![
+                    vec!["1".to_string(), "x".to_string()],
+                    vec!["2".to_string(), "caf\u{e9}".to_string()],
+                ],
+                "{f}: the chunk that failed wrote nothing (each PostgreSQL statement is its own \
+                 transaction)",
+            );
+            drop(c);
+            db.cleanup().await;
+        }
+    }
+
+    /// The table's rows as text, by `id` — read through the harness's own connection, so a wrong
+    /// column type is an assertion line and never a panic.
+    async fn view_rows(db: &Db, schema: &str, table: &str) -> Result<Vec<Vec<String>>> {
+        let rows = db
+            .client
+            .query(
+                &format!("SELECT id::text, code FROM {schema}.{table} ORDER BY id"),
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (0..2)
+                    .map(|i| r.get::<_, Option<String>>(i).unwrap_or_default())
+                    .collect()
+            })
+            .collect())
     }
 
     /// The rebuild's carry read ([`PgConn::hand_made`]): everything on the table that is neither

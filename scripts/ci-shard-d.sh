@@ -166,20 +166,37 @@ if [ "$LV_MATRIX_RUN" = d ]; then
   [ -n "$LV_LIFECYCLE_FILTER" ] && [ -z "$lv_lc_run" ] \
     && echo "::warning title=GTID tests filtered with no flavor to prove them::no flavor of $LV_MATRIX_GROUP runs with gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid and lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row must be read in a cell that has one (the mysql group's gtid_mode=ON flavors, every MariaDB flavor)"
 fi
-# D2: the supervisor-off cell runs the engine with LAZYVIEW_SUPERVISOR=off, and
-# catchup::reg_one_lag_retry_per_target_at_a_time is the concurrent flush race (#391): with
-# the supervisor off, a flush runs one refresh at a time, so two lag retries are never in
-# flight at once and the race it is made of cannot occur -- its own source says so and
-# quotes the measured sequential flush instead (tests/regressions/catchup.rs:941 reads the
-# env, :966-968 skips). The cell cannot run it by definition, so it is filtered here for
-# the whole cell; runs for real in every supervisor-on cell's shard B -- latest-lts, mysql,
-# mariadb, advisory (all four run the regressions binary with the supervisor at its default)
-# -- log-quoted in tmp/out/lv-worker-skipguard-285/inventory.md. The check after the run
-# makes the filter prove itself: it must filter at least one test out of that binary.
+# D2: the supervisor-off cell runs the engine with LAZYVIEW_SUPERVISOR=off, and TWO tests of
+# the regressions binary have a DETACHED retry as their subject -- the list below is the one
+# place their names are written, as the binary's --list prints them:
+#   catchup::reg_one_lag_retry_per_target_at_a_time (#391) -- at most one lag retry of a
+#     target is in flight at a time, which is the concurrent flush race it pins;
+#   catchup::reg_retry_in_flight_lets_the_flush_sleep (#405) -- a retry that IS in flight
+#     (its lag entry claimed, its write held at the target's gate) must not pin the flush
+#     loop's wake deadline.
+# With the supervisor off, retry_lag runs the retry inside the flush itself: nothing is
+# detached, so no claim is ever in flight to hold and no claimed entry's stale retry_at can
+# keep the loop awake -- neither subject exists on this path. Both tests say so in their own
+# source and stand down only after proving what off mode DOES owe
+# (tests/regressions/catchup.rs: each test's LAZYVIEW_SUPERVISOR=off leg opens its gates,
+# verifies the retry still lands every target exact, and only then calls ctx.skip). The cell
+# cannot run either by definition, so both are filtered here for the whole cell -- one
+# --skip per entry of the list, by its last segment (libtest's --skip is a substring
+# match) -- and both run for real in every supervisor-on cell's shard B: latest-lts, mysql,
+# mariadb, advisory, all four running the regressions binary with the supervisor at its
+# default. Where that is quoted: the sibling in
+# tmp/out/lv-worker-skipguard-285/inventory.md, and the #405 test in the latest-lts shard B
+# cell of run 49360711065, whose log holds its `... ok` line. The checks after the run make
+# the filter prove itself: it must filter at least one test out of this cell's suites, AND
+# every name of this list must still be a test of the regressions binary. The first check
+# alone cannot tell two live names from one live name and one renamed, which is exactly how
+# #767 went red: the cell printed a SKIP the filter did not remove, and the gate read the
+# other test's single `filtered out` as the filter being honest.
+tests=(catchup::reg_one_lag_retry_per_target_at_a_time catchup::reg_retry_in_flight_lets_the_flush_sleep)
 LV_CATCHUP_FILTER=""
 if [ "$LV_MATRIX_SUPERVISOR" = off ]; then
-  echo "supervisor off: catchup::reg_one_lag_retry_per_target_at_a_time's concurrent flush race cannot occur (tests/regressions/catchup.rs:966-968); filtered for this cell, runs for real in the supervisor-on cells' shard B"
-  LV_CATCHUP_FILTER="--skip reg_one_lag_retry_per_target_at_a_time"
+  echo "supervisor off: no detached retry can be in flight (retry_lag runs the retry inside the flush), so neither catchup test has its subject (tests/regressions/catchup.rs, each test's LAZYVIEW_SUPERVISOR=off leg); both filtered for this cell, both run for real in the supervisor-on cells' shard B"
+  for t in "${tests[@]}"; do LV_CATCHUP_FILTER="$LV_CATCHUP_FILTER --skip ${t##*::}"; done
 fi
 # A1+A3+C1 (lv-super ack msg_5131fdd5110c, #424): three tests of the catch-all print SKIP in
 # every group cell because this cell has no PostgreSQL source and no soak opt-in -- and the
@@ -372,12 +389,31 @@ if [ "$LV_MATRIX_RUN" = d ]; then
   lv_shard_d_proof lifecycle lifecycle_one_slow_small_save_never_prices_the_set_out_of_the_row \
     "$LV_LIFECYCLE_FILTER" "$lv_lc_run"
 fi
-# D2's own self-check, same shape: the filter above is only honest while that test runs in
-# the supervisor-on cells, and while it still exists. `0 filtered out` here means the name
-# no longer matches anything in the regressions binary -- the same failure a renamed test
-# would cause in the cells that run it unfiltered, caught here instead of quietly.
+# D2's own self-check, two gates because they prove different things:
+#   `0 filtered out` in the run's summary means the filter matched nothing at all in this
+#     cell's suites -- the same failure a renamed test causes in the cells that run it
+#     unfiltered, caught here instead of quietly. It cannot see a HALF-stale filter, though:
+#     one live name keeps the count above zero while the other test skips in front of the
+#     job's guard (#767's red), so the second gate asks the binary itself, per name;
+#   each name of D2's list must appear in the binary's `--list` -- the same seam
+#     scripts/ci-run-binaries.sh's --check-slow-list uses for tests/slow-tier.txt. The list
+#     carries the module the binary prints (`catchup::`), and the filter drops each entry by
+#     its last segment, so this is the filter's own name read back off the binary: a renamed
+#     or deleted test reds THIS cell on its own name, not on the other one's.
+# Shard b only, because that is the shard whose binaries scripts/ci-cells.sh's SHARDS table
+# gives this cell (b = regressions), and so the only cell where this filter filters anything;
+# the listing is the binary's own inventory, so it costs no server time and runs no test.
 if [ -n "$LV_CATCHUP_FILTER" ] && [ "$LV_MATRIX_RUN" = b ]; then
   grep -qE 'test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [1-9][0-9]* filtered out' \
     integration-tests.log \
-    || { echo "::error::$LV_CATCHUP_FILTER filtered nothing out of this cell's suites: catchup::reg_one_lag_retry_per_target_at_a_time was renamed or deleted, so the filter is stale"; exit 1; }
+    || { echo "::error::$LV_CATCHUP_FILTER filtered nothing out of this cell's suites: the tests D2 names were renamed or deleted, so the filter is stale"; exit 1; }
+  # NOT under $LV_TEST_LOGS: the job's skip guard requires every log there to hold a
+  # `test result:` line, and a listing is an inventory, not a run.
+  scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv regressions -- --color never --list \
+    > regressions-list.log 2>&1 \
+    || { echo "::error::the regressions binary could not be listed for D2's filter check (rc $?): the filter cannot be judged against a binary that does not answer"; exit 1; }
+  for t in "${tests[@]}"; do
+    grep -qF "$t: test" regressions-list.log \
+      || { echo "::error::$t is not a test of the regressions binary, and D2 still filters it (--skip ${t##*::}): it was renamed or deleted, so this cell no longer proves the thing it filters for -- fix the name in D2's list above"; exit 1; }
+  done
 fi

@@ -40,7 +40,6 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
-mod liveness;
 mod plan;
 mod read;
 mod reconcile;
@@ -95,6 +94,8 @@ struct Target {
     /// period without touching the write connection's fail-fast state.
     ddl_retry_at: Option<Instant>,
     ddl_failures: u32,
+    /// What the log says about this target not answering (#785).
+    outage: lag::Outage,
 }
 
 struct Version {
@@ -151,7 +152,18 @@ struct Lag {
     /// Global views: the single row must be recomputed on this target.
     all: bool,
     since: Position,
+    /// Writes that did not answer, the counter that reports the target down at
+    /// [`LAG_MAX_FAILURES`](lag::LAG_MAX_FAILURES): a target that keeps failing is excluded from
+    /// the refresh's targets, its state row shows the error, and `lazyview_target_down` says the
+    /// database is not answering.
     failures: u32,
+    /// Writes that the **row-lock bound** of
+    /// [`Config::target_lock_wait`](crate::config::Config::target_lock_wait) refused (#416): the
+    /// target answered the statement and refused it because a foreign transaction holds the rows,
+    /// so this is not counted in [`failures`](Self::failures) — a target that is busy is not a
+    /// target that is down. It paces the retry at the same capped connect backoff instead (see
+    /// [`lag::met_row_lock_bound`]), so a hold of minutes costs a few attempts, not a hot loop.
+    lock_waits: u32,
     retry_at: Instant,
     /// When this target started being behind: the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
@@ -410,6 +422,11 @@ struct Slot {
     retry_at: Option<Instant>,
     /// Targets the view could not be built on.
     down: BTreeMap<String, Down>,
+    /// The targets asked to answer a connect before their catch-up build may take [`Self::next`]
+    /// ([`Engine::ask_target`], #789): `None` while the connect is out, then its result until
+    /// [`Engine::take_answers`] acts on it. An asked target is not asked again and schedules
+    /// nothing: the answer itself wakes the loop.
+    asked: BTreeMap<String, Option<Result<()>>>,
     /// Latest plan of the current definition (its mode stays visible in state `error`).
     last_plan: Option<Arc<ViewPlan>>,
     /// As [`Version::catalog_head`], for `last_plan`.
@@ -632,6 +649,26 @@ type XaRow = (
     binlog::RowsKind,
     Option<BinlogRow>,
     Option<BinlogRow>,
+);
+
+/// One table of the current transaction as [`Engine::table_ids`] remembers it: the plan key, the
+/// column count the resolver used, its routes, the core's view of it, and what its row images must
+/// carry. The count is in the entry because a row must not re-derive it: a binlog rows event brings
+/// its own, and a pgoutput record brings none (its published width is the image's, not the
+/// catalog's), so the row's arm reads this entry instead of asking the catalog per row. Named
+/// because the row feed's cache seam ([`Engine::cached_row_entry`]) and the field agree on it.
+///
+/// The two shared handles are `Arc`s and the row's arm takes one refcount bump each rather than a
+/// copy: the route list is a `Vec<RouteT>` every transaction of the table would otherwise rebuild
+/// its read of, and a [`crate::dedup::Source`] copy is up to three `Vec<usize>`s (its mismatch
+/// lists), which is an allocation on a row's path. An `Arc` bump is the minimum that keeps the
+/// entry alive across the feeds, which take the engine by `&mut self` and so cannot borrow it.
+type TableEntry = (
+    TableRef,
+    u64,
+    Option<Arc<Vec<RouteT>>>,
+    Option<Arc<crate::dedup::Source>>,
+    Option<Arc<TableNeed>>,
 );
 
 /// An XA transaction read from the binlog; its rows are applied at XA COMMIT.
@@ -1062,6 +1099,19 @@ enum BuildKind {
     LagCatchUp,
 }
 
+/// What the tasks of the slots' builds send back to the loop.
+enum BuildReport {
+    /// The build, the swap or the catch-up of a version in flight is over.
+    Done(Box<BuildDone>),
+    /// What became of a connect to `target`, asked before its catch-up build
+    /// ([`Engine::ask_target`], #789).
+    Answer {
+        def_id: u64,
+        target: String,
+        answer: Result<()>,
+    },
+}
+
 struct BuildDone {
     def_id: u64,
     generation: u64,
@@ -1214,15 +1264,15 @@ struct Engine {
     core_reads: HashMap<TableRef, Vec<(usize, bool)>>,
     /// TABLE_MAP ids of the current transaction (re-sent for every transaction; cleared at
     /// each boundary so table id churn cannot grow it).
-    table_ids: HashMap<
-        u64,
-        (
-            TableRef,
-            Option<Arc<Vec<RouteT>>>,
-            Option<crate::dedup::Source>,
-            Option<Arc<TableNeed>>,
-        ),
-    >,
+    ///
+    /// The column count the resolver used is part of the entry, not something a row re-derives:
+    /// a binlog rows event compares it against the event's own count, and a pgoutput record has
+    /// no count to compare (its published width is the image's, not the catalog's — a STORED
+    /// generated column is in the catalog and in no tuple), so the row's arm reads it from here
+    /// instead of asking the reader's catalog again per row. The name and the two numbers a
+    /// refusal is keyed on live in the entry for the same reason: a row that hits this cache
+    /// allocates nothing, and asks the catalog only when the entry is missing.
+    table_ids: HashMap<u64, TableEntry>,
     /// (table, binlog column count) → column count of the table's current definition.
     shapes: HashMap<(TableRef, u64), Option<usize>>,
     /// Tables an in-place plan swap read the definition of from a catalog ahead of the DDL's
@@ -1273,8 +1323,10 @@ struct Engine {
     idx_rx: mpsc::UnboundedReceiver<reconcile::IdxMsg>,
     /// …the jobs that wait for their target's turn (one turn per target at a time)…
     idx_queue: BTreeMap<String, Vec<reconcile::IdxJob>>,
-    /// …and the turn each target runs now, with the (definition, round) of every job it holds.
-    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>)>,
+    /// …and the turn each target runs now, with the (definition, round) of every job it holds and the
+    /// tables those jobs cover (a task that ends without a report leaves no per-view answer to say
+    /// which tables to distrust, so its whole table list loses its cached read).
+    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>, Vec<String>)>,
     /// The id of the last round started.
     idx_seq: u64,
     /// Counts [`Engine::forget_index_set`] calls made while a turn was out, and `idx_forgot` says
@@ -1291,6 +1343,13 @@ struct Engine {
     defs_recheck: Option<Instant>,
     /// Freshness: what the reader knows of the source's clock (review O-01, see [`SourceClock`]).
     clock: SourceClock,
+    /// The source's clock as `Begin` read it, for the transaction being read — the PostgreSQL
+    /// family's answer to a binlog event's header timestamp, which its stream does not have
+    /// ([`SourceClock::lag`] names the fact). [`Engine::postgres_row_feed`] stamps every row of the
+    /// transaction with this one reading, so freshness costs one clock read per transaction and none
+    /// per row; 0 outside a transaction (and for the binlog family, which never reads it), where the
+    /// row falls back to asking the clock itself.
+    pg_txn_ts: u64,
     /// Last `SELECT UNIX_TIMESTAMP()` of the source (the offset refresh), and the last time the
     /// per-view statistics were handed to the aggregator outside a flush.
     last_clock: Instant,
@@ -1449,8 +1508,8 @@ struct Engine {
     /// The commit fence's WARN (order not enforced, or the write failed) was logged.
     fence_warned: bool,
     generation: u64,
-    build_tx: mpsc::UnboundedSender<BuildDone>,
-    build_rx: Option<mpsc::UnboundedReceiver<BuildDone>>,
+    build_tx: mpsc::UnboundedSender<BuildReport>,
+    build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
     build_slots: Arc<tokio::sync::Semaphore>,
     leader: coord::Leadership,
     /// What the leadership lock's own task publishes (review A-06): `Fenced` means another
@@ -1521,7 +1580,11 @@ struct Engine {
     /// attributed holder lines). A block is reprinted when what it names measurably changes (a holder
     /// appeared, vanished, or its bytes moved) or after a second, so `behind_for` keeps aging on screen.
     lag_holders_logged: (usize, usize, Instant),
-    lag_retries: HashMap<(usize, String), (tokio::task::JoinHandle<()>, u64, usize)>,
+    /// Indexed by slot — one map per entry of [`Self::slots`], grown on the first claim of a
+    /// slot — so a read on the scheduler path ([`Self::lag_schedules`]) takes `&str` and
+    /// allocates nothing: the `(slot, String)` key it replaces had to hash an owned copy of the
+    /// target name, and this map is walked per item boundary, not per flush round.
+    lag_retries: Vec<HashMap<String, (tokio::task::JoinHandle<()>, u64, usize)>>,
     /// The next claim id for [`Self::lag_retries`]: every claim of a (view, target) is unique,
     /// which is what lets a fold tell its own retry from a newer one (#391).
     lag_claim_seq: u64,

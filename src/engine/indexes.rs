@@ -409,7 +409,14 @@ impl Engine {
     /// the table is converged (#278 PR-4: asked BEFORE the `ALTER` goes out, because once the
     /// statement is on the server a read of the table's metadata queues behind its pending exclusive
     /// lock). The live pass runs the same steps on a task of its own ([`crate::engine::reconcile`]);
-    /// this one runs before the stream starts, so it may hold the engine.
+    /// this one runs before the stream starts, so the service answers nothing until it returns.
+    ///
+    /// That is why a PostgreSQL target gets no index DDL here (#782): `CREATE` and `DROP INDEX
+    /// CONCURRENTLY` wait for other sessions' transactions, for up to `lock_wait_s` per statement,
+    /// and no shorter bound is right for them ([`target::decls::prepare_session`]). A table that
+    /// needs a statement answers `None`: its debt is recorded, nothing was sent, and the live pass
+    /// converges it. The MySQL family sends its statement, whose metadata-lock wait is
+    /// `MDL_WAIT_S`.
     ///
     /// `have` is the table's index set from the caller's read of the target
     /// ([`Self::target_index_sets`]).
@@ -429,7 +436,7 @@ impl Engine {
         name: &str,
         layout: &crate::mv::Layout,
         have: &[target::decls::Actual],
-    ) -> Result<(target::decls::Outcome, Vec<target::decls::Refusal>)> {
+    ) -> Result<(Option<target::decls::Outcome>, Vec<target::decls::Refusal>)> {
         let job = self.idx_job(idx, t, name, layout, true, 0);
         let td = &self.targets[t];
         let (schema, opts, kind) = (td.schema.clone(), td.opts.clone(), td.kind);
@@ -452,6 +459,26 @@ impl Engine {
         self.set_decl_owed(idx, t, &owed.names).await;
         let covered = covered_keys(t, &owed, &job.decls, layout);
         self.seat_covered(idx, name, t, covered);
+        if matches!(kind, target::Kind::Postgres) {
+            let (drops, adds, _, refused) = target::decls::online_plan(
+                name,
+                name,
+                layout,
+                &job.decls,
+                &srv,
+                &job.naming,
+                &job.built,
+                have,
+                &carry_wanted,
+            );
+            if !(drops.is_empty() && adds.is_empty()) {
+                // The live pass plans from a read of its own: a build the last run left on the
+                // server may finish between this read and its statement, and a plan from the old
+                // answer would then meet `42P07` and record a refusal nobody gave.
+                self.forget_index_set(t, name);
+                return Ok((None, refused));
+            }
+        }
         let (conn, srv) = self.decl_conn_srv(t).await?;
         let converge = target::decls::converge(
             conn,
@@ -470,7 +497,7 @@ impl Engine {
         let (outcome, refused) =
             target::while_answering(&opts, kind, every, &metrics, converge).await?;
         self.fold_converged(idx, t, &job, outcome, &refused).await;
-        Ok((outcome, refused))
+        Ok((Some(outcome), refused))
     }
 
     /// The engine's side of a converge that answered, for both halves of the pass: what the engine
@@ -1048,7 +1075,10 @@ pub(super) async fn decl_connect(
     metrics: &crate::metrics::Metrics,
 ) -> Result<(target::Conn, target::ServerInfo)> {
     match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
-        let mut c = connect_target(opts, kind, lock_wait_s, metrics).await?;
+        // The index DDL session: its waits are table/metadata-lock waits bounded by
+        // `lock_wait_s` and the caller's `target_timeout` (docs/views.md, the declared-index
+        // rule), not by the #416 row-lock bound — `None`.
+        let mut c = connect_target(opts, kind, lock_wait_s, None, metrics).await?;
         target::decls::prepare_session(&mut c, metrics).await?;
         let srv = match &mut c {
             target::Conn::Mysql(c) => {

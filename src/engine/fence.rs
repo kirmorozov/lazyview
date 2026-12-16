@@ -480,9 +480,12 @@ impl Engine {
                 // per table and shape, see [`Self::drop_unreadable`]) — never a read by
                 // guessed positions.
                 match Self::rows_image(reader, &t, &rows) {
-                    Ok(image) => {
-                        self.feed_rows(&route, &rows, image.as_ref(), &xa.start.to_position())
-                    }
+                    Ok(image) => self.feed_rows(
+                        &route,
+                        rows.iter().map(|(b, a)| (b.as_ref(), a.as_ref())),
+                        image.as_ref(),
+                        &xa.start.to_position(),
+                    ),
                     Err(e) => self.drop_unreadable(
                         reader,
                         &t,
@@ -495,7 +498,7 @@ impl Engine {
             if let Some(s) = self.dedup.core.source(&t, None) {
                 self.feed_core(
                     &s,
-                    &rows,
+                    rows.iter().map(|(b, a)| (b.as_ref(), a.as_ref())),
                     Some(&xa.start.to_position()),
                     !self.routes.contains_key(&t),
                 );

@@ -174,7 +174,13 @@ pub enum Event {
     /// ([`crate::pgsrc::walsender`], `a_beat_the_queue_cannot_take_is_dropped_and_the_reply_is_still_answered`),
     /// so a consumer sees beats when it is keeping up — which is exactly when the distinction
     /// "idle" versus "stalled" matters.
-    Heartbeat,
+    Heartbeat {
+        /// The server's read position when it sent the beat, in order with the events around it:
+        /// everything this stream publishes below it has been handed over before this event. Outside
+        /// a transaction that makes it a position to resume from, which is how a stream whose tables
+        /// are quiet moves on ([`crate::pgsrc::stream::PgReader::next_item`]). `0`: not said.
+        wal_end: u64,
+    },
 }
 
 /// What the transport still holds for its consumer, as the consumer asks (PR S2i). The shape of
@@ -226,9 +232,42 @@ impl ReplicationStream {
     /// [`ReplicationStream::create_slot`] first. Both run on this one session, which is what makes
     /// the `CREATE_REPLICATION_SLOT` work at all: it is a walsender command, and on an ordinary
     /// session PostgreSQL answers `syntax error at or near "CREATE_REPLICATION_SLOT"` (42601).
+    ///
+    /// This is [`ReplicationStream::open_at`] with no position asked for, which is how it has always
+    /// started: at the slot's own restored point.
     pub async fn open(dsn: &str, slot: &str, publication: &str, options: &Options) -> Result<Self> {
+        Self::open_at(dsn, slot, publication, options, None).await
+    }
+
+    /// `open`, and asks the server to start the stream at `start_lsn` instead of at the slot's own
+    /// point. `None` is the statement without a position of our asking (`LOGICAL 0/0`).
+    ///
+    /// **What the position does.** PostgreSQL restores a logical stream at the greater of the position
+    /// in `START_REPLICATION` and the slot's `confirmed_flush_lsn` (`protocol-replication`). It does not
+    /// refuse a position behind the slot's, and it says nothing the operator would read about it: the
+    /// position is silently moved forward to the slot's own. So a position at or behind the slot's gets
+    /// the slot's point, and a position ahead of the slot's is honoured: the transactions below it are
+    /// never sent. That silence is why a stream's right to ask is decided by
+    /// [`super::slot::admission`] and not by the server.
+    ///
+    /// Asking for the saved position is what makes a crash between the durable save and the ack cost
+    /// nothing: without it the server repeats every transaction since the slot's own point and the
+    /// core re-applies changes the views already have. And it is safe to ask only because the caller's
+    /// gate ([`super::slot::admission`]) proved the saved position is at or ahead of the slot's — a
+    /// position the server would have to move forward is exactly the silent gap that gate refuses, so
+    /// this layer never has to guess whether the stream it gets is the one that was asked for.
+    pub async fn open_at(
+        dsn: &str,
+        slot: &str,
+        publication: &str,
+        options: &Options,
+        start_lsn: Option<u64>,
+    ) -> Result<Self> {
         check_slot_name(slot)?;
-        let (cfg, tls) = replication_config(dsn, slot, publication, options)?;
+        let (mut cfg, tls) = replication_config(dsn, slot, publication, options)?;
+        if let Some(at) = start_lsn {
+            cfg = cfg.with_start_lsn(Lsn::from_u64(at));
+        }
         let timeout = options.connect_timeout;
         let ws = tokio::time::timeout(timeout, async move {
             // Everything the session needs to be usable — dial, TLS handshake, startup,
@@ -310,9 +349,9 @@ impl ReplicationStream {
     /// (`CopyBothResponse`). The statement carries the pgoutput options — `proto_version '1'`,
     /// `publication_names '<publication>'`, `messages 'true'` — exactly as the S2a client sent them
     /// (`walsender::Worker::start_replication`, pinned by
-    /// `start_replication_quotes_and_joins_publications`), and starts from the slot's own restored
-    /// point, which is why no position is passed here; the WAL below the slot's `restart_lsn` is
-    /// gone anyway.
+    /// `start_replication_quotes_and_joins_publications`), and `<pos>` is the position
+    /// [`ReplicationStream::open_at`] was given (or `0/0`, which is the slot's own point: PostgreSQL
+    /// restores the stream at the greater of the two).
     ///
     /// A slot that has vanished surfaces here, not at `open`: PostgreSQL answers
     /// `replication slot "…" does not exist` (42704), which [`is_transient`] calls permanent.
@@ -348,7 +387,7 @@ impl ReplicationStream {
             Some(StreamEvent::Begin { xid, final_lsn }) => {
                 Ok(Some(Event::Begin { xid, final_lsn }))
             }
-            Some(StreamEvent::Heartbeat) => Ok(Some(Event::Heartbeat)),
+            Some(StreamEvent::Heartbeat { wal_end }) => Ok(Some(Event::Heartbeat { wal_end })),
         }
     }
 
@@ -483,7 +522,7 @@ pub const MIN_SOURCE_MAJOR: u32 = 17;
 /// `major * 10000 + minor * 100` before it (`90624` is 9.6), so one integer division names the
 /// major the operator has to hear about. A major newer than the grid is accepted, the way the
 /// target accepts one: refusing the future would be a second, undocumented floor.
-fn check_server_version(server_version_num: u32) -> Result<()> {
+pub(crate) fn check_server_version(server_version_num: u32) -> Result<()> {
     let major = server_version_num / 10000;
     if major < MIN_SOURCE_MAJOR {
         let supported = MIN_SOURCE_MAJOR;
@@ -499,7 +538,7 @@ fn check_server_version(server_version_num: u32) -> Result<()> {
 /// (the crate's own gated-session test runs `SELECT 41 + 1`, `tests/integration_postgres.rs:884`),
 /// so the floor needs no second connection and no second driver. The same statement the target
 /// reads at connect (`src/target/postgres.rs`), because it is the same question.
-async fn read_server_version(ws: &mut Walsender) -> Result<u32> {
+pub(crate) async fn read_server_version(ws: &mut Walsender) -> Result<u32> {
     let rows = ws
         .simple_query("SELECT current_setting('server_version_num')::int8")
         .await
@@ -542,7 +581,7 @@ fn server_version_num(rows: &[QueryRow]) -> Result<u32> {
 /// [`crate::tls`] and named in the returned [`TlsSetup`]. The crate's own `TlsConfig` is never set
 /// (`the_dsn_fills_the_crate_config` keeps asserting that), because this transport does not use the
 /// crate's TLS code at all.
-fn replication_config(
+pub(crate) fn replication_config(
     dsn: &str,
     slot: &str,
     publication: &str,

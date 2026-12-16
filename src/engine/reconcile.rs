@@ -4,7 +4,8 @@
 //! view to *what the engine owns ∪ what the definition declares ∪ what the engine built from a
 //! declaration*, with the family's online DDL, and it runs on four triggers (owner, 2026-12-04: one
 //! routine) — a declaration change (armed by the reload), a rebuild (armed by the swap), every start
-//! (the resume's own turn, [`Engine::reconcile_target`]) and the `RECHECK` period, which is what
+//! (the resume's own turn, [`Engine::reconcile_target`], which on a PostgreSQL target only records
+//! what this pass then sends, #782) and the `RECHECK` period, which is what
 //! brings back an index the operator dropped by hand and drops one the definition stopped
 //! declaring. An index the table carries that is neither one of the engine's keys nor named by the
 //! view's built record is the OPERATOR'S and is left exactly where it is.
@@ -131,6 +132,49 @@ pub(super) enum IdxResult {
         key_owed: bool,
         r: Result<(Outcome, Vec<Refusal>)>,
     },
+}
+
+/// The tables of a finished turn whose cached index-set read the fold must drop: the ones the turn
+/// could not answer for.
+///
+/// After a no-answer the server's state for a table is UNKNOWN: the `CREATE INDEX CONCURRENTLY`
+/// the turn sent may have left an INVALID orphan behind, may have COMPLETED, or may never have
+/// reached the server. Answering the retry from the period's cache would have it plan from a read
+/// taken BEFORE the attempt — the retry is armed at a two-second backoff, well inside
+/// [`Engine::IDX_READ_TTL`] — and then the orphan answers `42P07 relation "…" already exists` and
+/// is recorded as a permanent refusal, and so is an index the interrupted build in fact created:
+/// two verdicts on a declaration the pass never tested. A fresh read tells the two shapes apart
+/// and hands each to the rule that fits it — the INVALID orphan to the sweep
+/// [`crate::target::postgres::PgConn::converge_declarations`] documents ("drops before
+/// re-creating"), the completed build to `Actual::matches`, which owes nothing at all. That is also why this fires on a no-answer only and not on every retry: a turn
+/// that ANSWERED is the witness its own tables' entries came from, and re-reading those would tax
+/// the owner's one-catalog-read-per-target-per-period bound (2026-12-04) for nothing. The MySQL
+/// family pays the read and changes behavior nowhere: its DDL is transactional, so the fresh read
+/// says what the stale one said and there is no half-built relation for a read to be blind to.
+/// (lv-super's ruling 2026-12-14; the live proof is the chaos twins
+/// `chaos_tgt_pg_blackhole_mid_index_pass` and `chaos_tgt_pg_blackhole_mid_resume_index_pass`,
+/// red before this, green after. Pinned by `unanswered_tables_names_only_the_ones_without_answer`
+/// here and by the two plan shapes after a fresh read in [`crate::target::decls`].)
+pub(super) fn unanswered_tables(views: &[(IdxJob, IdxResult)]) -> Vec<String> {
+    let mut out: Vec<String> = views
+        .iter()
+        .filter(|(_, res)| match res {
+            IdxResult::NoAnswer(_) => true,
+            // An error instead of a verdict is the round's own no-answer: it lands in
+            // `IdxRound::errs` and is retried on the backoff — including the `lock_timeout` that
+            // aborts a `CONCURRENTLY` build after its catalog entry was committed, which leaves an
+            // orphan exactly as a lost link does.
+            IdxResult::Converged { r: Err(_), .. } => true,
+            // `Asked` sent nothing, and a converge that answered with a verdict is either `Current`
+            // (the read just proved itself right) or `Changed`/`Shadow`, whose table
+            // `Engine::fold_converged` already forgot for the same reason.
+            IdxResult::Asked | IdxResult::Converged { r: Ok(_), .. } => false,
+        })
+        .map(|(job, _)| job.name.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// One view's pass in flight ([`Slot::decl_round`]): what its targets have answered so far.
@@ -572,6 +616,12 @@ impl Engine {
                 }
             }
             let keys: Vec<(u64, u64)> = jobs.iter().map(|j| (j.def_id, j.round)).collect();
+            // The tables the turn covers, kept beside the keys for the one report such a task can
+            // never send (it ended without one): with no report there is no per-view answer to say
+            // which tables to distrust, so every table it was asked about loses its cached read.
+            let mut tables: Vec<String> = jobs.iter().map(|j| j.name.clone()).collect();
+            tables.sort();
+            tables.dedup();
             let inp = TurnIn {
                 t: t.clone(),
                 kind,
@@ -592,7 +642,7 @@ impl Engine {
                 let turn = idx_turn(inp, &tx).await;
                 let _ = tx.send(IdxMsg::Done(Box::new(turn)));
             });
-            self.idx_tasks.insert(t, (h, keys));
+            self.idx_tasks.insert(t, (h, keys, tables));
         }
         self.idx_poll_at = Instant::now() + IDX_POLL;
     }
@@ -604,7 +654,7 @@ impl Engine {
         let ended: Vec<String> = self
             .idx_tasks
             .iter()
-            .filter(|(_, (h, _))| h.is_finished())
+            .filter(|(_, (h, _, _))| h.is_finished())
             .map(|(t, _)| t.clone())
             .collect();
         while let Ok(m) = self.idx_rx.try_recv() {
@@ -634,13 +684,18 @@ impl Engine {
             }
         }
         for t in ended {
-            let Some((_, keys)) = self.idx_tasks.remove(&t) else {
+            let Some((_, keys, tables)) = self.idx_tasks.remove(&t) else {
                 continue;
             };
             for (def_id, round) in keys {
                 let why = "the turn ended without a report".to_string();
                 self.idx_fold_view(&t, def_id, round, None, IdxResult::NoAnswer(why))
                     .await;
+            }
+            // No report means no answer at all: every table the task covered is in the same
+            // unknown state a folded `NoAnswer` puts its table in, and is distrusted the same way.
+            for tb in tables {
+                self.forget_index_set(&t, &tb);
             }
         }
     }
@@ -680,6 +735,15 @@ impl Engine {
             if self.idx_forgot.get(&k).is_none_or(|g| *g <= gen) {
                 self.idx_read.insert(k, (read_at, set));
             }
+        }
+        // What the turn could not bring a verdict back for is not trusted from the cache, whatever
+        // this fold just put there (the read of a turn that then lost the link, or whose statement
+        // the server aborted, predates what that statement did to the table): those tables lose
+        // their entry and the retry plans from the catalog (see [`unanswered_tables`]). The tables it
+        // ANSWERED keep the young read their own answer came from — the ones it changed are
+        // forgotten by `Engine::fold_converged` — so the period's one read per target still stands.
+        for tb in unanswered_tables(&views) {
+            self.forget_index_set(&t, &tb);
         }
         for (job, res) in views {
             let (def_id, round) = (job.def_id, job.round);
@@ -877,5 +941,86 @@ impl Engine {
             info!(view = %name, "{what} cannot be served online; planning the one rebuild that applies it");
             self.schedule_replan(def_id, false, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::slots::tests::layout;
+
+    /// One table's job, in the shape a real turn carries: [`unanswered_tables`] reads the name and
+    /// the result, and the rest is what makes the fixture a job rather than a new type.
+    fn job(name: &str) -> IdxJob {
+        IdxJob {
+            round: 1,
+            def_id: 1,
+            name: name.to_string(),
+            layout: layout(),
+            decls: Vec::new(),
+            naming: target::decls::Naming {
+                shared: Vec::new(),
+                taken: Vec::new(),
+            },
+            built: Vec::new(),
+            carry: Vec::new(),
+            converge: true,
+        }
+    }
+
+    /// The fold of a finished turn distrusted exactly what that turn could not bring a verdict back
+    /// for — and nothing more. This is the bound that keeps a black-holed PostgreSQL target from
+    /// losing a declared index forever (`chaos_tgt_pg_blackhole_mid_index_pass`, lv-super's ruling
+    /// of 2026-12-14): the retry is armed two seconds after a no-answer, well inside
+    /// `Engine::IDX_READ_TTL`, so a table left in the cache would be planned from the read taken
+    /// BEFORE the statement whose outcome nobody knows, and its `CREATE INDEX CONCURRENTLY` would
+    /// then be answered by the server with `42P07` (orphan or completed build, both unknown) and
+    /// recorded as a permanent refusal. See [`unanswered_tables`] for why the answered tables keep
+    /// their read: the owner's one catalog read per target per period still has to hold.
+    #[test]
+    fn unanswered_tables_names_only_the_ones_without_a_verdict() {
+        let converged = |ok: bool| IdxResult::Converged {
+            key_owed: false,
+            r: if ok {
+                Ok((Outcome::Current, Vec::new()))
+            } else {
+                Err(anyhow::anyhow!(
+                    "creating declared index `i_total`: no answer"
+                ))
+            },
+        };
+        let views = vec![
+            // Asked, and nothing to send: the read is the witness, and it stands.
+            (job("w_asked"), IdxResult::Asked),
+            // No answer at all: distrusted.
+            (
+                job("w_silent"),
+                IdxResult::NoAnswer("the connect got no answer".into()),
+            ),
+            // Two views of ONE table, one answered and one not: the table is distrusted once.
+            (
+                job("w_shared"),
+                IdxResult::NoAnswer("the read got no answer".into()),
+            ),
+            (job("w_shared"), converged(true)),
+            // An error instead of a verdict — the statement the server aborted (a `lock_timeout`
+            // mid-`CONCURRENTLY` leaves an INVALID orphan) or the link that died: the round retries
+            // it, so so does the cache.
+            (job("w_aborted"), converged(false)),
+        ];
+        assert_eq!(
+            unanswered_tables(&views),
+            ["w_aborted", "w_shared", "w_silent"],
+            "the tables the turn answered keep the read their own answer came from"
+        );
+        // Nothing unknown is nothing to drop: a whole turn that answered leaves the cache alone.
+        let answered = vec![
+            (job("w_asked"), IdxResult::Asked),
+            (job("w_ok"), converged(true)),
+        ];
+        assert!(
+            unanswered_tables(&answered).is_empty(),
+            "a turn that answered owes no catalog read"
+        );
     }
 }

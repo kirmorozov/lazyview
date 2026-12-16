@@ -1,10 +1,13 @@
 //! Scenarios that need a database server of their own: they restart it, purge its binlogs or
 //! need it idle. Opt-in: `LAZYVIEW_TEST_EXCLUSIVE=<flavor>=<container>,...` names the Docker
 //! container of each such flavor in `LAZYVIEW_TEST_DSNS` (never a server other tests share);
-//! flavors without one are skipped with a note.
+//! flavors without one are skipped with a note. The PostgreSQL TARGET twin of that pair is
+//! `LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container>`, naming the container of the server the
+//! run's `LAZYVIEW_TEST_PG_DSNS` lists (pg-parity row 5, R9).
 
 mod common;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -137,6 +140,204 @@ fn exclusive_server_restarts_are_not_fatal() {
             )
             .await?;
         }
+        eng.stop().await
+    });
+}
+
+/// The Docker container of the run's PostgreSQL TARGET, if `LAZYVIEW_TEST_PG_EXCLUSIVE` names one
+/// (`LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container>`, CI: `pg17=lazyview-pg17-1`): the twin of
+/// [`container`]'s opt-in, keyed by the flavor of the server `LAZYVIEW_TEST_PG_DSNS` lists instead
+/// of by the flavor of the source (pg-parity row 5, R9). What its absence means is the caller's
+/// decision, and it is two-sided: a run that claims no PostgreSQL target (`LAZYVIEW_TEST_REQUIRE_PG`
+/// unset — every MySQL cell, every local run) notes and passes like the source-side legs of this
+/// file, while a run that claims one skips VISIBLY, which `LAZYVIEW_TEST_STRICT=exclusive_tgt_pg_`
+/// turns into a failure. A lost pair can therefore never be green where the leg belongs.
+fn pg_target_container() -> Option<(String, String)> {
+    let raw = std::env::var("LAZYVIEW_TEST_PG_EXCLUSIVE").ok()?;
+    raw.split(',').find_map(|p| {
+        let (f, c) = p.trim().split_once('=')?;
+        (!f.trim().is_empty() && !c.trim().is_empty())
+            .then(|| (f.trim().to_string(), c.trim().to_string()))
+    })
+}
+
+/// `docker restart` the PostgreSQL target's container (a clean SIGTERM shutdown, then a real
+/// cold start: every service of `docker-compose.test.yml` carries Docker's default restart
+/// policy `no` — the MySQL/MariaDB templates state it as `restart: "no"` and the PostgreSQL
+/// template relies on the same default — so nothing but this command brings the server back,
+/// and it comes back through its own WAL recovery). Then wait, bounded, until it answers
+/// `SELECT 1` again: the PostgreSQL twin of [`restart`]'s MySQL loop, on the same 250 ms
+/// cadence and 120 s bound (a restart wait polls on its own, `common/mod.rs:312`).
+async fn restart_pg(pgdb: &pg::PgDb, container: &str) -> Result<()> {
+    let c = container.to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("docker")
+            .args(["restart", "-t", "30", &c])
+            .output()
+    })
+    .await??;
+    ensure!(
+        out.status.success(),
+        "docker restart {container}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t = Instant::now();
+    loop {
+        if let Ok(client) = pg::connect(&pgdb.dsn).await {
+            if client.batch_execute("SELECT 1").await.is_ok() {
+                return Ok(());
+            }
+        }
+        ensure!(
+            t.elapsed() < Duration::from_secs(120),
+            "{container} not back within 120 s"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// R9 on the target side (pg-parity inventory row 5): a PostgreSQL TARGET server restart is
+/// not fatal. The leg above proves the restart discipline against the SOURCE server, where the
+/// engine's own position saving meets `ER_SERVER_SHUTDOWN`; the family whose apply path is
+/// `target/postgres`'s pool had no such proof — no job ever restarted a PostgreSQL container.
+/// Here the views live on the PostgreSQL target, a writer keeps the source (and with it the
+/// stream, the saves at 50 ms and the target's owed queue) moving, and the target container is
+/// cold-started mid-write three times. After each round the engine must still be alive, the
+/// source's own reads must be exact (`verify`, catch-up first), and the target's rows must
+/// converge to the oracle exactly (`eventually_equal_pg` — the rows are the check, not a
+/// counter, per `tgt_reset`'s finding). Three rounds, not the source leg's five: each is a
+/// full cold start plus drain, and one surviving round does not make the property — three do.
+/// A target server that never comes back is the test's own failure (the 120 s bound), never a
+/// silent pass: `LAZYVIEW_TEST_REQUIRE_PG=1` makes a missing server panic (tests/common/pg.rs),
+/// `LAZYVIEW_TEST_STRICT=exclusive_tgt_pg_` refuses its skip, and the CI step requires the test
+/// by name plus one `PG-LEG` line the run itself prints.
+#[test]
+fn exclusive_tgt_pg_target_server_restart_is_not_fatal() {
+    scenario("exclusive_tgt_pg_target_restart", |ctx| async move {
+        // The gate has two sides, and which one applies is decided by whether this run CLAIMS a
+        // PostgreSQL target at all (LAZYVIEW_TEST_REQUIRE_PG=1, the rule of every PostgreSQL step
+        // of integration-pg). Without the claim — every MySQL cell, every local run — the leg is
+        // not this run's business: it notes and passes, exactly like the source-side legs of this
+        // file. With the claim, a missing pair is a skip, and `LAZYVIEW_TEST_STRICT=exclusive_tgt_pg_`
+        // turns a skip into a failure: the step that owns this leg can never be green on a run
+        // that restarted nothing.
+        let requires_pg = std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1");
+        let Some((want_flavor, container)) = pg_target_container() else {
+            if requires_pg {
+                ctx.skip(
+                    "needs LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container> for the run's \
+                     PostgreSQL target",
+                );
+            } else {
+                ctx.note("SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container>");
+            }
+            return Ok(());
+        };
+        let Some(pgs) = pg::servers_or_skip("exclusive_tgt_pg_target_restart") else {
+            return Ok(());
+        };
+        let pg_server = pgs
+            .first()
+            .context("servers_or_skip answered with a server list of none")?;
+        if pg_server.flavor != want_flavor {
+            // Same rule as above: a pair that names a flavor this run does not have is a skip, so
+            // strict makes it red (a renamed service or a lost major cannot hide behind a note).
+            ctx.skip(&format!(
+                "LAZYVIEW_TEST_PG_EXCLUSIVE names {want_flavor}, the run's PostgreSQL target is {}",
+                pg_server.flavor
+            ));
+            return Ok(());
+        }
+        let pgdb = pg::new_pg_db(pg_server, "x_pgrst").await?;
+        let specs: Vec<ViewSpec> = spec()
+            .into_iter()
+            .map(|s| s.with_targets("source,pg"))
+            .collect();
+        let mut env: Vec<(String, String)> =
+            vec![("LAZYVIEW_POSITION_PERSIST_MS".to_string(), "50".to_string())];
+        env.extend(target_env(&[("pg", pgdb.dsn.as_str())]));
+        let (db, mut eng) = setup_views(&ctx, "x_pg_restart", DDL, &specs, &ov_refs(&env)).await?;
+        let tpg: HashMap<String, pg::PgDb> = [("pg".to_string(), pgdb.clone())].into();
+        // The exact starting state on the target too, before any round opens its window.
+        eventually_equal_pg(
+            &ctx,
+            &mut eng,
+            &db,
+            &tpg,
+            &specs,
+            Duration::from_secs(60),
+            "initial build on pg",
+        )
+        .await?;
+        let mut next = 100;
+        for round in 1..=3 {
+            // Writes right before and during the shutdown keep flushes and position saves
+            // going; the target's owed queue grows over the restart exactly as it does in the
+            // field when an operator bounces a replica the views live on.
+            let writer = {
+                let db = db.clone();
+                let first = next;
+                tokio::spawn(async move {
+                    let mut c = match db.conn().await {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    for id in first..first + 200 {
+                        let sql = format!("INSERT INTO entities VALUES ({id}, {}, 'new')", id % 7);
+                        if c.query_drop(sql).await.is_err() {
+                            return;
+                        }
+                    }
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            restart_pg(&pgdb, &container).await?;
+            let _ = writer.await;
+            next += 200;
+            eng.check_alive().with_context(|| {
+                format!("restart {round} of the PostgreSQL target: lazyview exited")
+            })?;
+            let mut c = db.conn().await?;
+            exec(
+                &mut c,
+                &format!(
+                    "UPDATE entities SET status = 'paid' WHERE id = {}",
+                    next - 1
+                ),
+            )
+            .await?;
+            c.disconnect().await.ok();
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                &specs,
+                &format!("after target restart {round} (source)"),
+            )
+            .await?;
+            eventually_equal_pg(
+                &ctx,
+                &mut eng,
+                &db,
+                &tpg,
+                &specs,
+                Duration::from_secs(120),
+                &format!("after target restart {round}"),
+            )
+            .await?;
+            ctx.log(format!(
+                "pg target restart {round}: engine alive, {container} back, the target's rows \
+                 match the oracle"
+            ));
+        }
+        // One line past libtest's capture — the pin the CI step counts (the shape of
+        // tests/common/pg.rs `leg_ran`, the indexes/bench steps' PG-LEG pin): the leg really
+        // restarted the server and converged, it did not note its way to green.
+        pg::leg_ran(
+            "exclusive_tgt_pg_target_server_restart_is_not_fatal",
+            "3 restarts of the target server",
+            pg_server,
+        );
         eng.stop().await
     });
 }

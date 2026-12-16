@@ -69,8 +69,9 @@ pub(crate) fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 /// Reports a measured cost, so `cargo test --lib alloc_measure -- --nocapture` shows every
-/// scenario's number next to the constants that pin it.
-fn report(what: &str, n: usize, baseline: &str) {
+/// scenario's number next to the constants that pin it. `pub(crate)` so a pin that lives with the
+/// code it measures (the engine's row branch) prints its number the same way.
+pub(crate) fn report(what: &str, n: usize, baseline: &str) {
     println!("alloc_measure: {what} = {n} allocations (unmodified code: {baseline})");
 }
 

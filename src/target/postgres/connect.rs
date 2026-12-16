@@ -20,18 +20,23 @@
 //!   `idle_session_timeout` and not a support rule). Neither is a target, so neither inherits the
 //!   target's floor, and none of the three rules is written in the other's words.
 
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::{session_setup, PgConn};
 
 impl PgConn {
     /// Connects and applies the session settings of [`session_setup`] on the new connection.
+    /// `row_lock_wait` is the #416 row-lock bound of a session that carries TARGET WRITES
+    /// (see [`session_setup`]); the bare session — the fence's connect, the control store's
+    /// lock, the source's catalog — passes `None`.
     pub(crate) async fn connect(
         dsn: &str,
         lock_wait_s: u64,
+        row_lock_wait: Option<Duration>,
         connect_timeout: Duration,
     ) -> Result<PgConn> {
         // `sslrootcert` is a libpq parameter tokio-postgres does not parse (config.rs maps
@@ -54,8 +59,18 @@ impl PgConn {
             tokio::time::timeout(connect_timeout, tokio_postgres::connect(&dsn, tls))
                 .await
                 .map_err(|_| {
-                    anyhow!(
+                    // The typed Timeout the liveness rule walks (the MySQL arm of
+                    // `crate::target::Kind::connect` answers the same): `supervisor::while_answering`
+                    // gives up on a statement only when its probe's failure IS a Timeout, so a plain
+                    // error here reads as "the peer answered" and a black-holed target would own the
+                    // swap/build forever — the parity defect the chaos twin
+                    // `chaos_tgt_pg_blackhole_mid_swap_full` is the live proof of (lv-super's ruling
+                    // 2026-12-14: PostgreSQL gets the same hardening as MySQL). Pinned by
+                    // `connect_timeout_is_a_classified_timeout` below.
+                    anyhow::Error::new(crate::supervisor::Timeout(connect_timeout)).context(
+                        format!(
                         "connecting to the PostgreSQL target: timed out after {connect_timeout:?}"
+                    ),
                     )
                 })?
                 .context("connecting to the PostgreSQL target")?;
@@ -68,7 +83,7 @@ impl PgConn {
             .await
             .context("reading pg_backend_pid()")?
             .get(0);
-        for stmt in session_setup(lock_wait_s) {
+        for stmt in session_setup(lock_wait_s, row_lock_wait) {
             client
                 .execute(&stmt, &[])
                 .await
@@ -90,6 +105,7 @@ impl PgConn {
             pid,
             dsn,
             server_version_num,
+            session_open: AtomicBool::new(false),
         })
     }
 
@@ -102,12 +118,13 @@ impl PgConn {
     pub(crate) async fn connect_target(
         dsn: &str,
         lock_wait_s: u64,
+        row_lock_wait: Option<Duration>,
         connect_timeout: Duration,
     ) -> Result<PgConn> {
-        let conn = Self::connect(dsn, lock_wait_s, connect_timeout).await?;
+        let conn = Self::connect(dsn, lock_wait_s, row_lock_wait, connect_timeout).await?;
         check_target_version(conn.server_version_num)?;
         tracing::debug!(
-            dsn = %conn.dsn,
+            dsn = %crate::config::safe_dsn(&conn.dsn),
             server_version_num = conn.server_version_num,
             "connected to a PostgreSQL target"
         );
@@ -475,7 +492,7 @@ mod tests {
             "{base}?sslmode=verify-full&sslrootcert={}",
             encode_simple(&ca)
         );
-        let conn = PgConn::connect_target(&dsn, 0, Duration::from_secs(10))
+        let conn = PgConn::connect_target(&dsn, 0, None, Duration::from_secs(10))
             .await
             .expect(
                 "LAZYVIEW_TLS=verify-full must connect to a TLS server whose CA is trusted and \
@@ -497,7 +514,7 @@ mod tests {
             "{bad}?sslmode=verify-full&sslrootcert={}",
             encode_simple(&ca)
         );
-        let e = match PgConn::connect(&dsn, 0, Duration::from_secs(10)).await {
+        let e = match PgConn::connect(&dsn, 0, None, Duration::from_secs(10)).await {
             Ok(_) => panic!(
                 "verify-full must refuse a host the certificate does not name, but it connected"
             ),
@@ -510,6 +527,55 @@ mod tests {
                 || chain.contains("not valid for")
                 || chain.contains("certificate"),
             "expected a certificate / host-name refusal, got: {chain}"
+        );
+    }
+
+    /// The MySQL arm of `crate::target::Kind::connect` answers a connect that outlived
+    /// `CONNECT_TIMEOUT` with the typed [`crate::supervisor::Timeout`], because
+    /// [`crate::supervisor::while_answering`] gives up on a long statement only when its probe's
+    /// failure IS that type — any other error is "a peer that refuses something is still
+    /// answering". A PostgreSQL connect timeout that stayed a plain error therefore made a
+    /// black-holed PostgreSQL target own the swap/build forever instead of failing it at the
+    /// liveness bound: the engine parity defect lv-super ruled on 2026-12-14 ("PostgreSQL gets the
+    /// same hardening as MySQL"), whose live proof is the chaos twin
+    /// `chaos_tgt_pg_blackhole_mid_swap_full` (red before this typing, green after).
+    #[tokio::test]
+    async fn connect_timeout_is_a_classified_timeout() {
+        // The silent server: accept the TCP connection and never answer the startup message. A
+        // refused connect or a reset would classify as some other error, so the black hole is a
+        // listener that only holds the socket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port to fake a silent server on");
+        let port = listener.local_addr().expect("the bound address").port();
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.expect("the test connection");
+                // Hold the session open (the socket moves in) without ever reading or answering:
+                // the startup message sits unanswered and the handshake runs into its bound.
+                tokio::spawn(async move {
+                    let _sock = sock;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let e = match PgConn::connect(
+            &format!("postgres://lv:lv@127.0.0.1:{port}/db?sslmode=disable"),
+            0,
+            // Bare session: this fake never reaches the write path, and #416's row-lock bound
+            // belongs to a target-write session only (see `connect`'s doc), so it passes `None`.
+            None,
+            Duration::from_millis(250),
+        )
+        .await
+        {
+            Ok(_) => panic!("a server that never answers the startup message must time out"),
+            Err(e) => e,
+        };
+        assert!(
+            crate::supervisor::timed_out(&e),
+            "a PostgreSQL connect timeout must classify as supervisor::Timeout (the type \
+             while_answering walks, by chain, never by message text): {e:#}"
         );
     }
 }

@@ -61,7 +61,7 @@ use crate::engine::read::{
 };
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::MAX_FILTER_PARAMS;
-use crate::engine::{Buffered, BuildDone, Built, Engine, PendingRefresh, Refreshed};
+use crate::engine::{Buffered, BuildDone, BuildReport, Built, Engine, PendingRefresh, Refreshed};
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
@@ -121,6 +121,9 @@ pub(super) struct BufferedCtx {
     metrics: Arc<Metrics>,
     query_chunk: usize,
     target_timeout: Duration,
+    /// #416: the row-lock bound the run's target write sessions carry (direct dials and pool
+    /// backends alike).
+    target_lock_wait: Duration,
     lock_wait_s: u64,
     caps: SourceCaps,
     /// The stream position the engine had consumed when the task was spawned: the lookups
@@ -297,6 +300,7 @@ impl Engine {
             metrics: self.metrics.clone(),
             query_chunk: self.cfg.query_chunk,
             target_timeout: self.cfg.target_timeout,
+            target_lock_wait: self.cfg.target_lock_wait,
             lock_wait_s: self.cfg.lock_wait_s,
             caps: self.caps,
             boundary: self.boundary.to_position(),
@@ -321,7 +325,7 @@ impl Engine {
 /// reads and writes on the supervisor's pools, and report. Every failure shape returns the
 /// buffer it did not apply: `finish_next` merges it back and rebuilds the version, so a
 /// catch-up that fails drops nothing.
-async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone>) {
+async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildReport>) {
     let (def_id, generation, view) = (ctx.def_id, ctx.generation, ctx.view.clone());
     let built_layout = ctx.layout.clone();
     // The injected report of a version that is left waiting for two reports at once: a
@@ -347,7 +351,7 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
         };
         warn!(view = %view, def_id, generation,
             "test hook: sending a build-shaped report for a version whose catch-up is in flight");
-        if tx.send(done).is_err() {
+        if tx.send(BuildReport::Done(Box::new(done))).is_err() {
             return;
         }
         std::future::pending::<()>().await;
@@ -382,7 +386,7 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
         }),
     };
     debug!(view = %view, def_id, generation, "catch-up report: sending");
-    if tx.send(done).is_err() {
+    if tx.send(BuildReport::Done(Box::new(done))).is_err() {
         warn!(view = %view, def_id, generation,
             "the catch-up report found no engine to read it: the version is left to the \
              round that finds its task finished without a report");
@@ -528,9 +532,14 @@ impl BufferedCtx {
                 ));
                 continue;
             };
-            let endpoint =
-                self.sup
-                    .write_endpoint(&t.name, t.kind, &t.opts, &mode, self.lock_wait_s);
+            let endpoint = self.sup.write_endpoint(
+                &t.name,
+                t.kind,
+                &t.opts,
+                &mode,
+                self.lock_wait_s,
+                self.target_lock_wait,
+            );
             jobs.push(supervisor::TargetJob {
                 name: t.name.clone(),
                 kind: t.kind,
@@ -552,6 +561,8 @@ impl BufferedCtx {
                     .max(1),
                 timeout: self.target_timeout,
                 fresh: self.caps.fresh_snapshot,
+                // The catch-up of a build runs on a task of its own, beside the flush.
+                detached: true,
             });
         }
         Ok(p)
@@ -631,7 +642,13 @@ impl BufferedCtx {
         let (opts, kind) = (self.targets[k].opts.clone(), self.targets[k].kind);
         let dialed = tokio::time::timeout(
             self.target_timeout,
-            connect_target(&opts, kind, self.lock_wait_s, &self.metrics),
+            connect_target(
+                &opts,
+                kind,
+                self.lock_wait_s,
+                Some(self.target_lock_wait),
+                &self.metrics,
+            ),
         )
         .await;
         match dialed {

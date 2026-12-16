@@ -206,8 +206,13 @@ until `next_try` says no more ([`src/supervisor.rs`](../src/supervisor.rs)), so
 about 240.5 s. Both loops, `retrying` and `retrying_mut`, decide through that one shared step
 `next_try` ([`src/supervisor.rs`](../src/supervisor.rs)) — the overload predicate, the two
 counters, the folding WARN and the liveness beat — so the statement retry never repeats a failed
-write connect or a zombie fence that could not confirm. One failed reconnect round of the
-binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
+write connect or a zombie fence that could not confirm. In the flush it also does not repeat a write
+whose target stopped answering: that write goes to the target's own retry, which starts right after
+the flush. The log says this once per outage and target, not once per view: one WARN `write failed: …`
+with the target and the number of views that wait (`views_waiting`) when the flush ends, and one INFO
+`the target takes writes again` when it is over (`report_outages` and `target_takes_writes`,
+[`src/engine/lag.rs`](../src/engine/lag.rs)). The lines per view are at debug level. One failed
+reconnect round of the binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
 [`src/engine/connect.rs`](../src/engine/connect.rs)), the waits between them (1 s doubling, capped at 30 s;
 `Policy::CONNECT` in [`src/supervisor.rs`](../src/supervisor.rs)) and the one cap wait that follows a run which failed entirely
 (the reconnect loop in `stream`, [`src/engine/stream.rs`](../src/engine/stream.rs)): about 152.5 s. That bound counts the policy's attempts as tries; the
@@ -229,6 +234,33 @@ that opens the new connection. The policy is public (`supervisor::Policy`, with
 `supervisor::backoff_max` for the widest wait, `engine::BINLOG_CONNECT_TIMEOUT` and
 `config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can compute the same bound instead of
 hard-coding a number.
+
+A lock conflict inside a chunk's writes is one of those overload errors on a MySQL target:
+1213 (a deadlock) and 1205 (a lock wait timeout) are in the transient list — the MySQL server's
+codes (`is_transient`, [`src/source/mod.rs`](../src/source/mod.rs)) — so the try is repeated under
+`Policy::STATEMENTS`, and since the write had begun its connection is dropped and its backend
+fenced before the next try (`fenced`, [`src/supervisor.rs`](../src/supervisor.rs)). Its WARN names
+the statement that met the conflict — the one question such a line has to answer (`mv::LockConflict`,
+[`src/mv.rs`](../src/mv.rs)) — as the statement's first 300 characters, the tail of a longer one
+replaced by `… (N bytes)`. Row values never appear in it, since they are bound; the key values an
+integer unit's filter inlines (`42,43`, or a `BETWEEN` range) do. The shape of the line:
+
+```text
+writing to target t1: ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction (lock conflict in the statement `DELETE FROM `db`.`v` WHERE (`k`) IN (?,?… (4113 bytes)`); retry 1 of 3
+```
+
+Two of lazyview's own writers are not meant to produce it: every writer of a chunk takes its row
+locks in the target's own index order ([internals](internals.md), #331). So such a line names
+someone else's transaction on the target table — your own writes to it, a bulk load, a DDL — or
+one of the cases where that order is only an approximation: text beyond Latin-1, a case-sensitive
+collation outside the UCA, a PostgreSQL target's database collation. On a MySQL target the retry
+absorbs it and the write converges, so a line on its own is not a failure; one that comes back on
+every flush, or names a statement you did not expect, is worth an issue. On a PostgreSQL target
+the same crossing is the server's own deadlock (SQLSTATE 40P01) or serialization failure (40001),
+and that transient list holds the MySQL codes only: there the statement is neither repeated nor
+named, the write fails where it stands and the next flush re-runs it (#772), so the sign to watch
+is the refresh's own failure line — `refresh failed: …; retrying in …` — coming back on every
+flush.
 
 ## Metrics
 
@@ -252,13 +284,18 @@ Counters (`lazyview_<name>_total`): `events` (binlog events), `rows_seen`, `rows
 no view needed), `flushes`, `units_refreshed`, `units_changed`, `lookup_queries`,
 `source_queries`, `mv_queries`, `mv_rows_inserted` (rows written by `INSERT`, upserts
 included), `mv_rows_upserted` (of those, rows upserted by their row key), `mv_rows_deleted`,
+`mv_writes_deferred` (writes of a chunk that the target refused for a value another row of the same
+chunk holds, and that waited for the chunk's other statements — [views](views.md#declared-indexes)
+has what that costs; it does not move on a view that converges, and it is the number to read next to
+`mv_queries` when a declared UNIQUE is being retired),
 `full_rebuilds` (every table build: first builds, changed definitions and full-mode refreshes),
 `definition_reloads`, `plans_timed_out` (definitions whose planning took longer than
 `LAZYVIEW_PLAN_TIMEOUT_MS`), `stats_batches_dropped` (flush batches of per-view statistics dropped
 because the aggregator lagged; see [per-view update statistics](#per-view-update-statistics)), and
 for [concurrent refreshes](configuration.md#concurrent-refreshes)
 `supervisor_overload_errors` (ops that failed with an overload error), `supervisor_retries`,
-`supervisor_zombie_kills` (writes killed after a timeout inside their transaction) and
+`supervisor_zombie_kills` (writes that timed out or lost their connection while a statement was
+open, and had to be killed) and
 `supervisor_cpu_offloads` (diffs run off the async threads). The binlog keeps being read while a
 flush runs, within the read-ahead queue's event and byte bounds
 ([performance](performance.md#memory-what-is-bounded-and-by-what)): `flushes_overlapped` counts
@@ -297,6 +334,71 @@ counted per error class in `target_write_err_reset`, `_closed`, `_terminated`, `
 and `_other` (per failed write attempt, never per row); `lazyview_target_down` below says whether
 the target is down now.
 
+A PostgreSQL *source* keeps a replication slot per instance, and the slot is what lets this instance
+come back where it left off. Its two numbers are `lazyview_pg_flush_lsn` (where the instance is) and
+`lazyview_pg_slot_lag_bytes` (how much WAL that leaves behind); the flush pass writes both from the
+one measurement, and both go back to 0 when the stream's round ends, because a dead stream must not
+show a stale lag (the same rule `lazyview_streaming` follows). To say it plainly first: a
+PostgreSQL source cannot be configured yet (#57) — its DSN is refused at startup ([server
+setup](server-setup.md#postgresql-as-a-target)) — so these two gauges exist for it before anyone can
+switch it on, and every running instance today reads 0 on both. When the slot does run: when the lag
+passes the server's `max_slot_wal_keep_size` the engine logs one WARN naming the slot, the gap it
+measured and the bound, and one INFO when the gap comes back under it — never one line per
+measurement, because a busy source measures many times a second. Read that line as what this
+instance owns: the gap is counted from the position the instance acknowledged, so a number that
+grows is a consumer that is not keeping up (a slow target, a stalled write, a paused process), and
+the fix is here rather than in `postgresql.conf`. The server's own decision is counted from the
+slot's `restart_lsn`, which sits at or below that acknowledged position, so PostgreSQL may drop the
+slot — and with it the resume point, which forces a whole rebuild — at or before that warning, not
+only after it. Raise the parameter only when the source must keep WAL for longer for its own
+reasons: lazyview never changes a server setting. It is a server-level one (`pg_settings.context`
+says `sighup`), so changing it means `ALTER SYSTEM` plus a reload, and lazyview reads it once, when
+the stream connects — a running instance picks up a new bound on its next connect, not mid-stream.
+`lazyview setup`'s connect preflight already prints the same setting among the headroom numbers of
+its report (with `max_replication_slots` and `max_wal_senders`, which this run costs one of each);
+these two gauges are how an operator sees the bound being reached while the instance is still
+running (`observe_slot`, [`src/pgsrc/stream.rs`](../src/pgsrc/stream.rs); `KeepSize`,
+[`src/pgsrc/slot.rs`](../src/pgsrc/slot.rs)).
+
+What the two of them say while the *source* is quiet is the part worth reading. pgoutput sends
+nothing for a transaction that touches no published table, so on a busy server whose published
+tables are idle no commit ever arrives and the slot stays at the last published commit, pinning
+every segment written since. The server's keepalives answer that: between transactions the stream
+follows a keepalive's `wal_end`, but only once the server is a whole WAL segment beyond the saved
+position, and never inside a transaction whose rows are still arriving ([`follow`](../src/pgsrc/stream.rs)
+— the segment is the server's own `wal_segment_size`, read once when the stream connects, 16 MB
+unless the cluster was created with another `--wal-segsize`). So the WAL a quiet source's slot pins is
+on the scale of what the server writes between two keepalives plus one segment — one or two segments
+on a normally-beaten stream — rather than every segment written since the last published change;
+`confirmed_flush_lsn` moves in whole-segment steps and stands still in between, which is normal — a
+slot that has not moved while the server wrote less than one segment is not stuck; and the step is
+what keeps a save from feeding the next one, because lazyview's own tables can sit on the source and
+every save writes WAL there. That is why a source nobody writes to gets no saves, and nothing written
+to it, from lazyview at all. What the advance never crosses is a position the consumer cannot save: it
+stands still, for as long as it lasts, while a view is built for the first time and while a target is
+down — the flush's floor moves, not the reader's position — and while lazyview itself is stopped.
+There the server keeps all WAL from that point on, and that is the case `max_slot_wal_keep_size` has
+to be sized for: set it to what the disk can spare, and to more than the server writes during your
+longest planned outage or your first build. Growing lag on a *running* instance is not that case and
+raising the bound does not fix it: it is a consumer that is not keeping up, as above. None of this is
+reachable from the environment today — the source is refused at startup — so the whole of it
+describes a slot nobody can start yet (#57).
+
+What a stopped instance reads back from its PostgreSQL source is one stream, whatever the number of
+transactions: each delivered transaction is proven against the server's own snapshot, one
+`SELECT pg_catalog.pg_current_snapshot()::text` per 8192 of them
+([`MAX_UNPROVEN`, `verdict_from`](../src/pgsrc/fence.rs)), and what one snapshot sees leaves the
+batch for good, so a backlog drains on the stream it is already on. One WARN can appear whenever a
+full batch waits, and it speaks about the source, not about lazyview:
+
+> 8192 transactions were committed on the source and are visible to nobody yet, which is what a
+> synchronous standby that does not answer looks like: the stream waits for them
+
+The server committed that many transactions whose commit its synchronous standby has not
+acknowledged, so no snapshot shows them yet and no position can pass them; the reader asks the server
+again every 100 ms (a wait its own loop may drop) and logs the line once per episode. Check the
+standby: the stream goes on by itself once it answers.
+
 The leadership lock ([duplicate instances](#duplicate-instances-and-hot-standby)) keeps its own
 counters: `leader_beat_failures` (beats of the lock's own session that were not answered: the
 session is dropped, re-opened and the lock confirmed again, so a GC pause or a proxy blip shows here
@@ -318,7 +420,9 @@ longer than that to arrive is not silence: a row with a large BLOB or TEXT value
 transaction that `binlog_transaction_compression=ON` writes as one `Transaction_payload` event,
 over a slow link. The server sends no heartbeat in the middle of an event, but the event's bytes
 keep arriving — the bound asks what the socket received
-([`Liveness::receiving`](../src/engine/liveness.rs)) — so the engine keeps reading. Once per bound
+([`Liveness::receiving`](../src/source/liveness.rs), the shared detector of the library half: a
+host reading a replication stream with its own loop drives this same one) — so the engine keeps
+reading. Once per bound
 it logs at INFO `no complete binlog event for <bound>, but the binlog socket is still receiving:
 one large event is arriving over a slow link; reading on`. If the connection dies in the middle of
 such an event, the engine notices within two bounds of the last byte it received.
@@ -333,6 +437,23 @@ never re-plans or rebuilds, so the per-view streak is `lazyview_view_refresh_fai
 expected event, never a fault. `cascade_children_named` and `cascade_gap_mark_all` count gap-window
 parent changes whose vanished children the cascade cache could, respectively could not, name from
 the materialized table — the latter is the fallback that costs a whole-view refresh.
+
+The source can also end the dump thread while the run is only busy. The loop keeps reading the
+stream while a flush runs, but only until the read-ahead queue reaches its event and byte bounds
+([performance](performance.md#memory-what-is-bounded-and-by-what)); past them nothing is read from the
+binlog connection until that flush has written its batch, and the source's dump thread spends the
+whole pause blocked in a write to it. The source gives up on a blocked dump write after
+`net_write_timeout`, which it takes from the **session** of the connection that requested the dump —
+the global of both families is 60 s — so a run whose targets are slower than that loses the stream
+to nothing but its own pause: a reconnect round (`stream_reconnect_transient` or `_closed`) and a
+re-read from the saved boundary, with nothing wrong on the source and nothing lost by it. That is
+what [`LAZYVIEW_NET_WRITE_TIMEOUT_MS`](configuration.md#tuning) is for: it reaches the source as a
+session setting of the replication connection, in effect before the dump is asked for, so the source
+holds the blocked write open for as long as this run's own worst pause needs. It is per connection,
+so it changes nothing about any other session on that server, and unset it sends no statement at all.
+The pattern is recognizable in these counters: `binlog_backpressure` rising while
+`stream_reconnect_transient` or `_closed` rises with it is the stream waiting on a full queue and the
+source ending the write on the far side of it.
 
 Per connection pool of concurrent refreshes, labelled
 `{pool="read|write", endpoint="source|<target>"}`: `lazyview_supervisor_limit`, `_max` (pool
@@ -360,6 +481,8 @@ Gauges:
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
 | `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied, always in the binlog of the server lazyview reads (after a resume on another server, that server's own file and position) |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
+| `lazyview_pg_flush_lsn` | the WAL position this instance last told its PostgreSQL *source* is durable — the `flush` of its walsender status update, which the server records as the slot's `confirmed_flush_lsn` and what a restart resumes from; it moves only when a flush lands. 0 until the first commit is acknowledged, and on a MySQL source, which has no slot — so 0 for every run until the PostgreSQL source (#57) can be configured at all (see the slot paragraph above) |
+| `lazyview_pg_slot_lag_bytes` | how far that position trails the server's own WAL position, as the last message on the stream carried it: the WAL this instance has not drained. A number that only grows says this stream is the slow part (`lazyview_supervisor_*` and `lazyview_inflight_rows` say whether the writes are). PostgreSQL bounds a slot's reserved WAL with `max_slot_wal_keep_size` and invalidates the slot — and the resume point with it — when that bound is exceeded; the engine warns once on the way past it and once on the way back under, naming the size, so compare this number with the size the warning names. 0 until **both** positions are known — this instance's first acknowledged commit and the server's first reported position — and on a MySQL source (0 for every run today, as the row above says) |
 | `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kinds are `cascade` — the child rows the in-memory cascade caches keep, summed over every live version of every view, and that sum IS the budget, because the pot is one for the process — and `xa`: the rows the unresolved XA transactions keep, together with the share each whole-view read holds while it reads, one pot for both. The `whole_*` kinds hold no bytes: their rows are the register of why a whole refresh is not a chunked sweep (below). Sizes and rules: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
@@ -437,7 +560,7 @@ declaration; an index on a target's table that is neither counted here nor one o
 keys is the operator's own hand-made index, which the reconciler never drops, never logs and
 never calls an error, and a rebuild carries onto the new table — `0` for a view that declares nothing, which
 is a state and not a case, see
-[the three kinds of index](views.md#the-three-kinds-of-index-on-the-view-s-table)) and
+[the three kinds of index](views.md#the-three-kinds-of-index-on-the-views-table)) and
 `lazyview_view_source_lag_seconds` (seconds this view is
 behind the source's clock, 0 once it has applied every change to the tables it reads that the
 reader has seen: the engine's own writes (its position saves, state rows and the views' own
@@ -519,7 +642,7 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `pending_index_count` | how many; the `lazyview_view_pending_indexes` gauge above. Above 0 is the normal state while an index is being added; one that stays above 0 says a declaration is waiting (a `FULLTEXT` on its rebuild, a metadata lock held by a reader), never that the rows are wrong |
 | `covered_keys` | declarations the view's table serves with its own primary key: `[{target, name, columns, primary}]` — the key the definition declares that the table's key already is (`primary: true`, `name` the one `ADD CONSTRAINT` wrote, `PRIMARY` when the clause named none), and every plain or `UNIQUE` index over exactly the key's columns in that order (`primary: false`, the index's name). Satisfied, never pending, never built a second time; derived from the table by the same read that decides `pending_indexes`, so the two never disagree ([the declared `PRIMARY KEY`](views.md#the-declared-primary-key)) |
 | `covered_key_count` | how many; the `lazyview_view_covered_keys` gauge above. `0` when the view declares no key and no index the key covers |
-| `built_indexes` | the indexes lazyview built itself on this view's tables from a declaration: `[{target, index}]`, `index` being the physical name on the target (on PostgreSQL the prefixed `<view>_<name>`). Kind 2 of the index model: this record, not a shape, is what tells the reconciler its own indexes from the operator's — one named here that the definition no longer declares is dropped, and anything on the table that is in neither this list nor the engine's keys is the operator's own, never dropped, never logged, carried onto the new table by a rebuild. The persisted copy is `_lazyview_state.built_indexes` ([the three kinds of index](views.md#the-three-kinds-of-index-on-the-view-s-table)) |
+| `built_indexes` | the indexes lazyview built itself on this view's tables from a declaration: `[{target, index}]`, `index` being the physical name on the target (on PostgreSQL the prefixed `<view>_<name>`). Kind 2 of the index model: this record, not a shape, is what tells the reconciler its own indexes from the operator's — one named here that the definition no longer declares is dropped, and anything on the table that is in neither this list nor the engine's keys is the operator's own, never dropped, never logged, carried onto the new table by a rebuild. The persisted copy is `_lazyview_state.built_indexes` ([the three kinds of index](views.md#the-three-kinds-of-index-on-the-views-table)) |
 | `built_index_count` | how many; the `lazyview_view_built_indexes` gauge above. `0` for a view that declares nothing, which is a state and not a case |
 | `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change to the tables it reads that the reader has seen and the stream has proven it reached the source's head (a binlog heartbeat); the age of the newest applied change during a backlog. An idle caught-up source is exactly 0, however long it has been idle — writes to other tables and the engine's own bookkeeping (position saves, state rows, the views' own tables) never move it. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
@@ -575,6 +698,14 @@ per line. The default level `info` logs lifecycle events and problems only:
 
 `RUST_LOG=lazyview=debug` adds a summary every 60 s (`last 60s: N binlog events, …`) and the
 routine full-mode rebuilds.
+
+A connection string is printed as `scheme://user@host:port/db` — never its password, never its
+parameters ([`safe_dsn`](../src/config.rs)). That covers every place one is printed: the debug line of
+a PostgreSQL target connect, the three errors that name the leadership lock's server, the hint about a
+secret reference that was not percent-encoded, and the `Debug` of `Config` (the source, every target,
+the read endpoint, the test endpoints). A string that cannot be split for certain prints as
+`scheme://...`, because an unencoded `#`, `?` or `://` in a password moves a piece of it to where the
+host would be read.
 
 ## Status from the database
 
@@ -713,6 +844,53 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   `LAZYVIEW_ON_MISSING_BINLOG=rebuild` (or start once with `LAZYVIEW_START_MODE=rebuild`) to
   rebuild instead; the rebuild clears it. Keep binlogs long enough
   ([server setup](server-setup.md#requirements)).
+* A PostgreSQL source has the same question — may this stream resume where it stopped? — and only the
+  `fail` half of the answer. Its saved position is the WAL the instance's replication slot pins, and
+  three things take it away: the server invalidates the slot (`pg_replication_slots.invalidation_reason`:
+  `wal_removed`, usually under `max_slot_wal_keep_size`; `rows_removed`; `wal_level_insufficient`;
+  `idle_timeout` on 18+), the slot is dropped (no row left to read a cause from), or someone moves it
+  ahead of the cursor lazyview saved — a hand-run `pg_replication_slot_advance`, a slot restored from
+  another node, a drop-and-recreate that followed an earlier loss. All three stop the stream from
+  starting and rebuild nothing: one line naming the slot and what the server said — the cause with the
+  position nothing can be streamed from again, or both positions when the slot was moved ahead — and
+  nothing else happens: no slot made or moved, no view touched, the saved cursor where it was, and
+  `full_rebuilds` unmoved ([`ResumeVerdict`](../src/pgsrc/slot.rs), which has no rebuild arm to reach
+  for, and its one gate `admission`; pinned by `missing_slot_stops_not_rebuilds` and
+  `an_older_cursor_than_the_slot_stops` in [`src/pgsrc/slot.rs`](../src/pgsrc/slot.rs) and, against a
+  server that really lost the slot, `pgsrc_slot_lost_stops_cleanly` in
+  [`tests/pgsrc_slot.rs`](../tests/pgsrc_slot.rs)). The play is the one that line prints: fix why the
+  slot died — the server log names the cause, `max_slot_wal_keep_size` is the usual one,
+  `max_replication_slots` and `wal_level` the other two — then create the slot again and start ONCE
+  with `LAZYVIEW_START_MODE=rebuild`. That is the only way forward, because a slot cannot be moved
+  *back* to the saved position: PostgreSQL only ever moves one forward. There is no automatic
+  alternative either: `LAZYVIEW_ON_MISSING_BINLOG` is the one knob for both source families (no
+  `LAZYVIEW_ON_MISSING_SLOT`) and its `rebuild` arm is refused for a PostgreSQL source as a
+  configuration error ([`check_missing_binlog`](../src/config.rs)), since continuing past a slot
+  lazyview neither made nor moved is the operator's decision. None of this is reachable from the
+  environment today: a PostgreSQL source cannot be configured yet (#57), its DSN is refused at
+  startup ([server setup](server-setup.md#postgresql-as-a-target)).
+
+* The same question has a second half the slot row cannot answer: *is this even the server the saved
+  position came from?* A promoted standby carries the slot row, the slot's name and a
+  `confirmed_flush_lsn` that still matches the saved cursor, while the WAL that made those changes
+  arrived only on the primary it left behind. The server is what answers that, and
+  [`src/pgsrc/resume.rs`](../src/pgsrc/resume.rs) (#57's H3) asks it two commands on the replication
+  session — `IDENTIFY_SYSTEM` (which cluster, which timeline, where its WAL stands) and
+  `TIMELINE_HISTORY` (when this timeline forked from which older one) — through
+  [`server_facts`](../src/pgsrc/resume.rs) on the transport's own connection, and
+  [`verdict`](../src/pgsrc/resume.rs) decides: another `system_identifier` stops, naming both
+  clusters; the same cluster and timeline goes on; a newer timeline goes on while the saved position
+  is at or before the point the history names as that timeline's fork, and stops past it, naming the
+  point. A stop is a clean stop in exactly the shape above — no `mark_unusable`, no rebuild, the
+  views and the saved cursor left exactly as they were — and its way out is the same one: start ONCE
+  by hand with `LAZYVIEW_START_MODE=rebuild`, since a stop that quietly rebuilt is the bug the guard
+  exists to catch. Two things keep this half quieter than the slot half today. Nothing in a running
+  engine asks it yet: the module is the guard, and the wiring of it into the stream is the rest of
+  #57. And the saved cursor carries no timeline to compare: a PostgreSQL cursor row is the LSN plus a
+  `[g=…]` field holding `system_identifier:database` (the `TEXT` column
+  [`save_position_sql`](../src/meta/postgres.rs) writes into `_lazyview_status.binlog_cursor`), so
+  the identity comparison has a live side to check against from the first start while the timeline
+  rule has no cursor to fire on until a row carries `:timeline=N`.
 
 ## Duplicate instances and hot standby
 

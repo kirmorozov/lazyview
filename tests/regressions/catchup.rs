@@ -812,6 +812,19 @@ fn reg_one_lag_retry_per_target_at_a_time() {
         let mut ov = target_env(&[("t1", t1.dsn.as_str()), ("t2", t2.dsn.as_str())]);
         // A held write waits for the test: it never times out on its own.
         ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "300000".into()));
+        // #416: the row-lock wait of a target WRITE session is the service's to bound, so the
+        // two legs of this scenario ask for opposite settings — each leg's premise is a write
+        // that waits for the test's gate, and only one of them wants it to keep waiting. The
+        // concurrent leg's premise IS a retry standing at its gate (steps 2 to 7 watch it), so
+        // it asks for a bound far beyond the scenario. The sequential leg's premise is the
+        // opposite: one flush runs one refresh at a time, so a contended write must answer as a
+        // failed write and let the flush move on, which is what its own half asserts below at
+        // the shortest bound the config allows.
+        let off_leg = std::env::var("LAZYVIEW_SUPERVISOR").as_deref() == Ok("off");
+        ov.push((
+            "LAZYVIEW_TARGET_LOCK_WAIT_MS".into(),
+            if off_leg { "1000" } else { "300000" }.into(),
+        ));
         let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let mut eng = ctx.start_engine(&db, &ov)?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
@@ -934,26 +947,97 @@ fn reg_one_lag_retry_per_target_at_a_time() {
         // `slow flush: refresh r_lag_units 50005ms, refresh r_lag_hold 50004ms, refresh (dedup
         // core) r_lag_units 0ms elapsed=100.011s` with `lagged target refresh failed: target t1:
         // ... Lock wait timeout exceeded` before t2's attempt even began. One flush runs ONE
-        // refresh at a time, so a gated write holds the whole flush for the server's 50 s
-        // `innodb_lock_wait_timeout`, the two gates are never held at once, and at most one retry
-        // is ever in flight — which is the very thing this scenario pins, so its premise
-        // (step 2, and the fold overlap of steps 5 to 7) is unreachable here rather than broken.
-        // What off mode DOES owe, and what is asserted before standing down, is that the retry
-        // still lands and both targets come exact once the gates open.
-        if std::env::var("LAZYVIEW_SUPERVISOR").as_deref() == Ok("off") {
-            // OPENING the gates, not committing a hold: on this path step 2 never ran, so each
-            // gate row still says `v = 0` and its trigger still SIGNALs the write closed.
-            for (g, table) in [(&mut g1, "r_lag_units"), (&mut g2, "r_lag_hold")] {
-                exec_all(
-                    g,
-                    &[
-                        "START TRANSACTION",
-                        format!("UPDATE lv_gate_{table} SET v = 1 WHERE id = 1").as_str(),
-                        "COMMIT",
-                    ],
-                )
-                .await?;
-            }
+        // refresh at a time, so a gated write held the whole flush for the server's own 50 s
+        // `innodb_lock_wait_timeout`: the two gates were never held at once and at most one retry
+        // was ever in flight, which is the very thing this scenario pins — its premise (step 2,
+        // and the fold overlap of steps 5 to 7) needs the concurrency this leg has not got, so it
+        // stays out of reach here. What the leg DOES owe, and runs before standing down, is the
+        // #416 half of the same picture: with both gates held it must answer a contended write as
+        // a failed write at its own bound and let the flush go on to the next view — never stand
+        // still for the server's 50 s — and bring both targets exact once the gates open.
+        if off_leg {
+            // HOLDING both gates, the way step 2 holds them for the concurrent leg: the UPDATE is
+            // the row lock the target's trigger waits on (`FOR UPDATE` on the gate row), and it
+            // stays uncommitted, so each target's next write waits on the test instead of being
+            // refused by the closed gate.
+            let mut h1 = t1.conn().await?;
+            let mut h2 = t2.conn().await?;
+            exec_all(
+                &mut h1,
+                &[
+                    "START TRANSACTION",
+                    "UPDATE lv_gate_r_lag_units SET v = 1 WHERE id = 1",
+                ],
+            )
+            .await?;
+            exec_all(
+                &mut h2,
+                &[
+                    "START TRANSACTION",
+                    "UPDATE lv_gate_r_lag_hold SET v = 1 WHERE id = 1",
+                ],
+            )
+            .await?;
+            // One more change per view, so both refreshes have something owed to them while the
+            // gates are held (step 1's changes are already in `lag` and retry on their own).
+            exec_all(
+                &mut c,
+                &[
+                    "START TRANSACTION",
+                    "INSERT INTO orders VALUES (22, 2, 'new')",
+                    "INSERT INTO payments VALUES (220, 22, 6.00)",
+                    "UPDATE customers SET name = 'ann3' WHERE id = 1",
+                    "COMMIT",
+                ],
+            )
+            .await?;
+            // Counted from here on: step 1's refusals are already in the log and say nothing about
+            // how long a lock wait costs — they were the trigger's SIGNAL, refused at once.
+            let from = std::fs::read(&log).map(|t| t.len() as u64).unwrap_or(0);
+            // The engine above bounds a row-lock wait at 1 s and a lag retry's first backoff is
+            // ~1 s, so both lines are owed within seconds. 20 s is the margin over the engine's
+            // own schedule, and still far below the 50 s the flush used to stand still: that is
+            // what makes these two waits the proof rather than a race.
+            // The held write answers as a failed write, and the 1205 on its line says its lock wait
+            // expired — at the engine's bound, not at the server's 50 s. Which line carries it
+            // depends on which path wrote it, and this leg stands on both: a target that is already
+            // behind (which both are here, step 1 having refused their writes) is retried by
+            // `lag_service`, and `lag_end` reports a failed attempt as `lagged target refresh
+            // failed`, while a target the flush still writes itself reports the same failed write as
+            // `write failed: …; retrying`. The two are one event seen from two paths; the 1205 on the
+            // line that names THIS view and THIS target is what the bound produced, and the 20 s is
+            // the bound that says the server's own wait was not paid.
+            let answered = |view: &str, target: &str| {
+                logged(view, target, "Lock wait timeout exceeded", from)
+                    * (logged(view, target, "write failed", from)
+                        + logged(view, target, "lagged target refresh failed", from))
+            };
+            wait_until(
+                "t1's held write answered as a failed write",
+                Duration::from_secs(20),
+                || {
+                    let n = answered("r_lag_units", "t1");
+                    async move { Ok(n > 0) }
+                },
+            )
+            .await?;
+            // And the flush did not stand behind it: the second view's refresh took its turn while
+            // `t1`'s write was still held at its gate (both holders are still open here — they are
+            // committed only below), and that write answered the same bounded way. Before #416 this
+            // line came ~50 s after the previous one, as the quote above shows.
+            wait_until(
+                "the next view's refresh while t1 was still held",
+                Duration::from_secs(20),
+                || {
+                    let n = answered("r_lag_hold", "t2");
+                    async move { Ok(n > 0) }
+                },
+            )
+            .await?;
+            // Releasing both: the COMMIT leaves each gate row at 1 and drops the lock the two
+            // targets' triggers waited on, so the owed units land on the following retries.
+            exec_all(&mut h1, &["COMMIT"]).await?;
+            exec_all(&mut h2, &["COMMIT"]).await?;
             verify_targets(
                 &ctx,
                 &mut eng,
@@ -1210,6 +1294,421 @@ fn reg_rebuild_while_a_target_lags_owes_it_the_view() {
         .await?;
         eng.stop().await
     });
+}
+
+/// #419: a target whose writes fail at once must not pin the flush deadline to the present.
+/// The gate on `tbad` refuses every write with a `SIGNAL`, so the target never blocks anywhere:
+/// it fails, backs off, fails again, and after `LAG_MAX_FAILURES` attempts it is reported down
+/// (`retrying in`), while its `lag` entry keeps the keys it is owed. From that moment the down
+/// entry was the spin: `retry_down` leaves a down target alone while it has a `lag` entry
+/// (refresh.rs), so nothing ever advanced that entry's `retry_at`, but `flush_deadline` pushed it
+/// unconditionally — once that backoff passed it sat in the past forever, every wake was
+/// immediate, and the loop flushed empty at ~1 kHz (the report: 63 164 flushes per 60 s against
+/// 7 binlog events). The assertion is the engine's own `flushes` counter over a window whose
+/// length is a bounded condition wait, not a clock: `tgood`'s rows arriving. Today the counter
+/// collapses from thousands to the event cadence once the deadline skips what the flush itself
+/// would skip. Only the wake changes: the failed target stays owed, on the same backoff, with the
+/// same failure reporting, and it still comes back exact when its gate opens.
+#[test]
+fn reg_fast_failing_target_lets_the_flush_sleep() {
+    scenario(
+        "reg_fast_failing_target_lets_the_flush_sleep",
+        |ctx| async move {
+            use std::collections::HashMap;
+            let db = ctx
+                .new_db("reg_fast_failing_target_lets_the_flush_sleep")
+                .await?;
+            let tbad = ctx
+                .new_db("reg_fast_failing_target_lets_the_flush_sleep_tbad")
+                .await?;
+            let tgood = ctx
+                .new_db("reg_fast_failing_target_lets_the_flush_sleep_tgood")
+                .await?;
+            let mut c = db.conn().await?;
+            exec_all(&mut c, DDL).await?;
+            ensure_lazyview_table(&mut c).await?;
+            let specs = vec![ViewSpec::new(
+                "r_spin",
+                Kind::Incremental,
+                "SELECT o.id, o.status, c.name FROM orders o JOIN customers c \
+                 ON c.id = o.customer_id",
+            )
+            .with_targets("source,tbad,tgood")];
+            add_views(&mut c, &specs).await?;
+            let ov = target_env(&[("tbad", tbad.dsn.as_str()), ("tgood", tgood.dsn.as_str())]);
+            let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+            let targets: HashMap<String, Db> = [
+                ("tbad".to_string(), tbad.clone()),
+                ("tgood".to_string(), tgood.clone()),
+            ]
+            .into();
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                "initial",
+            )
+            .await?;
+
+            // `tbad`'s gate, closed: every row the engine writes there is refused at once.
+            let mut g1 = tbad.conn().await?;
+            exec_all(
+                &mut g1,
+                &[
+                    "CREATE TABLE lv_gate_r_spin (id INT PRIMARY KEY, v TINYINT NOT NULL)",
+                    "INSERT INTO lv_gate_r_spin VALUES (1, 0)",
+                ],
+            )
+            .await?;
+            exec(
+                &mut g1,
+                "CREATE TRIGGER lv_gate_r_spin BEFORE INSERT ON r_spin FOR EACH ROW BEGIN \
+             DECLARE gv TINYINT; \
+             SELECT v INTO gv FROM lv_gate_r_spin WHERE id = 1; \
+             IF gv = 0 THEN \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview test: the gate is closed'; \
+             END IF; \
+             END",
+            )
+            .await?;
+            let log = eng.log_path.clone();
+            let logged = |view: &str, target: &str, needle: &str| -> usize {
+                let text = std::fs::read(&log).unwrap_or_default();
+                let (v, t) = (format!("view={view} "), format!("target={target}"));
+                String::from_utf8_lossy(&text)
+                    .lines()
+                    .filter(|l| l.contains(needle) && l.contains(&v) && l.contains(&t))
+                    .count()
+            };
+
+            // 1. A change `tbad` refuses at once: it lags, retries with backoff, and after
+            //    `LAG_MAX_FAILURES` attempts is reported down (each attempt costs one connect and one
+            //    refused write, never a wait).
+            exec(&mut c, "UPDATE customers SET name = 'ann2' WHERE id = 1").await?;
+            wait_until("tbad's first refused write", t_ready(), || {
+                let n = logged("r_spin", "tbad", "write failed");
+                async move { Ok(n > 0) }
+            })
+            .await?;
+            wait_until(
+                "tbad reported down (its down entry is armed)",
+                t_catchup(),
+                || {
+                    let n = logged("r_spin", "tbad", "retrying in");
+                    async move { Ok(n > 0) }
+                },
+            )
+            .await?;
+            // Its `lag` retry then runs at the capped backoff: this one waits for the NEXT failed
+            // attempt, so the down entry's own (never advanced, see the spin above) backoff is long
+            // expired in both the broken and the fixed engine before the window below starts. The
+            // attempt lands on its own schedule; the wait is bounded by the retry's backoff cap.
+            wait_until(
+                "tbad's next failed attempt after going down",
+                t_catchup(),
+                || {
+                    let n = logged("r_spin", "tbad", "lagged target refresh failed");
+                    async move { Ok(n >= 6) }
+                },
+            )
+            .await?;
+
+            // 2. The window: `tbad` sits in its backoff, and each step ends on the condition, never
+            //    on a clock — `tgood`, the healthy target, applying what was just written. An engine
+            //    that spins the flush passes this only by burning ~1 000 flushes a second while it
+            //    waits (the issue's number: a measured ~1 000 flushes a second). Thirty rows, so the
+            //    two sides of the bound cannot meet: the spin pays ~35 flushes per row of the window
+            //    (measured: 425 over twelve), the healthy cadence pays about one.
+            let before = eng.snapshot();
+            for i in 0..30u32 {
+                exec(
+                    &mut c,
+                    &format!(
+                        "INSERT INTO orders VALUES ({}, {}, 'paid')",
+                        20 + i,
+                        1 + (i % 3)
+                    ),
+                )
+                .await?;
+                let tgr = &tgood;
+                wait_until("tgood applied the new order row", t_ready(), move || {
+                    let want = 20 + i;
+                    async move {
+                        let mut p = tgr.conn().await?;
+                        let n = scalar_i64(
+                            &mut p,
+                            &format!("SELECT COUNT(*) FROM r_spin WHERE id = {want}"),
+                        )
+                        .await?;
+                        p.disconnect().await.ok();
+                        Ok(n == 1)
+                    }
+                })
+                .await?;
+            }
+            let d = eng.snapshot().since(&before);
+            ensure!(
+                d.flushes < 200,
+                "{} flushes while thirty rows travelled to the healthy target, with tbad reported \
+             down and owed: the down entry its lag entry holds back pinned the flush deadline in \
+             the past, so every wake flushed empty (#419 measured ~1 kHz: 63 164 flushes per \
+             60 s): {}",
+                d.flushes,
+                fmt_snapshot(&d),
+            );
+
+            // 3. The gate opens: `tbad` catches up from its kept keys and is compared exact.
+            exec(&mut g1, "UPDATE lv_gate_r_spin SET v = 1 WHERE id = 1").await?;
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                "after tbad caught up once its gate opened",
+            )
+            .await?;
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
+}
+
+/// #405: a detached lag retry in flight must not keep the flush loop from sleeping. The gate on
+/// `theld` first refuses `r_hold`'s writes (so the target lags), then the test holds it: an open
+/// transaction commits nothing, and the target's next retry blocks at the gate row inside the
+/// trigger. While that retry runs, its group stays in the slot's `lag` map with the `retry_at` of
+/// the backoff that scheduled it — already in the past, and only its fold moves it.
+/// `flush_deadline` pushed that stale value regardless of the claim, so the wake deadline was
+/// always due and the loop ran ~1 400 empty flush rounds a second for as long as the retry hung
+/// (measured: `flushes: 20 512` in a 14.7 s run). `lag_wake` — the other reader of the same map —
+/// already follows the rule: a claimed entry schedules nothing, its result message wakes the
+/// loop. The fix lets `flush_deadline` skip exactly what `lag_service` skips; this pins it on the
+/// engine's own counter, over a window bounded by `tgood` applying thirty rows. The sequential
+/// path (`LAZYVIEW_SUPERVISOR=off`) has no detached retry to hold, so it stands down as
+/// `reg_one_lag_retry_per_target_at_a_time` does.
+#[test]
+fn reg_retry_in_flight_lets_the_flush_sleep() {
+    scenario(
+        "reg_retry_in_flight_lets_the_flush_sleep",
+        |ctx| async move {
+            use std::collections::HashMap;
+            let db = ctx
+                .new_db("reg_retry_in_flight_lets_the_flush_sleep")
+                .await?;
+            let theld = ctx
+                .new_db("reg_retry_in_flight_lets_the_flush_sleep_theld")
+                .await?;
+            let tgood = ctx
+                .new_db("reg_retry_in_flight_lets_the_flush_sleep_tgood")
+                .await?;
+            let mut c = db.conn().await?;
+            exec_all(&mut c, DDL).await?;
+            ensure_lazyview_table(&mut c).await?;
+            let specs = vec![
+                ViewSpec::new(
+                    "r_hold",
+                    Kind::Incremental,
+                    "SELECT id, name FROM customers",
+                )
+                .with_targets("source,theld"),
+                // The healthy witness: its rows end the measurement window.
+                ViewSpec::new(
+                    "r_good",
+                    Kind::Incremental,
+                    "SELECT o.id, o.status, c.name FROM orders o JOIN customers c \
+                 ON c.id = o.customer_id",
+                )
+                .with_targets("source,tgood"),
+            ];
+            add_views(&mut c, &specs).await?;
+            let mut ov =
+                target_env(&[("theld", theld.dsn.as_str()), ("tgood", tgood.dsn.as_str())]);
+            // A held write waits for the test: it never times out on its own.
+            ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "300000".into()));
+            let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+            let targets: HashMap<String, Db> = [
+                ("theld".to_string(), theld.clone()),
+                ("tgood".to_string(), tgood.clone()),
+            ]
+            .into();
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                "initial",
+            )
+            .await?;
+
+            // The gate, closed: `r_hold`'s first writes on `theld` are refused, and its target lags.
+            let mut g2 = theld.conn().await?;
+            exec_all(
+                &mut g2,
+                &[
+                    "CREATE TABLE lv_gate_r_hold (id INT PRIMARY KEY, v TINYINT NOT NULL)",
+                    "INSERT INTO lv_gate_r_hold VALUES (1, 0)",
+                ],
+            )
+            .await?;
+            exec(
+                &mut g2,
+                "CREATE TRIGGER lv_gate_r_hold BEFORE INSERT ON r_hold FOR EACH ROW BEGIN \
+             DECLARE gv TINYINT; \
+             SELECT v INTO gv FROM lv_gate_r_hold WHERE id = 1 FOR UPDATE; \
+             IF gv = 0 THEN \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview test: the gate is closed'; \
+             END IF; \
+             END",
+            )
+            .await?;
+            let log = eng.log_path.clone();
+            let logged = |view: &str, target: &str, needle: &str| -> usize {
+                let text = std::fs::read(&log).unwrap_or_default();
+                let (v, t) = (format!("view={view} "), format!("target={target}"));
+                String::from_utf8_lossy(&text)
+                    .lines()
+                    .filter(|l| l.contains(needle) && l.contains(&v) && l.contains(&t))
+                    .count()
+            };
+            // Engine writes of `view` held at its gate on `on` (the process list names either the
+            // INSERT or the statement of its trigger that waits; the INSERT by its schema, as the
+            // source's own table has the same name).
+            async fn at_gate(on: &Db, view: &str) -> Result<usize> {
+                let mut p = on.conn().await?;
+                let filter = format!(
+                    "(INFO LIKE 'INSERT%{}%{view}%' OR INFO LIKE '%FROM lv_gate_{view} %')",
+                    on.name
+                );
+                let n = session_ids(&mut p, &filter).await?.len();
+                p.disconnect().await.ok();
+                Ok(n)
+            }
+
+            exec(&mut c, "UPDATE customers SET name = 'ann2' WHERE id = 1").await?;
+            wait_until("theld's first refused write", t_ready(), || {
+                let n = logged("r_hold", "theld", "write failed");
+                async move { Ok(n > 0) }
+            })
+            .await?;
+            if std::env::var("LAZYVIEW_SUPERVISOR").as_deref() == Ok("off") {
+                // There is no detached retry to hold here: `retry_lag` runs the retry inside the
+                // flush itself, so nothing has a claimed entry with a stale `retry_at` — the shape
+                // #405 is made of exists only on the supervised path (its claims are what `lag_wake`
+                // already skips). Open the gate and prove the retry still lands, as the off leg of
+                // `reg_one_lag_retry_per_target_at_a_time` does.
+                exec(&mut g2, "UPDATE lv_gate_r_hold SET v = 1 WHERE id = 1").await?;
+                verify_targets(
+                    &ctx,
+                    &mut eng,
+                    &db,
+                    &targets,
+                    &HashMap::new(),
+                    &specs,
+                    "theld caught up once the gate opened",
+                )
+                .await?;
+                eng.stop().await?;
+                ctx.skip(
+                "the supervisor is off: retries run inside the flush, so no detached claim can be \
+                 in flight to pin the wake deadline; the concurrent leg runs this scenario in
+                 full",
+            );
+                return Ok(());
+            }
+
+            // 1. Hold instead of refusing: the gate row is locked by the open transaction above, so
+            //    the retry's INSERT blocks inside its trigger at the gate row's `FOR UPDATE` (the hold
+            //    trick of `reg_one_lag_retry_per_target_at_a_time`) and the group stays claimed — with
+            //    the `retry_at` of the backoff that scheduled it, already in the past — for as long as
+            //    the test holds the row.
+            exec_all(
+                &mut g2,
+                &[
+                    "START TRANSACTION",
+                    "UPDATE lv_gate_r_hold SET v = 1 WHERE id = 1",
+                ],
+            )
+            .await?;
+            let thr = &theld;
+            wait_until(
+                "the retry of r_hold held at its gate",
+                t_ready(),
+                || async move { Ok(at_gate(thr, "r_hold").await? >= 1) },
+            )
+            .await?;
+
+            // 2. The window, ended by a condition and not a clock: twelve rows travelling to the
+            //    healthy target. While the retry above hangs, the broken engine's wake deadline sat
+            //    in the past for the whole window (~1 400 flush rounds a second, #405's number); a
+            //    sleeping engine spends the batch flushes of these rows and nothing else. Thirty of
+            //    them, so the two sides of the bound cannot meet: the spin pays ~35 flushes per row
+            //    (measured: 582 over twelve), the healthy cadence pays about one.
+            let before = eng.snapshot();
+            for i in 0..30u32 {
+                exec(
+                    &mut c,
+                    &format!(
+                        "INSERT INTO orders VALUES ({}, {}, 'paid')",
+                        20 + i,
+                        1 + (i % 3)
+                    ),
+                )
+                .await?;
+                let tgr = &tgood;
+                wait_until("tgood applied the new order row", t_ready(), move || {
+                    let want = 20 + i;
+                    async move {
+                        let mut p = tgr.conn().await?;
+                        let n = scalar_i64(
+                            &mut p,
+                            &format!("SELECT COUNT(*) FROM r_good WHERE id = {want}"),
+                        )
+                        .await?;
+                        p.disconnect().await.ok();
+                        Ok(n == 1)
+                    }
+                })
+                .await?;
+            }
+            let d = eng.snapshot().since(&before);
+            ensure!(
+            d.flushes < 200,
+            "{} flushes while thirty rows travelled to the healthy target, with a lag retry of \
+             r_hold in flight at its gate: the claimed entry's stale retry_at pinned the wake \
+             deadline (a claimed retry schedules nothing; its result wakes the loop, as lag_wake \
+             already says — #405 measured 20 512 flushes in 14.7 s): {}",
+            d.flushes,
+            fmt_snapshot(&d),
+        );
+
+            // 3. Release the hold: the retry goes through, and everything is compared at convergence.
+            exec(&mut g2, "COMMIT").await?;
+            exec(&mut c, "UPDATE customers SET name = 'cid2' WHERE id = 3").await?;
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                "after the held retry landed and both targets caught up",
+            )
+            .await?;
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
 }
 
 /// R-02: the whole-view refresh a restart gap leaves behind (the #167 shape, at a scale where the

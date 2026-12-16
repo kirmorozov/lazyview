@@ -1,19 +1,17 @@
 //! PostgreSQL as a SOURCE, the fence leg (issue #57, PR S3a): the xid visibility fence, live.
 //!
-//! Why this suite and not only the lib tests: `src/pgsrc/fence.rs` decides what only the server's
-//! own snapshot can answer — that `pg_current_snapshot()` inside a `REPEATABLE READ` transaction
-//! really is *the transaction's* snapshot (the property the whole two-statement protocol rests
-//! on), that `pg_visible_in_snapshot` says **no** for a transaction a second session holds open
-//! (the one state a flush must never read over, and the reason `NotYet` exists even though
-//! pgoutput only delivers committed transactions), that it says **yes** the moment that session
-//! commits, and that a session which cannot be asked produces the `Unknown` with the driver's
-//! error kept — never a panic, never a wait, never an `Err` that reads as a dead stream. A lib
-//! test scripts the two statements and pins the decisions between them (fast path alone, one fold
-//! for the whole batch, NULL failing closed); only the server pins their answers.
+//! Why this suite and not only the lib tests: `src/pgsrc/fence.rs` reads what only the server can
+//! print — its current snapshot — and judges it by a rule that is the server's. Only the server can
+//! say that its snapshot does not see a transaction a second session holds open (the one state a flush
+//! must never read over), that it sees it the moment that session commits, and that
+//! [`Snapshot::sees`] answers as the server's own `pg_visible_in_snapshot` does, also on a cluster
+//! that has used more than 2^32 transaction ids. A session which cannot be asked produces the
+//! `Unknown` with the driver's error kept — never a panic, never a wait, never an `Err` that reads as
+//! a dead stream.
 //!
 //! The live leg also closes the loop the unit tests cannot: the xids the reader records per
-//! `Begin` are the ones the stream delivered — [`PgReader::unacked`] against the transaction that
-//! arrived — and the ack that releases WAL is the same ack that drops those xids from the batch.
+//! `Begin` are the ones the stream delivered — [`PgReader::unproven`] against the transaction that
+//! arrived — and the verdict that proves them is what drops them from the batch, before any ack.
 //!
 //! Gated like every other PostgreSQL-source leg: the server comes from `LAZYVIEW_TEST_PG_DSNS`
 //! and `LAZYVIEW_TEST_REQUIRE_PG=1` (which the CI `integration-pgsrc` job always sets) turns a
@@ -27,9 +25,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::pg;
-use lazyview::pgsrc::fence::{visibility, Batch, Outcome};
+use lazyview::pgsrc::fence::{visibility, Batch, Outcome, Snapshot};
 use lazyview::pgsrc::slot::{slot_name, Slot};
-use lazyview::pgsrc::stream::{Config, PgItem, PgReader};
+use lazyview::pgsrc::stream::{Config, PgItem, PgReader, ResumeFrom};
 use lazyview::source::FenceVerdict;
 
 /// How long one `next_item` may take before the leg calls the session dead. The DSN pins
@@ -50,9 +48,9 @@ struct Evidence {
     xid: u32,
     final_lsn: u64,
     end: u64,
-    /// What `PgReader::unacked` held for it, before the first fence.
-    recorded: Vec<(u32, u64)>,
-    /// The reader's own fence on the committed batch: the fast path's `Exact` in production shape.
+    /// What `PgReader::unproven` held for it, before the first fence.
+    recorded: Vec<u32>,
+    /// The reader's own fence on the committed batch.
     reader_verdict: Option<FenceVerdict>,
     reader_err: Option<String>,
     /// The same reader fence while the second session holds a transaction open: an unrelated
@@ -65,8 +63,8 @@ struct Evidence {
     held_err: Option<String>,
     /// The same xid after its session committed: `Exact`.
     committed_verdict: Option<FenceVerdict>,
-    /// `PgReader::unacked` after the ack: empty, the batch released with the WAL.
-    unacked_after_ack: usize,
+    /// `PgReader::unproven` after that fence and before any ack.
+    left_after_proof: usize,
 }
 
 fn outcome_of(out: &Outcome) -> (FenceVerdict, Option<String>) {
@@ -131,6 +129,7 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
@@ -149,14 +148,11 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     ev.xid = xid;
     ev.final_lsn = final_lsn;
     ev.end = end;
-    ev.recorded = reader
-        .unacked()
-        .iter()
-        .map(|u| (u.xid, u.final_lsn))
-        .collect();
+    ev.recorded = reader.unproven().to_vec();
     let (verdict, err) = outcome_of(&reader.fence().await);
     ev.reader_verdict = Some(verdict);
     ev.reader_err = err;
+    ev.left_after_proof = reader.unproven().len();
 
     // --- the held-open second session: a transaction the snapshot cannot see yet ---
     let held = pg::connect(&dsn)
@@ -182,8 +178,8 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     }) as u32;
 
     let mut batch = Batch::default();
-    batch.record(ev.held_xid, end + 1);
-    let held_out = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &batch))
+    batch.record(ev.held_xid);
+    let held_out = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &mut batch))
         .await
         .expect("asking the server does not hang: it answers or the session says it cannot");
     let (verdict, err) = outcome_of(&held_out);
@@ -205,19 +201,15 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     held.batch_execute("COMMIT")
         .await
         .expect("COMMIT of the held-open transaction");
-    let committed = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &batch))
+    let committed = tokio::time::timeout(SERVER_DEADLINE, visibility(&admin, &mut batch))
         .await
-        .expect("the fold answers after the commit too");
+        .expect("the fence answers after the commit too");
     ev.committed_verdict = Some(committed.verdict);
     assert!(
         !committed.transient(),
         "an Exact is the server's answer: {:?}",
         committed.error
     );
-
-    // --- the ack releases both the WAL and the xids the fence owed a verdict for ---
-    reader.acknowledge(end);
-    ev.unacked_after_ack = reader.unacked().len();
 
     // --- teardown first, so a failure below leaves nothing behind ---
     let closed = reader.close().await;
@@ -236,14 +228,13 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
     assert!(xid > 0 && final_lsn > 0 && end > final_lsn, "{ev:?}");
     assert_eq!(
         ev.recorded,
-        vec![(xid, final_lsn)],
-        "the fence's batch is the transaction the stream delivered: one Begin, its xid and where \
-         its changes end, and nothing else"
+        vec![xid],
+        "the fence's batch is the transaction the stream delivered: one Begin, and nothing else"
     );
     assert_eq!(
         ev.reader_verdict,
         Some(FenceVerdict::Exact),
-        "a committed, unacked transaction fences Exact on the real server: {:?}",
+        "a committed transaction fences Exact on the real server: {:?}",
         ev.reader_err
     );
     assert!(
@@ -255,7 +246,7 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
         ev.held_verdict,
         Some(FenceVerdict::NotYet),
         "a transaction the snapshot counts as in progress is NOT visible — the one state a flush \
-         must not read over, caught by the fold on a real server: {:?}",
+         must not read over, caught on a real server: {:?}",
         ev.held_err
     );
     assert!(
@@ -267,17 +258,17 @@ async fn pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not
         ev.reader_verdict_held,
         Some(FenceVerdict::Exact),
         "the reader's committed batch answers Exact while an unrelated transaction is open: the \
-         fold is about its own xids, and acking them acks nothing about the open one"
+         verdict is about its own xids, and acking them acks nothing about the open one"
     );
     assert_eq!(
         ev.committed_verdict,
         Some(FenceVerdict::Exact),
-        "the same xid the fold refused while its session was open is Exact after the commit: \
+        "the same xid the fence refused while its session was open is Exact after the commit: \
          the snapshot moved, and the fence moves with it"
     );
     assert_eq!(
-        ev.unacked_after_ack, 0,
-        "the ack that released the WAL released the batch: nothing is owed a verdict twice"
+        ev.left_after_proof, 0,
+        "proven once, with no ack sent: nothing is owed a verdict twice"
     );
     closed.expect("both sessions closed cleanly");
     dropped.expect("the slot is dropped");
@@ -301,8 +292,8 @@ async fn pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure() {
     drop(conn);
 
     let mut batch = Batch::default();
-    batch.record(1234, 100);
-    let out = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &batch))
+    batch.record(1234);
+    let out = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &mut batch))
         .await
         .expect("a dead session fails the asking, it does not hang the flush");
     assert!(
@@ -326,7 +317,7 @@ async fn pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure() {
 
     // The empty batch on the same dead session: no verdict owed, no query issued — proved on a
     // session where any query at all would have failed.
-    let idle = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &Batch::default()))
+    let idle = tokio::time::timeout(SERVER_DEADLINE, visibility(&client, &mut Batch::default()))
         .await
         .expect("nothing was owed, so nothing was asked of the dead session");
     assert!(
@@ -334,4 +325,67 @@ async fn pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure() {
         "an idle stream costs the fence no query at all: {:?}",
         idle.error
     );
+}
+
+/// The rule is the server's: for every id around a snapshot, in the first epoch, in a later one and
+/// across the boundary between two, [`Snapshot::sees`] answers from the low 32 bits what
+/// `pg_visible_in_snapshot` answers from the full id. The snapshots are literals, so no cluster has to
+/// be aged for it.
+///
+/// The control is the question as it was asked before: the low 32 bits cast to `xid8`. Past the first
+/// epoch the server calls a running transaction visible then, and a flush would read the source before
+/// the change is there.
+#[tokio::test]
+async fn pgsrc_fence_a_snapshot_sees_what_the_server_says_past_the_first_epoch() {
+    const TEST: &str = "pgsrc_fence_a_snapshot_sees_what_the_server_says_past_the_first_epoch";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let admin = pg::connect(&servers[0].base_dsn)
+        .await
+        .expect("a session on the PostgreSQL source");
+    let visible = async |xid: u64, snapshot: &str| -> bool {
+        admin
+            .query_one(
+                "SELECT pg_catalog.pg_visible_in_snapshot($1::text::xid8, $2::text::pg_snapshot)",
+                &[&xid.to_string(), &snapshot],
+            )
+            .await
+            .expect("the server judges a literal snapshot")
+            .try_get(0)
+            .expect("a boolean")
+    };
+    for (xmin, xmax, running) in [
+        (1_000u64, 1_010u64, vec![1_004u64, 1_007]),
+        (4_294_967_400, 4_294_967_500, vec![4_294_967_450]),
+        (
+            4_294_967_290,
+            4_294_967_300,
+            vec![4_294_967_293, 4_294_967_298],
+        ),
+        (
+            12_884_901_880,
+            12_884_901_890,
+            vec![12_884_901_887, 12_884_901_888],
+        ),
+    ] {
+        let list: Vec<String> = running.iter().map(u64::to_string).collect();
+        let text = format!("{xmin}:{xmax}:{}", list.join(","));
+        let ours = Snapshot::parse(&text).expect("the server's own spelling");
+        for xid in xmin - 3..=xmax + 3 {
+            assert_eq!(
+                ours.sees(xid as u32),
+                visible(xid, &text).await,
+                "{text}: transaction {xid}, {} on the wire",
+                xid as u32
+            );
+        }
+        if xmin > u64::from(u32::MAX) {
+            let low = running[0] & 0xFFFF_FFFF;
+            assert!(
+                visible(low, &text).await && !visible(running[0], &text).await,
+                "{text}: the low half alone names a transaction that was over long ago"
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 //! Dead-stream detection by what the replication socket receives (issue #669).
 //!
-//! The stream loop calls its connection dead (half-open) once [`super::stream_silence`] has passed
+//! The stream loop calls its connection dead (half-open) once the host's silence bound has passed
 //! with nothing received. "Nothing received" used to mean "no complete item": the reader's `next()`
 //! had not answered. But a server sends no heartbeat while it is sending an event, so one event whose
 //! transfer outlasts the bound — a row with a large BLOB, a whole transaction compressed into one
@@ -28,6 +28,20 @@
 //! always took; per socket wake, one relaxed add and the forwarded wake. One allocation per stream
 //! task, for the counting waker, and another only if the task's waker ever changes. Nothing per
 //! byte, and nothing on the heartbeat request.
+//!
+//! # How a host uses it
+//!
+//! One [`Liveness`] per stream loop, held across its reconnect rounds, driven the way lazyview's
+//! own engine loop drives it:
+//!
+//! * In the select's read branch, await the reader through [`Liveness::read`] —
+//!   `live.read(reader.next()).await`; the counting waker rides that future.
+//! * Call [`Liveness::proved`] on every item, at each round's start, and when a hold of the reader
+//!   ends: each proves the stream alive *now*, re-basing both the deadline and the wake count.
+//! * The silence arm sleeps until [`Liveness::deadline`]`(bound)`; when it fires it treats the
+//!   connection as dead only if [`Liveness::receiving`] answers `false`. `true` means bytes are
+//!   still arriving — one slow large event, not a half-open socket — so the arm re-arms for
+//!   another bound instead of reconnecting.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -55,7 +69,7 @@ impl Wake for Tap {
 
 /// The stream loop's dead-stream state: the socket's wake count, and when the stream last proved
 /// alive with the count at that instant. One per stream loop, across its reconnect rounds.
-pub(super) struct Liveness {
+pub struct Liveness {
     /// Wakes of the reader's socket so far: added to by [`Tap`] on whatever thread wakes it, read
     /// by the stream loop.
     wakes: Arc<AtomicU64>,
@@ -69,7 +83,10 @@ pub(super) struct Liveness {
 }
 
 impl Liveness {
-    pub(super) fn new() -> Self {
+    /// A fresh detector for one stream loop: nothing received yet, so the first deadline is one
+    /// bound after construction (or after the first [`Liveness::proved`], which the host calls at
+    /// each round's start).
+    pub fn new() -> Self {
         Self {
             wakes: Arc::new(AtomicU64::new(0)),
             tap: None,
@@ -80,7 +97,7 @@ impl Liveness {
 
     /// Awaits `fut` (the reader's `next()`), counting the wakes of what it waits on. Cancel-safe
     /// when `fut` is: dropping this drops `fut` and nothing else.
-    pub(super) async fn read<F: Future>(&mut self, fut: F) -> F::Output {
+    pub async fn read<F: Future>(&mut self, fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);
         std::future::poll_fn(|cx| self.poll(fut.as_mut(), cx)).await
     }
@@ -104,20 +121,20 @@ impl Liveness {
     }
 
     /// The stream proved alive now: an item arrived, a round starts, or a hold of the reader ended.
-    pub(super) fn proved(&mut self) {
+    pub fn proved(&mut self) {
         self.since = Instant::now();
         self.seen = self.wakes.load(Ordering::Relaxed);
     }
 
     /// When the silence arm fires unless something proves the stream alive first.
-    pub(super) fn deadline(&self, silence: Duration) -> Instant {
+    pub fn deadline(&self, silence: Duration) -> Instant {
         self.since + silence
     }
 
     /// Asked at the deadline: did the socket receive anything since the stream last proved alive?
     /// If it did, an event is still arriving: that proves the stream alive now, and the next
     /// deadline is one bound from here. If not, the connection is dead.
-    pub(super) fn receiving(&mut self) -> bool {
+    pub fn receiving(&mut self) -> bool {
         let wakes = self.wakes.load(Ordering::Relaxed);
         if wakes == self.seen {
             return false;
@@ -125,6 +142,15 @@ impl Liveness {
         self.since = Instant::now();
         self.seen = wakes;
         true
+    }
+}
+
+/// The [`new`](Liveness::new) constructor is the crate's own spelling and the engine's call site;
+/// `Default` exists so a host that holds the detector behind `Default`-shaped state can build it
+/// the same way (and so clippy's `new_without_default` is satisfied on the public `new`).
+impl Default for Liveness {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -8,6 +8,14 @@
 //! do either. It lives here rather than under
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
+/// The first build of a PostgreSQL source (PR S3b): the slot created `SNAPSHOT 'export'`, the
+/// plain `REPEATABLE READ` transaction that reads by that exported snapshot, and the read itself
+/// — the plan rendered once and fetched in chunks over a server-side cursor, its cells decoded
+/// by the target's own codec. Public, not `pub(crate)`: the gated integration test
+/// (`tests/pgsrc_build.rs`) drives the whole flow as a caller would, against the live servers of
+/// the CI source grid, which is the only place the snapshot-before-the-position promise can be
+/// kept to.
+pub mod build;
 pub(crate) mod catalog;
 /// The catalog re-check per flush (PR S3d): the one `pg_catalog.pg_attribute` query that notices a
 /// DDL the stream never carried, what its answer means per table, and what the caller has to drop
@@ -15,7 +23,8 @@ pub(crate) mod catalog;
 /// drives against a real server (`tests/pgsrc_ddl_check.rs`), which is the only place its statement
 /// can be proven against `pg_catalog`.
 pub mod ddl_check;
-/// The xid visibility fence (PR S3a): the batch of delivered-but-unacked transactions the reader
+/// The xid visibility fence (PR S3a): the batch of delivered transactions no snapshot proved
+/// visible yet, which the reader
 /// keeps, the server's own snapshot that judges them, and the [`crate::source::FenceVerdict`] a
 /// flush waits on before it reads, persists the cursor and acks the slot. Public, not
 /// `pub(crate)`: the gated integration test (`tests/pgsrc_fence.rs`) drives it as a caller would,
@@ -39,6 +48,13 @@ pub mod preflight;
 /// The `Relation` message → catalog cache and the old-image rule (PR S2f). `pub(crate)`: like the
 /// loader, it is reached only from the crate's own reader, which S2g's stream becomes.
 pub(crate) mod relation;
+/// The server-identity half of the resume guard (PR H3): the `IDENTIFY_SYSTEM`/`TIMELINE_HISTORY`
+/// facts of the server we connected to, read against the cluster identity the saved cursor
+/// carries, and the clean stop (in #781's shape, rebuild-by-hand-once) when that server is another
+/// cluster or the saved position lies past the branch point of the timeline. Public like [`slot`]:
+/// the gated integration test (`tests/pgsrc_resume.rs`) drives it as the wiring will. No
+/// production caller yet — the wiring follows; see the module doc.
+pub mod resume;
 /// The way the connect-time probes read a column out of a `tokio_postgres` row: `try_get`, so a type
 /// mismatch or an unexpected `NULL` is an `Err` and never a panic. `pub(crate)`, and no probe reads a
 /// row beside it — see the module doc for the two Rust-type mappings a panic in this family comes

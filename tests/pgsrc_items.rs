@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use common::pg;
 use lazyview::datum::{Datum, RowImage};
 use lazyview::pgsrc::slot::{cursor_text, Slot};
-use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::source::{Reader, ReaderArm, SourceItem};
 
 /// How long one `next_item` may take before the leg calls the session dead. Generous: a beat is
@@ -106,6 +106,38 @@ struct Described {
     pk: usize,
 }
 
+/// Drops the run's slot through its handle, retrying while the server still calls it `active`.
+///
+/// [`Slot::drop`]'s own note is the reason this exists: "a slot a walsender still holds answers
+/// `replication slot "…" is active`" — `Reader::close` returns when the stop was *sent*, not when the
+/// backend exited, so a run that closes its stream and drops its slot at once can be refused. The
+/// refusal is a teardown race and not a behaviour under test, and a test that fails on it leaves the
+/// slot behind retaining WAL on the shared server (the pg18 red of 2026-12-13: `replication slot
+/// "lv_items…" is active for PID 135`). It retries the drop itself, so the loop ends on the server's
+/// own answer rather than on a second state that has to agree with the first — the shape
+/// `tests/pgsrc_transport.rs`'s `drop_slot` uses — and it is bounded by the suite's own server bound.
+/// The caller still checks the result after its asserts, so a failure below cleans up first.
+async fn drop_slot<C: tokio_postgres::GenericClient>(handle: &Slot<C>) -> Result<(), String> {
+    let deadline = Instant::now() + SERVER_DEADLINE;
+    loop {
+        match handle.r#drop().await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let why = format!("{e:#}");
+                if !why.contains("is active") {
+                    return Err(why);
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "the server still called the slot active within {SERVER_DEADLINE:?}: {why}"
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
 /// Asks the reader what the catalog says about `rel_id`, and fails the leg (after this run's
 /// teardown, like every other assert here) when no `Relation` message described it.
 fn describe(reader: &PgReader, rel_id: u32) -> Described {
@@ -150,7 +182,7 @@ async fn read_transaction(reader: &mut PgReader, want: PgOp) -> Transaction {
                 txn.truncated = true;
                 txn.truncates.push(rel_ids);
             }
-            PgItem::Heartbeat => txn.beats += 1,
+            PgItem::Heartbeat { .. } => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }
     }
@@ -173,7 +205,7 @@ async fn wait_for_beats(reader: &mut PgReader, wanted: usize) -> Vec<PgItem> {
                 "the server does not end the session: a 1 s wal_sender_timeout resets a walsender \
                  whose requested keepalives go unanswered",
             );
-        let is_beat = item == PgItem::Heartbeat;
+        let is_beat = matches!(item, PgItem::Heartbeat { .. });
         seen.push(item);
         if !is_beat || seen.len() >= wanted {
             return seen;
@@ -227,6 +259,7 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
@@ -329,7 +362,7 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
 
     // --- teardown first, so a failure below leaves nothing behind ---
     let closed = reader.close().await;
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; \
@@ -447,7 +480,10 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
          that read it instead of guessing"
     );
     assert!(
-        between.len() >= 2 && between.iter().all(|i| *i == PgItem::Heartbeat),
+        between.len() >= 2
+            && between
+                .iter()
+                .all(|i| matches!(i, PgItem::Heartbeat { .. })),
         "the idle session said nothing but {between:?}: it must have said only that it is alive, \
          at least twice (wal_sender_timeout=1s on a session with nothing to send)"
     );
@@ -510,6 +546,7 @@ async fn pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it(
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on a publication that publishes no TRUNCATE");
@@ -549,7 +586,7 @@ async fn pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it(
         .await
         .expect("a second admin connection, for the slot's own handle");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
@@ -640,6 +677,7 @@ async fn pgsrc_reader_streams_postgres_items_through_the_generic_arm() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the generic reader's PostgreSQL arm: slot, walsender session, START_REPLICATION");
@@ -714,7 +752,7 @@ async fn pgsrc_reader_streams_postgres_items_through_the_generic_arm() {
         .await
         .expect("a second admin connection, for the slot's own handle");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
@@ -741,7 +779,7 @@ async fn read_row_transaction(reader: &mut PgReader) -> Vec<PgItem> {
             .expect("the server does not end the stream mid-transaction");
         let closes_a_row = matches!(item, PgItem::Commit { .. })
             && items.iter().any(|i| matches!(i, PgItem::Row { .. }));
-        if item != PgItem::Heartbeat {
+        if !matches!(item, PgItem::Heartbeat { .. }) {
             items.push(item);
         }
         if closes_a_row {
@@ -1101,6 +1139,7 @@ async fn pgsrc_decoded_row_reads_every_type_family_the_server_prints() {
         publication: &publication,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
@@ -1187,7 +1226,7 @@ async fn pgsrc_decoded_row_reads_every_type_family_the_server_prints() {
         .await
         .expect("a second admin connection, for the slot's own handle");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
-    let dropped = handle.r#drop().await;
+    let dropped = drop_slot(&handle).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; \
@@ -1342,7 +1381,7 @@ async fn read_generic_transaction(reader: &mut Reader, want: PgOp) -> Transactio
                 txn.truncated = true;
                 txn.truncates.push(rel_ids);
             }
-            PgItem::Heartbeat => txn.beats += 1,
+            PgItem::Heartbeat { .. } => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }
     }
@@ -1417,6 +1456,7 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         publication: &pub_off,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on the publication that leaves TRUNCATE out");
@@ -1472,6 +1512,7 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         publication: &pub_on,
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
     })
     .await
     .expect("the item stream on the publication that publishes TRUNCATE");
@@ -1507,8 +1548,8 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
         .expect("a third admin connection, for the second slot's own handle");
     let off = Slot::named(slot_admin_off, &slot_off).expect("the name this module sent is usable");
     let on = Slot::named(slot_admin_on, &slot_on).expect("the name this module sent is usable");
-    let dropped_off = off.r#drop().await;
-    let dropped_on = on.r#drop().await;
+    let dropped_off = drop_slot(&off).await;
+    let dropped_on = drop_slot(&on).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {pub_off}; DROP PUBLICATION IF EXISTS {pub_on}; \
@@ -1574,4 +1615,216 @@ async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_i
     dropped_off.expect("the first slot is dropped");
     dropped_on.expect("the second slot is dropped");
     cleaned.expect("both publications and the table are dropped");
+}
+
+/// The layout half of PR S2j, live: the two ways a PostgreSQL relation's row images are read, and
+/// which one a table is in — the fact `source::image_layouts(Flavor::Postgres)` now names
+/// (`&[Skip::None, Skip::Base]`) and the fact the de-duplication core's gate is built on.
+///
+/// Why it runs against a server and not in a lib test: `ImageRead` is decided by the `Relation`
+/// message's **published** column list against the catalog, and the one thing that puts a PostgreSQL
+/// relation in the mapped layout is pgoutput's own rule about generated columns — probed on 17.12
+/// and pinned here on every major the source floor keeps, because it is a server behaviour and not a
+/// parser behaviour:
+///
+/// * a table with no generated column publishes every column: its images are read by catalog
+///   **positions** (`RowImages::image` is `None`), which is what lets the core index them by
+///   position at all;
+/// * a table with a STORED `GENERATED` column publishes everything **except** that column — it is in
+///   `pg_attribute`, in the reader's catalog and in neither the `Relation` message nor the tuple — so
+///   its layout is the base-only one: `RowImages::image` answers the map, the omitted column has no
+///   slot, and the columns around it keep their published order. A plan that reads past such a column
+///   cannot be served by the core, and `Dedup::layout_refusal` (deciding on the layouts above) is what
+///   keeps it on the viewplan executor, which reads through this map.
+///
+/// This is also the reason the engine's shape check uses the catalog's column count and never a
+/// record's published width (`Engine::postgres_row_feed`): the two numbers differ exactly here, on
+/// this table, and the difference is the layout — not a DDL the engine has to re-plan for.
+#[tokio::test]
+async fn pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped() {
+    const TEST: &str = "pgsrc_a_generated_column_is_the_only_thing_that_makes_an_image_mapped";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = format!(
+        "{}?options=-c%20wal_sender_timeout%3D1s",
+        servers[0].base_dsn
+    );
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let instance = format!("genlayout{sfx}");
+    let plain = format!("lvsrc_genlayout_plain_{sfx}");
+    let gen = format!("lvsrc_genlayout_gen_{sfx}");
+    let publication = format!("lvsrc_genlayout_pub_{sfx}");
+    let slot = lazyview::pgsrc::slot::slot_name(&instance);
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {plain}(id int primary key, v text); \
+             CREATE TABLE {gen}(id int primary key, v text, total int GENERATED ALWAYS AS (id * 2) \
+              STORED); \
+             CREATE PUBLICATION {publication} FOR TABLE {plain}, {gen} \
+               WITH (publish = 'insert,update,delete,truncate');"
+        ))
+        .await
+        .expect("the two published tables: one plain, one with a STORED generated column");
+
+    let mut reader = Reader::connect_postgres(Config {
+        dsn: &dsn,
+        instance_id: &instance,
+        publication: &publication,
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+        resume_from: ResumeFrom::FirstStream,
+    })
+    .await
+    .expect("the slot, the walsender session and START_REPLICATION over both tables");
+
+    // --- the plain table: the identity layout ------------------------------------------------
+    admin
+        .execute(
+            &format!("INSERT INTO {plain}(id, v) VALUES (7, 'seven')"),
+            &[],
+        )
+        .await
+        .expect("the committed INSERT into the plain table");
+    let (rel_id, item) = read_row_of(&mut reader, &plain).await;
+    let info = reader
+        .relation(rel_id)
+        .unwrap_or_else(|e| panic!("the stream described its own relation {rel_id}: {e:#}"));
+    assert_eq!(info.name, plain, "the oid is the table the row came from");
+    assert_eq!(info.columns.len(), 2, "the catalog's column count");
+    let imgs = match reader
+        .decoded_row(&item)
+        .expect("the record of a relation the stream described decodes")
+    {
+        DecodedRow::Images(imgs) => imgs,
+        DecodedRow::Fenced { op, why } => {
+            panic!("a full image of a plain table is fenced: {op:?} {why}")
+        }
+    };
+    assert_eq!(
+        imgs.columns.len(),
+        2,
+        "the image is read against the catalog's columns"
+    );
+    assert!(
+        imgs.image().is_none(),
+        "a relation that publishes every column is the identity layout: positions are slots, which \
+         is what makes it safe for the core's consumer to index it by position"
+    );
+    assert_eq!(imgs.slot_of(0), Some(0), "id");
+    assert_eq!(imgs.slot_of(1), Some(1), "v");
+    let after = imgs.after().expect("an INSERT has a new row");
+    assert_eq!(
+        after.len(),
+        2,
+        "and the tuple is as wide as the published list"
+    );
+    assert!(imgs.before().is_none(), "an INSERT has no old row");
+
+    // --- the generated column: the base-only layout ------------------------------------------
+    admin
+        .execute(
+            &format!("INSERT INTO {gen}(id, v) VALUES (21, 'twenty-one')"),
+            &[],
+        )
+        .await
+        .expect("the committed INSERT into the table with a generated column");
+    let (rel_id, item) = read_row_of(&mut reader, &gen).await;
+    let info = reader
+        .relation(rel_id)
+        .unwrap_or_else(|e| panic!("the stream described its own relation {rel_id}: {e:#}"));
+    assert_eq!(info.name, gen);
+    assert_eq!(
+        info.columns.len(),
+        3,
+        "the catalog has the generated column: `id`, `v`, `total` — the engine's shape check reads \
+         this number, never the record's published width"
+    );
+    let imgs = match reader
+        .decoded_row(&item)
+        .expect("the record of a relation the stream described decodes")
+    {
+        DecodedRow::Images(imgs) => imgs,
+        DecodedRow::Fenced { op, why } => {
+            panic!("a generated column is the mapped layout, not a fence: {op:?} {why}")
+        }
+    };
+    let map = imgs.image().expect(
+        "a publication that leaves a column out is the mapped layout: every reader of a \
+                 value must ask the map, never the position",
+    );
+    assert_eq!(
+        imgs.slot_of(0),
+        Some(0),
+        "the columns before the omitted one keep their published order"
+    );
+    assert_eq!(imgs.slot_of(1), Some(1), "v");
+    assert_eq!(
+        imgs.slot_of(2),
+        None,
+        "`total` is in the catalog and in no image: reading it by position would land on another \
+         column's value, which is exactly what `Dedup::layout_refusal` keeps off the core"
+    );
+    for c in 0..3 {
+        assert_eq!(
+            map.slot_of(c),
+            imgs.slot_of(c),
+            "the map the feeds are handed is the same answer the images read by — one layout, one \
+             source of it (the relation's owner)"
+        );
+    }
+    let after = imgs.after().expect("an INSERT has a new row");
+    assert_eq!(
+        after.len(),
+        2,
+        "the tuple is two cells wide while the catalog is three: the width the shape check must NOT \
+         be built from"
+    );
+
+    // --- teardown: the slot, the publication and the tables ---------------------------------
+    // The slot through its handle and first (`drop_slot` retries while the server still calls it
+    // `active`, which a closed-but-not-yet-exited walsender causes), the publication and the tables
+    // after it, and both results checked last: the order and the shape the other legs of this suite
+    // use, so a failure anywhere above still leaves no slot retaining WAL on the shared server.
+    drop(reader);
+    let slot_admin = pg::connect(&dsn)
+        .await
+        .expect("a second admin connection, for the slot's own handle");
+    let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
+    let dropped = drop_slot(&handle).await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {plain}, {gen};"
+        ))
+        .await;
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and both tables are dropped");
+}
+
+/// Reads forward (bounded) until a transaction carries a row of `table`, and hands back that
+/// relation's oid with the item, so the caller can decode it through `Reader::decoded_row` — the
+/// same call the engine's row arm makes.
+async fn read_row_of(reader: &mut Reader, table: &str) -> (u32, PgItem) {
+    let deadline = Instant::now() + STREAM_DEADLINE;
+    while Instant::now() < deadline {
+        let item = tokio::time::timeout(RECV_WAIT, reader.next())
+            .await
+            .expect("an item within the recv bound (the keepalives keep the session alive)")
+            .expect("the stream stays readable")
+            .expect("the server does not end the stream mid-transaction");
+        let SourceItem::Postgres(item) = item else {
+            panic!("the PostgreSQL reader answered with another family's arm");
+        };
+        if let PgItem::Row { rel_id, .. } = &item {
+            if reader.relation(*rel_id).is_ok_and(|t| t.name == table) {
+                return (*rel_id, item);
+            }
+        }
+    }
+    panic!("no row of {table} arrived through the generic arm inside {STREAM_DEADLINE:?}")
 }

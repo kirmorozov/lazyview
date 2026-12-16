@@ -8,13 +8,15 @@ use crate::engine::flush::units_bytes;
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::INT_KEY_BYTES;
 use crate::engine::{
-    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, Refreshed, RoundDebt, Slot, Version,
+    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, Refreshed, RoundDebt, Slot, Target,
+    Version,
 };
 use crate::lookback::Lookback;
 use crate::metrics::Metrics;
+use crate::supervisor;
 use crate::target;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -73,7 +75,7 @@ impl Lag {
     /// A rebuild computes the view from its sources, so the fill covers everything the entry owed
     /// when its read started — the units and partial keys as much as the whole view. What stays
     /// owed is what the flushes re-fed **after** that moment, which is exactly what these marks
-    /// hold: [`Engine::lag_build`] cleared them with [`Self::clear_posted`] when the attempt began,
+    /// hold: [`Engine::take_answers`] cleared them with [`Self::clear_posted`] when the build began,
     /// so a feed after the read re-posted it (ruling lv-super 2026-11-27 — the fold of
     /// [`Engine::lag_subtract`]'s, applied to a build's result; a build entry never reaches that
     /// function, because `lag_due` deliberately leaves it in the map so the flush keeps skipping
@@ -95,6 +97,9 @@ impl Lag {
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
         self.failures = 0;
+        // The fill wrote the target, so the row-lock contention it met before is over too; the
+        // retry pacing starts from the beginning with the failure count (#416).
+        self.lock_waits = 0;
         self.retry_at = Instant::now();
         self.units.is_empty() && self.partial.iter().all(UnitSet::is_empty) && !self.all
     }
@@ -236,6 +241,7 @@ pub(super) fn owe_excluded_target(
         all: false,
         since: since.clone(),
         failures: 0,
+        lock_waits: 0,
         retry_at: now,
         down: false,
         posted: UnitSet::default(),
@@ -611,14 +617,17 @@ pub(super) fn holds_at_read(live: Option<&Version>, n: &Next) -> bool {
 /// `next` behind it), and a build whose report went missing — a task that is over with `done`
 /// still `None` has stopped making progress, which is the state [`Engine::lost_build_report`]
 /// escalates. What a running build still has to do is bounded by its own statement timeouts and
-/// by the byte budget that drops a catch-up attempt, and each of those reports itself. Only the
+/// by the byte budget that drops a catch-up attempt, and each of those reports itself. A catch-up
+/// build whose target is still asked for a connect is coming too, under the connect's bound (#789).
+/// Only the
 /// pinned view's own slot is asked: a build of another view explains nothing about this one.
 pub(super) fn a_build_is_coming(slots: &[Slot], def_id: u64) -> bool {
-    slots
-        .iter()
-        .find(|s| s.def_id == def_id)
-        .and_then(|s| s.next.as_ref())
-        .is_some_and(|n| n.done.is_none() && !n.task.is_finished())
+    slots.iter().find(|s| s.def_id == def_id).is_some_and(|s| {
+        !s.asked.is_empty()
+            || s.next
+                .as_ref()
+                .is_some_and(|n| n.done.is_none() && !n.task.is_finished())
+    })
 }
 
 /// Pins a slot's `stale_since` (`stale`) at `since`: the live table misses a change from there on
@@ -926,7 +935,11 @@ impl Engine {
         let claims: Vec<(usize, String, usize)> = self
             .lag_retries
             .iter()
-            .map(|((i, t), (_, _, claimed))| (*i, t.clone(), *claimed))
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.iter()
+                    .map(move |(t, (_, _, claimed))| (i, t.clone(), *claimed))
+            })
             .collect();
         let folded: Vec<(usize, String, usize)> = self
             .lag_held
@@ -1241,6 +1254,7 @@ impl Engine {
                         .clone()
                         .unwrap_or_else(|| self.boundary.to_position()),
                     failures: 0,
+                    lock_waits: 0,
                     retry_at: now,
                     down: false,
                     held_since: now,
@@ -1253,6 +1267,7 @@ impl Engine {
                 l.lag.entry(t).or_insert(seed);
             }
         }
+        let asked = &self.slots[i].asked;
         let due: Vec<String> = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
             Some(l) => l
                 .lag
@@ -1261,7 +1276,8 @@ impl Engine {
                 // to apply, and a build of the live view is never the answer to a dropped key set
                 // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
                 // `hand_kept_keys` hands it nothing in the meantime.
-                .filter(|(_, g)| !g.shed && g.retry_at <= now)
+                // One asked for a connect has its attempt under way (#789).
+                .filter(|(t, g)| !g.shed && g.retry_at <= now && !asked.contains_key(t.as_str()))
                 .map(|(t, _)| t.clone())
                 .collect(),
             None => return Vec::new(),
@@ -1485,6 +1501,7 @@ impl Engine {
             all: true,
             since,
             failures: 0,
+            lock_waits: 0,
             retry_at: Instant::now() + connect_retry_delay(1),
             down: false,
             posted: UnitSet::default(),
@@ -1553,6 +1570,13 @@ impl Engine {
         match r {
             Ok(r) if r.failed.is_empty() => {
                 s.idx_collided.retain(|(x, _)| *x != t);
+                let def_id = s.def_id;
+                let owed_any = !retry.claimed_units.is_empty()
+                    || retry.claimed_partial.iter().any(|s| !s.is_empty())
+                    || retry.claimed_all;
+                if owed_any {
+                    target_takes_writes(&mut self.targets, &t);
+                }
                 // Only the units this retry carried were written; what the flushes of the
                 // ticks it ran through added to the group stay owed, and the catch-up is
                 // counted when the group empties (#214).
@@ -1582,9 +1606,6 @@ impl Engine {
                 // exception: its recovery line is an operator event whatever this claim held —
                 // but only once a write of its own proved the peer answers, which an empty
                 // claim does not (#214, below).
-                let owed_any = !retry.claimed_units.is_empty()
-                    || retry.claimed_partial.iter().any(|s| !s.is_empty())
-                    || retry.claimed_all;
                 let was_down = g.down;
                 // #214 (target isolation): a target with failed writes behind it is NOT readmitted
                 // by a claim that carried nothing. Nothing was written, so nothing proves the peer
@@ -1606,12 +1627,20 @@ impl Engine {
                 }
                 if owed_any {
                     let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
+                    // A blip the first retry healed is one line per target, not one per view
+                    // ([`Outage`]).
+                    let blip = self
+                        .targets
+                        .get_mut(&t)
+                        .is_some_and(|x| x.outage.settles(def_id));
                     // The counter before the line, as at the other `target caught up` (#437).
-                    Metrics::add_and_report(
-                        &self.metrics.target_catchups,
-                        1,
-                        || info!(view = %name, target = %t, "target caught up"),
-                    );
+                    Metrics::add_and_report(&self.metrics.target_catchups, 1, || {
+                        if blip {
+                            debug!(view = %name, target = %t, "target caught up")
+                        } else {
+                            info!(view = %name, target = %t, "target caught up")
+                        }
+                    });
                     self.set_state(&name, &t, id, &hash, Some(&plan), "ready", None)
                         .await;
                 } else {
@@ -1655,6 +1684,10 @@ impl Engine {
                 // pass over one target's kept keys, at a site that already walks them, once per
                 // retry of that target; never per event.
                 let e = r.failed.into_iter().next().unwrap().1;
+                let def_id = s.def_id;
+                if let Some(x) = self.targets.get_mut(&t) {
+                    x.outage.settles(def_id); // no blip: its catch-up gets its own line
+                }
                 // #278 (owner 2026-12-01, lv-super ruling on #463): a declared UNIQUE that refused
                 // this target's write before, and refuses the retry that runs after the whole
                 // flush, is refused by the data itself: recorded as failed and forgotten, the pass
@@ -1685,8 +1718,16 @@ impl Engine {
                         return;
                     }
                 }
-                g.failures += 1;
+                if met_row_lock_bound(&e, &mut g) {
+                    // #416, for the operator who greps for the target: the peer ANSWERED, its rows
+                    // are held by another transaction, and this write stays owed to it — the line
+                    // that says the failed write was contention and not a target going away.
+                    debug!(view = %name, target = %t, lock_waits = g.lock_waits,
+                           "the write met the target's row-lock bound: the target answers, its rows \
+                            are held by another transaction, and it stays owed");
+                }
                 warn!(view = %name, target = %t, failures = g.failures,
+                      lock_waits = g.lock_waits,
                       "lagged target refresh failed: {e:#}");
                 // --- the per-target bound, stage 1 (review R-01) ----------------------
                 // Both maintenance modes end a lag retry here, so this is the single site that
@@ -1775,7 +1816,11 @@ impl Engine {
                         }
                     }
                 }
-                g.retry_at = Instant::now() + connect_retry_delay(g.failures);
+                // The same capped connect backoff paces the next attempt. #416: a target whose
+                // writes keep meeting the row-lock bound is paced by `lock_waits`, because its
+                // `failures` — the march to a down report — deliberately does not grow there.
+                g.retry_at =
+                    Instant::now() + connect_retry_delay(g.failures.max(g.lock_waits).max(1));
                 if let Some(l) = self.slots[i].live.as_mut() {
                     l.lag.insert(t, g);
                 }
@@ -1815,8 +1860,12 @@ impl Engine {
         let finished: Vec<(usize, String)> = self
             .lag_retries
             .iter()
-            .filter(|(_, (h, _, _))| h.is_finished())
-            .map(|((i, t), _)| (*i, t.clone()))
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.iter()
+                    .filter(|(_, (h, _, _))| h.is_finished())
+                    .map(move |(t, _)| (i, t.clone()))
+            })
             .collect();
         while let Ok(m) = self.lag_rx.try_recv() {
             self.lag_held.push_back(m);
@@ -1839,23 +1888,23 @@ impl Engine {
             // must never release a newer claim of the same (view, target).
             if self
                 .lag_retries
-                .get(&(i, g.t.clone()))
-                .is_some_and(|(_, id, _)| *id == g.id)
+                .get(i)
+                .is_some_and(|m| m.get(g.t.as_str()).is_some_and(|(_, id, _)| *id == g.id))
             {
-                self.lag_retries.remove(&(i, g.t.clone()));
+                if let Some(m) = self.lag_retries.get_mut(i) {
+                    m.remove(g.t.as_str());
+                }
             }
             self.lag_end(g, r).await;
         }
         // A retry whose task ended without a message (it panicked): free the target so its
         // `retry_at` schedules a new attempt. A finished handle whose result is in `lag_held` is
         // not lost — that result is the proof it delivered, and its fold frees the target.
-        for k in finished {
-            if !self
-                .lag_held
-                .iter()
-                .any(|(i, g, _)| *i == k.0 && g.t == k.1)
-            {
-                self.lag_retries.remove(&k);
+        for (i, t) in finished {
+            if !self.lag_held.iter().any(|(j, g, _)| *j == i && g.t == t) {
+                if let Some(m) = self.lag_retries.get_mut(i) {
+                    m.remove(t.as_str());
+                }
             }
         }
         // Start the retries that are due — at most one per target (one still running is
@@ -1866,8 +1915,11 @@ impl Engine {
         };
         for i in 0..self.slots.len() {
             for mut g in self.lag_due(i, false) {
-                let key = (i, g.t.clone());
-                if self.lag_retries.contains_key(&key) {
+                if self
+                    .lag_retries
+                    .get(i)
+                    .is_some_and(|m| m.contains_key(g.t.as_str()))
+                {
                     continue;
                 }
                 // The whole view is owed to this target: the catch-up is the slot's streamed
@@ -1901,7 +1953,7 @@ impl Engine {
                 self.lag_claim_seq += 1;
                 debug!(view = %g.name, target = %g.t, all = g.claimed_all, "lag refresh claimed");
                 // Prepared here: the lagging target's units are already resolved (its
-                // lookback is empty) and with `connect: false` nothing dials it — the
+                // lookback is empty) and with `detached: true` nothing dials it — the
                 // connect happens on the task, on the supervisor's pool.
                 g.p = Some(
                     self.prepare_refresh(
@@ -1912,7 +1964,7 @@ impl Engine {
                         &g.name,
                         &mut g.look,
                         None,
-                        false,
+                        true,
                     )
                     .await,
                 );
@@ -1922,6 +1974,9 @@ impl Engine {
                 // is out of the slot's `lag` map until this task's result folds, and the budget of
                 // kept changes has to keep seeing it ([`Self::lag_over_budget`]).
                 let claimed = units_bytes(&g.claimed_units, &g.claimed_partial);
+                // The claim's key: `g` moves into the task below, and the map is indexed by
+                // slot, so the target name is the only owned part of the key.
+                let t = g.t.clone();
                 let h = tokio::spawn(async move {
                     let i = g.i;
                     let r = match g.p.take() {
@@ -1935,7 +1990,10 @@ impl Engine {
                     };
                     let _ = tx.send((i, g, r));
                 });
-                self.lag_retries.insert(key, (h, id, claimed));
+                if self.lag_retries.len() <= i {
+                    self.lag_retries.resize_with(i + 1, HashMap::new);
+                }
+                self.lag_retries[i].insert(t, (h, id, claimed));
             }
         }
     }
@@ -1945,12 +2003,44 @@ impl Engine {
     /// engine with no lag pays one emptiness check per slot per iteration, nothing per event.
     pub(super) fn lag_any(&self) -> bool {
         !self.lag_held.is_empty()
-            || !self.lag_retries.is_empty()
+            || self.lag_retries.iter().any(|m| !m.is_empty())
             || self.slots.iter().any(|s| {
                 s.live
                     .as_ref()
                     .is_some_and(|l| !l.lag.is_empty() || !l.behind.is_empty())
             })
+    }
+
+    /// Whether one of slot `i`'s `lag` entries schedules anything: `false` for an entry whose
+    /// target the bound reported `shed` (nothing claims it — `lag_due` passes it by — so its
+    /// long-passed `retry_at` would return `now` and spin the loop for the rest of the run), and
+    /// `false` for one whose retry is running: that entry keeps the `retry_at` of the backoff
+    /// that scheduled the task, already in the past for the task's whole life (only the fold
+    /// moves it), while the task's own result message is what must wake the loop. `false` for the
+    /// same reason for an entry whose target is asked for a connect ([`Slot::asked`]). The two
+    /// schedulers that walk these entries — [`Engine::flush_deadline`] and [`Self::lag_wake`] —
+    /// ask this one question instead of each keeping its own copy of the rule.
+    ///
+    /// Cost (guard R3): both callers walk a slot's `lag` map, bounded by the slot's targets
+    /// (fixed at plan time), and this reads two maps with a borrowed `&str`, so an entry
+    /// costs no allocation. `flush_deadline` runs at every item boundary, not per flush round;
+    /// `lag_wake` once per idle wake.
+    pub(super) fn lag_schedules(&self, i: usize, t: &str, g: &Lag) -> bool {
+        !g.shed
+            && !self.slots[i].asked.contains_key(t)
+            && !self.lag_retries.get(i).is_some_and(|m| m.contains_key(t))
+    }
+
+    /// Says which targets stopped answering during the flush that ends here: one WARN per target and
+    /// outage, with the first error and how many views' writes it parked by then ([`Outage`]).
+    ///
+    /// Cost (guard R3): once per flush, one `Option` per target. Nothing per event or flush check.
+    pub(super) fn report_outages(&mut self) {
+        for (t, x) in &mut self.targets {
+            if let Some((e, views)) = x.outage.unsaid() {
+                warn!(target = %t, views_waiting = views, "write failed: {e}");
+            }
+        }
     }
 
     /// When [`Self::lag_service`] should run next, for the manager loop's idle wake: the
@@ -1962,7 +2052,7 @@ impl Engine {
     pub(super) fn lag_wake(&self) -> Instant {
         let now = Instant::now();
         let mut w = now + Duration::from_secs(3600);
-        if !self.lag_retries.is_empty() || !self.lag_held.is_empty() {
+        if !self.lag_held.is_empty() || self.lag_retries.iter().any(|m| !m.is_empty()) {
             w = now + Duration::from_millis(250);
         }
         for (si, s) in self.slots.iter().enumerate() {
@@ -1971,16 +2061,9 @@ impl Engine {
             }
             if let Some(l) = s.live.as_ref().filter(|l| !l.frozen) {
                 for (t, g) in &l.lag {
-                    // A target the bound reported shed waits for an operator, not for this loop:
-                    // nothing claims it (`lag_due` passes it by), so its long-passed `retry_at` must
-                    // not schedule a wake — it would return `now` and spin the reader loop for the
-                    // rest of the run.
-                    if g.shed {
-                        continue;
-                    }
-                    // A claimed entry (its detached task runs) schedules nothing: the task's
-                    // result message wakes the loop, and its stale `retry_at` must not.
-                    if self.lag_retries.contains_key(&(si, t.clone())) {
+                    // Shed and claimed entries schedule nothing; [`Self::lag_schedules`] is the
+                    // one place that rule is written (the flush scheduler asks the same).
+                    if !self.lag_schedules(si, t, g) {
                         continue;
                     }
                     w = w.min(g.retry_at.max(now));
@@ -2116,6 +2199,108 @@ impl Engine {
 /// A lagging target is reported down after this many failed retries.
 pub(super) const LAG_MAX_FAILURES: u32 = 5;
 
+/// What one failed write of a target that is behind costs its lag entry, and whether it was the
+/// **row-lock bound** of [`Config::target_lock_wait`](crate::config::Config::target_lock_wait)
+/// (#416) rather than a target that did not answer.
+///
+/// MySQL 1205 and PostgreSQL 55P03 are the server ANSWERING the statement — at the bound we set on
+/// its row-lock wait, because a foreign transaction holds the rows. So the write does not move
+/// [`Lag::failures`], the counter that reports a target down at [`LAG_MAX_FAILURES`] (excluded from
+/// the refresh's targets, its state row showing the error, `lazyview_target_down` saying the
+/// database is not answering): a target whose rows a batch of someone else's holds for a minute is
+/// a healthy target that is busy, and the reports above are false about it. It moves
+/// [`Lag::lock_waits`] instead, which paces the retry at the same capped connect backoff (the
+/// caller), so a hold of minutes costs a few attempts and not a hot loop. The owed keys are
+/// untouched: the memory bound still decides about them ([`Engine::lag_overflow`]'s site), and the
+/// state row is the one `is_lock_wait_timeout` already keeps at `building` rather than `error`.
+///
+/// Before #416 this branch was unreachable by design: the write simply waited out the server's own
+/// 50 s (`innodb_lock_wait_timeout`), which is the frozen flush the issue is about, so at most one
+/// such failure arrived per 50 s and the march to a down report was never what bounded it.
+///
+/// Cost: one `anyhow` chain walk per failed write of a target that is ALREADY behind — the shape
+/// the caller's own classification (`WriteErr::classify`, `declared_collision`) already pays; never
+/// per event.
+pub(super) fn met_row_lock_bound(e: &anyhow::Error, g: &mut Lag) -> bool {
+    if crate::target::is_lock_wait_timeout(e) {
+        g.lock_waits += 1;
+        true
+    } else {
+        g.failures += 1;
+        false
+    }
+}
+
+/// What the log says about a target that stopped answering (#785): one line when it stops and one
+/// when it takes writes again, however many views write to it. The lines per view are at debug level.
+#[derive(Default)]
+pub(super) struct Outage {
+    /// The error of the first write it lost, until the flush that lost it has ended and said so.
+    first: Option<String>,
+    /// The outage is said. The target's first answer ends it.
+    said: bool,
+    /// The views (`def_id`) whose write the flush handed over in this outage and no retry of the
+    /// target has failed on since. One that catches up from here was a blip, and no line of its own.
+    views: BTreeSet<u64>,
+}
+
+impl Outage {
+    /// The flush handed the write of view `def_id` to the target's own retry.
+    pub(super) fn lost(&mut self, def_id: u64, e: &anyhow::Error) {
+        if !self.said && self.first.is_none() {
+            self.first = Some(format!("{e:#}"));
+            self.views.clear();
+        }
+        self.views.insert(def_id);
+    }
+
+    /// The line the flush owes when it ends: the first error, and how many views' writes are parked.
+    fn unsaid(&mut self) -> Option<(String, usize)> {
+        let first = self.first.take()?;
+        self.said = true;
+        Some((first, self.views.len()))
+    }
+
+    /// A write reached the target. Whether that ends an outage the log has spoken of.
+    fn ends(&mut self) -> bool {
+        std::mem::take(&mut self.said)
+    }
+
+    /// View `def_id` is no longer waiting for the retry that follows its lost write. Whether it was.
+    fn settles(&mut self, def_id: u64) -> bool {
+        self.views.remove(&def_id)
+    }
+}
+
+/// Target `t` took a write: says so once if the log had said that it stopped answering.
+pub(super) fn target_takes_writes(targets: &mut BTreeMap<String, Target>, t: &str) {
+    if targets.get_mut(t).is_some_and(|x| x.outage.ends()) {
+        info!(target = %t, "the target takes writes again");
+    }
+}
+
+/// How a write the flush failed on target `t` enters the target's lag entry: the failures and the
+/// row-lock waits it starts with, and how long its first retry waits.
+///
+/// #416: a write the row-lock bound refused is the target ANSWERING at a bound we set, because a
+/// foreign transaction holds its rows. It paces the retry without starting `failures`, the counter
+/// that reports the target down at [`LAG_MAX_FAILURES`] — a busy target is not a down one (see
+/// [`met_row_lock_bound`], which decides the same thing for the target's own retries).
+///
+/// #785: a write the flush handed over ([`supervisor::TargetLost`]) is repeated by the target's own
+/// retry at once, in the place of the repeat the flush used to wait for. So nothing is counted yet:
+/// the retry that fails is the first failure, and the backoff and the down report after it run on
+/// the same clock as before.
+pub(super) fn first_failure(e: &anyhow::Error) -> (u32, u32, Duration) {
+    if supervisor::is_target_lost(e) {
+        (0, 0, Duration::ZERO)
+    } else if target::is_lock_wait_timeout(e) {
+        (0, 1, connect_retry_delay(1))
+    } else {
+        (1, 0, connect_retry_delay(1))
+    }
+}
+
 /// How long the reported position may stand still while the reader is ahead of it before the
 /// engine says *why* ([`Engine::report_floor_stall`]). Well past any bounded wait the engine
 /// itself takes — a connect cycle, a statement timeout — so the line means "something is owed and
@@ -2132,6 +2317,106 @@ pub(super) mod tests {
     use crate::engine::slots::tests::*;
     use crate::engine::*;
     use anyhow::anyhow;
+
+    /// #416, the question the guard asked of the PR in code: a target whose rows a foreign
+    /// transaction holds is **busy**, not down. MySQL 1205 — what the peer answers when the row-lock
+    /// bound of [`Config::target_lock_wait`](crate::config::Config::target_lock_wait) expires on a
+    /// write — moves `lock_waits`, the counter that only paces the retry, and leaves `failures`
+    /// exactly where it was: five ordinary write failures still report the target down at
+    /// `LAG_MAX_FAILURES`, five of these never do (which is the whole of `lazyview_target_down`, the
+    /// state row's `error`, and the target's exclusion from the refresh's targets). The other arm is
+    /// pinned beside it, because a rule with no ordinary failure in it proves nothing: 1062 is a
+    /// server answer too, and it still counts.
+    ///
+    /// PostgreSQL's half of the same line (SQLSTATE 55P03, the family whose server bounds a row-lock
+    /// wait at nothing) is pinned against a server that really holds a row:
+    /// `target::postgres::live::a_held_row_answers_the_write_at_the_bound`.
+    #[test]
+    fn a_write_at_the_row_lock_bound_is_contention_and_not_a_failed_target() {
+        let server_err = |code: u16, message: &str, state: &str| {
+            anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: message.into(),
+                state: state.into(),
+            }))
+        };
+        let held = server_err(
+            1205,
+            "Lock wait timeout exceeded; try restarting transaction",
+            "HY000",
+        );
+        let mut g = lag(("bin.000001", 4), false);
+        for _ in 0..LAG_MAX_FAILURES {
+            assert!(
+                met_row_lock_bound(&held, &mut g),
+                "a write at the bound is the contention arm"
+            );
+        }
+        assert_eq!(
+            g.lock_waits, LAG_MAX_FAILURES,
+            "the attempts are still counted — they pace the retry"
+        );
+        assert_eq!(
+            g.failures, 0,
+            "a target whose rows are held never marches toward a down report"
+        );
+        // The same position the down report reads, unchanged: what makes an entry report is a
+        // target that does not answer, and this one answered.
+        assert!(!g.down, "nothing here reports the target down");
+
+        let collided = server_err(1062, "Duplicate entry '1' for key 'PRIMARY'", "23000");
+        let mut g = lag(("bin.000001", 4), false);
+        for _ in 0..LAG_MAX_FAILURES {
+            assert!(
+                !met_row_lock_bound(&collided, &mut g),
+                "an ordinary server answer is the other arm"
+            );
+        }
+        assert_eq!(
+            g.failures, LAG_MAX_FAILURES,
+            "a target that keeps failing writes is still reported down"
+        );
+        assert_eq!(g.lock_waits, 0, "and it is not contention");
+
+        // An error that is not the server answering at all (the link died) is the other arm too.
+        let mut g = lag(("bin.000001", 4), false);
+        let gone = anyhow!("connection reset by peer");
+        assert!(!met_row_lock_bound(&gone, &mut g));
+        assert_eq!(g.failures, 1);
+        assert_eq!(g.lock_waits, 0);
+
+        // #785: what the log says about one outage, whatever the number of views: the first error
+        // with the count of the views that wait, once, when the flush ends; nothing for a view that
+        // is lost later in the same outage; the answer, once. Then the next outage is said again.
+        let mut o = Outage::default();
+        assert!(o.unsaid().is_none() && !o.ends(), "a target that answers");
+        for outage in ["first", "second"] {
+            for def_id in [7, 8, 9] {
+                o.lost(def_id, &anyhow!("{outage}: lost under view {def_id}"));
+            }
+            let said = o.unsaid();
+            assert_eq!(said, Some((format!("{outage}: lost under view 7"), 3)));
+            o.lost(10, &anyhow!("refused in the next flush"));
+            assert!(o.unsaid().is_none(), "{outage}: the outage is said");
+            assert!(o.settles(7), "healed by its first retry: a blip");
+            assert!(!o.settles(7), "only once");
+            assert!(o.ends() && !o.ends(), "{outage}: answered, said once");
+        }
+
+        // #785: how the write the flush itself failed on enters the entry. One it handed over is
+        // repeated at once and is no failure yet, so the down report does not come earlier than
+        // when the flush repeated it itself; the other two wait their backoff, as they did.
+        let lost = anyhow!("connection reset by peer")
+            .context(supervisor::TargetLost)
+            .context("target t1");
+        assert_eq!(first_failure(&lost), (0, 0, Duration::ZERO));
+        let (failures, lock_waits, wait) = first_failure(&held);
+        assert_eq!((failures, lock_waits), (0, 1));
+        assert!(wait > Duration::ZERO);
+        let (failures, lock_waits, wait) = first_failure(&collided);
+        assert_eq!((failures, lock_waits), (1, 0));
+        assert!(wait > Duration::ZERO);
+    }
 
     /// The two directions the cursor's price has to get right, at the numbers the chaos legs
     /// measured: the same 78,766-byte statement is a 157 s one on the link sliced to a byte per
@@ -2330,6 +2615,7 @@ pub(super) mod tests {
                 pos: since.1,
             },
             failures: 0,
+            lock_waits: 0,
             retry_at: Instant::now(),
             down,
             held_since: Instant::now(),
@@ -2828,6 +3114,7 @@ pub(super) mod tests {
                 pos: 42,
             },
             failures: 0,
+            lock_waits: 0,
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
@@ -2894,6 +3181,7 @@ pub(super) mod tests {
                     pos: 42,
                 },
                 failures: 2,
+                lock_waits: 0,
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
@@ -2915,6 +3203,7 @@ pub(super) mod tests {
                     pos: 40,
                 },
                 failures: 3,
+                lock_waits: 0,
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
@@ -2937,6 +3226,7 @@ pub(super) mod tests {
                     pos: 41,
                 },
                 failures: 9,
+                lock_waits: 0,
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
@@ -3016,6 +3306,7 @@ pub(super) mod tests {
             all: false,
             since: since.clone(),
             failures: 2,
+            lock_waits: 0,
             retry_at: now,
             down: false,
             held_since: now,
@@ -3133,6 +3424,7 @@ pub(super) mod tests {
                 pos: 42,
             },
             failures: 2,
+            lock_waits: 0,
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
@@ -3194,6 +3486,7 @@ pub(super) mod tests {
                 pos: 42,
             },
             failures: 2,
+            lock_waits: 0,
             retry_at,
             down: false,
             held_since: past,
@@ -3314,6 +3607,28 @@ pub(super) mod tests {
             Some(&pos("binlog.000004", 400)),
         );
         assert_eq!(held, pos("binlog.000004", 400), "the XA hold still applies");
+    }
+
+    /// #57: an idle beat moves a PostgreSQL source's boundary over WAL no view reads, and the same
+    /// floor holds the save at whatever is still owed below it. Pinned on LSNs whose order as numbers
+    /// and as text differ, because these positions are compared by the rule of the binlog files.
+    #[test]
+    pub(crate) fn an_idle_lsn_is_not_saved_past_a_pending_row() {
+        let lsn = |at: u64| Position {
+            file: crate::source::postgres::cursor::lsn_text(at),
+            pos: at,
+        };
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        // `0/9000000` sorts after `0/10000000` as text, and `0/F0000000` after `1/0`.
+        for (owed, idle) in [(0x0900_0000, 0x1000_0000), (0xF000_0000, 0x1_0000_0000)] {
+            let floor = |since: Option<u64>, dedup: Option<u64>| {
+                let slots = [slot(Some(live(&p, false, since.map(lsn))), None)];
+                save_floor_of(&lsn(idle), &slots, |_| dedup.map(lsn), None)
+            };
+            assert_eq!(floor(Some(owed), None), lsn(owed), "a pending row holds it");
+            assert_eq!(floor(None, Some(owed)), lsn(owed), "so does a buffered key");
+            assert_eq!(floor(None, None), lsn(idle), "nothing pending: it is saved");
+        }
     }
 
     /// #507: a round that meets a change it cannot trace hands it to a build and then clears the

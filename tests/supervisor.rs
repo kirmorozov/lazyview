@@ -5,6 +5,24 @@
 //! a monitor polls the views during the load and fails if a row's sequence number ever goes
 //! back, and every phase ends with the oracle matching. Each test runs on every flavor in
 //! `LAZYVIEW_TEST_DSNS`.
+//!
+//! The two cases whose subject is the write path — [`sup_hot_units_converge_without_reordering`]
+//! and [`sup_timed_out_writes_are_fenced`] — run that shape over BOTH target families
+//! (pg-parity inventory row 9, V2, 2026-12-14): once with the views materialized on the
+//! MySQL-family source, as this file has always run them, and once with the same views declared
+//! `targets = 'pg'` on a PostgreSQL target beside the same MySQL source. Before row 9 nothing in
+//! this file named a PostgreSQL target at all, so the component that decides which units to
+//! refresh and when had never made that decision for the family whose write path is
+//! `PgConn::write_tx` and whose zombie fence is `pg_terminate_backend`
+//! (`src/target/mod.rs:930` dispatches it, `src/supervisor.rs:1788` is the arm that reaches it):
+//! only the *unsupervised* arm had a PG leg (`tests/targets.rs:1060`). `Run::start` is the one
+//! place that decides where a leg's views live — the `case_both` / `with_pg` shape of
+//! `tests/indexes.rs:1221` and `:1250` — so the two legs of a case cannot drift apart, and a leg
+//! that cannot reach its PostgreSQL server FAILS instead of quietly running nothing
+//! (`pg_target_or_note` below, the owner's rule of pg-parity row 2).
+//!
+//! Two more cases run over both families (#789, [`dead_target_case`]): a target that is down while it
+//! owes a full-mode view must not hold up that view's rebuild for the healthy targets.
 
 mod common;
 
@@ -13,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use common::*;
 use mysql_async::prelude::Queryable;
 
@@ -221,16 +239,49 @@ async fn monitor(db: Db, stop: Arc<AtomicBool>) -> Result<u64> {
     Ok(polls)
 }
 
-/// Runs writers, the locker on `slowed` and monitors on `watched` for `secs` seconds.
+/// The contention a leg puts on its target while the writers run: one session holding view row
+/// locks and the monitors that fail if a row's sequence ever goes back. Both target families fill
+/// the same two roles on their own server — `locker`/`monitor` on the MySQL family's schema,
+/// `pg_locker`/`pg_monitor` on the PostgreSQL family's — which is what lets one case body drive
+/// both (pg-parity inventory row 9).
+struct Contention {
+    lock: tokio::task::JoinHandle<Result<u64>>,
+    monitors: Vec<tokio::task::JoinHandle<Result<u64>>>,
+}
+
+impl Contention {
+    /// The MySQL family's: `locker` on `slowed`, a `monitor` on each of `watched`.
+    fn mysql(slowed: &Db, watched: &[Db], stop: &Arc<AtomicBool>) -> Self {
+        Contention {
+            lock: tokio::spawn(locker(slowed.clone(), stop.clone())),
+            monitors: watched
+                .iter()
+                .map(|d| tokio::spawn(monitor(d.clone(), stop.clone())))
+                .collect(),
+        }
+    }
+
+    /// The PostgreSQL family's: the same two roles on the target's own server, each on a backend
+    /// of its own (`pg::PgDb::client` spawns one driver task per client).
+    fn pg(pgdb: &pg::PgDb, stop: &Arc<AtomicBool>) -> Self {
+        Contention {
+            lock: tokio::spawn(pg_locker(pgdb.clone(), stop.clone())),
+            monitors: vec![tokio::spawn(pg_monitor(pgdb.clone(), stop.clone()))],
+        }
+    }
+}
+
+/// Runs `c`'s lock holder and monitors beside six writers on `src` for `secs` seconds, then
+/// stops them and reports what they saw. A monitor that saw a row's sequence go back, a lock
+/// holder or monitor that died, or a load too small to prove anything is an error.
 async fn load(
     ctx: &Ctx,
     src: &Db,
-    slowed: &Db,
-    watched: &[Db],
+    stop: &Arc<AtomicBool>,
+    c: Contention,
     secs: u64,
     label: &str,
 ) -> Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
     let txns = Arc::new(AtomicU64::new(0));
     let mut writers = Vec::new();
     for w in 0..6u64 {
@@ -241,19 +292,14 @@ async fn load(
             txns.clone(),
         )));
     }
-    let lock = tokio::spawn(locker(slowed.clone(), stop.clone()));
-    let mons: Vec<_> = watched
-        .iter()
-        .map(|d| tokio::spawn(monitor(d.clone(), stop.clone())))
-        .collect();
     tokio::time::sleep(Duration::from_secs(secs)).await;
     stop.store(true, Ordering::Relaxed);
     for w in writers {
         w.await??;
     }
-    let locks = lock.await??;
+    let locks = c.lock.await??;
     let mut polls = 0;
-    for m in mons {
+    for m in c.monitors {
         polls += m.await??;
     }
     ctx.log(format!(
@@ -278,41 +324,478 @@ fn peak_writes(eng: &Engine) -> u64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Both target families (pg-parity inventory row 9, V2, 2026-12-14)
+// ---------------------------------------------------------------------------------------------
+
+/// The PostgreSQL target of a leg, or `None` after a note — never a `SKIP` line: the ordinary
+/// integration cells run these tests too, and their skip guard of #285 reads a `SKIP` as a red
+/// with no allowlist (the same reason, and nearly the same wording, as `tests/indexes.rs:1198`
+/// `pg_target_or_note`). Where the leg DOES have its subject — the `integration-pg` job's step
+/// `supervisor (postgres target)`, which sets `LAZYVIEW_TEST_REQUIRE_PG=1` — a missing server
+/// PANICS instead: a leg that quietly ran nothing is the vacuous green pg-parity row 1 found, and
+/// the one thing this suite's PostgreSQL legs must never be.
+fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
+    match pg::pg_servers().and_then(|v| v.into_iter().next()) {
+        Some(server) => Some(server),
+        None => {
+            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
+                panic!(
+                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
+                    ctx.test
+                );
+            }
+            ctx.log(format!(
+                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                 integration-pg job, step `supervisor (postgres target)`)"
+            ));
+            None
+        }
+    }
+}
+
+/// Which target family a leg materializes its views on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Family {
+    /// the family this suite has always run: the views in the source's own schema
+    Mysql,
+    /// the same views declared `targets = 'pg'`, materialized on a PostgreSQL target beside the
+    /// same MySQL source (`tests/targets.rs:1060` proves the unsupervised arm of this shape)
+    Pg,
+}
+
+impl Family {
+    /// Every family, in the order a case runs them: the MySQL family first, because that is the
+    /// leg every cell of the grid runs and the one a changed assertion must keep passing.
+    const ALL: [Family; 2] = [Family::Mysql, Family::Pg];
+
+    /// The name of this family in a log line, a schema tag and a `PG-LEG` line.
+    fn label(self) -> &'static str {
+        match self {
+            Family::Mysql => "mysql",
+            Family::Pg => "pg",
+        }
+    }
+}
+
+/// One leg of a case: a source schema of its own, the case's views, and an engine that
+/// materializes them on one target family. The case body is written once against this and runs
+/// over [`Family::ALL`], so the two legs share every statement, every phase and every assertion —
+/// the `case_both` / `with_pg` shape of `tests/indexes.rs:1250` and `:1221`, with the target
+/// declaration of `tests/targets.rs:1060`. Nothing here is a copy of the MySQL case: a second
+/// suite of `sup_pg_*` twins would be the drift this shape exists to prevent.
+struct Run {
+    /// `mysql` / `pg`: what every line and every assertion message of this leg is prefixed with,
+    /// so a red says which family said it
+    leg: &'static str,
+    ctx: Arc<Ctx>,
+    /// the MySQL source of both families: the fixtures, the writers and the oracle live here
+    src: Db,
+    /// this leg's views — `targets = 'pg'` on the PostgreSQL family
+    specs: Vec<ViewSpec>,
+    eng: Engine,
+    /// this leg's schema on the PostgreSQL server; `None` on the MySQL family, whose views live in
+    /// `src`
+    pgdb: Option<pg::PgDb>,
+}
+
+impl Run {
+    /// Starts one leg: a fresh source schema with the case's fixtures, its views inserted, and an
+    /// engine that keeps them on `family`'s target. `tag` names the schemas (so a case that runs the
+    /// pair twice, like the hot-unit case with its two batch windows, says which run made which
+    /// schema) and is the tag of the leg's PostgreSQL schema, whose name every message of the
+    /// PostgreSQL leg quotes.
+    ///
+    /// `Ok(None)` is the PostgreSQL family's answer when the run publishes no PostgreSQL server
+    /// (with [`pg_target_or_note`]'s note): the caller moves on to the next leg, and where the
+    /// step that owns the leg runs, it is a panic instead.
+    async fn start(
+        ctx: &Arc<Ctx>,
+        tag: &str,
+        family: Family,
+        ov: &[(&str, &str)],
+        specs: &[ViewSpec],
+    ) -> Result<Option<Run>> {
+        let (specs, env, pgdb) = match family {
+            Family::Mysql => (specs.to_vec(), Vec::new(), None),
+            Family::Pg => {
+                let Some(server) = pg_target_or_note(ctx, tag) else {
+                    return Ok(None);
+                };
+                let pgdb = pg::new_pg_db(&server, tag).await?;
+                // one line per leg that reached a real server: a step whose target vanished has
+                // nothing to count and says so (tests/common/pg.rs `leg_ran`)
+                pg::leg_ran(&ctx.test, family.label(), &server);
+                (
+                    specs
+                        .iter()
+                        .cloned()
+                        .map(|s| s.with_targets("pg"))
+                        .collect(),
+                    target_env(&[("pg", &pgdb.dsn)]),
+                    Some(pgdb),
+                )
+            }
+        };
+        let src = ctx.new_db(&format!("{tag}_{}", family.label())).await?;
+        setup(&src).await?;
+        let mut ovv: Vec<(&str, &str)> = ov_refs(&env);
+        ovv.extend_from_slice(ov);
+        let (eng, _) = start_with_views(ctx, &src, &specs, &ovv).await?;
+        Ok(Some(Run {
+            leg: family.label(),
+            ctx: ctx.clone(),
+            src,
+            specs,
+            eng,
+            pgdb,
+        }))
+    }
+
+    /// The exactness oracle for this leg's target family: catch-up, then every view compared with
+    /// the source's own oracle rows — on the source's schema for the MySQL family, on the
+    /// PostgreSQL schema for the other (`verify_targets`' PostgreSQL arm, the same comparison
+    /// `tests/targets.rs:1060` holds the unsupervised arm to). One call, both families: the
+    /// case says what to check, never on which server.
+    async fn verify(&mut self, what: &str) -> Result<()> {
+        let what = format!("{} {what}", self.leg);
+        let pgdb = self.pgdb.clone();
+        match pgdb {
+            None => verify(&self.ctx, &mut self.eng, &self.src, &self.specs, &what).await,
+            Some(pgdb) => {
+                let tmap: HashMap<String, Db> = HashMap::new();
+                let pgmap: HashMap<String, pg::PgDb> = [("pg".to_string(), pgdb)].into();
+                verify_targets(
+                    &self.ctx,
+                    &mut self.eng,
+                    &self.src,
+                    &tmap,
+                    &pgmap,
+                    &self.specs,
+                    &what,
+                )
+                .await
+            }
+        }
+    }
+
+    /// The contention of this leg's target family, for [`load`]: `locker` and a `monitor` on the
+    /// schema the views live on, or their PostgreSQL counterparts on the target's server. The
+    /// pressure is the case's subject (a slowed target), so it is asked of the target the leg
+    /// actually has — the MySQL leg is unaffected by the PostgreSQL leg's existence.
+    fn contention(&self, stop: &Arc<AtomicBool>) -> Contention {
+        match &self.pgdb {
+            None => Contention::mysql(&self.src, std::slice::from_ref(&self.src), stop),
+            Some(pgdb) => Contention::pg(pgdb, stop),
+        }
+    }
+
+    /// Holds the row locks of rows `..=upto` of `view` on this leg's target until the returned
+    /// [`Guard`] is released: the target's OWN `SELECT … FOR UPDATE` — on a connection of the
+    /// schema for the MySQL family (what these cases did inline before row 9), on a backend of the
+    /// PostgreSQL server for the other, which is exactly the session the engine's zombie fence has
+    /// to terminate there (`src/target/mod.rs:930`, `postgres::fence_and_wait`).
+    ///
+    /// Two handshakes, and both are the subject of the case rather than decoration. The locks have
+    /// to be held BEFORE the case writes, so the session reports through `held` the moment its
+    /// locking read has returned and this waits for that — never for a fixed moment. And they have
+    /// to STAY held while the engine's write waits behind them, so the holder's own transaction
+    /// waits on `release`, which only [`Guard::release`] fires: a holder that committed as soon as
+    /// it had reported would hand the locks back at once, the write would never time out, and the
+    /// case would sit in its own `wait_until` for the kill that can no longer happen.
+    async fn hold(&self, view: &str, upto: i64) -> Result<Guard> {
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let what = format!("{} {view} id <= {upto}", self.leg);
+        let held = match (&self.src, &self.pgdb) {
+            (src, None) => {
+                let (src, view) = (src.clone(), view.to_string());
+                tokio::spawn(async move { mysql_hold(src, &view, upto, held_tx, release_rx).await })
+            }
+            (_, Some(pgdb)) => {
+                let (pgdb, view) = (pgdb.clone(), view.to_string());
+                tokio::spawn(async move { pg_hold(pgdb, &view, upto, held_tx, release_rx).await })
+            }
+        };
+        held_rx.await.map_err(|e| {
+            anyhow!("the lock holder of {what} died before it held the locks: {e}")
+        })??;
+        Ok(Guard {
+            held: Some(held),
+            release: Some(release_tx),
+            what,
+        })
+    }
+
+    /// Ends the leg: the engine stops, and the leg's PostgreSQL schema goes with it
+    /// (`pg::drop_dbs` drops `WITH (FORCE)`, so the engine's backends go too). The MySQL schemas
+    /// are the `Ctx`'s to drop. Both are reported, never swallowed: a schema left behind is a
+    /// leftover the next run has no part in, and a stopped engine is what a `PG-LEG` count is
+    /// counted against.
+    async fn finish(self) {
+        let Run {
+            leg,
+            ctx,
+            eng,
+            pgdb,
+            ..
+        } = self;
+        if let Err(e) = eng.stop().await {
+            ctx.log(format!("{leg}: engine stop failed: {e:#}"));
+        }
+        if let Some(pgdb) = pgdb.as_ref() {
+            if let Err(e) = pg::drop_dbs(std::slice::from_ref(pgdb)).await {
+                ctx.log(format!("{leg}: dropping {} failed: {e:#}", pgdb.schema));
+            }
+        }
+    }
+}
+
+/// The MySQL family's side of [`Run::hold`]: the locking read this suite used inline, held open
+/// until `release` fires — the COMMIT that used to be the case's next statement is this task's.
+async fn mysql_hold(
+    db: Db,
+    view: &str,
+    upto: i64,
+    held: tokio::sync::oneshot::Sender<Result<()>>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut c = db.conn().await?;
+    let r = async {
+        exec(&mut c, "START TRANSACTION").await?;
+        let _: Vec<mysql_async::Row> = c
+            .query(format!(
+                "SELECT id FROM {view} WHERE id <= {upto} FOR UPDATE"
+            ))
+            .await?;
+        Ok(())
+    }
+    .await;
+    if held.send(r).is_err() {
+        // nobody is waiting for these locks any more: give them back and leave
+        c.disconnect().await.ok();
+        return Ok(());
+    }
+    // the locks are the case's premise: hold them until the guard releases them
+    if release.await.is_err() {
+        exec(&mut c, "ROLLBACK").await.ok();
+        c.disconnect().await.ok();
+        return Ok(());
+    }
+    let r = exec(&mut c, "COMMIT").await;
+    c.disconnect().await.ok();
+    r
+}
+
+/// The PostgreSQL family's side of [`Run::hold`]: the same locking read on the target's own
+/// server, on a backend of its own (`pg::PgDb::client`), so the engine's op that waits behind it
+/// is fenced by terminating exactly that backend — and held open until `release` fires, which is
+/// what makes the engine's write time out at all.
+async fn pg_hold(
+    pgdb: pg::PgDb,
+    view: &str,
+    upto: i64,
+    held: tokio::sync::oneshot::Sender<Result<()>>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    let c = pgdb.client().await?;
+    let sql = format!("SELECT id FROM {view} WHERE id <= {upto} FOR UPDATE");
+    let r = async {
+        c.batch_execute("BEGIN").await?;
+        c.query(sql.as_str(), &[]).await?;
+        Ok(())
+    }
+    .await;
+    if held.send(r).is_err() {
+        c.batch_execute("ROLLBACK").await.ok();
+        return Ok(());
+    }
+    if release.await.is_err() {
+        c.batch_execute("ROLLBACK").await.ok();
+        return Ok(());
+    }
+    let r = c.batch_execute("COMMIT").await;
+    drop(c);
+    r.map_err(|e| anyhow!("the PostgreSQL lock holder could not commit: {e}"))
+}
+
+/// A held row lock: released by [`Guard::release`], which tells the session that took it to commit
+/// and waits for that commit. A failing assertion that drops the guard without releasing it ends
+/// that session instead — the server rolls its locking transaction back with it, so the engine is
+/// never left waiting behind locks nobody holds while the next case runs.
+struct Guard {
+    held: Option<tokio::task::JoinHandle<Result<()>>>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+    what: String,
+}
+
+impl Guard {
+    /// Fires the release signal and waits for the holder's COMMIT.
+    async fn release(mut self) -> Result<()> {
+        let held = self.held.take().expect("a guard is released once");
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+        held.await
+            .map_err(|e| anyhow!("the lock holder of {} panicked: {e}", self.what))??;
+        Ok(())
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            held.abort();
+        }
+    }
+}
+
+/// Whether a PostgreSQL error is the target's own way of saying this lock attempt did not win: a
+/// deadlock it broke (40P01), a serialization failure (40001), or a lock that did not come within
+/// the holding session's `lock_timeout` (55P03). The counterpart of the MySQL side's retryable
+/// list, spelled with the server's own conditions — the ones `src/target/mod.rs:744` and
+/// `src/pgsrc/fence.rs:187` already name, rather than a driver's list of error numbers.
+fn pg_lock_retryable(e: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    matches!(
+        e.code(),
+        Some(&SqlState::T_R_DEADLOCK_DETECTED)
+            | Some(&SqlState::T_R_SERIALIZATION_FAILURE)
+            | Some(&SqlState::LOCK_NOT_AVAILABLE)
+    )
+}
+
+/// The PostgreSQL family's `locker`: holds row locks on the target's view rows for 300 ms every
+/// 700 ms, so the engine's writes to them wait meanwhile — the same pressure on the other family's
+/// server. The session caps its own wait (`lock_timeout`), so a lock the engine will not give up
+/// ends the HOLD ATTEMPT (55P03, counted like a lost race) instead of hanging the load phase.
+async fn pg_locker(pgdb: pg::PgDb, stop: Arc<AtomicBool>) -> Result<u64> {
+    let c = pgdb.client().await?;
+    let mut n = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let r = async {
+            c.batch_execute("BEGIN").await?;
+            c.batch_execute("SET LOCAL lock_timeout = '5s'").await?;
+            let sql = format!("SELECT id FROM s_ctr WHERE id <= {} FOR UPDATE", HOT / 3);
+            c.query(sql.as_str(), &[]).await?;
+            c.query("SELECT grp FROM s_grp WHERE grp <= 3 FOR UPDATE", &[])
+                .await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.batch_execute("COMMIT").await
+        }
+        .await;
+        match r {
+            Ok(()) => n += 1,
+            // the engine's write won the race, or this hold waited past the session's own bound:
+            // the transaction is aborted either way, and the load's point is that the engine moved
+            Err(e) if pg_lock_retryable(&e) => {
+                c.batch_execute("ROLLBACK").await.ok();
+            }
+            Err(e) => return Err(e.into()),
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    Ok(n)
+}
+
+/// The PostgreSQL family's `monitor`: polls the hot rows of `s_ctr` and `s_join` on the target and
+/// fails if a row's sequence number ever goes back — an older write landing after a newer one, the
+/// invariant this whole suite exists for and the one the `PgConn::write_tx` path has never been
+/// watched under. The cells are read as `text` because the target's column types are the engine's
+/// mapping of the view's, not the source's, and a `NULL` is a row this poll simply does not
+/// compare.
+async fn pg_monitor(pgdb: pg::PgDb, stop: Arc<AtomicBool>) -> Result<u64> {
+    let c = pgdb.client().await?;
+    let mut seen: HashMap<(&str, i64), i64> = HashMap::new();
+    let mut polls = 0;
+    while !stop.load(Ordering::Relaxed) {
+        for view in ["s_ctr", "s_join"] {
+            let sql = format!("SELECT id::text, seq::text FROM {view} WHERE id <= {HOT}");
+            for r in c.query(sql.as_str(), &[]).await? {
+                let (Some(id), Some(seq)) =
+                    (r.get::<_, Option<String>>(0), r.get::<_, Option<String>>(1))
+                else {
+                    continue;
+                };
+                let id = id.parse::<i64>().map_err(|e| {
+                    anyhow!("{}.{view}: id {id:?} is not a number: {e}", pgdb.schema)
+                })?;
+                let seq = seq.parse::<i64>().map_err(|e| {
+                    anyhow!(
+                        "{}.{view}: row {id}'s seq {seq:?} is not a number: {e}",
+                        pgdb.schema
+                    )
+                })?;
+                let last = seen.entry((view, id)).or_insert(seq);
+                if seq < *last {
+                    bail!(
+                        "{}.{view}: row {id} went back from seq {} to {seq}",
+                        pgdb.schema,
+                        *last
+                    );
+                }
+                *last = seq;
+            }
+        }
+        polls += 1;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    Ok(polls)
+}
+
 /// Hot units across consecutive flushes, chunks of 7 units, 4 reads and 4 writes in flight,
-/// batch windows 0 and 200 ms; the view tables are locked now and then.
+/// batch windows 0 and 200 ms; the view tables are locked now and then. Both target families
+/// (pg-parity row 9): the same phases, the same monitor and the same oracle, once with the views
+/// on the MySQL-family source and once with them on a PostgreSQL target — which is where the
+/// peak-writes bound below stops being a claim about one write path.
 #[test]
 fn sup_hot_units_converge_without_reordering() {
     scenario("sup_hot", |ctx| async move {
         for window in ["0", "200"] {
-            let db = ctx.new_db(&format!("sup_hot_{window}")).await?;
-            setup(&db).await?;
-            let specs = specs(None);
-            let ov = [
-                ("LAZYVIEW_SUPERVISOR", "fixed"),
-                ("LAZYVIEW_QUERY_CHUNK", "7"),
-                ("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "4"),
-                ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "4"),
-                ("LAZYVIEW_BATCH_WINDOW_MS", window),
-            ];
-            let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov).await?;
-            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
-            for phase in 1..=2 {
-                let label = format!("window {window} ms, phase {phase}");
-                load(&ctx, &db, &db, std::slice::from_ref(&db), 12, &label).await?;
-                verify(&ctx, &mut eng, &db, &specs, &label).await?;
+            for family in Family::ALL {
+                let tag = format!("sup_hot_{window}");
+                let Some(mut run) = Run::start(
+                    &ctx,
+                    &tag,
+                    family,
+                    &[
+                        ("LAZYVIEW_SUPERVISOR", "fixed"),
+                        ("LAZYVIEW_QUERY_CHUNK", "7"),
+                        ("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "4"),
+                        ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "4"),
+                        ("LAZYVIEW_BATCH_WINDOW_MS", window),
+                    ],
+                    &specs(None),
+                )
+                .await?
+                else {
+                    continue;
+                };
+                run.verify("initial").await?;
+                for phase in 1..=2 {
+                    let label = format!("window {window} ms, phase {phase}");
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let c = run.contention(&stop);
+                    load(&ctx, &run.src, &stop, c, 12, &label).await?;
+                    run.verify(&label).await?;
+                }
+                let peak = peak_writes(&run.eng);
+                let d = run.eng.snapshot();
+                ctx.log(format!(
+                    "{} window {window} ms: peak writes in flight {peak}; {}",
+                    run.leg,
+                    fmt_snapshot(&d)
+                ));
+                ensure!(
+                    peak > 1,
+                    "{} window {window} ms: writes to the target never ran concurrently (peak \
+                     {peak}): the write pool is per target, so this is the {} target's own bound",
+                    run.leg,
+                    run.leg
+                );
+                ensure!(d.mv_rows_upserted > 0, "{}: no upserts", run.leg);
+                run.finish().await;
             }
-            let peak = peak_writes(&eng);
-            let d = eng.snapshot();
-            ctx.log(format!(
-                "window {window} ms: peak writes in flight {peak}; {}",
-                fmt_snapshot(&d)
-            ));
-            ensure!(
-                peak > 1,
-                "window {window} ms: writes never ran concurrently (peak {peak})"
-            );
-            ensure!(d.mv_rows_upserted > 0, "no upserts");
-            eng.stop().await?;
         }
         Ok(())
     });
@@ -348,15 +831,9 @@ fn sup_two_targets_one_slowed() {
             "initial",
         )
         .await?;
-        load(
-            &ctx,
-            &src,
-            &tb,
-            &[src.clone(), tb.clone()],
-            15,
-            "slowed target b",
-        )
-        .await?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let c = Contention::mysql(&tb, &[src.clone(), tb.clone()], &stop);
+        load(&ctx, &src, &stop, c, 15, "slowed target b").await?;
         verify_targets(
             &ctx,
             &mut eng,
@@ -390,15 +867,87 @@ fn sup_two_targets_one_slowed() {
 
 /// Writes that time out inside their transaction (view rows locked for longer than
 /// `LAZYVIEW_TARGET_TIMEOUT_MS`) are killed before they are retried (the zombie fence), and the
-/// view converges once the lock is gone.
+/// view converges once the lock is gone. Both target families (pg-parity row 9): the held lock is
+/// the target's own `SELECT … FOR UPDATE` and the kill is the target's own fence statement —
+/// `KILL QUERY` on the MySQL family, `pg_terminate_backend` on the PostgreSQL one
+/// (`src/target/postgres.rs:570`), which is the part of this case a MySQL target could never
+/// prove. `supervisor_zombie_kills` and `supervisor_retries` are bumped from the same supervisor
+/// tail for both (`src/supervisor.rs:1818`, the arm that reaches `fenced`), so the counters below
+/// are the same claim either way.
 #[test]
 fn sup_timed_out_writes_are_fenced() {
     scenario("sup_fence", |ctx| async move {
-        let db = ctx.new_db("sup_fence").await?;
-        setup(&db).await?;
         let specs: Vec<ViewSpec> = specs(None)
             .into_iter()
             .filter(|s| s.name == "s_ctr")
+            .collect();
+        for family in Family::ALL {
+            let Some(mut run) = Run::start(
+                &ctx,
+                "sup_fence",
+                family,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_TARGET_TIMEOUT_MS", "1000"),
+                ],
+                &specs,
+            )
+            .await?
+            else {
+                continue;
+            };
+            run.verify("initial").await?;
+            let before = run.eng.snapshot();
+            // The view rows are locked for longer than the write's timeout: the target's own
+            // locking read, held until the guard goes out of scope below.
+            let guard = run.hold("s_ctr", 10).await?;
+            let mut c = run.src.conn().await?;
+            exec(
+                &mut c,
+                "UPDATE ctr SET seq = seq + 1, v = v + 5 WHERE id <= 10",
+            )
+            .await?;
+            // The engine's writes wait for the lock, time out after 1 s, are killed and retried.
+            let kills = before.supervisor_zombie_kills;
+            let metrics = run.eng.metrics.clone();
+            wait_until("a write to be fenced", Duration::from_secs(60), || {
+                let metrics = metrics.clone();
+                async move { Ok(metrics.snapshot().supervisor_zombie_kills > kills) }
+            })
+            .await?;
+            // the lock is gone: the retry lands and the view converges
+            guard.release().await?;
+            run.verify("after the lock").await?;
+            let d = run.eng.snapshot().since(&before);
+            ctx.log(format!("{} fence: {}", run.leg, fmt_snapshot(&d)));
+            ensure!(
+                d.supervisor_retries > 0,
+                "{}: no retry after a timeout",
+                run.leg
+            );
+            // Nothing of the killed transactions remains: the oracle matched above, and the
+            // engine's connections that timed out are gone.
+            c.disconnect().await.ok();
+            run.finish().await;
+        }
+        Ok(())
+    });
+}
+
+/// #785: a target that stops answering is one line at the operator's level and one when it takes
+/// writes again, whatever the number of views that write to it. The rows of two views are locked
+/// for longer than the write's timeout, so the flush loses both writes and hands both to the
+/// target's own retry, which heals them once the locks go. Counted from the engine's own log: both
+/// views have their lines at debug level, and none of them at WARN or INFO.
+#[test]
+fn sup_a_lost_target_is_one_line_not_one_per_view() {
+    scenario("sup_lost_line", |ctx| async move {
+        let db = ctx.new_db("sup_lost_line").await?;
+        setup(&db).await?;
+        let views = ["s_ctr", "s_join"];
+        let specs: Vec<ViewSpec> = specs(None)
+            .into_iter()
+            .filter(|s| views.contains(&s.name.as_str()))
             .collect();
         let ov = [
             ("LAZYVIEW_SUPERVISOR", "fixed"),
@@ -406,36 +955,249 @@ fn sup_timed_out_writes_are_fenced() {
         ];
         let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov).await?;
         verify(&ctx, &mut eng, &db, &specs, "initial").await?;
-        let before = eng.snapshot();
+        let path = eng.log_path.clone();
+        let lines = |level: &str, what: &str| -> usize {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            text.lines()
+                .filter(|l| l.contains(&format!(" {level} ")) && l.contains(what))
+                .count()
+        };
+        // At any level: what the run waits for must not depend on the level it is about to judge.
+        let every_view_has = |what: &str| -> bool {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            views.iter().all(|v| {
+                let view = format!("view={v} ");
+                text.lines().any(|l| l.contains(what) && l.contains(&view))
+            })
+        };
         let mut lock = db.conn().await?;
         exec(&mut lock, "START TRANSACTION").await?;
-        let _: Vec<mysql_async::Row> = lock
-            .query("SELECT id FROM s_ctr WHERE id <= 10 FOR UPDATE")
-            .await?;
+        for v in views {
+            let sql = format!("SELECT id FROM {v} WHERE id <= 10 FOR UPDATE");
+            let _: Vec<mysql_async::Row> = lock.query(sql).await?;
+        }
         let mut c = db.conn().await?;
         exec(
             &mut c,
             "UPDATE ctr SET seq = seq + 1, v = v + 5 WHERE id <= 10",
         )
         .await?;
-        // The engine's writes wait for the lock, time out after 1 s, are killed and retried.
-        let kills = before.supervisor_zombie_kills;
-        wait_until("a write to be fenced", Duration::from_secs(60), || {
-            let m = eng.metrics.clone();
-            async move { Ok(m.snapshot().supervisor_zombie_kills > kills) }
+        wait_until("both views' writes to be lost", t_ready(), || {
+            let lost = every_view_has("write failed");
+            async move { Ok(lost) }
         })
         .await?;
         exec(&mut lock, "COMMIT").await?;
         lock.disconnect().await.ok();
-        verify(&ctx, &mut eng, &db, &specs, "after the lock").await?;
-        let d = eng.snapshot().since(&before);
-        ctx.log(format!("fence: {}", fmt_snapshot(&d)));
-        ensure!(d.supervisor_retries > 0, "no retry after a timeout");
-        // Nothing of the killed transactions remains: the oracle matched above, and the
-        // engine's connections that timed out are gone.
+        verify(&ctx, &mut eng, &db, &specs, "after the locks").await?;
+        wait_until("both views to catch up", t_ready(), || {
+            let healed = every_view_has("target caught up");
+            async move { Ok(healed) }
+        })
+        .await?;
+        let said = (
+            lines("WARN", "write failed"),
+            lines("WARN", "views_waiting=2"),
+            lines("INFO", "the target takes writes again"),
+            lines("INFO", "target caught up"),
+        );
+        ensure!(
+            said == (1, 1, 1, 0),
+            "one outage of one target under two views must be one WARN that counts both and one \
+             INFO when it is over; found {said:?} of (WARN write failed, of those with 2 views, \
+             INFO takes writes again, INFO caught up)"
+        );
         c.disconnect().await.ok();
         eng.stop().await?;
         Ok(())
+    });
+}
+
+/// How the target of [`dead_target_case`] comes to owe the whole view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dies {
+    /// It was maintained and dies under the running engine: it lags the whole view.
+    Running,
+    /// It dies while the engine is down, so the next run cannot resume it and builds it again.
+    Stopped,
+}
+
+/// #789: the build that brings one target back must not hold the view's only build slot while that
+/// target does not even answer a connect. A full-mode view on two healthy targets (`source` and `t2`)
+/// and on `dead`, whose name takes connections and answers none ([`endpoint::Endpoint::silence`]).
+///
+/// What is asserted is an order of events: a change committed while a connect to `dead` is pending
+/// shows on both healthy targets while that same connect is still pending. The regular rebuild that
+/// carries the change needs the slot, so an engine that holds the slot for the connect can never
+/// pass, however fast it is. The engine's own connect bound ends a connect after 10 s; on a host
+/// where one tiny rebuild takes longer than that, the next connect is the next try.
+///
+/// Then the connect runs out, `dead` answers again, and all three targets must be exact: what it is
+/// owed was kept.
+async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies) -> Result<()> {
+    let leg = family.label();
+    let (far, pgdb, base) = match family {
+        Family::Mysql => {
+            let db = ctx.new_db(&format!("{tag}_dead")).await?;
+            (Some(db.clone()), None, db.dsn)
+        }
+        Family::Pg => {
+            let Some(server) = pg_target_or_note(ctx, tag) else {
+                return Ok(());
+            };
+            let pgdb = pg::new_pg_db(&server, tag).await?;
+            pg::leg_ran(&ctx.test, leg, &server);
+            (None, Some(pgdb.clone()), pgdb.dsn)
+        }
+    };
+    let upstream = endpoint::host_port(&base)?;
+    let dead = endpoint::Endpoint::bind(&upstream)?;
+    let t2 = ctx.new_db(&format!("{tag}_t2_{leg}")).await?;
+    let src = ctx.new_db(&format!("{tag}_{leg}")).await?;
+    setup(&src).await?;
+    let specs = [ViewSpec::new(
+        "s_full",
+        Kind::Full,
+        // NOW() keeps it a full-mode view.
+        "SELECT grp, MAX(seq) AS mseq FROM ctr WHERE NOW() > '2000-01-01' GROUP BY grp",
+    )
+    .with_targets("source,t2,dead")];
+    let env = target_env(&[("t2", &t2.dsn), ("dead", &dead.dsn(&base)?)]);
+    let ov = ov_refs(&env);
+    let mut tmap: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
+    tmap.extend(far.map(|db| ("dead".to_string(), db)));
+    let pgmap: HashMap<String, pg::PgDb> = pgdb
+        .map(|db| ("dead".to_string(), db))
+        .into_iter()
+        .collect();
+
+    let (mut eng, _) = start_with_views(ctx, &src, &specs, &ov).await?;
+    let what = format!("{leg}: built on all three targets");
+    verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
+
+    let mut c = src.conn().await?;
+    let on = [
+        tokio::sync::Mutex::new(src.conn().await?),
+        tokio::sync::Mutex::new(t2.conn().await?),
+    ];
+    // The change `seq`, on both healthy targets.
+    let shown = |seq: i64| {
+        let on = &on;
+        async move {
+            let sql = format!("SELECT COUNT(*) FROM s_full WHERE mseq = {seq}");
+            for c in on {
+                if scalar_i64(&mut *c.lock().await, &sql).await? == 0 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    };
+    let change = |seq: i64| format!("UPDATE ctr SET seq = {seq} WHERE id = 1");
+
+    match dies {
+        Dies::Running => {
+            dead.silence();
+            // The rebuild that finds out still has `dead` among its targets and waits for it.
+            exec(&mut c, &change(1)).await?;
+            wait_until("the rebuild that finds out", t_ready(), || shown(1)).await?;
+        }
+        Dies::Stopped => {
+            eng.stop().await?;
+            dead.silence();
+            eng = ctx.start_engine(&src, &ov)?;
+        }
+    }
+    let mut seen = 0;
+    let mut tries = Vec::new();
+    // A slot held by the connect makes every change late, so one in time is the proof. On a loaded
+    // host a rebuild can take longer than the connect's 10 s: that costs another change.
+    for seq in 2..14 {
+        let mut pending = None;
+        wait_until("a new connect to the dead target", t_ready(), || {
+            pending = dead.newest().filter(|n| *n > seen);
+            let found = pending.is_some();
+            async move { Ok(found) }
+        })
+        .await?;
+        seen = pending.expect("the wait above found one");
+        let t0 = std::time::Instant::now();
+        exec(&mut c, &change(seq)).await?;
+        wait_until("the healthy targets to show the change", t_ready(), || {
+            shown(seq)
+        })
+        .await?;
+        let still = dead.waits(seen);
+        ctx.log(format!(
+            "{leg} {dies:?}: change {seq} on both healthy targets after {:?}, connect {seen} to the \
+             dead target still pending: {still}",
+            t0.elapsed()
+        ));
+        tries.push(still);
+        if still {
+            break;
+        }
+    }
+    ensure!(
+        tries.last() == Some(&true),
+        "{leg} {dies:?}: {} changes in a row reached the healthy targets only after the connect to \
+         the dead target had ended: its catch-up build held the view's build slot while it connected",
+        tries.len()
+    );
+    // A connect that is out schedules nothing (the spins of #405 and #419, thousands of empty
+    // flushes a second): what is left of its 10 s costs the idle engine next to no flush.
+    let before = eng.snapshot();
+    wait_until("the pending connect to run out", t_ready(), || {
+        let over = !dead.waits(seen);
+        async move { Ok(over) }
+    })
+    .await?;
+    let flushes = eng.snapshot().since(&before).flushes;
+    ctx.log(format!(
+        "{leg} {dies:?}: {flushes} flush(es) until connect {seen} ran out"
+    ));
+    ensure!(
+        flushes < 100,
+        "{leg} {dies:?}: {flushes} flushes while one connect was pending"
+    );
+    eng.check_alive()?;
+
+    dead.switch(&upstream);
+    // A target the view has no table on does not hold the reported position: its row says when the
+    // table is there.
+    wait_ready_tolerant(&mut c, &mut eng, &["s_full"], t_ready()).await?;
+    let what = format!("{leg}: the dead target answers again");
+    verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
+    c.disconnect().await.ok();
+    eng.stop().await
+}
+
+/// [`dead_target_case`] over both target families at once (each has its own source schema and
+/// engine, and what they wait for is the same connect bound). A red names every family it found.
+async fn dead_target_both(ctx: &Arc<Ctx>, tag: &str, dies: Dies) -> Result<()> {
+    let legs = Family::ALL.map(|family| dead_target_case(ctx, tag, family, dies));
+    let red: Vec<String> = futures_util::future::join_all(legs)
+        .await
+        .into_iter()
+        .filter_map(|r| r.err().map(|e| format!("{e:#}")))
+        .collect();
+    ensure!(red.is_empty(), "{}", red.join("\n"));
+    Ok(())
+}
+
+/// #789, a maintained target that dies under the running engine ([`dead_target_case`]).
+#[test]
+fn sup_a_dead_targets_catch_up_holds_no_build_slot() {
+    scenario("sup_dead_lag", |ctx| async move {
+        dead_target_both(&ctx, "sup_dead_lag", Dies::Running).await
+    });
+}
+
+/// #789, a target the engine finds dead when it starts ([`dead_target_case`]).
+#[test]
+fn sup_a_target_dead_at_the_start_holds_no_build_slot() {
+    scenario("sup_dead_start", |ctx| async move {
+        dead_target_both(&ctx, "sup_dead_start", Dies::Stopped).await
     });
 }
 
