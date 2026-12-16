@@ -3401,5 +3401,8 @@ CREATE VIEW v AS SELECT item_id, key_id, val FROM item_values WHERE key_id = 7
 -- by hand: an operator weaker than `=` as the column of an IN subquery
 CREATE TABLE flags (id INT PRIMARY KEY, a INT, b INT)
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE o.customer_id IN (SELECT f.a AND f.b FROM flags f)
+-- = Spj build=8c040b2b8947d17d refresh=13f00ff1d232030c chunk-units=1a9eeeac21c7c2c9 units=f44578f163e84a94 lookup=5168923b04a7dd4e
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE o.customer_id NOT IN (SELECT NOT f.a OR f.b FROM flags f)
+-- = Spj build=dc2c2975caff94c8 refresh=195043a949620747 chunk-units=4b7eb4b0e73d96bb units=68486e6af50eae12 lookup=95aae1a066c12ba8
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE (o.customer_id, o.id) IN (SELECT f.a BETWEEN 1 AND f.b, f.a > 1 FROM flags f)
+-- = Spj build=e193deecb4d5ce02 refresh=595454a8666aea90 chunk-units=8e1948d4307a3e83 units=2d9fdf812e4e77f8 lookup=ca1468a26fc2702e
