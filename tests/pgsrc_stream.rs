@@ -52,8 +52,10 @@ use common::{pg, wait_until};
 use lazyview::datum::Datum;
 use lazyview::metrics::Metrics;
 use lazyview::pgsrc::fence::MAX_UNPROVEN;
+use lazyview::pgsrc::resume;
 use lazyview::pgsrc::slot::{cursor_text, slot_name, Slot, SlotState};
 use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgReader, ResumeFrom};
+use lazyview::pgsrc::transport;
 use lazyview::source::FenceVerdict;
 use tokio_postgres::Client;
 
@@ -186,6 +188,24 @@ impl Src {
             status_interval: Duration::from_millis(200),
             resume_from,
         }
+    }
+
+    /// The claim a restart makes for a position THIS server wrote: the whole cursor the meta store
+    /// would hold for `at` — the LSN plus the `[g=…]` field this server's own `IDENTIFY_SYSTEM`
+    /// answers, read through the product's own read (`resume::server_facts`, the same commands the
+    /// stream's connect runs, on a session of the same kind). A leg that handed the reader a bare
+    /// LSN would be testing a cursor shape no stream ever writes: the identity gate would stop it as
+    /// `Unproven` before the slot gate it means to exercise was even asked.
+    async fn claim(&self, at: u64) -> resume::Saved {
+        let opts = transport::Options {
+            connect_timeout: Duration::from_secs(10),
+            status_interval: Duration::from_millis(200),
+        };
+        resume::server_facts(&self.dsn, &self.slot, &self.publication, &opts)
+            .await
+            .expect("the server answers its own identity")
+            .identity()
+            .saved_at(at)
     }
 
     /// The slot as the server sees it, read through the product's own `Slot::current` on a session of
@@ -465,7 +485,7 @@ async fn pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made() {
     // and whose slot someone dropped. A plausible LSN, so the leg also shows the stop happens BEFORE
     // the protocol — a position the server would have refused is refused here, not there.
     let saved = 0x0000_0001_0000_0000u64;
-    let e = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+    let e = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(saved).await)))
         .await
         .err()
         .unwrap_or_else(|| panic!("no slot of our name is no stream"));
@@ -538,7 +558,7 @@ async fn pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_posi
     );
     assert_eq!(row.confirmed_flush_lsn, Some(ahead));
 
-    let e = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+    let e = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(saved).await)))
         .await
         .err()
         .unwrap_or_else(|| {
@@ -577,7 +597,7 @@ async fn pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_posi
 
     // And the resume the same reader DOES allow, at the position the slot is really at: the stop is
     // about the gap, not about this slot being unusable in general.
-    let reader = PgReader::connect(&src.config(ResumeFrom::Saved(ahead)))
+    let reader = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(ahead).await)))
         .await
         .unwrap_or_else(|e| panic!("a cursor equal to the slot's own point resumes: {e:#}"));
     assert_eq!(reader.slot_name(), src.slot);
@@ -717,7 +737,7 @@ async fn pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor() {
     src.released().await;
 
     // Second life: the same slot, the saved cursor, and the stream carries on.
-    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(end)))
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(end).await)))
         .await
         .unwrap_or_else(|e| panic!("an ordinary restart resumes from its saved cursor: {e:#}"));
     assert_eq!(again.slot_name(), src.slot, "the same slot, not a new one");
@@ -786,7 +806,7 @@ async fn pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing() {
     // replay would bury under the transaction the views already have.
     src.insert(2, "committed during the outage").await;
 
-    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(saved).await)))
         .await
         .unwrap_or_else(|e| panic!("the stream re-opens at the saved cursor: {e:#}"));
     let (first, _, rows) = read_commit(&mut again).await;
@@ -848,7 +868,7 @@ async fn pgsrc_stream_a_long_backlog_passes_without_a_restart() {
     let began = src.create_slot().await;
     src.commit_many(N).await;
 
-    let mut reader = PgReader::connect(&src.config(ResumeFrom::Saved(began)))
+    let mut reader = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(began).await)))
         .await
         .expect("the stream opens at the slot's own point");
     let saves = Saves::new();
@@ -1061,7 +1081,7 @@ async fn pgsrc_stream_a_quiet_published_table_releases_the_servers_wal() {
     // The position is a real resume point: the gate accepts it, and the next change arrives.
     reader.close().await.expect("the session ends cleanly");
     src.released().await;
-    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+    let mut again = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(saved).await)))
         .await
         .unwrap_or_else(|e| panic!("an idle position resumes: {e:#}"));
     src.insert(1, "the table is not quiet any more").await;
@@ -1123,7 +1143,7 @@ async fn pgsrc_stream_an_open_transaction_survives_the_idle_position_passing_it(
         if restart {
             reader.close().await.expect("the session ends cleanly");
             src.released().await;
-            reader = PgReader::connect(&src.config(ResumeFrom::Saved(saved)))
+            reader = PgReader::connect(&src.config(ResumeFrom::Saved(src.claim(saved).await)))
                 .await
                 .unwrap_or_else(|e| panic!("the stream re-opens at the idle position: {e:#}"));
         }

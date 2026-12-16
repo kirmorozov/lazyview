@@ -33,9 +33,9 @@
 //!   on, in the PR body of `pgsrc-pgdatum`; pinned by `alloc_measure`.
 //! - **Per transaction**: one [`Open`] — the `u32` transaction id and the `u64` position its changes
 //!   end at — stored on the reader, plus the one small `String` the commit's cursor renders to
-//!   ([`super::resume::ClusterIdentity::cursor_text`]: the LSN, and the cluster identity this
-//!   stream's server answered once at connect — the save side of the resume check, and one string
-//!   for both), plus the id pushed
+//!   ([`super::slot::cursor_text`]: the LSN alone, the flavor's canonical text — the cluster identity
+//!   a persisted position also carries is added at the save, by
+//!   [`PgReader::cursor_at`], on the flush's cadence and not this one), plus the id pushed
 //!   once onto the fence's batch and one test whether that is full ([`super::fence`], S3a — dropped
 //!   again when a snapshot proves it visible). That is the whole of what knowing the xid costs: per *transaction*,
 //!   never per row.
@@ -144,17 +144,23 @@ pub enum PgItem {
     ///
     /// `end` is the number to hand [`PgReader::acknowledge`] — the end of the commit record, the only
     /// position that is safe to release WAL up to; `cursor` is the same position in the text the
-    /// metadata tables store. Both are carried because the engine needs the text for
-    /// `materialized_views.source_cursor` and the number for the protocol, and rendering it here
-    /// keeps the flavor's own grammar ([`crate::source::postgres::cursor`], reached through
-    /// [`super::resume::ClusterIdentity::cursor_text`]) the only definition of that text.
+    /// metadata tables store (`0/1C298628`, the flavor's canonical LSN). Both are carried because the
+    /// engine needs the text for its boundary and `materialized_views.source_cursor` and the number
+    /// for the protocol, and rendering it here keeps
+    /// [`crate::source::postgres::cursor`]'s grammar the only definition of that text.
     ///
-    /// **The text carries the cluster identity** — `0/1C298628[g=<system_identifier>:<database>:timeline=N]`
-    /// — from the facts this session read once at connect ([`PgReader::connect`]): what
-    /// [`super::resume::verdict`] compares when a later run asks to resume from this position. A
-    /// commit whose cursor carried only the LSN would be a position no guard can attribute to a
-    /// server, and the resume that follows it stops as
-    /// [`super::resume::ServerIdentity::Unproven`].
+    /// **The cluster identity is NOT in this text, and that is a type fact rather than a style
+    /// choice.** `[g=…]` is a `Cursor`'s carried field, not part of its coordinate:
+    /// [`crate::source::postgres::cursor::normalize`] reads `file` as an LSN and answers **no position
+    /// at all** for a text that is not one, so a `cursor` carrying `[g=…]` here would become an empty
+    /// position the moment the core built a `Cursor` from this item's pair — a stream that applied
+    /// thousands of transactions and saved none of them. The identity is added where the MySQL
+    /// family adds its GTID set, at the save, by the wiring that builds the `Cursor`:
+    /// [`PgReader::cursor_at`] renders exactly the text that belongs in `binlog_cursor`, from the
+    /// facts this session read once at connect. A position persisted without it is a position no
+    /// guard can attribute to a server, and the resume that follows stops as
+    /// [`super::resume::ServerIdentity::Unproven`] — which is the wiring's failure to call
+    /// [`PgReader::cursor_at`], and [`super::resume`]'s lib test pins both halves of the round trip.
     Commit { end: u64, cursor: String },
     /// A `TRUNCATE` of one or more relations, which pgoutput reports as its own record in a
     /// transaction of its own.
@@ -191,8 +197,9 @@ pub enum PgItem {
     Other,
 }
 
-/// The transaction the stream is inside: the two values its `Begin` carried, which a commit's cursor
-/// and PR S3c's fence are built from. One per open transaction, on the reader.
+/// The transaction the stream is inside: the two values its `Begin` carried, which a `Commit` is
+/// checked against (a commit with no `Open` behind it is a cut stream, refused rather than
+/// rendered) and PR S3c's fence is built from. One per open transaction, on the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Open {
     /// The server's transaction id. What the engine's per-transaction state keys on; storing it here
@@ -210,19 +217,9 @@ impl PgItem {
     /// than lines inside [`PgReader::next_item`]: the tests of this module pin the contract — the
     /// order, what each item carries, what is refused — with no server in sight.
     ///
-    /// `open` is the transaction the stream is inside, updated as the boundaries pass: a `Commit`'s
-    /// cursor is rendered against the `Begin` that opened the transaction it closes.
-    ///
-    /// `save` is the cluster identity of the server this stream is reading — the facts its own
-    /// session answered at connect ([`PgReader::connect`]) — and it is what every commit's cursor
-    /// is rendered with, so the position the engine stores says which cluster wrote it and
-    /// [`super::resume::verdict`] has something to compare at the next start. Per commit it costs
-    /// the one small `String` the text is (the module's cost line), never per row.
-    fn from_event(
-        event: Event,
-        open: &mut Option<Open>,
-        save: &super::resume::ClusterIdentity,
-    ) -> Result<Option<Self>> {
+    /// `open` is the transaction the stream is inside, updated as the boundaries pass: a `Commit` is
+    /// only a resume point if a `Begin` opened the transaction it closes.
+    fn from_event(event: Event, open: &mut Option<Open>) -> Result<Option<Self>> {
         match event {
             Event::Begin { xid, final_lsn } => {
                 *open = Some(Open { xid, final_lsn });
@@ -246,7 +243,10 @@ impl PgItem {
                 );
                 Ok(Some(PgItem::Commit {
                     end,
-                    cursor: save.cursor_text(end),
+                    // The coordinate's text only — the carried identity belongs to the saved `Cursor`
+                    // and the save adds it ([`PgReader::cursor_at`], and [`PgItem::Commit`] for why
+                    // putting it here would lose the position outright).
+                    cursor: super::slot::cursor_text(end),
                 }))
             }
             Event::Heartbeat { wal_end } => Ok(Some(PgItem::Heartbeat { wal_end })),
@@ -462,10 +462,10 @@ pub struct PgReader {
     /// at one line per change of state instead of one per measurement.
     keep_size: KeepSize,
     /// The cluster this stream is reading: the identity its own walsender session answered at
-    /// connect ([`PgReader::connect`], one `IDENTIFY_SYSTEM` for the whole life of the stream).
-    /// Every commit's cursor is rendered with it ([`super::resume::ClusterIdentity::cursor_text`]),
-    /// which is what makes the position the meta store holds checkable by
-    /// [`super::resume::verdict`] when a later run asks to resume from it.
+    /// connect ([`PgReader::connect`], one `IDENTIFY_SYSTEM` for the whole life of the stream). It is
+    /// both sides of one stream in one place: the facts the identity gate judged the saved cursor
+    /// against, and the facts [`PgReader::cursor_at`] renders every persisted position with — so the
+    /// claim a run resumes on and the claim this run wrote cannot be about different servers.
     identity: super::resume::ClusterIdentity,
 }
 
@@ -620,8 +620,8 @@ impl PgReader {
     ///
     /// **The cost of the gates**: one `IDENTIFY_SYSTEM` (plus `TIMELINE_HISTORY` above timeline 1) per
     /// stream start, on the session the transport opened anyway — never per transaction, and never a
-    /// second session. The answer is kept on the reader as [`PgReader::identity`] and is what every
-    /// commit's cursor this stream produces is rendered with.
+    /// second session. The answer is kept on the reader as [`PgReader::identity`] and is what
+    /// [`PgReader::cursor_at`] renders every persisted position with.
     pub async fn connect(cfg: &Config<'_>) -> Result<Self> {
         // The target's own connect: one definition of what a PostgreSQL session's TLS means in this
         // crate (`crate::tls` is the one client-config builder), and the same session settings,
@@ -853,7 +853,7 @@ impl PgReader {
                 self.held = Some(event);
                 continue;
             }
-            if let Some(item) = PgItem::from_event(event, &mut self.open, &self.identity)? {
+            if let Some(item) = PgItem::from_event(event, &mut self.open)? {
                 // The fence's batch (S3a): the Begin's xid is recorded here, once per
                 // transaction — this is the whole of the per-event cost the fence adds, and it
                 // rides on a tag match the flush does anyway.
@@ -1007,8 +1007,35 @@ impl PgReader {
     /// an orderable coordinate: `Position`'s `Ord` is the MySQL family's file-sequence rule, and a
     /// PostgreSQL stream's resume rule is its slot's cursor, which the engine will hold in PR S3c.
     /// Until then nothing may compare this.
+    ///
+    /// `file` is the BARE canonical LSN, never a cursor text: this pair is a coordinate, and the
+    /// `[g=…]` carried field belongs to a `Cursor` beside it (see [`PgItem::Commit`] for what a
+    /// carrying text in `file` would cost). The text to persist for a position this stream confirmed —
+    /// coordinate plus cluster identity — is [`PgReader::cursor_at`].
     pub fn position(&self) -> &crate::source::Position {
         &self.pos
+    }
+
+    /// The cluster this stream is reading, as its own session's `IDENTIFY_SYSTEM` answered it at
+    /// connect: the same facts the identity gate judged the saved cursor against, kept for the life of
+    /// the stream so that the position it saves and the position it was admitted on are the same
+    /// server's words ([`super::resume::ClusterIdentity`]).
+    pub fn identity(&self) -> &super::resume::ClusterIdentity {
+        &self.identity
+    }
+
+    /// The cursor text to persist for a position this stream confirmed — what belongs in
+    /// `binlog_cursor`, and the only way to render it from a stream: the LSN in the flavor's canonical
+    /// spelling with this session's `[g=<system_identifier>:<database>:timeline=N]` beside it
+    /// ([`super::resume::ClusterIdentity::cursor_text`], which composes it through `Cursor`'s own
+    /// `Display` rather than formatting it here).
+    ///
+    /// This is the save side of the guard: [`super::resume::saved`] reads this text back into the
+    /// claim [`super::resume::verdict`] judges, so the two ends of a resume cannot disagree about
+    /// which server a position came from. One small `String` per saved position — the flush's cadence
+    /// (every `LAZYVIEW_POSITION_PERSIST_MS`), never per row and never per transaction.
+    pub fn cursor_at(&self, at: u64) -> String {
+        self.identity.cursor_text(at)
     }
 
     /// The slot this stream reads, by name: what the live leg asserts (it is the name the reader

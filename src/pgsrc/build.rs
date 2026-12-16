@@ -722,6 +722,7 @@ mod tests {
             slot: "lv_s".into(),
             consistent_point: (1 << 32) | 0x0C29_8450,
             snapshot: "00000003-00000042-00000001".into(),
+            identity: built_on(),
         };
         // The first build: the resume cursor is the slot's own position, to the bit.
         assert_eq!(

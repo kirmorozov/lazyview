@@ -107,7 +107,10 @@ pub struct Saved {
 /// typo in some other field), and the trailing `timeline=<digits>` part counts as a timeline only
 /// spelled exactly that way — a `timeline=three` stays part of the database name, because
 /// inventing a timeline is exactly the guessing this module exists to refuse.
-#[allow(dead_code)] // the wiring follows; the lib truth table and the live leg are its callers now
+#[allow(dead_code)] // the caller that turns a stored `Cursor` into `ResumeFrom::Saved` is the
+                    // engine's stream wiring (the same place that calls `verdict`); until it lands,
+                    // the lib test `what_a_stream_saves_its_own_check_reads` and the live legs are
+                    // its callers, and they read the cursor the reader writes.
 pub fn saved(cursor: &Cursor) -> Option<Saved> {
     if !cursor.is_some() {
         return None;
@@ -545,7 +548,6 @@ pub enum ServerIdentity {
 impl ServerIdentity {
     /// The one question the wiring asks: may the stream go on to the slot check. Anything else
     /// is a clean stop, and every stop's whole recovery path is in [`Self::message`].
-    #[allow(dead_code)] // the wiring's one question, until the guard is wired in
     pub fn is_go_on(&self) -> bool {
         matches!(self, ServerIdentity::GoOn)
     }
@@ -555,8 +557,6 @@ impl ServerIdentity {
     /// `LAZYVIEW_START_MODE=rebuild`. Each of the three once, so the line stays readable in a
     /// log. Nothing in these lines touches the views or the saved cursor, and nothing here can:
     /// this module's only statements are `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY`.
-    #[allow(dead_code)] // the wiring that prints it on a stop follows; the lib truth table pins
-                        // these lines meanwhile
     pub fn message(&self) -> String {
         match self {
             ServerIdentity::GoOn => "the server is the one the saved position names".to_string(),
@@ -646,8 +646,11 @@ impl ServerIdentity {
 ///   mattered, or one *ahead* of the server's own timeline): no line, no ancestor, no branch
 ///   point to name — [`ServerIdentity::BranchBeyond`]; the WAL is not here, and the history file
 ///   is the server's proof of that.
-#[allow(dead_code)] // no production caller yet: the wiring will call this in front of S3c's slot
-                    // check at the one place S3c creates it
+///
+/// Its one call site is [`crate::pgsrc::stream::PgReader::connect`], IN FRONT of
+/// [`super::slot::admission`] (lv-super's ruling of 2026-12-15), and it is asked only of
+/// [`crate::pgsrc::stream::ResumeFrom::Saved`]: a first stream claims no position, so there is
+/// nothing to attribute to a cluster.
 pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
     let Some(saved_id) = saved.system_identifier.as_deref() else {
         return ServerIdentity::Unproven {

@@ -1711,16 +1711,19 @@ mod tests {
             "{line}: the gone arm names the same one start the lost arm names"
         );
 
-        // The guarantee is structural, not a string: the enum has exactly these four arms, so a
+        // The guarantee is structural, not a string: the enum has exactly these five arms, so a
         // future "or just rebuild it" has nowhere to go but a compile error here. (The match below
-        // is exhaustive, which is the assertion; the tags only make which four arms visible.) None
-        // of the four is a rebuild, and PR S3c's fourth arm is the stop that keeps it that way.
+        // is exhaustive, which is the assertion; the tags only make which five arms visible.) None
+        // of the five is a rebuild: PR S3c's fourth arm is the stop that keeps it that way, and
+        // H3's fifth is the row this gate must not guess about (see
+        // [`ResumeVerdict::NoFlushPosition`]).
         fn arm(v: &ResumeVerdict) -> &'static str {
             match v {
                 ResumeVerdict::Usable => "usable",
                 ResumeVerdict::Lost { .. } => "lost",
                 ResumeVerdict::Gone => "gone",
                 ResumeVerdict::Recreated { .. } => "recreated",
+                ResumeVerdict::NoFlushPosition { .. } => "no flush position",
             }
         }
         let arms: Vec<&str> = [&ok, &whyless, &fresh, &gone]
