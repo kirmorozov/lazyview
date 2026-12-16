@@ -30,6 +30,9 @@
 //!   empty table takes plain `CREATE [UNIQUE|FULLTEXT] INDEX` statements with no online clause at
 //!   all, which is also how a FULLTEXT index arrives — MySQL-family FULLTEXT can never be built
 //!   online (online-ddl-research.md item 1), and the shadow path is the only place it may be.
+//!   PostgreSQL sends its plain form there too (#819), not the `CONCURRENTLY` one: that statement
+//!   waits for every snapshot older than itself, so a transaction on some other table of the
+//!   database would hold a first build to its `lock_timeout` for no readers that do not exist yet.
 //! * the **live** table ([`converge`], `online = true`): every statement carries the product's
 //!   online clause explicitly — `CREATE [UNIQUE|FULLTEXT] INDEX … ON t (…)` and
 //!   `DROP INDEX … ON t` with `ALGORITHM=INPLACE, LOCK=NONE` on MySQL/Percona, and on MariaDB
@@ -48,6 +51,7 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use mysql_async::prelude::*;
 
+use super::postgres::IndexForm;
 use super::{
     q, unit_index, Conn, KeyPlan, Kind, Product, ServerInfo, MAX_KEY_PARTS, MY_KEY_BYTES,
     PG_KEY_BYTES,
@@ -2029,7 +2033,8 @@ pub(crate) async fn converge(
             .await?
         }
         Conn::Postgres(c) => {
-            c.converge_declarations(schema, table, &drops, &adds)
+            // The live table is serving reads: its statements are the online ones (#819).
+            c.converge_declarations(schema, table, &drops, &adds, IndexForm::Concurrently)
                 .await?
         }
     };
@@ -2060,7 +2065,9 @@ pub(crate) async fn converge(
 /// already holds would die with 42P07 in the middle of a rebuild. A rebuild therefore leaves the
 /// declarations to the online pass, which the swap arms at once and which the state row waits for
 /// (`building` until the table carries them); a first build, with no live table to collide with,
-/// creates them here like every other family.
+/// creates them here like every other family — with the plain statements of
+/// [`IndexForm::Plain`], since the table nobody has read yet needs no online clause and pays no
+/// wait for a stranger's snapshot (#819).
 pub(crate) async fn apply_shadow(
     conn: &mut Conn,
     srv: &ServerInfo,
@@ -2098,7 +2105,8 @@ pub(crate) async fn apply_shadow(
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
             let (drops, adds, _) = plan_changes(table, &want, &have, &[], false, srv);
-            c.converge_declarations(schema, table, &drops, &adds)
+            // Nobody reads this table (#819): the plain statements, not the online ones.
+            c.converge_declarations(schema, table, &drops, &adds, IndexForm::Plain)
                 .await?
         }
     };

@@ -8534,6 +8534,172 @@ async fn pg_open_snapshot_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     Ok(())
 }
 
+/// #819 — the FIRST build of a view builds its declared indexes without waiting for a stranger.
+/// `edge · PG` (pg17, pg18, pg19)
+///
+/// (a) one `REPEATABLE READ` transaction that has read a table this view has never seen, open on the
+/// target before the view exists and held open for the whole build; (b) corpus `B`, `lock_wait_s` 1,
+/// and a definition that declares three indexes: `i_total` plain, `u_owner` UNIQUE on the group key,
+/// and `u_dup` UNIQUE on `n`, whose values corpus `B` repeats. The table the view builds into is new
+/// and nobody has read it, yet `CREATE INDEX CONCURRENTLY` waits for every snapshot older than
+/// itself — that transaction's included, though it holds nothing of the table — so the build meets
+/// its `lock_timeout`, is retried, and meets it again: the state row sits in `building` for as long
+/// as the stranger is open, and the view first serves seconds after it ends (measured pg17: 10
+/// failed builds in 45 s, `ready` 15.8 s after the transaction committed).
+///
+/// * **(c) the view is `ready`** with that snapshot still open, and its table carries `i_total` and
+///   `u_owner`, both valid: the shadow table has no readers, so its statements are the plain ones
+///   and pay no wait for a snapshot of no concern to them.
+/// * **(d) a UNIQUE the rows violate is refused once**: the view is `ready` without `u_dup`, the
+///   record names it with the server's duplicate key in ONE ERROR line, and the plain build leaves
+///   nothing INVALID behind it — the same refusal rule as the online form, with no leftover to sweep.
+/// * **(e) the view serves all the while**: a row written on the source arrives, and the state row
+///   stays `ready`.
+/// * **(f) nothing ever waited**: no `gave up after waiting` WARN in the log, the line a statement
+///   leaves when it dies at its lock bound — the wait belongs to a live table, where readers are the
+///   reason `CONCURRENTLY` is there at all.
+#[test]
+fn idx_pg_first_build_waits_for_no_stranger() {
+    scenario("idx_pg_first_build_waits_for_no_stranger", |ctx| async move {
+        let Some(servers) = pg::servers_or_skip(&ctx.test) else {
+            return Ok(());
+        };
+        for server in servers {
+            pg_first_build_leg(&ctx, &server).await?;
+        }
+        Ok(())
+    });
+}
+
+/// One PostgreSQL major of [`idx_pg_first_build_waits_for_no_stranger`].
+async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
+    const CASE: &str = "PG-first-build";
+    const VIEW: &str = "item_totals";
+
+    pg::leg_ran(&ctx.test, CASE, server);
+    let tag = format!("idx_pg_first_{}", server.flavor);
+    let pgdb = pg::new_pg_db(server, &tag).await?;
+    let schema = pgdb.schema.clone();
+    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let mut ov = ov_refs(&env);
+    // The bound one parked statement dies at (tests/common/pg.rs, src/config.rs): one second, so a
+    // build that waits cannot hide behind the 60 s a session carries by default.
+    ov.push(("LAZYVIEW_TEST_LOCK_WAIT_S", "1"));
+
+    // (a) the stranger, and the snapshot it keeps.
+    let cl = pgdb.client().await?;
+    cl.batch_execute(
+        "CREATE TABLE public.stranger (a int);
+         INSERT INTO public.stranger SELECT g FROM generate_series(1, 50) g",
+    )
+    .await?;
+    let holder = pgdb.client().await?;
+    holder
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    let rows: i64 = holder
+        .query_one("SELECT count(*) FROM public.stranger", &[])
+        .await?
+        .get(0);
+    let pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+
+    // (b) the view and its three declarations, all in the one definition: this is the FIRST build,
+    // there is no live table whose copy of a name could collide with it.
+    let mut spec = ViewSpec::new(VIEW, Kind::Incremental, SEL_TOTALS);
+    spec.definition = script(
+        VIEW,
+        SEL_TOTALS,
+        &[
+            "CREATE INDEX i_total ON item_totals (total)",
+            "CREATE UNIQUE INDEX u_owner ON item_totals (owner_id)",
+            // `n` is the number of rows per owner: corpus `B` gives 2, 2, 1, so the rows refuse it.
+            "CREATE UNIQUE INDEX u_dup ON item_totals (n)",
+        ],
+    );
+    let spec = spec.with_targets("pg");
+    let (_db, mut eng, mut sc) = open(ctx, &tag, B, &spec, &ov).await?;
+
+    // (c) `ready`, both buildable indexes valid, (a) still open.
+    settle(&mut eng, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
+    let got = pg_idx(&cl, &schema, VIEW).await?;
+    ensure!(
+        pg_has(&got, &["total"], false).is_some() && pg_has(&got, &["owner_id"], true).is_some(),
+        "{CASE} (c) [{}]: the first build made `{VIEW}` `ready` without the indexes its definition \
+         declares: {got:?}. The transaction of pid {pid} (it read {rows} rows of `public.stranger`) \
+         is still open: a CREATE INDEX CONCURRENTLY waits for every snapshot older than itself, and \
+         a table nobody has read yet has no reader to buy that wait for",
+        server.flavor,
+    );
+
+    // (d) the declaration the rows refuse: recorded once, the build goes on without it.
+    let rec =
+        expect_recorded(&mut eng, &mut sc, CASE, VIEW, "pg", &["u_dup"], &["duplicate key"]).await?;
+    ensure!(
+        rec.iter().all(|f| f.index != "i_total" && f.index != "u_owner"),
+        "{CASE} (d) [{}]: the record refuses more than the UNIQUE the rows violate: {rec:?}",
+        server.flavor,
+    );
+    let got = pg_idx(&cl, &schema, VIEW).await?;
+    ensure!(
+        pg_has(&got, &["n"], true).is_none(),
+        "{CASE} (d) [{}]: the refused `u_dup` is on the table after all: {got:?}",
+        server.flavor,
+    );
+    let invalid = pg_invalid(&cl, &schema, VIEW).await?;
+    ensure!(
+        invalid.is_empty(),
+        "{CASE} (d) [{}]: a refused build left INVALID index(es) {invalid:?} on `{VIEW}`: a plain \
+         CREATE INDEX is one transaction, so nothing of a refused one stays on the table to be \
+         swept",
+        server.flavor,
+    );
+
+    // (e) the view serves while the stranger holds its snapshot.
+    exec(&mut sc, "INSERT INTO items VALUES (301,3,1.25)").await?;
+    wait_until("a row written meanwhile", t_catchup(), || async {
+        let sql = format!(
+            "SELECT count(*) FROM \"{schema}\".\"{VIEW}\" WHERE owner_id = 3 AND total >= 9.00"
+        );
+        Ok(pg::pg_count(&cl, &sql).await? == 1)
+    })
+    .await?;
+    settle(&mut eng, &mut sc, CASE, VIEW, "pg", "ready", t_ready()).await?;
+
+    // (f) the pass never waited.
+    let said = warn_lines(&eng.log_path, "gave up after waiting")?;
+    ensure!(
+        said == 0,
+        "{CASE} (f) [{}]: the first build's index pass died at its lock bound {said} time(s) — the \
+         WARN line `gave up after waiting` is what such a statement leaves. The snapshot of pid \
+         {pid} is not the new table's concern: nothing wrote that table and nobody read it",
+        server.flavor,
+    );
+
+    // The stranger never moved: the whole case ran beside its open snapshot.
+    let still: i64 = holder
+        .query_one("SELECT count(*) FROM public.stranger", &[])
+        .await?
+        .get(0);
+    ensure!(
+        still == rows,
+        "{CASE} [{}]: the transaction of pid {pid} is no longer the one this case opened",
+        server.flavor,
+    );
+    engineproc::measured(format!(
+        "{CASE} [{}]: `ready` with i_total and u_owner valid and u_dup refused once, all of it while \
+         the transaction of pid {pid} held its snapshot",
+        server.flavor,
+    ));
+    eng.stop().await?;
+    drop(holder);
+    drop(cl);
+    pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
+    Ok(())
+}
+
 /// Research seed 5 — a metadata-lock wait must not stall the writer.
 /// `research · MYF` (mysql, percona, mariadb)
 /// "online" DDL still takes a brief exclusive MDL at start and end; a long or idle transaction
