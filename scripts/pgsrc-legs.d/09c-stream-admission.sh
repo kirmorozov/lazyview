@@ -6,9 +6,14 @@
 # stream that cannot resume from its saved cursor must be ONE CLEAN STOP — one line the operator can
 # act on, the slot left exactly as it was, the views untouched, no rebuild — and never the two wrong
 # answers: never a silent resume and never a rebuild of lazyview's own choosing. `src/pgsrc/slot.rs`'s
-# lib tests pin the four verdicts and every sentence, because those are functions of a row and a
-# number; what only a live server can falsify is what this row runs, so each leg reads the effect back
-# out of pg_catalog rather than trusting the code that just produced it.
+# lib tests pin the verdicts (five, since a row that reports no flush position became one of them) and
+# every sentence, because those are functions of a row and a number; what only a live server can
+# falsify is what this row runs, so each leg reads the effect back out of pg_catalog rather than
+# trusting the code that just produced it. The reader asks the two gates in
+# `PgReader::connect` in one fixed order — `resume::verdict` on the cluster the saved cursor names,
+# then `slot::admission` on the row — both before `START_REPLICATION`, one function and one call site
+# each (lv-super's ruling of 2026-12-15), which is why three of the legs below refuse to let the SLOT
+# gate be the thing that stopped their stream.
 #
 #   - `pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made`: a saved cursor and no row of
 #     our name. The half that needs the server is the second assert — before S3c this reader CREATED the
@@ -32,7 +37,36 @@
 #     exactly the position the save covered and no further.
 #   - `pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor`: the negative case. The same gate
 #     that stops the three above must not stop an ordinary kill and restart on the same slot, or the fix
-#     would be the worse bug; the proof it resumed is the next transaction arriving whole.
+#     would be the worse bug; the proof it resumed is the next transaction arriving whole. Since the save
+#     side gained the cluster identity it also states WHAT a restart returns to: the leg persists a
+#     position through the reader's own `cursor_at`, reads that text back with `resume::saved`, asks
+#     `resume::verdict` on the server's own `IDENTIFY_SYSTEM` answer, and re-opens on exactly that claim —
+#     so save side and check side cannot each agree with their own fixture and disagree with each other.
+#   - `pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing`: the half the slot row
+#     CANNOT see, which is why the identity gate is not an extra. A cursor whose `[g=…]` names another
+#     `system_identifier` is refused while the same slot row answers `Usable` — asserted through the
+#     product's own `slot::admission`, so the stop cannot be the slot gate's doing. A base backup, a
+#     restored snapshot or a DSN that quietly reaches another container keeps the slot's name and its
+#     confirmed_flush_lsn while none of the WAL behind the saved position exists, and resuming on that
+#     row is a stream that starts at the slot's point and leaves views that report themselves fresh. The
+#     line names BOTH digit strings, and the row is read back unmoved: same positions, no active pid.
+#   - `pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_saves_it`: every status row
+#     written before a stream carried the field, and every row a human edited. The position is real and
+#     its cluster is unknown, so it is a stop — but a different line from the one above: nothing said
+#     here, we did, so the line names `_lazyview_status.binlog_cursor`, the column that has to save one.
+#   - `pgsrc_stream_an_older_cursor_without_a_timeline_resumes`: the line between a guard and a wall. A
+#     cursor with the cluster id and the database and NO timeline is every row written before this field
+#     existed; refusing those would stop every existing deployment on an upgrade for no safety at all —
+#     the identity HAS been compared, and the branch rule simply has no timeline to judge. So it resumes,
+#     and the first position this run saves carries the timeline the session answered, which is the fact
+#     the next restart's branch rule can judge.
+#   - `pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions`: the same verdict as the
+#     `pg_replication_slot_advance` leg above, reached the way a slot is really lost and made again —
+#     drop, recreate, commit NOTHING in between. Nothing has to happen for the danger to be real: the
+#     create answers its consistent point and the row prints it as confirmed_flush_lsn the moment the
+#     statement returns (measured on pg17.12: `0/30D1840`), which is the fact the four "NULL for a fresh
+#     slot" comments in `src/pgsrc/slot.rs` used to get wrong, and why a missing flush position is now a
+#     stop of its own rather than `Usable`.
 #   - `pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing`: the case the ack's ordering
 #     exists for, on its far side. The save is durable, the process dies before the ack, so the slot's
 #     confirmed_flush_lsn never moved and the WAL since is all still there. PostgreSQL restores a logical
@@ -67,11 +101,15 @@
 PGSRC_LEG=stream-admission
 PGSRC_MAJORS=(pg17 pg18 pg19)
 PGSRC_STRICT=pgsrc_
-PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_stream -- --color never --exact pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc_stream_a_long_backlog_passes_without_a_restart pgsrc_stream_a_flush_held_open_does_not_stop_the_reader pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving "
+PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_stream -- --color never --exact pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_saves_it pgsrc_stream_an_older_cursor_without_a_timeline_resumes pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc_stream_a_long_backlog_passes_without_a_restart pgsrc_stream_a_flush_held_open_does_not_stop_the_reader pgsrc_stream_a_dropped_read_keeps_the_relation_it_was_resolving "
 PGSRC_UNITS="pgsrc"
 PGSRC_LEGS=(
   "pgsrc_stream pgsrc_stream_a_missing_slot_is_a_clean_stop_and_no_slot_is_made pgsrc"
   "pgsrc_stream pgsrc_stream_a_slot_ahead_of_the_saved_cursor_stops_and_names_both_positions pgsrc"
+  "pgsrc_stream pgsrc_stream_a_cursor_naming_another_cluster_stops_and_touches_nothing pgsrc"
+  "pgsrc_stream pgsrc_stream_a_cursor_without_an_identity_stops_and_names_the_row_that_saves_it pgsrc"
+  "pgsrc_stream pgsrc_stream_an_older_cursor_without_a_timeline_resumes pgsrc"
+  "pgsrc_stream pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions pgsrc"
   "pgsrc_stream pgsrc_stream_save_then_ack_never_acks_past_a_saved_position pgsrc"
   "pgsrc_stream pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor pgsrc"
   "pgsrc_stream pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing pgsrc"
