@@ -2106,8 +2106,10 @@ impl Engine {
             },
         };
         let read = self.boundary.to_position();
+        // An adopted cursor still holds another server's position (#576): nothing is past it.
+        let ours = !self.foreign_start;
         for l in self.slots.iter_mut().filter_map(|s| s.live.as_mut()) {
-            let (lag, applied) = (&l.lag, l.dirty.is_empty());
+            let (lag, applied) = (&l.lag, ours && l.dirty.is_empty());
             l.own_reads.retain(|t, o| {
                 if lag.contains_key(t) {
                     return true;

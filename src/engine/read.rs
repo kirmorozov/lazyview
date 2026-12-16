@@ -460,21 +460,32 @@ impl Engine {
             }
             let ts = self.targets[t.as_str()].schema.clone();
             let timeout = self.cfg.target_timeout;
-            let r = match self.target_conn(t).await {
-                Ok(c) => {
-                    match tokio::time::timeout(
-                        timeout,
-                        c.read_materialized(&ts, table, layout, filter),
-                    )
-                    .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(anyhow!("timed out after {timeout:?}")),
+            let mut dialled = self.targets[t.as_str()].conn.is_none();
+            let r = loop {
+                let r = match self.target_conn(t).await {
+                    Ok(c) => {
+                        match tokio::time::timeout(
+                            timeout,
+                            c.read_materialized(&ts, table, layout, filter),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(anyhow!("timed out after {timeout:?}")),
+                        }
                     }
+                    Err(e) => Err(e),
+                };
+                Metrics::add(&self.metrics.mv_queries, 1);
+                // What cut the target's writes cut this session too, before the target came back:
+                // dialled anew once, because no other target can answer for this one.
+                let cut = alone && !dialled && r.as_ref().is_err_and(supervisor::is_conn_lost);
+                if !cut {
+                    break r;
                 }
-                Err(e) => Err(e),
+                self.targets.get_mut(t.as_str()).unwrap().conn = None;
+                dialled = true;
             };
-            Metrics::add(&self.metrics.mv_queries, 1);
             match r {
                 Ok(rows) => {
                     answered |= !alone;
@@ -560,13 +571,14 @@ impl Engine {
 
     /// The targets of this refresh of `table` that did not answer a materialized read only they
     /// could answer (#393, #811), as targets the refresh failed on before writing: it writes them
-    /// nothing, and [`Self::note_refresh`] owes them what they missed. Empty while every target
-    /// holds the same rows.
+    /// nothing, [`Self::note_refresh`] owes them what they missed, and each target's own retry takes
+    /// over as for a lost write (#785). Empty while every target holds the same rows.
     pub(super) fn unread_failed(
         &self,
         table: &str,
         targets: &[String],
     ) -> Vec<(String, anyhow::Error)> {
+        let replayed = self.replay_live(table).is_some();
         self.unread
             .iter()
             .filter(|(v, t)| v == table && targets.contains(t))
@@ -575,6 +587,11 @@ impl Engine {
                     "target {t}: its rows of `{table}` did not answer, and other targets may not \
                      hold the same ones; it is written nothing now and is owed what it missed"
                 );
+                // Inside the replay window it is owed the whole view, which is a build and no retry.
+                let e = match replayed {
+                    true => e,
+                    false => e.context(supervisor::TargetLost),
+                };
                 (t.clone(), e)
             })
             .collect()
