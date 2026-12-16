@@ -184,10 +184,60 @@ pub struct Lag {
     pub pos_diff: u64,
 }
 
+/// glibc's own account of this process's heap, in KiB. `VmRSS` mixes three things that mean different
+/// things: memory in use (growing is a leak or a cache without a bound), memory the allocator keeps after
+/// a free (the peak of something that is over), and the pages of the test binary.
+#[derive(Debug, Clone, Copy)]
+pub struct Heap {
+    /// Allocated and not freed, the blocks mapped one by one included.
+    pub used_kib: u64,
+    /// Freed, and kept by the allocator.
+    pub kept_kib: u64,
+}
+
+impl Heap {
+    /// `None` where the C library is not glibc.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn now() -> Option<Heap> {
+        /// `struct mallinfo2` of `malloc.h`, every field a `size_t`.
+        #[repr(C)]
+        struct Mallinfo2 {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        }
+        extern "C" {
+            fn mallinfo2() -> Mallinfo2;
+        }
+        // SAFETY: no argument, a plain struct by value, and glibc locks each arena while it sums them.
+        let m = unsafe { mallinfo2() };
+        Some(Heap {
+            used_kib: ((m.uordblks + m.hblkhd) / 1024) as u64,
+            kept_kib: (m.fordblks / 1024) as u64,
+        })
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub fn now() -> Option<Heap> {
+        None
+    }
+}
+
 /// One memory sample (§4): `VmRSS` plus the key-buffer gauges the checks watch.
 #[derive(Debug, Clone, Default)]
 pub struct MemRow {
     pub rss_kib: u64,
+    /// The heap behind `rss_kib`, read at the same moment.
+    pub heap: Option<Heap>,
+    /// Rows of the source's tables and of the views' tables: a heap that follows them holds rows.
+    pub rows: Option<(u64, u64)>,
     /// `/metrics` gauge `lazyview_inflight_rows` (`src/metrics.rs:109`).
     pub inflight_rows: u64,
     /// Sum of the per-view `ids_pending` (`src/stats.rs:308`).
@@ -946,9 +996,15 @@ async fn check_once(
         ),
         None => String::new(),
     };
+    let mut heap_note = mem.heap.map_or(String::new(), |h| {
+        format!(" (heap: {} in use, {} kept)", h.used_kib, h.kept_kib)
+    });
+    if let Some((source, views)) = mem.rows {
+        heap_note += &format!(", rows {source} source {views} views");
+    }
     let detail = format!(
         "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {}{}, \
-         lag {:.2}s, RSS {} KiB, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}, {} ms",
+         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}, {} ms",
         views.len(),
         rechecks,
         counter(&counters, "full_rebuilds"),
@@ -1416,6 +1472,9 @@ pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
 pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -> Result<MemRow> {
     let mut row = MemRow {
         rss_kib: vm_rss_kib()?,
+        heap: Heap::now(),
+        // A number for the reader, so a table that a rebuild swaps at this moment fails no check.
+        rows: table_rows(db, specs).await.ok(),
         inflight_rows: eng.metrics.inflight_rows_value(),
         ..Default::default()
     };
@@ -1439,6 +1498,37 @@ pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -
         }
     }
     Ok(row)
+}
+
+/// The rows of the source's tables and of the views' tables, counted.
+async fn table_rows(db: &Db, specs: &[ViewSpec]) -> Result<(u64, u64)> {
+    let mut c = db.conn().await?;
+    let tables = rows(
+        &mut c,
+        "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'",
+    )
+    .await?;
+    let (mut source, mut views) = (0, 0);
+    for t in tables.into_iter().filter_map(|r| r.into_iter().next()?) {
+        let view = specs.iter().any(|s| s.name == t);
+        // The engine's own tables and a view's tables under construction are neither.
+        let other = t.starts_with("_lazyview") || specs.iter().any(|s| t.starts_with(&s.name));
+        if other && !view {
+            continue;
+        }
+        let n = scalar(&mut c, &format!("SELECT COUNT(*) FROM `{t}`"))
+            .await?
+            .and_then(|n| n.parse::<u64>().ok())
+            .with_context(|| format!("no row count for {t}"))?;
+        if view {
+            views += n;
+        } else {
+            source += n;
+        }
+    }
+    c.disconnect().await.ok();
+    Ok((source, views))
 }
 
 /// The value of one Prometheus line of a `/metrics` body (`name{labels} value` or `name value`).
