@@ -1015,12 +1015,11 @@ fn sup_a_lost_target_is_one_line_not_one_per_view() {
 }
 
 /// A schema on a server of `family` for a case's second target, as its handle of that family and its
-/// DSN. `None`: the leg `leg` has no PostgreSQL server ([`pg_target_or_note`]).
+/// DSN. `None`: the leg has no PostgreSQL server ([`pg_target_or_note`]).
 async fn far_target(
     ctx: &Ctx,
     tag: &str,
     family: Family,
-    leg: &str,
 ) -> Result<Option<(Option<Db>, Option<pg::PgDb>, String)>> {
     Ok(match family {
         Family::Mysql => {
@@ -1031,7 +1030,7 @@ async fn far_target(
             None => None,
             Some(server) => {
                 let pgdb = pg::new_pg_db(&server, tag).await?;
-                pg::leg_ran(&ctx.test, leg, &server);
+                pg::leg_ran(&ctx.test, family.label(), &server);
                 Some((None, Some(pgdb.clone()), pgdb.dsn))
             }
         },
@@ -1061,7 +1060,7 @@ enum Dies {
 /// owed was kept.
 async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies) -> Result<()> {
     let leg = family.label();
-    let Some((far, pgdb, base)) = far_target(ctx, tag, family, leg).await? else {
+    let Some((far, pgdb, base)) = far_target(ctx, tag, family).await? else {
         return Ok(());
     };
     let upstream = endpoint::host_port(&base)?;
@@ -1227,7 +1226,7 @@ enum Missed {
     Retry,
 }
 
-/// #398: a version of a view that goes live without one of its targets owes that target the whole view.
+/// #846: a version of a view that goes live without one of its targets owes that target the whole view.
 /// `far` owes units at that moment, and no list of units names what the version changed: once it
 /// answers, the units alone must not count as caught up. A target that the definition no longer lists is
 /// owed nothing.
@@ -1243,7 +1242,7 @@ async fn missed_version_case(
     missed: Missed,
 ) -> Result<()> {
     let leg = format!("{} {missed:?}", family.label());
-    let Some((far_db, pgdb, base)) = far_target(ctx, tag, family, &leg).await? else {
+    let Some((far_db, pgdb, base)) = far_target(ctx, tag, family).await? else {
         return Ok(());
     };
     let upstream = endpoint::host_port(&base)?;
@@ -1440,7 +1439,7 @@ async fn missed_version_case(
     eng.stop().await
 }
 
-/// #398 ([`missed_version_case`]) over both target families. A red names every leg that failed.
+/// #846 ([`missed_version_case`]) over both target families. A red names every leg that failed.
 #[test]
 fn sup_a_version_that_misses_a_target_owes_it_the_view() {
     let name = "sup_a_version_that_misses_a_target_owes_it_the_view";

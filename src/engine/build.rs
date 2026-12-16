@@ -2024,7 +2024,7 @@ impl Engine {
 ///
 /// Any other target has the table of the version before. What it owed there were units of that version,
 /// and no list of units names what the new one changed: a new definition, or the rows a rebuild found
-/// without a key. So it owes the whole view (#398). With its units alone it was reported caught up on
+/// without a key. So it owes the whole view (#846). With its units alone it was reported caught up on
 /// the old table, and for good, because catching up also ends the `down` entry that would have had the
 /// table built again. An entry that the bound released stays released ([`Engine::lag_release`]).
 fn still_owed(
@@ -2975,7 +2975,7 @@ pub(super) mod tests {
         assert!(Engine::view_table_hits(&built, "db", &other, &pos(f3, 4)).is_empty());
     }
 
-    /// #398: who owes what once a version is live on `t1` alone. `t2` and `t3` were behind and have no
+    /// #846: who owes what once a version is live on `t1` alone. `t2` and `t3` were behind and have no
     /// part in it, `t4` was released by the bound, and the definition no longer lists `t5`.
     #[test]
     fn a_version_owes_the_whole_view_to_a_target_it_went_live_without() {

@@ -1536,7 +1536,7 @@ impl Engine {
     /// a `Lag` entry holds `all` from six sites only — this one, the two `live_begin` feeds (a
     /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), the
     /// targets an Incremental view's rebuild leaves out (`live_end`, #391), the targets a version goes
-    /// live without (`build::still_owed`, #398), and main's behind-flag
+    /// live without (`build::still_owed`, #846), and main's behind-flag
     /// seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
     /// them ever reaches `refresh`: what the whole view is owed to ONE target, the streamed build
     /// delivers ([`Self::lag_build`]), because `refresh`'s `dirty.all` arm collects the view in
