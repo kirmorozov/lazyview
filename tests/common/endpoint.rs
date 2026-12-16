@@ -15,6 +15,10 @@
 //! [`Endpoint::answer`] ends the silence without cutting it: the connects that wait go through
 //! (#811), so a test holds a client between what it did before its connect and what it does after.
 //!
+//! [`Endpoint::hold`] parks ONE kind of statement on its way to a server that answers
+//! everything else, so a test can hold an index build for as long as it likes with no lock on the
+//! server and no table large enough to be slow (#806).
+//!
 //! The name runs on a runtime of its own, the way a VIP runs on hardware of its own. The test
 //! waits for an engine with blocking calls ([`super::engineproc::EngineProc::stop`] and its
 //! `wait_exit`), which hold a worker of the scenario runtime for seconds; a relay task parked in
@@ -23,8 +27,10 @@
 //! beat timed out through it). Nothing the test thread does can stall a name on its own threads.
 
 use super::*;
+use std::io;
 use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -40,13 +46,59 @@ struct Relays {
     accepted: u64,
 }
 
+/// The statements [`Endpoint::hold`] parks: which ones (`None` = none), and the text of every one
+/// it has parked so far.
+struct Gate {
+    needle: watch::Sender<Option<String>>,
+    parked: StdMutex<Vec<String>>,
+}
+
 /// One name, one server behind it at a time. Dropping it closes the name and every relay.
 pub struct Endpoint {
     port: u16,
     relays: Arc<StdMutex<Relays>>,
+    gate: Arc<Gate>,
     /// The name's own runtime (see the module doc). `None` only inside `drop`, which shuts it
     /// down without blocking: a runtime dropped inside the scenario's async task would panic.
     rt: Option<Runtime>,
+}
+
+/// The client's half of a relay: every byte goes to the server, what the client `said` before there
+/// was one first, except that a statement the gate holds waits here. The client gets no answer and
+/// its connection stays open, which is all it can see of a statement the server is still working on.
+/// A client that goes away meanwhile takes its statement with it: the server never sees it.
+///
+/// The text is looked for in what one read brought, whatever the protocol: a client writes a
+/// statement at once and then waits. One the gate missed shows as nothing in [`Endpoint::parked`].
+async fn to_server(
+    mut said: Vec<u8>,
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    gate: &Gate,
+) -> io::Result<()> {
+    let mut needle = gate.needle.subscribe();
+    loop {
+        let held = {
+            let w = needle.borrow();
+            let at = |w: &String| said.windows(w.len()).position(|b| b == w.as_bytes());
+            w.as_ref().and_then(at)
+        };
+        if let Some(i) = held {
+            let text = String::from_utf8_lossy(&said[i..]).into_owned();
+            gate.parked.lock().unwrap().push(text);
+            let mut byte = [0u8; 1];
+            tokio::select! {
+                _ = async { needle.wait_for(|w| w.is_none()).await.is_ok() } => {}
+                // A client that waits for its answer sends nothing, so this is its close.
+                _ = from.peek(&mut byte) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            }
+        }
+        to.write_all(&said).await?;
+        said.clear();
+        if from.read_buf(&mut said).await? == 0 {
+            return to.shutdown().await;
+        }
+    }
 }
 
 /// `host:port` of a `mysql://user:pass@host:port/db?...` DSN.
@@ -80,7 +132,11 @@ impl Endpoint {
             open: Vec::new(),
             accepted: 0,
         }));
-        let shared = relays.clone();
+        let gate = Arc::new(Gate {
+            needle: watch::Sender::new(None),
+            parked: StdMutex::default(),
+        });
+        let (shared, held) = (relays.clone(), gate.clone());
         rt.spawn(async move {
             let Ok(listener) = TcpListener::from_std(listener) else {
                 return;
@@ -90,9 +146,10 @@ impl Endpoint {
             while let Ok((mut down, _)) = listener.accept().await {
                 let mut r = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let mut upstream = r.upstream.subscribe();
+                let gate = held.clone();
                 let relay = tokio::spawn(async move {
                     // What the client says into the silence, for the server that answers after it.
-                    let mut said = Vec::new();
+                    let mut said = Vec::with_capacity(16 * 1024);
                     let to = loop {
                         let to = upstream.borrow_and_update().clone();
                         if let Some(to) = to {
@@ -104,10 +161,13 @@ impl Endpoint {
                             _ = upstream.changed() => {}
                         }
                     };
-                    if let Ok(mut up) = TcpStream::connect(&to).await {
-                        if up.write_all(&said).await.is_ok() {
-                            let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
-                        }
+                    if let Ok(up) = TcpStream::connect(&to).await {
+                        let (dr, mut dw) = down.into_split();
+                        let (mut ur, uw) = up.into_split();
+                        let _ = tokio::try_join!(to_server(said, dr, uw, &gate), async {
+                            tokio::io::copy(&mut ur, &mut dw).await?;
+                            dw.shutdown().await
+                        });
                     }
                 });
                 r.open.retain(|(_, h)| !h.is_finished());
@@ -119,6 +179,7 @@ impl Endpoint {
         Ok(Endpoint {
             port,
             relays,
+            gate,
             rt: Some(rt),
         })
     }
@@ -131,6 +192,24 @@ impl Endpoint {
     /// `base` with its host and port replaced by this name.
     pub fn dsn(&self, base: &str) -> Result<String> {
         super::toxi::dsn_via_proxy(base, self.port)
+    }
+
+    /// From now on a statement that contains `needle` waits here, on whatever connection it comes,
+    /// until [`Self::release`]. Everything else passes, so the server behind the name keeps
+    /// answering (the engine's liveness probes included) and holds no lock for the parked statement.
+    pub fn hold(&self, needle: &str) {
+        self.gate.needle.send_replace(Some(needle.to_string()));
+    }
+
+    /// The parked statements go on to the server, and nothing is held any more.
+    pub fn release(&self) {
+        self.gate.needle.send_replace(None);
+    }
+
+    /// Every statement parked since the name was opened, in order and from its needle on: the proof
+    /// that one arrived, and what it said.
+    pub fn parked(&self) -> Vec<String> {
+        self.gate.parked.lock().unwrap().clone()
     }
 
     /// The failover: from now on a new connection reaches `upstream`, and every open connection

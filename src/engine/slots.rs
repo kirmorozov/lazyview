@@ -433,6 +433,7 @@ pub(super) mod tests {
             decl_due: None,
             decl_round: None,
             decl_fails: 0,
+            idx_waits: Default::default(),
             decl_pending: false,
             decl_refused: Vec::new(),
             decl_ignored: Vec::new(),

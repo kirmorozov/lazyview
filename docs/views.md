@@ -854,17 +854,20 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    sent again at a recheck or after a restart. Nothing joins `failed_indexes`, which is keyed by a
    declaration statement a hand-made index never had: the refusal is said, not tracked. The entries
    the pass did not refuse stay in the record and are created by the next pass (#627).
-3. **Every start.** The resume takes the same turn the live pass takes, on the pass's own
-   connection (`try_resume`, [`src/engine/startup.rs`](../src/engine/startup.rs)): an index the definition declares and the table
-   does not carry is built; one lazyview built and the definition no longer declares is dropped;
-   and the hand-made indexes a rebuild of the previous run read off the table it replaced and had
-   not created yet are created from `_lazyview_state.carry_indexes`, with the one line above
-   naming them. On a PostgreSQL target a start only reads the table's index set and records what it
-   lacks in `pending_indexes`; the statements are the live pass's, sent while the service already
-   serves (`reconcile_target`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)). `CREATE INDEX
-   CONCURRENTLY` and `DROP INDEX CONCURRENTLY` wait for other sessions' transactions, up to the
-   session's `lock_timeout` (60 s) per statement, and a start that waited with them would answer
-   nothing for that long ([`prepare_session`](../src/target/decls.rs), #782). A declaration the target
+3. **Every start.** A start reads the index set of each table it resumes and records what the
+   table lacks in `pending_indexes`. It sends no index statement, on any family
+   (`record_owed_at_start`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)): an online build
+   takes as long as the table is large, on PostgreSQL `CREATE INDEX CONCURRENTLY` and `DROP INDEX
+   CONCURRENTLY` also wait for other sessions' transactions, up to the session's `lock_timeout`
+   (60 s) per statement ([`prepare_session`](../src/target/decls.rs)), and a start that waited
+   would answer nothing for that long (#782, #806). The statements are the live pass's, whose
+   first round runs as soon as the stream does, while the service already serves: an index the
+   definition declares and the table does not carry is built; one lazyview built and the
+   definition no longer declares is dropped; and the hand-made indexes a rebuild of the previous
+   run read off the table it replaced and had not created yet are created from
+   `_lazyview_state.carry_indexes`, with the one line above naming them. So after a restart a view
+   may serve for a while without an index it declares, and its queries are slower until the build
+   ends; its state row and `GET /stats` list the index as pending until then. A declaration the target
    refused is not tried again — its `failed_indexes` record says so — but it is said again: one
    `ERROR` line per broken declaration per target, in the same words the pass used when the
    declaration first appeared, so grepping one phrase finds both
@@ -875,9 +878,9 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    declaring; a hand-dropped declared index is no error, the next pass simply puts it back. The
    period's read is ONE query per target — the whole index set of the tables lazyview owns there,
    covering every view routed at it — so a view added to a target adds work to that one read and
-   no read of its own (`mysql_index_set`, [`src/target/decls.rs`](../src/target/decls.rs), and
-    `target_index_sets` with `idx_next_due`,
-   [`src/engine/indexes.rs`](../src/engine/indexes.rs)). Every
+   no read of its own (`index_sets`, [`src/target/decls.rs`](../src/target/decls.rs), asked by
+   `idx_turn`, [`src/engine/reconcile.rs`](../src/engine/reconcile.rs), on the grid of
+   `idx_next_due`, [`src/engine/indexes.rs`](../src/engine/indexes.rs)). Every
    live view is asked, an empty declared set included, even while the source is idle: the view's
    own deadline wakes the loop for its index round, because on an idle source nothing else would
    bring the recheck round (`flush_deadline`, [`src/engine/flush.rs`](../src/engine/flush.rs)).
@@ -897,6 +900,31 @@ something (`declared index reconcile got no answer, retrying in …`;
 `idx_finish`,
    [`src/engine/reconcile.rs`](../src/engine/reconcile.rs)), nothing at all for a view that declares nothing
 (`idx_finish`, [`src/engine/reconcile.rs`](../src/engine/reconcile.rs)).
+
+The view keeps taking writes while one of its indexes is built. Measured on a 1,000,000-row view
+table on a loaded host, with one writer that sent each row as soon as the last one had reached the
+view: the median write landed after 61 to 66 ms on MySQL 8.4 and MariaDB 11.4, during builds of 24
+to 66 s. Single writes took longer, up to 1.3 s on MySQL 8.4 and 5.3 s on MariaDB 11.4. That
+includes the MariaDB table that carries a `FULLTEXT`, where the statement cannot say `LOCK=NONE`.
+
+Declared indexes on a **live** PostgreSQL table are built with `CREATE INDEX CONCURRENTLY` and
+dropped with `DROP INDEX CONCURRENTLY`, one statement per round trip
+([`converge_declarations`](../src/target/postgres.rs)); only the shadow-table path uses a plain
+`CREATE INDEX` batch. A concurrent build waits inside its own statement for the sessions whose
+locks and snapshots predate it. PostgreSQL's build asks for `SHARE UPDATE EXCLUSIVE`, so neither
+writers nor readers queue behind it — unlike MySQL's online-DDL metadata lock, it cannot stall the
+target's ingestion. What it can do is hold the target's single index-DDL connection, and the
+engine does not cut a statement that is merely slow
+([`while_answering`](../src/supervisor.rs)): the only thing between one parked build and the whole
+target's index service is the session `lock_timeout` that
+[`session_setup`](../src/target/postgres.rs) sets from `lock_wait_s`. A build that gives up that
+wait (SQLSTATE 55P03) leaves an `INVALID` index behind, which is not a verdict —
+[`is_refusal`](../src/target/decls.rs) excludes 55P03 — so the pass drops the unfinished index at
+once when it can, pauses that index, and builds it again after the pause. The case
+`idx_pg_index_ddl_lock_wait_does_not_stall_writes` pins that whole arc: a build parked behind
+another session's lock leaves on the configured bound while the target's other view still gets its
+index and both view tables keep taking writes, and once the lock is free the owed declaration
+converges with nothing `INVALID` left.
 
 ### What lazyview reads and ignores
 
@@ -1092,6 +1120,31 @@ Three readouts say the same thing:
 | `GET /stats` | `pending_indexes` (the same list, with each entry's `target`) and `pending_index_count` ([/stats](operations.md#per-view-update-statistics)) |
 | `GET /metrics` | `lazyview_view_pending_indexes{view="<schema>.<view>"}`, the count as a series ([metrics](operations.md#metrics)) |
 
+**On PostgreSQL, a long transaction anywhere in the database can keep an index from being
+finished.** `CREATE INDEX CONCURRENTLY` builds the index and then waits until every transaction
+with an older snapshot has ended: a `pg_dump`, a long report, a session left `idle in transaction`.
+It does not matter whether that transaction reads the view. After 60 s (the session's
+`lock_timeout`) the statement gives up and the server has thrown the build away. lazyview drops
+the unfinished index at once, so that writes do not pay for it, and tries again later: after 1
+minute, then 2, 4, 8, 16 and from there every 30 minutes. The pause belongs to that one index on
+that one target. The view's other indexes are not held back, and a changed declaration is tried at
+once. A restart tries once and starts over with the short pause.
+
+The view is served and maintained without the index meanwhile, and the index stays in
+`pending_indexes`. The log says it once, at WARN, with what to look at:
+
+```
+index `i_total` of view `item_totals` is not built on target pg: its statement gave up after waiting 60s for the
+transaction of pid 4711, open for 312 s. The view is maintained without the index. lazyview tries again in 60s and doubles
+the pause after every attempt, up to 1800s; this is said once, until the index is built
+```
+
+The pid is the transaction with the oldest snapshot in `pg_stat_activity` at that moment. Its age
+needs `pg_read_all_stats` when it belongs to another role; without it the line gives the pid alone.
+An INFO line says when the index is built. After the transaction has ended that can take up to 30
+minutes; a restart of lazyview tries at once ([`IdxWaits`](../src/engine/reconcile.rs),
+[`converge_indexes`](../src/target/postgres.rs), #807).
+
 A record whose write did not land (the target was not writable, the instance lost the lock) stays
 owed in memory and is written again by the next pass. **A declaration is never in both records at
 once: failed wins** (#469's [`idx_failed_named`](../src/engine/mod.rs)). A declaration the target
@@ -1100,7 +1153,8 @@ is written (the names already recorded failed are filtered out) nor afterwards (
 records a new failure takes that index out of the target's pending record on the spot).
 `pending_index_count` above `0` for a view that keeps it is worth a look: a `FULLTEXT` still
 waiting on its rebuild, or a statement waiting on a reader that never lets go of the table's
-metadata lock.
+metadata lock, or, on PostgreSQL, an index that waits for an old transaction (the WARN above names
+its pid).
 
 Appending a declaration to a definition never rebuilds the view: the index set is reconciled
 online. This holds when the definition was written with a trailing `;`, and when the append

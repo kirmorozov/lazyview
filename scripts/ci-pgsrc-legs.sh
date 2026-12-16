@@ -152,6 +152,7 @@ PGSRC_LEGS_PINNED=(
   cursor
   ddl-check
   export-snapshot
+  failover-promote
   fence
   flags
   generic
@@ -181,7 +182,6 @@ PGSRC_LEGS_PINNED=(
   transport-tls-pg17-tls
   truncation
 )
-
 
 die() { echo "::error::$*" >&2; exit 1; }
 
