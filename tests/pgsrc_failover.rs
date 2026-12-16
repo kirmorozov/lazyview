@@ -36,6 +36,7 @@
 mod common;
 
 use common::pg_ha;
+use tokio_postgres::error::SqlState;
 
 /// Rows written and fully consumed on the primary before the promotion.
 const BATCH_A: i64 = 400;
@@ -240,9 +241,25 @@ async fn pgsrc_failover_failover_slot_resumes_after_promotion() {
          slot must WAIT for that standby's confirmation (which is why the operator's fix below is \
          part of the promotion, not an optimization)",
     );
+    // 57014 (query_canceled) is the SHAPE of "the server canceled this because it was still waiting", and
+    // the message says which timer fired. tokio-postgres's `Error` prints only "db error" and does not
+    // chain its source (the DB message lives on the downcastable DbError), so the message is read from
+    // `as_db_error()` — comparing Display would compare the word "db error".
+    let db_msg = waited
+        .as_db_error()
+        .map(|e| e.message().to_string())
+        .unwrap_or_default();
+    assert_eq!(
+        waited.code(),
+        Some(&SqlState::QUERY_CANCELED),
+        "the resumed slot's first read failed for a reason other than being canceled while waiting: \
+         {db_msg:?} (code {:?})",
+        waited.code()
+    );
     assert!(
-        waited.to_string().contains("statement timeout"),
-        "the resumed slot's first read failed for a reason other than waiting: {waited}"
+        db_msg.contains("statement timeout"),
+        "the read was canceled by something other than the statement timeout, so it did not wait on \
+         the vanished standby: {db_msg:?}"
     );
     drop(stuck);
 

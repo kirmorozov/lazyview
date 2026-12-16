@@ -395,6 +395,17 @@ services:
   # collide with a pg17/pg18/pg19 run. Every volume is named (no host bind mount: the pair leaves
   # nothing on the host but the named volumes `down -v` drops). Image = the SAME digest the single
   # server of that major pins, so the promotion is proven on the exact build CI runs (matrix rule).
+  # Each major mounts its data volume where that major's OWN single-server service mounts it, because
+  # that is where the image's PGDATA lives: pg17 at /var/lib/postgresql/data (its PGDATA, which is also
+  # the image's declared VOLUME — mounting above it there would make Docker answer PGDATA with an
+  # ANONYMOUS volume, and the standby's copy would be written to a volume nobody named), PG18+ at the
+  # parent /var/lib/postgresql (PG18+ moved the cluster to $PGDATA/<major>/docker and refuses a volume at
+  # .../data — see the pg18 note above). So each init container names the one path its major has
+  # (`D=` the cluster dir, `HBA=` the same under the primary's second mount) rather than deriving one.
+  # The init container also chowns the volume's MOUNT TARGET (`W=`), not just the cluster dir: the PG18+
+  # image runs its entrypoint as the postgres user, and `pg_basebackup -D <mount>/18/docker` creates that
+  # parent as root — chowning only the cluster left the standby's postmaster unable to start, with
+  # `mkdir: cannot create directory '/var/lib/postgresql/18': Permission denied`.
   # Memory is small on purpose (the host is shared): each container is capped well under the single
   # server's 1 GiB. See the PR body for the measured idle footprint of one pair.
 
@@ -472,19 +483,18 @@ services:
         set -e;
         PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg17-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
         timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg17-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
-        H=/mnt/lv-primary;
+        H=/mnt/lv-primary; D=/var/lib/postgresql/data; W=/var/lib/postgresql/data;
         HBA="$$H/pg_hba.conf";
-        [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
         grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg17') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg17')";
         psql "$$PSQL" -qc "ALTER SYSTEM SET sync_replication_slots = on" >/dev/null;
         psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg17'" >/dev/null;
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
-        b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
-        A=/var/lib/postgresql/data/postgresql.auto.conf;
+        b=0; until test -s "$$D/PG_VERSION" || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg17-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D "$$D" -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find "$$D" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=$$D/postgresql.auto.conf;
         printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg17\n' >> "$$A";
-        chown -R 999:999 /var/lib/postgresql/data
+        chown -R 999:999 "$$W"
     healthcheck:
       disable: true
     shm_size: 64mb
@@ -573,19 +583,18 @@ services:
         set -e;
         PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg18-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
         timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg18-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
-        H=/mnt/lv-primary;
-        HBA="$$H/pg_hba.conf";
-        [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
+        H=/mnt/lv-primary; D=/var/lib/postgresql/18/docker; W=/var/lib/postgresql;
+        HBA="$$H/18/docker/pg_hba.conf";
         grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg18') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg18')";
         psql "$$PSQL" -qc "ALTER SYSTEM SET sync_replication_slots = on" >/dev/null;
         psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg18'" >/dev/null;
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
-        b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
-        A=/var/lib/postgresql/data/postgresql.auto.conf;
+        b=0; until test -s "$$D/PG_VERSION" || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg18-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D "$$D" -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find "$$D" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=$$D/postgresql.auto.conf;
         printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg18\n' >> "$$A";
-        chown -R 999:999 /var/lib/postgresql/data
+        chown -R 999:999 "$$W"
     healthcheck:
       disable: true
     shm_size: 64mb
@@ -667,19 +676,18 @@ services:
         set -e;
         PSQL="postgres://lv:lv@${PGHA_PRIMARY_HOST:-pg19-ha-primary}:${PGHA_PRIMARY_PORT:-5432}/lvtest";
         timeout 120 bash -c "until pg_isready -q -h ${PGHA_PRIMARY_HOST:-pg19-ha-primary} -p ${PGHA_PRIMARY_PORT:-5432} -U lv -d lvtest; do sleep 1; done";
-        H=/mnt/lv-primary;
-        HBA="$$H/pg_hba.conf";
-        [ -f "$$HBA" ] || HBA="$$H/data/pg_hba.conf";
+        H=/mnt/lv-primary; D=/var/lib/postgresql/19/docker; W=/var/lib/postgresql;
+        HBA="$$H/19/docker/pg_hba.conf";
         grep -qE '^host[[:space:]]+replication[[:space:]]+all[[:space:]]+all([[:space:]]|$)' "$$HBA" || printf 'host replication all all scram-sha-256\n' >> "$$HBA";
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
         psql "$$PSQL" -v ON_ERROR_STOP=1 -c "SELECT pg_create_physical_replication_slot('lvha_standby_pg19') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='lvha_standby_pg19')";
         psql "$$PSQL" -qc "ALTER SYSTEM SET sync_replication_slots = on" >/dev/null;
         psql "$$PSQL" -qc "ALTER SYSTEM SET synchronized_standby_slots = 'lvha_standby_pg19'" >/dev/null;
         psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null;
-        b=0; until test -s /var/lib/postgresql/data/PG_VERSION || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D /var/lib/postgresql/data -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find /var/lib/postgresql/data -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
-        A=/var/lib/postgresql/data/postgresql.auto.conf;
+        b=0; until test -s "$$D/PG_VERSION" || pg_basebackup -d 'host=${PGHA_PRIMARY_HOST:-pg19-ha-primary} port=${PGHA_PRIMARY_PORT:-5432} user=lv password=lv dbname=lvtest' -D "$$D" -X stream -R; do b=$$((b+1)); [ $$b -lt 40 ] || { echo 'pg-ha init: pg_basebackup never connected (replication hba not active)' >&2; exit 1; }; psql "$$PSQL" -qc 'select pg_reload_conf()' >/dev/null; find "$$D" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; sleep 1; done;
+        A=$$D/postgresql.auto.conf;
         printf 'sync_replication_slots = on\nsynchronized_standby_slots = lvha_standby_pg19\n' >> "$$A";
-        chown -R 999:999 /var/lib/postgresql/data
+        chown -R 999:999 "$$W"
     healthcheck:
       disable: true
     shm_size: 64mb
