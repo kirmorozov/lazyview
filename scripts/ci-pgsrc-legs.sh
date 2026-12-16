@@ -137,7 +137,7 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 # PGSRC_LEGS_EXPECTED overrides the set for THIS SCRIPT's --self-test fixture tree only (the fixtures
 # are four legs of their own; CI never sets it). Setting it EMPTY asks for no leg at all -- it does not
 # switch the pin off, it makes every real leg an unexpected one.
-PGSRC_LEGS_PINNED='build-read boundaries cursor ddl-check export-snapshot fence flags
+PGSRC_LEGS_PINNED='build-read boundaries cursor ddl-check export-snapshot failover-promote fence flags
   generic items metrics pg-source-tests pgsrc-catalog pgsrc-fn-vocab pgsrc-group-scope
   pgsrc-jsonb-units pgsrc-walsender-tests preflight publication-truncate quiet-source ready
   resume-identity resume-verdict-code row-decode row-image-layout slot slot-lost smoke
