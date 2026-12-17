@@ -825,6 +825,8 @@ pub struct SilentLink {
     heard: Shared<Vec<String>>,
     finished: Shared<Vec<Finished>>,
     hold: std::sync::Arc<Hold>,
+    /// When a byte last passed the link, either way.
+    passed: Shared<Instant>,
     conns: Shared<Vec<tokio::task::JoinHandle<()>>>,
     accept: tokio::task::JoinHandle<()>,
 }
@@ -872,15 +874,16 @@ impl SilentLink {
             of: Default::default(),
             at: tokio::sync::watch::Sender::new(HoldAt::Open),
         });
+        let passed = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
         let conns: Shared<Vec<tokio::task::JoinHandle<()>>> = Default::default();
         let (g, h, c) = (generation.clone(), heard.clone(), conns.clone());
-        let (f, held) = (finished.clone(), hold.clone());
+        let (f, held, p) = (finished.clone(), hold.clone(), passed.clone());
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = l.accept().await {
                 // The generation this connection belongs to: a silence ends it, not the ones after.
                 let born = g.load(Ordering::SeqCst);
                 let (g, h, upstream) = (g.clone(), h.clone(), upstream.clone());
-                let (f, held) = (f.clone(), held.clone());
+                let (f, held, p) = (f.clone(), held.clone(), p.clone());
                 let task = tokio::spawn(async move {
                     let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
                         return;
@@ -897,9 +900,10 @@ impl SilentLink {
                             wire.clone(),
                             Side::Engine(h),
                             &f,
-                            &held
+                            &held,
+                            &p
                         ),
-                        silent_pipe(sr, cw, born, g, wire, Side::Server, &f, &held)
+                        silent_pipe(sr, cw, born, g, wire, Side::Server, &f, &held, &p)
                     );
                 });
                 c.lock().unwrap().push(task);
@@ -911,6 +915,7 @@ impl SilentLink {
             heard,
             finished,
             hold,
+            passed,
             conns,
             accept,
         })
@@ -944,6 +949,17 @@ impl SilentLink {
     /// The statements the engine had begun before the silence and executed after it.
     pub fn finished(&self) -> Vec<Finished> {
         self.finished.lock().unwrap().clone()
+    }
+
+    /// Waits until nothing has passed the link for `idle`. No event says that an engine has nothing
+    /// more to say, but a statement that its write gate has let through is sent at once: with `idle`
+    /// longer than the time between two saves, none is under way and none is due.
+    pub async fn quiet_for(&self, idle: Duration, bound: Duration) -> Result<()> {
+        wait_until("the control link to fall quiet", bound, || {
+            let quiet = self.passed.lock().unwrap().elapsed() >= idle;
+            async move { Ok(quiet) }
+        })
+        .await
     }
 
     /// Closes every connection open through the link, so that the engine opens new ones, on which no
@@ -1027,6 +1043,7 @@ async fn silent_pipe(
     side: Side,
     finished: &Shared<Vec<Finished>>,
     hold: &Hold,
+    passed: &Shared<Instant>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = vec![0u8; 16 * 1024];
@@ -1034,6 +1051,7 @@ async fn silent_pipe(
     loop {
         let n = from.read(&mut buf).await.unwrap_or(0);
         let silenced = now.load(std::sync::atomic::Ordering::SeqCst) != born;
+        *passed.lock().unwrap() = Instant::now();
         unread.extend_from_slice(&buf[..n]);
         let mut through = Vec::new();
         let mut keep_back = false;

@@ -54,6 +54,9 @@ use std::time::{Duration, Instant};
 const T_BOOT: Duration = Duration::from_secs(120);
 /// The binlog stream opening, and the drain a kill or a cut leaves behind.
 const T_STREAM: Duration = Duration::from_secs(150);
+/// The time between two position saves of these engines (`LAZYVIEW_POSITION_PERSIST_MS` in
+/// [`engine_env`]).
+const T_SAVE: Duration = Duration::from_millis(500);
 /// How long a replaced process gets to prove it wrote nothing (one lock beat is 1 s).
 const T_FENCE: Duration = Duration::from_secs(40);
 /// How long an armed `reset_peer` gets to show up in the engine's own reconnect counters. The RST
@@ -543,6 +546,19 @@ fn sigstop_takeover(mid_statement: bool) {
             .await?;
             c.disconnect().await.ok();
             meta_link.held(T_BOOT).await?;
+        } else {
+            // Applied is not saved: the engine saves its position right after the flush that applied
+            // the backlog, so a freeze at this moment falls next to a save, or into one (measured: 8 to
+            // 27 ms after it). It has to fall where nothing is under way on the control session.
+            wait_until("the whole backlog to be saved", T_STREAM, || {
+                let (db, want) = (&db, &backlog);
+                async move {
+                    let saved = recovery::saved_position(db).await?;
+                    Ok(saved.is_some_and(|at| at >= *want))
+                }
+            })
+            .await?;
+            meta_link.quiet_for(2 * T_SAVE, T_STREAM).await?;
         }
         let quiet = WriteCounters::of(&old.scrape().await?);
         let epoch0 = status_epoch(&db).await?;
