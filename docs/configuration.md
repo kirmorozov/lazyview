@@ -71,7 +71,12 @@ default target for views. Set either the separate variables or a DSN.
   `no database configured`.
 * The DSN may carry extra driver parameters after `?`. For example, `?prefer_socket=false` keeps
   a connection to `localhost` / `127.0.0.1` on TCP. By default the driver switches such
-  connections to the server's unix socket.
+  connections to the server's unix socket. Do not put `stmt_cache_size=0` there: it turns the
+  driver's prepared-statement cache off, and the driver then closes no statement it prepared —
+  lazyview prepares its reads and writes and closes none of them itself — so the run leaves
+  thousands open on the server (15,518 after two minutes, measured 2026-12-17) and stops when that
+  server reaches `max_prepared_stmt_count`, `ERROR 1461`, a limit every client of the server
+  shares. Leave the parameter out: the driver's default is 32 statements per connection.
 * A read endpoint has to be a real second server: lazyview compares server identities and refuses
   startup when `LAZYVIEW_READ_DSN` turns out to be the source itself (under another name) or the
   metadata server. A replica that cannot be fenced exactly to the stream position (with the read
@@ -252,10 +257,11 @@ The endpoints are described in [operations](operations.md#health-endpoints).
   and its body does not repeat the token. Set it when `/metrics` is reachable from outside the host:
   the metrics name your views, tables and error counts.
 
-Before 0.1.0 the default was `0.0.0.0:8080`. An endpoint that describes the workload should not be
-published by default, so it now binds loopback. Anything that scraped it from outside the container
-or the pod must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
-`config.LAZYVIEW_HEALTH_ADDR`).
+Before 0.2.0 the default was `0.0.0.0:8080` — v0.1.0 itself bound that address. An endpoint that
+describes the workload should not be published by default, so from 0.2.0 it binds loopback.
+Anything that scraped it from outside the container or the pod must set
+`LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
+`config.LAZYVIEW_HEALTH_ADDR`, and so does `deploy/k8s/base/config.env`).
 
 ## OpenTelemetry
 

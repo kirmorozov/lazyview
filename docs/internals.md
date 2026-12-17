@@ -230,7 +230,21 @@
   another (`lower_since`, [`src/engine/lag.rs`](../src/engine/lag.rs)), never replaced: the live version the swap makes
   holds the changes that arrived during the run at *their* position, so its first refresh pins a
   target that fails them there, and `applied()` and the saved position never pass a change some
-  target has not written. A run that fails gives back everything it did not apply — the buffer and
+  target has not written. The images a run remembered for its lookups (the lookup rule above: a
+  view with two or more tables whose changed rows are looked up by their images alone,
+  [`read::plain_lookups`](../src/engine/read.rs)) stay with the version until the swap is done, and
+  the live version takes them over together with the buffer, so a change that arrives during the
+  swap is looked up alongside them (`BuildDone`'s `recent`,
+  [`src/engine/build.rs`](../src/engine/build.rs)). Only such a view holds the saved position while
+  a build runs beside its live version (`Next::images_floor`,
+  [`src/engine/mod.rs`](../src/engine/mod.rs)): at the oldest change buffered for the build, from
+  the first one until the live version has the images. The live version has read past those changes
+  and forgotten their images by then, so a restart from a later position would have them nowhere,
+  while the partial build's target is `ready` by then. The reported position (`applied()`) does not
+  wait for it — the target's own state row says when it is there. Every other view holds nothing
+  more than before: what its build buffered is in the new table before the swap, and the live
+  version keeps every change from there on. A run that fails gives back everything it did not
+  apply — the buffer and
   the images remembered for its lookups are put back in place before its lookup phase's result is
   even read, so the report's rest is never empty by accident (`prepare`, [`src/engine/catchup.rs`](../src/engine/catchup.rs)) — and the
   version merges them back before it rebuilds. A version abandoned while its run is in flight (the
@@ -242,7 +256,12 @@
 * **Targets.** A view can also be materialized on other servers (`_lazyview.targets`). A refresh
   reads each chunk's sources once and writes the targets independently, so one that fails is
   skipped from then on and reported while the others keep their changes (`refresh`,
-  [`src/engine/refresh.rs`](../src/engine/refresh.rs)).
+  [`src/engine/refresh.rs`](../src/engine/refresh.rs)). A round that finds every target of the view
+  behind hands its units to each target's owed set and keeps everything else in the buffer: the
+  keys whose units only a lookup or a computation can tell (`images`, `derive`, `marks`, `holds`,
+  `name_pending`), and the records that travel with the buffer (`tally`, `cache`). A round that owes
+  a rebuild keeps its whole buffer — the view's own maintenance lives in it
+  (`kept_after_no_target_round`, [`src/engine/lag.rs`](../src/engine/lag.rs)).
 * **Crash, restart, resume.** The binlog position is saved in `_lazyview_status`. On a fatal error
   lazyview exits non-zero. After a restart it resumes from the saved position and re-applies the
   changes since then, which is safe to do twice. Each `_lazyview_state` row also carries `route`

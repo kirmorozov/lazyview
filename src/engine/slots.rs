@@ -206,7 +206,9 @@ impl Engine {
             // replace in place is dropped once the new version is live.
             let mut retired = std::mem::take(&mut self.slots[idx].retired);
             if let Some(l) = &self.slots[idx].live {
-                retired.extend(l.targets.iter().map(|t| (l.name.clone(), t.clone())));
+                // A target that is behind has a table too, and is not among the version's targets.
+                let held = l.targets.iter().chain(l.lag.keys());
+                retired.extend(held.map(|t| (l.name.clone(), t.clone())));
             }
             retired.retain(|(n, t)| !(n == &name && d.targets.contains(t)));
             retired.sort();
@@ -484,9 +486,12 @@ pub(super) mod tests {
 
     /// Gone or silent, never "there and answering": a server that refuses a statement for its
     /// length, its read-only mode or a lock is transient for the retry of one statement, but a build
-    /// may meet the same answer every time.
-    #[test]
-    fn a_server_that_answers_is_not_gone() {
+    /// may meet the same answer every time. A PostgreSQL target that ANSWERS is judged by its own
+    /// code the same way — never by the MySQL list, and never by [`supervisor::is_overload`] (whose
+    /// #772 arm repeats a deadlocked write on a live connection): the three shutdown codes mean the
+    /// server went; every other answer is the server still there, so a rebuild is only waited for.
+    #[tokio::test]
+    async fn a_server_that_answers_is_not_gone() {
         use crate::engine::connect::{no_answer, server_gone, SourceLost};
         for code in [1053, 1927, 2006, 2013, 3169, 4031] {
             assert!(server_gone(&server(code)), "{code}");
@@ -507,6 +512,23 @@ pub(super) mod tests {
             assert!(server_gone(&e), "{e:#}");
         }
         assert!(!server_gone(&anyhow::anyhow!("no target to build on")));
+        // The PostgreSQL family, on a real answered `tokio_postgres::Error` from the shared fake
+        // server (`crate::testutil::pg_answered`, the same one the supervisor's #772 retry test
+        // dials): gone only for admin_shutdown / crash_shutdown / cannot_connect_now. The two #772
+        // lock races (40P01 / 40001), the #763 lock wait (55P03) and a constraint violation (23505)
+        // are the server answering a connection that is still there.
+        for (code, gone) in [
+            ("57P01", true),
+            ("57P02", true),
+            ("57P03", true),
+            ("40P01", false),
+            ("40001", false),
+            ("55P03", false),
+            ("23505", false),
+        ] {
+            let e = crate::testutil::pg_answered(code, "the fake server answered").await;
+            assert_eq!(server_gone(&e), gone, "SQLSTATE {code}: {e:#}");
+        }
     }
 
     /// The connect of a build to a source that accepts and then says nothing: gone for the view, and

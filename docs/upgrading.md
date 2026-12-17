@@ -117,3 +117,24 @@ planned names.
   [#823](https://github.com/kirmorozov/lazyview/issues/823)). Nothing to do; the startup log names the
   total, where it came from and the budgets it gave, and `LAZYVIEW_MEMORY_BUDGET_BYTES` pins it when
   you know the box ([configuration.md](configuration.md)).
+* A rebuild that a server going away interrupts is no longer something you have to act on: the
+  view's live table keeps serving, its row reads `building` with the reason in `last_error`, and the
+  engine logs one WARN — the retry is lazyview's own business
+  ([#840](https://github.com/kirmorozov/lazyview/issues/840), `retry_is_enough`,
+  [`src/engine/state.rs`](../src/engine/state.rs)). The build is retried with a backoff of 1 s,
+  doubling to at most 64 s between two tries, and the ninth such failure in a row — three to four
+  minutes of retries — puts the row in `error`, where the retries still go on. Any other reason
+  (nothing was wrong with the server) reads `error` at once, as does a view whose first build fails:
+  it serves nothing, so there is nothing to keep warm. Nothing to do while the row says `building`;
+  keep alerting on `error`, which is still the state that means an operator
+  ([rebuilding a view](views.md#rebuilding-a-view)).
+* A restart on a busy source replays seconds, not everything since the source last went quiet: the
+  saved GTID set now follows the saved position instead of waiting for a moment when nothing was
+  pending ([#844](https://github.com/kirmorozov/lazyview/issues/844),
+  [`src/engine/state.rs`](../src/engine/state.rs)). Edge builds since 2026-11-21 had the old
+  behaviour; v0.1.0 is not affected, because it resumes at the saved file position. And when the
+  server has already removed the binlogs the saved set needs, the run no longer stops there: the
+  saved file position is a complete resume point on its own, so the stream goes on from it and the
+  set is read from the server again, with one WARN saying
+  `the server no longer has the binlogs the saved GTID set needs (…)`. Nothing to do
+  ([restart and resume](operations.md#restart-and-resume)).
