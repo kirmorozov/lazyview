@@ -1772,9 +1772,9 @@ async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
     };
     let log = o.eng.log_path.clone();
     let of = |view: &str, what: &str| lines_with(&log, &[what, &format!("view={view} ")]);
-    // Both views' writes stand at the server when it goes, so both are lost: one owes its row, the other
-    // a key.
-    o.far.hold("`o_");
+    // The flush writes one view after the other. The server goes while the first write stands at it, so
+    // that one is lost and the second finds no server: one view owes its row, the other a key.
+    o.far.hold("`o_total` (");
     let both = [
         "START TRANSACTION",
         "INSERT INTO ow VALUES (3, 11)",
@@ -1782,10 +1782,9 @@ async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
         "COMMIT",
     ];
     exec_all(&mut o.c, &both).await?;
-    wait_until("both writes to reach the server", t_ready(), || {
-        let there = o.far.parked();
-        let is = ["`o_total", "`o_hot"].map(|t| there.iter().any(|s| s.starts_with(t)));
-        async move { Ok(is == [true, true]) }
+    wait_until("the first write to reach the server", t_ready(), || {
+        let is = !o.far.parked().is_empty();
+        async move { Ok(is) }
     })
     .await?;
     o.far.switch(REFUSES);
