@@ -315,13 +315,11 @@ async fn counters(eng: &Engine, db: &Db, specs: &[ViewSpec]) -> Result<HashMap<S
 
 /// How many 1 s reads [`settle`] allows before it calls the bars unsettled, and how many
 /// consecutive equal reads end it. Two reads can agree across the 1–2 s gap between two serial
-/// rebuild completions, so the requirement is [`SETTLE_STABLE`] — the same lesson the soak's
-/// ledger learned (`LEDGER_STABLE_READS`, `tests/common/soakchaos.rs`).
+/// rebuild completions, so the requirement is [`SETTLE_STABLE`].
 const SETTLE_READS: usize = 60;
 const SETTLE_STABLE: usize = 4;
 
-/// Re-read the `/stats` rows until [`SETTLE_STABLE`] consecutive reads agree — the way the
-/// event's ledger closes now (`LEDGER_READS`, `tests/common/soakchaos.rs`): a rebuild wave can
+/// Re-read the `/stats` rows until [`SETTLE_STABLE`] consecutive reads agree: a rebuild wave can
 /// land after `wait_ready` has returned, and only a bar that stopped moving is a bar the
 /// assertions below can hold.
 async fn settle(eng: &Engine, db: &Db, specs: &[ViewSpec]) -> Result<Vec<ViewRow>> {
@@ -462,8 +460,8 @@ fn idle_widening_refreshes_only_the_kind_readers() {
         // catch-up — then every view whose plan names `items` or `entities` may rebuild (what the
         // f1 run saw, and the engine is right to). Spacing them pins the promise the soak relies
         // on: the plans that read the widened column rebuild, everything else keeps its table.
-        // (The event fires them as one burst; the soak's ledger — `LEDGER_READS`, and the widened
-        // approvable set of `plan_stale_of` — is what covers that wave, asserted by
+        // (The event fires them as one burst; the soak's ledger, with the widened approvable set of
+        // `plan_stale_of`, is what covers that wave, asserted by
         // [`the_rebuild_rules_set_covers_what_the_engine_treats_as_affected`], not by this zero.)
         for s in BURST {
             // `DROP INDEX k_kind` is the one statement that may fail on a fresh schema (`entities`

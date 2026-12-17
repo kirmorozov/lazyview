@@ -2464,13 +2464,13 @@ jobs:
         # The same output is also teed into $LV_TEST_LOGS so the job's skip guard step below sees
         # this suite too: a printed SKIP or an ignored libtest count fails the job there (no allowlist).
         # R (PR #307, the kill-recovery suite), the chaos_recovery entry of the filter list in the
-        # script below. Two of its five tests print SKIP in every group cell because this cell has
+        # script below. Two of its six tests print SKIP in every group cell because this cell has
         # no toxiproxy daemon (LAZYVIEW_TEST_TOXI unset, so m3's reset_peer cut has no link to arm)
         # and no PostgreSQL target (LAZYVIEW_TEST_PG_DSNS unset, so the two-target kill has no
         # second family); under #285's job-ending skip guard a printed SKIP is a red. They are
         # filtered here by test NAME -- the same subject-filter shape as soak_smoke_30m /
         # chaos_tgt_pg_ in the list below: the binary stays auto-discovered in the catch-all, so
-        # m1_sigkill_at_seeded_kill_points, m1_crash_loop and m2_pull_the_plug run for real against
+        # m1_sigkill_at_seeded_kill_points, m1_crash_loop and the two m2 tests run for real against
         # this group's servers (neither needs the daemon nor PG), and a test added tomorrow still
         # surfaces and skips VISIBLY (red, as #285 asks) instead of vanishing. Where the two run for
         # real -- both steps set LAZYVIEW_TEST_STRICT=rec_, so a SKIP there is a FAILED test, and
@@ -5066,7 +5066,10 @@ jobs:
     # executed the soak impossible: soak_smoke_30m must show as passed in the log. What the 5-minute
     # bound proves: the writers, the views and the checks run and settle for that window. The full
     # five kinds of smoke chaos need the 30-minute smoke, which is soak.yml's nightly job (10 events
-    # per hour).
+    # per hour). Then soak_source_pause, two minutes: the one event of the long run the smoke cannot
+    # perform, the source's container stopped and started under the writers. It needs a container of
+    # its own to stop, so the job's compose project is named lvtmp-soak-ci (the soak touches only
+    # lvtmp-soak-* containers, F7), and its server is this job's alone.
     name: soak smoke (${{ matrix.flavor }}, bounded 5 min)
     if: needs.scope.outputs.soak == 'true'  # scope (unit soak, or the comprehensive set); it needs the build-tests binaries
     needs: [scope, build-tests]
@@ -5082,6 +5085,7 @@ jobs:
             port: 33111
     env:
       COMPOSE_FILE: docker-compose.test.yml
+      COMPOSE_PROJECT_NAME: lvtmp-soak-ci
       FLAVOR: ${{ matrix.flavor }}
       # The engine the harness spawns: this job compiles nothing, the binary is the artifact's.
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
@@ -5182,6 +5186,24 @@ jobs:
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_smoke_30m 2>&1 | tee "$LV_TEST_LOGS/soak-pr.log"
           grep -q "^test soak_smoke_30m \.\.\. ok$" "$LV_TEST_LOGS/soak-pr.log" \
             || { echo "::error::soak_smoke_30m did not run and pass (the bounded soak skipped?)"; exit 1; }
+      - name: soak source pause (the server stopped and started under the writers)
+        # Runs after a red smoke too: the two answer different questions.
+        if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_TEST_SOAK: source_pause
+          LAZYVIEW_TEST_SOAK_CONTAINERS: source=lvtmp-soak-ci-${{ matrix.flavor }}-1,target=lvtmp-soak-ci-${{ matrix.flavor }}-1
+          LAZYVIEW_TEST_STRICT: soak_
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_source_pause 2>&1 | tee "$LV_TEST_LOGS/soak-pause.log"
+          grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
+            || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

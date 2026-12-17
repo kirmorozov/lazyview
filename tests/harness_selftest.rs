@@ -10,11 +10,12 @@ mod common;
 
 use std::sync::Arc;
 
-use anyhow::{bail, ensure};
+use anyhow::{bail, ensure, Result};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    percentiles, scan_warn_text, slope_kib_per_hour, soak_rss_slope_mib_h, unexpected_warns,
+    percentiles, scan_warn_text, scan_warns, slope_kib_per_hour, unexpected_warns, unix_now,
+    Attribution, Check, Heap, Report, RssTrend, SourceLoss,
 };
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
@@ -393,6 +394,58 @@ fn selftest_duplicate_key_retry() {
     });
 }
 
+/// A writer whose session dies goes on with a new one, inside an XA branch too. The long soak stops
+/// its source's container under the paced writers (`Chaos::SourcePause`), and both runs of
+/// 2026-11-21 ended there: the retry kept using the closed connection. `KILL` closes it the same way,
+/// before the first statement, so every shape of the workload meets it.
+#[test]
+fn selftest_writer_replaces_a_dead_session() {
+    scenario("selftest_dead", |ctx| async move {
+        let db = ctx.new_db("selftest_dead").await?;
+        let mut other = db.conn().await?;
+        exec(
+            &mut other,
+            "CREATE TABLE entity (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+        )
+        .await?;
+        let xid = format!("{}-dead", db.name);
+        let insert = |id: i32| format!("INSERT INTO entity VALUES ({id}, 'item')");
+        let shapes: [Vec<String>; 4] = [
+            vec![insert(1)],
+            vec![insert(2), insert(3)],
+            vec![
+                format!("XA START '{xid}'"),
+                insert(4),
+                format!("XA END '{xid}'"),
+                format!("XA PREPARE '{xid}'"),
+                format!("XA COMMIT '{xid}'"),
+            ],
+            vec![
+                format!("XA START '{xid}'"),
+                insert(5),
+                format!("XA END '{xid}'"),
+                format!("XA COMMIT '{xid}' ONE PHASE"),
+            ],
+        ];
+        let mut c = db.conn().await?;
+        for (i, stmts) in shapes.into_iter().enumerate() {
+            exec(&mut other, &format!("KILL {}", c.id())).await?;
+            let txn = Txn {
+                label: format!("shape {i}"),
+                stmts,
+                rollback: false,
+                retry_duplicate: false,
+            };
+            run_txn(&mut c, &txn).await?;
+        }
+        ensure!(
+            scalar_i64(&mut other, "SELECT COUNT(*) FROM entity").await? == 5,
+            "every transaction applied once"
+        );
+        Ok(())
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The soak checks' pure parts (S2.8 of `tmp/out/lvs-soak/breakdown.md`): no server, no engine.
 // ---------------------------------------------------------------------------------------------
@@ -429,10 +482,82 @@ fn selftest_slope_flat_and_growing() {
     );
     assert_eq!(slope_kib_per_hour(&[(0.0, 1)]), 0.0);
     assert_eq!(slope_kib_per_hour(&[]), 0.0);
-    // D7's default budget is 64 MiB/h: a flat run is inside it, a 1 KiB/s leak is not a leak yet.
-    assert!(slope_kib_per_hour(&flat) <= soak_rss_slope_mib_h() * 1024.0);
-    assert!(slope < soak_rss_slope_mib_h() * 1024.0);
     assert!(slope_kib_per_hour(&growing) > slope_kib_per_hour(&flat));
+}
+
+/// The heap account behind a soak's RSS is declared by hand (`mallinfo2` has no crate here), so a
+/// field in the wrong place would read as a plausible number. 64 MiB taken and given back must show in
+/// the memory in use, and the other tests of this binary allocate nothing near that.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn the_heap_in_use_follows_what_is_allocated() {
+    const MIB: u64 = 1024;
+    let used = || Heap::now().expect("glibc").used_kib;
+    let before = used();
+    // Small blocks come from the allocator's arenas, one large block is mapped on its own: both count.
+    let small: Vec<Vec<u8>> = (0..32 * MIB).map(|_| vec![1u8; 1000]).collect();
+    let large = vec![1u8; 32 << 20];
+    let held = used();
+    assert!(
+        (60 * MIB..80 * MIB).contains(&(held.saturating_sub(before))),
+        "64 MiB held: {before} KiB -> {held} KiB"
+    );
+    drop((small, large));
+    let after = used();
+    assert!(
+        after < before + 8 * MIB,
+        "given back: {before} KiB -> {held} KiB -> {after} KiB"
+    );
+}
+
+/// A chaos event that failed its own check fails the run, though every scheduled check passed.
+#[test]
+fn selftest_a_failed_event_fails_the_run() {
+    let mut r = Report {
+        checks: vec![Check::ok("check", "exact")],
+        events: vec![Check::ok("stop", "caught up")],
+        ..Default::default()
+    };
+    assert_eq!(r.done_line(), "ALL_OK");
+    r.events
+        .push(Check::failed("target_down", "never caught up"));
+    assert_eq!(r.done_line(), "FAILED target_down");
+}
+
+/// The leak check of a long run, on 48 hours of samples five minutes apart: noise is steady, a climb
+/// that ends with the warm-up is steady, and 10 MiB/h for two days is not, although no hour of it
+/// looks like a leak. Too few samples are no proof.
+#[test]
+fn selftest_rss_growth_of_a_long_run() {
+    let run = |mib: &dyn Fn(f64) -> f64| -> RssTrend {
+        let points: Vec<(f64, u64)> = (1u32..=576)
+            .map(|i| {
+                (
+                    f64::from(i) * 300.0,
+                    (mib(f64::from(i) / 12.0) * 1024.0) as u64,
+                )
+            })
+            .collect();
+        RssTrend::of(&points)
+    };
+    let noise = run(&|h| {
+        200.0
+            + if ((h * 12.0) as u32).is_multiple_of(2) {
+                20.0
+            } else {
+                0.0
+            }
+    });
+    assert!(noise.steady(64.0), "{noise:?}");
+    let warm_up = run(&|h| 100.0 + 20.0 * h.min(20.0));
+    assert!(
+        warm_up.first_mib_h > 15.0 && warm_up.steady(64.0),
+        "{warm_up:?}"
+    );
+    let leak = run(&|h| 100.0 + 10.0 * h);
+    assert!((leak.growth_mib - 240.0).abs() < 2.0, "{leak:?}");
+    assert!(!leak.steady(64.0), "{leak:?}");
+    assert!(!RssTrend::of(&[(300.0, 1), (600.0, 1), (900.0, 1)]).steady(64.0));
 }
 
 /// WARN accounting (§4): a synthetic 40-line log, two allowlisted buckets (a target behind and
@@ -457,7 +582,8 @@ fn selftest_warn_bucketing() {
         .push("2026-11-12T11:01:02Z  WARN lazyview::engine: something nobody expected".to_string());
     assert_eq!(lines.len(), 40, "the synthetic log is 40 lines");
 
-    let warns = scan_warn_text(&lines.join("\n"), "synthetic").expect("the log has no ERROR line");
+    let warns =
+        scan_warn_text(&lines.join("\n"), "synthetic", &[]).expect("the log has no ERROR line");
     assert_eq!(warns.len(), 3, "one bucket per WARN: {warns:?}");
     assert_eq!(warns.values().sum::<u64>(), 3);
     let bad = unexpected_warns(&warns);
@@ -477,11 +603,12 @@ fn selftest_warn_bucketing() {
 
     // A level word inside a message does not make the line an ERROR, and an ERROR line fails.
     let quiet = "2026-11-12T11:02:00Z  INFO lazyview::engine: no WARN here, ERROR words stay INFO";
-    assert!(scan_warn_text(quiet, "synthetic").unwrap().is_empty());
+    assert!(scan_warn_text(quiet, "synthetic", &[]).unwrap().is_empty());
     assert!(
         scan_warn_text(
             "2026-11-12T11:03:00Z ERROR lazyview::engine: refresh failed: ERROR 1062 (23000)",
-            "synthetic"
+            "synthetic",
+            &[]
         )
         .is_err(),
         "an ERROR line fails the run"
@@ -489,11 +616,143 @@ fn selftest_warn_bucketing() {
     assert!(
         scan_warn_text(
             "thread 'main' panicked at src/engine.rs:1: boom",
-            "synthetic"
+            "synthetic",
+            &[]
         )
         .is_err(),
         "a panic fails the run"
     );
+}
+
+/// What a source outage of the run's own making explains (`Attribution::source_outage_began`): the
+/// WARN lines that name the lost server, while it lasts. The same words a second after the check
+/// that ended it, another cause inside it, and any ERROR are what they always were.
+#[test]
+fn selftest_warns_of_a_source_outage() {
+    let line = |second: &str, level: &str, msg: &str| {
+        format!("2026-11-12T11:0{second}.250000Z {level} lazyview::engine::fence: {msg}")
+    };
+    let lost = "leadership lock: beat failed (ERROR 1053 (08S01): Server shutdown in progress)";
+    let mut run = Attribution::default();
+    run.source_outage_began(1_794_481_260); // 11:01:00
+    let still = "the reported position has not advanced for 30s: changes";
+    let open = [
+        line("0:59", " WARN", lost),
+        line("1:00", " WARN", lost),
+        line(
+            "9:59",
+            " WARN",
+            "recording refresh times: connection closed",
+        ),
+        line("1:30", " WARN", "something nobody expected"),
+        line(
+            "1:31",
+            " WARN",
+            "the target stopped answering, its own retry takes over",
+        ),
+        line(
+            "1:32",
+            " WARN",
+            "the swap's lock wait timed out after 5 s per try",
+        ),
+        line("1:33", " WARN", still),
+    ];
+    let warns = scan_warn_text(&open.join("\n"), "synthetic", run.outages()).unwrap();
+    assert_eq!(
+        unexpected_warns(&warns).len(),
+        3,
+        "the line before the outage and the two with another cause: {warns:?}"
+    );
+    assert_eq!(
+        warns.get("source outage: 2026-11-12T11:01:00"),
+        Some(&4),
+        "one bucket per outage, named after its beginning: {warns:?}"
+    );
+    run.source_outage_ended(1_794_481_260 + 40); // 11:01:40
+    let late = [
+        line("1:40", " WARN", lost),
+        line("1:41", " WARN", lost),
+        line("1:42", " WARN", still),
+    ];
+    let warns = scan_warn_text(&late.join("\n"), "synthetic", run.outages()).unwrap();
+    assert_eq!(
+        unexpected_warns(&warns).len(),
+        2,
+        "two lines are late: {warns:?}"
+    );
+    let error = line(
+        "1:30",
+        "ERROR",
+        "the source read stopped: connection closed",
+    );
+    assert!(
+        scan_warn_text(&error, "synthetic", run.outages()).is_err(),
+        "an ERROR line fails the run, outage or not"
+    );
+}
+
+/// A source outage is over when the engine has found every session it lost, not when the server is
+/// back and the views are exact: this one is shorter than a beat of the leadership lock by
+/// construction. All of the engine's sessions are killed right after an answered beat, so the lock
+/// finds its loss when the server has long been back.
+#[test]
+fn selftest_an_outage_ends_when_every_session_is_replaced() {
+    scenario("selftest_outage_end", |ctx| async move {
+        let db = ctx.new_db("selftest_outage_end").await?;
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)",
+                "INSERT INTO t VALUES (1, 1), (2, 2)",
+            ],
+        )
+        .await?;
+        let specs = [ViewSpec::new(
+            "v_t",
+            Kind::Incremental,
+            "SELECT t.id, t.n FROM t",
+        )];
+        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
+        let metrics = eng.metrics.clone();
+        let beat = move || lazyview::Metrics::get(&metrics.gauges.leader_last_beat_ok);
+        let last = beat();
+        wait_until("an answered beat", t_ready(), || {
+            let fresh = beat() != last;
+            async move { Ok(fresh) }
+        })
+        .await?;
+
+        let loss = SourceLoss::before(&eng);
+        let began = unix_now();
+        let ids = session_ids(&mut c, &format!("DB = {}", q(&db.name))).await?;
+        ensure!(ids.len() >= 3, "the engine's sessions: {ids:?}");
+        for id in ids {
+            // A session can end on its own between the listing and the KILL.
+            exec(&mut c, &format!("KILL {id}")).await.ok();
+        }
+        let back = unix_now();
+        exec(&mut c, "UPDATE t SET n = n + 1").await?;
+        ctx.log(loss.noticed(&mut eng, back).await?);
+        verify(&ctx, &mut eng, &db, &specs, "the sessions replaced").await?;
+
+        let warns = |ended: u64| -> Result<Vec<String>> {
+            let mut run = Attribution::default();
+            run.source_outage_began(began);
+            run.source_outage_ended(ended);
+            let warns = scan_warns(std::slice::from_ref(&eng.log_path), run.outages())?;
+            Ok(unexpected_warns(&warns).into_iter().cloned().collect())
+        };
+        let late = warns(back)?;
+        ensure!(
+            late.iter()
+                .any(|w| w.contains("leadership lock: beat failed")),
+            "the lock found its loss at once, so this run proves nothing: {late:?}"
+        );
+        let left = warns(unix_now())?;
+        ensure!(left.is_empty(), "news after the outage: {left:?}");
+        eng.stop().await
+    });
 }
 
 // ---------------------------------------------------------------------------------------------

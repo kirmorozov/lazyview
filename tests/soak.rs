@@ -8,10 +8,10 @@ mod common;
 
 use anyhow::{ensure, Result};
 use common::oracle::fingerprint;
-use common::soakchaos::{plan, run_event, soak_chaos_per_h, ChaosRun};
+use common::soakchaos::{plan, run_event, soak_chaos_per_h, soak_containers, Chaos, ChaosRun};
 use common::soakcheck::{
     quiesce_and_check, run_dir, scan_warns, soak_check_s, Attribution, Check, CheckRow, Ledger,
-    Report, Window,
+    Outage, Report, Window,
 };
 use common::soakwork::{
     run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
@@ -200,24 +200,31 @@ fn soak_long() {
     soak_mode("long");
 }
 
-/// One body, two parameter sets (S3.4): CI's nightly smoke exercises the long run's code.
+/// The one event the smoke cannot perform, on its own: the source's container stops and starts under
+/// the writers, and the run goes on for two minutes with a check after it. Without this test only
+/// the long run reaches it, which CI never runs, and both long runs of 2026-11-21 ended there. It
+/// needs a server it may stop (`LAZYVIEW_TEST_SOAK_CONTAINERS`): `soak-pr` of `ci.yml` has its own.
+#[test]
+fn soak_source_pause() {
+    soak_mode("source_pause");
+}
+
+/// One body, three parameter sets (S3.4): CI's smoke and pause exercise the long run's code.
 fn soak_mode(mode: &'static str) {
-    let smoke = mode == "smoke";
-    let (minutes, per_hour, sizes, check_s) = if smoke {
-        (
+    let (minutes, per_hour, sizes, check_s) = match mode {
+        "smoke" => (
             soak_minutes().unwrap_or(SMOKE_MINUTES),
             SMOKE_CHAOS_PER_H,
             Sizes::tiny(),
             60.min(soak_check_s()),
-        )
-    } else {
-        let hours = soak_hours();
-        (
-            soak_minutes().unwrap_or_else(|| hours.saturating_mul(60)),
+        ),
+        "source_pause" => (2, 0, Sizes::tiny(), 60),
+        _ => (
+            soak_minutes().unwrap_or_else(|| soak_hours().saturating_mul(60)),
             soak_chaos_per_h(),
             Sizes::scaled(),
             soak_check_s(),
-        )
+        ),
     };
     // F12: `run_timeout()` (`mod.rs:165`) would stop the scenario after 900 s × scale, so the run
     // sets its own timeout — its own duration plus 30 minutes of margin — *before* `scenario`.
@@ -231,14 +238,11 @@ fn soak_mode(mode: &'static str) {
             .ok()
             .map(|v| v.trim().to_string());
         if switch.as_deref() != Some(mode) {
-            ctx.skip(&format!(
-                "set LAZYVIEW_TEST_SOAK={mode} to run the {}",
-                if smoke {
-                    "30-minute smoke"
-                } else {
-                    "long soak"
-                }
-            ));
+            ctx.skip(&format!("set LAZYVIEW_TEST_SOAK={mode} to run it"));
+            return Ok(());
+        }
+        if mode == "source_pause" && soak_containers().is_none() {
+            ctx.skip("set LAZYVIEW_TEST_SOAK_CONTAINERS to a server of its own to stop");
             return Ok(());
         }
         let dir = run_dir();
@@ -259,30 +263,38 @@ fn soak_mode(mode: &'static str) {
             }
             Err(_) => ctx.sub_seed("soak"),
         };
+        // T7: the random toxic joins the schedule only in the long mode, only when the run
+        // opted in, and only when the host's daemon is there to serve it (D6: never the smoke).
+        let network = mode == "long" && soak_toxi() && toxi::endpoint().is_some();
+        let events = if mode == "source_pause" {
+            vec![(Duration::from_secs(10), Chaos::SourcePause)]
+        } else {
+            plan(seed, minutes, per_hour, network)
+        };
         let mut report = Report::new(mode, seed, &ctx.server().base_dsn, ctx.flavor());
         let mut logs: Vec<PathBuf> = Vec::new();
+        // What the events of the run account for: the counter budget (S2.4, #266), with the window
+        // each stop/crash owns for a fence of the write it left in flight, and the source outages.
+        let mut attribution = Attribution::default();
         ctx.log(format!(
             "soak {mode}: {minutes} min, seed {seed:#x}, {} views, {} writers at TPS {}, check \
-             every {check_s}s, {} chaos events/h → {}",
+             every {check_s}s, {} chaos events → {}",
             soak_views().len(),
             soak_writers(),
             soak_rate(),
-            per_hour,
+            events.len(),
             dir.display()
         ));
-        // T7: the random toxic joins the schedule only in the long mode, only when the run
-        // opted in, and only when the host's daemon is there to serve it (D6: never the smoke).
-        let network = !smoke && soak_toxi() && toxi::endpoint().is_some();
         let out = soak_run(
             &ctx,
             seed,
             minutes,
-            per_hour,
+            &events,
             check_s,
             sizes,
-            network,
             &mut report,
             &mut logs,
+            &mut attribution,
         )
         .await;
         // The report is the evidence and `finish_run` (`mod.rs:856`) drops the schemas and the
@@ -295,7 +307,11 @@ fn soak_mode(mode: &'static str) {
         if let Err(e) = &out {
             report.checks.push(Check::failed("run", format!("{e:#}")));
         }
-        write_report(&ctx, &dir, &mut report, &logs);
+        // The short modes show no trend, so there the line of the report is only a number.
+        if mode == "long" && out.is_ok() {
+            report.checks.push(report.rss_check());
+        }
+        write_report(&ctx, &dir, &mut report, &logs, attribution.outages());
         out?;
         let failed: Vec<String> = report
             .failed()
@@ -327,12 +343,12 @@ async fn soak_run(
     ctx: &Ctx,
     seed: u64,
     minutes: u32,
-    per_hour: u32,
+    events: &[(Duration, Chaos)],
     check_s: u64,
     sizes: Sizes,
-    network: bool,
     report: &mut Report,
     logs: &mut Vec<PathBuf>,
+    attribution: &mut Attribution,
 ) -> Result<()> {
     let specs = soak_views();
     ensure!(
@@ -364,7 +380,6 @@ async fn soak_run(
     let mut writers = PacedWriters::start(&db, &ids, seed, n_writers, per_writer);
     let began = Instant::now();
     let deadline = began + Duration::from_secs(u64::from(minutes) * 60);
-    let events = plan(seed, minutes, per_hour, network);
     let mut next_check = began + Duration::from_secs(check_s);
     let mut window = Window::now(&eng);
     // The run owns its engine until the tail. `run_event` takes it and hands back the one to
@@ -376,13 +391,12 @@ async fn soak_run(
     // The approved-rebuild ledger of the per-view F5 rule (S3.3/Q3): chaos events fill it, the
     // checks honor it, and a fresh engine empties it (`ChaosRun::start_engine_with`).
     let mut approved = Ledger::default();
-    // The same for the counter budget (S2.4, #266): the stop/crash events the run has executed,
-    // with the window each owns for a fence of the write it left in flight.
-    let mut attribution = Attribution::default();
     let mut totals: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut done = 0usize;
     let out = loop {
-        if Instant::now() >= deadline {
+        // Not before a check that was due in time: an event can outlast the rest of a short run, and
+        // the check after it is the one that finds what the event left behind.
+        if Instant::now() >= deadline && next_check > deadline {
             break Ok(());
         }
         // Whichever is due first: the next event of the seeded schedule, or the next check.
@@ -403,7 +417,7 @@ async fn soak_run(
                 ov: &ov,
                 logs,
                 approved: &mut approved,
-                attribution: &mut attribution,
+                attribution,
                 seed,
                 toxi_i: done - 1,
                 // The soak keeps the plain kill-9 at the scheduled instant: its own coverage of the
@@ -473,7 +487,7 @@ async fn soak_run(
             &specs,
             &mut writers,
             &mut approved,
-            &mut attribution,
+            attribution,
             &format!("scheduled @+{}s", began.elapsed().as_secs()),
         )
         .await
@@ -518,16 +532,19 @@ async fn soak_run(
 /// samples, and the per-view table (the last check's, which is the state the run ended in).
 fn fold(report: &mut Report, row: &CheckRow, began: Instant) {
     report.lag_secs.push(row.lag.settle_s);
-    report
-        .rss
-        .push((began.elapsed().as_secs_f64(), row.mem.rss_kib));
+    // An event whose check failed has no sample: a 0 would bend the memory trend.
+    if row.mem.rss_kib > 0 {
+        report
+            .rss
+            .push((began.elapsed().as_secs_f64(), row.mem.rss_kib));
+    }
     report.views = row.views.clone();
 }
 
 /// Writes `report.md` / `report.json` and copies the engine logs next to them: `finish_run`
 /// removes the log dir, so without the copy the WARN evidence of a passing run is gone (the
 /// breakdown's note for lv-super). Best-effort: a run's verdict must not depend on the copy.
-fn write_report(ctx: &Ctx, dir: &Path, report: &mut Report, logs: &[PathBuf]) {
+fn write_report(ctx: &Ctx, dir: &Path, report: &mut Report, logs: &[PathBuf], outages: &[Outage]) {
     if let Err(e) = std::fs::create_dir_all(dir) {
         ctx.log(format!("report: cannot create {}: {e}", dir.display()));
         return;
@@ -539,7 +556,8 @@ fn write_report(ctx: &Ctx, dir: &Path, report: &mut Report, logs: &[PathBuf]) {
             }
         }
     }
-    if let Ok(w) = scan_warns(logs) {
+    report.outages = outages.to_vec();
+    if let Ok(w) = scan_warns(logs, outages) {
         report.warns = w;
     }
     // The XA retry counter of Q1 (`workload.rs`): the report must say how often the server rolled
