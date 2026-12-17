@@ -209,8 +209,13 @@ exact values (see
 `LAZYVIEW_WRITE_BATCH_BYTES` bytes. Tables without an index on the unit get one write at a time
 per target. Errors of an overloaded or unreachable server (too many connections, lock wait
 timeout, deadlock, lost connection, `LAZYVIEW_TARGET_TIMEOUT_MS`) are retried up to 3 times with
-backoff and never lead to a rebuild; that code list is the MySQL family's, so on a PostgreSQL
-target the statement retry sees only a lost backend or a timeout today (#772). A write that
+backoff and never lead to a rebuild. The server-code list behind that is the MySQL family's
+(`is_transient`, [`src/source/mod.rs`](../src/source/mod.rs) — the deadlock 1213 and the lock-wait
+timeout 1205 among its fourteen codes), and the PostgreSQL family's two write-conflict codes are
+added beside that list at the retry's own predicate (`is_overload`,
+[`src/supervisor.rs`](../src/supervisor.rs)), so a target write the PostgreSQL server deadlocked
+(40P01) or answered with a serialization failure (40001) is repeated there too; what the statement
+retry sees on a PostgreSQL target is those two codes, a lost backend and a timeout (#772). A write that
 times out after its first statement began is killed (`KILL CONNECTION`, `pg_terminate_backend`
 on a PostgreSQL target) and the target takes no further writes until the server no longer
 lists it. See [design: refresh supervisor](design-supervisor.md).

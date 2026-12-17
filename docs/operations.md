@@ -270,10 +270,15 @@ collation outside the UCA, a PostgreSQL target's database collation. On a MySQL 
 absorbs it and the write converges, so a line on its own is not a failure; one that comes back on
 every flush, or names a statement you did not expect, is worth an issue. On a PostgreSQL target
 the same crossing is the server's own deadlock (SQLSTATE 40P01) or serialization failure (40001),
-and that transient list holds the MySQL codes only: there the statement is neither repeated nor
-named, the write fails where it stands and the next flush re-runs it (#772), so the sign to watch
-is the refresh's own failure line — `refresh failed: …; retrying in …` — coming back on every
-flush.
+and since #772 those two codes ride that same statement retry: the try is repeated under
+`Policy::STATEMENTS` and counted in `supervisor_retries`, the way 1213 is. Such a PostgreSQL line
+names the target and the server's own words (`deadlock detected`), not the statement —
+`mv::LockConflict` names the statement for the MySQL codes only, because they are the codes it
+looks for. So a PostgreSQL line of that shape coming back on every flush is the sign to open an
+issue, and so is the refresh's own failure line — `refresh failed: …; retrying in …` — which is
+where such a write ends up once the three tries are spent. A `lock_not_available` (55P03) is not in
+that retry: it is a write the server refused at its lock bound rather than a deadlock it chose a
+victim for, and #763 reports it as contention (`Lag::lock_waits`) instead.
 
 ## Metrics
 

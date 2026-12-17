@@ -125,8 +125,11 @@ planned names.
   doubling to at most 64 s between two tries, and the ninth such failure in a row — three to four
   minutes of retries — puts the row in `error`, where the retries still go on. Any other reason
   (nothing was wrong with the server) reads `error` at once, as does a view whose first build fails:
-  it serves nothing, so there is nothing to keep warm. Nothing to do while the row says `building`;
-  keep alerting on `error`, which is still the state that means an operator
+  it serves nothing, so there is nothing to keep warm. Two causes keep the row at `building` for as
+  long as they last instead: a write or a swap of the build met a lock wait that expired (MySQL 1205,
+  PostgreSQL 55P03, the swap losing the table's metadata lock), or the leadership gate holds this
+  instance's writes while another instance leads — `last_error` names which. Nothing to do while the
+  row says `building`; keep alerting on `error`, which is still the state that means an operator
   ([rebuilding a view](views.md#rebuilding-a-view)).
 * A restart on a busy source replays seconds, not everything since the source last went quiet: the
   saved GTID set now follows the saved position instead of waiting for a moment when nothing was
@@ -138,3 +141,14 @@ planned names.
   set is read from the server again, with one WARN saying
   `the server no longer has the binlogs the saved GTID set needs (…)`. Nothing to do
   ([restart and resume](operations.md#restart-and-resume)).
+* A target write the PostgreSQL server deadlocked (SQLSTATE 40P01) or answered with a serialization
+  failure (40001) rides the same statement retry as a MySQL 1213: the try is repeated inside the same
+  flush under `Policy::STATEMENTS`, its `WARN` names the target and the server's own
+  `deadlock detected`, and `supervisor_retries` moves. Edge builds before 2026-12-17 failed such a
+  write where it stood and left the next flush to re-run it, so the sign there was the refresh's own
+  `refresh failed: …; retrying in …` line coming back on every flush; v0.1.0 is not affected, because
+  it had no PostgreSQL target at all
+  ([#772](https://github.com/kirmorozov/lazyview/issues/772), `pg_transient`,
+  [`src/supervisor.rs`](../src/supervisor.rs)). Nothing for you to do; a `lock_not_available` (55P03)
+  stays outside that retry on purpose, being contention the lag reports (`Lag::lock_waits`, #763), and
+  what the retry costs is in [concurrent refreshes](configuration.md#concurrent-refreshes).

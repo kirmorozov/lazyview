@@ -189,11 +189,15 @@ struct Lag {
     /// [`lag::met_row_lock_bound`]), so a hold of minutes costs a few attempts, not a hot loop.
     lock_waits: u32,
     retry_at: Instant,
-    /// When this target started being behind: the keys kept for it are held no longer than
+    /// When this target started being behind, or last took a payment of what it owes
+    /// ([`Lag::answered`], #855): the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
     /// bound that acts on them; review R-01). A `Lag` entry outlives its retries, so this is the
     /// one place that says how long the engine has been waiting for this target.
     held_since: Instant,
+    /// The bound had passed already when the last attempt to build for this target began. Only the
+    /// failure of such an attempt gives the target up ([`Lag::out_of_tries`]).
+    last_try: bool,
     /// Reported down (`Down`): excluded from the refresh's targets and retried here, with its
     /// keys kept. Its kept keys live only in memory, so the saved position waits for its
     /// `since` (`pending_floor`) and a restart replays the outage rather than losing them.

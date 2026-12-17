@@ -105,10 +105,20 @@
   lazyview does not have the index's order — text beyond Latin-1, which it weighs by its folded
   code point after all ASCII; a case-sensitive collation outside the UCA, which it weighs by code
   point; a PostgreSQL target's text, whose collation is the database's and unknown to lazyview —
-  two keys can still cross there; the statement retry absorbs that 1213 on a MySQL target, so
-  the write converges one retry later (the lock-conflict `WARN` of [operations](operations.md));
-  on a PostgreSQL target a deadlock (40P01) or serialization failure (40001) is not retried yet
-  — it counts as a failed write and the next flush retries it (#772). The resume position
+  two keys can still cross there; the statement retry absorbs the crossing on either family — 1213
+  on a MySQL target, and on a PostgreSQL target the server's own deadlock (40P01) or serialization
+  failure (40001), the two codes `pg_transient` ([`src/supervisor.rs`](../src/supervisor.rs)) adds
+  beside the lost backends of the same family (#772) — so the write converges one retry later either
+  way (the lock-conflict `WARN` of [operations](operations.md)). A `lock_not_available` (55P03) is
+  not one of them: the server chose no victim there, it refused the write at its lock bound, and
+  #763 keeps that as contention — the lag's `lock_waits`, with the state row left at `building`, not
+  the statement retry. What repeats it is pinned twice:
+  `a_pg_write_answered_40p01_or_40001_is_retried_like_mysql_1213`, in the module's own tests (a real
+  driver error per SQLSTATE, the classification and one spent try of `Policy::STATEMENTS`), and
+  `targets_pg_write_deadlock_is_retried` ([`tests/targets.rs`](../tests/targets.rs)), which arranges a
+  deadlock between its own session and the engine's write backend on a PostgreSQL target, judges it by
+  `supervisor_retries` — the counter only `next_try` moves — and then compares the whole view with the
+  source. The resume position
   is saved only after a whole chunk succeeded, so a chunk cut in half by a crash is safe: the
   replay re-reads the table and writes exactly what is still missing.
 * **Upserts by row key.** Most view tables have a unique row key: the unit (the PRIMARY KEY, or

@@ -114,11 +114,19 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   with exponential backoff — 1 s, doubling, at most 64 s between two tries. When a server went away
   or stopped answering under the build (a restart of the source or of a target, a network cut), the
   view's row reads `building` with the reason in `last_error` and the engine logs it at WARN: the
-  retry needs nobody. The ninth such failure in a row — three to four minutes of retries — and any
-  other reason at once, put the view in `error` with the reason in `last_error`, and the retries go
-  on. Nothing resets the request, so the retry keeps working at the same counter value
+  retry needs nobody. The ninth such failure in a row — three to four minutes of retries — puts the
+  view in `error` with the reason in `last_error`, and the retries go on. Any other reason puts it
+  there at once, except two that name no fault of the view or of an operator: a write or a swap of
+  the build met a lock wait that expired (MySQL 1205, PostgreSQL 55P03, the shadow-table swap
+  spending its bounded wait on the table's metadata lock —
+  [`LAZYVIEW_SWAP_LOCK_WAIT_S`](configuration.md#tuning)), or this instance's writes are held by the
+  leadership gate because another instance leads the view
+  ([duplicate instances](operations.md#duplicate-instances-and-hot-standby)). Both leave the row at
+  `building`, the first until the lock is free and the second until this instance holds the
+  leadership lock, and `last_error` names which. Nothing resets the request, so the retry keeps
+  working at the same counter value
   ([`retry_is_enough` and `OUTAGE_FAILURES`](../src/engine/state.rs),
-  [`supervisor::backoff`](../src/supervisor.rs)).
+  [`supervisor::backoff`](../src/supervisor.rs), [`is_leader_hold`](../src/engine/fence.rs)).
 * `rebuild_served` is a column of lazyview's own `_lazyview_state`, and `rebuild` is a
   `BIGINT UNSIGNED` counter. Both arrive with `lazyview setup`, the run that holds the DDL rights
   ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries and the widening in `ensure` ([`src/meta.rs`](../src/meta.rs)). The operations run
