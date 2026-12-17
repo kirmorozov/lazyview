@@ -1331,7 +1331,7 @@ impl SourceLoss {
         let waited = eng
             .wait_for("the engine to find its lost sessions", t_catchup(), |r| {
                 let now = unix_now();
-                let mut said = |line: &str, at: &mut u64| {
+                let said = |line: &str, at: &mut u64| {
                     engineproc::first_line_with(&log, line, at).is_some()
                 };
                 // The WARN of the lost session is written before this line.

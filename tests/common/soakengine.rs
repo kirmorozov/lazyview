@@ -115,7 +115,8 @@ pub trait SoakEngine: Sized + Send + Sync {
     /// Like `kill -9`.
     fn crash(self) -> impl Future<Output = Result<()>> + Send;
 
-    /// Waits until a reading satisfies `want`, and returns it. An engine that ended ends the wait.
+    /// Waits until a reading satisfies `want`, and returns it. An engine that ended ends the wait; one
+    /// that does not answer for a moment only spends the time.
     fn wait_for(
         &mut self,
         what: &str,
@@ -126,9 +127,11 @@ pub trait SoakEngine: Sized + Send + Sync {
             let began = Instant::now();
             loop {
                 self.check_alive()?;
-                let now = self.reading().await?;
-                if want(&now) {
-                    return Ok(now);
+                let now = self.reading().await;
+                if let Ok(r) = &now {
+                    if want(r) {
+                        return now;
+                    }
                 }
                 ensure!(
                     began.elapsed() < timeout,
@@ -163,13 +166,12 @@ pub trait SoakEngine: Sized + Send + Sync {
                 let mut rule = CatchUp::new(start, left, stall);
                 loop {
                     self.check_alive()?;
-                    let now = self.reading().await?;
-                    if now.applied.as_ref().is_some_and(|p| *p >= target) {
+                    let now = self.reading().await;
+                    let applied = now.as_ref().ok().and_then(|r| r.applied.as_ref());
+                    if applied.is_some_and(|p| *p >= target) {
                         break;
                     }
-                    if let CatchUpVerdict::Failed(why) =
-                        rule.sample(Instant::now(), now.applied.as_ref())
-                    {
+                    if let CatchUpVerdict::Failed(why) = rule.sample(Instant::now(), applied) {
                         bail!(
                             "not caught up to {target}: {now:?}, log {}\n{why}",
                             self.log_path().display()
@@ -294,6 +296,10 @@ impl Shipped {
             "{bin} says {said:?}, but this run is about version {expected}"
         );
         Ok(Some(said))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.proc.pid()
     }
 
     async fn scrape(&mut self) -> Result<Scraped> {

@@ -10,13 +10,14 @@ mod common;
 
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    percentiles, scan_warn_text, scan_warns, slope_kib_per_hour, unexpected_warns, unix_now,
-    Attribution, Check, Heap, Report, RssTrend, SourceLoss,
+    counters_since, judge_engines, percentiles, scan_warn_text, scan_warns, slope_kib_per_hour,
+    unexpected_warns, unix_now, Attribution, Check, EngineMem, Heap, Report, RssTrend, SourceLoss,
 };
+use common::soakengine::{reading_of, Shipped, SoakEngine, ViewsNow};
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
     Txn, Workload,
@@ -597,6 +598,118 @@ fn selftest_memory_is_judged_by_the_heap_in_use() {
     );
 }
 
+/// Engines that were processes of their own: each is judged over its own life. Too short a life is said
+/// and not passed, and a run of a day or more fails when it had nothing to judge.
+#[test]
+fn selftest_each_engine_process_is_judged_over_its_life() {
+    let life = |hours: f64, mib_per_hour: f64| {
+        let n = (hours * 360.0) as u32;
+        let points: Vec<(f64, u64)> = (0..=n)
+            .map(|i| {
+                let at = f64::from(i) * 10.0;
+                let grown = at / 3600.0 * mib_per_hour * 1024.0;
+                (at, (40_960.0 + grown) as u64)
+            })
+            .collect();
+        EngineMem::of(&points)
+    };
+    let verdict = |lives: &[EngineMem], minutes: u32| judge_engines(lives, minutes);
+    let day = 48 * 60;
+    let steady = verdict(&[life(0.3, 50.0), life(24.0, 1.0)], day);
+    assert_eq!(steady.pass, Some(true), "{steady:?}");
+    assert!(steady.detail.contains("1 NOT JUDGED"), "{steady:?}");
+    // The one that grows is found beside one that does not, though it was killed long before the end.
+    let killed = verdict(&[life(10.0, 20.0), life(24.0, 0.0)], day);
+    assert_eq!(killed.pass, Some(false), "{killed:?}");
+    let short = [life(0.3, 0.0), life(1.9, 0.0)];
+    assert_eq!(verdict(&short, 60).pass, None, "an hour judges nothing");
+    let blind = verdict(&short, day);
+    assert_eq!(blind.pass, Some(false), "{blind:?}");
+    assert!(
+        blind.detail.contains("the longest lived 1 h 5"),
+        "{blind:?}"
+    );
+}
+
+/// What the soak reads of an engine process has to be there: the exporter's own text gives every value,
+/// and a missing metric is an error, because a check on a 0 that nobody exported cannot fail.
+#[test]
+fn selftest_a_missing_metric_is_an_error() {
+    let mut text: String = lazyview::Metrics::default()
+        .counters()
+        .iter()
+        .map(|(name, _)| format!("lazyview_{name}_total 1\n"))
+        .collect();
+    text += "lazyview_inflight_rows 2\nlazyview_lag_bytes_held 3\nlazyview_streaming 1\n";
+    let read = |t: &str| reading_of(&Scraped::parse(Instant::now(), t).expect("a scrape"));
+    let r = read(&text).expect("every value is there");
+    assert_eq!(
+        (r.inflight_rows, r.lag_bytes_held, r.streaming),
+        (2, 3, true)
+    );
+    let table = counters_since(&r.counters, &Default::default());
+    assert!(table.iter().all(|(_, v)| *v == 1), "{table:?}");
+    assert_eq!(
+        (r.counters.src_heals, r.counters.definition_reloads),
+        (1, 1)
+    );
+    for gone in [
+        "lazyview_refresh_errors_total 1\n",
+        "lazyview_streaming 1\n",
+    ] {
+        assert!(read(&text.replace(gone, "")).is_err(), "without {gone}");
+    }
+    assert!(ViewsNow::of(&serde_json::json!({"views": {}})).is_err());
+}
+
+/// A soak's engine as a process of its own, against a real server: what is read of it, its memory, a
+/// crash, a stop, and one that ends by itself, which has to be told with how it ended.
+#[test]
+fn selftest_soak_engine_as_a_process() {
+    scenario("self_soak_proc", |ctx| async move {
+        let db = ctx.new_db("self_soak_proc").await?;
+        let mut c = db.conn().await?;
+        exec(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await?;
+        exec(&mut c, "INSERT INTO t VALUES (1, 1)").await?;
+        let specs = [ViewSpec::new(
+            "sp_rows",
+            Kind::Incremental,
+            "SELECT t.id, t.n FROM t",
+        )];
+        let (mut eng, _) = start_engine_with_views::<Shipped>(&ctx, &db, &specs, &[]).await?;
+        exec(&mut c, "INSERT INTO t VALUES (2, 2)").await?;
+        eng.catch_up(&mut c, t_catchup(), 2).await?;
+        check_views(&db, &specs).await?;
+        wait_until("the flush in /stats", t_catchup(), || async {
+            Ok(eng.views().await?.view(&db, "sp_rows").is_some())
+        })
+        .await?;
+        let (rss, heap) = eng.memory()?;
+        ensure!(rss > 0 && heap.is_none(), "{rss} KiB, {heap:?}");
+        let life = eng.life().rss.context("a process has a series")?;
+        eng.crash().await?;
+        ensure!(!life.lock().unwrap().is_empty(), "no memory sample");
+
+        let eng = Shipped::start(&ctx, &db, &[]).await?;
+        eng.stop().await?;
+
+        let mut eng = Shipped::start(&ctx, &db, &[]).await?;
+        eng.wait_for("streaming", t_ready(), |r| r.streaming)
+            .await?;
+        engineproc::signal(eng.pid(), engineproc::Signal::Kill)?;
+        let told = eng
+            .wait_for("nothing", t_catchup(), |_| false)
+            .await
+            .expect_err("the process is gone");
+        let told = format!("{told:#}");
+        ensure!(
+            told.contains("ended by itself") && told.contains("signal: 9"),
+            "{told}"
+        );
+        Ok(())
+    });
+}
+
 /// WARN accounting (§4): a synthetic 40-line log, two allowlisted buckets (a target behind and
 /// reconnecting, `EXPECTED_WARNS`) and one unexpected one; an `ERROR` line and a panic are hard
 /// failures, and a level word inside a message must not move the line's bucket.
@@ -765,7 +878,7 @@ fn selftest_an_outage_ends_when_every_session_is_replaced() {
         })
         .await?;
 
-        let loss = SourceLoss::before(&eng);
+        let loss = SourceLoss::before(&mut eng).await?;
         let began = unix_now();
         let ids = session_ids(&mut c, &format!("DB = {}", q(&db.name))).await?;
         ensure!(ids.len() >= 3, "the engine's sessions: {ids:?}");
