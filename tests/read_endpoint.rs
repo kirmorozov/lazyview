@@ -2025,8 +2025,7 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 }
                 Err(_) => ctx.log(
                     "gr: STOP GROUP_REPLICATION answered nothing inside 60 s; asking the member \
-                     whether it left"
-                        .to_string(),
+                     whether it left",
                 ),
                 Ok(Ok(())) => {}
             }
@@ -2263,10 +2262,9 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             let release = {
                 let t_back = Instant::now();
                 let mut creds = vec![engine_user()];
-                for c in ["lvdoc:doc"] {
-                    if !creds.iter().any(|e| e == c) {
-                        creds.push(c.to_string());
-                    }
+                const WIRING: &str = "lvdoc:doc";
+                if !creds.iter().any(|e| e == WIRING) {
+                    creds.push(WIRING.to_string());
                 }
                 let mut outcomes = Vec::new();
                 let mut reached = false;
