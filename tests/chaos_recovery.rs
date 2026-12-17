@@ -54,6 +54,8 @@ use std::time::{Duration, Instant};
 const T_BOOT: Duration = Duration::from_secs(120);
 /// The binlog stream opening, and the drain a kill or a cut leaves behind.
 const T_STREAM: Duration = Duration::from_secs(150);
+/// How long a replaced instance that has seen the verdict may take to leave.
+const T_LEAVE: Duration = Duration::from_secs(20);
 /// The time between two position saves of these engines (`LAZYVIEW_POSITION_PERSIST_MS` in
 /// [`engine_env`]).
 const T_SAVE: Duration = Duration::from_millis(500);
@@ -695,9 +697,19 @@ fn sigstop_takeover(mid_statement: bool) {
             "the fencing epoch did not move on the takeover ({epoch0} → {epoch1}): a position write \
              of the old instance would not have been refused"
         );
-        let _ = old.wait_exit(Duration::from_secs(20));
-        // Gone now (or killed): what it sent on its way out was witnessed too.
-        silent_on_meta(&meta_link)?;
+        // It leaves with the verdict. Not so with a statement cut in two: its answer is lost, and the
+        // engine waits for it for as long as its endpoint answers a new connect, which the link does.
+        // The wait gives the thread back: all flavors of a scenario are polled on one, and while one of
+        // them held it, no link of the others took a connection, so their engines could not see the
+        // lock held elsewhere (CI run 49977426188).
+        if !mid_statement {
+            let pid = old.pid();
+            let _ = wait_until("the replaced instance to leave", T_LEAVE, || {
+                let gone = !engineproc::pid_alive(pid);
+                async move { Ok(gone) }
+            })
+            .await;
+        }
         // What it had begun before the freeze, at most one statement, reached the server, and the
         // server says that it matched no row. So the control rows are the replacement's, as before.
         let one = if mid_statement { 1..=1 } else { 0..=1 };
@@ -717,6 +729,10 @@ fn sigstop_takeover(mid_statement: bool) {
                 meta_link.finished()
             )
         })?;
+        kill_or_gone(&mut old);
+        old.wait_exit(Duration::from_secs(5))?;
+        // Gone now: what it sent on its way out was witnessed too.
+        silent_on_meta(&meta_link)?;
         for f in meta_link.finished() {
             ctx.log(format!("completed after the takeover: {f:?}"));
             ensure!(
@@ -875,6 +891,8 @@ fn m3_connection_crash_mid_flush() {
                     e.log_tail(15)
                 );
                 replaced = true;
+                // Killed first if it is still there: the wait for its end holds the thread.
+                kill_or_gone(&mut e);
                 let _ = e.wait_exit(Duration::from_secs(10));
                 // The killed process is gone and the replacement does not exist yet: read the state
                 // its start will consult to decide what resumes — the baseline of the assert below.
