@@ -183,17 +183,21 @@ impl Lag {
         self.failures = 0;
         self.lock_waits = 0;
         self.held_since = Instant::now();
-        self.tried = false;
+        self.last_try = false;
         self.retry_at = self.held_since;
     }
 
-    /// Whether [`Engine::lag_build`] may ask the bound about this debt, which can end in
-    /// [`Engine::lag_release`]. Only for the whole view, only once a build for it was tried, and that
-    /// since the last payment that reached the target ([`Self::answered`]). So what a release says is
-    /// true: no build landed. A target that is slow, or whose build waits behind another one of the
-    /// view, is not given up (#855): its rows would be wrong from then on, with nothing to repair them.
-    pub(super) fn may_be_given_up(&self) -> bool {
-        !self.shed && self.tried && (self.all || self.posted_all)
+    /// Asked before each attempt to build for this target: whether it is given up instead
+    /// ([`Engine::lag_release`]). `over`: the bound ([`crate::exec::Dedup::lag_overflow`]) has passed.
+    ///
+    /// Past the bound there is always one more attempt, and only its failure ends the wait (#855). Time
+    /// alone says nothing about the target: the source and the target may be one server that was away
+    /// for longer than the bound, with the loop standing in its reconnect, or the build may have waited
+    /// that long behind another one of the same view. Such a target takes its rows now, and giving it up
+    /// would leave them wrong with nothing to repair them. One that is gone for good is given up one
+    /// attempt later.
+    pub(super) fn out_of_tries(&mut self, over: bool) -> bool {
+        std::mem::replace(&mut self.last_try, over) && over
     }
 }
 
@@ -358,7 +362,7 @@ pub(super) fn owe_excluded_target(
         posted_partial: Vec::new(),
         posted_all: false,
         held_since: now,
-        tried: false,
+        last_try: false,
         shed: false,
         keys_shed: false,
     });
@@ -1361,7 +1365,7 @@ impl Engine {
                     retry_at: now,
                     down: false,
                     held_since: now,
-                    tried: false,
+                    last_try: false,
                     shed: false,
                     keys_shed: false,
                     posted: UnitSet::default(),
@@ -1630,7 +1634,7 @@ impl Engine {
             posted_partial: Vec::new(),
             posted_all: false,
             held_since: Instant::now(),
-            tried: false,
+            last_try: false,
             shed: false,
             keys_shed: false,
         });
@@ -2822,7 +2826,7 @@ pub(super) mod tests {
             retry_at: Instant::now(),
             down,
             held_since: Instant::now(),
-            tried: false,
+            last_try: false,
             shed: false,
             keys_shed: false,
             posted: UnitSet::default(),
@@ -3022,35 +3026,37 @@ pub(super) mod tests {
         assert!(!g.units.is_empty());
     }
 
-    /// #855: the bound is asked only about a whole view that a build was tried for and that none brought
-    /// since the last payment, whatever the time. A target whose build still waits for the view's slot
-    /// has refused nothing, and one that took a payment has answered.
+    /// #855: a target is given up only by an attempt that began past the bound and failed. `asks` is
+    /// whether the bound had passed at each attempt, and the answer is for the last of them.
     #[test]
-    pub(crate) fn only_a_target_no_build_reached_is_given_up() {
+    pub(crate) fn past_the_bound_there_is_one_more_attempt() {
+        let given_up = |asks: &[bool]| {
+            let mut g = lag(("binlog.000003", 100), false);
+            g.all = true;
+            asks.iter().fold(false, |_, over| g.out_of_tries(*over))
+        };
+        assert!(!given_up(&[true]), "away for the whole time, or never tried");
+        assert!(
+            !given_up(&[false, false, true]),
+            "tried before the bound: an outage began, and it is over now"
+        );
+        assert!(given_up(&[false, true, true]), "the last attempt failed too");
+        assert!(
+            !given_up(&[true, false, true]),
+            "the byte share was passed, then not, then again: a new last attempt"
+        );
+
+        // A payment that lands takes the attempt back: what is owed after it is a new debt.
         let mut g = lag(("binlog.000003", 100), false);
-        g.held_since = Instant::now() - Duration::from_secs(7200);
         g.all = true;
-        assert!(!g.may_be_given_up(), "no build was tried for it");
-        g.tried = true;
-        assert!(g.may_be_given_up(), "the one case: tried, and never landed");
+        assert!(!g.out_of_tries(true));
         g.posted.insert_int(21);
         assert!(
             g.pay_whole_view(&Mode::Spj).is_none(),
             "a key is still owed"
         );
         g.all = true;
-        assert!(
-            !g.may_be_given_up(),
-            "a whole view owed after a build that landed is a new debt"
-        );
-        g.tried = true;
-        g.all = false;
-        assert!(
-            !g.may_be_given_up(),
-            "keys go to the first stage of the bound"
-        );
-        (g.all, g.shed) = (true, true);
-        assert!(!g.may_be_given_up(), "it is given up already");
+        assert!(!g.out_of_tries(true), "the target took a build meanwhile");
     }
 
     /// #855: a whole-view ask that came while the build ran ends the debt as well, and is handed to the
@@ -3443,7 +3449,7 @@ pub(super) mod tests {
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
-            tried: false,
+            last_try: false,
             shed: false,
             keys_shed: false,
             posted: UnitSet::default(),
@@ -3511,7 +3517,7 @@ pub(super) mod tests {
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
-                tried: false,
+                last_try: false,
                 shed: false,
                 keys_shed: false,
                 posted: UnitSet::default(),
@@ -3534,7 +3540,7 @@ pub(super) mod tests {
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
-                tried: false,
+                last_try: false,
                 shed: false,
                 keys_shed: true,
                 posted: UnitSet::default(),
@@ -3558,7 +3564,7 @@ pub(super) mod tests {
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
-                tried: false,
+                last_try: false,
                 shed: true,
                 keys_shed: true,
                 posted: UnitSet::default(),
@@ -3639,7 +3645,7 @@ pub(super) mod tests {
             retry_at: now,
             down: false,
             held_since: now,
-            tried: false,
+            last_try: false,
             shed,
             keys_shed: shed,
             posted: UnitSet::default(),
@@ -3758,7 +3764,7 @@ pub(super) mod tests {
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
-            tried: false,
+            last_try: false,
             shed,
             keys_shed: shed,
             posted: UnitSet::default(),
@@ -3876,7 +3882,7 @@ pub(super) mod tests {
             retry_at,
             down: false,
             held_since: past,
-            tried: false,
+            last_try: false,
             shed,
             keys_shed: shed,
             posted: UnitSet::default(),
