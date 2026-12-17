@@ -131,7 +131,8 @@ async fn wal_ends(admin: &Client) -> Result<WalEnds> {
         let text: Option<String> = row
             .try_get(col)
             .with_context(|| format!("reading the server's WAL {what} end"))?;
-        let text = text.with_context(|| format!("the server answered NULL for its WAL {what} end"))?;
+        let text =
+            text.with_context(|| format!("the server answered NULL for its WAL {what} end"))?;
         pg_lsn(&text)
     };
     Ok(WalEnds {
