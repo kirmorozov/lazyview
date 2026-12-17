@@ -26,6 +26,8 @@ use mysql_async::binlog::row::BinlogRow;
 use mysql_async::prelude::*;
 use mysql_async::Opts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,6 +62,16 @@ pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
+
+/// The future `make` builds, on the heap, for work the binlog loop awaits in line but reaches at most
+/// once per flush, build or DDL statement: one allocation per call, so never on a path taken per
+/// event. In line, a caller's future is as large as its largest child, and its stack frame in a debug
+/// build holds a copy or two of every child. Built in a frame of its own (hence the closure and
+/// `inline(never)`), so that the caller holds only the pointer.
+#[inline(never)]
+fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
 
 struct Target {
     /// The target family, from the DSN's scheme.
