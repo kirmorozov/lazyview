@@ -206,7 +206,9 @@ impl Engine {
             // replace in place is dropped once the new version is live.
             let mut retired = std::mem::take(&mut self.slots[idx].retired);
             if let Some(l) = &self.slots[idx].live {
-                retired.extend(l.targets.iter().map(|t| (l.name.clone(), t.clone())));
+                // A target that is behind has a table too, and is not among the version's targets.
+                let held = l.targets.iter().chain(l.lag.keys());
+                retired.extend(held.map(|t| (l.name.clone(), t.clone())));
             }
             retired.retain(|(n, t)| !(n == &name && d.targets.contains(t)));
             retired.sort();
