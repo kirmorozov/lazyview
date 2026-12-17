@@ -690,7 +690,10 @@ fn selftest_soak_engine_as_a_process() {
         eng.crash().await?;
         ensure!(!life.lock().unwrap().is_empty(), "no memory sample");
 
-        let eng = Shipped::start(&ctx, &db, &[]).await?;
+        // Not before it streams: SIGTERM ends a process that has not set up its handler yet.
+        let mut eng = Shipped::start(&ctx, &db, &[]).await?;
+        eng.wait_for("streaming", t_ready(), |r| r.streaming)
+            .await?;
         eng.stop().await?;
 
         let mut eng = Shipped::start(&ctx, &db, &[]).await?;

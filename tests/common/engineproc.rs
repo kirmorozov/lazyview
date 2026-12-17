@@ -637,7 +637,9 @@ async fn send_get(addr: &str, path: &str, token: Option<&str>, what: &str) -> Re
 async fn read_response(s: &mut TcpStream, what: &str) -> Result<(u16, String)> {
     use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
+    // On the heap: an array would be part of every future that reads an endpoint, and a soak's event,
+    // which awaits dozens of them, overflowed the 2 MiB stack of its thread (2026-12-17).
+    let mut chunk = vec![0u8; 16 * 1024];
     loop {
         let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
             .await
