@@ -34,10 +34,11 @@ pub fn soak_check_s() -> u64 {
         .unwrap_or(300)
 }
 
-/// `LAZYVIEW_TEST_SOAK_RSS_SLOPE_MIB_H` (D7: 64 MiB/h over the second half of the run), in
-/// [`slope_kib_per_hour`]'s KiB/hour units.
-pub fn soak_rss_slope_mib_h() -> f64 {
-    std::env::var("LAZYVIEW_TEST_SOAK_RSS_SLOPE_MIB_H")
+/// `LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB` (64): how much the process may grow over the second half of a
+/// long run ([`RssTrend`]). An amount and not a rate (lv-super ruling 2026-12-16): a rate that is
+/// noise in an hour is gigabytes in two days.
+pub fn soak_rss_growth_mib() -> f64 {
+    std::env::var("LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -61,6 +62,19 @@ pub fn utc_stamp() -> String {
     let day = secs.rem_euclid(86_400);
     format!(
         "{y:04}-{m:02}-{d:02}-{:02}{:02}{:02}",
+        day / 3600,
+        (day / 60) % 60,
+        day % 60
+    )
+}
+
+/// A unix time as the engine log writes one, to the second (`2026-11-12T11:35:00`), so that the two
+/// compare as text.
+fn log_second(unix: u64) -> String {
+    let (y, m, d) = civil_from_days((unix / 86_400) as i64);
+    let day = unix % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
         day / 3600,
         (day / 60) % 60,
         day % 60
@@ -170,10 +184,60 @@ pub struct Lag {
     pub pos_diff: u64,
 }
 
+/// glibc's own account of this process's heap, in KiB. `VmRSS` mixes three things that mean different
+/// things: memory in use (growing is a leak or a cache without a bound), memory the allocator keeps after
+/// a free (the peak of something that is over), and the pages of the test binary.
+#[derive(Debug, Clone, Copy)]
+pub struct Heap {
+    /// Allocated and not freed, the blocks mapped one by one included.
+    pub used_kib: u64,
+    /// Freed, and kept by the allocator.
+    pub kept_kib: u64,
+}
+
+impl Heap {
+    /// `None` where the C library is not glibc.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn now() -> Option<Heap> {
+        /// `struct mallinfo2` of `malloc.h`, every field a `size_t`.
+        #[repr(C)]
+        struct Mallinfo2 {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        }
+        extern "C" {
+            fn mallinfo2() -> Mallinfo2;
+        }
+        // SAFETY: no argument, a plain struct by value, and glibc locks each arena while it sums them.
+        let m = unsafe { mallinfo2() };
+        Some(Heap {
+            used_kib: ((m.uordblks + m.hblkhd) / 1024) as u64,
+            kept_kib: (m.fordblks / 1024) as u64,
+        })
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub fn now() -> Option<Heap> {
+        None
+    }
+}
+
 /// One memory sample (§4): `VmRSS` plus the key-buffer gauges the checks watch.
 #[derive(Debug, Clone, Default)]
 pub struct MemRow {
     pub rss_kib: u64,
+    /// The heap behind `rss_kib`, read at the same moment.
+    pub heap: Option<Heap>,
+    /// Rows of the source's tables and of the views' tables: a heap that follows them holds rows.
+    pub rows: Option<(u64, u64)>,
     /// `/metrics` gauge `lazyview_inflight_rows` (`src/metrics.rs:109`).
     pub inflight_rows: u64,
     /// Sum of the per-view `ids_pending` (`src/stats.rs:308`).
@@ -229,7 +293,7 @@ pub struct Report {
     pub views: Vec<ViewRow>,
     /// Settle seconds of every check → p50/p95/max.
     pub lag_secs: Vec<f64>,
-    /// `(seconds since the run started, VmRSS KiB)`; the slope check uses the second half.
+    /// `(seconds since the run started, VmRSS KiB)`, for [`Report::rss_check`].
     pub rss: Vec<(f64, u64)>,
     pub warns: BTreeMap<String, u64>,
     pub counters: Vec<(&'static str, u64)>,
@@ -238,6 +302,8 @@ pub struct Report {
     /// Retries of XA branches the server had rolled back (`workload.rs` `run_xa_txn`, Q1), set
     /// by the run from `workload::XA_ROLLED_BACK_RETRIES` before writing the report.
     pub xa_rolled_back_retries: u64,
+    /// The source outages the run caused, each with what the checks put down to it.
+    pub outages: Vec<Outage>,
 }
 
 impl Report {
@@ -250,6 +316,63 @@ impl Report {
             .filter(|(k, _)| k.contains(CASCADE_GAP_WARN))
             .map(|(_, n)| *n)
             .sum()
+    }
+
+    /// The WARN lines that named the server `o` took away.
+    fn outage_warns(&self, o: &Outage) -> u64 {
+        self.warns.get(&o.bucket()).copied().unwrap_or(0)
+    }
+
+    /// The counter rises of all outages together.
+    fn outages_own(&self) -> BTreeMap<&'static str, u64> {
+        let mut sum = BTreeMap::new();
+        for (name, rise) in self.outages.iter().flat_map(|o| &o.owns) {
+            *sum.entry(*name).or_default() += *rise;
+        }
+        sum
+    }
+
+    fn rss_line(&self) -> String {
+        let t = RssTrend::of(&self.rss);
+        format!(
+            "RSS: {:.1} MiB over the second half of the run (a long run may grow {} MiB there); \
+             slope {:.1} MiB/h in the first half, {:.1} in the second, over {} samples ({} in the \
+             second half); start {} KiB, end {} KiB",
+            t.growth_mib,
+            soak_rss_growth_mib(),
+            t.first_mib_h,
+            t.second_mib_h,
+            self.rss.len(),
+            t.samples,
+            self.rss.first().map_or(0, |x| x.1),
+            self.rss.last().map_or(0, |x| x.1),
+        )
+    }
+
+    /// The leak check of a long run. The buffers the engine counts itself are in the row, so a reader
+    /// sees at once whether one of them grew.
+    pub fn rss_check(&self) -> Check {
+        let held: Vec<String> = self
+            .views
+            .iter()
+            .filter(|v| v.ids_pending + v.cascade_cached_rows > 0)
+            .map(|v| {
+                format!(
+                    "{}@{} {}/{}",
+                    v.name, v.target, v.ids_pending, v.cascade_cached_rows
+                )
+            })
+            .collect();
+        let detail = format!(
+            "{}; ids_pending/cascade_cached_rows at the last check: {} (every other view 0/0)",
+            self.rss_line(),
+            held.join(", ")
+        );
+        if RssTrend::of(&self.rss).steady(soak_rss_growth_mib()) {
+            Check::ok("rss", detail)
+        } else {
+            Check::failed("rss", detail)
+        }
     }
 
     /// A report header for one run: the DSN goes in redacted, the version is the crate's.
@@ -265,10 +388,13 @@ impl Report {
         }
     }
 
-    /// The rows that failed (`Some(false)`); empty means the run passed.
+    /// The rows that failed (`Some(false)`), the chaos events' first; empty means the run passed. An
+    /// event goes on after its own check failed, so its row is the only trace of it: until 2026-12-16
+    /// only `checks` was read here, and such a run ended `ALL_OK` above a `FAIL` row.
     pub fn failed(&self) -> Vec<&Check> {
-        self.checks
+        self.events
             .iter()
+            .chain(&self.checks)
             .filter(|c| c.pass == Some(false))
             .collect()
     }
@@ -317,15 +443,7 @@ impl Report {
             "- lag s over {} checks: p50={p50:.2} p95={p95:.2} max={max:.2}",
             self.lag_secs.len()
         );
-        let _ = writeln!(
-            s,
-            "- RSS KiB: start={} end={} slope={:.0} KiB/h over {} samples (budget {} KiB/h)",
-            self.rss.first().map_or(0, |x| x.1),
-            self.rss.last().map_or(0, |x| x.1),
-            slope_kib_per_hour(&self.rss),
-            self.rss.len(),
-            soak_rss_slope_mib_h() * 1024.0
-        );
+        let _ = writeln!(s, "- {}", self.rss_line());
         let _ = writeln!(
             s,
             "- counters: {}",
@@ -338,6 +456,15 @@ impl Report {
             self.xa_rolled_back_retries,
             self.cascade_gap_warns(),
         );
+        // What the rules let pass because the run did it itself, where a reader sees it first.
+        let warn_lines: Vec<u64> = self.outages.iter().map(|o| self.outage_warns(o)).collect();
+        let _ = writeln!(
+            s,
+            "- source outages the run caused: {} · their WARN lines: {} · counters they own: {}",
+            self.outages.len(),
+            warn_lines.iter().sum::<u64>(),
+            fmt_counts(self.outages_own())
+        );
         s.push_str("\n## checks\n\n| | check | detail |\n|---|---|---|\n");
         for c in &self.checks {
             let _ = writeln!(s, "| {} | {} | {} |", c.mark(), c.name, one_line(&c.detail));
@@ -345,6 +472,19 @@ impl Report {
         s.push_str("\n## chaos events\n\n| | event | detail |\n|---|---|---|\n");
         for c in &self.events {
             let _ = writeln!(s, "| {} | {} | {} |", c.mark(), c.name, one_line(&c.detail));
+        }
+        s.push_str(
+            "\n## source outages\n\n| began | checked exact by | WARN lines | counters |\n\
+             |---|---|---|---|\n",
+        );
+        for (o, n) in self.outages.iter().zip(&warn_lines) {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {n} | {} |",
+                o.began,
+                o.ended.as_deref().unwrap_or("never"),
+                fmt_counts(o.owns.iter().copied())
+            );
         }
         s.push_str(
             "\n## views\n\n| view | target | mode | route | whole_view_refreshes | ids_pending \
@@ -372,6 +512,7 @@ impl Report {
 
     fn value(&self) -> serde_json::Value {
         let (p50, p95, max) = percentiles(&self.lag_secs);
+        let rss = RssTrend::of(&self.rss);
         serde_json::json!({
             "mode": self.mode,
             "flavor": self.flavor,
@@ -386,12 +527,19 @@ impl Report {
             "rss": {
                 "start_kib": self.rss.first().map_or(0, |x| x.1),
                 "end_kib": self.rss.last().map_or(0, |x| x.1),
-                "slope_kib_per_hour": slope_kib_per_hour(&self.rss),
-                "samples": self.rss.len(),
+                "first_half_mib_h": rss.first_mib_h,
+                "second_half_mib_h": rss.second_mib_h,
+                "second_half_growth_mib": rss.growth_mib,
+                "growth_budget_mib": soak_rss_growth_mib(),
+                "samples": self.rss,
             },
             "warns": self.warns,
             "xa_rolled_back_retries": self.xa_rolled_back_retries,
             "cascade_gap_warns": self.cascade_gap_warns(),
+            "source_outages": self.outages.iter().map(|o| serde_json::json!({
+                "began": o.began, "ended": o.ended, "warn_lines": self.outage_warns(o),
+                "counters": o.owns.iter().copied().collect::<BTreeMap<_, _>>(),
+            })).collect::<Vec<_>>(),
             "checks": self.checks.iter().map(|c| serde_json::json!({
                 "name": c.name, "pass": c.pass, "detail": c.detail,
             })).collect::<Vec<_>>(),
@@ -812,7 +960,7 @@ async fn check_once(
         String::new()
     };
     let mem = mem_sample(eng, src, specs, &addr).await?;
-    let warns = scan_warns(std::slice::from_ref(&eng.log_path))?;
+    let warns = scan_warns(std::slice::from_ref(&eng.log_path), attribution.outages())?;
     let unexpected_warns: Vec<String> = unexpected_warns(&warns).into_iter().cloned().collect();
     sc.disconnect().await.ok();
 
@@ -841,9 +989,22 @@ async fn check_once(
     } else {
         format!("; budget: {}", budget.attributed.join("; "))
     };
+    let outage_note = match attribution.outages.iter().find(|o| o.ended.is_none()) {
+        Some(o) => format!(
+            "; source outage: {} WARN lines name the lost server",
+            warns.get(&o.bucket()).copied().unwrap_or(0)
+        ),
+        None => String::new(),
+    };
+    let mut heap_note = mem.heap.map_or(String::new(), |h| {
+        format!(" (heap: {} in use, {} kept)", h.used_kib, h.kept_kib)
+    });
+    if let Some((source, views)) = mem.rows {
+        heap_note += &format!(", rows {source} source {views} views");
+    }
     let detail = format!(
         "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {}{}, \
-         lag {:.2}s, RSS {} KiB, inflight {}, {} WARN buckets ({} unexpected){}, {} ms",
+         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}, {} ms",
         views.len(),
         rechecks,
         counter(&counters, "full_rebuilds"),
@@ -975,7 +1136,7 @@ pub fn counters(eng: &Engine, since: &Snapshot) -> Vec<(&'static str, u64)> {
 /// The counters that must never rise in a soak. `full_rebuilds` has the documented cases of F5
 /// (first builds, `Full`/`Chained` refreshes, the XA line), and `target_catchups` / `lag_over_budget`
 /// are what a target-down event has to produce (`regressions.rs:3937`), so their own event asserts
-/// them; these four have no documented case at all.
+/// them; these four rise only where [`budget_problems`] finds the chaos event that owns the rise.
 pub const HARD_BUDGET: &[&str] = &[
     "refresh_errors",
     "plans_timed_out",
@@ -1017,6 +1178,102 @@ pub struct Attribution {
     /// rise in this window and `value == seen` is the same counter still sitting where a check has
     /// already accounted for it.
     seen: HashMap<&'static str, u64>,
+    /// The source outages the run caused ([`Attribution::source_outage_began`]).
+    outages: Vec<Outage>,
+}
+
+/// One source outage the run caused itself, in the log's own words ([`log_second`]).
+#[derive(Debug, Clone)]
+pub struct Outage {
+    began: String,
+    /// `None` while the engine still has to find its lost sessions ([`SourceLoss::noticed`]) and the
+    /// event's check to find it caught up.
+    ended: Option<String>,
+    /// The counter rises [`budget_problems`] put down to it.
+    owns: Vec<(&'static str, u64)>,
+}
+
+impl Outage {
+    /// The one WARN bucket of its lines: their number is what a reader needs, and the lines
+    /// themselves are in the engine log next to the report.
+    fn bucket(&self) -> String {
+        format!("{SOURCE_OUTAGE}{}", self.began)
+    }
+}
+
+/// The engine's housekeeping ping of its query connection (`SRC_PING`, src/engine/connect.rs).
+const SRC_PING_S: u64 = 30;
+
+/// The sessions an engine loses with its source, and how the run sees that it has found each loss. A
+/// connection that is used seldom finds it late: on a fast host an outage is over, and the views are
+/// exact, before the leadership lock's next beat (CI run 49932871321), and the WARN then names a lost
+/// server that is long back.
+///
+/// Three connections of a soak's engine are kept open between uses, and each has its sign here. The
+/// others have nothing to find late: the stream and the reads and writes in flight fail at once, and
+/// the pools ping a session before they hand it out. The engine's own connection to a target
+/// (`Engine::target_conn`) has no sign, and a supervised engine writes over it only after a swap or a
+/// refresh has failed already.
+pub struct SourceLoss {
+    heals: u64,
+    /// Where the engine's log ended: what it says from here on is about this outage.
+    log_at: u64,
+}
+
+impl SourceLoss {
+    /// Before the source goes away.
+    pub fn before(eng: &Engine) -> SourceLoss {
+        SourceLoss {
+            heals: eng.snapshot().src_heals,
+            log_at: std::fs::metadata(&eng.log_path).map_or(0, |m| m.len()),
+        }
+    }
+
+    /// Waits until the engine holds a new session in the place of each lost one, and returns what showed
+    /// it and when, for the event's row. `back` is the unix second in which the source answered again;
+    /// the load must be running, because the metadata connection is used by the next save of a position.
+    pub async fn noticed(self, eng: &mut Engine, back: u64) -> Result<String> {
+        const SESSIONS: [&str; 3] = ["lock", "query connection", "metadata connection"];
+        let (metrics, log) = (eng.metrics.clone(), eng.log_path.clone());
+        let (heals, mut log_at) = (self.heals, self.log_at);
+        // The sign of each session and the second it was seen in, once it was.
+        let found = Arc::new(Mutex::new([None::<(&str, u64)>; 3]));
+        let signs = found.clone();
+        let waited = wait_until("the engine to find its lost sessions", t_catchup(), || {
+            let now = unix_now();
+            let mut f = signs.lock().unwrap();
+            // A beat answered after the server came back was answered on a new session, and the WARN
+            // of the old one is written before it.
+            if f[0].is_none() && Metrics::get(&metrics.gauges.leader_last_beat_ok) > back {
+                f[0] = Some(("a beat answered", now));
+            }
+            // A build that replaced the connection did not count it, so the ping has the last word.
+            if f[1].is_none() && metrics.snapshot().src_heals > heals {
+                f[1] = Some(("replaced", now));
+            } else if f[1].is_none() && now > back + SRC_PING_S {
+                f[1] = Some(("one ping interval", now));
+            }
+            let line = "metadata connection re-established";
+            if f[2].is_none() && engineproc::first_line_with(&log, line, &mut log_at).is_some() {
+                f[2] = Some(("re-established", now));
+            }
+            let done = f.iter().all(Option::is_some);
+            async move { Ok(done) }
+        })
+        .await;
+        eng.check_alive()?;
+        let shown = SESSIONS
+            .iter()
+            .zip(*found.lock().unwrap())
+            .map(|(what, sign)| match sign {
+                Some((sign, at)) => format!("{what}: {sign} +{} s", at.saturating_sub(back)),
+                None => format!("{what}: no sign"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        waited.with_context(|| shown.clone())?;
+        Ok(shown)
+    }
 }
 
 impl Attribution {
@@ -1031,6 +1288,30 @@ impl Attribution {
             ended,
             tail_s,
         });
+    }
+
+    /// The run stopped the source's server at `unix`. Until [`Attribution::source_outage_ended`] an
+    /// engine that reports the loss of it ([`names_a_lost_server`]) says what the run did to it.
+    pub fn source_outage_began(&mut self, unix: u64) {
+        self.outages.push(Outage {
+            began: log_second(unix),
+            ended: None,
+            owns: Vec::new(),
+        });
+    }
+
+    /// The check that ends the event has run: the engine had caught up, and had found every session it
+    /// lost ([`SourceLoss::noticed`]), so from `unix` on a lost
+    /// server is news again.
+    pub fn source_outage_ended(&mut self, unix: u64) {
+        for o in self.outages.iter_mut().filter(|o| o.ended.is_none()) {
+            o.ended = Some(log_second(unix));
+        }
+    }
+
+    /// The outages so far, for [`scan_warns`].
+    pub fn outages(&self) -> &[Outage] {
+        &self.outages
     }
 
     /// A fresh engine: its counters start at zero, so what a check reported against the old ones is
@@ -1074,8 +1355,12 @@ pub struct Budget {
 /// streaming and exact afterwards (unchanged, `soakchaos::run_event`), the decision is written into
 /// the check row so an auditor sees counter, window and event, and any rise with no such event in
 /// flight — at any level, on any engine — fails exactly as before. The production signal stands: an
-/// unattributed fence is still a hard failure. The other three counters have no documented case and
-/// are untouched.
+/// unattributed fence is still a hard failure.
+///
+/// The other case is the source outage ([`Attribution::source_outage_began`]): the refreshes due while
+/// the server is down fail and are retried (`refresh_errors`), and the write that was in flight is
+/// fenced (`supervisor_zombie_kills`). Both belong to the one check that ends the event, which still
+/// has to find every view exact. The other two counters have no documented case and are untouched.
 pub fn budget_problems(
     counters: &[(&'static str, u64)],
     attribution: &mut Attribution,
@@ -1088,6 +1373,16 @@ pub fn budget_problems(
         };
         if *v <= attribution.seen.get(*n).copied().unwrap_or(0) {
             continue; // not a rise: an earlier check accounted for this value already
+        }
+        let outage = attribution.outages.iter_mut().find(|o| o.ended.is_none());
+        if let (Some(o), "refresh_errors" | "supervisor_zombie_kills") = (outage, *n) {
+            let rise = *v - attribution.seen.insert(*n, *v).unwrap_or(0);
+            o.owns.push((*n, rise));
+            out.attributed.push(format!(
+                "counter {n} rose by {rise} to {v}, owned by the source outage that began {}",
+                o.began
+            ));
+            continue;
         }
         if *n == "supervisor_zombie_kills" {
             if let Some(f) = attribution.owner(now) {
@@ -1194,9 +1489,44 @@ fn parse_vm_rss(status: &str) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
-/// The least-squares slope of `(seconds, KiB)` samples, in KiB/hour (§4's no-growth rule; D7's
-/// budget is [`soak_rss_slope_mib_h`] × 1024). Fewer than two samples, or samples at one instant,
-/// cannot show a trend.
+/// What a run's RSS samples say about a leak: the first half is warm-up (the caches and buffers of a
+/// fresh engine fill), so the second half alone is judged, by how much it grew in all.
+#[derive(Debug, Clone, Copy)]
+pub struct RssTrend {
+    pub first_mib_h: f64,
+    pub second_mib_h: f64,
+    /// Samples in the second half.
+    pub samples: usize,
+    /// The second half's slope times its length.
+    pub growth_mib: f64,
+}
+
+/// Fewer samples than this in the second half show no trend, so a long run that has them proves
+/// nothing about memory.
+const RSS_MIN_SAMPLES: usize = 4;
+
+impl RssTrend {
+    /// Over `(seconds since the run started, KiB)`, in time order.
+    pub fn of(points: &[(f64, u64)]) -> RssTrend {
+        let end = points.last().map_or(0.0, |p| p.0);
+        let (first, second) = points.split_at(points.partition_point(|p| p.0 < end / 2.0));
+        let second_mib_h = slope_kib_per_hour(second) / 1024.0;
+        RssTrend {
+            first_mib_h: slope_kib_per_hour(first) / 1024.0,
+            second_mib_h,
+            samples: second.len(),
+            growth_mib: second_mib_h * (end / 2.0) / 3600.0,
+        }
+    }
+
+    /// Whether the run may be called steady.
+    pub fn steady(&self, budget_mib: f64) -> bool {
+        self.samples >= RSS_MIN_SAMPLES && self.growth_mib <= budget_mib
+    }
+}
+
+/// The least-squares slope of `(seconds, KiB)` samples, in KiB/hour. Fewer than two samples, or
+/// samples at one instant, cannot show a trend.
 pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
     if points.len() < 2 {
         return 0.0;
@@ -1219,6 +1549,9 @@ pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
 pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -> Result<MemRow> {
     let mut row = MemRow {
         rss_kib: vm_rss_kib()?,
+        heap: Heap::now(),
+        // A number for the reader, so a table that a rebuild swaps at this moment fails no check.
+        rows: table_rows(db, specs).await.ok(),
         inflight_rows: eng.metrics.inflight_rows_value(),
         ..Default::default()
     };
@@ -1242,6 +1575,37 @@ pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -
         }
     }
     Ok(row)
+}
+
+/// The rows of the source's tables and of the views' tables, counted.
+async fn table_rows(db: &Db, specs: &[ViewSpec]) -> Result<(u64, u64)> {
+    let mut c = db.conn().await?;
+    let tables = rows(
+        &mut c,
+        "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'",
+    )
+    .await?;
+    let (mut source, mut views) = (0, 0);
+    for t in tables.into_iter().filter_map(|r| r.into_iter().next()?) {
+        let view = specs.iter().any(|s| s.name == t);
+        // The engine's own tables and a view's tables under construction are neither.
+        let other = t.starts_with("_lazyview") || specs.iter().any(|s| t.starts_with(&s.name));
+        if other && !view {
+            continue;
+        }
+        let n = scalar(&mut c, &format!("SELECT COUNT(*) FROM `{t}`"))
+            .await?
+            .and_then(|n| n.parse::<u64>().ok())
+            .with_context(|| format!("no row count for {t}"))?;
+        if view {
+            views += n;
+        } else {
+            source += n;
+        }
+    }
+    c.disconnect().await.ok();
+    Ok((source, views))
 }
 
 /// The value of one Prometheus line of a `/metrics` body (`name{labels} value` or `name value`).
@@ -1284,12 +1648,52 @@ pub const EXPECTED_WARNS: &[&str] = &[
     // Chaos-expected: an engine restart replays a window the in-memory cascade cache cannot see
     // (`src/accumulate.rs:913`, issue #167) — counted in the report as `cascade_gap_warns`.
     CASCADE_GAP_WARN,
+    // The source-pause event took the server away (`scan_warn_text` puts the prefix there).
+    SOURCE_OUTAGE,
 ];
+
+/// The prefix of the bucket of a source outage the run caused ([`Attribution::source_outage_began`]),
+/// one bucket per outage: every edge of the engine that holds a connection reports its loss in words of its own (the lock
+/// beat, a refresh, a state row, the fence of a write), so the rule is the cause and the time, not a
+/// list of lines. An ERROR is never one of them.
+pub const SOURCE_OUTAGE: &str = "source outage: ";
+
+/// The engine's 30 s watchdog on the reported position (`report_floor_stall`, src/engine/lag.rs). It
+/// is a clock, so a server that takes longer than that to come back sets it off. Expected in a source
+/// outage all the same: the check that ends the outage waits for that very position to catch up, so
+/// one that is really stuck fails there.
+const POSITION_STILL: &str = "the reported position has not advanced for";
+
+/// Whether a WARN names a server that went away: the words of the errors the engine itself takes for
+/// that (`server_gone`, src/engine/connect.rs), and the leadership lock, whose session is on that
+/// server. A connect that timed out reads `…: timed out after`; the colon keeps out the swap's lock
+/// wait, which "timed out after" too and is another cause.
+fn names_a_lost_server(msg: &str) -> bool {
+    const WORDS: [&str; 15] = [
+        "connection closed",
+        "Connection to the server is closed",
+        "Connection refused",
+        "Connection reset",
+        "Broken pipe",
+        "unexpected end of file",
+        "stopped answering",
+        ": timed out after",
+        "ERROR 1053",
+        "ERROR 1927",
+        "ERROR 2006",
+        "ERROR 2013",
+        "ERROR 3169",
+        "ERROR 4031",
+        "leadership lock",
+    ];
+    WORDS.iter().any(|w| msg.contains(w))
+}
 
 /// The `WARN` buckets of the given engine logs (§4): every [`Engine`]'s `log_path` (`engine.rs:15`,
 /// one file per start), so a soak that restarted engines scans every file it collected. A missing
 /// file is skipped (`finish_run` cleans the log dir, F12). Any `ERROR` or `panicked at` line fails.
-pub fn scan_warns(paths: &[PathBuf]) -> Result<BTreeMap<String, u64>> {
+/// `outages` are the source outages the run caused ([`SOURCE_OUTAGE`]).
+pub fn scan_warns(paths: &[PathBuf], outages: &[Outage]) -> Result<BTreeMap<String, u64>> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
     for p in paths {
         let text = match std::fs::read_to_string(p) {
@@ -1297,7 +1701,7 @@ pub fn scan_warns(paths: &[PathBuf]) -> Result<BTreeMap<String, u64>> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("read engine log {}", p.display())),
         };
-        for (k, n) in scan_warn_text(&text, &p.display().to_string())? {
+        for (k, n) in scan_warn_text(&text, &p.display().to_string(), outages)? {
             *out.entry(k).or_default() += n;
         }
     }
@@ -1305,7 +1709,11 @@ pub fn scan_warns(paths: &[PathBuf]) -> Result<BTreeMap<String, u64>> {
 }
 
 /// [`scan_warns`] over one log's text (`where_` names the log in an error).
-pub fn scan_warn_text(text: &str, where_: &str) -> Result<BTreeMap<String, u64>> {
+pub fn scan_warn_text(
+    text: &str,
+    where_: &str,
+    outages: &[Outage],
+) -> Result<BTreeMap<String, u64>> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
         if line.contains("panicked at") {
@@ -1316,7 +1724,17 @@ pub fn scan_warn_text(text: &str, where_: &str) -> Result<BTreeMap<String, u64>>
             bail!("{where_}: ERROR line in the engine log: {line}");
         }
         if level == Some("WARN") {
-            *out.entry(clip(&msg, WARN_BUCKET)).or_default() += 1;
+            let at = line.get(..19).unwrap_or_default();
+            let ours = outages.iter().find(|o| {
+                at >= o.began.as_str() && o.ended.as_deref().is_none_or(|ended| at <= ended)
+            });
+            let bucket = match ours {
+                Some(o) if names_a_lost_server(&msg) || msg.starts_with(POSITION_STILL) => {
+                    o.bucket()
+                }
+                _ => clip(&msg, WARN_BUCKET),
+            };
+            *out.entry(bucket).or_default() += 1;
         }
     }
     Ok(out)
@@ -1447,8 +1865,30 @@ mod tests {
         );
     }
 
-    /// The other three hard-budget counters have no documented case at all: a live stop window
-    /// owns nothing of them, and an unattributed rise is reported by every check that reads it.
+    /// A source outage owns the failed refreshes and the fence in the check that ends it, and nothing
+    /// else there; a rise after it is nobody's.
+    #[test]
+    fn budget_attribution_owns_a_source_outage_while_it_lasts() {
+        let mut t = smoke2(1);
+        t[1].1 = 23; // refresh_errors
+        let mut a = Attribution::default();
+        a.source_outage_began(1_000);
+        let b = budget_problems(&t, &mut a, 1_040);
+        assert!(b.problems.is_empty() && b.attributed.len() == 2, "{b:?}");
+        a.source_outage_ended(1_041);
+        let b = budget_problems(&t, &mut a, 1_100);
+        assert!(b.problems.is_empty() && b.attributed.is_empty(), "{b:?}");
+        t[1].1 = 24;
+        let b = budget_problems(&t, &mut a, 1_200);
+        assert_eq!(b.problems, ["counter refresh_errors rose to 24"]);
+        t[2].1 = 1; // plans_timed_out
+        a.source_outage_began(1_300);
+        let b = budget_problems(&t, &mut a, 1_310);
+        assert_eq!(b.problems, ["counter plans_timed_out rose to 1"]);
+    }
+
+    /// The other three hard-budget counters belong to no stop or crash: a live stop window owns
+    /// nothing of them, and an unattributed rise is reported by every check that reads it.
     #[test]
     fn budget_attribution_leaves_the_other_counters_hard() {
         let mut t = smoke2(0);
