@@ -1959,7 +1959,16 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             // insert of new rows does not conflict with a lock held on `id = 1`, so the hold has to
             // be on the row the writer touches.
             add_rows(&db, 100, 102).await?;
-            let set = writer_set(&db, ctx.server().is_mariadb()).await?;
+            // The position this attempt's proof is about, and the reason the case was rewritten
+            // (lv-worker-failover-race, point 3, 2026-12-17). It used to be read here, once, BEFORE
+            // the loop: the set then named only the inserts above, which the applier replays with
+            // nothing to conflict with the lock, so the secondary reached it every time, `held`
+            // below was never true, and the negative half always took its EXCLUDED path — a half
+            // that could not fail even with the fence gone. It is taken per attempt now, after the
+            // UPDATE the held applier has to replay, so "the reader stayed behind `set`" is the
+            // same question the engine's read fence asks of that reader about the position its own
+            // stream consumed.
+            let mut set = String::new();
             // The stall is something the group may simply not give: the applier can take the row
             // before the lock lands, and then the secondary is caught up and there is no lag to
             // refuse. So the premise is tried, up to three times, each attempt ending on a fact —
@@ -1970,6 +1979,10 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             let mut consumed = false;
             let mut held = false;
             let mut errs0 = 0u64;
+            // Where the engine's log stood when the current attempt began: the refusal the negative
+            // half waits for has to be a line the attempt itself caused, not one the run printed
+            // while the secondary was catching up before the lock existed.
+            let mut refuse_from = 0u64;
             for attempt in 0..3u8 {
                 exec(&mut holder, "ROLLBACK").await.ok();
                 exec(&mut holder, "BEGIN").await?;
@@ -1980,9 +1993,16 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 .await?;
                 let ev0 = eng.snapshot().events;
                 errs0 = eng.snapshot().refresh_errors;
+                refuse_from = std::fs::metadata(&eng.log_path)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 let mut wc = db.conn().await?;
                 exec(&mut wc, "UPDATE entities SET val = val + 7 WHERE id = 1").await?;
                 wc.disconnect().await.ok();
+                // The writer's own state, asked after the UPDATE returned: the server has recorded
+                // a transaction it has committed, so this set names the change the held applier is
+                // about to block on. Nothing is timed here — one read of the writer's set.
+                set = writer_set(&db, ctx.server().is_mariadb()).await?;
                 // The fence lives on the run's own read, not on a raw SELECT at the reader (which
                 // answers whatever that server holds, guard or no guard), and it can only be asked
                 // at a position the run has actually consumed — so wait for the stream to take the
@@ -2000,7 +2020,12 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 )
                 .await
                 .is_ok();
-                // And the reader has to be behind it, which is what the lock is for.
+                // And the reader has to be behind it, which is what the lock is for. The bounded
+                // wait's own timeout is the evidence: it polls the reader's wait function until
+                // the reader says it has the set, so `held` means the reader answered "not reached"
+                // to the very set the run's stream has consumed for the whole bound — a reader that
+                // only lags for a moment (a replica records a transaction's GTID after its effect
+                // is visible) fails this and the attempt is retried.
                 held = wait_reader_has(
                     &base,
                     &set,
@@ -2022,12 +2047,12 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                     "EXCLUDED from the claimed proof: the negative half needs this run's read to be \
                      refused at a position its own stream consumed while the secondary's applier \
                      was held behind a row lock; after 3 attempts the secondary was never behind \
-                     (reader stayed behind: {held}, the stream took the change: {consumed}), so \
-                     there was no lag for the guard to fence; the rounds above and the release \
-                     below are what this lane proves"
+                     (reader stayed behind: {held}, the stream took the change: {consumed}, the \
+                     position asked of it: {set}), so there was no lag for the guard to fence; the \
+                     rounds above and the release below are what this lane proves"
                 ));
             } else {
-                let mut from = 0u64;
+                let mut from = refuse_from;
                 let authority = authority_of(&base);
                 let seen = converge(
                     "the engine's own refusal line naming this reader",
@@ -2048,10 +2073,10 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 .is_ok();
                 let errs = eng.snapshot().refresh_errors;
                 engineproc::measured(format!(
-                    "gr: a read at a position the stream had consumed, with the secondary's \
-                     applier held behind a row lock, was refused for 30 s ({errs} refused read \
-                     attempts in refresh_errors, {errs0} before; a healthy guarded read at \
-                     convergence took at most {healthy:?})"
+                    "gr: a read at a position the stream had consumed ({set}), with the \
+                     secondary's applier held behind a row lock, kept being refused ({errs} \
+                     refused read attempts in refresh_errors, {errs0} before the attempt; a \
+                     healthy guarded read at convergence took at most {healthy:?})"
                 ));
                 ensure!(
                     seen,
