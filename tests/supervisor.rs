@@ -1762,7 +1762,6 @@ async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> R
     let log = o.eng.log_path.clone();
     let of = |what: &str| lines_with(&log, &[what, "view=o_total "]);
     let hot = |what: &str| lines_with(&log, &[what, "view=o_hot "]);
-    let cut = server_position(&mut o.c).await?;
     // A cut between two writes can be healed before the next one: cut until a write was lost.
     wait_until("the target to lose a write", t_ready(), || {
         let is = of("write failed") > 0 && hot("write failed") > 0;
@@ -1772,6 +1771,8 @@ async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> R
         async move { Ok(is) }
     })
     .await?;
+    // Taken after the loss: the position may still reach the lost write itself.
+    let cut = server_position(&mut o.c).await?;
     wait_until("the hot key to be caught up", t_catchup(), || {
         let is = hot("target caught up") > 0;
         async move { Ok(is) }
@@ -1796,7 +1797,7 @@ async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> R
     .await?;
     ensure!(
         o.builds() <= 1 && soakchaos::saved_position(&o.src).await? > cut,
-        "the writer goes on, and the saved position is at {} for a cut at {cut}: {}",
+        "the writer goes on, and the saved position is at {} for a loss before {cut}: {}",
         soakchaos::saved_position(&o.src).await?,
         o.account()
     );
