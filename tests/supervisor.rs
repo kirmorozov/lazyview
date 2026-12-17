@@ -1725,7 +1725,8 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
         o.flush().await?;
         // The next statement that writes to the live table itself is of the first flush after the swap.
         let live = format!("{quote}o_total{quote} (");
-        o.held_at(&live, "the flush after the swap to reach far").await?;
+        o.held_at(&live, "the flush after the swap to reach far")
+            .await?;
         ensure!(
             o.lines("target caught up") == 1,
             "{}: far was written before its build had landed: {:?}",
@@ -1778,12 +1779,7 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
 /// server, as in most installations, and every connection of the engine goes to it. It goes while a
 /// write of `view`, made by `change`, stands at it. When it is back it takes what it is owed, so the
 /// view must not be given up for the time it was away.
-async fn owed_through_an_outage(
-    ctx: &Arc<Ctx>,
-    tag: &str,
-    view: &str,
-    change: &str,
-) -> Result<()> {
+async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str, view: &str, change: &str) -> Result<()> {
     const LIMIT: Duration = Duration::from_secs(3);
     let max = LIMIT.as_millis().to_string();
     let ov = [("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str())];
