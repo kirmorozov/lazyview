@@ -191,7 +191,7 @@ pub struct Lag {
 pub struct Heap {
     /// Allocated and not freed, the blocks mapped one by one included.
     pub used_kib: u64,
-    /// Freed, and kept by the allocator.
+    /// Freed, and kept by the allocator (in a check's sample: before it gave them back).
     pub kept_kib: u64,
 }
 
@@ -227,6 +227,19 @@ impl Heap {
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     pub fn now() -> Option<Heap> {
         None
+    }
+
+    /// Gives what the allocator keeps back to the system, so that `VmRSS` is about memory in use. For
+    /// the harness alone: a check reads whole views, and their rows would count as the engine's growth.
+    pub fn trim() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+            }
+            // SAFETY: it only returns free pages, and locks each arena while it does.
+            unsafe { malloc_trim(0) };
+        }
     }
 }
 
@@ -1547,9 +1560,14 @@ pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
 /// `cascade_cached_rows` from `stats_of` (`engine.rs:242`), and the two `/metrics` ages when the
 /// engine was started with `LAZYVIEW_HEALTH_ADDR` (`addr` empty = it was not, so no fetch).
 pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -> Result<MemRow> {
+    let kept = Heap::now().map(|h| h.kept_kib);
+    Heap::trim();
     let mut row = MemRow {
         rss_kib: vm_rss_kib()?,
-        heap: Heap::now(),
+        heap: Heap::now().map(|h| Heap {
+            kept_kib: kept.unwrap_or(h.kept_kib),
+            ..h
+        }),
         // A number for the reader, so a table that a rebuild swaps at this moment fails no check.
         rows: table_rows(db, specs).await.ok(),
         inflight_rows: eng.metrics.inflight_rows_value(),

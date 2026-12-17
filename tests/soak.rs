@@ -192,7 +192,7 @@ fn soak_smoke_30m() {
 /// The 24–72 hour run of §5, on the harness's own servers (`LAZYVIEW_TEST_SOAK_CONTAINERS`):
 /// lv-super starts it before v0.2.0 and before any pilot with `scripts/soak.sh long [hours]`
 /// (1–72, default 48). The runner verifies the two throwaways of D1 (lvtmp-soak-1, mysql84
-/// :34941, the source; lvtmp-soak-2, mariadb1011 :34942, the chaos target), runs this test
+/// :24941, the source; lvtmp-soak-2, mariadb1011 :24942, the chaos target), runs this test
 /// alone on the source DSN — no heavy-suite lock while it runs (S4/D9) — and prints the
 /// `report.md` of §4, written under `tmp/out/lvs-soak/runs/`.
 #[test]
@@ -361,6 +361,7 @@ async fn soak_run(
     let targets: HashMap<String, Db> = HashMap::new();
     let db = ctx.new_db("soak").await?;
     let ids = setup_soak(&db, seed, sizes).await?;
+    ids.keep_the_newest();
     let ov: Vec<(&str, &str)> = Vec::new();
     // The definitions go into `_lazyview` and the engine starts with them (`mod.rs:1138`, the
     // shape `soak_workload_is_deterministic` uses), with the engine's own health endpoint so
