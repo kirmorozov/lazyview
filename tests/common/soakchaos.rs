@@ -453,6 +453,8 @@ pub async fn run_event(
     let mut eng = eng;
     let mut problems: Vec<String> = Vec::new();
     let mut extra: Vec<String> = Vec::new();
+    // The counters before an outage that costs the engine a write.
+    let mut write_lost: Option<Snapshot> = None;
 
     match kind {
         // The `reg_crash_with_stale_full_view` set (`regressions/lifecycle.rs:310`): drop the
@@ -736,6 +738,7 @@ pub async fn run_event(
             }
             Some((source, _)) => {
                 let gate = hold_a_write(run.src, ONE_ROW_VIEW).await?;
+                write_lost = Some(eng.snapshot());
                 let loss = SourceLoss::before(&eng);
                 run.attribution.source_outage_began(unix_now());
                 docker_blocking(vec![
@@ -980,6 +983,23 @@ pub async fn run_event(
     match wait_settled(&mut eng, run.src, run.specs).await {
         Ok(note) => extra.push(note),
         Err(e) => problems.push(format!("{e:#}")),
+    }
+    // A green event has to have had something to judge. The counter never goes back, so a debt that was
+    // paid at once is seen as well.
+    if let Some(before) = &write_lost {
+        let paid = counter(&counters(&eng, before), "target_catchups");
+        let held = Metrics::get(&eng.metrics.gauges.lag_bytes_held);
+        let note = format!(
+            "a write to {ONE_ROW_VIEW} was lost with the server: {paid} debts to a target paid since \
+             (target_catchups), {held} bytes still held"
+        );
+        if paid == 0 && held == 0 {
+            problems.push(format!(
+                "{note}; no target was ever behind, so this event judged nothing"
+            ));
+        } else {
+            extra.push(note);
+        }
     }
 
     // The budget attribution of #266: the two kinds that stop the engine leave the write they had
