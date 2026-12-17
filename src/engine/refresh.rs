@@ -370,7 +370,7 @@ impl Engine {
                 // `live_end`'s error arm merged the whole buffer back. So the keys no owed set can
                 // carry stay buffered until a round has a target to read them from; the units above
                 // are owed either way, and delivering a unit twice is idempotent (a unit write
-                // deletes then inserts). Cost: these three fields live in the buffer instead of being
+                // deletes then inserts). Cost: these keys live in the buffer instead of being
                 // dropped, which is main's lifetime for them.
                 // What the round leaves in the slot is [`kept_after_no_target_round`]: a rebuild
                 // round keeps its whole buffer (its view's maintenance lives there) and a units round
@@ -385,8 +385,10 @@ impl Engine {
                 ));
             } else {
                 // Nothing owed (the usual round of a quiescing schema): keep it for the round
-                // that has a target to write to.
-                l.dirty = dirty;
+                // that has a target to write to. Merged, never assigned: `take` left the cascade
+                // cache and its budget in the version's own buffer, and a view that lost them finds
+                // none of the children a parent takes with it.
+                l.dirty.merge(dirty);
             }
             // The same rule as at the end of a round ([`since_after_round`]), because this arm
             // emptied the buffer too: its units went into the owed sets above, which carry their
@@ -922,9 +924,10 @@ impl Engine {
                 // flight, or the routine one just started), with the slot pinned at this position
                 // by `stale_since` until a build started after it swaps in (`hand_rebuild_to_build`,
                 // `stale_from`). Neither the build nor `n.since` holds that position: a routine or
-                // partial build pins nothing (`building_floor`), and `floor_pins_of` never reads
-                // `n.since` (#507). What no arm may leave is a `Some` with an empty buffer behind
-                // it, and this is the only place that can say whether the buffer was applied:
+                // partial build pins nothing (`building_floor`), and `floor_pins_of` reads `n.since`
+                // for the save of a view that remembers images alone ([`Next::images_floor`], #507).
+                // What no arm may leave is a `Some` with an empty buffer behind it, and this is the
+                // only place that can say whether the buffer was applied:
                 // `live_begin` takes the buffer when a round starts and keeps `since` set while it
                 // runs — the in-flight case, where the position MUST hold the floor back, since
                 // those changes are in neither the table nor the slot — and returns `None` for an

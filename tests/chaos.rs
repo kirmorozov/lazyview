@@ -3189,6 +3189,65 @@ fn chaos_tgt_pg_refresh_failing_while_ready_is_visible() {
     });
 }
 
+/// Per view: the builds that replaced no live version, and the rebuilds that did.
+fn builds_of(eng: &Engine, db: &Db, specs: &[ViewSpec]) -> Result<Vec<(u64, u64)>> {
+    specs
+        .iter()
+        .map(|s| {
+            let v = eng.stats_of(db, &s.name)?;
+            Ok((v.builds, v.whole_view_refreshes))
+        })
+        .collect()
+}
+
+/// A refresh that fails is retried, never rebuilt (the rule of
+/// `reg_failing_refresh_retries_without_rebuild`): since `before`, no view had a rebuild that replaced
+/// its live version, whoever asked for it.
+///
+/// `rebuilds`, the engine's `full_rebuilds` since then, cannot simply be 0. It also counts the build that
+/// gives ONE target the whole view it owes, beside the live version, which goes on serving
+/// (`Engine::lag_build`). A target that loses a write owes what the write carried, and all a single-row
+/// aggregate has is the view. This fault cuts the reads of the source and no write, but a write that
+/// takes longer than the scenario's `LAZYVIEW_TARGET_TIMEOUT_MS` on a busy host is lost as well. So a
+/// build passes for that view alone, onto `target` alone, and only where the engine says that it pays
+/// this debt; and every one it counted must be one of those.
+fn ensure_retried_never_rebuilt(
+    eng: &Engine,
+    db: &Db,
+    specs: &[ViewSpec],
+    target: &str,
+    before: &[(u64, u64)],
+    rebuilds: u64,
+) -> Result<()> {
+    const AGGREGATE: &str = "w_total_amount";
+    let owed = std::fs::read_to_string(&eng.log_path)?
+        .lines()
+        .filter(|l| {
+            l.contains("the whole view is owed to a lagging target")
+                && l.contains(&format!("view={AGGREGATE} "))
+                && l.contains(&format!("target={target} "))
+        })
+        .count() as u64;
+    let mut paid = 0;
+    for ((s, then), now) in specs.iter().zip(before).zip(builds_of(eng, db, specs)?) {
+        let (builds, replaced) = (now.0 - then.0, now.1 - then.1);
+        let debt = if s.name == AGGREGATE { owed } else { 0 };
+        ensure!(
+            replaced == 0 && builds <= debt,
+            "{}: a failing refresh escalated to a whole rebuild; it must be retried, never rebuilt: \
+             {replaced} rebuild(s) of the live version, {builds} build(s) for a target that owed the \
+             whole view {debt} time(s)",
+            s.name
+        );
+        paid += builds;
+    }
+    ensure!(
+        rebuilds == paid,
+        "the engine counted {rebuilds} rebuild(s), {paid} of them for a target that owed the whole view"
+    );
+    Ok(())
+}
+
 /// The review's state, made to happen: the refresh's own read of the source dies mid-result-set
 /// on every attempt, and the view keeps its live version — retried with backoff on the same
 /// changes, never re-planned, never rebuilt (owner rule). Everything the probes and the six old
@@ -3269,6 +3328,7 @@ async fn refresh_failing_while_ready(
     eng.wait_caught_up(&mut c, t_catchup()).await?;
     c.disconnect().await.ok();
     let window = Window::now(&eng);
+    let built = builds_of(&eng, &db, &specs)?;
     let mut w = spawn_writers(&db, &ids, ctx.sub_seed(tag));
     soakchaos::wait_streaming(&mut eng).await?;
     let errs0 = counter_after(&eng, &window, "refresh_errors");
@@ -3430,11 +3490,8 @@ async fn refresh_failing_while_ready(
         "after the refresh link recovered",
     )
     .await?;
-    ensure!(
-        counter_after(&eng, &window, "full_rebuilds") == 0,
-        "a failing refresh escalated to a whole rebuild; it must be retried, never rebuilt \
-         (the rule of reg_failing_refresh_retries_without_rebuild)"
-    );
+    let rebuilds = counter_after(&eng, &window, "full_rebuilds");
+    ensure_retried_never_rebuilt(&eng, &db, &specs, tname, &built, rebuilds)?;
     ctx.log(format!(
         "failing-while-ready visible: {} failed refreshes behind a green readyz",
         counter_after(&eng, &window, "refresh_errors")

@@ -723,6 +723,17 @@ impl Reads for Engine {
     }
 }
 
+/// The aliases whose changed rows are looked up by their images alone, joined with the other tables:
+/// no unit, lineage or partial unit key names their units. With two or more of them the images of one
+/// are looked up together with those of the others, and remembered for it ([`Lookback`]).
+pub(super) fn plain_lookups(plan: &ViewPlan) -> impl Iterator<Item = usize> + '_ {
+    (0..plan.aliases.len()).filter(|&a| {
+        plan.aliases[a].direct_unit.is_none()
+            && plan.lineage_of(a).is_none()
+            && plan.partial_of(a).is_none()
+    })
+}
+
 /// The lookups of one refresh (see [`Engine::lookups`]: when each kind is asked, and why the
 /// materialized read is chunked and never a rebuild): the lineage lookups of the aliases that
 /// have them, then the combinations of the plain aliases' images over the lookback, then the
@@ -745,14 +756,7 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
             lineage_lookup(r, plan, layout, a, &images[a], targets, table, units).await?;
         }
     }
-    // (Unit, lineage and partial-unit aliases have no images to combine.)
-    let plain: Vec<usize> = (0..plan.aliases.len())
-        .filter(|&a| {
-            plan.aliases[a].direct_unit.is_none()
-                && plan.lineage_of(a).is_none()
-                && plan.partial_of(a).is_none()
-        })
-        .collect();
+    let plain: Vec<usize> = plain_lookups(plan).collect();
     if plain.len() < 2 {
         // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
         // there is no combination whose visibility a snapshot would have to cover.
