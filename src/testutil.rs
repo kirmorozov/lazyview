@@ -15,9 +15,13 @@
 //! same answer: it is a server that is there, so yes — wait, do not fail). One fake, one shape,
 //! both questions.
 
+// The fake sits in a `#[cfg(test)]` module of its own (so the mechanical guard reads its
+// canned-wire bytes as a fixture, not as product code) and is re-exported here for the callers. The
+// re-export is kept ABOVE the module: clippy's `items_after_test_module` forbids items after one.
+pub(crate) use fakes::pg_answered;
+
 #[cfg(test)]
 pub(crate) mod fakes {
-    use anyhow::Context;
     use std::time::Duration;
 
     /// A loopback fake that completes the startup handshake and then answers every `simple_query`
@@ -111,5 +115,3 @@ pub(crate) mod fakes {
         anyhow::Error::from(e).context("write op")
     }
 }
-
-pub(crate) use fakes::pg_answered;
