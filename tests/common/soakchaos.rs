@@ -735,6 +735,7 @@ pub async fn run_event(
                 );
             }
             Some((source, _)) => {
+                let gate = hold_a_write(run.src, ONE_ROW_VIEW).await?;
                 let loss = SourceLoss::before(&eng);
                 run.attribution.source_outage_began(unix_now());
                 docker_blocking(vec![
@@ -744,6 +745,7 @@ pub async fn run_event(
                     source.clone(),
                 ])
                 .await?;
+                drop(gate);
                 docker_blocking(vec!["start".to_string(), source.clone()]).await?;
                 wait_server_up(run.src).await?;
                 let back = unix_now();
@@ -753,8 +755,8 @@ pub async fn run_event(
                 let noticed = loss.noticed(&mut eng, back).await?;
                 wait_each_ready(&mut eng, run.src, run.specs).await?;
                 extra.push(format!(
-                    "stopped and started {source} (-t 5), the stream reconnected; new sessions after \
-                     the source answered: {noticed}"
+                    "stopped and started {source} (-t 5) with a write to {ONE_ROW_VIEW} under way, the \
+                     stream reconnected; new sessions after the source answered: {noticed}"
                 ));
             }
         },
@@ -1374,6 +1376,32 @@ async fn wait_flushed(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> 
         out.join(", ")
     );
     Ok(())
+}
+
+/// A view of one row, so that every change of its tables is a change of the whole view.
+const ONE_ROW_VIEW: &str = "w_total_amount";
+
+/// Makes sure that the outage costs the engine a write: locks the table of `view` and returns once a
+/// write of the engine waits for the lock, which then ends with the server. Left to chance, an outage
+/// meets a write to this view about every other time, and only an outage that does leaves the engine
+/// with a target that is behind (2026-12-17: two pauses in a row without, after an hour lost to one
+/// with). The writers have to be running.
+async fn hold_a_write(src: &Db, view: &str) -> Result<Conn> {
+    let gate = recovery::hold_writer_lock(src, view).await?;
+    let waits = format!("STATE LIKE 'Waiting for table%lock' AND INFO LIKE '%{view}%'");
+    wait_until(
+        "the engine to write to the locked view",
+        t_catchup(),
+        || async {
+            let mut c = src.conn().await?;
+            let waiting = !session_ids(&mut c, &waits).await?.is_empty();
+            c.disconnect().await.ok();
+            Ok(waiting)
+        },
+    )
+    .await
+    .with_context(|| format!("the table of {view} is locked"))?;
+    Ok(gate)
 }
 
 /// Waits until every view has been `ready` once. Not all of them at one moment: a view in `full` mode
