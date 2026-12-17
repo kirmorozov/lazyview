@@ -14,8 +14,8 @@ use anyhow::{bail, ensure};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    percentiles, scan_warn_text, slope_kib_per_hour, unexpected_warns, Attribution, Check, Report,
-    RssTrend,
+    percentiles, scan_warn_text, scan_warns, slope_kib_per_hour, unexpected_warns, unix_now,
+    Attribution, Check, Heap, Report, RssTrend, SourceLoss,
 };
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
@@ -485,6 +485,31 @@ fn selftest_slope_flat_and_growing() {
     assert!(slope_kib_per_hour(&growing) > slope_kib_per_hour(&flat));
 }
 
+/// The heap account behind a soak's RSS is declared by hand (`mallinfo2` has no crate here), so a
+/// field in the wrong place would read as a plausible number. 64 MiB taken and given back must show in
+/// the memory in use, and the other tests of this binary allocate nothing near that.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn the_heap_in_use_follows_what_is_allocated() {
+    const MIB: u64 = 1024;
+    let used = || Heap::now().expect("glibc").used_kib;
+    let before = used();
+    // Small blocks come from the allocator's arenas, one large block is mapped on its own: both count.
+    let small: Vec<Vec<u8>> = (0..32 * MIB).map(|_| vec![1u8; 1000]).collect();
+    let large = vec![1u8; 32 << 20];
+    let held = used();
+    assert!(
+        (60 * MIB..80 * MIB).contains(&(held.saturating_sub(before))),
+        "64 MiB held: {before} KiB -> {held} KiB"
+    );
+    drop((small, large));
+    let after = used();
+    assert!(
+        after < before + 8 * MIB,
+        "given back: {before} KiB -> {held} KiB -> {after} KiB"
+    );
+}
+
 /// A chaos event that failed its own check fails the run, though every scheduled check passed.
 #[test]
 fn selftest_a_failed_event_fails_the_run() {
@@ -664,6 +689,70 @@ fn selftest_warns_of_a_source_outage() {
         scan_warn_text(&error, "synthetic", run.outages()).is_err(),
         "an ERROR line fails the run, outage or not"
     );
+}
+
+/// A source outage is over when the engine has found every session it lost, not when the server is
+/// back and the views are exact: this one is shorter than a beat of the leadership lock by
+/// construction. All of the engine's sessions are killed right after an answered beat, so the lock
+/// finds its loss when the server has long been back.
+#[test]
+fn selftest_an_outage_ends_when_every_session_is_replaced() {
+    scenario("selftest_outage_end", |ctx| async move {
+        let db = ctx.new_db("selftest_outage_end").await?;
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)",
+                "INSERT INTO t VALUES (1, 1), (2, 2)",
+            ],
+        )
+        .await?;
+        let specs = [ViewSpec::new(
+            "v_t",
+            Kind::Incremental,
+            "SELECT t.id, t.n FROM t",
+        )];
+        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
+        let metrics = eng.metrics.clone();
+        let beat = move || Metrics::get(&metrics.gauges.leader_last_beat_ok);
+        let last = beat();
+        wait_until("an answered beat", t_ready(), || {
+            let fresh = beat() != last;
+            async move { Ok(fresh) }
+        })
+        .await?;
+
+        let loss = SourceLoss::before(&eng);
+        let began = unix_now();
+        let ids = session_ids(&mut c, &format!("DB = {}", q(&db.name))).await?;
+        ensure!(ids.len() >= 3, "the engine's sessions: {ids:?}");
+        for id in ids {
+            // A session can end on its own between the listing and the KILL.
+            exec(&mut c, &format!("KILL {id}")).await.ok();
+        }
+        let back = unix_now();
+        exec(&mut c, "UPDATE t SET n = n + 1").await?;
+        ctx.log(loss.noticed(&mut eng, back).await?);
+        verify(&ctx, &mut eng, &db, &specs, "the sessions replaced").await?;
+
+        let warns = |ended: u64| -> Result<Vec<String>> {
+            let mut run = Attribution::default();
+            run.source_outage_began(began);
+            run.source_outage_ended(ended);
+            let warns = scan_warns(std::slice::from_ref(&eng.log_path), run.outages())?;
+            Ok(unexpected_warns(&warns).into_iter().cloned().collect())
+        };
+        let late = warns(back)?;
+        ensure!(
+            late.iter()
+                .any(|w| w.contains("leadership lock: beat failed")),
+            "the lock found its loss at once, so this run proves nothing: {late:?}"
+        );
+        let left = warns(unix_now())?;
+        ensure!(left.is_empty(), "news after the outage: {left:?}");
+        eng.stop().await
+    });
 }
 
 // ---------------------------------------------------------------------------------------------

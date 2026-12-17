@@ -28,7 +28,7 @@ use mysql_async::prelude::Queryable;
 
 use super::soakcheck::{
     counter, counters, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow, Lag,
-    Ledger, MemRow,
+    Ledger, MemRow, SourceLoss,
 };
 use super::soakwork::PacedWriters;
 use super::workload::names;
@@ -735,6 +735,7 @@ pub async fn run_event(
                 );
             }
             Some((source, _)) => {
+                let loss = SourceLoss::before(&eng);
                 run.attribution.source_outage_began(unix_now());
                 docker_blocking(vec![
                     "stop".to_string(),
@@ -745,14 +746,17 @@ pub async fn run_event(
                 .await?;
                 docker_blocking(vec!["start".to_string(), source.clone()]).await?;
                 wait_server_up(run.src).await?;
+                let back = unix_now();
                 eng.check_alive()?;
                 // The stream reconnects on its own; the gauge says how long it was gone.
                 wait_streaming(&mut eng).await?;
+                let noticed = loss.noticed(&mut eng, back).await?;
                 let mut c = run.src.conn().await?;
                 wait_ready_tolerant(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
                 c.disconnect().await.ok();
                 extra.push(format!(
-                    "stopped and started {source} (-t 5), the stream reconnected"
+                    "stopped and started {source} (-t 5), the stream reconnected; new sessions after \
+                     the source answered: {noticed}"
                 ));
             }
         },

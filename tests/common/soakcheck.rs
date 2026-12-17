@@ -1186,7 +1186,8 @@ pub struct Attribution {
 #[derive(Debug, Clone)]
 pub struct Outage {
     began: String,
-    /// `None` while the event's check still has to find the engine caught up.
+    /// `None` while the engine still has to find its lost sessions ([`SourceLoss::noticed`]) and the
+    /// event's check to find it caught up.
     ended: Option<String>,
     /// The counter rises [`budget_problems`] put down to it.
     owns: Vec<(&'static str, u64)>,
@@ -1197,6 +1198,81 @@ impl Outage {
     /// themselves are in the engine log next to the report.
     fn bucket(&self) -> String {
         format!("{SOURCE_OUTAGE}{}", self.began)
+    }
+}
+
+/// The engine's housekeeping ping of its query connection (`SRC_PING`, src/engine/connect.rs).
+const SRC_PING_S: u64 = 30;
+
+/// The sessions an engine loses with its source, and how the run sees that it has found each loss. A
+/// connection that is used seldom finds it late: on a fast host an outage is over, and the views are
+/// exact, before the leadership lock's next beat (CI run 49932871321), and the WARN then names a lost
+/// server that is long back.
+///
+/// Three connections of a soak's engine are kept open between uses, and each has its sign here. The
+/// others have nothing to find late: the stream and the reads and writes in flight fail at once, and
+/// the pools ping a session before they hand it out. The engine's own connection to a target
+/// (`Engine::target_conn`) has no sign, and a supervised engine writes over it only after a swap or a
+/// refresh has failed already.
+pub struct SourceLoss {
+    heals: u64,
+    /// Where the engine's log ended: what it says from here on is about this outage.
+    log_at: u64,
+}
+
+impl SourceLoss {
+    /// Before the source goes away.
+    pub fn before(eng: &Engine) -> SourceLoss {
+        SourceLoss {
+            heals: eng.snapshot().src_heals,
+            log_at: std::fs::metadata(&eng.log_path).map_or(0, |m| m.len()),
+        }
+    }
+
+    /// Waits until the engine holds a new session in the place of each lost one, and returns what showed
+    /// it and when, for the event's row. `back` is the unix second in which the source answered again;
+    /// the load must be running, because the metadata connection is used by the next save of a position.
+    pub async fn noticed(self, eng: &mut Engine, back: u64) -> Result<String> {
+        const SESSIONS: [&str; 3] = ["lock", "query connection", "metadata connection"];
+        let (metrics, log) = (eng.metrics.clone(), eng.log_path.clone());
+        let (heals, mut log_at) = (self.heals, self.log_at);
+        // The sign of each session and the second it was seen in, once it was.
+        let found = Arc::new(Mutex::new([None::<(&str, u64)>; 3]));
+        let signs = found.clone();
+        let waited = wait_until("the engine to find its lost sessions", t_catchup(), || {
+            let now = unix_now();
+            let mut f = signs.lock().unwrap();
+            // A beat answered after the server came back was answered on a new session, and the WARN
+            // of the old one is written before it.
+            if f[0].is_none() && Metrics::get(&metrics.gauges.leader_last_beat_ok) > back {
+                f[0] = Some(("a beat answered", now));
+            }
+            // A build that replaced the connection did not count it, so the ping has the last word.
+            if f[1].is_none() && metrics.snapshot().src_heals > heals {
+                f[1] = Some(("replaced", now));
+            } else if f[1].is_none() && now > back + SRC_PING_S {
+                f[1] = Some(("one ping interval", now));
+            }
+            let line = "metadata connection re-established";
+            if f[2].is_none() && engineproc::first_line_with(&log, line, &mut log_at).is_some() {
+                f[2] = Some(("re-established", now));
+            }
+            let done = f.iter().all(Option::is_some);
+            async move { Ok(done) }
+        })
+        .await;
+        eng.check_alive()?;
+        let shown = SESSIONS
+            .iter()
+            .zip(*found.lock().unwrap())
+            .map(|(what, sign)| match sign {
+                Some((sign, at)) => format!("{what}: {sign} +{} s", at.saturating_sub(back)),
+                None => format!("{what}: no sign"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        waited.with_context(|| shown.clone())?;
+        Ok(shown)
     }
 }
 
@@ -1224,7 +1300,8 @@ impl Attribution {
         });
     }
 
-    /// The check that ends the event has run: the engine had caught up, so from `unix` on a lost
+    /// The check that ends the event has run: the engine had caught up, and had found every session it
+    /// lost ([`SourceLoss::noticed`]), so from `unix` on a lost
     /// server is news again.
     pub fn source_outage_ended(&mut self, unix: u64) {
         for o in self.outages.iter_mut().filter(|o| o.ended.is_none()) {
