@@ -135,12 +135,13 @@ impl Signal {
     }
 }
 
-/// Sends `sig` with the `kill` program (no `libc`/`nix` dependency for three calls). A pid that
+/// Sends `sig` with the shell's own `kill` (no `libc`/`nix` dependency for three calls, and a slim
+/// image, like the one the long soak runs in, has no program of that name). A pid that
 /// already left is not an error: the caller waits for the exit anyway, and "is it alive" racing
 /// "signal it" is normal in a crash test.
 pub fn signal(pid: u32, sig: Signal) -> Result<()> {
-    let out = Command::new("kill")
-        .arg(sig.kill_arg())
+    let out = Command::new("sh")
+        .args(["-c", "kill \"$0\" \"$1\"", sig.kill_arg()])
         .arg(pid.to_string())
         .output()
         .with_context(|| format!("spawn `kill` to send {} to {pid}", sig.name()))?;
