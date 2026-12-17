@@ -96,6 +96,15 @@ impl Lag {
         self.posted_all = false;
     }
 
+    /// What this target is owed is the whole view from here on, and no list of keys beside it: the
+    /// streamed build that pays it ([`Engine::lag_build`]) writes every row.
+    pub(super) fn owe_whole_view(&mut self) {
+        self.units = UnitSet::default();
+        self.partial.clear();
+        self.clear_posted();
+        self.all = true;
+    }
+
     /// The streamed build ([`Engine::lag_build`]) swapped the whole view onto this target: that is
     /// what pays the entry's whole-view debt, and it is the ONLY way an entry's `all` is ever paid —
     /// a single lagging target never goes through `refresh`'s `dirty.all` arm, which reads the whole
@@ -1398,12 +1407,7 @@ impl Engine {
             // The build writes the whole table, so nothing of an earlier read stays in it.
             l.own_reads.remove(t);
         }
-        g.units = UnitSet::default();
-        g.partial.clear();
-        g.posted = UnitSet::default();
-        g.posted_partial = Vec::new();
-        g.all = true;
-        g.posted_all = false;
+        g.owe_whole_view();
         g.keys_shed = true;
         g.retry_at = Instant::now();
         if held > 0 {
@@ -1479,6 +1483,10 @@ impl Engine {
     /// writes them (#214). Whether the group is empty afterwards: the target caught up.
     /// On the sequential path nothing writes to the group while its retry runs, so this
     /// subtracts exactly what it holds and is a no-op check.
+    ///
+    /// `claimed_all` is always false: a group that owes the whole view gets a build, not a claim
+    /// ([`Self::lag_due`]). So a whole-view debt recorded while a retry is under way outlives its fold,
+    /// posted or not (#398), and only the build's swap pays it ([`Lag::pay_whole_view`]).
     pub(super) fn lag_subtract(
         g: &mut Lag,
         claimed_units: &UnitSet,
@@ -1517,9 +1525,10 @@ impl Engine {
     /// build as before.
     ///
     /// Where the whole-view debt comes from, and how it is paid (guard R1, owner rule 2026-11-26):
-    /// a `Lag` entry holds `all` from five sites only — this one, the two `live_begin` feeds (a
+    /// a `Lag` entry holds `all` from six sites only — this one, the two `live_begin` feeds (a
     /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), the
-    /// targets an Incremental view's rebuild leaves out (`live_end`, #391), and main's behind-flag
+    /// targets an Incremental view's rebuild leaves out (`live_end`, #391), the targets a version goes
+    /// live without (`build::still_owed`, #846), and main's behind-flag
     /// seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
     /// them ever reaches `refresh`: what the whole view is owed to ONE target, the streamed build
     /// delivers ([`Self::lag_build`]), because `refresh`'s `dirty.all` arm collects the view in

@@ -669,7 +669,7 @@ fn reg_saved_position_purged_while_down() {
             .last()
             .and_then(|r| r.first().cloned().flatten())
             .context("no binary logs listed")?;
-        exec(&mut c, &format!("PURGE BINARY LOGS TO '{newest}'")).await?;
+        purge_to(&db, &newest, t_catchup()).await?;
         let left = common::rows(&mut c, "SHOW BINARY LOGS").await?;
         ensure!(
             left.iter()
@@ -697,6 +697,104 @@ fn reg_saved_position_purged_while_down() {
         )
         .await?;
         verify(&ctx, &mut eng, &db, &specs, "streaming after the rebuild").await?;
+        eng.stop().await
+    });
+}
+
+/// #844: the saved set needs binlogs the server has purged, and the saved file position does not. The
+/// position alone is a complete resume point, so the engine goes on from it: no stop, no rebuild, and
+/// the rows written meanwhile are there. (A row could get into this state when the set lagged the
+/// position; builds from before the fix have written such rows.) It says so once, naming both.
+///
+/// The old set does not live on. It has a hole up to the position that nothing fills any more, so the
+/// engine reads the set from the server again, saves that one, and the restart after it is anchored
+/// on it without a fallback.
+/// Opt-in (purges the server's binlogs): LAZYVIEW_TEST_PURGE_BINLOGS=1.
+#[test]
+fn reg_only_the_saved_set_is_purged() {
+    scenario("reg_set_purged", |ctx| async move {
+        if std::env::var("LAZYVIEW_TEST_PURGE_BINLOGS")
+            .map(|v| v != "1")
+            .unwrap_or(true)
+        {
+            ctx.skip(
+                "purges the server's binlogs; set LAZYVIEW_TEST_PURGE_BINLOGS=1 to run it (only on a server no other binlog reader uses)",
+            );
+            return Ok(());
+        }
+        let specs = vec![join_view()];
+        let (db, mut eng) = setup(&ctx, "reg_set_purged", &[], &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        let cursor = "SELECT CAST(binlog_cursor AS CHAR) FROM _lazyview_status";
+        // The old set: what the row holds once the first write is applied.
+        exec(&mut c, "UPDATE customers SET name = 'one' WHERE id = 1").await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        eng.stop().await?;
+        let old = scalar(&mut c, cursor).await?.unwrap_or_default();
+        // More writes, of which the old set knows nothing, and a position in a newer file.
+        exec(&mut c, "UPDATE customers SET name = 'two' WHERE id = 1").await?;
+        exec(&mut c, "FLUSH BINARY LOGS").await?;
+        exec(&mut c, "UPDATE customers SET name = 'three' WHERE id = 1").await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        eng.stop().await?;
+        let new = scalar(&mut c, cursor).await?.unwrap_or_default();
+        let Some((_, old_set)) = old.split_once("[g=") else {
+            ensure!(!new.contains("[g="), "a set appeared without GTIDs: {new}");
+            ctx.log("no GTIDs here: the row holds a file position only, nothing to mix");
+            return Ok(());
+        };
+        let at = new.split("[g=").next().unwrap_or_default().to_string();
+        let file = at.split(':').next().unwrap_or_default().to_string();
+        purge_to(&db, &file, t_catchup()).await?;
+        let mixed = format!("{at}[g={old_set}");
+        exec(
+            &mut c,
+            &format!("UPDATE _lazyview_status SET binlog_cursor = {}", q(&mixed)),
+        )
+        .await?;
+        exec(&mut c, "UPDATE customers SET name = 'four' WHERE id = 1").await?;
+        ctx.log(format!(
+            "resuming from {mixed}; purged up to {file}; the engine had saved {new}"
+        ));
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "resumed at the file position").await?;
+        let rebuilt = eng.snapshot().full_rebuilds;
+        ensure!(rebuilt == 0, "the resume rebuilt {rebuilt} view(s)");
+        let gone = "no longer has the binlogs the saved GTID set needs";
+        let said: Vec<String> = std::fs::read_to_string(&eng.log_path)?
+            .lines()
+            .filter(|l| l.contains(gone))
+            .map(str::to_string)
+            .collect();
+        ensure!(
+            said.len() == 1
+                && said[0].contains(old_set.trim_end_matches(']'))
+                && said[0].contains(&at),
+            "one line that names the old set and the position: {said:?}"
+        );
+        exec(&mut c, "UPDATE customers SET name = 'five' WHERE id = 1").await?;
+        let committed = committed_gtids(&mut c, ctx.server().is_mariadb())
+            .await?
+            .context("the server lost its GTIDs")?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        eng.stop().await?;
+        let row = scalar(&mut c, cursor).await?.unwrap_or_default();
+        ensure!(
+            saved_set_covers(&mut c, ctx.server().is_mariadb(), &row, &committed).await?,
+            "the row after the fallback does not cover {committed}: {row}"
+        );
+        exec(&mut c, "UPDATE customers SET name = 'six' WHERE id = 1").await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "resumed on the new set").await?;
+        let log = std::fs::read_to_string(&eng.log_path)?;
+        ensure!(
+            log.contains("binlog dump anchored on the consumed GTID set") && !log.contains(gone),
+            "the restart after the fallback was not anchored on the new set: {row}"
+        );
         eng.stop().await
     });
 }
@@ -3490,4 +3588,152 @@ fn reg_catchup_definition_change_mid_run_replaces_the_run() {
         .await?;
         eng.stop().await
     });
+}
+
+/// #844: on a source that never pauses, the saved set of consumed transactions follows the saved
+/// position. A resume is anchored on the set, so what it lags behind is what a restart reads again.
+///
+/// The writers never stop and a full-mode view always owes something, so no save ever finds nothing
+/// pending. The test reads what the server has committed (`g1`), then its position (`p1`), and lets
+/// the saved position pass `p1` and then a later `p2`. That is enough without a clock: by the save
+/// that passed `p1` a set consumed through at least `p1` is marked, and by the one that passed `p2`
+/// it is in the row. Before #844 the row kept the set of the last moment at which nothing was
+/// pending, here the one before the writers started.
+///
+/// Then `kill -9` under the same writes: a set that claimed more than the views hold would lose rows
+/// at the resume, so every view has to be exact.
+#[test]
+fn reg_saved_set_follows_the_position_under_writes() {
+    scenario("reg_saved_set", |ctx| async move {
+        let ddl = [
+            "CREATE TABLE s_a (id BIGINT PRIMARY KEY, grp INT NOT NULL, v INT NOT NULL)",
+            "CREATE TABLE s_b (id BIGINT PRIMARY KEY)",
+            "INSERT INTO s_a VALUES (1, 1, 1), (2, 2, 2)",
+            "INSERT INTO s_b VALUES (1)",
+        ];
+        let specs = vec![
+            ViewSpec::new(
+                "r_both",
+                Kind::Full,
+                "SELECT 'a' AS src, id FROM s_a UNION SELECT 'b', id FROM s_b",
+            ),
+            ViewSpec::new(
+                "r_sums",
+                Kind::Incremental,
+                "SELECT grp, COUNT(*) AS n, SUM(v) AS total FROM s_a GROUP BY grp",
+            ),
+        ];
+        let ov = [
+            ("LAZYVIEW_POSITION_PERSIST_MS", "50"),
+            ("LAZYVIEW_FULL_REFRESH_MS", "300"),
+        ];
+        let (db, eng) = setup(&ctx, "reg_saved_set", &ddl, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let writers = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut w = db.conn().await?;
+                let mut id = 100i64;
+                while !*stopped.borrow() {
+                    id += 1;
+                    exec(
+                        &mut w,
+                        &format!("INSERT INTO s_a VALUES ({id}, {}, 1)", id % 7),
+                    )
+                    .await?;
+                    exec(&mut w, &format!("DELETE FROM s_a WHERE id = {}", id - 40)).await?;
+                    exec(&mut w, &format!("REPLACE INTO s_b VALUES ({})", id % 50)).await?;
+                }
+                Ok::<i64, anyhow::Error>(id)
+            })
+        };
+        let maria = ctx.server().is_mariadb();
+        let g1 = committed_gtids(&mut c, maria).await?;
+        let mut passed = Vec::new();
+        for _ in 0..2 {
+            let p = server_position(&mut c).await?;
+            wait_until(
+                "the saved position to pass the server's",
+                t_catchup(),
+                || async { Ok(soakchaos::saved_position(&db).await? >= p) },
+            )
+            .await?;
+            passed.push(p);
+        }
+        let cursor = scalar(
+            &mut c,
+            "SELECT CAST(binlog_cursor AS CHAR) FROM _lazyview_status",
+        )
+        .await?
+        .unwrap_or_default();
+        ensure!(
+            !writers.is_finished(),
+            "the writers stopped: {:?}",
+            writers.await?
+        );
+        ctx.log(format!(
+            "the saved position passed {passed:?}; the row is {cursor:?}, committed before: {g1:?}"
+        ));
+        match &g1 {
+            Some(g1) => ensure!(
+                saved_set_covers(&mut c, maria, &cursor, g1).await?,
+                "the saved position is past {}, and the saved set is not past {g1}, which was \
+                 committed before {}: {cursor}",
+                passed[1],
+                passed[0]
+            ),
+            None => ensure!(
+                !cursor.contains("[g="),
+                "no GTIDs, yet the row has a set: {cursor}"
+            ),
+        }
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        stop.send(true).ok();
+        let last = writers.await??;
+        verify(&ctx, &mut eng, &db, &specs, "after a kill under writes").await?;
+        ctx.log(format!("{last} rounds written, both views exact"));
+        eng.stop().await
+    });
+}
+
+/// The transactions the server has committed, in its own GTID text; `None` where it has none
+/// (`gtid_mode=OFF`).
+async fn committed_gtids(c: &mut mysql_async::Conn, maria: bool) -> Result<Option<String>> {
+    if maria {
+        return scalar(c, "SELECT @@GLOBAL.gtid_binlog_pos").await;
+    }
+    if scalar(c, "SELECT @@GLOBAL.gtid_mode").await?.as_deref() != Some("ON") {
+        return Ok(None);
+    }
+    scalar(c, "SELECT @@GLOBAL.gtid_executed").await
+}
+
+/// Whether the set of a saved cursor (`file:pos[g=…]`) covers `committed`. The MySQL family has a
+/// function for it. MariaDB counts per domain, and these servers write one: its last number decides.
+async fn saved_set_covers(
+    c: &mut mysql_async::Conn,
+    maria: bool,
+    cursor: &str,
+    committed: &str,
+) -> Result<bool> {
+    let Some(set) = cursor
+        .split_once("[g=")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(set, _)| set)
+    else {
+        return Ok(false);
+    };
+    if maria {
+        let last = |s: &str| {
+            s.rsplit('-')
+                .next()
+                .and_then(|n| n.trim().parse::<u64>().ok())
+        };
+        return Ok(last(set).is_some_and(|s| Some(s) >= last(committed)));
+    }
+    let sql = format!("SELECT GTID_SUBSET({}, {})", q(committed), q(set));
+    Ok(scalar_i64(c, &sql).await? == 1)
 }
