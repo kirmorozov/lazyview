@@ -560,6 +560,43 @@ fn selftest_rss_growth_of_a_long_run() {
     assert!(!RssTrend::of(&[(300.0, 1), (600.0, 1), (900.0, 1)]).steady(64.0));
 }
 
+/// With the engine inside the test process the heap in use decides and not the RSS of that process,
+/// which holds the allocator's reserves too. Where no heap can be read, the RSS decides.
+#[test]
+fn selftest_memory_is_judged_by_the_heap_in_use() {
+    let hours = |kib_per_hour: f64| -> Vec<(f64, u64)> {
+        (1u32..=48)
+            .map(|h| {
+                let h = f64::from(h);
+                (h * 3600.0, (50_000.0 + h * kib_per_hour) as u64)
+            })
+            .collect()
+    };
+    let (flat, climbs) = (hours(0.0), hours(10.0 * 1024.0));
+    let verdict = |heap: &[(f64, u64)], rss: &[(f64, u64)]| {
+        let r = Report {
+            heap: heap.to_vec(),
+            rss: rss.to_vec(),
+            ..Default::default()
+        };
+        r.mem_check()
+    };
+    let reserves = verdict(&flat, &climbs);
+    assert_eq!(reserves.pass, Some(true), "{reserves:?}");
+    assert!(
+        reserves.detail.starts_with("heap in use: 0.0 MiB"),
+        "{reserves:?}"
+    );
+    assert_eq!(verdict(&climbs, &flat).pass, Some(false), "a leak");
+    assert_eq!(verdict(&[], &climbs).pass, Some(false), "no heap: the RSS");
+    assert_eq!(verdict(&[], &flat).pass, Some(true));
+    assert_eq!(
+        verdict(&[], &[]).pass,
+        Some(false),
+        "no samples prove nothing"
+    );
+}
+
 /// WARN accounting (§4): a synthetic 40-line log, two allowlisted buckets (a target behind and
 /// reconnecting, `EXPECTED_WARNS`) and one unexpected one; an `ERROR` line and a panic are hard
 /// failures, and a level word inside a message must not move the line's bucket.
@@ -656,6 +693,11 @@ fn selftest_warns_of_a_source_outage() {
             "the swap's lock wait timed out after 5 s per try",
         ),
         line("1:33", " WARN", still),
+        line(
+            "1:34",
+            " WARN",
+            "writing to target source: ERROR 1317 (70100): Query execution was interrupted; retry 1",
+        ),
     ];
     let warns = scan_warn_text(&open.join("\n"), "synthetic", run.outages()).unwrap();
     assert_eq!(
@@ -665,7 +707,7 @@ fn selftest_warns_of_a_source_outage() {
     );
     assert_eq!(
         warns.get("source outage: 2026-11-12T11:01:00"),
-        Some(&4),
+        Some(&5),
         "one bucket per outage, named after its beginning: {warns:?}"
     );
     run.source_outage_ended(1_794_481_260 + 40); // 11:01:40
