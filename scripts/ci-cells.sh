@@ -825,7 +825,10 @@ src/lib.rs                               base lts
 # idx_pg_restart_serves_while_owed_builds_wait (#782) is routed the same way for the same reason: its
 # subject is the index DDL a restarted engine owes a PostgreSQL TARGET. So is
 # idx_pg_open_snapshot_doubles_the_pause (#807): its subject is a CREATE INDEX CONCURRENTLY on one that
-# waits for an older snapshot.
+# waits for an older snapshot. And so is idx_pg_first_build_waits_for_no_stranger (#819): its subject
+# is the index build of a FIRST build on a PostgreSQL TARGET — the statements the new shadow table
+# receives while an unrelated transaction holds an older snapshot — and a MySQL cell has no PostgreSQL
+# server for it at all, so there it could only print a SKIP that STRICT=idx_ turns red.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -862,6 +865,7 @@ indexes             idx_pg_interrupted_index_build_converges_after_restart  pg p
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 indexes             idx_pg_open_snapshot_doubles_the_pause          pg pgall
 indexes             idx_pg_index_ddl_lock_wait_does_not_stall_writes  pg pgall
+indexes             idx_pg_first_build_waits_for_no_stranger        pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
