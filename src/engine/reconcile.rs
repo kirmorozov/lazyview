@@ -1126,7 +1126,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::slots::tests::layout;
-    use crate::target::postgres::{converge_indexes, IndexServer};
+    use crate::target::postgres::{converge_indexes, IndexForm, IndexServer};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
@@ -1343,7 +1343,15 @@ mod tests {
                 &held,
             );
             assert!(refused.is_empty(), "{refused:?}");
-            let r = converge_indexes(&self.server, "s", "w", &drops, &adds).await;
+            let r = converge_indexes(
+                &self.server,
+                "s",
+                "w",
+                &drops,
+                &adds,
+                IndexForm::Concurrently,
+            )
+            .await;
             let mut over = Vec::new();
             let mut done = false;
             match r {
