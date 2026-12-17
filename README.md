@@ -3,10 +3,10 @@
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/kirmorozov/lazyview)
 
 lazyview is materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 17–19 as a
-target: you store a view definition (a `SELECT`) in a table, and lazyview — a small Rust service
-that reads the binlog as a replica — keeps a real table current from it, an InnoDB table on the
-source or another MySQL-family server or a plain table in a PostgreSQL schema. Reading a view is
-a plain table read, and the source tables are never locked.
+target. You store a view definition (a `SELECT`) in a table, and lazyview keeps a real table
+current from it. It is a small Rust service that reads the binlog as a replica, and the table it
+maintains is an InnoDB table on the source or another MySQL-family server, or a plain table in a
+PostgreSQL schema. Reading a view is a plain table read, and the source tables are never locked.
 
 A real session (MySQL 8.4): one row into a metadata table turns a `SELECT` into a table that
 keeps itself current.
@@ -41,7 +41,7 @@ mysql> SELECT * FROM lazyview.customer_totals;          -- the view followed it,
 ```
 
 * **For whom:** you run MySQL-family as your system of record and want aggregates, roll-ups and
-  pre-joined reads served from plain tables — without a second system to feed and keep in sync.
+  pre-joined reads served from plain tables — without a second database to feed.
 * **What it is not:** not a caching proxy (you query the view tables explicitly), not
   transaction-consistent (a view lags by the batch window plus the refresh) — [when not to use
   lazyview](docs/comparison.md#when-not-to-use-lazyview) lists that and more.
@@ -159,8 +159,10 @@ and the table is dropped ([changes while running](docs/views.md#changes-while-ru
 
 **Speed** (measured, not a budget; nightly run
 [49808858785](https://github.com/kirmorozov/lazyview/actions/runs/49808858785) of 2026-12-16 on a
-shared GitHub runner, MySQL 9.7 source leg): `simple` 13,252 events/s and 48,895 rows/s, `join`
-12,111 events/s and 23,451 rows/s, `cascade` 13,696 events/s and 42,434 rows/s (medians of three
+shared GitHub runner, MySQL 9.7 source leg): a view over one table 13,252 events/s and 48,895
+rows/s, a join of three tables 12,111 and 23,451, a view chained on another view and kept current
+through cascading foreign-key deletes 13,696 and 42,434 — `events/s` is binlog events the engine
+applied per second, `rows/s` the materialized rows it wrote over the same window (medians of three
 rounds, spreads ≤ 13 %). Shapes, table, method: [performance](docs/performance.md).
 
 ## Configuration
@@ -175,10 +177,12 @@ All settings are environment variables; every one of them, with defaults and TLS
 | `LAZYVIEW_USER`, `LAZYVIEW_PASSWORD` | `root`, — | credentials, used verbatim (no URL encoding); every password also has a `…_FILE` form |
 | `LAZYVIEW_DATABASE` | required with `LAZYVIEW_HOST` | schema holding `_lazyview` and the views |
 | `LAZYVIEW_DSN` | — | instead of the five above: `mysql://user:pass@host:3306/app` |
-| `LAZYVIEW_HEALTH_ADDR` | `127.0.0.1:8080` | `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`; `off` disables. Containers publish it with `0.0.0.0:8080` |
+| `LAZYVIEW_HEALTH_ADDR` | `127.0.0.1:8080` | `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`; `off` disables. Loopback inside a container is not the host: one that has to be scraped from outside sets `0.0.0.0:8080` |
 
-**Upgrading from before 0.1.0:** containers must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` to keep
-serving the endpoints (the published image and the chart already do); per-release changes:
+**Upgrading from 0.1.0 to 0.2.0:** the endpoint moves from `0.0.0.0:8080` to loopback, so a
+container scraped from outside must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` to keep serving the
+endpoints (`deploy/k8s/base/config.env` and the Helm chart's `config` already do; the image itself
+sets nothing, so a bare `docker run` needs the line); per-release changes:
 [upgrading](docs/upgrading.md), endpoints: [operations](docs/operations.md#health-endpoints).
 
 ## Supported servers
