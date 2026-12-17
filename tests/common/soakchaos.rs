@@ -18,7 +18,7 @@
 //!   the run's `Vec`, because `finish_run` removes the log dir (F12) and the logs are the
 //!   evidence.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -751,9 +751,7 @@ pub async fn run_event(
                 // The stream reconnects on its own; the gauge says how long it was gone.
                 wait_streaming(&mut eng).await?;
                 let noticed = loss.noticed(&mut eng, back).await?;
-                let mut c = run.src.conn().await?;
-                wait_ready_tolerant(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
-                c.disconnect().await.ok();
+                wait_each_ready(&mut eng, run.src, run.specs).await?;
                 extra.push(format!(
                     "stopped and started {source} (-t 5), the stream reconnected; new sessions after \
                      the source answered: {noticed}"
@@ -795,7 +793,7 @@ pub async fn run_event(
             exec(&mut c, "CREATE INDEX k_kind ON entities(kind)")
                 .await
                 .ok();
-            wait_ready_tolerant(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
+            wait_each_ready(&mut eng, run.src, run.specs).await?;
             // The wave is over when the engine says so: a view a DDL makes stale holds the reported
             // position at that DDL until a rebuild that started after it is swapped in
             // (`Slot::stale_since`, src/engine/plan.rs). A chained view is stale from its upstream's
@@ -974,6 +972,12 @@ pub async fn run_event(
     // check's own rule (`soakcheck.rs:585`) fails it.
     if let Err(e) = wait_flushed(&eng, run.src, run.specs).await {
         problems.push(format!("{e:#}"));
+    }
+
+    // With the writers running, because a pause ends what this is here to find.
+    match wait_settled(&mut eng, run.src, run.specs).await {
+        Ok(note) => extra.push(note),
+        Err(e) => problems.push(format!("{e:#}")),
     }
 
     // The budget attribution of #266: the two kinds that stop the engine leave the write they had
@@ -1372,6 +1376,140 @@ async fn wait_flushed(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> 
     Ok(())
 }
 
+/// Waits until every view has been `ready` once. Not all of them at one moment: a view in `full` mode
+/// is rebuilt all the time under load, and on 2026-12-17 the wait for that moment had no end. It goes
+/// on while views are still being seen ready for the first time, and names the ones that never were.
+async fn wait_each_ready(eng: &mut Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> {
+    let stall = engine_bounds::stall(eng.cfg.target_timeout);
+    let mut left: HashSet<&str> = names(specs).into_iter().collect();
+    let (mut c, mut moved) = (src.conn().await?, Instant::now());
+    while !left.is_empty() {
+        eng.check_alive()?;
+        let states = view_states(&mut c).await?;
+        let of = |v: &str| states.iter().filter(move |r| r.name == v);
+        let before = left.len();
+        left.retain(|v| of(v).next().is_none() || of(v).any(|r| r.state != "ready"));
+        if left.len() < before {
+            moved = Instant::now();
+        }
+        ensure!(
+            moved.elapsed() < stall,
+            "not ready once within {stall:?}: {:?}",
+            left.iter()
+                .flat_map(|v| of(v))
+                .map(|r| format!("{} {} {:?}", r.name, r.state, r.last_error))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    c.disconnect().await.ok();
+    Ok(())
+}
+
+/// How often an engine may build a view anew in the time it takes to settle after an event.
+const BUILDS_TO_SETTLE: u64 = 5;
+
+/// An event is over for a user when a restart would no longer replay it: the saved position has to
+/// pass the place where the server stands now, while the writers go on. On 2026-12-17 an engine kept
+/// two views in an endless rebuild after a lost connection: every row was right, no line of the log
+/// warned, and the saved position stood still from then on. No check saw it, because a check pauses
+/// the writers, and the first quiet moment ends such a loop.
+///
+/// It goes on while the saved position moves, and fails when that stands for longer than a living
+/// engine can account for, or when a view is built again and again meanwhile. A view in `full` mode is
+/// built all the time by design and only counted.
+async fn wait_settled(eng: &mut Engine, src: &Db, specs: &[ViewSpec]) -> Result<String> {
+    let stall = engine_bounds::stall(eng.cfg.target_timeout);
+    let mut c = src.conn().await?;
+    let over = server_position(&mut c).await?;
+    c.disconnect().await.ok();
+    let began = Instant::now();
+    let mut builds = Builds::from_here(&eng.log_path);
+    let (mut saved, mut moved) = (None, began);
+    loop {
+        eng.check_alive()?;
+        let now = recovery::saved_position(src).await?;
+        builds.read()?;
+        if now != saved {
+            (saved, moved) = (now, Instant::now());
+        }
+        let again = builds.over(BUILDS_TO_SETTLE, specs);
+        ensure!(
+            again.is_empty() && moved.elapsed() < stall,
+            "not settled {:?} after the event, with the writers running: the saved position is {} and \
+             the event ended at {over}; it has not moved for {:?}; built since: {builds}",
+            began.elapsed(),
+            saved.as_ref().map_or("none".to_string(), |p| p.to_string()),
+            moved.elapsed(),
+        );
+        if saved.as_ref().is_some_and(|p| *p >= over) {
+            return Ok(format!(
+                "settled after {:.1} s under load (the saved position passed {over}), built \
+                 meanwhile: {builds}",
+                began.elapsed().as_secs_f64()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// How often the engine has begun to build each view, counted in its log from one moment on.
+struct Builds {
+    log: PathBuf,
+    at: u64,
+    of: BTreeMap<String, u64>,
+}
+
+impl Builds {
+    fn from_here(log: &Path) -> Builds {
+        Builds {
+            log: log.to_path_buf(),
+            at: std::fs::metadata(log).map_or(0, |m| m.len()),
+            of: BTreeMap::new(),
+        }
+    }
+
+    /// Counts the lines written since the last call.
+    fn read(&mut self) -> Result<()> {
+        while let Some(line) =
+            engineproc::first_line_with(&self.log, "engine::build: building view=", &mut self.at)
+        {
+            if let Some(v) = built_view(&line) {
+                *self.of.entry(v.to_string()).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The views of `specs` that are maintained incrementally and were built more often than `most`.
+    fn over(&self, most: u64, specs: &[ViewSpec]) -> Vec<&str> {
+        specs
+            .iter()
+            .filter(|s| s.kind == Kind::Incremental)
+            .filter(|s| self.of.get(&s.name).is_some_and(|n| *n > most))
+            .map(|s| s.name.as_str())
+            .collect()
+    }
+}
+
+impl std::fmt::Display for Builds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.of.is_empty() {
+            return f.write_str("none");
+        }
+        let each: Vec<String> = self.of.iter().map(|(v, n)| format!("{v} {n}x")).collect();
+        f.write_str(&each.join(", "))
+    }
+}
+
+/// The view of a `building view=w_total_amount targets=source …` line.
+fn built_view(line: &str) -> Option<&str> {
+    line.split_once("building view=")?
+        .1
+        .split_whitespace()
+        .next()
+}
+
 /// Waits until the engine is connected to the binlog stream again (`streaming == 1`,
 /// `src/metrics.rs:101`).
 pub async fn wait_streaming(eng: &mut Engine) -> Result<()> {
@@ -1404,7 +1542,46 @@ async fn wait_server_up(db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::reads_column;
+    use super::{reads_column, Builds, BUILDS_TO_SETTLE};
+    use crate::common::{Kind, ViewSpec};
+
+    /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only the
+    /// beginning of a build, a line still without its end not yet, and only incremental views can be
+    /// built too often.
+    #[test]
+    fn builds_of_a_view_are_counted_from_one_moment_on() {
+        use std::io::Write as _;
+        let dir = crate::common::logs_root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("builds-{}.log", std::process::id()));
+        let mut log = std::fs::File::create(&path).unwrap();
+        let line = |what: &str, view: &str| {
+            format!("2026-12-17T06:30:31Z  INFO lazyview::engine::build: {what} view={view} targets=source\n")
+        };
+        log.write_all(line("building", "w_a").as_bytes()).unwrap();
+        let mut b = Builds::from_here(&path);
+        b.read().unwrap();
+        assert_eq!(b.to_string(), "none", "before the event");
+        for _ in 0..=BUILDS_TO_SETTLE {
+            for (what, view) in [("building", "w_a"), ("live", "w_a"), ("building", "w_full")] {
+                log.write_all(line(what, view).as_bytes()).unwrap();
+            }
+        }
+        log.write_all(b"2026-12-17T06:30:32Z  INFO lazyview::engine::build: building view=w_b")
+            .unwrap();
+        b.read().unwrap();
+        assert_eq!(b.to_string(), "w_a 6x, w_full 6x");
+        let specs = [
+            ViewSpec::new("w_a", Kind::Incremental, "SELECT 1"),
+            ViewSpec::new("w_full", Kind::Full, "SELECT 1"),
+        ];
+        assert_eq!(b.over(BUILDS_TO_SETTLE, &specs), ["w_a"]);
+        assert!(b.over(BUILDS_TO_SETTLE + 1, &specs).is_empty());
+        log.write_all(b" targets=source\n").unwrap();
+        b.read().unwrap();
+        assert_eq!(b.to_string(), "w_a 6x, w_b 1x, w_full 6x");
+        std::fs::remove_file(&path).ok();
+    }
 
     // The lines are the engine's own shape (`src/access.rs:776`), including the ", "-joined
     // read list that broke an earlier token-by-token parser, a `*`, and a filter whose
