@@ -9,9 +9,7 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{
-    lag_entry_held, lower_since, target_takes_writes, Left, LAG_MAX_FAILURES,
-};
+use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -1481,7 +1479,7 @@ impl Engine {
                 .and_then(|l| l.lag.get_mut(t))
                 .map(|g| (g.pay_whole_view(&n.plan.mode), g.down))
                 .unwrap_or((None, false));
-            if let Some(Left::Ended(handed)) = paid {
+            if let Some(handed) = paid {
                 back.merge(handed);
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
                 // The counter before the line (#437's rule): `target caught up` is the witness a

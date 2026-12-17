@@ -113,15 +113,17 @@ impl Lag {
     /// A rebuild computes the view from its sources, so the fill covers everything the entry owed
     /// when its read started — the units and partial keys as much as the whole view. What the flushes
     /// fed **after** that moment is what the `posted*` marks hold: [`Engine::take_answers`] cleared
-    /// them with [`Self::clear_posted`] when the build began. `None`: the entry owed no whole view, and
-    /// a build is not what pays it.
+    /// them with [`Self::clear_posted`] when the build began.
+    ///
+    /// `Some`: the debt is over and the target is back in the flush; these changes are the live
+    /// version's to write. `None`: keys are still owed, so the entry stays.
     ///
     /// A whole-view ask among those marks ends the debt too (#855). A change of a single-row view is
     /// such an ask, so under a source that writes on there is one in every build, and a debt that it
     /// keeps alive is paid for ever. It goes to the live version with everything else
     /// ([`Self::hand_back`]). Without one, what is left is a list of keys, and the target's own retry
     /// writes them: a long build must not make the healthy targets write again what they have.
-    pub(super) fn pay_whole_view(&mut self, mode: &Mode) -> Option<Left> {
+    pub(super) fn pay_whole_view(&mut self, mode: &Mode) -> Option<ViewDirty> {
         if !self.all {
             return None;
         }
@@ -129,18 +131,15 @@ impl Lag {
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
         if self.posted_all {
-            return Some(Left::Ended(self.hand_back(mode)));
+            return Some(self.hand_back(mode));
         }
         self.all = false;
         self.units = std::mem::take(&mut self.posted);
         self.partial.clear();
         extend_partial(&mut self.partial, std::mem::take(&mut self.posted_partial));
         self.answered();
-        Some(if self.owes_units() {
-            Left::Owed
-        } else {
-            Left::Ended(ViewDirty::default())
-        })
+        let paid = self.units.is_empty() && self.partial.iter().all(UnitSet::is_empty);
+        paid.then(ViewDirty::default)
     }
 
     /// Ends this debt. What the flushes fed while its last payment was under way (the `posted*` marks)
@@ -177,10 +176,6 @@ impl Lag {
         self.all || wrote == 0 || units_bytes(&self.units, &self.partial) < wrote
     }
 
-    fn owes_units(&self) -> bool {
-        !self.units.is_empty() || !self.partial.iter().all(UnitSet::is_empty)
-    }
-
     /// A payment reached the target, so the engine is not waiting for it any more: the failures and
     /// the row-lock waits it met before are over (#416), and so is the time it has been behind, which
     /// [`Config::lag_hold_max`](crate::config::Config::lag_hold_max) bounds (#855).
@@ -190,15 +185,6 @@ impl Lag {
         self.held_since = Instant::now();
         self.retry_at = self.held_since;
     }
-}
-
-/// What a payment that reached a target leaves of its debt.
-#[derive(Debug)]
-pub(super) enum Left {
-    /// Keys a further payment is for: the entry stays.
-    Owed,
-    /// Nothing: the target is back in the flush, and the live version writes these changes.
-    Ended(ViewDirty),
 }
 
 /// Lowers `floor` to `p` when that is a known position older than it.
@@ -2981,8 +2967,8 @@ pub(super) mod tests {
             }
             let left = g.pay_whole_view(&incremental);
             assert!(
-                matches!(&left, Some(Left::Ended(back)) if back.is_empty()),
-                "the fill's read covered all it owed at its start, units {units}: {left:?}"
+                left.is_some_and(|back| back.is_empty()),
+                "the fill's read covered all it owed at its start, units {units}"
             );
         }
 
@@ -2996,7 +2982,7 @@ pub(super) mod tests {
         let mut p = UnitSet::default();
         p.insert_int(3);
         g.posted_partial = vec![p];
-        assert!(matches!(g.pay_whole_view(&incremental), Some(Left::Owed)));
+        assert!(g.pay_whole_view(&incremental).is_none());
         assert!(!g.all, "the build's read paid the whole view");
         assert_eq!(
             (g.units.len(), g.partial.len(), g.partial[0].len()),
@@ -3032,7 +3018,7 @@ pub(super) mod tests {
             let mut g = lag(("binlog.000003", 100), false);
             (g.all, g.posted_all) = (true, true);
             g.posted.insert_int(21);
-            let Some(Left::Ended(back)) = g.pay_whole_view(&mode) else {
+            let Some(back) = g.pay_whole_view(&mode) else {
                 panic!("{mode:?}: the target was written, and is still owed the whole view");
             };
             assert_eq!((back.all, back.rebuild), (all, !all), "{mode:?}");
