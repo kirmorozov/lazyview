@@ -1,0 +1,442 @@
+//! The engine of a soak run: inside the test process ([`Engine`]), as every suite runs it, or the
+//! `lazyview` binary as a process of its own ([`Shipped`]). Only the second one is what a user gets:
+//! the image carries a static musl build in the release profile, with another allocator than a test
+//! binary and without the `LAZYVIEW_TEST_*` settings.
+
+use std::future::Future;
+use std::path::Path;
+
+use lazyview::binlog::Position;
+use lazyview::Snapshot;
+
+use super::engineproc::{EngineProc, Sample, Scraped, Signal, BIN_ENV};
+use super::soakcheck::{vm_rss_kib, Heap};
+use super::*;
+
+/// How often the memory of an engine process is read: often enough for a slope over two hours, and
+/// 48 hours of it are under a megabyte.
+const RSS_EVERY: Duration = Duration::from_secs(10);
+
+/// What the soak reads of an engine at one moment.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    pub counters: Snapshot,
+    pub applied: Option<Position>,
+    pub inflight_rows: u64,
+    pub lag_bytes_held: u64,
+    pub streaming: bool,
+}
+
+/// What the soak reads of `/stats` for one view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewNow {
+    pub whole_view_refreshes: u64,
+    pub last_whole_view_refresh: Option<(String, u64)>,
+    pub ids_pending: u64,
+    pub cascade_cached_rows: u64,
+}
+
+/// The `/stats` document, as far as the soak reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewsNow {
+    pub batches_dropped: u64,
+    /// `<schema>.<view>`.
+    views: BTreeMap<String, ViewNow>,
+}
+
+impl ViewsNow {
+    /// A value that is missing is an error: read as 0 it would be a check that cannot fail.
+    pub fn of(doc: &serde_json::Value) -> Result<ViewsNow> {
+        let num = |v: &serde_json::Value, key: &str| {
+            v[key]
+                .as_u64()
+                .with_context(|| format!("/stats has no number `{key}`"))
+        };
+        let mut views = BTreeMap::new();
+        for (name, v) in doc["views"].as_object().context("/stats has no `views`")? {
+            let last = match v.get("last_whole_view_refresh") {
+                None => bail!("/stats has no `last_whole_view_refresh` for {name}"),
+                Some(serde_json::Value::Null) => None,
+                Some(l) => {
+                    let why = l["reason"].as_str().context("a refresh without a reason")?;
+                    Some((why.to_string(), num(l, "unix")?))
+                }
+            };
+            let now = ViewNow {
+                whole_view_refreshes: num(v, "whole_view_refreshes")?,
+                last_whole_view_refresh: last,
+                ids_pending: num(v, "ids_pending")?,
+                cascade_cached_rows: num(v, "cascade_cached_rows")?,
+            };
+            views.insert(name.clone(), now);
+        }
+        Ok(ViewsNow {
+            batches_dropped: num(doc, "batches_dropped")?,
+            views,
+        })
+    }
+
+    /// `None` until a flush listed the view.
+    pub fn view(&self, db: &Db, view: &str) -> Option<&ViewNow> {
+        self.views.get(&format!("{}.{view}", db.name))
+    }
+}
+
+/// The resident memory of one engine process over its life, filled while it runs.
+pub type RssSeries = Arc<Mutex<Vec<Sample>>>;
+
+/// One engine of a run, from its start on.
+#[derive(Debug, Clone)]
+pub struct Life {
+    pub began: Instant,
+    /// `None` for an engine inside the test process, which has no memory of its own.
+    pub rss: Option<RssSeries>,
+}
+
+/// What a soak needs of its engine, wherever that runs.
+pub trait SoakEngine: Sized + Send + Sync {
+    /// Whether it obeys the `LAZYVIEW_TEST_*` settings. A release build ignores them
+    /// (`TEST_HOOKS_ON`, src/config.rs), so an event that needs one has to know.
+    const TEST_HOOKS: bool;
+
+    fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> impl Future<Output = Result<Self>> + Send;
+    fn log_path(&self) -> &Path;
+    fn target_timeout(&self) -> Duration;
+    /// Errors when the engine has ended, with how it ended.
+    fn check_alive(&mut self) -> Result<()>;
+    fn reading(&mut self) -> impl Future<Output = Result<Reading>> + Send;
+    fn views(&self) -> impl Future<Output = Result<ViewsNow>> + Send;
+    /// The text of `/metrics`, empty for an engine without an endpoint.
+    fn metrics_text(&mut self) -> impl Future<Output = Result<String>> + Send;
+    /// `VmRSS` of the process the engine runs in, and that process's heap where it can be read.
+    fn memory(&self) -> Result<(u64, Option<Heap>)>;
+    fn life(&self) -> Life;
+    fn stop(self) -> impl Future<Output = Result<()>> + Send;
+    /// Like `kill -9`.
+    fn crash(self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Waits until a reading satisfies `want`, and returns it. An engine that ended ends the wait.
+    fn wait_for(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        mut want: impl FnMut(&Reading) -> bool + Send,
+    ) -> impl Future<Output = Result<Reading>> + Send {
+        async move {
+            let began = Instant::now();
+            loop {
+                self.check_alive()?;
+                let now = self.reading().await?;
+                if want(&now) {
+                    return Ok(now);
+                }
+                ensure!(
+                    began.elapsed() < timeout,
+                    "timed out after {timeout:?} waiting for {what}: {now:?}, log {}",
+                    self.log_path().display()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    /// Waits until the engine has applied what the source holds, `rounds` times. `floor` bounds an
+    /// engine that stands still; one that gains goes on ([`CatchUp`], issue #248).
+    fn catch_up(
+        &mut self,
+        src: &mut Conn,
+        floor: Duration,
+        rounds: usize,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let deadline = Instant::now() + floor;
+            let stall = engine_bounds::stall(
+                self.target_timeout()
+                    .max(engine_bounds::default_target_timeout()),
+            );
+            for _ in 0..rounds.max(1) {
+                let target = server_position(src).await?;
+                let start = Instant::now();
+                let left = deadline
+                    .saturating_duration_since(start)
+                    .max(Duration::from_millis(1));
+                let mut rule = CatchUp::new(start, left, stall);
+                loop {
+                    self.check_alive()?;
+                    let now = self.reading().await?;
+                    if now.applied.as_ref().is_some_and(|p| *p >= target) {
+                        break;
+                    }
+                    if let CatchUpVerdict::Failed(why) =
+                        rule.sample(Instant::now(), now.applied.as_ref())
+                    {
+                        bail!(
+                            "not caught up to {target}: {now:?}, log {}\n{why}",
+                            self.log_path().display()
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+impl SoakEngine for Engine {
+    const TEST_HOOKS: bool = true;
+
+    async fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> Result<Engine> {
+        ctx.start_engine(db, ov)
+    }
+
+    fn log_path(&self) -> &Path {
+        &self.log_path
+    }
+
+    fn target_timeout(&self) -> Duration {
+        self.cfg.target_timeout
+    }
+
+    fn check_alive(&mut self) -> Result<()> {
+        Engine::check_alive(self)
+    }
+
+    async fn reading(&mut self) -> Result<Reading> {
+        let g = &self.metrics.gauges;
+        Ok(Reading {
+            counters: self.metrics.snapshot(),
+            applied: self.metrics.applied(),
+            inflight_rows: self.metrics.inflight_rows_value(),
+            lag_bytes_held: Metrics::get(&g.lag_bytes_held),
+            streaming: g.streaming.load(Ordering::Relaxed) == 1,
+        })
+    }
+
+    /// Waits, at most 5 s, for what the engine has flushed up to now, like [`Engine::view_stats`].
+    async fn views(&self) -> Result<ViewsNow> {
+        let reg = self.metrics.view_stats.clone();
+        let sent = reg.sent();
+        wait_until(
+            "/stats to be up to date",
+            Duration::from_secs(5),
+            || async { Ok(reg.includes(sent)) },
+        )
+        .await
+        .ok();
+        ViewsNow::of(&reg.snapshot().to_json())
+    }
+
+    async fn metrics_text(&mut self) -> Result<String> {
+        if self.cfg.health_addr.is_none() {
+            return Ok(String::new());
+        }
+        let addr = self.wait_health_addr().await?;
+        let (status, body) = http_get(&addr, "/metrics").await?;
+        ensure!(status == 200, "/metrics answered {status}");
+        Ok(body)
+    }
+
+    fn memory(&self) -> Result<(u64, Option<Heap>)> {
+        Ok((vm_rss_kib()?, Heap::now()))
+    }
+
+    fn life(&self) -> Life {
+        Life {
+            began: Instant::now(),
+            rss: None,
+        }
+    }
+
+    async fn stop(self) -> Result<()> {
+        Engine::stop(self).await
+    }
+
+    async fn crash(self) -> Result<()> {
+        Engine::crash(self).await
+    }
+}
+
+/// The binary of a soak with `LAZYVIEW_TEST_SOAK_ENGINE=process`.
+pub struct Shipped {
+    proc: EngineProc,
+    rss: RssSeries,
+}
+
+/// The switch, and what `--version` has to print behind the program's name: a run that measured another
+/// build than the one it is the gate of would be worth nothing.
+pub const ENGINE_ENV: &str = "LAZYVIEW_TEST_SOAK_ENGINE";
+const VERSION_ENV: &str = "LAZYVIEW_TEST_SOAK_ENGINE_VERSION";
+
+impl Shipped {
+    /// `None` when the run keeps its engine inside the test process, else the version of the binary,
+    /// which has to be named and has to be the expected one.
+    pub fn version() -> Result<Option<String>> {
+        match std::env::var(ENGINE_ENV).as_deref() {
+            Err(_) | Ok("") => return Ok(None),
+            Ok("process") => {}
+            Ok(v) => bail!("{ENGINE_ENV}={v}: only `process` is known"),
+        }
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .with_context(|| format!("{ENGINE_ENV}=process needs {k}"))
+        };
+        let (bin, expected) = (env(BIN_ENV)?, env(VERSION_ENV)?);
+        let out = std::process::Command::new(bin.trim())
+            .arg("--version")
+            .output()
+            .with_context(|| format!("run {bin} --version"))?;
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        ensure!(
+            said == format!("lazyview {}", expected.trim()),
+            "{bin} says {said:?}, but this run is about version {expected}"
+        );
+        Ok(Some(said))
+    }
+
+    async fn scrape(&mut self) -> Result<Scraped> {
+        match self.proc.scrape().await {
+            Ok(s) => Ok(s),
+            // Why it does not answer is the news when the process is gone.
+            Err(e) => Err(SoakEngine::check_alive(self).err().unwrap_or(e)),
+        }
+    }
+}
+
+/// The counters the soak reads, each of which has to be there.
+fn counters_of(s: &Scraped) -> Result<Snapshot> {
+    macro_rules! read {
+        ($($name:ident),* $(,)?) => {
+            Snapshot {
+                $($name: s.need(concat!(stringify!($name), "_total"))? as u64,)*
+                ..Default::default()
+            }
+        };
+    }
+    Ok(read!(
+        full_rebuilds,
+        refresh_errors,
+        plans_timed_out,
+        binlog_backpressure,
+        lag_over_budget,
+        target_catchups,
+        supervisor_zombie_kills,
+        definition_reloads,
+        src_heals,
+    ))
+}
+
+/// A [`Reading`] out of `/metrics`.
+pub fn reading_of(s: &Scraped) -> Result<Reading> {
+    Ok(Reading {
+        counters: counters_of(s)?,
+        applied: s.applied_position(),
+        inflight_rows: s.need("inflight_rows")? as u64,
+        lag_bytes_held: s.need("lag_bytes_held")? as u64,
+        streaming: s.need("streaming")? == 1.0,
+    })
+}
+
+impl SoakEngine for Shipped {
+    const TEST_HOOKS: bool = false;
+
+    async fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> Result<Shipped> {
+        // As for an engine inside the process: a check finds a view in `full` mode up to date.
+        let every = test_full_refresh_ms().to_string();
+        let mut all = vec![("LAZYVIEW_FULL_REFRESH_MS", every.as_str())];
+        all.extend_from_slice(ov);
+        let mut proc = EngineProc::start(ctx, db, &all).await?;
+        let rss = proc.start_sampler(RSS_EVERY);
+        Ok(Shipped { proc, rss })
+    }
+
+    fn log_path(&self) -> &Path {
+        &self.proc.log_path
+    }
+
+    /// Nothing in a soak sets another one.
+    fn target_timeout(&self) -> Duration {
+        engine_bounds::default_target_timeout()
+    }
+
+    fn check_alive(&mut self) -> Result<()> {
+        match self.proc.try_exit()? {
+            None => Ok(()),
+            Some(status) => bail!(
+                "engine {} ended by itself: {status}; the end of its log {}:\n{}",
+                self.proc.label,
+                self.proc.log_path.display(),
+                self.proc.log_tail(20)
+            ),
+        }
+    }
+
+    async fn reading(&mut self) -> Result<Reading> {
+        reading_of(&self.scrape().await?)
+    }
+
+    /// The engine publishes `/stats` a moment after a flush, and nothing outside says when. The counts
+    /// only grow, so what one check misses the next one reads.
+    async fn views(&self) -> Result<ViewsNow> {
+        let (status, body) = self.proc.get("/stats", true).await?;
+        ensure!(status == 200, "/stats answered {status}");
+        ViewsNow::of(&serde_json::from_str(&body).context("/stats is not JSON")?)
+    }
+
+    async fn metrics_text(&mut self) -> Result<String> {
+        let (status, body) = self.proc.get("/metrics", true).await?;
+        ensure!(status == 200, "/metrics answered {status}");
+        Ok(body)
+    }
+
+    fn memory(&self) -> Result<(u64, Option<Heap>)> {
+        Ok((engineproc::read_proc(self.proc.pid())?.rss_kib, None))
+    }
+
+    fn life(&self) -> Life {
+        Life {
+            began: self.proc.spawned_at,
+            rss: Some(self.rss.clone()),
+        }
+    }
+
+    /// As a deployment does it, with the time the in-process engine gets.
+    async fn stop(mut self) -> Result<()> {
+        self.check_alive()?;
+        self.proc.send(Signal::Term)?;
+        let status = self.ended(Duration::from_secs(60)).await?;
+        ensure!(
+            status.success(),
+            "engine {} was asked to stop and ended with {status}:\n{}",
+            self.proc.label,
+            self.proc.log_tail(20)
+        );
+        Ok(())
+    }
+
+    async fn crash(mut self) -> Result<()> {
+        self.check_alive()?;
+        self.proc.kill_now()?;
+        self.ended(Duration::from_secs(30)).await.map(|_| ())
+    }
+}
+
+impl Shipped {
+    async fn ended(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
+        let began = Instant::now();
+        loop {
+            if let Some(status) = self.proc.try_exit()? {
+                return Ok(status);
+            }
+            ensure!(
+                began.elapsed() < timeout,
+                "engine {} still runs {timeout:?} after the signal:\n{}",
+                self.proc.label,
+                self.proc.log_tail(20)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

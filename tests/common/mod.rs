@@ -33,6 +33,7 @@ pub mod recovery;
 pub mod rename;
 pub mod soakchaos;
 pub mod soakcheck;
+pub mod soakengine;
 pub mod soakwork;
 pub mod toxi;
 pub mod typed;
@@ -1799,12 +1800,22 @@ pub async fn start_with_views(
     specs: &[ViewSpec],
     overrides: &[(&str, &str)],
 ) -> Result<(Engine, HashMap<String, u64>)> {
+    start_engine_with_views(ctx, db, specs, overrides).await
+}
+
+/// [`start_with_views`] for an engine of either kind.
+pub async fn start_engine_with_views<E: soakengine::SoakEngine>(
+    ctx: &Ctx,
+    db: &Db,
+    specs: &[ViewSpec],
+    overrides: &[(&str, &str)],
+) -> Result<(E, HashMap<String, u64>)> {
     let mut c = db.conn().await?;
     ensure_lazyview_table(&mut c).await?;
     let (chained, base): (Vec<ViewSpec>, Vec<ViewSpec>) =
         specs.iter().cloned().partition(|s| s.kind == Kind::Chained);
     let mut ids = add_views(&mut c, &base).await?;
-    let mut eng = ctx.start_engine(db, overrides)?;
+    let mut eng = E::start(ctx, db, overrides).await?;
     let base_names: Vec<&str> = base.iter().map(|s| s.name.as_str()).collect();
     wait_ready(&mut c, &mut eng, &base_names, t_ready()).await?;
     if !chained.is_empty() {

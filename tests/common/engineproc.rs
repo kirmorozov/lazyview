@@ -305,32 +305,34 @@ impl ProcUsage {
 /// `selftest_engineproc_sampler_vs_time` is what keeps the interval honest.
 pub struct Sampler {
     stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<JoinHandle<Vec<Sample>>>,
+    samples: Arc<std::sync::Mutex<Vec<Sample>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Sampler {
     pub fn start(pid: u32, interval: Duration) -> Self {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
+        let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = samples.clone();
         let thread = std::thread::Builder::new()
             .name(format!("lv-proc-sample-{pid}"))
             .spawn(move || {
-                let mut v = Vec::new();
                 let t0 = Instant::now();
                 while !stop2.load(Ordering::Relaxed) {
                     if let Ok(stat) = read_proc(pid) {
-                        v.push(Sample {
+                        seen.lock().expect("samples").push(Sample {
                             at: t0.elapsed(),
                             stat,
                         });
                     }
                     std::thread::sleep(interval);
                 }
-                v
             })
             .expect("spawn the /proc sampler");
         Sampler {
             stop,
+            samples,
             thread: Some(thread),
         }
     }
@@ -339,12 +341,8 @@ impl Sampler {
     /// contributing samples.
     pub fn finish(mut self) -> ProcUsage {
         self.stop.store(true, Ordering::Relaxed);
-        let samples = self
-            .thread
-            .take()
-            .expect("sampler thread")
-            .join()
-            .unwrap_or_default();
+        self.thread.take().expect("sampler thread").join().ok();
+        let samples = std::mem::take(&mut *self.samples.lock().expect("samples"));
         reduce_samples(samples)
     }
 }
@@ -535,6 +533,14 @@ impl Scraped {
             .iter()
             .find_map(|c| self.find(c, None))
             .map_or(0.0, |s| s.value)
+    }
+
+    /// A metric without labels that has to be there. [`Self::gauge`] reads a missing one as 0, and a
+    /// check on such a 0 cannot fail.
+    pub fn need(&self, bare: &str) -> Result<f64> {
+        self.find(&format!("lazyview_{bare}"), None)
+            .map(|s| s.value)
+            .with_context(|| format!("/metrics has no lazyview_{bare}"))
     }
 
     /// A counter, in the endpoint's shape: `lazyview_<name>_total`.
@@ -1327,8 +1333,12 @@ impl EngineProc {
     // ---- the process ------------------------------------------------------------------------
 
     /// Starts the `/proc` sampler for the engine's lifetime (or until [`Self::stop_sampler`]).
-    pub fn start_sampler(&mut self, interval: Duration) {
-        self.sampler = Some(Sampler::start(self.pid(), interval));
+    /// The samples can be read while it runs, and after the process is gone.
+    pub fn start_sampler(&mut self, interval: Duration) -> Arc<std::sync::Mutex<Vec<Sample>>> {
+        let s = Sampler::start(self.pid(), interval);
+        let samples = s.samples.clone();
+        self.sampler = Some(s);
+        samples
     }
 
     /// Stops the sampler and returns what it saw.
@@ -1375,6 +1385,17 @@ impl EngineProc {
 
     pub fn kill_now(&mut self) -> Result<()> {
         self.send(Signal::Kill)
+    }
+
+    /// How the process ended, once it has. It waits for nothing.
+    pub fn try_exit(&mut self) -> Result<Option<ExitStatus>> {
+        if self.exit.is_none() {
+            self.exit = self.child.try_wait().context("try_wait")?;
+            if self.exit.is_some() {
+                self.sampler.take();
+            }
+        }
+        Ok(self.exit)
     }
 
     /// Waits for the process to leave. One that ignores the signal (a stopped process cannot die) is
