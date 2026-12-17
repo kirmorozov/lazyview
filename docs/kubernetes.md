@@ -28,7 +28,7 @@ seconds of it stopping, instead of waiting for a restart (after a node failure i
 see [below](#rollouts-drains-and-standby)):
 
 ```sh
-helm install lazyview deploy/helm/lazyview -n lazyview --set replicas=2
+helm install lazyview deploy/helm/lazyview -n lazyview --set replicas=2 --set image.tag=edge
 ```
 
 `instanceId` is a value on purpose: the pair shares it, because it names the MySQL named lock that
@@ -47,7 +47,8 @@ kubectl -n lazyview create secret generic lazyview-db \
   --from-literal=LAZYVIEW_HOST=db.example.com --from-literal=LAZYVIEW_PORT=3306 \
   --from-literal=LAZYVIEW_USER=lazyview --from-literal=LAZYVIEW_PASSWORD='change-me' \
   --from-literal=LAZYVIEW_DATABASE=app
-helm install lazyview deploy/helm/lazyview -n lazyview
+helm install lazyview deploy/helm/lazyview -n lazyview --set image.tag=edge   # edge until v0.2.0
+                                                                               # is tagged (below)
 kubectl -n lazyview get pods        # with 2 replicas, both READY 1/1: one active, one hot standby
 kubectl -n lazyview logs -l app.kubernetes.io/name=lazyview --prefix | grep -E 'standing by|took over|streaming'
 ```
@@ -71,8 +72,10 @@ namespace once, as above.
   install is the one `helm install` above. Advanced setup (three accounts): give it a Secret of its
   own with the setup account — `secret.setupSecret`
   ([server setup](server-setup.md#advanced-setup-recommended-for-production)).
-* `image` follows the chart's `appVersion` (`ghcr.io/kirmorozov/lazyview:0.1.0`); `edge` is built
-  from every push to `main` and may be unstable, so for production pin a release tag (`image.tag`),
+* `image` follows the chart's `appVersion` (`ghcr.io/kirmorozov/lazyview:0.1.0`); **until v0.2.0 is
+  published, install with `--set image.tag=edge`**: the 0.1.0 image has no `setup` command and the
+  `setup` initContainer runs the same image as the service. `edge` is built from every push to
+  `main` and may be unstable, so for production pin a release tag (`image.tag`),
   an exact build (`sha-<commit>`) or a digest, and use `image.repository` for your own registry.
 * With `networkPolicy.enabled`, point `networkPolicy.allowFromNamespaces` at the namespace your
   Prometheus runs in (the default is the namespace labelled

@@ -110,9 +110,15 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   no-op. (The release before this one held a flag in place of the counter, `rebuild` as
   `TINYINT(1)`, and cleared it when the new table was live; the widening migration is
   in [`MIGRATIONS` and `ensure`](../src/meta.rs)).
-* A rebuild that fails never takes the live table away: it keeps serving while the view goes into
-  `error` with the reason in `last_error`, retried with exponential backoff of up to 5 minutes.
-  Nothing resets the request, so the retry keeps working at the same counter value.
+* A rebuild that fails never takes the live table away: it keeps serving, and the build is retried
+  with exponential backoff — 1 s, doubling, at most 64 s between two tries. When a server went away
+  or stopped answering under the build (a restart of the source or of a target, a network cut), the
+  view's row reads `building` with the reason in `last_error` and the engine logs it at WARN: the
+  retry needs nobody. The ninth such failure in a row — three to four minutes of retries — and any
+  other reason at once, put the view in `error` with the reason in `last_error`, and the retries go
+  on. Nothing resets the request, so the retry keeps working at the same counter value
+  ([`retry_is_enough` and `OUTAGE_FAILURES`](../src/engine/state.rs),
+  [`supervisor::backoff`](../src/supervisor.rs)).
 * `rebuild_served` is a column of lazyview's own `_lazyview_state`, and `rebuild` is a
   `BIGINT UNSIGNED` counter. Both arrive with `lazyview setup`, the run that holds the DDL rights
   ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries and the widening in `ensure` ([`src/meta.rs`](../src/meta.rs)). The operations run
@@ -339,8 +345,9 @@ How full mode behaves:
   (`ORDER BY` included) into `<name>__lv_new`, then swaps it in. The old table stays readable
   the whole time; `state` is `building` meanwhile.
 * At most one rebuild of a view runs at a time. Changes during it schedule one more rebuild after
-  it; they never restart it. A rebuild that fails is retried with exponential backoff (up to 5
-  minutes), or right away when a table it reads is altered, renamed or created.
+  it; they never restart it. A rebuild that fails is retried with exponential backoff (1 s,
+  doubling, at most 64 s between two tries), or right away when a table it reads is altered,
+  renamed or created.
 * Rebuilds start at most once per `LAZYVIEW_FULL_REFRESH_MS` (default 60 s), measured from the
   start of the previous one. Under constant writes a full view is therefore up to about one
   interval plus one build behind. `0` rebuilds as soon as possible.
@@ -611,8 +618,9 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   ([metrics](operations.md#metrics)). Each failure is that target's alone.
 * A view has one build at a time, and a target owed the whole view gets a catch-up build of its own:
   owed everything because its kept keys reached the lag deadline, because the change could not be
-  traced to keys so the view was rebuilt on the answering targets anyway, or because resume did not
-  find it live at the start. That build asks the target for a connection first, on a task
+  traced to keys so the view was rebuilt on the answering targets anyway, because the view went live
+  with a new version while the target was behind, so it had no part in that swap, or because resume
+  did not find it live at the start. That build asks the target for a connection first, on a task
   outside the build slot, and takes the slot only once the target has answered — so a target that
   accepts no connection holds nothing up, and the view's other targets are rebuilt while its connect
   is still pending. A silent target is asked again on the attempt's own growing backoff; an answer
@@ -636,7 +644,8 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   `LAZYVIEW_TARGET_TIMEOUT_MS`; one that gets through the 10 s connect bound means the source is only
   busy and the read runs on. A source that answers nothing fails the whole build, since every target
   needs its rows: the engine logs `build failed: the source read stopped after N row(s): the peer
-  stopped answering …` at WARN, the view's row reads `error` with that reason, and the build is
+  stopped answering …` at WARN, the view's row reads `building` with that reason while its live
+  table goes on serving (a view that has no live table yet reads `error`), and the build is
   retried with backoff once the source answers again.
 * The catch-up after a build follows the same rule. It applies the changes buffered while the build
   ran on a source connection of its own, and while one of its round trips there waits — a lookup
@@ -646,9 +655,12 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   answers nothing fails that catch-up. The binlog loop takes its report in once the source answers
   again (the flush that reads it checks visibility on the source first), and then the catch-up
   fails the way any failed catch-up does: the engine logs ``applying the changes buffered during
-  the build of `<view>`: … the peer stopped answering while a long statement ran …`` at ERROR, the
-  view's row reads `error` with that reason, and the version that never served is built again with
-  backoff; that build reads the changes the catch-up held from the source, so none is lost. Nothing
+  the build of `<view>`: … the peer stopped answering while a long statement ran …`` and the
+  version that never served is built again with backoff; that build reads the changes the catch-up
+  held from the source, so none is lost. While the view's live table goes on serving — a rebuild or
+  a changed definition of a view that serves — that line is a WARN and the row reads `building`
+  with the reason; for a view with no live table yet (its first build) it is an ERROR and the row
+  reads `error`. Nothing
   else is failed for it: the loop's own source connection is not replaced, and the other views are
   not touched.
 * The engine's own work on the source follows the same rule. While one of the binlog loop's round
@@ -688,7 +700,13 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
 * A target that answers nothing while a start checks whether its table can be resumed is not
   resumed: it is built once it answers (`the resume check got no answer from the target` at WARN),
   the path an unreachable target already takes.
-* Changing `targets` builds the view on the new targets, then drops it from the removed ones.
+* Changing `targets` builds the view on the new targets, then drops it from the removed ones
+  (`LAZYVIEW_DROP_REMOVED`, on by default).
+  This holds for a target that is behind as well: its table and its state row go once the new
+  version is live. If that target does not answer at the moment of the swap, its table stays where
+  it is and one warning names it (`dropping <view>@<target>: …`), while its state row goes — so a
+  table an unreachable target left behind is a leftover to delete by hand, not a view still
+  maintained (`drop_owned`, [`src/engine/slots.rs`](../src/engine/slots.rs)).
 
 ## Changes while running
 
@@ -711,7 +729,7 @@ maintained) until an atomic `RENAME TABLE` swap.
 | an upstream lazyview table is swapped (chained view) | the dependent view is rebuilt online; the old version stays maintained |
 
 If a re-plan fails (for example, the source table is gone), the view goes into error and is
-retried with exponential backoff of up to 5 minutes.
+retried with exponential backoff (1 s, doubling, at most 64 s between two tries).
 
 Other hand edits of a view's table (`DELETE`, `UPDATE`, `INSERT`, or any change on a target) are
 not noticed: lazyview keeps maintaining the table on top of them, so rows that are not changed
@@ -809,7 +827,9 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    LOCK=NONE` on MariaDB, or `ALGORITHM=NOCOPY` alone where the table already carries a
    `FULLTEXT` (which forbids `LOCK=NONE` outright), with the documented plain-`INPLACE` fallback
    for when the server refuses `NOCOPY`; and `CREATE INDEX CONCURRENTLY` on PostgreSQL
-   ([`src/target/decls.rs`](../src/target/decls.rs) module docs, `MYSQL_RULES` and the `Algorithm` enum).
+   ([`src/target/decls.rs`](../src/target/decls.rs) module docs, `MYSQL_RULES` and the `Algorithm` enum) —
+   and that concurrent form belongs to the live table alone: the shadow table of a build takes the
+   plain statements, for the reason item 2 gives.
    The clause is an assertion that the server refused to copy the table, not an optimization. The
    two things the family cannot serve online — a `FULLTEXT` missing from a live MySQL-family
    table, and a change of the [declared `PRIMARY KEY`](#the-declared-primary-key) — the pass
@@ -823,7 +843,18 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    schema-wide while the live table is still there holding them, so a rebuild leaves both kinds to
    the pass that runs immediately after the swap (`finish_serving`, [`src/engine/build.rs`](../src/engine/build.rs)); a first
    build, with no live table to collide with, creates them on the shadow like every other family
-   (`Owed`, [`src/target/decls.rs`](../src/target/decls.rs)).
+   (`Owed`, [`src/target/decls.rs`](../src/target/decls.rs)) — and with the **plain** statements,
+   `CREATE [UNIQUE] INDEX` and `DROP INDEX`, not the `CONCURRENTLY` ones item 1 describes. The
+   online form is there to protect readers, and a table that has been filled but not swapped in has
+   none; `CREATE INDEX CONCURRENTLY` would still wait for every transaction whose snapshot is older
+   than it, so a stranger's open transaction on some unrelated table of the target database would
+   hold the first build to its `lock_timeout`, the build would fail and be retried into the same
+   wait, and the view would sit in `building` serving nothing until that transaction ended
+   ([#819](https://github.com/kirmorozov/lazyview/issues/819), `IndexForm`,
+   [`src/target/postgres.rs`](../src/target/postgres.rs)). The refusal rule is the same in both
+   forms: a declaration the rows refuse is recorded in `failed_indexes` in one `ERROR` line and the
+   build goes on without it. Only the concurrent form can leave an `INVALID` index behind for the
+   next pass to sweep: a plain `CREATE INDEX` is one transaction that leaves nothing when it fails.
 
    The hand-made indexes of the table a rebuild replaces are read off it before the swap and
    re-created on the new table. One that cannot be re-created — its column is not in the new
@@ -1128,7 +1159,10 @@ It does not matter whether that transaction reads the view. After 60 s (the sess
 the unfinished index at once, so that writes do not pay for it, and tries again later: after 1
 minute, then 2, 4, 8, 16 and from there every 30 minutes. The pause belongs to that one index on
 that one target. The view's other indexes are not held back, and a changed declaration is tried at
-once. A restart tries once and starts over with the short pause.
+once. A restart tries once and starts over with the short pause. A first build meets none of this:
+the table it fills is not the live one yet and takes the plain statements, which wait for no
+snapshot ([when the reconciler runs](#when-the-reconciler-runs),
+[#819](https://github.com/kirmorozov/lazyview/issues/819)).
 
 The view is served and maintained without the index meanwhile, and the index stays in
 `pending_indexes`. The log says it once, at WARN, with what to look at:
