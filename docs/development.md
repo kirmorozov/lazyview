@@ -686,7 +686,9 @@ run's), and the long mode here runs the very same `soak_long` test.
 which the source's own container is stopped and started while the writers keep writing, the one event
 of the long run the smoke cannot perform, because it needs a server it may stop. The job's compose
 project is named `lvtmp-soak-ci` for that reason: the soak stops and starts only `lvtmp-soak-*`
-containers, so a soak never reaches another test's server.
+containers, so a soak never reaches another test's server. The mode names its server in
+`LAZYVIEW_TEST_SOAK_CONTAINERS=source=<c>,target=<c>`; without it the test skips, and the
+`LAZYVIEW_TEST_STRICT=soak_` the soak jobs set refuses a skipped soak as a failure.
 
 ```sh
 scripts/soak.sh smoke [flavor]   # the 30-minute smoke (default mysql84), the whole run under the
