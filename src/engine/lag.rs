@@ -111,36 +111,94 @@ impl Lag {
     /// source into memory (guard R1, owner rule 2026-11-26).
     ///
     /// A rebuild computes the view from its sources, so the fill covers everything the entry owed
-    /// when its read started — the units and partial keys as much as the whole view. What stays
-    /// owed is what the flushes re-fed **after** that moment, which is exactly what these marks
-    /// hold: [`Engine::take_answers`] cleared them with [`Self::clear_posted`] when the build began,
-    /// so a feed after the read re-posted it (ruling lv-super 2026-11-27 — the fold of
-    /// [`Engine::lag_subtract`]'s, applied to a build's result; a build entry never reaches that
-    /// function, because `lag_due` deliberately leaves it in the map so the flush keeps skipping
-    /// the target). A whole-view ask re-fed after the read therefore costs another attempt and
-    /// never a lost row. Returns whether the owed set is empty now: the catch-up to report and
-    /// count (ruling 2026-11-22: "caught up" is said only once it is written).
-    pub(super) fn pay_whole_view(&mut self) -> bool {
+    /// when its read started — the units and partial keys as much as the whole view. What the flushes
+    /// fed **after** that moment is what the `posted*` marks hold: [`Engine::take_answers`] cleared
+    /// them with [`Self::clear_posted`] when the build began. `None`: the entry owed no whole view, and
+    /// a build is not what pays it.
+    ///
+    /// A whole-view ask among those marks ends the debt too (#855). A change of a single-row view is
+    /// such an ask, so under a source that writes on there is one in every build, and a debt that it
+    /// keeps alive is paid for ever. It goes to the live version with everything else
+    /// ([`Self::hand_back`]). Without one, what is left is a list of keys, and the target's own retry
+    /// writes them: a long build must not make the healthy targets write again what they have.
+    pub(super) fn pay_whole_view(&mut self, mode: &Mode) -> Option<Left> {
         if !self.all {
-            return false;
+            return None;
         }
-        self.units = std::mem::take(&mut self.posted);
-        let re_fed = std::mem::take(&mut self.posted_partial);
-        for set in self.partial.iter_mut() {
-            *set = UnitSet::default();
-        }
-        extend_partial(&mut self.partial, re_fed);
-        self.all = std::mem::take(&mut self.posted_all);
         // The fill covered the whole view, so the key-side shed is no longer a live decision: if this
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
-        self.failures = 0;
-        // The fill wrote the target, so the row-lock contention it met before is over too; the
-        // retry pacing starts from the beginning with the failure count (#416).
-        self.lock_waits = 0;
-        self.retry_at = Instant::now();
-        self.units.is_empty() && self.partial.iter().all(UnitSet::is_empty) && !self.all
+        if self.posted_all {
+            return Some(Left::Ended(self.hand_back(mode)));
+        }
+        self.all = false;
+        self.units = std::mem::take(&mut self.posted);
+        self.partial.clear();
+        extend_partial(&mut self.partial, std::mem::take(&mut self.posted_partial));
+        self.answered();
+        Some(if self.owes_units() {
+            Left::Owed
+        } else {
+            Left::Ended(ViewDirty::default())
+        })
     }
+
+    /// Ends this debt. What the flushes fed while its last payment was under way (the `posted*` marks)
+    /// becomes the live version's to write, like every change of a target that is not behind.
+    ///
+    /// A whole-view ask goes back in the form the view's own mode pays within bounds: the one row of a
+    /// single-row view, the next rebuild of a full-mode view, and for any other view a rebuild, which is
+    /// streamed. Never `all` for that last one: `refresh` can only pay it a chunk at a time where a
+    /// cursor can walk the view ([`crate::engine::sweep::whole_read_reason`]), and reads the view whole
+    /// where none can (guard R1).
+    fn hand_back(&mut self, mode: &Mode) -> ViewDirty {
+        let by_row_or_build = matches!(mode, Mode::Global | Mode::Full(_));
+        ViewDirty {
+            units: std::mem::take(&mut self.posted),
+            partial: std::mem::take(&mut self.posted_partial),
+            all: self.posted_all && by_row_or_build,
+            rebuild: self.posted_all && !by_row_or_build,
+            ..Default::default()
+        }
+    }
+
+    /// Whether what is owed after a retry that wrote `units` and `partial` is for another retry.
+    ///
+    /// A source that writes the same keys on and on feeds them again during every retry, so where a
+    /// retry takes longer than the time between two flushes the group never empties (#855). Another
+    /// retry is for a group that shrinks. One that is left with as much as it carried gains nothing by
+    /// the next, and its debt ends here: the live version writes what is left, and the target is back.
+    /// So what the first retry carried bounds their number.
+    ///
+    /// A whole-view debt recorded meanwhile is a build's to pay, and a retry that wrote nothing has not
+    /// shown that the target answers.
+    fn wants_a_retry_after(&self, units: &UnitSet, partial: &[UnitSet]) -> bool {
+        let wrote = units_bytes(units, partial);
+        self.all || wrote == 0 || units_bytes(&self.units, &self.partial) < wrote
+    }
+
+    fn owes_units(&self) -> bool {
+        !self.units.is_empty() || !self.partial.iter().all(UnitSet::is_empty)
+    }
+
+    /// A payment reached the target, so the engine is not waiting for it any more: the failures and
+    /// the row-lock waits it met before are over (#416), and so is the time it has been behind, which
+    /// [`Config::lag_hold_max`](crate::config::Config::lag_hold_max) bounds (#855).
+    fn answered(&mut self) {
+        self.failures = 0;
+        self.lock_waits = 0;
+        self.held_since = Instant::now();
+        self.retry_at = self.held_since;
+    }
+}
+
+/// What a payment that reached a target leaves of its debt.
+#[derive(Debug)]
+pub(super) enum Left {
+    /// Keys a further payment is for: the entry stays.
+    Owed,
+    /// Nothing: the target is back in the flush, and the live version writes these changes.
+    Ended(ViewDirty),
 }
 
 /// Lowers `floor` to `p` when that is a known position older than it.
@@ -1650,15 +1708,15 @@ impl Engine {
                 }
                 // Only the units this retry carried were written; what the flushes of the
                 // ticks it ran through added to the group stay owed, and the catch-up is
-                // counted when the group empties (#214).
+                // counted when the group empties (#214) or ends below.
+                let mut back = ViewDirty::default();
                 if !Self::lag_subtract(
                     &mut g,
                     &retry.claimed_units,
                     &retry.claimed_partial,
                     retry.claimed_all,
                 ) {
-                    g.failures = 0;
-                    g.retry_at = Instant::now();
+                    g.answered();
                     // #811: what it was not asked for waits until the group empties, and a slow target
                     // under load can stay a little behind for good. Past the target's own share the
                     // keys go as its key sets go: it owes the whole view, which the build fills.
@@ -1670,16 +1728,20 @@ impl Engine {
                         }
                         return;
                     }
-                    debug!(view = %name, target = %t,
-                           left = g.units.ints.len() as usize + g.units.keys.len(),
-                           claimed = retry.claimed_units.ints.len() as usize + retry.claimed_units.keys.len(),
-                           "lag retry wrote its claim: the group stays owed");
-                    l.lag.insert(t, g);
-                    return;
+                    if g.wants_a_retry_after(&retry.claimed_units, &retry.claimed_partial) {
+                        debug!(view = %name, target = %t,
+                               left = g.units.ints.len() as usize + g.units.keys.len(),
+                               claimed = retry.claimed_units.ints.len() as usize + retry.claimed_units.keys.len(),
+                               "lag retry wrote its claim: the group stays owed");
+                        l.lag.insert(t, g);
+                        return;
+                    }
+                    back.units = std::mem::take(&mut g.units);
+                    back.partial = std::mem::take(&mut g.partial);
                 }
-                debug!(view = %name, target = %t,
+                debug!(view = %name, target = %t, handed_back = back.units.len(),
                        claimed = retry.claimed_units.ints.len() as usize + retry.claimed_units.keys.len(),
-                       "lag retry caught up (group empty)");
+                       "lag retry caught up");
                 // "Caught up" is reported and counted only once the target's owed set has been
                 // written (ruling 2026-11-22). An empty claim wrote nothing: if nothing was
                 // owed at the claim and nothing re-fed arrived since (the check above keeps a
@@ -1739,11 +1801,11 @@ impl Engine {
                     // #811: the flushes it missed looked their keys up without it. Looked up again
                     // now that it is asked, they name what only its own read brought in.
                     if let Some(o) = l.own_reads.get_mut(&t) {
-                        let keys = std::mem::take(&mut o.keys);
-                        if !keys.is_empty() {
-                            l.take_back(keys, Some(g.since.clone()));
-                            self.first_dirty.get_or_insert_with(Instant::now);
-                        }
+                        back.merge(std::mem::take(&mut o.keys));
+                    }
+                    if !back.is_empty() {
+                        l.take_back(back, Some(g.since.clone()));
+                        self.first_dirty.get_or_insert_with(Instant::now);
                     }
                     if (was_down || rejoin) && !l.targets.contains(&t) {
                         l.targets.push(t.clone());
@@ -2899,85 +2961,127 @@ pub(super) mod tests {
     /// Guard R1 (owner rule 2026-11-26) as a unit: the whole-view debt of a lagging target is paid
     /// by the streamed build's swap ([`Engine::lag_build`]) and by nothing else, and the swap pays
     /// exactly what its read covered (lv-super's ruling of 2026-11-27). The cases are the shapes an
-    /// entry holds when `finish_next` swaps such a build in: the whole view alone (paid, the catch-up
-    /// to count); the whole view plus units owed when the read began — a rebuild computes the view
-    /// from its sources, so those are covered too; units and partial keys re-fed AFTER the read
-    /// started (they are not in it, so they stay owed and no catch-up is counted); a whole-view ask
-    /// re-fed after the read (the debt stands, another attempt builds); and a units-only entry, the
-    /// refresh's own business, untouched.
+    /// entry holds when `finish_next` swaps such a build in: the whole view alone, or with units owed
+    /// when the read began — a rebuild computes the view from its sources, so those are covered too
+    /// (paid, the catch-up to count); units and partial keys fed AFTER the read started (they are not in
+    /// it, so they stay owed and no catch-up is counted); and a units-only entry, the refresh's own
+    /// business, untouched.
     #[test]
     pub(crate) fn the_whole_view_of_a_lagging_target_is_paid_by_the_build_alone() {
-        let mut g = lag(("binlog.000003", 100), false);
-        g.all = true;
-        g.failures = 2;
-        assert!(g.pay_whole_view(), "the swap covered the whole owed set");
-        assert!(
-            !g.all && g.failures == 0,
-            "a paid debt starts its backoff over"
-        );
+        let owed = || {
+            let mut g = lag(("binlog.000003", 100), false);
+            g.all = true;
+            g
+        };
+        let incremental = Mode::Spj;
+        for units in [false, true] {
+            let mut g = owed();
+            if units {
+                g.units.insert_int(21);
+            }
+            let left = g.pay_whole_view(&incremental);
+            assert!(
+                matches!(&left, Some(Left::Ended(back)) if back.is_empty()),
+                "the fill's read covered all it owed at its start, units {units}: {left:?}"
+            );
+        }
 
-        // What the entry owed when the fill's read began is covered by it: a rebuild recomputes
-        // every row, so units, partial keys and the whole view are paid together.
-        let mut g = lag(("binlog.000003", 100), false);
-        g.all = true;
-        g.units.insert_int(21);
-        assert!(
-            g.pay_whole_view(),
-            "the fill's read recomputed the units the entry owed at its start"
-        );
-        assert!(
-            g.units.is_empty() && !g.all,
-            "so both debts are gone, and the owed set is empty: the catch-up"
-        );
-
-        // Re-fed after the read started: not in what it read, so owed, and no catch-up yet.
-        let mut g = lag(("binlog.000003", 100), false);
-        g.all = true;
-        assert!(
-            g.posted.insert_int(21),
-            "the flush fed this unit during the fill"
-        );
-        g.partial.push(UnitSet::default());
-        assert!(
-            !g.pay_whole_view(),
-            "a unit re-fed after the read is not covered by it"
-        );
-        assert!(!g.all, "the build's read paid the whole view");
-        assert!(
-            !g.units.is_empty(),
-            "and the re-fed unit is owed: nothing was lost, only re-timed"
-        );
-
-        let mut g = lag(("binlog.000003", 100), false);
-        g.all = true;
+        // Fed after the read started: not in what it read, so owed, and no catch-up yet. The target
+        // answered, so what it met before is over: the failures, and the time the bound counts.
+        let past = Instant::now() - Duration::from_secs(7200);
+        let mut g = owed();
+        (g.failures, g.lock_waits, g.held_since) = (2, 3, past);
+        g.units.insert_int(5);
+        g.posted.insert_int(21);
         let mut p = UnitSet::default();
         p.insert_int(3);
         g.posted_partial = vec![p];
-        assert!(
-            !g.pay_whole_view(),
-            "a partial key re-fed after the read stays owed too"
+        assert!(matches!(g.pay_whole_view(&incremental), Some(Left::Owed)));
+        assert!(!g.all, "the build's read paid the whole view");
+        assert_eq!(
+            (g.units.len(), g.partial.len(), g.partial[0].len()),
+            (1, 1, 1),
+            "the unit and the partial key fed during the build are owed, the unit before it is not"
         );
-        assert_eq!(g.partial.len(), 1, "and it is folded in, not dropped");
-        assert!(!g.partial[0].is_empty(), "the key is owed for its retry");
-
-        let mut g = lag(("binlog.000003", 100), false);
-        g.all = true;
-        g.posted_all = true;
-        assert!(
-            !g.pay_whole_view(),
-            "a whole-view ask that came after the read is not covered by it"
-        );
-        assert!(g.all, "the debt stands until a build reads past it");
+        assert_eq!((g.failures, g.lock_waits), (0, 0));
+        assert!(g.held_since > past, "a target that answers is not held");
 
         let mut g = lag(("binlog.000003", 100), false);
         g.units.insert_int(7);
         g.failures = 3;
         assert!(
-            !g.pay_whole_view(),
+            g.pay_whole_view(&incremental).is_none(),
             "a units entry is the refresh's business"
         );
         assert_eq!(g.failures, 3, "and its failures are the retry's own");
         assert!(!g.units.is_empty());
+    }
+
+    /// #855: a whole-view ask that came while the build ran ends the debt as well, and is handed to the
+    /// live version with the rest of what came. Each mode gets it in the form it pays within bounds: a
+    /// rebuild for a view maintained by key, so a lagging target never makes `refresh` read such a view
+    /// whole (guard R1).
+    #[test]
+    pub(crate) fn a_whole_view_ask_during_the_build_does_not_keep_the_debt() {
+        for (mode, all) in [
+            (Mode::Global, true),
+            (Mode::Full("a test".into()), true),
+            (Mode::Spj, false),
+            (Mode::Grouped, false),
+        ] {
+            let mut g = lag(("binlog.000003", 100), false);
+            (g.all, g.posted_all) = (true, true);
+            g.posted.insert_int(21);
+            let Some(Left::Ended(back)) = g.pay_whole_view(&mode) else {
+                panic!("{mode:?}: the target was written, and is still owed the whole view");
+            };
+            assert_eq!((back.all, back.rebuild), (all, !all), "{mode:?}");
+            assert_eq!(back.units.len(), 1, "{mode:?}: nothing that came is lost");
+        }
+    }
+
+    /// #855: the retries of a target that answers end, however fast the source writes. Each round of
+    /// the loop is one retry that lands, with `fed` as what the flushes fed meanwhile. A source whose
+    /// writes shrink to nothing empties the group, as ever; one that writes the same or new keys on and
+    /// on ends it with the first retry that leaves as much as it carried, and what is left is not lost.
+    #[test]
+    pub(crate) fn the_retries_of_a_target_that_answers_end() {
+        let keys = |ids: std::ops::Range<u64>| {
+            let mut u = UnitSet::default();
+            for id in ids {
+                u.insert_int(id as i64);
+            }
+            u
+        };
+        let run = |first: u64, fed: &dyn Fn(u64) -> UnitSet| {
+            let mut g = lag(("binlog.000003", 100), false);
+            g.units = keys(0..first);
+            for n in 1..=first + 1 {
+                g.clear_posted();
+                let claimed = g.units.clone();
+                g.units.extend(fed(n));
+                g.posted.extend(fed(n));
+                if Engine::lag_subtract(&mut g, &claimed, &[], false) {
+                    return (n, 0);
+                }
+                if !g.wants_a_retry_after(&claimed, &[]) {
+                    return (n, g.units.len());
+                }
+            }
+            panic!("{first} keys: still retried after {} retries", first + 1);
+        };
+        assert_eq!(run(1, &|_| keys(0..1)), (1, 1), "one hot key");
+        assert_eq!(run(1000, &|_| keys(0..10)), (2, 10), "ten hot keys");
+        assert_eq!(run(1000, &|n| keys(n * 5000..n * 5000 + 10)), (2, 10), "new keys");
+        assert_eq!(run(1000, &|n| keys(0..100 >> (3 * n))), (3, 0), "it keeps up");
+        assert_eq!(run(5, &|n| keys(0..5 - n)), (5, 0), "the longest it can take");
+
+        // Not a retry's to end: a whole-view debt, and a retry that wrote nothing.
+        let mut g = lag(("binlog.000003", 100), false);
+        g.units = keys(0..1);
+        assert!(g.wants_a_retry_after(&UnitSet::default(), &[]), "no proof of an answer");
+        g.all = true;
+        assert!(g.wants_a_retry_after(&keys(0..1), &[]), "the build's to pay");
     }
 
     /// The saved position waits for a lagging target reported down (`pending_floor` keeps every
