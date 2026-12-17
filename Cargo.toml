@@ -1,6 +1,6 @@
 [package]
 name = "lazyview"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 edition = "2021"
 rust-version = "1.99"
 description = "Materialized views for MySQL/MariaDB/Percona maintained from the binlog"
