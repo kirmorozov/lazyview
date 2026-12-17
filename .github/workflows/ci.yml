@@ -3770,9 +3770,24 @@ jobs:
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv indexes -- \
               --test-threads=1 --color never --exact \
               idx_pg_first_build_waits_for_no_stranger 2>&1 | tee "$log"
-            grep -q "^test idx_pg_first_build_waits_for_no_stranger \.\.\. ok$" "$log" \
+            # HOW these two greps judge the one case, and why neither is a by-name
+            # `grep "^test <name> \.\.\. ok$"`: the case PRINTS while it passes — tests/common/pg.rs
+            # leg_ran writes its `PG-LEG` line and the case its `MEASURED` line to the process stderr,
+            # past libtest's capture, and they land between libtest's `test <name> ... ` prefix and the
+            # verdict it prints for that line, so a PASSING run reads as
+            #     test idx_pg_first_build_waits_for_no_stranger ... PG-LEG ...: ran on pg17
+            #     ok
+            # One by-name line grep called exactly that run "did not run and pass" (run 49942732325,
+            # whose own log says `test result: ok. 1 passed; 0 failed`). The pass therefore belongs to
+            # the run's verdict line, and its count is pinned to 1 because --exact with this one name
+            # runs exactly one test (the way the exclusive, TLS and xa steps above pin theirs); the
+            # PG-LEG check is anchored only at its END, because the line it sits on opens with libtest's
+            # prefix. Neither half alone is enough: that verdict line cannot print unless this one case
+            # passed, none was ignored or filtered out of the count, and a lost or aborted binary prints
+            # another line or none, while a leg that never reached its server leaves no PG-LEG line.
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$log" \
               || { echo "::error::$name: idx_pg_first_build_waits_for_no_stranger did not run and pass"; exit 1; }
-            grep -q "^PG-LEG idx_pg_first_build_waits_for_no_stranger PG-first-build: ran on $name$" "$log" \
+            grep -q "PG-LEG idx_pg_first_build_waits_for_no_stranger PG-first-build: ran on $name\$" "$log" \
               || { echo "::error::$name: the leg printed no PG-LEG line, so it never reached that server"; exit 1; }
           }
           if [ "$FULL" = true ]; then
