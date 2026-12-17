@@ -1051,8 +1051,10 @@ step `src/main.rs` reads 0 %.
 * `ghcr.io/kirmorozov/lazyview` is based on `gcr.io/distroless/static-debian12:nonroot`, pinned by
   digest in the `Dockerfile`. It has no shell and no package manager. It includes tzdata
   (`/usr/share/zoneinfo`) and the Debian CA bundle; lazyview does not use the bundle (see
-  [TLS](configuration.md#tls)). `/lazyview` is a static musl binary. One multi-arch image covers
-  `linux/amd64` and `linux/arm64`.
+  [TLS](configuration.md#tls)). `/lazyview` is a static musl binary. The release musl binary uses
+  mimalloc as its global allocator (musl-only dependency, `src/main.rs`) so freed memory is
+  returned to the OS: musl's own allocator keeps freed pages (#868). glibc builds and the library
+  use the system allocator. One multi-arch image covers `linux/amd64` and `linux/arm64`.
 * It runs as `65532:65532` (`nonroot`) with `ENTRYPOINT ["/lazyview"]`, exposes port 8080 and has
   `HEALTHCHECK ["/lazyview", "healthcheck"]` (every 30 s). It writes no files.
 * Tags:
