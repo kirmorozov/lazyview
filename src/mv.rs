@@ -1400,7 +1400,7 @@ pub async fn read_source_filtered(
 /// [`Datum`] the unit keys of [`read_source`]'s rows are made of (see [`to_datums`]): the two
 /// must agree, or a chunk the cursor handed out would match nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnitRead {
+pub(crate) enum UnitRead {
     /// As read.
     Raw,
     /// A TIMESTAMP unit: `UNIX_TIMESTAMP(<expression>)`, the epoch [`Layout::source_sql`] reads
@@ -1579,7 +1579,7 @@ fn units_alias_items(plan: &ViewPlan) -> &[String] {
 /// with the plan's `WHERE`, `GROUP BY` and `HAVING`. That is all it is: the cursor answers "which
 /// units are there", the per-unit chunk reads do the work, so refreshing a whole view is a
 /// sequence of chunks and never one collected view (R-02).
-fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec<UnitRead>)> {
+pub(crate) fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec<UnitRead>)> {
     streamable(plan, layout)?;
     let (cols, read) = unit_cols(plan, layout);
     Ok((
@@ -1594,6 +1594,27 @@ fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec<UnitRead>)
         ),
         read,
     ))
+}
+
+/// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters.
+/// The caller has checked [`streamable`].
+pub(crate) fn chunk_units_sql(
+    plan: &ViewPlan,
+    layout: &Layout,
+    chunk: &UnitChunk,
+) -> (String, Vec<Value>, Vec<UnitRead>) {
+    let (cols, read) = unit_cols(plan, layout);
+    let (filter, params) = chunk.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
+    let sql = distinct_units_sql(
+        &cols,
+        units_alias_items(plan),
+        &plan.from_sql,
+        plan.where_sql.as_deref(),
+        plan.group_sql.as_deref(),
+        plan.having_sql.as_deref(),
+        Some(&filter),
+    );
+    (sql, params, read)
 }
 
 /// The unit key of one row of a units cursor ([`units_sql`], [`target_units_sql`], the existence
@@ -1874,17 +1895,7 @@ pub async fn vanished(
             )
         }
     };
-    let (cols, read) = unit_cols(plan, layout);
-    let (filter, params) = chunk.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
-    let sql = distinct_units_sql(
-        &cols,
-        units_alias_items(plan),
-        &plan.from_sql,
-        plan.where_sql.as_deref(),
-        plan.group_sql.as_deref(),
-        plan.having_sql.as_deref(),
-        Some(&filter),
-    );
+    let (sql, params, read) = chunk_units_sql(plan, layout, chunk);
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
     Metrics::add(&metrics.source_queries, 1);
     let types = unit_types(layout);

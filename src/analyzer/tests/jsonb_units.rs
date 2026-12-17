@@ -1,5 +1,5 @@
 //! The JSON unit-key rules per family (PR S4e): [`crate::dialect::Scoping::jsonb_units`] turns the
-//! two refusals in `crate::analyze::plan_block_for` — a JSON value computed by a function, and a
+//! two refusals in `crate::analyze::plan_block` — a JSON value computed by a function, and a
 //! JSON value in a composite unit (G5) — into a plan on the family whose unit filter compares a
 //! jsonb key by value. Each rule is asked twice, of the family that has the answer and the family
 //! that does not, exactly as the scoping rules of [`super::group_scope`] are. The MySQL family's
@@ -12,10 +12,9 @@
 //! unquoted `text`, and that a `jsonb_*` result compares by value like the column — is proven live
 //! in [`crate::pgsrc::jsonb_units`].
 
-use super::super::{analyze_for, plan_for};
 use super::*;
-use crate::analyze::{plan_block as block_plan, plan_block_for};
-use crate::dialect::{scoping, Family, Scoping};
+use crate::analyze::plan_block as block_plan;
+use crate::dialect::{scoping, Scoping};
 
 /// The catalog: `docs` carries the jsonb column. The `pgsrc` loader maps PostgreSQL's `jsonb` to
 /// this same `json` data type (`crate::pgsrc::catalog`), so a live PostgreSQL source hands the
@@ -201,9 +200,7 @@ fn text_over_jsonb_is_a_plain_unit_on_both_families() {
 }
 
 /// The two halves the flag may never move: the MySQL family's answers are exactly the ones the
-/// analyzer has always taken — the same refusal text and the same refresh SELECT through the
-/// default path (`crate::analyze::PLAN_FAMILY`, the seam the S5d-2 lift replaces), through the
-/// explicit family, and through the block planner — and the PostgreSQL bundle differs from the
+/// analyzer has always taken, through the analyzer and through the block planner — and the PostgreSQL bundle differs from the
 /// MySQL bundle on exactly the rules its server states differently, this flag being the third of
 /// them ([`crate::pgsrc::group_scope`] and [`crate::pgsrc::jsonb_units`] measure the two and this
 /// one).
@@ -223,13 +220,10 @@ fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinne
         }
     );
     // Every one of these views is planned by the MySQL family today with the answer the analyzer has
-    // always given. Two pairs must agree byte for byte: the analyzer's default path against the same
-    // call with the family spelled out (the whole claim of the threading), and the public block
-    // planner against `plan_block_for` with the family spelled out (the claim of the wrapper, which is
-    // what `engine/slots`, `access/tests`, `analyze/tests` and `differential` keep calling).
+    // always given.
     //
     // The analyzer and the block planner are not the same layer on a DISTINCT view and never were:
-    // `plan_block_for` refuses a `SELECT DISTINCT` at the top of the block (`full("DISTINCT")`, before
+    // `plan_block` refuses a `SELECT DISTINCT` at the top of the block (`full("DISTINCT")`, before
     // any unit rule), while the analyzer turns such a view into a grouping of the selected expressions
     // (`Block::distinct_was`, `crate::analyzer::normalize`) and plans *that*, where the JSON unit rules
     // live. Both answers are `full` either way — the invariant a DISTINCT view has to keep — so the
@@ -247,25 +241,7 @@ fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinne
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
         let cat = catalog();
         let default = analyzer_plan(&d, "db", &cat).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-        let by_family = planned(sql, Family::Mysql);
         let block = block_plan(&d, "db", &cat).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-        let block_by_family = plan_block_for(&d, "db", &cat, Family::Mysql)
-            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-        assert_eq!(default.mode, by_family.mode, "{sql}: mode shifted");
-        assert_eq!(
-            default.select_sql(&[], None),
-            by_family.select_sql(&[], None),
-            "{sql}: the refresh SELECT shifted"
-        );
-        assert_eq!(
-            block.mode, block_by_family.mode,
-            "{sql}: the family changed the block planner"
-        );
-        assert_eq!(
-            block.select_sql(&[], None),
-            block_by_family.select_sql(&[], None),
-            "{sql}: the family changed the block planner's SELECT"
-        );
         if !sql.contains("DISTINCT") {
             assert_eq!(default.mode, block.mode, "{sql}: the block planner shifted");
         }
@@ -292,10 +268,8 @@ fn the_flag_moves_nothing_on_the_mysql_family_and_the_postgresql_bundle_is_pinne
     );
 }
 
-/// The two refusals read the family of **the block they are planned in**, not of the flat view:
-/// [`crate::analyzer::lower::plan_block`] passes `b.family` and [`crate::analyzer::union::branches`]
-/// passes `bld.family` into `plan_block_for`, so a jsonb unit key inside a CTE or a derived table
-/// must follow its block's family exactly as the flat shapes above follow the view's — the bar the
+/// A jsonb unit key inside a CTE or a derived table
+/// must follow the definition's family exactly as the flat shapes above follow the view's — the bar the
 /// S4d flag tests set in [`super::group_scope`] (derived tables and renamed aliases), applied to
 /// this PR's flag. A block that lost its family answers here what the flat case would answer for
 /// the wrong family: the MySQL family refuses with the flat case's own words (the two tests above
@@ -361,10 +335,9 @@ fn a_jsonb_unit_key_in_a_cte_or_derived_block_carries_its_family() {
 }
 
 /// The set-op half of the same threading: [`crate::analyzer::union::branches`] probes the
-/// full-refresh SELECT for the builder's family (`bld.family`) and plans each branch alone
-/// through `lower::plan_block` (`b.family`). The engine maintains a UNION ALL view only through
+/// full-refresh SELECT and plans each branch alone through `lower::plan_block`. The engine maintains a UNION ALL view only through
 /// [`Options`]' `branch_plans`, and [`plan_for`] does not enable it — there a UNION ALL is a
-/// `Full` "needs branch plans" plan on **both** families — so this leg drives [`analyze_for`]
+/// `Full` "needs branch plans" plan on **both** families — so this leg drives [`analyze`]
 /// with it (as [`super::internal_views`] does). The MySQL family must refuse a branch that the
 /// flat case refuses, in the flat case's own words plus the branch's position; the PostgreSQL
 /// family must split and plan every branch alone. A branch or probe that lost its family answers
@@ -377,8 +350,9 @@ fn a_jsonb_unit_key_in_a_union_all_branch_carries_its_family() {
         ..Default::default()
     };
     let go = |sql: &str, family: Family| -> Outcome {
-        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-        analyze_for(&d, "db", &catalog(), &opts, family).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+        let mut d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        d.family = family;
+        analyze(&d, "db", &catalog(), &opts).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
     };
     let branch = "SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc";
     let sql = format!("{branch} UNION ALL {branch}");

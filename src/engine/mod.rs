@@ -48,6 +48,8 @@ mod routes;
 mod slots;
 mod startup;
 mod state;
+#[cfg(test)]
+mod statements;
 mod stream;
 // `pub(crate)` for two readers outside the engine, both of them about the same fact this file owns:
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.

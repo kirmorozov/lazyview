@@ -58,6 +58,7 @@ fn eq<T: PartialEq + ?Sized>(what: &str, a: &T, b: &T) -> Result<(), String> {
 /// positions; else what differs first.
 pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
     let ViewPlan {
+        family,
         schema,
         name,
         hash,
@@ -90,6 +91,7 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         // Derived from the definition, whose hash is compared above.
         has_explicit_collate: _,
     } = old;
+    eq("server family", family, &new.family)?;
     eq("schema", schema, &new.schema)?;
     eq("name", name, &new.name)?;
     eq("definition", hash, &new.hash)?;
