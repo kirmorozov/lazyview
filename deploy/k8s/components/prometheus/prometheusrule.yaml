@@ -201,3 +201,34 @@ spec:
           annotations:
             summary: "lazyview instance {{ $labels.job }} in {{ $labels.namespace }} has been reconnecting onto an undecodable binlog event ({{ $value }} rounds in the last 5 m): the applied position is pinned."
             description: "The ERROR line 'binlog event cannot be decoded' names the kind, table and position once per position; lazyview_applied_position_age_seconds stays above 0 while this rises. Fix the decoder or the event — there is no skip control (see the plan's open question)"
+        - alert: LazyviewPositionStandsStill
+          # The instance-wide backstop for a frozen applied position (2026-12-17: an engine defect
+          # froze the saved position for an hour; every view was ready, /readyz 200, and every rule
+          # above stayed silent — only lazyview_applied_position_age_seconds said so, reading 2013 and
+          # climbing). The per-view rules could not see it: they read per-view series, and a version
+          # stuck 'building' publishes no lag. What freezes the reported position is the floor the
+          # engine reports it from (src/engine/lag.rs:921 `after_boundary`, `set_applied` only moves
+          # it forward at src/engine/lag.rs:936): a building version pins the floor at its start
+          # (src/engine/lag.rs:907 `building_floor`), a target that is behind pins it at the rows it
+          # owes (src/engine/lag.rs:903) — and its kept keys live only in memory, so the source must
+          # keep its binlogs meanwhile. The guards, in the form of LazyviewViewBehindSource: the stream
+          # is up (a disconnect is LazyviewNotStreaming's own state, and disconnected_for keeps it out
+          # here), and lazyview_rows_seen_total is still rising — heartbeats move lazyview_events_total
+          # but never rows (src/engine/stream.rs:917 counts the delivered item, src/engine/stream.rs:460
+          # drops the heartbeat before any row), and on a stable idle source the heartbeat position
+          # does not move so the age grows anyway (src/health/prometheus.rs:83), so a genuinely idle
+          # source does NOT alert, exactly as the per-view rule uses a lag gauge that reads 0 while
+          # idle. A hot standby publishes this gauge not at all until it applies a position
+          # (src/health/prometheus.rs:80), so it never alerts here. > 1800 for 15m sits above the
+          # engine's own holds (a behind target is released at LAZYVIEW_LAG_HOLD_MAX_MS, default 1 h,
+          # src/config.rs:838, and LazyviewTargetBehind already alerts on it at 30m) and at the
+          # incident's age, so no idle / standby / disconnect case fires; the one state it shares with
+          # a healthy build is a first build that never lands, which LazyviewViewsNotLive (2 h) also
+          # owns — this is its earlier, instance-wide warning.
+          expr: max by (namespace, job) (lazyview_applied_position_age_seconds) > 1800 and on (namespace, job) (max by (namespace, job) (lazyview_streaming) == 1) and on (namespace, job) (max by (namespace, job) (increase(lazyview_rows_seen_total[30m])) > 0)
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "lazyview instance {{ $labels.job }} in {{ $labels.namespace }}: the applied position has not moved for {{ $value }} s while the stream runs and the source keeps changing — the views are frozen behind a pinned position."
+            description: "lazyview_applied_binlog_pos stopped advancing while lazyview_streaming is 1 and lazyview_rows_seen_total keeps rising, so the source is producing changes nothing applies. What holds the position: lazyview_lag_bytes_held (the bytes kept for the target that is behind, i.e. which target holds it) and SELECT name, target, state, last_error, refreshed_at FROM _lazyview_state (a version stuck in 'building' pins it at its start). The held changes are memory only, so the SOURCE MUST KEEP ITS BINLOGS (binlog_expire_logs_seconds / max_binlog_size) until the behind target or the wedged build clears: if the source purges past the pinned position a restart cannot replay the outage. Fix the wedged build or the behind target — there is no skip control."
