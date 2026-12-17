@@ -656,6 +656,11 @@ fn selftest_warns_of_a_source_outage() {
             "the swap's lock wait timed out after 5 s per try",
         ),
         line("1:33", " WARN", still),
+        line(
+            "1:34",
+            " WARN",
+            "writing to target source: ERROR 1317 (70100): Query execution was interrupted; retry 1",
+        ),
     ];
     let warns = scan_warn_text(&open.join("\n"), "synthetic", run.outages()).unwrap();
     assert_eq!(
@@ -665,7 +670,7 @@ fn selftest_warns_of_a_source_outage() {
     );
     assert_eq!(
         warns.get("source outage: 2026-11-12T11:01:00"),
-        Some(&4),
+        Some(&5),
         "one bucket per outage, named after its beginning: {warns:?}"
     );
     run.source_outage_ended(1_794_481_260 + 40); // 11:01:40

@@ -1687,7 +1687,7 @@ const POSITION_STILL: &str = "the reported position has not advanced for";
 /// server. A connect that timed out reads `…: timed out after`; the colon keeps out the swap's lock
 /// wait, which "timed out after" too and is another cause.
 fn names_a_lost_server(msg: &str) -> bool {
-    const WORDS: [&str; 15] = [
+    const WORDS: [&str; 16] = [
         "connection closed",
         "Connection to the server is closed",
         "Connection refused",
@@ -1697,6 +1697,9 @@ fn names_a_lost_server(msg: &str) -> bool {
         "stopped answering",
         ": timed out after",
         "ERROR 1053",
+        // How MySQL ends a statement that waits for a lock when it shuts down, just before it says so
+        // (1053). The source pause always has one waiting.
+        "ERROR 1317",
         "ERROR 1927",
         "ERROR 2006",
         "ERROR 2013",
