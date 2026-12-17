@@ -523,14 +523,34 @@ pub(super) fn no_answer(what: String) -> anyhow::Error {
 /// Whether `e` says that a server went away or fell silent under the work, whichever family and
 /// role it has: nothing about the view, and over when the server answers again. Narrower than
 /// [`supervisor::is_overload`], whose codes include answers of a server that is there (a statement
-/// over its time limit, a read-only server, a lock wait): repeating those may never help. So a
-/// server's own answer counts only with a code that ends the session; without one it is a silence,
-/// a closed connection, a connect without an answer ([`NoAnswer`]), or a [`SourceLost`].
+/// over its time limit, a read-only server, a lock wait, a PostgreSQL deadlock or serialization
+/// failure): repeating those may never help. So a server's own answer counts only with a code that
+/// ends the session — the MySQL family's `SESSION_ENDED` codes or the PostgreSQL family's three
+/// shutdown codes; without one it is a silence, a closed connection, a connect without an answer
+/// ([`NoAnswer`]), or a [`SourceLost`].
 pub(super) fn server_gone(e: &anyhow::Error) -> bool {
     const SESSION_ENDED: [u16; 6] = [1053, 1927, 2006, 2013, 3169, 4031];
-    match crate::source::server_errors(e).next() {
-        Some(answer) => SESSION_ENDED.contains(&answer.code),
-        None => {
+    // The PostgreSQL family's own "the session ended" answers: `admin_shutdown`, `crash_shutdown`
+    // and `cannot_connect_now`. A deadlocked or serialized statement (40P01 / 40001) is NOT here —
+    // it is the server answering a live connection, so #772's retry arm of `is_overload` repeats it
+    // and a rebuild must not read it as a gone server.
+    const PG_SESSION_ENDED: [tokio_postgres::error::SqlState; 3] = [
+        tokio_postgres::error::SqlState::ADMIN_SHUTDOWN,
+        tokio_postgres::error::SqlState::CRASH_SHUTDOWN,
+        tokio_postgres::error::SqlState::CANNOT_CONNECT_NOW,
+    ];
+    // A PostgreSQL error's code answers only for the error it is on: one answered statement per
+    // chain, and a closed or io failure carries no code (its `code()` is None), which is what
+    // leaves it to the None arm below — the same arm a silence, a [`NoAnswer`] or a closed
+    // backend of either family reaches.
+    let pg_answer = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+        .and_then(|e| e.code());
+    match (crate::source::server_errors(e).next(), pg_answer) {
+        (Some(answer), _) => SESSION_ENDED.contains(&answer.code),
+        (None, Some(code)) => PG_SESSION_ENDED.contains(code),
+        (None, None) => {
             supervisor::is_overload(e)
                 || e.chain()
                     .any(|c| c.is::<SourceLost>() || c.is::<NoAnswer>())
