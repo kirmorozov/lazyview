@@ -177,7 +177,7 @@ async fn written_not_flushed(
         .await
         .context("opening the writer transaction that leaves a written tail behind")?;
     writer
-        .execute(&format!("create table {table} (payload text)"))
+        .execute(&format!("create table {table} (payload text)"), &[])
         .await
         .with_context(|| format!("creating the scratch table `{table}`"))?;
     let sql = format!(
@@ -195,8 +195,8 @@ async fn written_not_flushed(
                  `{table}`"
             );
         }
-        let facts @ (_, _, ends) = catalog_facts(admin).await?;
-        if ends.write > ends.flush {
+        let facts = catalog_facts(admin).await?;
+        if facts.2.write > facts.2.flush {
             return Ok(facts);
         }
     }
