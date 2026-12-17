@@ -3200,52 +3200,132 @@ fn builds_of(eng: &Engine, db: &Db, specs: &[ViewSpec]) -> Result<Vec<(u64, u64)
         .collect()
 }
 
+/// The whole-view debts the engine declared for itself, per `(view, target)`: the line
+/// `Engine::lag_build` writes once per catch-up it starts for ONE such target
+/// (`src/engine/build.rs`, "the whole view is owed to a lagging target: its catch-up is the
+/// streamed build"). Read line by line, never whole: this is the log of a chaos run on a shared
+/// host, and the test binary shares this container with the servers.
+fn whole_view_debts(log: &std::path::Path) -> Result<HashMap<(String, String), u64>> {
+    use std::io::BufRead;
+    let mut out: HashMap<(String, String), u64> = HashMap::new();
+    let rd = std::io::BufReader::new(std::fs::File::open(log)?);
+    for line in rd.lines() {
+        let line = line?;
+        if !line.contains("the whole view is owed to a lagging target") {
+            continue;
+        }
+        let (mut view, mut target) = (None, None);
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("view=") {
+                view = Some(v.trim_matches('"').to_string());
+            } else if let Some(v) = tok.strip_prefix("target=") {
+                target = Some(v.trim_matches('"').to_string());
+            }
+        }
+        if let (Some(v), Some(t)) = (view, target) {
+            *out.entry((v, t)).or_insert(0) += 1;
+        }
+    }
+    Ok(out)
+}
+
 /// A refresh that fails is retried, never rebuilt (the rule of
-/// `reg_failing_refresh_retries_without_rebuild`): since `before`, no view had a rebuild that replaced
-/// its live version, whoever asked for it.
+/// `reg_failing_refresh_retries_without_rebuild`) — and this is what the case means by it, stated
+/// rather than left to a number.
 ///
-/// `rebuilds`, the engine's `full_rebuilds` since then, cannot simply be 0. It also counts the build that
-/// gives ONE target the whole view it owes, beside the live version, which goes on serving
-/// (`Engine::lag_build`). A target that loses a write owes what the write carried, and all a single-row
-/// aggregate has is the view. This fault cuts the reads of the source and no write, but a write that
-/// takes longer than the scenario's `LAZYVIEW_TARGET_TIMEOUT_MS` on a busy host is lost as well. So a
-/// build passes for that view alone, onto `target` alone, and only where the engine says that it pays
-/// this debt; and every one it counted must be one of those.
+/// Held, whoever seemed to ask for it: over the window the fault opened, NO view of `specs` had its
+/// LIVE version replaced (`whole_view_refreshes` never moves for any of them). That is the rule; an
+/// escalation of the failing refresh is exactly what would move that counter.
+///
+/// `rebuilds`, the engine's `full_rebuilds` over the same window, is NOT simply 0, and saying why
+/// is what this function is for: that one counter counts two different things — the rebuild that
+/// replaced a live version, and the build that gives ONE target the whole view it owes beside the
+/// live version, which goes on serving (`Engine::lag_build`, `BuildKind::LagCatchUp`). The fault
+/// here cuts the READS of the source and no write; but the scenario pins `LAZYVIEW_TARGET_TIMEOUT_MS`
+/// at 2 s, and that allowance bounds every target write of the flush, `source` included. On a host
+/// whose disk is busy a write goes over the allowance and is lost; the target that lost it owes what
+/// the write carried, and all a single-row aggregate has is the view, so the whole view is what it
+/// owes. Since #858 that debt is paid by exactly ONE streamed catch-up build per lost write, and
+/// the payment ends the debt — time alone gives no target the view again.
+///
+/// So the case does NOT claim the fault stands at the fan target alone: a write lost to the shared
+/// 2 s allowance is not the fault, and the build that pays it is legal on ANY target of the view,
+/// `source` as much as the fan target. It is allowed here, and counted: at most one per debt the
+/// engine declared for itself ([`whole_view_debts`]), and only for a target the view actually has.
+/// Red is a live version replaced anywhere; a build with no debt behind it; more builds than that
+/// view's debts; a debt declared for a target the view does not have; a `full_rebuilds` the
+/// per-view numbers do not account for.
+///
+/// What it allowed comes back as one line for the run's log, so a reader sees the lost writes the
+/// case paid for instead of trusting an assertion that silently had nothing to do.
 fn ensure_retried_never_rebuilt(
     eng: &Engine,
     db: &Db,
     specs: &[ViewSpec],
-    target: &str,
     before: &[(u64, u64)],
     rebuilds: u64,
-) -> Result<()> {
-    const AGGREGATE: &str = "w_total_amount";
-    let owed = std::fs::read_to_string(&eng.log_path)?
-        .lines()
-        .filter(|l| {
-            l.contains("the whole view is owed to a lagging target")
-                && l.contains(&format!("view={AGGREGATE} "))
-                && l.contains(&format!("target={target} "))
-        })
-        .count() as u64;
+) -> Result<String> {
+    let debts = whole_view_debts(&eng.log_path)?;
     let mut paid = 0;
+    let mut seen: Vec<String> = Vec::new();
     for ((s, then), now) in specs.iter().zip(before).zip(builds_of(eng, db, specs)?) {
         let (builds, replaced) = (now.0 - then.0, now.1 - then.1);
-        let debt = if s.name == AGGREGATE { owed } else { 0 };
+        let mine = s.target_names();
+        let mut debt = 0;
+        let mut on: Vec<String> = Vec::new();
+        for t in &mine {
+            if let Some(n) = debts.get(&(s.name.clone(), t.clone())) {
+                debt += *n;
+                on.push(format!("{t}={n}"));
+            }
+        }
+        // A debt for a target the view does not have pays nothing here and never makes a build
+        // legal: it is the lag ledger naming a table this view never had.
+        let stray: Vec<&str> = debts
+            .keys()
+            .filter(|(v, t)| v == &s.name && !mine.iter().any(|m| m == t))
+            .map(|(_, t)| t.as_str())
+            .collect();
+        ensure!(
+            stray.is_empty(),
+            "{}: the engine owes the whole view to {}, which is not one of the view's targets [{}]",
+            s.name,
+            stray.join(", "),
+            mine.join(",")
+        );
         ensure!(
             replaced == 0 && builds <= debt,
             "{}: a failing refresh escalated to a whole rebuild; it must be retried, never rebuilt: \
              {replaced} rebuild(s) of the live version, {builds} build(s) for a target that owed the \
-             whole view {debt} time(s)",
-            s.name
+             whole view {debt} time(s){}",
+            s.name,
+            if on.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} owed)", on.join(", "))
+            }
         );
         paid += builds;
+        if builds > 0 || debt > 0 {
+            seen.push(format!(
+                "{}/{}: {builds} build(s), {debt} debt(s)",
+                s.name,
+                on.join("+")
+            ));
+        }
     }
     ensure!(
         rebuilds == paid,
         "the engine counted {rebuilds} rebuild(s), {paid} of them for a target that owed the whole view"
     );
-    Ok(())
+    Ok(if seen.is_empty() {
+        "no target lost a write: no catch-up build was owed or made".to_string()
+    } else {
+        format!(
+            "{paid} catch-up build(s) paid the whole view the engine owed: {}",
+            seen.join(", ")
+        )
+    })
 }
 
 /// The review's state, made to happen: the refresh's own read of the source dies mid-result-set
@@ -3491,9 +3571,9 @@ async fn refresh_failing_while_ready(
     )
     .await?;
     let rebuilds = counter_after(&eng, &window, "full_rebuilds");
-    ensure_retried_never_rebuilt(&eng, &db, &specs, tname, &built, rebuilds)?;
+    let paid = ensure_retried_never_rebuilt(&eng, &db, &specs, &built, rebuilds)?;
     ctx.log(format!(
-        "failing-while-ready visible: {} failed refreshes behind a green readyz",
+        "failing-while-ready visible: {} failed refreshes behind a green readyz; {paid}",
         counter_after(&eng, &window, "refresh_errors")
     ));
     eng.check_alive()?;
