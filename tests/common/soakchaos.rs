@@ -453,8 +453,8 @@ pub async fn run_event(
     let mut eng = eng;
     let mut problems: Vec<String> = Vec::new();
     let mut extra: Vec<String> = Vec::new();
-    // The counters before an outage that costs the engine a write.
-    let mut write_lost: Option<Snapshot> = None;
+    // The counters, and the builds from there on, before an outage that costs the engine a write.
+    let mut write_lost: Option<(Snapshot, Builds)> = None;
 
     match kind {
         // The `reg_crash_with_stale_full_view` set (`regressions/lifecycle.rs:310`): drop the
@@ -738,7 +738,7 @@ pub async fn run_event(
             }
             Some((source, _)) => {
                 let gate = hold_a_write(run.src, ONE_ROW_VIEW).await?;
-                write_lost = Some(eng.snapshot());
+                write_lost = Some((eng.snapshot(), Builds::from_here(&eng.log_path)));
                 let loss = SourceLoss::before(&eng);
                 run.attribution.source_outage_began(unix_now());
                 docker_blocking(vec![
@@ -986,7 +986,15 @@ pub async fn run_event(
     }
     // A green event has to have had something to judge. The counter never goes back, so a debt that was
     // paid at once is seen as well.
-    if let Some(before) = &write_lost {
+    if let Some((before, mut builds)) = write_lost.take() {
+        let before = &before;
+        builds.read()?;
+        let again = builds.over(BUILDS_PER_OUTAGE, run.specs);
+        if !again.is_empty() {
+            problems.push(format!(
+                "more than {BUILDS_PER_OUTAGE} build of {again:?} since the outage began: {builds}"
+            ));
+        }
         let paid = counter(&counters(&eng, before), "target_catchups");
         let held = Metrics::get(&eng.metrics.gauges.lag_bytes_held);
         let note = format!(
@@ -998,7 +1006,7 @@ pub async fn run_event(
                 "{note}; no target was ever behind, so this event judged nothing"
             ));
         } else {
-            extra.push(note);
+            extra.push(format!("{note}, built since: {builds}"));
         }
     }
 
@@ -1457,8 +1465,15 @@ async fn wait_each_ready(eng: &mut Engine, src: &Db, specs: &[ViewSpec]) -> Resu
     Ok(())
 }
 
-/// How often an engine may build a view anew in the time it takes to settle after an event.
+/// How often an engine may build a view anew in the time it takes to settle after an event. An event
+/// may start builds of its own (a schema change rebuilds a view and what reads it), so this is only the
+/// line past which it is a loop.
 const BUILDS_TO_SETTLE: u64 = 5;
+
+/// How often an outage may cost an incremental view a build, counted from its beginning: once. A view
+/// of one row whose write was lost owes its target the whole view, and the build that reaches the
+/// target pays that, whatever was written meanwhile (#855). The soak has one target per view.
+const BUILDS_PER_OUTAGE: u64 = 1;
 
 /// An event is over for a user when a restart would no longer replay it: the saved position has to
 /// pass the place where the server stands now, while the writers go on. On 2026-12-17 an engine kept
@@ -1504,7 +1519,8 @@ async fn wait_settled(eng: &mut Engine, src: &Db, specs: &[ViewSpec]) -> Result<
     }
 }
 
-/// How often the engine has begun to build each view, counted in its log from one moment on.
+/// How often a build of each view has gone live, counted in the engine's log from one moment on. Not how
+/// often one has begun: a build that meets the outage fails and begins again.
 struct Builds {
     log: PathBuf,
     at: u64,
@@ -1523,7 +1539,7 @@ impl Builds {
     /// Counts the lines written since the last call.
     fn read(&mut self) -> Result<()> {
         while let Some(line) =
-            engineproc::first_line_with(&self.log, "engine::build: building view=", &mut self.at)
+            engineproc::first_line_with(&self.log, "engine::build: live view=", &mut self.at)
         {
             if let Some(v) = built_view(&line) {
                 *self.of.entry(v.to_string()).or_default() += 1;
@@ -1553,12 +1569,9 @@ impl std::fmt::Display for Builds {
     }
 }
 
-/// The view of a `building view=w_total_amount targets=source …` line.
+/// The view of a `live view=w_total_amount targets=source` line.
 fn built_view(line: &str) -> Option<&str> {
-    line.split_once("building view=")?
-        .1
-        .split_whitespace()
-        .next()
+    line.split_once("live view=")?.1.split_whitespace().next()
 }
 
 /// Waits until the engine is connected to the binlog stream again (`streaming == 1`,
@@ -1596,8 +1609,8 @@ mod tests {
     use super::{reads_column, Builds, BUILDS_TO_SETTLE};
     use crate::common::{Kind, ViewSpec};
 
-    /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only the
-    /// beginning of a build, a line still without its end not yet, and only incremental views can be
+    /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only
+    /// builds that went live, a line still without its end not yet, and only incremental views can be
     /// built too often.
     #[test]
     fn builds_of_a_view_are_counted_from_one_moment_on() {
@@ -1609,16 +1622,16 @@ mod tests {
         let line = |what: &str, view: &str| {
             format!("2026-12-17T06:30:31Z  INFO lazyview::engine::build: {what} view={view} targets=source\n")
         };
-        log.write_all(line("building", "w_a").as_bytes()).unwrap();
+        log.write_all(line("live", "w_a").as_bytes()).unwrap();
         let mut b = Builds::from_here(&path);
         b.read().unwrap();
         assert_eq!(b.to_string(), "none", "before the event");
         for _ in 0..=BUILDS_TO_SETTLE {
-            for (what, view) in [("building", "w_a"), ("live", "w_a"), ("building", "w_full")] {
+            for (what, view) in [("building", "w_a"), ("live", "w_a"), ("live", "w_full")] {
                 log.write_all(line(what, view).as_bytes()).unwrap();
             }
         }
-        log.write_all(b"2026-12-17T06:30:32Z  INFO lazyview::engine::build: building view=w_b")
+        log.write_all(b"2026-12-17T06:30:32Z  INFO lazyview::engine::build: live view=w_b")
             .unwrap();
         b.read().unwrap();
         assert_eq!(b.to_string(), "w_a 6x, w_full 6x");
