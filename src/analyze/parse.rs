@@ -6,6 +6,8 @@ pub(crate) use crate::analyzer::object_table_ref;
 /// The statement as written in `_lazyview.definition`.
 #[derive(Debug, Clone)]
 pub struct ParsedDef {
+    /// The server family whose SQL this is.
+    pub family: Family,
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<String>,
@@ -119,10 +121,9 @@ pub fn definition_hash(def: &str) -> String {
 /// Parses `CREATE [OR REPLACE] [ALGORITHM=..] [DEFINER=..] [SQL SECURITY ..] VIEW name [(cols)] AS
 /// SELECT ... [WITH [CASCADED|LOCAL] CHECK OPTION]`.
 pub fn parse_definition(def: &str) -> Result<ParsedDef> {
-    // The parse profile (its refusals, the tokenizer, the parser) is the dialect's answer, and
-    // both families now have one: the definitions parsed here are still MySQL-family, because a
-    // `postgres://` source is refused at connect until phase S5 starts the PostgreSQL reader.
-    let tokens = crate::dialect::tokenize_view(crate::dialect::Family::Mysql, def)?;
+    // A `postgres://` source is refused at connect, so every definition is the MySQL family's.
+    let family = Family::Mysql;
+    let tokens = crate::dialect::tokenize_view(family, def)?;
     // Indexes of the non-whitespace tokens.
     let words: Vec<usize> = (0..tokens.len())
         .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
@@ -227,7 +228,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         // A `;` the splitter does not consider top-level (it opens a paren): not a script.
         bail!("the definition contains {statements} statements: {SINGLE_SELECT}");
     }
-    let mut parser = crate::dialect::new_parser(crate::dialect::Family::Mysql, rest.to_vec())?;
+    let mut parser = crate::dialect::new_parser(family, rest.to_vec())?;
     let query = parser.parse_query().context("parse SELECT")?;
     // The servers refuse variables in a view (ERROR 1351) and their values change without a
     // source change.
@@ -329,6 +330,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     }
     let (decls, pk, refused, ignored) = super::decls::accept(&name, &columns, &query, parsed);
     Ok(ParsedDef {
+        family,
         schema: parts.pop(),
         name,
         columns,

@@ -1865,40 +1865,35 @@ async fn meta_shape(c: &mut mysql_async::Conn) -> Result<Vec<String>> {
 /// Waits until `want` setup passes stand in the metadata-lock queue with an ALTER of the definitions
 /// table naming `needle` — an ALTER is issued only after the `information_schema` read that decided
 /// it, so both passes standing in the queue proves both have already answered "missing". Polls the
-/// server's own statement list, never the clock (#597's rule).
+/// server's own statement list, never the clock (#597's rule), through [`session_ids`]: another
+/// session's statement can make that list unreadable for a moment (server error 3854). Returns the
+/// sessions that stand there.
 async fn wait_setup_alters_parked(
     db: &Db,
     needle: &str,
     want: usize,
     timeout: Duration,
-) -> Result<Vec<String>> {
+) -> Result<Vec<u64>> {
     let t0 = std::time::Instant::now();
-    let like = q(&format!(
-        "ALTER TABLE `{}`.`_lazyview`%",
-        db.name.replace('`', "``")
-    ));
+    let filter = format!(
+        "INFO LIKE {} AND INFO LIKE {}",
+        q(&format!(
+            "ALTER TABLE `{}`.`_lazyview`%",
+            db.name.replace('`', "``")
+        )),
+        q(&format!("%{needle}%"))
+    );
     loop {
         let mut c = db.conn().await?;
-        let texts = rows(
-            &mut c,
-            &format!(
-                "SELECT INFO FROM information_schema.PROCESSLIST \
-                 WHERE ID <> CONNECTION_ID() AND INFO LIKE {like}"
-            ),
-        )
-        .await?
-        .into_iter()
-        .flat_map(|r| r.into_iter().flatten())
-        .collect::<Vec<_>>();
+        let parked = session_ids(&mut c, &filter).await?;
         c.disconnect().await.ok();
-        let found = texts.iter().filter(|t| t.contains(needle)).count();
-        if found >= want {
-            return Ok(texts);
+        if parked.len() >= want {
+            return Ok(parked);
         }
         if t0.elapsed() > timeout {
             bail!(
-                "only {found} of {want} setup passes reached their `{needle}` ALTER within \
-                 {timeout:?} (ALTERs of the definitions table on the server: {texts:?})"
+                "only {} of {want} setup passes reached their `{needle}` ALTER within {timeout:?}",
+                parked.len()
             );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1930,7 +1925,7 @@ async fn two_overlapping_setup_runs(db: &Db, needle: &str) -> Result<Vec<Result<
     // scenario on a server the whole suite shares.
     exec(&mut hold, "UNLOCK TABLES").await?;
     hold.disconnect().await.ok();
-    let _texts = parked?;
+    parked?;
     let mut outcomes = Vec::new();
     for p in passes {
         outcomes.push(p.await.context("setup pass task")?);
@@ -2052,7 +2047,7 @@ fn lifecycle_kill_during_setup_add_column_converges() {
             wait_setup_alters_parked(&db, "ADD COLUMN `rebuild`", 1, Duration::from_secs(60)).await;
         eng.kill_now()?;
         let killed = eng.wait_exit(Duration::from_secs(60))?;
-        let texts = parked?;
+        let dead = parked?;
         ensure!(
             killed.signal() == Some(9),
             "the setup child was not SIGKILLed ({killed:?}); log:\n{}",
@@ -2092,13 +2087,9 @@ fn lifecycle_kill_during_setup_add_column_converges() {
         hold.disconnect().await.ok();
         let queued = parked?;
         ensure!(
-            queued
-                .iter()
-                .filter(|t| t.contains("ADD COLUMN `rebuild`"))
-                .count()
-                == 2,
+            queued.len() == 2,
             "the dead pass's and the replacement's ADD COLUMN rebuild never stood in the lock \
-             queue together (saw {queued:?}, after {texts:?}): this is no longer the window \
+             queue together (sessions {queued:?}, after {dead:?}): this is no longer the window \
              `rec_m1_kill` walks into"
         );
         let outcome = replacement.await.context("setup pass task")?;

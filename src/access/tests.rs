@@ -241,6 +241,7 @@ fn partial_plan() -> ViewPlan {
     let l = cat[&("db".into(), "item_links".into())].clone();
     let o = cat[&("db".into(), "owners".into())].clone();
     ViewPlan {
+        family: crate::dialect::Family::Mysql,
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),
@@ -424,6 +425,7 @@ fn three_alias_plan(
         }
     };
     ViewPlan {
+        family: crate::dialect::Family::Mysql,
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),
