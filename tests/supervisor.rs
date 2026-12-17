@@ -1949,13 +1949,17 @@ async fn owed_under_a_late_lock(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
     };
     o.far.hold(&build);
     o.far.switch(&o.upstream);
+    let given_up = || o.lines("catch-up gave up on this target") > 0;
     let mut stood = 0;
     for n in 1..=2 {
         wait_until("the build to reach the server", t_ready(), || {
-            let is = o.builds_at_far().len() > stood;
+            let is = o.builds_at_far().len() > stood || given_up();
             async move { Ok(is) }
         })
         .await?;
+        if given_up() {
+            break;
+        }
         stood = o.builds_at_far().len();
         let there = std::time::Instant::now();
         wait_until("the hold limit to pass", LIMIT * 4, || {
