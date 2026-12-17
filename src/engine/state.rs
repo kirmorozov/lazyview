@@ -759,8 +759,9 @@ impl Engine {
         if let Some((_, xa)) = &self.xa_current {
             hold(&xa.start);
         }
+        let boundary = self.boundary.to_position();
         let pos = save_floor_of(
-            &self.boundary.to_position(),
+            &boundary,
             &self.slots,
             |id| self.dedup.pinned(id),
             unresolved.as_ref(),
@@ -804,8 +805,11 @@ impl Engine {
         // event path). The set may only ride a position that covers it: while the save is held
         // below the boundary (pending rows, an XA pin) the merged set has already run ahead of
         // `pos`, and an over-claiming set would let a GTID resume skip un-applied transactions
-        // — so the save keeps the set it last carried, and the grown set is saved with the
-        // position that catches up to it. A seed from the server's state is held back the same
+        // — so the save takes the set that was consumed when the stream stood at an earlier
+        // boundary the position has reached by now ([`ExecutedRenders::marked`]), and without one
+        // the set the row holds. (Until #844 it was always the row's: on a source that never pauses
+        // the position moved on and the set did not, and a restart replayed from the last moment
+        // at which nothing was pending.) A seed from the server's state is held back the same
         // way until the stream has consumed through its high-water mark (`gtid_seed_hiw`):
         // until then the set claims transactions that sit after `pos` and have not been
         // delivered, and a below-that save must read as no set at all, not as a stale one.
@@ -818,10 +822,13 @@ impl Engine {
         // rebuilds every view, once per restart). Shed it and the file/pos rules answer.
         let gtid = if self.xa_gap_no_gtid_dump {
             None
-        } else if self.gtid_seed_hiw.is_none() && pos == self.boundary.to_position() {
+        } else if self.gtid_seed_hiw.is_none() && pos == boundary {
             self.executed_gtid_text()
         } else if self.gtid_seed_hiw.is_none() && !self.executed.is_empty() {
-            self.persisted.gtid().map(str::to_string)
+            self.executed_renders
+                .marked(&pos)
+                .or(self.persisted.gtid().filter(|_| !self.row_set_void))
+                .map(str::to_string)
         } else {
             None
         };
@@ -1015,6 +1022,8 @@ impl Engine {
             // the boundary (ruling 6).
             self.persisted = saved;
             self.persisted_at = pos.clone();
+            self.row_set_void = false;
+            self.executed_renders.saved(&pos);
             // #576: the row now holds a position in this server's own coordinates, so this
             // server's identity can join it (`identity_owed`). It goes second, never first:
             // between the two statements the row still names the server that wrote the adopted
@@ -1055,8 +1064,21 @@ impl Engine {
         // `last_persist` spaces the attempts — and the probe above is still what keeps the price
         // honest, because a probe writes what the row already holds and so measures the link without
         // deciding anything about the resume point.
+        // The next mark: the set consumed through this boundary, for the save that reaches it. Not
+        // while the set claims more than the stream delivered (the seed's high-water mark) or less
+        // (an XA gap), and not while the boundary is in another server's coordinates, which no
+        // position of this one can be compared with. One render per mark, none per event.
+        if pos < boundary
+            && !self.executed_renders.has_mark()
+            && self.gtid_seed_hiw.is_none()
+            && !self.xa_gap_no_gtid_dump
+            && !self.foreign_start
+        {
+            let set = self.executed_gtid_text();
+            self.executed_renders.mark(&boundary, set);
+        }
         // Held back: save again once the pending changes are applied.
-        self.persist_needed = pos < self.boundary.to_position();
+        self.persist_needed = pos < boundary;
         // Still owed: the row does not say what this run would say. Asked the same allocation-free
         // way as above, and of the row as the saves left it.
         self.set_pending = pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
