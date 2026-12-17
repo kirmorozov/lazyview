@@ -78,17 +78,17 @@ async fn to_server(
 ) -> io::Result<()> {
     let mut needle = gate.needle.subscribe();
     loop {
-        let held = {
-            let w = needle.borrow();
-            let at = |w: &String| said.windows(w.len()).position(|b| b == w.as_bytes());
-            w.as_ref().and_then(at)
+        let at = |w: &Option<String>| {
+            let w = w.as_ref()?.as_bytes();
+            said.windows(w.len()).position(|b| b == w)
         };
+        let held = at(&needle.borrow());
         if let Some(i) = held {
             let text = String::from_utf8_lossy(&said[i..]).into_owned();
             gate.parked.lock().unwrap().push(text);
             let mut byte = [0u8; 1];
             tokio::select! {
-                _ = async { needle.wait_for(|w| w.is_none()).await.is_ok() } => {}
+                _ = async { needle.wait_for(|w| at(w).is_none()).await.is_ok() } => {}
                 // A client that waits for its answer sends nothing, so this is its close.
                 _ = from.peek(&mut byte) => return Err(io::ErrorKind::ConnectionAborted.into()),
             }
@@ -197,6 +197,8 @@ impl Endpoint {
     /// From now on a statement that contains `needle` waits here, on whatever connection it comes,
     /// until [`Self::release`]. Everything else passes, so the server behind the name keeps
     /// answering (the engine's liveness probes included) and holds no lock for the parked statement.
+    /// It takes the place of the `needle` before: a parked statement without the new one goes on, and
+    /// there is no moment between the two in which nothing is held.
     pub fn hold(&self, needle: &str) {
         self.gate.needle.send_replace(Some(needle.to_string()));
     }

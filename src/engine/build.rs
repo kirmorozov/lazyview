@@ -1447,6 +1447,7 @@ impl Engine {
             .filter(|t| n.swapped.contains(*t))
             .cloned()
             .collect();
+        let mut back = ViewDirty::for_aliases(n.plan.aliases.len());
         for t in &swapped {
             // Its new table is in place, so the target answers: the flush may write to it again.
             if let Some(sup) = &self.sup {
@@ -1470,16 +1471,16 @@ impl Engine {
             // A target the build swapped in holds the WHOLE view as of the build's read position,
             // which is what pays the `all` debt of [`Self::lag_build`]'s entry — the only way that
             // debt is ever paid (guard R1). The accounting is `lag_end`'s, not a delete: what the
-            // flushes fed to the entry while the build ran is still owed, so those units stay for
-            // a later retry, and a whole-view ask that came in meanwhile builds again.
+            // flushes fed to the entry while the build ran is not lost ([`Lag::pay_whole_view`]).
             let (paid, was_down) = self.slots[i]
                 .live
                 .as_mut()
                 .filter(|l| l.name == n.name)
                 .and_then(|l| l.lag.get_mut(t))
-                .map(|g| (g.pay_whole_view(), g.down))
-                .unwrap_or((false, false));
-            if paid {
+                .map(|g| (g.pay_whole_view(&n.plan.mode), g.down))
+                .unwrap_or((None, false));
+            if let Some(handed) = paid {
+                back.merge(handed);
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
                 // The counter before the line (#437's rule): `target caught up` is the witness a
                 // scenario waits for and then reads `target_catchups` beside, and a reader who
@@ -1614,10 +1615,18 @@ impl Engine {
         // Changes not applied to the shadow (a swap that was retried, or ran in the background)
         // apply to the new live version.
         live_dirty.merge(dirty);
-        let since = match (since, n.since) {
+        let mut since = match (since, n.since) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // #855: what a lagging target was fed while its own build ran is the live version's to write
+        // from here on, for all its targets. The build's read shows every change before `started`, so
+        // that is the position to hold until the round that writes these has written them. A build of a
+        // whole new version takes the entries with it ([`still_owed`]).
+        if n.partial && !back.is_empty() {
+            live_dirty.merge(back);
+            lower_since(&mut since, Some(n.started.clone()));
+        }
         let replan_after = std::mem::take(&mut self.slots[i].replan_after);
         let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
@@ -1835,7 +1844,7 @@ impl Engine {
                 entry.held_since.elapsed(),
                 crate::exec::LagDebt::WholeView,
             );
-            if matches!(action, crate::exec::LagAction::Release) {
+            if entry.out_of_tries(matches!(action, crate::exec::LagAction::Release)) {
                 self.lag_release(i, &name, t, &plan, &mut entry, held).await;
                 // The fill has nothing left to read for this target and it is no longer one of this
                 // view's: say so on the line that closes the attempt, or the log would show a build
@@ -1950,12 +1959,10 @@ impl Engine {
             // re-fed marks the way a claim does, or the swap would refuse to pay a debt the fill has
             // just covered (that is what the bar's six reds were: generation after generation
             // swapped, `posted_all` set by the flushes, `pay_whole_view` refusing forever).
-            // `pay_whole_view` then folds these marks back as the owed set of a build's result —
-            // `lag_subtract`'s rule for a claim's, which a build entry never reaches because
-            // `lag_due` leaves it in the map. All three marks, not just the whole-view one: a
-            // rebuild recomputes the view from its sources, so the units and partial keys the fill
-            // read are covered by it too (ruling lv-super 2026-11-27). A feed after this point
-            // re-posts, so it stays owed: never a lost row, at the price of one more attempt.
+            // All three marks, not just the whole-view one: a rebuild recomputes the view from its
+            // sources, so the units and partial keys the fill read are covered by it too (ruling
+            // lv-super 2026-11-27). A feed after this point posts again, and the swap hands it on
+            // ([`Lag::pay_whole_view`]): never a lost row, and never a reason to build again (#855).
             if let Some(l) = self.slots[i].live.as_mut() {
                 for t in &targets {
                     if let Some(g) = l.lag.get_mut(t) {

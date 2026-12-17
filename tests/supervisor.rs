@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use common::*;
+use lazyview::binlog::Position;
 use mysql_async::prelude::Queryable;
 
 /// Rows with a sequence number that only ever grows (`seq`): 1..=HOT.
@@ -1449,6 +1450,569 @@ fn sup_a_version_that_misses_a_target_owes_it_the_view() {
         late_row_legs(legs.into_iter().flatten().map(|(family, missed)| {
             let ctx = ctx.clone();
             async move { missed_version_case(&ctx, "sup_missed", family, missed).await }
+        }))
+        .await
+    });
+}
+
+/// The views of the #855 cases: a single row over `ow` and a keyed view, both on `target` alone, and the
+/// witness that says how far the flush has come, on the source.
+fn owed_specs(target: &str) -> [ViewSpec; 3] {
+    let total = "SELECT COUNT(*) AS n, SUM(v) AS s FROM ow /*owed*/";
+    [
+        ViewSpec::new("o_total", Kind::Incremental, total).with_targets(target),
+        ViewSpec::new("o_hot", Kind::Incremental, "SELECT id, n FROM hot").with_targets(target),
+        ViewSpec::new("o_tick", Kind::Incremental, "SELECT id, n FROM tick").with_targets("source"),
+    ]
+}
+
+/// What happens to the held build of [`owed_row_case`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Build {
+    /// It lands.
+    Lands,
+    /// It lands after `LAZYVIEW_LAG_HOLD_MAX_MS` has passed.
+    Late,
+    /// It lands, and the engine dies before the changes that came meanwhile are written.
+    Crash,
+}
+
+/// One leg of the #855 cases.
+struct Owed {
+    leg: &'static str,
+    ctx: Arc<Ctx>,
+    env: Vec<(String, String)>,
+    src: Db,
+    /// The case's own connection to the source, never through a name.
+    c: mysql_async::Conn,
+    /// The name the engine knows the views' target by.
+    far: endpoint::Endpoint,
+    upstream: String,
+    specs: [ViewSpec; 3],
+    tmap: HashMap<String, Db>,
+    pgmap: HashMap<String, pg::PgDb>,
+    eng: Engine,
+    /// The id of the next row of `ow` this case writes; its writer takes ids of its own.
+    next: i64,
+}
+
+impl Owed {
+    /// The views on a target of `family`; `None` keeps them on the source, and the name then stands for
+    /// the one server that every connection of the engine goes to.
+    async fn start(
+        ctx: &Arc<Ctx>,
+        tag: &str,
+        family: Option<Family>,
+        ov: &[(&str, &str)],
+    ) -> Result<Option<Owed>> {
+        let leg = family.map_or("source", Family::label);
+        let src = ctx.new_db(&format!("{tag}_{leg}")).await?;
+        let (far_db, pgdb, base) = match family {
+            None => (None, None, src.dsn.clone()),
+            Some(family) => match far_target(ctx, tag, family).await? {
+                Some(far) => far,
+                None => return Ok(None),
+            },
+        };
+        let upstream = endpoint::host_port(&base)?;
+        let far = endpoint::Endpoint::bind(&upstream)?;
+        let mut c = src.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE ow (id BIGINT PRIMARY KEY, v INT NOT NULL)",
+                "CREATE TABLE hot (id INT PRIMARY KEY, n BIGINT NOT NULL)",
+                "CREATE TABLE tick (id INT PRIMARY KEY, n INT NOT NULL)",
+                "INSERT INTO ow VALUES (1, 5), (2, 7)",
+                "INSERT INTO hot VALUES (1, 0)",
+                "INSERT INTO tick VALUES (1, 0)",
+            ],
+        )
+        .await?;
+        let named = far.dsn(&base)?;
+        let (target, mut env) = match family {
+            Some(_) => ("far", target_env(&[("far", &named)])),
+            None => {
+                let user = std::env::var("LAZYVIEW_TEST_ENGINE_USER").unwrap_or_default();
+                let dsn = match user.as_str() {
+                    "" => named,
+                    user => dsn_with_user(&named, user),
+                };
+                ("source", vec![("LAZYVIEW_DSN".into(), dsn)])
+            }
+        };
+        env.push(("LAZYVIEW_SUPERVISOR".into(), "fixed".into()));
+        // A held statement waits for the case, not for a bound.
+        env.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "120000".into()));
+        env.extend(ov.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let specs = owed_specs(target);
+        let tmap = far_db.map(|db| ("far".into(), db)).into_iter().collect();
+        let pgmap = pgdb.map(|db| ("far".into(), db)).into_iter().collect();
+        let (eng, _) = start_with_views(ctx, &src, &specs, &ov_refs(&env)).await?;
+        let mut o = Owed {
+            leg,
+            ctx: ctx.clone(),
+            env,
+            src,
+            c,
+            far,
+            upstream,
+            specs,
+            tmap,
+            pgmap,
+            eng,
+            next: 10,
+        };
+        o.verify("initial").await?;
+        Ok(Some(o))
+    }
+
+    async fn verify(&mut self, what: &str) -> Result<()> {
+        let what = format!("{} {what}", self.leg);
+        let (ctx, eng, src) = (&self.ctx, &mut self.eng, &self.src);
+        verify_targets(ctx, eng, src, &self.tmap, &self.pgmap, &self.specs, &what).await
+    }
+
+    /// One more row of `ow`, and the source's position after it.
+    async fn write(&mut self) -> Result<Position> {
+        let sql = format!("INSERT INTO ow VALUES ({}, 3)", self.next);
+        self.next += 1;
+        exec(&mut self.c, &sql).await?;
+        server_position(&mut self.c).await
+    }
+
+    /// Drives a whole flush that begins after everything written so far: the second tick is read after
+    /// the first one shows, so its flush began after that of the first had ended.
+    async fn flush(&mut self) -> Result<()> {
+        let on = tokio::sync::Mutex::new(self.src.conn().await?);
+        for _ in 0..2 {
+            exec(&mut self.c, "UPDATE tick SET n = n + 1 WHERE id = 1").await?;
+            wait_until("the witness to show the tick", t_catchup(), || {
+                let on = &on;
+                async move {
+                    let sql =
+                        "SELECT COUNT(*) FROM o_tick o JOIN tick t ON t.id = o.id AND t.n = o.n";
+                    Ok(scalar_i64(&mut *on.lock().await, sql).await? == 1)
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Holds the next statement that contains `needle`, in the place of what was held before, and waits
+    /// until one stands there.
+    async fn held_at(&self, needle: &str, what: &str) -> Result<()> {
+        let before = self.far.parked().len();
+        self.far.hold(needle);
+        wait_until(what, t_ready(), || {
+            let is = self.far.parked().len() > before;
+            async move { Ok(is) }
+        })
+        .await
+    }
+
+    /// Cuts the connections to `far` until `view` has lost a write. A cut between two writes can be
+    /// healed before the next one.
+    async fn lose_a_write(&self, view: &str) -> Result<()> {
+        let (log, view) = (&self.eng.log_path, format!("view={view} "));
+        wait_until("the target to lose a write", t_ready(), || {
+            let is = lines_with(log, &["write failed", &view]) > 0;
+            if !is {
+                self.far.switch(&self.upstream);
+            }
+            async move { Ok(is) }
+        })
+        .await
+    }
+
+    fn lines(&self, what: &str) -> usize {
+        log_lines(&self.eng, &[what, "view=o_total "])
+    }
+
+    /// How often the view was built after its first build.
+    fn builds(&self) -> usize {
+        self.lines(" building ") - 1
+    }
+
+    /// What the engine made of the debt, for a red.
+    fn account(&self) -> String {
+        format!(
+            "{}: {} build(s) after the lost write, reported caught up {} time(s), given up {} time(s)",
+            self.leg,
+            self.builds(),
+            self.lines("target caught up"),
+            self.lines("catch-up gave up on this target")
+        )
+    }
+
+    /// The one build the debt costs has paid it, and nothing else came of it.
+    async fn paid_once(&mut self, when: &str) -> Result<()> {
+        let said = (
+            self.builds(),
+            self.lines("target caught up"),
+            self.lines("catch-up gave up on this target"),
+        );
+        ensure!(said == (1, 1, 0), "{when}: {}", self.account());
+        let state = view_state(&mut self.c, "o_total").await?;
+        ensure!(
+            state.len() == 1 && state[0].state == "ready",
+            "{when}: {}: the state row is {:?}",
+            self.leg,
+            state.iter().map(|s| &s.state).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+}
+
+/// #855: a target that is owed a single-row view gets ONE build for it, however fast the source writes.
+///
+/// `far` loses a write, and the build it is owed is held on its way to `far`. Under the hold the source
+/// writes on, and a whole flush follows each write, so each of them is fed to a target that is behind
+/// after the read that pays it had begun. Then the build may land ([`Build`]). It has to end the debt:
+/// no second build, not given up, and the changes that came meanwhile are written with the next flush
+/// like any other change. Until that flush has written them the saved position waits for them, so a
+/// crash in between loses none.
+async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) -> Result<()> {
+    // Long enough for the first attempt on a loaded host, which has to come before it.
+    const LIMIT: Duration = Duration::from_secs(10);
+    let max = LIMIT.as_millis().to_string();
+    let ov: &[(&str, &str)] = match build {
+        Build::Lands => &[],
+        Build::Late => &[("LAZYVIEW_LAG_HOLD_MAX_MS", &max)],
+        Build::Crash => &[("LAZYVIEW_POSITION_PERSIST_MS", "1")],
+    };
+    let Some(mut o) = Owed::start(ctx, tag, Some(family), ov).await? else {
+        return Ok(());
+    };
+    o.far.hold("o_total__lv_new");
+    o.far.switch(REFUSES);
+    o.write().await?;
+    let log = o.eng.log_path.clone();
+    wait_until("the flush to lose its write to far", t_ready(), || {
+        let is = lines_with(&log, &["write failed", "view=o_total "]) > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let lost = std::time::Instant::now();
+    o.far.switch(&o.upstream);
+    wait_until("the build far is owed to reach it", t_ready(), || {
+        let is = !o.far.parked().is_empty();
+        async move { Ok(is) }
+    })
+    .await?;
+    for _ in 0..3 {
+        o.write().await?;
+        o.flush().await?;
+    }
+    let held = server_position(&mut o.c).await?;
+    if build == Build::Late {
+        wait_until("the hold limit to pass", LIMIT * 2, || {
+            let is = lost.elapsed() > LIMIT;
+            async move { Ok(is) }
+        })
+        .await?;
+    }
+    if build == Build::Crash {
+        let (rename, quote) = match o.pgmap.is_empty() {
+            true => ("RENAME TABLE ", '`'),
+            false => (" RENAME TO ", '"'),
+        };
+        // The build goes on and takes in what came under the hold. It stands again at its rename, and
+        // what comes now is in neither table.
+        o.held_at(rename, "the build to reach its rename").await?;
+        let late = o.write().await?;
+        o.flush().await?;
+        // The next statement that writes to the live table itself is of the first flush after the swap.
+        let live = format!("{quote}o_total{quote} (");
+        o.held_at(&live, "the flush after the swap to reach far")
+            .await?;
+        ensure!(
+            o.lines("target caught up") == 1,
+            "{}: far was written before its build had landed: {:?}",
+            o.leg,
+            o.far.parked()
+        );
+        o.eng.crash().await?;
+        o.far.switch(&o.upstream);
+        o.far.release();
+        let saved = soakchaos::saved_position(&o.src).await?;
+        ensure!(
+            saved < late,
+            "{}: the saved position {saved} passed {late}, and far never got what came before it",
+            o.leg
+        );
+        o.eng = ctx.start_engine(&o.src, &ov_refs(&o.env))?;
+        o.verify("after the crash").await?;
+        o.c.disconnect().await.ok();
+        return o.eng.stop().await;
+    }
+    o.far.release();
+    wait_until("what follows the build that landed", t_catchup(), || {
+        let of = |what: &str| lines_with(&log, &[what, "view=o_total "]);
+        let is = of("target caught up") + of("catch-up gave up on this target") > 0
+            || of(" building ") > 2;
+        async move { Ok(is) }
+    })
+    .await?;
+    o.paid_once("the held build landed").await?;
+    // The writer goes on: every change is the next flush's, and none of them builds anything.
+    o.eng.wait_applied(&held, t_catchup()).await?;
+    for _ in 0..20 {
+        let at = o.write().await?;
+        o.eng.wait_applied(&at, t_catchup()).await?;
+    }
+    o.paid_once("20 changes later").await?;
+    let src = o.src.clone();
+    wait_until("the saved position to pass the hold", t_catchup(), || {
+        let (src, held) = (&src, &held);
+        async move { Ok(soakchaos::saved_position(src).await? >= *held) }
+    })
+    .await?;
+    o.verify("after the one build").await?;
+    ctx.log(o.account());
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// #855, the database is away for longer than `LAZYVIEW_LAG_HOLD_MAX_MS`: source and target are one
+/// server, as in most installations, and every connection of the engine goes to it. It goes while a
+/// write of `view`, made by `change`, stands at it. When it is back it takes what it is owed, so the
+/// view must not be given up for the time it was away.
+async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str, view: &str, change: &str) -> Result<()> {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let max = LIMIT.as_millis().to_string();
+    let ov = [("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str())];
+    let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
+        bail!("the source is always there");
+    };
+    let log = o.eng.log_path.clone();
+    let of = |what: &str| lines_with(&log, &[what, &format!("view={view} ")]);
+    o.far.hold(&format!("`{view}` ("));
+    exec(&mut o.c, change).await?;
+    wait_until("the write to reach the server", t_ready(), || {
+        let is = !o.far.parked().is_empty();
+        async move { Ok(is) }
+    })
+    .await?;
+    o.far.switch(REFUSES);
+    wait_until("the write to be lost", t_ready(), || {
+        let is = of("write failed") > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let lost = std::time::Instant::now();
+    o.far.release();
+    o.write().await?;
+    // Far past it, so attempts that the outage itself fails would show: two of them give a target up.
+    wait_until("the hold limit to pass three times", LIMIT * 4, || {
+        let is = lost.elapsed() > LIMIT * 3;
+        async move { Ok(is) }
+    })
+    .await?;
+    let tries = of("its catch-up is the streamed build");
+    o.far.switch(&o.upstream);
+    let given_up = || of("its catch-up build never landed");
+    wait_until("the server to be caught up", t_catchup(), || {
+        let is = of("target caught up") + given_up() > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    ctx.log(format!(
+        "{view}: {tries} tries to build it while the server was away, {} build(s) in all for the lost write",
+        of(" building ") - 1
+    ));
+    ensure!(
+        given_up() == 0,
+        "the server was away for longer than the limit and is back, and {view} was given up"
+    );
+    wait_ready(&mut o.c, &mut o.eng, &["o_total", "o_hot"], t_ready()).await?;
+    o.verify("after the outage").await?;
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// #855 as a user meets it: a `COUNT`/`SUM` view without `GROUP BY`, a writer that never pauses, and the
+/// target's connections cut once. While the writer goes on, the saved position has to pass the loss and
+/// the view has to be built at most once.
+///
+/// The writer must not pause: a pause longer than a build ends the debt of an engine that has the
+/// defect. The build is made longer than a flush window, as it is on a busy server.
+async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
+    let ov = [("LAZYVIEW_TEST_BUILD_DELAY", "/*owed*/:500")];
+    let Some(mut o) = Owed::start(ctx, tag, Some(family), &ov).await? else {
+        return Ok(());
+    };
+    let writer = Writer::start(&o.src).await?;
+    o.lose_a_write("o_total").await?;
+    // Taken after the loss: the position may still reach the lost write itself.
+    let lost = server_position(&mut o.c).await?;
+    // A defect ends the wait too: the count is the message.
+    let (src, log) = (o.src.clone(), o.eng.log_path.clone());
+    wait_until("the saved position to pass the loss", t_catchup(), || {
+        let many = lines_with(&log, &[" building ", "view=o_total "]) > 4;
+        let (src, lost) = (&src, &lost);
+        async move { Ok(many || soakchaos::saved_position(src).await? > *lost) }
+    })
+    .await?;
+    let saved = soakchaos::saved_position(&o.src).await?;
+    ensure!(
+        o.builds() <= 1 && saved > lost,
+        "the writer goes on, and the saved position is at {saved} for a loss before {lost}: {}",
+        o.account()
+    );
+    for _ in 0..5 {
+        let now = server_position(&mut o.c).await?;
+        o.eng.wait_applied(&now, t_catchup()).await?;
+    }
+    o.paid_once("while the writer goes on").await?;
+    let wrote = writer.stop().await?;
+    o.verify("after the writer stopped").await?;
+    ctx.log(format!("{}; the writer wrote {wrote} rows", o.account()));
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// #855 for a target that owes keys: one key that changes in every flush. The first retry that reaches
+/// the target has to end the debt, whatever was fed to it meanwhile.
+async fn owed_key_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
+    // A flush follows a flush, so one falls into nearly every retry.
+    let ov = [("LAZYVIEW_BATCH_WINDOW_MS", "0")];
+    let Some(mut o) = Owed::start(ctx, tag, Some(family), &ov).await? else {
+        return Ok(());
+    };
+    let writer = Writer::start(&o.src).await?;
+    o.lose_a_write("o_hot").await?;
+    let log = o.eng.log_path.clone();
+    let hot = |what: &str| lines_with(&log, &[what, "view=o_hot "]);
+    wait_until("the hot key to be caught up", t_catchup(), || {
+        let is = hot("target caught up") > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let again = hot("lag retry wrote its claim");
+    ensure!(
+        again == 0,
+        "{}: {again} retries of one hot key reached the target and left it behind",
+        o.leg
+    );
+    writer.stop().await?;
+    o.verify("after the writer stopped").await?;
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// Writes to `ow` and to the one row of `hot` without a pause, until it is stopped.
+struct Writer {
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<Result<i64>>,
+}
+
+impl Writer {
+    async fn start(src: &Db) -> Result<Writer> {
+        const FIRST: i64 = 1_000_000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ends, mut c) = (stop.clone(), src.conn().await?);
+        let task = tokio::spawn(async move {
+            let mut id = FIRST;
+            while !ends.load(Ordering::Relaxed) {
+                exec(&mut c, &format!("INSERT INTO ow VALUES ({id}, 1)")).await?;
+                exec(&mut c, "UPDATE hot SET n = n + 1 WHERE id = 1").await?;
+                id += 1;
+            }
+            c.disconnect().await.ok();
+            Ok(id - FIRST)
+        });
+        Ok(Writer { stop, task })
+    }
+
+    /// How many rows of `ow` it wrote. A writer that ended before this has failed, and says why.
+    async fn stop(self) -> Result<i64> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.await?
+    }
+}
+
+/// #855, the build held while the source writes ([`owed_row_case`]), over both target families.
+#[test]
+fn sup_a_landed_build_ends_the_debt_of_a_single_row_view() {
+    let name = "sup_a_landed_build_ends_the_debt_of_a_single_row_view";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_case(&ctx, "sup_owed", family, Build::Lands).await }
+        }))
+        .await
+    });
+}
+
+/// #855, the hold limit passes while the target answers and is being built ([`owed_row_case`]): the view
+/// must not be given up.
+#[test]
+fn sup_the_hold_limit_spares_a_target_whose_build_landed() {
+    let name = "sup_the_hold_limit_spares_a_target_whose_build_landed";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_case(&ctx, "sup_owed_max", family, Build::Late).await }
+        }))
+        .await
+    });
+}
+
+/// #855, the server of the source and the target is away for longer than the hold limit
+/// ([`owed_through_an_outage`]), for a view that owes its one row and for one that owes a key.
+#[test]
+fn sup_an_outage_longer_than_the_hold_limit_gives_no_view_up() {
+    let name = "sup_an_outage_longer_than_the_hold_limit_gives_no_view_up";
+    scenario(name, |ctx| async move {
+        let legs = [
+            ("o_total", "INSERT INTO ow VALUES (3, 11)"),
+            ("o_hot", "UPDATE hot SET n = n + 1 WHERE id = 1"),
+        ];
+        late_row_legs(legs.map(|(view, change)| {
+            let ctx = ctx.clone();
+            async move { owed_through_an_outage(&ctx, "sup_owed_out", view, change).await }
+        }))
+        .await
+    });
+}
+
+/// #855, the engine dies between the swap and the flush that writes what came during the build
+/// ([`owed_row_case`]): the saved position has waited for it.
+#[test]
+fn sup_a_crash_after_the_landed_build_loses_no_change() {
+    let name = "sup_a_crash_after_the_landed_build_loses_no_change";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_case(&ctx, "sup_owed_die", family, Build::Crash).await }
+        }))
+        .await
+    });
+}
+
+/// #855, one hot key under a writer that never pauses ([`owed_key_under_a_writer`]).
+#[test]
+fn sup_a_hot_key_is_caught_up_by_the_first_retry_that_lands() {
+    let name = "sup_a_hot_key_is_caught_up_by_the_first_retry_that_lands";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_key_under_a_writer(&ctx, "sup_owed_k", family).await }
+        }))
+        .await
+    });
+}
+
+/// #855 under a writer that never pauses ([`owed_row_under_a_writer`]), over both target families.
+#[test]
+fn sup_a_lost_write_under_a_writer_that_never_pauses_costs_one_build() {
+    let name = "sup_a_lost_write_under_a_writer_that_never_pauses_costs_one_build";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_under_a_writer(&ctx, "sup_owed_w", family).await }
         }))
         .await
     });
