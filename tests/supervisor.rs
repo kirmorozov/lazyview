@@ -1455,12 +1455,13 @@ fn sup_a_version_that_misses_a_target_owes_it_the_view() {
     });
 }
 
-/// The views of the #855 cases: a single row over `ow` on `far` alone, and the witness that says how far
-/// the flush has come, on the source.
-fn owed_specs() -> [ViewSpec; 2] {
+/// The views of the #855 cases: a single row over `ow` and a keyed view, both on `far` alone, and the
+/// witness that says how far the flush has come, on the source.
+fn owed_specs() -> [ViewSpec; 3] {
     let total = "SELECT COUNT(*) AS n, SUM(v) AS s FROM ow /*owed*/";
     [
         ViewSpec::new("o_total", Kind::Incremental, total).with_targets("far"),
+        ViewSpec::new("o_hot", Kind::Incremental, "SELECT id, n FROM hot").with_targets("far"),
         ViewSpec::new("o_tick", Kind::Incremental, "SELECT id, n FROM tick").with_targets("source"),
     ]
 }
@@ -1485,7 +1486,7 @@ struct Owed {
     c: mysql_async::Conn,
     far: endpoint::Endpoint,
     upstream: String,
-    specs: [ViewSpec; 2],
+    specs: [ViewSpec; 3],
     tmap: HashMap<String, Db>,
     pgmap: HashMap<String, pg::PgDb>,
     eng: Engine,
@@ -1512,8 +1513,10 @@ impl Owed {
             &mut c,
             &[
                 "CREATE TABLE ow (id BIGINT PRIMARY KEY, v INT NOT NULL)",
+                "CREATE TABLE hot (id INT PRIMARY KEY, n BIGINT NOT NULL)",
                 "CREATE TABLE tick (id INT PRIMARY KEY, n INT NOT NULL)",
                 "INSERT INTO ow VALUES (1, 5), (2, 7)",
+                "INSERT INTO hot VALUES (1, 0)",
                 "INSERT INTO tick VALUES (1, 0)",
             ],
         )
@@ -1730,8 +1733,15 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
 ///
 /// The writer must not pause: a pause longer than a build ends the debt of an engine that has the
 /// defect. The build is made longer than a flush window, as it is on a busy server.
+///
+/// The writer also updates the one row of `hot` each time, so `o_hot` owes the same key again and again.
+/// Its first retry that lands has to end that debt, whatever was fed meanwhile.
 async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
-    let ov = [("LAZYVIEW_TEST_BUILD_DELAY", "/*owed*/:500")];
+    let ov = [
+        ("LAZYVIEW_TEST_BUILD_DELAY", "/*owed*/:500"),
+        // A flush follows a flush, so one falls into nearly every retry.
+        ("LAZYVIEW_BATCH_WINDOW_MS", "0"),
+    ];
     let Some(mut o) = Owed::start(ctx, tag, family, &ov).await? else {
         return Ok(());
     };
@@ -1742,6 +1752,7 @@ async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> R
             let mut id = 1_000_000i64;
             while !stop.load(Ordering::Relaxed) {
                 exec(&mut w, &format!("INSERT INTO ow VALUES ({id}, 1)")).await?;
+                exec(&mut w, "UPDATE hot SET n = n + 1 WHERE id = 1").await?;
                 id += 1;
             }
             w.disconnect().await.ok();
@@ -1750,16 +1761,32 @@ async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> R
     };
     let log = o.eng.log_path.clone();
     let of = |what: &str| lines_with(&log, &[what, "view=o_total "]);
+    let hot = |what: &str| lines_with(&log, &[what, "view=o_hot "]);
     let cut = server_position(&mut o.c).await?;
     // A cut between two writes can be healed before the next one: cut until a write was lost.
     wait_until("the target to lose a write", t_ready(), || {
-        let is = of("write failed") > 0;
+        let is = of("write failed") > 0 && hot("write failed") > 0;
         if !is {
             o.far.switch(&o.upstream);
         }
         async move { Ok(is) }
     })
     .await?;
+    wait_until("the hot key to be caught up", t_catchup(), || {
+        let is = hot("target caught up") > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let again = hot("lag retry wrote its claim");
+    ctx.log(format!(
+        "{}: {again} retries of the hot key landed and left it owed",
+        o.leg
+    ));
+    ensure!(
+        again == 0,
+        "{}: {again} retries of one hot key reached the target and left it behind",
+        o.leg
+    );
     // A defect ends the wait too: the count is the message.
     let src = o.src.clone();
     wait_until("the saved position to pass the cut", t_catchup(), || {
