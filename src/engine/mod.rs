@@ -26,6 +26,8 @@ use mysql_async::binlog::row::BinlogRow;
 use mysql_async::prelude::*;
 use mysql_async::Opts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,6 +62,16 @@ pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
+
+/// The future `make` builds, on the heap, for work the binlog loop awaits in line but reaches at most
+/// once per flush, build or DDL statement: one allocation per call, so never on a path taken per
+/// event. In line, a caller's future is as large as its largest child, and its stack frame in a debug
+/// build holds a copy or two of every child. Built in a frame of its own (hence the closure and
+/// `inline(never)`), so that the caller holds only the pointer.
+#[inline(never)]
+fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
 
 struct Target {
     /// The target family, from the DSN's scheme.
@@ -193,10 +205,12 @@ struct Lag {
     /// ([`Lag::answered`], #855): the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
     /// bound that acts on them; review R-01). A `Lag` entry outlives its retries, so this is the
-    /// one place that says how long the engine has been waiting for this target.
+    /// one place that says how long the engine has been waiting for this target. The time in which
+    /// the source itself was away is taken out of it ([`lag::source_was_away`]).
     held_since: Instant,
     /// The bound had passed already when the last attempt to build for this target began. Only the
-    /// failure of such an attempt gives the target up ([`Lag::out_of_tries`]).
+    /// failure of such an attempt gives the target up ([`Lag::out_of_tries`]), and only if it was an
+    /// attempt at all ([`Lag::not_tried`]).
     last_try: bool,
     /// Reported down (`Down`): excluded from the refresh's targets and retried here, with its
     /// keys kept. Its kept keys live only in memory, so the saved position waits for its

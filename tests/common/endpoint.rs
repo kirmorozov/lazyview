@@ -17,7 +17,7 @@
 //!
 //! [`Endpoint::hold`] parks ONE kind of statement on its way to a server that answers
 //! everything else, so a test can hold an index build for as long as it likes with no lock on the
-//! server and no table large enough to be slow (#806).
+//! server and no table large enough to be slow (#806). [`Endpoint::hold_also`] adds another kind.
 //!
 //! The name runs on a runtime of its own, the way a VIP runs on hardware of its own. The test
 //! waits for an engine with blocking calls ([`super::engineproc::EngineProc::stop`] and its
@@ -46,10 +46,10 @@ struct Relays {
     accepted: u64,
 }
 
-/// The statements [`Endpoint::hold`] parks: which ones (`None` = none), and the text of every one
-/// it has parked so far.
+/// The statements [`Endpoint::hold`] parks: those that contain one of the needles, and the text of every
+/// one it has parked so far.
 struct Gate {
-    needle: watch::Sender<Option<String>>,
+    needles: watch::Sender<Vec<String>>,
     parked: StdMutex<Vec<String>>,
 }
 
@@ -76,19 +76,19 @@ async fn to_server(
     mut to: OwnedWriteHalf,
     gate: &Gate,
 ) -> io::Result<()> {
-    let mut needle = gate.needle.subscribe();
+    let mut needles = gate.needles.subscribe();
     loop {
-        let at = |w: &Option<String>| {
-            let w = w.as_ref()?.as_bytes();
-            said.windows(w.len()).position(|b| b == w)
+        let at = |all: &Vec<String>| {
+            let find = |w: &String| said.windows(w.len()).position(|b| b == w.as_bytes());
+            all.iter().find_map(find)
         };
-        let held = at(&needle.borrow());
+        let held = at(&needles.borrow());
         if let Some(i) = held {
             let text = String::from_utf8_lossy(&said[i..]).into_owned();
             gate.parked.lock().unwrap().push(text);
             let mut byte = [0u8; 1];
             tokio::select! {
-                _ = async { needle.wait_for(|w| at(w).is_none()).await.is_ok() } => {}
+                _ = async { needles.wait_for(|w| at(w).is_none()).await.is_ok() } => {}
                 // A client that waits for its answer sends nothing, so this is its close.
                 _ = from.peek(&mut byte) => return Err(io::ErrorKind::ConnectionAborted.into()),
             }
@@ -133,7 +133,7 @@ impl Endpoint {
             accepted: 0,
         }));
         let gate = Arc::new(Gate {
-            needle: watch::Sender::new(None),
+            needles: watch::Sender::new(Vec::new()),
             parked: StdMutex::default(),
         });
         let (shared, held) = (relays.clone(), gate.clone());
@@ -197,15 +197,27 @@ impl Endpoint {
     /// From now on a statement that contains `needle` waits here, on whatever connection it comes,
     /// until [`Self::release`]. Everything else passes, so the server behind the name keeps
     /// answering (the engine's liveness probes included) and holds no lock for the parked statement.
-    /// It takes the place of the `needle` before: a parked statement without the new one goes on, and
+    /// It takes the place of every needle before: a parked statement without the new one goes on, and
     /// there is no moment between the two in which nothing is held.
     pub fn hold(&self, needle: &str) {
-        self.gate.needle.send_replace(Some(needle.to_string()));
+        self.gate.needles.send_replace(vec![needle.to_string()]);
+    }
+
+    /// [`Self::hold`] for one more kind of statement: what was held before stays held.
+    pub fn hold_also(&self, needle: &str) {
+        let add = |all: &mut Vec<String>| all.push(needle.to_string());
+        self.gate.needles.send_modify(add);
+    }
+
+    /// The statements parked for `needle` go on, and only they.
+    pub fn let_go(&self, needle: &str) {
+        let keep = |all: &mut Vec<String>| all.retain(|w| w != needle);
+        self.gate.needles.send_modify(keep);
     }
 
     /// The parked statements go on to the server, and nothing is held any more.
     pub fn release(&self) {
-        self.gate.needle.send_replace(None);
+        self.gate.needles.send_replace(Vec::new());
     }
 
     /// Every statement parked since the name was opened, in order and from its needle on: the proof
