@@ -3034,7 +3034,10 @@ pub(super) mod tests {
         g.tried = true;
         assert!(g.may_be_given_up(), "the one case: tried, and never landed");
         g.posted.insert_int(21);
-        assert!(g.pay_whole_view(&Mode::Spj).is_none(), "a key is still owed");
+        assert!(
+            g.pay_whole_view(&Mode::Spj).is_none(),
+            "a key is still owed"
+        );
         g.all = true;
         assert!(
             !g.may_be_given_up(),
@@ -3042,7 +3045,10 @@ pub(super) mod tests {
         );
         g.tried = true;
         g.all = false;
-        assert!(!g.may_be_given_up(), "keys go to the first stage of the bound");
+        assert!(
+            !g.may_be_given_up(),
+            "keys go to the first stage of the bound"
+        );
         (g.all, g.shed) = (true, true);
         assert!(!g.may_be_given_up(), "it is given up already");
     }
