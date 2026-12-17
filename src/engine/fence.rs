@@ -102,7 +102,7 @@ impl supervisor::LeaderGate for LeaderWriteGate {
             s if s.allows_writes() => Ok(()),
             // `Uncertain`, or an `Active` whose proof ran out before the lock task could say so.
             _ => Err(anyhow!(
-                "{endpoint}: the leadership lock has not answered a beat; no new writes until it is confirmed again"
+                "{endpoint}: {LEADER_HOLD_WORDS}: it has not answered a beat and has to be confirmed again"
             )),
         }
     }
@@ -146,7 +146,7 @@ pub(crate) fn leader_holds(state: &watch::Receiver<LeaderState>) -> bool {
 pub(crate) const LEADER_HOLD_WORDS: &str = "the leadership lock does not allow new writes";
 
 pub(super) fn is_leader_hold(e: &anyhow::Error) -> bool {
-    e.to_string().contains(LEADER_HOLD_WORDS)
+    e.chain().any(|c| c.to_string().contains(LEADER_HOLD_WORDS))
 }
 
 /// Publishes the state unless it already says that, so a beat that changes nothing wakes nobody.
@@ -1711,13 +1711,19 @@ pub(super) mod lock_task_tests {
             anyhow::anyhow!(
                 "{LEADER_HOLD_WORDS}; the build of `w_x` is left to the instance that holds the lock"
             ),
+            // The refresh supervisor's writes ask the same gate, and wrap its answer.
+            LeaderWriteGate {
+                state: watch::channel(LeaderState::Uncertain).1,
+            }
+            .check("t1")
+            .expect_err("nothing is written on an unproven lock")
+            .context("writing to target t1"),
         ] {
-            assert!(is_leader_hold(&msg), "a gate refusal must read as a hold: {msg}");
+            assert!(is_leader_hold(&msg), "a gate refusal must read as a hold: {msg:#}");
         }
         for msg in [
             anyhow::anyhow!("connect to t1 timed out after 2000 ms"),
             anyhow::anyhow!("the lock session is gone; rejoin before beating it"),
-            anyhow::anyhow!("the leadership lock has not answered a beat"),
         ] {
             assert!(!is_leader_hold(&msg), "{msg} is not our gate saying no");
         }

@@ -825,7 +825,7 @@ impl Engine {
                     .map(|n| n.done.is_some())
                     .unwrap_or(false)
                 {
-                    self.finish_next(i).await;
+                    on_heap(|| self.finish_next(i)).await;
                     slow.push((t0.elapsed(), "swap", i));
                 }
                 // Before the view's next regular rebuild can take the slot (#789).
