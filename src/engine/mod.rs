@@ -193,10 +193,12 @@ struct Lag {
     /// ([`Lag::answered`], #855): the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
     /// bound that acts on them; review R-01). A `Lag` entry outlives its retries, so this is the
-    /// one place that says how long the engine has been waiting for this target.
+    /// one place that says how long the engine has been waiting for this target. The time in which
+    /// the source itself was away is taken out of it ([`lag::source_was_away`]).
     held_since: Instant,
     /// The bound had passed already when the last attempt to build for this target began. Only the
-    /// failure of such an attempt gives the target up ([`Lag::out_of_tries`]).
+    /// failure of such an attempt gives the target up ([`Lag::out_of_tries`]), and only if it was an
+    /// attempt at all ([`Lag::not_tried`]).
     last_try: bool,
     /// Reported down (`Down`): excluded from the refresh's targets and retried here, with its
     /// keys kept. Its kept keys live only in memory, so the saved position waits for its

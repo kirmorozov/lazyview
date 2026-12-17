@@ -35,6 +35,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Result};
 use common::*;
 use lazyview::binlog::Position;
+use lazyview::coord::lock_name;
 use mysql_async::prelude::Queryable;
 
 /// Rows with a sequence number that only ever grows (`seq`): 1..=HOT.
@@ -1626,6 +1627,53 @@ impl Owed {
         .await
     }
 
+    /// The one server behind the name goes away while a write of `o_total` stands at it, and that view
+    /// has lost the write. It is away until the next [`endpoint::Endpoint::switch`].
+    async fn goes_at_a_write(&mut self) -> Result<()> {
+        self.far.hold("`o_total` (");
+        self.write().await?;
+        wait_until("the write to reach the server", t_ready(), || {
+            let is = !self.far.parked().is_empty();
+            async move { Ok(is) }
+        })
+        .await?;
+        self.far.switch(REFUSES);
+        wait_until("the write to be lost", t_ready(), || {
+            let is = self.lines("write failed") > 0;
+            async move { Ok(is) }
+        })
+        .await
+    }
+
+    /// The builds of `o_total` that were held on their way to the server ([`shadow_ddl`]).
+    fn builds_at_far(&self) -> Vec<String> {
+        let ddl = shadow_ddl(&self.src);
+        let mut parked = self.far.parked();
+        parked.retain(|s| s.starts_with(&ddl));
+        parked
+    }
+
+    /// `o_total` gets its rows although `what` happened, and the engine ends.
+    async fn not_given_up(mut self, what: &str) -> Result<()> {
+        wait_until("the server to be caught up", t_catchup(), || {
+            let of = |what: &str| self.lines(what);
+            let is = of("target caught up") + of("catch-up gave up on this target") > 0;
+            async move { Ok(is) }
+        })
+        .await?;
+        let n = self.lines("catch-up gave up on this target");
+        ensure!(
+            n == 0,
+            "{what}, and the view was given up: {}",
+            self.account()
+        );
+        wait_ready(&mut self.c, &mut self.eng, &["o_total", "o_hot"], t_ready()).await?;
+        self.verify(what).await?;
+        self.ctx.log(self.account());
+        self.c.disconnect().await.ok();
+        self.eng.stop().await
+    }
+
     fn lines(&self, what: &str) -> usize {
         log_lines(&self.eng, &[what, "view=o_total "])
     }
@@ -1832,6 +1880,120 @@ async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str, view: &str, change: &
     o.eng.stop().await
 }
 
+/// The catch-up build of `o_total` on its way to the one server, in the two cases below: the statement
+/// that creates its shadow table.
+fn shadow_ddl(src: &Db) -> String {
+    format!("CREATE TABLE `{}`.`o_total__lv_new` (", src.name)
+}
+
+/// The limit is for the time in which the target does not take its rows, so a maintenance of the server
+/// that is source and target does not use it up. After one that is longer than the limit the first build
+/// is cut off as well, and the view must not be given up for that.
+async fn owed_after_a_maintenance(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
+    // Long enough for the first attempt after it on a loaded host, which has to begin within it.
+    const LIMIT: Duration = Duration::from_secs(10);
+    let max = LIMIT.as_millis().to_string();
+    // The lock is back soon after the server.
+    let ov = [
+        ("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str()),
+        ("LAZYVIEW_LOCK_HEARTBEAT_MS", "1000"),
+        ("LAZYVIEW_LOCK_LEASE_MS", "4000"),
+    ];
+    let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
+        bail!("the source is always there");
+    };
+    o.goes_at_a_write().await?;
+    let gone = std::time::Instant::now();
+    wait_until("the maintenance to pass the limit", LIMIT * 2, || {
+        let is = gone.elapsed() > LIMIT;
+        async move { Ok(is) }
+    })
+    .await?;
+    o.far.hold(&shadow_ddl(&o.src));
+    o.far.switch(&o.upstream);
+    wait_until("the first build after it", t_ready(), || {
+        let is = !o.builds_at_far().is_empty();
+        async move { Ok(is) }
+    })
+    .await?;
+    o.far.switch(&o.upstream);
+    o.far.release();
+    o.not_given_up("the first build after a maintenance was cut off")
+        .await
+}
+
+/// An attempt that this engine refused itself is none. The server was away, and each time the build the
+/// view is owed stands at it the leadership lock is not confirmed until the engine has refused that
+/// build. The second one began past the limit, so a failure of it would be the last.
+async fn owed_under_a_late_lock(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let max = LIMIT.as_millis().to_string();
+    let ov = [
+        ("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str()),
+        ("LAZYVIEW_LOCK_HEARTBEAT_MS", "1000"),
+        ("LAZYVIEW_LOCK_LEASE_MS", "4000"),
+    ];
+    let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
+        bail!("the source is always there");
+    };
+    o.goes_at_a_write().await?;
+    let log = o.eng.log_path.clone();
+    let (build, lock) = (shadow_ddl(&o.src), lock_name(&o.src.name, "test"));
+    // Every check of the lock names it: the beat, and the way back to it on a new session.
+    let checks = || o.far.parked().iter().filter(|s| s.contains(&lock)).count();
+    let refused = || {
+        lines_with(
+            &log,
+            &["build failed: the leadership lock", "view=o_total "],
+        )
+    };
+    o.far.hold(&build);
+    o.far.switch(&o.upstream);
+    let mut stood = 0;
+    for n in 1..=2 {
+        wait_until("the build to reach the server", t_ready(), || {
+            let is = o.builds_at_far().len() > stood;
+            async move { Ok(is) }
+        })
+        .await?;
+        stood = o.builds_at_far().len();
+        let there = std::time::Instant::now();
+        wait_until("the hold limit to pass", LIMIT * 4, || {
+            let is = there.elapsed() > LIMIT;
+            async move { Ok(is) }
+        })
+        .await?;
+        let (checked, before) = (checks(), refused());
+        o.far.hold_also(&lock);
+        // Once a check stands at the server none before it is open, so the engine's last word holds.
+        wait_until("the lock to be in doubt", t_ready(), || {
+            let is = checks() > checked && lock_in_doubt(&log);
+            async move { Ok(is) }
+        })
+        .await?;
+        o.far.let_go(&build);
+        wait_until("the engine to refuse its own build", t_ready(), || {
+            let is = refused() > before;
+            async move { Ok(is) }
+        })
+        .await?;
+        if n == 1 {
+            o.far.hold_also(&build);
+        }
+        o.far.let_go(&lock);
+    }
+    o.not_given_up("the engine refused the build itself").await
+}
+
+/// Whether the last word of the engine on its leadership lock is that it waits for it.
+fn lock_in_doubt(log: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let doubt = |l: &str| l.contains("holding every write gate");
+    let mut words = text.lines().rev();
+    let last = words.find(|l| doubt(l) || l.contains("the lock and epoch confirmed"));
+    last.is_some_and(doubt)
+}
+
 /// #855 as a user meets it: a `COUNT`/`SUM` view without `GROUP BY`, a writer that never pauses, and the
 /// target's connections cut once. While the writer goes on, the saved position has to pass the loss and
 /// the view has to be built at most once.
@@ -1975,6 +2137,25 @@ fn sup_an_outage_longer_than_the_hold_limit_gives_no_view_up() {
             async move { owed_through_an_outage(&ctx, "sup_owed_out", view, change).await }
         }))
         .await
+    });
+}
+
+/// A maintenance longer than the hold limit, and the first build after it fails
+/// ([`owed_after_a_maintenance`]).
+#[test]
+fn sup_a_maintenance_does_not_use_up_the_hold_limit() {
+    let name = "sup_a_maintenance_does_not_use_up_the_hold_limit";
+    scenario(name, |ctx| async move {
+        owed_after_a_maintenance(&ctx, "sup_owed_mnt").await
+    });
+}
+
+/// The last attempt past the hold limit is one the engine refused itself ([`owed_under_a_late_lock`]).
+#[test]
+fn sup_an_attempt_the_engine_refused_gives_no_view_up() {
+    let name = "sup_an_attempt_the_engine_refused_gives_no_view_up";
+    scenario(name, |ctx| async move {
+        owed_under_a_late_lock(&ctx, "sup_owed_lock").await
     });
 }
 
