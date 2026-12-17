@@ -15,8 +15,15 @@
 //!   confirms;
 //! * `timeline` against the timeline prefix of `pg_walfile_name(pg_current_wal_lsn())` — the
 //!   branch the guard reasons about, named by the server's own file naming;
-//! * `xlogpos` bracketed by two `pg_current_wal_lsn()` readings taken around the session, so the
-//!   position the guard prints is a position this server actually had.
+//! * `xlogpos` bracketed by two readings of the server's WAL *flush* end taken around the session,
+//!   so the position the guard prints is a position this server actually had. The flush end is the
+//!   end `IDENTIFY_SYSTEM` answers with and the end that only moves forward; the write end
+//!   `pg_current_wal_lsn()` prints is not a bound for it, because a record reaches the operating
+//!   system before it reaches the platter and PostgreSQL leaves a written tail unflushed until
+//!   `wal_writer_flush_after` bytes accumulate or `wal_writer_delay` passes. The leg drives that
+//!   state on purpose before it opens the session ([`written_not_flushed`]), so the bracket is
+//!   checked under the one condition under which the server's two ends disagree — the condition
+//!   #867's red run hit by luck, 88 bytes below a write end that had not moved.
 //!
 //! The second leg drives the verdict on those live facts the way the wiring will: the identity the
 //! server just printed goes on, a digit changed in it stops naming both sides, a saved timeline
@@ -29,7 +36,10 @@
 //! Nothing is created: the slot and publication names the session opens with are per-run
 //! (`lvsrc_resume_*_<rand>`) and are never made, because the identity read is two commands that
 //! touch no state — and the leg asserts afterwards that no slot by the probe name exists, so a
-//! guard that quietly started creating one would fail here. The promotion itself (the timeline
+//! guard that quietly started creating one would fail here. The one session that does write (the
+//! writer behind [`written_not_flushed`]) writes inside a transaction that is rolled back, so its
+//! rows and its scratch table go back the way they came and only WAL bytes are left, which is what
+//! the bracket is there to be checked against. The promotion itself (the timeline
 //! actually advancing) waits for the pg-ha flavors that can promote: no flavor in
 //! `docker-compose.test.yml` today does, so the live history here is timeline 1's empty one and
 //! the multi-entry file is pinned in the lib truth table from a recorded real promote.
@@ -41,7 +51,7 @@
 
 mod common;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use common::pg;
 use lazyview::pgsrc::resume::{self, ServerIdentity};
 use lazyview::pgsrc::slot;
@@ -86,10 +96,125 @@ fn probe_names() -> (String, String) {
     )
 }
 
+/// The scratch table the WAL tail of [`written_not_flushed`] is driven through: per-run like the
+/// probe names, created inside a transaction that is rolled back (and aborted by the closed
+/// connection if the leg panics), so the leg still creates nothing that outlives it.
+fn wal_table() -> String {
+    format!("lvsrc_resume_wal_{}", rand::random::<u32>())
+}
+
+/// The two WAL ends a PostgreSQL writer keeps apart, as one session of the server itself prints
+/// them. `write` is what `pg_current_wal_lsn()` answers (`GetXLogWriteRecPtr()`), the point the
+/// server has handed to the operating system; `flush` is what `pg_current_wal_flush_lsn()` answers
+/// (`GetFlushRecPtr()`), the point it has fsynced — and the point `IDENTIFY_SYSTEM` prints as
+/// `xlogpos`. PostgreSQL's own order is `flush <= write`, and the two are one number only while
+/// nothing is left written and unflushed, so a leg that brackets a flush-point answer with write
+/// points is comparing two different things.
+struct WalEnds {
+    write: u64,
+    flush: u64,
+}
+
+/// Both ends in ONE statement, so the pair is as close to one instant as the server gives it, and
+/// read through `try_get` into an `Option<String>` like every other PostgreSQL read in this file
+/// (`get` panics, and a panic here takes the suite down for one leg).
+async fn wal_ends(admin: &Client) -> Result<WalEnds> {
+    let row = admin
+        .query_one(
+            "select pg_catalog.pg_current_wal_lsn()::text, \
+                    pg_catalog.pg_current_wal_flush_lsn()::text",
+            &[],
+        )
+        .await
+        .context("reading the server's WAL write and flush ends")?;
+    let end = |col: usize, what: &str| -> Result<u64> {
+        let text: Option<String> = row
+            .try_get(col)
+            .with_context(|| format!("reading the server's WAL {what} end"))?;
+        let text = text.with_context(|| format!("the server answered NULL for its WAL {what} end"))?;
+        pg_lsn(&text)
+    };
+    Ok(WalEnds {
+        write: end(0, "write")?,
+        flush: end(1, "flush")?,
+    })
+}
+
+/// The rows one round drives, and how many rounds the leg is willing to drive: the WAL buffer of a
+/// default cluster (1/32 of the 128 MB `shared_buffers` `docker-compose.test.yml` gives the pinned
+/// servers, so 4 MB), with the bound 16x above it. The bound is a stall check, not a wait — the
+/// loop's condition is the server's own pair of ends, and it exits the round it sees them apart.
+const WAL_ROWS_PER_ROUND: i64 = 256;
+const WAL_MAX_ROUNDS: u32 = 256;
+
+/// Drive the server into the one state in which `IDENTIFY_SYSTEM` and `pg_current_wal_lsn()`
+/// disagree: WAL written to the operating system and not yet flushed.
+///
+/// How PostgreSQL gets there by itself, and so how this gets there on purpose: a backend inserting
+/// past the WAL buffer must hand the page it is about to reuse to the kernel, and it does that
+/// WITHOUT a flush (`AdvanceXLInsertBuffer` calls `XLogWrite` with `WriteRqst.Flush = 0`), while the
+/// background writer leaves such a tail alone until it is `wal_writer_flush_after` (1 MB) long or
+/// `wal_writer_delay` (60 s) has passed since its last flush (`XLogBackgroundFlush`). So a writer
+/// that inserts inside ONE transaction that is never committed leaves exactly that tail behind, and
+/// the caller opens its replication session over it.
+///
+/// The loop's condition is the server's own two ends, read on the ADMIN session in one statement and
+/// compared as the server prints them — never a row count it hoped would be enough and never the
+/// clock. The reading it exits on IS the `before` bracket: the caller gets back the same three
+/// catalog facts the loop last read, so the bracket is taken under `write > flush` by construction
+/// rather than by hoping the tail outlives another round. Reaching the round bound without ever
+/// seeing the ends apart is a failure, not a pass: a leg that never saw them apart never tested the
+/// bracket that matters. Nothing is committed — the rows and the scratch table are undone by the
+/// caller's `ROLLBACK` (and by the closed connection if the leg panics first), so the leg leaves no
+/// state behind, only WAL.
+async fn written_not_flushed(
+    admin: &Client,
+    writer: &Client,
+    table: &str,
+) -> Result<(String, u32, WalEnds)> {
+    writer
+        .batch_execute("begin")
+        .await
+        .context("opening the writer transaction that leaves a written tail behind")?;
+    writer
+        .execute(&format!("create table {table} (payload text)"))
+        .await
+        .with_context(|| format!("creating the scratch table `{table}`"))?;
+    let sql = format!(
+        "insert into {table} (payload) select repeat('x', 1000) from generate_series(1, \
+         {WAL_ROWS_PER_ROUND})"
+    );
+    for round in 1..=WAL_MAX_ROUNDS {
+        let rows = writer
+            .execute(&sql, &[])
+            .await
+            .with_context(|| format!("round {round} of driving WAL into the buffer"))?;
+        if rows != WAL_ROWS_PER_ROUND as u64 {
+            bail!(
+                "round {round}: asked the server for {WAL_ROWS_PER_ROUND} rows, it wrote {rows} into \
+                 `{table}`"
+            );
+        }
+        let facts @ (_, _, ends) = catalog_facts(admin).await?;
+        if ends.write > ends.flush {
+            return Ok(facts);
+        }
+    }
+    let (_, _, ends) = catalog_facts(admin).await?;
+    bail!(
+        "{} rounds of {} rows of 1 KB left the server's WAL ends together at write {} / flush {}: \
+         written-not-flushed WAL never happened, so the flush bracket would prove nothing",
+        WAL_MAX_ROUNDS,
+        WAL_ROWS_PER_ROUND,
+        ends.write,
+        ends.flush,
+    )
+}
+
 /// The server's own answer for the same three facts, on an ordinary SQL session: the cluster id
-/// from `pg_control_system()`, the timeline as the WAL file name prints it, and the current WAL
-/// end (the caller brackets the identity read between two of those).
-async fn catalog_facts(admin: &Client) -> Result<(String, u32, u64)> {
+/// from `pg_control_system()`, the timeline as the WAL file name prints it, and both WAL ends
+/// (the caller brackets the identity read between two of those).
+async fn catalog_facts(admin: &Client) -> Result<(String, u32, WalEnds)> {
     let sysid = scalar(
         admin,
         "select system_identifier::text from pg_catalog.pg_control_system()",
@@ -105,12 +230,10 @@ async fn catalog_facts(admin: &Client) -> Result<(String, u32, u64)> {
         16,
     )
     .with_context(|| format!("the WAL file name `{file}` does not begin with a timeline"))?;
-    let end = pg_lsn(
-        &scalar(admin, "select pg_current_wal_lsn()::text")
-            .await
-            .context("reading the current WAL end")?,
-    )?;
-    Ok((sysid, timeline, end))
+    let ends = wal_ends(admin)
+        .await
+        .context("reading the current WAL ends")?;
+    Ok((sysid, timeline, ends))
 }
 
 /// No slot by the probe name, and none ever made by the identity read.
@@ -152,10 +275,19 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
             .expect("an ordinary SQL session on the PostgreSQL source");
         let (slot, publication) = probe_names();
 
-        // Before the session opens: the server's own words for the same three facts.
-        let (sysid, timeline, before) = catalog_facts(&admin)
+        // Before the session opens: the server's own words for the same three facts, read while a
+        // writer of ours holds WAL that is written and not yet flushed (see
+        // [`written_not_flushed`]). The identity answer is that same flush point, so this is the
+        // reading that decides whether the bracket below means anything: it is taken in the state
+        // where `pg_current_wal_lsn()` is ahead of the answer #867 saw, not only in the lucky
+        // state where the two ends are one number.
+        let writer = pg::connect(&dsn)
             .await
-            .expect("the catalog answers on the source");
+            .expect("a writer session on the PostgreSQL source");
+        let table = wal_table();
+        let (sysid, timeline, before) = written_not_flushed(&admin, &writer, &table)
+            .await
+            .expect("a WAL end written and not yet flushed on the source");
 
         let facts = resume::server_facts(&dsn, &slot, &publication, &Options::default())
             .await
@@ -164,6 +296,10 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
         let (_, _, after) = catalog_facts(&admin)
             .await
             .expect("the catalog answers again");
+        writer
+            .batch_execute("rollback")
+            .await
+            .expect("the writer transaction ends the way it came");
 
         // 1. Who answers: the guard's number and the catalog's number are one number, printed the
         //    same way (the carried field stores this text, so a formatting difference is a stop).
@@ -186,16 +322,51 @@ async fn pgsrc_resume_identity_read_back_from_a_real_server() {
             "{}: `IDENTIFY_SYSTEM`'s timeline must be the timeline of `pg_walfile_name`",
             server.flavor
         );
-        // 3. Where its WAL stands: bracketed by the two readings around the session, WAL only
-        //    moves forward, so the answer has to sit between them.
+        // 3. Where its WAL stands. `IDENTIFY_SYSTEM` answers with the server's WAL FLUSH point:
+        //    `IdentifySystem()` in PostgreSQL's `src/backend/replication/walsender.c` prints
+        //    `GetFlushRecPtr()` as its third column. So the bracket is the flush point read around
+        //    the session — the same quantity, and it only moves forward, so the answer has to sit
+        //    between the two readings. The WRITE point is no bound for it: `pg_current_wal_lsn()`
+        //    prints `GetXLogWriteRecPtr()`, and WAL reaches the operating system before it reaches
+        //    the platter and may sit there until `wal_writer_flush_after` bytes accumulate or
+        //    `wal_writer_delay` passes. Bracketing this answer with the write point is what let
+        //    #867 go red on a quiet server: the two write readings were one number and the answer
+        //    was 88 bytes under it, which is a server in order, not a server disagreeing with
+        //    itself. The tail above is what makes this line mean something — it is checked with the
+        //    two ends apart, the state the old bracket could only meet by luck.
         assert!(
-            before <= facts.xlogpos && facts.xlogpos <= after,
-            "{}: xlogpos {} lies outside the server's own WAL end before ( {}) and after ( {}) \
-             the session",
+            before.flush <= facts.xlogpos && facts.xlogpos <= after.flush,
+            "{}: xlogpos {} lies outside the server's own WAL flush end before ( {}) and after \
+             ( {}) the session",
             server.flavor,
             facts.xlogpos,
-            before,
-            after
+            before.flush,
+            after.flush
+        );
+        // PostgreSQL's own order at both ends of the bracket: flush is never ahead of write. Cheap
+        // to check, and it is the guard against a helper that read one end twice — the pair the leg
+        // reasons about has to be the pair the server prints.
+        assert!(
+            before.flush <= before.write && after.flush <= after.write,
+            "{}: the server's WAL flush ends ({} before, {} after) are not behind its own write \
+             ends ({} before, {} after): PostgreSQL's order is flush <= write, so these are not the \
+             two ends this leg says they are",
+            server.flavor,
+            before.flush,
+            after.flush,
+            before.write,
+            after.write
+        );
+        // And the state the bracket was taken in, stated where a reader can see it: the driving loop
+        // returns on this pair, so a leg that quietly stopped driving says so here instead of
+        // re-running #867 as a green that measured nothing.
+        assert!(
+            before.flush < before.write,
+            "{}: the server's WAL was written to ({}) and flushed to ({}) at the same point, so the \
+             tail this bracket is checked under never existed",
+            server.flavor,
+            before.write,
+            before.flush
         );
         // The history file: timeline 1 has none and gets no command (the module sends none), and
         // any file the server does answer with has to be the list a promote writes — the file of
