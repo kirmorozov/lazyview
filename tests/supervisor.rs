@@ -1944,7 +1944,7 @@ async fn owed_under_a_late_lock(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
     let refused = || {
         lines_with(
             &log,
-            &["build failed: the leadership lock", "view=o_total "],
+            &["build failed: the leadership lock", "fill of `o_total`"],
         )
     };
     o.far.hold(&build);
