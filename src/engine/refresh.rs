@@ -669,7 +669,7 @@ impl Engine {
         // the flag between this refresh's `live_begin` (which still excluded the target) and
         // this fold, no entry was made and the units this refresh applied to the other targets
         // were lost for it — the target kept rows the engine's own diff then believed current,
-        // and `lag_end` reported "caught up (group empty)" without writing anything
+        // and `lag_end` reported it caught up without writing anything
         // (`chaos_tgt_blackhole_during_flush` on percona84). A target excluded by `live_begin`
         // owes what the refresh carried, whether or not the flag still stands. From here the
         // accounting is the one a down target gets: kept keys over the budget reported, the

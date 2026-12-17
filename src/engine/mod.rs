@@ -189,7 +189,8 @@ struct Lag {
     /// [`lag::met_row_lock_bound`]), so a hold of minutes costs a few attempts, not a hot loop.
     lock_waits: u32,
     retry_at: Instant,
-    /// When this target started being behind: the keys kept for it are held no longer than
+    /// When this target started being behind, or last took a payment of what it owes
+    /// ([`Lag::answered`], #855): the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
     /// bound that acts on them; review R-01). A `Lag` entry outlives its retries, so this is the
     /// one place that says how long the engine has been waiting for this target.

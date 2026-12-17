@@ -3072,16 +3072,34 @@ pub(super) mod tests {
         };
         assert_eq!(run(1, &|_| keys(0..1)), (1, 1), "one hot key");
         assert_eq!(run(1000, &|_| keys(0..10)), (2, 10), "ten hot keys");
-        assert_eq!(run(1000, &|n| keys(n * 5000..n * 5000 + 10)), (2, 10), "new keys");
-        assert_eq!(run(1000, &|n| keys(0..100 >> (3 * n))), (3, 0), "it keeps up");
-        assert_eq!(run(5, &|n| keys(0..5 - n)), (5, 0), "the longest it can take");
+        assert_eq!(
+            run(1000, &|n| keys(n * 5000..n * 5000 + 10)),
+            (2, 10),
+            "new keys"
+        );
+        assert_eq!(
+            run(1000, &|n| keys(0..100 >> (3 * n))),
+            (3, 0),
+            "it keeps up"
+        );
+        assert_eq!(
+            run(5, &|n| keys(0..5 - n)),
+            (5, 0),
+            "the longest it can take"
+        );
 
         // Not a retry's to end: a whole-view debt, and a retry that wrote nothing.
         let mut g = lag(("binlog.000003", 100), false);
         g.units = keys(0..1);
-        assert!(g.wants_a_retry_after(&UnitSet::default(), &[]), "no proof of an answer");
+        assert!(
+            g.wants_a_retry_after(&UnitSet::default(), &[]),
+            "no proof of an answer"
+        );
         g.all = true;
-        assert!(g.wants_a_retry_after(&keys(0..1), &[]), "the build's to pay");
+        assert!(
+            g.wants_a_retry_after(&keys(0..1), &[]),
+            "the build's to pay"
+        );
     }
 
     /// The saved position waits for a lagging target reported down (`pending_floor` keeps every
