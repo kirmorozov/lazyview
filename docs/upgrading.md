@@ -138,3 +138,14 @@ planned names.
   set is read from the server again, with one WARN saying
   `the server no longer has the binlogs the saved GTID set needs (…)`. Nothing to do
   ([restart and resume](operations.md#restart-and-resume)).
+* A target write the PostgreSQL server deadlocked (SQLSTATE 40P01) or answered with a serialization
+  failure (40001) rides the same statement retry as a MySQL 1213: the try is repeated inside the same
+  flush under `Policy::STATEMENTS`, its `WARN` names the target and the server's own
+  `deadlock detected`, and `supervisor_retries` moves. Edge builds before 2026-12-17 failed such a
+  write where it stood and left the next flush to re-run it, so the sign there was the refresh's own
+  `refresh failed: …; retrying in …` line coming back on every flush; v0.1.0 is not affected, because
+  it had no PostgreSQL target at all
+  ([#772](https://github.com/kirmorozov/lazyview/issues/772), `pg_transient`,
+  [`src/supervisor.rs`](../src/supervisor.rs)). Nothing for you to do; a `lock_not_available` (55P03)
+  stays outside that retry on purpose, being contention the lag reports (`Lag::lock_waits`, #763), and
+  what the retry costs is in [concurrent refreshes](configuration.md#concurrent-refreshes).
