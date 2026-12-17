@@ -730,10 +730,7 @@ impl Engine {
                 continue;
             }
             if let Some(g) = l.lag.get_mut(t.as_str()) {
-                g.units = UnitSet::default();
-                g.partial.clear();
-                g.posted = UnitSet::default();
-                g.posted_partial = Vec::new();
+                g.owe_whole_view();
             }
             warn!(view = %name, target = %t,
                 "this target's rows did not answer while the run replays changes the run before \
