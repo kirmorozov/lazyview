@@ -309,7 +309,7 @@ fn soak_mode(mode: &'static str) {
         }
         // The short modes show no trend, so there the line of the report is only a number.
         if mode == "long" && out.is_ok() {
-            report.checks.push(report.rss_check());
+            report.checks.push(report.mem_check());
         }
         write_report(&ctx, &dir, &mut report, &logs, attribution.outages());
         out?;
@@ -538,6 +538,10 @@ fn fold(report: &mut Report, row: &CheckRow, began: Instant) {
         report
             .rss
             .push((began.elapsed().as_secs_f64(), row.mem.rss_kib));
+        if let Some(h) = row.mem.heap {
+            let at = began.elapsed().as_secs_f64();
+            report.heap.push((at, h.used_kib));
+        }
     }
     report.views = row.views.clone();
 }
