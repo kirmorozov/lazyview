@@ -51,6 +51,8 @@ mod routes;
 mod slots;
 mod startup;
 mod state;
+#[cfg(test)]
+mod statements;
 mod stream;
 // `pub(crate)` for two readers outside the engine, both of them about the same fact this file owns:
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
@@ -406,6 +408,22 @@ impl Next {
     fn parked(&self) -> bool {
         self.swapping || self.buffering
     }
+
+    /// The oldest change whose images this build may still look up ([`Lookback`]); the saved position
+    /// waits for it ([`lag::floor_pins_of`]). The run that applies what the build buffered looks the
+    /// images up later than the live version did, so against a newer source, and may have to remember
+    /// them for changes the live version has long read past. A restart from a later position has them
+    /// nowhere, and a partial build's target is `ready` by then.
+    ///
+    /// `None` for a view that remembers no images ([`read::plain_lookups`]): what its build buffered is
+    /// in the new table before the table is swapped in, and from then on ([`Self::parked`]) the live
+    /// version holds every change itself.
+    fn images_floor(&self) -> Option<&Position> {
+        read::plain_lookups(&self.plan).nth(1)?;
+        let handed = self.catch.as_ref().and_then(|c| c.since.as_ref());
+        let held = [self.since.as_ref(), handed, self.recent.floor()];
+        held.into_iter().flatten().min()
+    }
 }
 
 /// What the engine leaves behind while the catch-up task of a new version runs (N-03), so the
@@ -415,7 +433,7 @@ impl Next {
 /// nothing to swap in, and the position of the buffer the task holds.
 struct Catch {
     layout: Layout,
-    first_err: Option<String>,
+    first_err: Option<anyhow::Error>,
     /// The position of the oldest change in the buffer the task was handed: it travels with
     /// that buffer, and comes back with the part of it the run did not apply (`Buffered::rest`).
     /// `Next::since` meanwhile is the position of what arrives for the version while the task
@@ -1340,6 +1358,10 @@ struct Engine {
     state_check: bool,
     /// Last state written per (name, target), to write a row deleted by hand back.
     shown: HashMap<(String, String), ShownState>,
+    /// The rows of `shown` the server does not have: their write met a lost metadata connection or a
+    /// closed leadership gate. They go before the next position save
+    /// ([`Engine::write_owed_rows`]).
+    owed_rows: BTreeSet<(String, String)>,
     /// (target, table) → (when it was read, its index set as the catalog reported it). The engine's
     /// side of the owner's bound on the reconcile of 2026-12-04 — **one catalog read per target per
     /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger
@@ -1469,6 +1491,10 @@ struct Engine {
     /// file/pos rules answer alone, which is how a position this server never wrote is caught by
     /// the server's own dump error instead of being resumed over.
     gtid_seed_unproven: bool,
+    /// The set in the status row is not a part of [`Self::executed`] any more: the run replaced its
+    /// set by the server's ([`Self::reseed_executed`], #844). No save may carry the row's set on,
+    /// however long the price holds the next one back. Cleared by the save that replaces the row.
+    row_set_void: bool,
     /// The run resumed on a server other than the one that wrote its cursor (an adoption by the
     /// GTID set, `Adopt::Resume` at start, #576), and the boundary still stands on the cursor's
     /// file and position: that server's coordinates. A binlog position means something only on

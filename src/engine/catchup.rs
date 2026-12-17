@@ -55,7 +55,7 @@
 use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
-use crate::engine::connect::{connect_source, connect_target, SourceConn};
+use crate::engine::connect::{connect_source, connect_target, no_answer, SourceConn};
 use crate::engine::read::{
     derive_pending, lookups, name_lookups, presence_lookups, MvFut, PosFut, Reads, RowsFut,
 };
@@ -658,10 +658,10 @@ impl BufferedCtx {
                 Ok(())
             }
             Ok(Err(e)) => Err(e.context(format!("target {name}"))),
-            Err(_) => Err(anyhow!(
+            Err(_) => Err(no_answer(format!(
                 "connecting to target {name}: timed out after {:?}",
                 self.target_timeout
-            )),
+            ))),
         }
     }
 
@@ -729,7 +729,7 @@ impl BufferedCtx {
                     .await
                     {
                         Ok(r) => r,
-                        Err(_) => Err(anyhow!("timed out after {timeout:?}")),
+                        Err(_) => Err(no_answer(format!("timed out after {timeout:?}"))),
                     }
                 }
                 None => unreachable!("checked above"),

@@ -6,7 +6,7 @@ use crate::meta::MetaStore;
 use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use mysql_async::{Conn, Opts};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -285,12 +285,12 @@ pub(super) async fn connect_source(
     };
     match tokio::time::timeout(supervisor::CONNECT_TIMEOUT, connect).await {
         Ok(r) => r,
-        Err(_) => bail!(
+        Err(_) => Err(no_answer(format!(
             "connecting to {}:{}: timed out after {:?}",
             opts.ip_or_hostname(),
             opts.tcp_port(),
             supervisor::CONNECT_TIMEOUT,
-        ),
+        ))),
     }
 }
 
@@ -522,6 +522,43 @@ impl std::fmt::Display for SourceLost {
 
 impl std::error::Error for SourceLost {}
 
+/// A connect of the engine that got no answer within its bound, in the caller's words, for
+/// [`server_gone`]. Not a [`supervisor::Timeout`]: that one is an overload to the statement retries,
+/// which would repeat a connect that has its own retry at its own edge (§4.2).
+#[derive(Debug)]
+struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// The error of a connect that ran into its bound ([`NoAnswer`]).
+pub(super) fn no_answer(what: String) -> anyhow::Error {
+    anyhow::Error::new(NoAnswer(what))
+}
+
+/// Whether `e` says that a server went away or fell silent under the work, whichever family and
+/// role it has: nothing about the view, and over when the server answers again. Narrower than
+/// [`supervisor::is_overload`], whose codes include answers of a server that is there (a statement
+/// over its time limit, a read-only server, a lock wait): repeating those may never help. So a
+/// server's own answer counts only with a code that ends the session; without one it is a silence,
+/// a closed connection, a connect without an answer ([`NoAnswer`]), or a [`SourceLost`].
+pub(super) fn server_gone(e: &anyhow::Error) -> bool {
+    const SESSION_ENDED: [u16; 6] = [1053, 1927, 2006, 2013, 3169, 4031];
+    match crate::source::server_errors(e).next() {
+        Some(answer) => SESSION_ENDED.contains(&answer.code),
+        None => {
+            supervisor::is_overload(e)
+                || e.chain()
+                    .any(|c| c.is::<SourceLost>() || c.is::<NoAnswer>())
+        }
+    }
+}
+
 impl<C> RoleConn<C> {
     pub(super) fn new(
         conn: C,
@@ -662,9 +699,9 @@ impl Engine {
             .await
             {
                 Ok(r) => r.with_context(|| format!("connecting to target {t}")),
-                Err(_) => Err(anyhow!(
+                Err(_) => Err(no_answer(format!(
                     "connecting to target {t}: timed out after {TARGET_CONNECT_TIMEOUT:?}"
-                )),
+                ))),
             };
             metrics.beat();
             match r {
@@ -865,6 +902,7 @@ pub(super) mod role_dsn_tests {
 #[cfg(test)]
 mod role_conn_tests {
     use super::*;
+    use anyhow::anyhow;
 
     /// A loopback endpoint that accepts every connection and never says a word.
     async fn silent_port() -> u16 {

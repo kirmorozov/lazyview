@@ -206,7 +206,9 @@ impl Engine {
             // replace in place is dropped once the new version is live.
             let mut retired = std::mem::take(&mut self.slots[idx].retired);
             if let Some(l) = &self.slots[idx].live {
-                retired.extend(l.targets.iter().map(|t| (l.name.clone(), t.clone())));
+                // A target that is behind has a table too, and is not among the version's targets.
+                let held = l.targets.iter().chain(l.lag.keys());
+                retired.extend(held.map(|t| (l.name.clone(), t.clone())));
             }
             retired.retain(|(n, t)| !(n == &name && d.targets.contains(t)));
             retired.sort();
@@ -480,5 +482,47 @@ pub(super) mod tests {
             mysql_async::DriverError::ConnectionClosed,
         ));
         assert!(binlog::is_transient(&closed));
+    }
+
+    /// Gone or silent, never "there and answering": a server that refuses a statement for its
+    /// length, its read-only mode or a lock is transient for the retry of one statement, but a build
+    /// may meet the same answer every time.
+    #[test]
+    fn a_server_that_answers_is_not_gone() {
+        use crate::engine::connect::{no_answer, server_gone, SourceLost};
+        for code in [1053, 1927, 2006, 2013, 3169, 4031] {
+            assert!(server_gone(&server(code)), "{code}");
+        }
+        for code in [1040, 1203, 1205, 1213, 1290, 1317, 1969, 3024, 1146] {
+            assert!(!server_gone(&server(code)), "{code}");
+        }
+        let closed = mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed);
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        for e in [
+            anyhow::Error::new(closed),
+            anyhow::Error::new(mysql_async::Error::Io(mysql_async::IoError::Io(refused))),
+            anyhow::Error::new(supervisor::Timeout(Duration::from_secs(10))),
+            anyhow::Error::new(SourceLost),
+            no_answer("connecting to target t1: timed out".into()),
+        ] {
+            let e = e.context("the source read stopped after 0 row(s)");
+            assert!(server_gone(&e), "{e:#}");
+        }
+        assert!(!server_gone(&anyhow::anyhow!("no target to build on")));
+    }
+
+    /// The connect of a build to a source that accepts and then says nothing: gone for the view, and
+    /// no overload, or the start's connect wait would repeat every one of them five times.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_without_an_answer_is_gone_and_no_overload() {
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dsn = format!("mysql://u:p@{}/db", mute.local_addr().unwrap());
+        let opts = mysql_async::Opts::from_url(&dsn).unwrap();
+        let e = connect::connect_source(&opts, 5, &Metrics::default())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("timed out after"), "{e:#}");
+        assert!(connect::server_gone(&e), "{e:#}");
+        assert!(!supervisor::is_overload(&e), "{e:#}");
     }
 }

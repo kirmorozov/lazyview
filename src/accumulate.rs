@@ -1012,6 +1012,7 @@ impl Derivation {
     pub(crate) fn of(
         t: &crate::catalog::TableInfo,
         targets: &[usize],
+        family: crate::dialect::Family,
     ) -> std::result::Result<Derivation, String> {
         use crate::analyze::quote_ident;
         let alias = quote_ident(DERIVE_ALIAS);
@@ -1035,7 +1036,7 @@ impl Derivation {
             }
             // The inliner words its reasons for the VIRTUAL columns it serves; the rule is the
             // same for a STORED one.
-            let e = crate::analyze::virtual_expansion(DERIVE_ALIAS, t, c)
+            let e = crate::analyze::virtual_expansion(DERIVE_ALIAS, t, c, family)
                 .map_err(|r| r.replacen("VIRTUAL generated column", "generated column", 1))?;
             exprs.push(e.to_string());
         }
@@ -1149,7 +1150,7 @@ pub(crate) fn derive_refusal(
             None => continue,
         };
         for &c in targets.iter().filter(|&&c| stored(&a.table, c)) {
-            if let Err(why) = Derivation::of(&a.table, &[c]) {
+            if let Err(why) = Derivation::of(&a.table, &[c], plan.family) {
                 return refuse(
                     &a.table,
                     c,
@@ -1167,7 +1168,7 @@ pub(crate) fn derive_refusal(
         match &c.unit_from_parent {
             Some(pcols) if !c.derived => {
                 for &p in pcols.iter().filter(|&&p| stored(&c.parent, p)) {
-                    if let Err(why) = Derivation::of(&c.parent, &[p]) {
+                    if let Err(why) = Derivation::of(&c.parent, &[p], plan.family) {
                         return refuse(
                             &c.parent,
                             p,
@@ -7169,7 +7170,7 @@ mod tests {
         assert!(ins.units.contains(&[Datum::Int(5)]) && ins.derive.iter().all(KeySet::is_empty));
         // What the refresh runs for the buffered rows.
         let t = &p.aliases[0].table;
-        let dv = Derivation::of(t, &[6]).unwrap();
+        let dv = Derivation::of(t, &[6], p.family).unwrap();
         assert_eq!(dv.cols, vec![0]);
         let sql = dv.sql(2);
         let ph = &t.columns[0].param;
@@ -7188,7 +7189,7 @@ mod tests {
             vec![Value::Int(3), Value::Int(15)]
         );
         // A composite target binds its base columns in catalog order, once each.
-        let both = Derivation::of(t, &[6, 2]).unwrap();
+        let both = Derivation::of(t, &[6, 2], p.family).unwrap();
         assert_eq!(both.cols, vec![0, 2]);
         assert!(both.sql(1).ends_with(&format!(
             " FROM (SELECT {ph} AS `a`, {ph} AS `k1`) AS `_lv_d`"
@@ -7234,7 +7235,7 @@ mod tests {
             derive_site(&p, ti).map(|s| s.2),
             Some(DeriveSink::Images(ti))
         );
-        let dv = Derivation::of(&a.table, &a.image_cols).unwrap();
+        let dv = Derivation::of(&a.table, &a.image_cols, p.family).unwrap();
         let sql = dv.sql(1);
         assert!(
             sql.starts_with("SELECT `_lv_d`.`a`, (CAST(")
