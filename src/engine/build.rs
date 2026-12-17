@@ -1817,16 +1817,17 @@ impl Engine {
         //
         // Skipped while a catch-up build for this view is already in flight: that fill is paying the
         // debt right now, and cutting it off mid-read would leave a half-filled table nothing
-        // completes. Skipped for a released entry (never re-decided) and for an entry that owes only
-        // key sets: those are decided at their own site, [`Engine::lag_end`], where shedding them
-        // means "owe the whole view instead", not "give up on the target".
+        // completes. Skipped for a released entry (never re-decided), for a debt no build was tried for
+        // yet ([`Lag::may_be_given_up`], #855) and for an entry that owes only key sets: those are
+        // decided at their own site, [`Engine::lag_end`], where shedding them means "owe the whole view
+        // instead", not "give up on the target".
         let catch_up_in_flight = self.slots[i].next.as_ref().is_some_and(|n| n.catch_up);
         let askable = !catch_up_in_flight
             && self.slots[i]
                 .live
                 .as_ref()
                 .and_then(|l| l.lag.get(t))
-                .is_some_and(|g| !g.shed && (g.all || g.posted_all));
+                .is_some_and(Lag::may_be_given_up);
         if askable {
             // The entry comes out of the map for the decision, the same way a claim takes it, so the
             // bound's helpers take one owned `Lag` and cannot alias the slot while they log. Every arm
@@ -1880,6 +1881,7 @@ impl Engine {
         // the build's read starts.
         if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
             g.clear_posted();
+            g.tried = true;
         }
         self.ask_target(i, t);
     }

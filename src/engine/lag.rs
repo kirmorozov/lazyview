@@ -19,7 +19,7 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 impl Version {
     /// Takes back the changes a build of this slot buffered, when its build failed
@@ -183,7 +183,17 @@ impl Lag {
         self.failures = 0;
         self.lock_waits = 0;
         self.held_since = Instant::now();
+        self.tried = false;
         self.retry_at = self.held_since;
+    }
+
+    /// Whether [`Engine::lag_build`] may ask the bound about this debt, which can end in
+    /// [`Engine::lag_release`]. Only for the whole view, only once a build for it was tried, and that
+    /// since the last payment that reached the target ([`Self::answered`]). So what a release says is
+    /// true: no build landed. A target that is slow, or whose build waits behind another one of the
+    /// view, is not given up (#855): its rows would be wrong from then on, with nothing to repair them.
+    pub(super) fn may_be_given_up(&self) -> bool {
+        !self.shed && self.tried && (self.all || self.posted_all)
     }
 }
 
@@ -348,6 +358,7 @@ pub(super) fn owe_excluded_target(
         posted_partial: Vec::new(),
         posted_all: false,
         held_since: now,
+        tried: false,
         shed: false,
         keys_shed: false,
     });
@@ -1350,6 +1361,7 @@ impl Engine {
                     retry_at: now,
                     down: false,
                     held_since: now,
+                    tried: false,
                     shed: false,
                     keys_shed: false,
                     posted: UnitSet::default(),
@@ -1467,8 +1479,9 @@ impl Engine {
 
     /// Stage 2 of the bound: what was owed was already the whole view and its catch-up build has not
     /// landed either, so the target is not coming back and the engine stops waiting for it. Its debt
-    /// goes, it leaves the version's `targets`, its state row names what was dropped and the one
-    /// thing an operator can do about it (`_lazyview.rebuild = 1`), and because a released entry pins
+    /// goes, it leaves the version's `targets`, its state row and an ERROR line say that its rows are
+    /// out of date and the one thing an operator can do about it (a rebuild), and because a released
+    /// entry pins
     /// nothing ([`floor_pins_of`]) and is claimed by nothing ([`Engine::lag_due`]), the reported and
     /// saved position stops waiting for a replica that may never answer — which is the freeze
     /// `chaos_tgt_lag_never_returns_sheds_one_target` measures, and the reason a per-target byte
@@ -1494,12 +1507,13 @@ impl Engine {
         if held > 0 {
             Metrics::add(&self.metrics.lag_targets_released, 1);
         }
-        warn!(view = %name, target = %t, held_bytes = held,
-            budget = self.cfg.mem.lag_target_bytes, behind_for = ?g.held_since.elapsed(),
+        let behind_for = g.held_since.elapsed();
+        error!(view = %name, target = %t, held_bytes = held,
+            budget = self.cfg.mem.lag_target_bytes, behind_for = ?behind_for,
             hold_max = ?self.cfg.lag_hold_max,
-            "this behind target was owed the whole view and its catch-up build never landed: its \
-             debt is dropped and it is reported rather than held, so the reported position stops \
-             waiting for it; rebuild it (`_lazyview.rebuild = 1`) when it is back \
+            "this behind target was owed the whole view and its catch-up build never landed: it is \
+             given up, and its rows stay as they are while the saved position goes on without it. \
+             When it is back, rebuild it: UPDATE _lazyview SET rebuild = rebuild + 1 \
              (lazyview_lag_targets_released)");
         let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
         self.set_state(
@@ -1509,9 +1523,12 @@ impl Engine {
             &hash,
             Some(plan),
             "error",
-            Some(
-                "the whole view was never written to this target and its catch-up build did not land: its lag debt was dropped, rebuild this target (`_lazyview.rebuild = 1`)",
-            ),
+            Some(&format!(
+                "given up after {} s: no build of the whole view this target is owed has reached it. \
+                 Its rows are out of date and stay so until it is rebuilt: \
+                 UPDATE _lazyview SET rebuild = rebuild + 1",
+                behind_for.as_secs()
+            )),
         )
         .await;
         if let Some(l) = self.slots[i].live.as_mut() {
@@ -1613,6 +1630,7 @@ impl Engine {
             posted_partial: Vec::new(),
             posted_all: false,
             held_since: Instant::now(),
+            tried: false,
             shed: false,
             keys_shed: false,
         });
@@ -2804,6 +2822,7 @@ pub(super) mod tests {
             retry_at: Instant::now(),
             down,
             held_since: Instant::now(),
+            tried: false,
             shed: false,
             keys_shed: false,
             posted: UnitSet::default(),
@@ -3001,6 +3020,31 @@ pub(super) mod tests {
         );
         assert_eq!(g.failures, 3, "and its failures are the retry's own");
         assert!(!g.units.is_empty());
+    }
+
+    /// #855: the bound is asked only about a whole view that a build was tried for and that none brought
+    /// since the last payment, whatever the time. A target whose build still waits for the view's slot
+    /// has refused nothing, and one that took a payment has answered.
+    #[test]
+    pub(crate) fn only_a_target_no_build_reached_is_given_up() {
+        let mut g = lag(("binlog.000003", 100), false);
+        g.held_since = Instant::now() - Duration::from_secs(7200);
+        g.all = true;
+        assert!(!g.may_be_given_up(), "no build was tried for it");
+        g.tried = true;
+        assert!(g.may_be_given_up(), "the one case: tried, and never landed");
+        g.posted.insert_int(21);
+        assert!(g.pay_whole_view(&Mode::Spj).is_none(), "a key is still owed");
+        g.all = true;
+        assert!(
+            !g.may_be_given_up(),
+            "a whole view owed after a build that landed is a new debt"
+        );
+        g.tried = true;
+        g.all = false;
+        assert!(!g.may_be_given_up(), "keys go to the first stage of the bound");
+        (g.all, g.shed) = (true, true);
+        assert!(!g.may_be_given_up(), "it is given up already");
     }
 
     /// #855: a whole-view ask that came while the build ran ends the debt as well, and is handed to the
@@ -3393,6 +3437,7 @@ pub(super) mod tests {
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
+            tried: false,
             shed: false,
             keys_shed: false,
             posted: UnitSet::default(),
@@ -3460,6 +3505,7 @@ pub(super) mod tests {
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
+                tried: false,
                 shed: false,
                 keys_shed: false,
                 posted: UnitSet::default(),
@@ -3482,6 +3528,7 @@ pub(super) mod tests {
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
+                tried: false,
                 shed: false,
                 keys_shed: true,
                 posted: UnitSet::default(),
@@ -3505,6 +3552,7 @@ pub(super) mod tests {
                 retry_at: Instant::now(),
                 down: false,
                 held_since: Instant::now(),
+                tried: false,
                 shed: true,
                 keys_shed: true,
                 posted: UnitSet::default(),
@@ -3585,6 +3633,7 @@ pub(super) mod tests {
             retry_at: now,
             down: false,
             held_since: now,
+            tried: false,
             shed,
             keys_shed: shed,
             posted: UnitSet::default(),
@@ -3703,6 +3752,7 @@ pub(super) mod tests {
             retry_at: Instant::now(),
             down: false,
             held_since: Instant::now(),
+            tried: false,
             shed,
             keys_shed: shed,
             posted: UnitSet::default(),
@@ -3820,6 +3870,7 @@ pub(super) mod tests {
             retry_at,
             down: false,
             held_since: past,
+            tried: false,
             shed,
             keys_shed: shed,
             posted: UnitSet::default(),

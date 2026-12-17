@@ -195,6 +195,10 @@ struct Lag {
     /// bound that acts on them; review R-01). A `Lag` entry outlives its retries, so this is the
     /// one place that says how long the engine has been waiting for this target.
     held_since: Instant,
+    /// A build for this debt was tried since then. Only such a debt is given up
+    /// ([`Lag::may_be_given_up`]): one whose build still waits for the view's build slot has not been
+    /// refused by its target.
+    tried: bool,
     /// Reported down (`Down`): excluded from the refresh's targets and retried here, with its
     /// keys kept. Its kept keys live only in memory, so the saved position waits for its
     /// `since` (`pending_floor`) and a restart replays the outage rather than losing them.
