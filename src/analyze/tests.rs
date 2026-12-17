@@ -1825,7 +1825,7 @@ fn null_propagation_is_an_allow_list() {
         "GREATEST(c.x, c.y)",
         "c.doc->'$.a'",
     ] {
-        assert!(null_propagating(&e(sql)), "{sql}");
+        assert!(null_propagating(&e(sql), Family::Mysql), "{sql}");
     }
     for sql in [
         "CHAR(c.x)",
@@ -1853,7 +1853,7 @@ fn null_propagation_is_an_allow_list() {
         "FORMAT(c.x, 2, c.l)",
         "SHA2(c.x, c.l)",
     ] {
-        assert!(!null_propagating(&e(sql)), "{sql}");
+        assert!(!null_propagating(&e(sql), Family::Mysql), "{sql}");
     }
     // `||` is OR to the server and concatenation to the parser: refused as written.
     let err = parse_definition("CREATE VIEW v AS SELECT (a > 1) || 1 AS v FROM t")

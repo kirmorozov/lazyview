@@ -61,16 +61,6 @@ pub fn json_param() -> &'static str {
     "CAST(? AS JSON)"
 }
 
-/// How a bound `?` is converted to the character set `cs`, cut to `n` characters when the column
-/// has a length: `CONVERT(? USING cs)`, inside `LEFT(…, n)` in that case. The VIRTUAL-column
-/// reader (`crate::analyze::columns`) asks this; PostgreSQL has no `CONVERT … USING` form.
-pub(crate) fn charset_coercion(cs: &str, n: Option<u64>) -> String {
-    match n {
-        Some(n) => format!("LEFT(CONVERT(? USING {cs}), {n})"),
-        None => format!("CONVERT(? USING {cs})"),
-    }
-}
-
 // The row-value normalizations, moved from the mv layer (`Layout::normalize`,
 // `Layout::normalize_source`, `json_canonical`): the form the values this family's servers send
 // are put into before a row is compared or written back. What a layout knows about its own columns
@@ -779,17 +769,9 @@ mod tests {
     /// The renderings a caller on the seam gets: pinned to the exact SQL the servers accept, so a
     /// moved literal cannot quietly rewrite a statement.
     #[test]
-    fn parameter_and_coercion_renderings() {
+    fn parameter_renderings() {
         assert_eq!(placeholder(), "?");
         assert_eq!(json_param(), "CAST(? AS JSON)");
-        assert_eq!(
-            charset_coercion("utf8mb4", None),
-            "CONVERT(? USING utf8mb4)"
-        );
-        assert_eq!(
-            charset_coercion("utf8mb4", Some(12)),
-            "LEFT(CONVERT(? USING utf8mb4), 12)"
-        );
     }
 
     /// The expression of a rendered select item: the trailing alias comes off only where it

@@ -25,10 +25,7 @@ pub(crate) struct Builder<'a> {
     pub tables: &'a HashMap<TableRef, Arc<TableInfo>>,
     pub text: &'a Text<'a>,
     /// The family the plan is built for: every block this builder builds carries it, and the
-    /// scoping questions of normalization ([`crate::dialect::Scoping`]) are asked of it. The
-    /// analyzer's own entry points build with [`crate::analyze::PLAN_FAMILY`] (the MySQL family,
-    /// until the S5d-2 lift hands a plan its own family); [`crate::analyzer::plan_for`] is how the
-    /// lib tests build one for the PostgreSQL family today.
+    /// scoping questions of normalization ([`crate::dialect::Scoping`]) are asked of it.
     pub family: crate::dialect::Family,
     /// Numbers semi-join markers uniquely across the statement.
     pub next_semi: Cell<usize>,
