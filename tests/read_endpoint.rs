@@ -1862,8 +1862,10 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
 // §7.3 Group Replication, and the measurement behind the KILL-QUERY deadline: N rounds of
 // write-on-the-primary / read-on-a-secondary are exact at convergence, and a read on a session
 // that carries the guard the engine sets (`group_replication_consistency = 'BEFORE'`) stays
-// blocked while the secondary's applier is held: the guard has no server-side timeout, which is
-// why the engine bounds it. The run prints the numbers the allowance is derived from.
+// blocked while the read endpoint is behind the position the run consumed: the guard has no
+// server-side timeout, which is why the engine bounds it. The endpoint is put behind by taking it
+// out of the group, because no lock held inside the server does it (both candidates were measured
+// unable to, below). The run prints the numbers the allowance is derived from.
 
 #[test]
 fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
@@ -1926,71 +1928,57 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             engineproc::measured(format!(
             "gr: the maximum time a guarded read on the secondary took at convergence: {healthy:?}"
         ));
-
-            // (2) Hold the secondary's applier behind a row lock, then read on a session that carries
-            // the guard the engine sets. No server-side timeout: it stays blocked.
-            // The lock is on the case's own table, so the session starts in the case's schema:
-            // `base` carries the family's default schema, where these tables were never created.
+            // (2) Take the read endpoint out of the group and leave it there: the only hold that is
+            // measurably a hold on a Group Replication member. Nothing the case can hold *inside*
+            // the server is one, and both candidates were measured on a live trio 2026-12-17:
+            //  * `SELECT ... FOR UPDATE` on the row the writer updates (what this case did): the
+            //    locking read is a write set the certifier sees, and the group ends the local
+            //    transaction rather than let the applier wait (`ERROR 1180 … 'Lock deadlock; Retry
+            //    transaction'`). The member reached the writer's set in 3/3 attempts and the
+            //    "release" drained in 28 ms, so the negative half below never ran — and the case
+            //    passed with the fence deleted out of `src/engine/fence.rs`.
+            //  * `LOCK TABLES <table> READ`, `super_read_only` left ON: with the lock granted the
+            //    member answered `WAIT_FOR_EXECUTED_GTID_SET(<the set>, 0) = 0`,
+            //    `GTID_SUBSET(<the set>, @@GLOBAL.gtid_executed) = 1` and the *new* row, and a read
+            //    carrying the guard answered in milliseconds. The applier was through it.
+            // A member that has left the group applies nothing: its `gtid_executed` is frozen, so
+            // "this endpoint is behind a position the run's stream consumed" is a fact the case
+            // creates rather than a race it hopes to win — which is the only way the negative half
+            // can fail, and it is also the production case the guard exists for (a member lagging
+            // behind the writer must never answer a read). The statement is one this harness
+            // already runs as the case's own user on this family (`failover_gr_primary_change`),
+            // and the member is put back before anything this block claims is reported.
             let mut holder = connect(&dsn_with_db(&base, &db.name)).await?;
-            exec(&mut holder, "SET GLOBAL super_read_only = OFF")
-                .await
-                .context("the secondary refused super_read_only = OFF")?;
-            let blocked = async {
-                exec(&mut holder, "BEGIN").await?;
-                exec(
-                    &mut holder,
-                    "SELECT id, val FROM entities WHERE id = 1 FOR UPDATE",
-                )
-                .await?;
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-            if let Err(e) = blocked {
-                exec(&mut holder, "SET GLOBAL super_read_only = ON")
-                    .await
-                    .ok();
+            if let Err(e) = exec(&mut holder, "STOP GROUP_REPLICATION").await {
                 holder.disconnect().await.ok();
                 ctx.skip(&format!(
-                    "the secondary would not hold a row lock for the guard ({e:#})"
+                    "the read endpoint would not leave the group for the guard ({e:#})"
                 ));
                 return Ok(());
             }
-            // What the applier has to replay is a change to the row the lock is on: replaying an
-            // insert of new rows does not conflict with a lock held on `id = 1`, so the hold has to
-            // be on the row the writer touches.
-            add_rows(&db, 100, 102).await?;
             // The position this attempt's proof is about, and the reason the case was rewritten
-            // (lv-worker-failover-race, point 3, 2026-12-17). It used to be read here, once, BEFORE
-            // the loop: the set then named only the inserts above, which the applier replays with
-            // nothing to conflict with the lock, so the secondary reached it every time, `held`
-            // below was never true, and the negative half always took its EXCLUDED path — a half
-            // that could not fail even with the fence gone. It is taken per attempt now, after the
-            // UPDATE the held applier has to replay, so "the reader stayed behind `set`" is the
-            // same question the engine's read fence asks of that reader about the position its own
-            // stream consumed.
+            // (lv-worker-failover-race, point 3, 2026-12-17). It used to be read once, BEFORE the
+            // loop: the set then named only what the member had already applied, so `held` below
+            // asked the reader about a position it had reached, was never true, and the negative
+            // half always took its EXCLUDED path — a half that could not fail even with the fence
+            // gone. It is taken per attempt now, after the UPDATE the frozen member cannot apply,
+            // so "the reader stayed behind `set`" is the same question the engine's read fence asks
+            // of that reader about the position its own stream consumed.
             let mut set = String::new();
-            // The stall is something the group may simply not give: the applier can take the row
-            // before the lock lands, and then the secondary is caught up and there is no lag to
-            // refuse. So the premise is tried, up to three times, each attempt ending on a fact —
-            // the run's stream consumed the change *and* the reader stayed behind it — and each
-            // released with a rollback (the holder writes nothing; committing what the group
-            // refuses is `ERROR 1180 … 'Lock deadlock; Retry transaction' during COMMIT`, which
-            // failed this case over its own tidy-up at 09:31Z).
+            // Three legs, all of them the case's own observations, and an attempt counts only with
+            // all three: the run's stream consumed the change, the endpoint's own wait function
+            // says it has not reached the set, and the row the UPDATE changed is still the old one
+            // there. The premise is retried because the stream is not part of the hold: it reads
+            // the writer, and it has to have taken the write before the fence can be asked about it.
             let mut consumed = false;
             let mut held = false;
+            let mut stale_row = false;
             let mut errs0 = 0u64;
             // Where the engine's log stood when the current attempt began: the refusal the negative
             // half waits for has to be a line the attempt itself caused, not one the run printed
-            // while the secondary was catching up before the lock existed.
+            // while the endpoint was still catching up before it left the group.
             let mut refuse_from = 0u64;
             for attempt in 0..3u8 {
-                exec(&mut holder, "ROLLBACK").await.ok();
-                exec(&mut holder, "BEGIN").await?;
-                exec(
-                    &mut holder,
-                    "SELECT id, val FROM entities WHERE id = 1 FOR UPDATE",
-                )
-                .await?;
                 let ev0 = eng.snapshot().events;
                 errs0 = eng.snapshot().refresh_errors;
                 refuse_from = std::fs::metadata(&eng.log_path)
@@ -1999,17 +1987,16 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 let mut wc = db.conn().await?;
                 exec(&mut wc, "UPDATE entities SET val = val + 7 WHERE id = 1").await?;
                 wc.disconnect().await.ok();
-                // The writer's own state, asked after the UPDATE returned: the server has recorded
-                // a transaction it has committed, so this set names the change the held applier is
-                // about to block on. Nothing is timed here — one read of the writer's set.
+                // The writer's own state, asked after the UPDATE returned: the server has recorded a
+                // transaction it has committed, so this set names the change the frozen member is
+                // missing. Nothing is timed here — one read of the writer's set.
                 set = writer_set(&db, ctx.server().is_mariadb()).await?;
                 // The fence lives on the run's own read, not on a raw SELECT at the reader (which
                 // answers whatever that server holds, guard or no guard), and it can only be asked
                 // at a position the run has actually consumed — so wait for the stream to take the
-                // change written behind the lock. The stream reads the writer, so the held applier
-                // does not stop that; it stops the reader from ever getting the position.
+                // change written while the member was out of the group.
                 consumed = converge(
-                    "the run's stream to take the change written behind the lock",
+                    "the run's stream to take the change written while the endpoint was out of the group",
                     Duration::from_secs(30),
                     || {
                         // Taken synchronously: the shared wait's condition hands back a future
@@ -2020,12 +2007,10 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 )
                 .await
                 .is_ok();
-                // And the reader has to be behind it, which is what the lock is for. The bounded
-                // wait's own timeout is the evidence: it polls the reader's wait function until
-                // the reader says it has the set, so `held` means the reader answered "not reached"
-                // to the very set the run's stream has consumed for the whole bound — a reader that
-                // only lags for a moment (a replica records a transaction's GTID after its effect
-                // is visible) fails this and the attempt is retried.
+                // And the endpoint has to be behind it, which is what leaving the group is for. The
+                // bounded wait's own timeout is the evidence: it polls the reader's wait function
+                // until the reader says it has the set, so `held` means the reader answered "not
+                // reached" to the very set the run's stream has consumed for the whole bound.
                 held = wait_reader_has(
                     &base,
                     &set,
@@ -2034,78 +2019,130 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 )
                 .await
                 .is_err();
-                if consumed && held {
+                // The third leg asks the same row on both members: the writer's carries the value
+                // the UPDATE committed, the endpoint's has to still carry the one before it. So the
+                // premise never rests on the wait function alone.
+                stale_row = {
+                    let q = "SELECT val FROM entities WHERE id = 1";
+                    let mut w = db.conn().await?;
+                    let on_writer = scalar_i64(&mut w, q).await.ok();
+                    w.disconnect().await.ok();
+                    let mut m = connect(&dsn_with_db(&base, &db.name)).await?;
+                    let on_reader = scalar_i64(&mut m, q).await.ok();
+                    m.disconnect().await.ok();
+                    on_writer.is_some() && on_reader.is_some() && on_writer != on_reader
+                };
+                if consumed && held && stale_row {
                     break;
                 }
                 ctx.log(format!(
-                    "gr: hold attempt {}: no stalled applier (the stream took the change:                      {consumed}, the reader stayed behind: {held}); releasing and trying again",
+                    "gr: hold attempt {}: the premise was not there (the stream took the change: \
+                     {consumed}, the endpoint stayed behind {set}: {held}, it still answered the \
+                     pre-UPDATE row: {stale_row}); trying again",
                     attempt + 1
                 ));
             }
-            if !(consumed && held) {
-                ctx.log(format!(
-                    "EXCLUDED from the claimed proof: the negative half needs this run's read to be \
-                     refused at a position its own stream consumed while the secondary's applier \
-                     was held behind a row lock; after 3 attempts the secondary was never behind \
-                     (reader stayed behind: {held}, the stream took the change: {consumed}, the \
-                     position asked of it: {set}), so there was no lag for the guard to fence; the \
-                     rounds above and the release below are what this lane proves"
-                ));
-            } else {
-                let mut from = refuse_from;
-                let authority = authority_of(&base);
-                let seen = converge(
-                    "the engine's own refusal line naming this reader",
-                    Duration::from_secs(30),
-                    || {
-                        // Taken synchronously: the shared wait's condition hands back a future that
-                        // borrows nothing from the engine.
-                        let hit = engineproc::first_line_with(
-                            &eng.log_path,
-                            "read endpoint not caught up",
-                            &mut from,
-                        )
-                        .is_some_and(|l| l.contains(&authority));
-                        Box::pin(async move { Ok::<_, anyhow::Error>(hit) })
-                    },
-                )
-                .await
-                .is_ok();
-                let errs = eng.snapshot().refresh_errors;
-                engineproc::measured(format!(
-                    "gr: a read at a position the stream had consumed ({set}), with the \
-                     secondary's applier held behind a row lock, kept being refused ({errs} \
-                     refused read attempts in refresh_errors, {errs0} before the attempt; a \
-                     healthy guarded read at convergence took at most {healthy:?})"
-                ));
-                ensure!(
-                    seen,
-                    "the run answered its read at a position its stream had consumed while the \
-                     secondary's applier was held behind a row lock: the fence PR G §3.4 asks for \
-                     did not hold (no refusal naming {base} in the log, and refresh_errors moved \
-                     from {errs0} to {errs})"
-                );
-                ensure!(
-                    errs > errs0,
-                    "the refused read was not reported to the operator: refresh_errors stayed at \
-                     {errs} across {errs} refusals of the read endpoint"
-                );
-                eng.check_alive()?;
+            // The negative half and the release are both run before either is reported: a member
+            // left out of the group would poison every later case of this binary, so the endpoint
+            // goes back into the group whatever the half concluded.
+            let verdict = async {
+                if !(consumed && held && stale_row) {
+                    ctx.log(format!(
+                        "EXCLUDED from the claimed proof: the negative half needs this run's read \
+                         to be refused at a position its own stream consumed while the endpoint was \
+                         out of the group; after 3 attempts that was not established (the stream \
+                         took the change: {consumed}, the endpoint stayed behind: {held}, it still \
+                         answered the pre-UPDATE row: {stale_row}, the position asked of it: {set}) \
+                         — the rounds above and the release below are what this lane proves"
+                    ));
+                } else {
+                    let mut from = refuse_from;
+                    let authority = authority_of(&base);
+                    let seen = converge(
+                        "the engine's own refusal line naming this reader",
+                        Duration::from_secs(30),
+                        || {
+                            // Taken synchronously: the shared wait's condition hands back a future that
+                            // borrows nothing from the engine.
+                            let hit = engineproc::first_line_with(
+                                &eng.log_path,
+                                "read endpoint not caught up",
+                                &mut from,
+                            )
+                            .is_some_and(|l| l.contains(&authority));
+                            Box::pin(async move { Ok::<_, anyhow::Error>(hit) })
+                        },
+                    )
+                    .await
+                    .is_ok();
+                    let errs = eng.snapshot().refresh_errors;
+                    engineproc::measured(format!(
+                        "gr: a read at a position the stream had consumed ({set}), with the read \
+                         endpoint out of the group and its own wait function saying so, kept being \
+                         refused ({errs} refused read attempts in refresh_errors, {errs0} before \
+                         the attempt; a healthy guarded read at convergence took at most \
+                         {healthy:?})"
+                    ));
+                    ensure!(
+                        seen,
+                        "the run answered its read at a position its stream had consumed while the \
+                         read endpoint was out of the group and demonstrably behind {set}: the \
+                         fence PR G §3.4 asks for did not hold (no refusal naming {base} in the \
+                         log after the attempt began, and refresh_errors moved from {errs0} to \
+                         {errs})"
+                    );
+                    ensure!(
+                        errs > errs0,
+                        "the refused read was not reported to the operator: refresh_errors stayed \
+                         at {errs} across the refusals of the read endpoint"
+                    );
+                    eng.check_alive()?;
+                }
+                Ok::<(), anyhow::Error>(())
             }
-            // Release the lock and let the applier drain; the guarded read comes back with the rows.
-            let t_kill = Instant::now();
-            // The holder read rows under `FOR UPDATE` and wrote nothing, so releasing it is a
-            // rollback; committing it instead can be refused by the group (`ERROR 1180 … 'Lock
-            // deadlock; Retry transaction' during COMMIT` on a secondary whose applier raced the
-            // same locks), which would fail the case over the way it tidied up.
-            exec(&mut holder, "ROLLBACK").await?;
-            exec(&mut holder, "SET GLOBAL super_read_only = ON").await?;
-            holder.disconnect().await.ok();
-            wait_reader_has(&base, &set, ctx.server().is_mariadb(), t_catchup()).await?;
-            engineproc::measured(format!(
-                "gr BEFORE: releasing the held applier and catching the secondary up took {:?}",
-                t_kill.elapsed()
-            ));
+            .await;
+            // Release: the member goes back into the group, and the time it takes to reach the set
+            // again is the measurement this half exists to have. Asked on a fresh connection,
+            // because the session that issued the STOP is the one whose member left. The named form
+            // is the one that works on this family: the lane's wiring starts the group as the
+            // lane's engine account (ci.yml: `START GROUP_REPLICATION USER='lvdoc',
+            // PASSWORD='doc'`) and distributed recovery cannot authenticate without a recovery
+            // account, so the rejoin asks as the same account (`engine_user`, which is that account
+            // on this lane). The bare form goes first because that is what a member with stored
+            // recovery credentials needs.
+            let release = async {
+                let t_back = Instant::now();
+                let mut back = connect(&dsn_with_db(&base, &db.name)).await?;
+                let bare = exec(&mut back, "START GROUP_REPLICATION").await;
+                back.disconnect().await.ok();
+                if let Err(e) = bare {
+                    let cred = engine_user();
+                    let (u, p) = cred.split_once(':').unwrap_or((cred.as_str(), ""));
+                    let mut again = connect(&dsn_with_db(&base, &db.name)).await?;
+                    exec(
+                        &mut again,
+                        &format!("START GROUP_REPLICATION USER='{u}', PASSWORD='{p}'"),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("{e:#}: and as {u} the read endpoint would not rejoin either")
+                    })?;
+                    again.disconnect().await.ok();
+                }
+                holder.disconnect().await.ok();
+                wait_reader_has(&base, &set, ctx.server().is_mariadb(), t_catchup()).await?;
+                Ok::<Duration, anyhow::Error>(t_back.elapsed())
+            }
+            .await;
+            if let Ok(took) = &release {
+                engineproc::measured(format!(
+                    "gr: the read endpoint rejoined the group and reached {set} again in {took:?} \
+                     (the same read at convergence took at most {healthy:?})"
+                ));
+            }
+            // The product claim first, the case's own tidy-up second.
+            verdict?;
+            release?;
             let rows = guarded_select(&rd).await?;
             ensure!(
                 rows > 0,
@@ -2118,12 +2155,12 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 &mut eng,
                 &db,
                 &specs(),
-                "after the secondary's applier was released",
+                "after the read endpoint rejoined the group",
             )
             .await?;
             ensure!(
                 eng.snapshot().full_rebuilds == builds0,
-                "the held applier cost a full rebuild"
+                "the read endpoint being out of the group cost a full rebuild"
             );
             eng.stop().await?;
             Ok(())
