@@ -1581,6 +1581,20 @@ impl Owed {
         Ok(())
     }
 
+    /// Cuts the connections to `far` until `view` has lost a write. A cut between two writes can be
+    /// healed before the next one.
+    async fn lose_a_write(&self, view: &str) -> Result<()> {
+        let (log, view) = (&self.eng.log_path, format!("view={view} "));
+        wait_until("the target to lose a write", t_ready(), || {
+            let is = lines_with(log, &["write failed", &view]) > 0;
+            if !is {
+                self.far.switch(&self.upstream);
+            }
+            async move { Ok(is) }
+        })
+        .await
+    }
+
     fn lines(&self, what: &str) -> usize {
         log_lines(&self.eng, &[what, "view=o_total "])
     }
@@ -1728,77 +1742,32 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
 }
 
 /// #855 as a user meets it: a `COUNT`/`SUM` view without `GROUP BY`, a writer that never pauses, and the
-/// target's connections cut once. While the writer goes on, the saved position has to pass the cut and
+/// target's connections cut once. While the writer goes on, the saved position has to pass the loss and
 /// the view has to be built at most once.
 ///
 /// The writer must not pause: a pause longer than a build ends the debt of an engine that has the
 /// defect. The build is made longer than a flush window, as it is on a busy server.
-///
-/// The writer also updates the one row of `hot` each time, so `o_hot` owes the same key again and again.
-/// Its first retry that lands has to end that debt, whatever was fed meanwhile.
 async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
-    let ov = [
-        ("LAZYVIEW_TEST_BUILD_DELAY", "/*owed*/:500"),
-        // A flush follows a flush, so one falls into nearly every retry.
-        ("LAZYVIEW_BATCH_WINDOW_MS", "0"),
-    ];
+    let ov = [("LAZYVIEW_TEST_BUILD_DELAY", "/*owed*/:500")];
     let Some(mut o) = Owed::start(ctx, tag, family, &ov).await? else {
         return Ok(());
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = {
-        let (stop, mut w) = (stop.clone(), o.src.conn().await?);
-        tokio::spawn(async move {
-            let mut id = 1_000_000i64;
-            while !stop.load(Ordering::Relaxed) {
-                exec(&mut w, &format!("INSERT INTO ow VALUES ({id}, 1)")).await?;
-                exec(&mut w, "UPDATE hot SET n = n + 1 WHERE id = 1").await?;
-                id += 1;
-            }
-            w.disconnect().await.ok();
-            anyhow::Ok(id - 1_000_000)
-        })
-    };
-    let log = o.eng.log_path.clone();
-    let of = |what: &str| lines_with(&log, &[what, "view=o_total "]);
-    let hot = |what: &str| lines_with(&log, &[what, "view=o_hot "]);
-    // A cut between two writes can be healed before the next one: cut until a write was lost.
-    wait_until("the target to lose a write", t_ready(), || {
-        let is = of("write failed") > 0 && hot("write failed") > 0;
-        if !is {
-            o.far.switch(&o.upstream);
-        }
-        async move { Ok(is) }
-    })
-    .await?;
+    let writer = Writer::start(&o.src).await?;
+    o.lose_a_write("o_total").await?;
     // Taken after the loss: the position may still reach the lost write itself.
-    let cut = server_position(&mut o.c).await?;
-    wait_until("the hot key to be caught up", t_catchup(), || {
-        let is = hot("target caught up") > 0;
-        async move { Ok(is) }
-    })
-    .await?;
-    let again = hot("lag retry wrote its claim");
-    ctx.log(format!(
-        "{}: {again} retries of the hot key landed and left it owed",
-        o.leg
-    ));
-    ensure!(
-        again == 0,
-        "{}: {again} retries of one hot key reached the target and left it behind",
-        o.leg
-    );
+    let lost = server_position(&mut o.c).await?;
     // A defect ends the wait too: the count is the message.
-    let src = o.src.clone();
-    wait_until("the saved position to pass the cut", t_catchup(), || {
-        let (src, cut, many) = (&src, &cut, of(" building ") > 4);
-        async move { Ok(many || soakchaos::saved_position(src).await? > *cut) }
+    let (src, log) = (o.src.clone(), o.eng.log_path.clone());
+    wait_until("the saved position to pass the loss", t_catchup(), || {
+        let many = lines_with(&log, &[" building ", "view=o_total "]) > 4;
+        let (src, lost) = (&src, &lost);
+        async move { Ok(many || soakchaos::saved_position(src).await? > *lost) }
     })
     .await?;
+    let saved = soakchaos::saved_position(&o.src).await?;
     ensure!(
-        o.builds() <= 1 && soakchaos::saved_position(&o.src).await? > cut,
-        "the writer goes on, and the saved position is at {} for a loss before {cut}: {}",
-        soakchaos::saved_position(&o.src).await?,
+        o.builds() <= 1 && saved > lost,
+        "the writer goes on, and the saved position is at {saved} for a loss before {lost}: {}",
         o.account()
     );
     for _ in 0..5 {
@@ -1806,13 +1775,71 @@ async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> R
         o.eng.wait_applied(&now, t_catchup()).await?;
     }
     o.paid_once("while the writer goes on").await?;
-    ensure!(!writer.is_finished(), "{}: the writer stopped early", o.leg);
-    stop.store(true, Ordering::Relaxed);
-    let wrote = writer.await??;
+    let wrote = writer.stop().await?;
     o.verify("after the writer stopped").await?;
     ctx.log(format!("{}; the writer wrote {wrote} rows", o.account()));
     o.c.disconnect().await.ok();
     o.eng.stop().await
+}
+
+/// #855 for a target that owes keys: one key that changes in every flush. The first retry that reaches
+/// the target has to end the debt, whatever was fed to it meanwhile.
+async fn owed_key_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
+    // A flush follows a flush, so one falls into nearly every retry.
+    let ov = [("LAZYVIEW_BATCH_WINDOW_MS", "0")];
+    let Some(mut o) = Owed::start(ctx, tag, family, &ov).await? else {
+        return Ok(());
+    };
+    let writer = Writer::start(&o.src).await?;
+    o.lose_a_write("o_hot").await?;
+    let log = o.eng.log_path.clone();
+    let hot = |what: &str| lines_with(&log, &[what, "view=o_hot "]);
+    wait_until("the hot key to be caught up", t_catchup(), || {
+        let is = hot("target caught up") > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let again = hot("lag retry wrote its claim");
+    ensure!(
+        again == 0,
+        "{}: {again} retries of one hot key reached the target and left it behind",
+        o.leg
+    );
+    writer.stop().await?;
+    o.verify("after the writer stopped").await?;
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// Writes to `ow` and to the one row of `hot` without a pause, until it is stopped.
+struct Writer {
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<Result<i64>>,
+}
+
+impl Writer {
+    async fn start(src: &Db) -> Result<Writer> {
+        const FIRST: i64 = 1_000_000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ends, mut c) = (stop.clone(), src.conn().await?);
+        let task = tokio::spawn(async move {
+            let mut id = FIRST;
+            while !ends.load(Ordering::Relaxed) {
+                exec(&mut c, &format!("INSERT INTO ow VALUES ({id}, 1)")).await?;
+                exec(&mut c, "UPDATE hot SET n = n + 1 WHERE id = 1").await?;
+                id += 1;
+            }
+            c.disconnect().await.ok();
+            Ok(id - FIRST)
+        });
+        Ok(Writer { stop, task })
+    }
+
+    /// How many rows of `ow` it wrote. A writer that ended before this has failed, and says why.
+    async fn stop(self) -> Result<i64> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.await?
+    }
 }
 
 /// #855, the build held while the source writes ([`owed_row_case`]), over both target families.
@@ -1851,6 +1878,19 @@ fn sup_a_crash_after_the_landed_build_loses_no_change() {
         late_row_legs(Family::ALL.map(|family| {
             let ctx = ctx.clone();
             async move { owed_row_case(&ctx, "sup_owed_die", family, Build::Crash).await }
+        }))
+        .await
+    });
+}
+
+/// #855, one hot key under a writer that never pauses ([`owed_key_under_a_writer`]).
+#[test]
+fn sup_a_hot_key_is_caught_up_by_the_first_retry_that_lands() {
+    let name = "sup_a_hot_key_is_caught_up_by_the_first_retry_that_lands";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_key_under_a_writer(&ctx, "sup_owed_k", family).await }
         }))
         .await
     });
