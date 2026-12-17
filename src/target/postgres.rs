@@ -587,26 +587,52 @@ impl IndexServer for PgConn {
     }
 }
 
-/// The drops, then the adds, each statement its own `CONCURRENTLY` round trip. Never an `IF NOT
-/// EXISTS`, which would keep an INVALID index forever: what a failed build leaves behind is dropped
-/// before the index is created again.
+/// How [`converge_indexes`] sends its statements, which is the one thing the two callers of the same
+/// convergence differ on (#819):
+///
+/// * [`IndexForm::Concurrently`] — the LIVE table, where readers are on it: `CREATE [UNIQUE] INDEX
+///   CONCURRENTLY` and `DROP INDEX CONCURRENTLY`, each outside a transaction, each paying the wait
+///   for every snapshot older than itself (#807) so no reader is cut off.
+/// * [`IndexForm::Plain`] — the SHADOW table of a build, which nobody has read yet: the plain
+///   statements. `CREATE INDEX CONCURRENTLY` would take the same wait a live table needs for a table
+///   that has no readers, and a stranger's transaction that has nothing to do with the table would
+///   hold the build to its `lock_timeout` (#819); the plain form takes only a `SHARE` lock on that
+///   one table, which the build itself is the only session to hold. A plain build is also atomic: a
+///   refused or failed one leaves no INVALID index behind, so the sweep and the pause that go with
+///   one belong to the concurrent form alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexForm {
+    /// The online statements of a table that is serving reads.
+    Concurrently,
+    /// The plain statements of a table nobody reads yet.
+    Plain,
+}
+
+/// The drops, then the adds, each statement its own round trip. Never an `IF NOT EXISTS`, which would
+/// keep an INVALID index forever: what a failed build leaves behind is dropped before the index is
+/// created again.
 ///
 /// A statement of a wanted index that meets the session's lock bound ends the pass with that error
 /// under an [`crate::target::decls::IndexWait`] (#807). A build that gave up there is lost, and its
 /// INVALID leftover goes at once, because every write to the table pays for it and a UNIQUE one
-/// refuses writes; the engine pauses the index before it is built again.
+/// refuses writes; the engine pauses the index before it is built again. Both of those are the
+/// concurrent form's: [IndexForm::Plain] meets no stranger's snapshot and leaves no leftover, so it
+/// refuses nothing it must sweep and waits for no one it must name.
 pub(crate) async fn converge_indexes<S: IndexServer>(
     server: &S,
     schema: &str,
     table: &str,
     drops: &[String],
     adds: &[crate::target::decls::Wanted],
+    form: IndexForm,
 ) -> Result<Vec<crate::target::decls::Refusal>> {
     use crate::target::decls::{is_mdl_wait, is_refusal, IndexWait, Refusal};
+    let concurrent = matches!(form, IndexForm::Concurrently);
     let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
+    let online = if concurrent { "CONCURRENTLY " } else { "" };
     let drop_sql = |name: &str| {
         format!(
-            "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+            "DROP INDEX {online}IF EXISTS {}.{}",
             quote_ident(schema),
             quote_ident(name)
         )
@@ -628,8 +654,8 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
             // The first half of a wanted index's attempt. An index nobody declares any more has no
             // build to lose: its drop is retried promptly, as ever.
             let want = adds.iter().find(|w| w.name.eq_ignore_ascii_case(name));
-            return Err(match want {
-                Some(want) if is_mdl_wait(&e) => e.context(IndexWait {
+            return Err(match (concurrent, want) {
+                (true, Some(want)) if is_mdl_wait(&e) => e.context(IndexWait {
                     want: want.clone(),
                     holder: holder(false).await,
                 }),
@@ -639,7 +665,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
     }
     for w in adds {
         let sql = format!(
-            "CREATE {}INDEX CONCURRENTLY {} ON {s} ({})",
+            "CREATE {}INDEX {online}{} ON {s} ({})",
             if w.unique { "UNIQUE " } else { "" },
             quote_ident(&w.name),
             w.parts,
@@ -648,7 +674,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
             Ok(()) => continue,
             Err(e) => e.context(format!("creating declared index `{}` of {s}", w.name)),
         };
-        if is_mdl_wait(&e) {
+        if concurrent && is_mdl_wait(&e) {
             let holder = holder(true).await;
             // Best effort: a drop that cannot get through either is the next attempt's first half.
             if let Ok(true) = server.invalid_index_on(schema, table, &w.name).await {
@@ -670,8 +696,9 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
         // is taken (42P07), a column that does not exist) created nothing, and the relation the
         // name then points at is somebody else's in this schema-wide namespace: another table's
         // index, or the valid one an earlier statement of this pass just built (#624). A drop by
-        // name alone took it with the refusal.
-        if server.invalid_index_on(schema, table, &w.name).await? {
+        // name alone took it with the refusal. A plain build needs none of this: it is one
+        // transaction, so a refused one leaves no INVALID index under its name at all.
+        if concurrent && server.invalid_index_on(schema, table, &w.name).await? {
             server
                 .index_ddl(&drop_sql(&w.name))
                 .await
@@ -1744,15 +1771,16 @@ impl PgConn {
     }
 
     /// Converges the index set of one of our tables to the declared set (#278): [`converge_indexes`]
-    /// on this session.
+    /// on this session, in the form the caller's table asks for ([`IndexForm`]).
     pub(crate) async fn converge_declarations(
         &self,
         schema: &str,
         table: &str,
         drops: &[String],
         adds: &[crate::target::decls::Wanted],
+        form: IndexForm,
     ) -> Result<Vec<crate::target::decls::Refusal>> {
-        converge_indexes(self, schema, table, drops, adds).await
+        converge_indexes(self, schema, table, drops, adds, form).await
     }
 
     /// The ownership marker (see [`crate::target::marker`]) of an existing table, if its
@@ -4127,6 +4155,160 @@ mod tests {
             );
         }
     }
+
+    /// The two forms of [`converge_indexes`] (#819), pinned with no server: the statements each one
+    /// sends, in what order, and what a statement that met its lock bound costs it. The concurrent
+    /// form is the LIVE table's, where readers are the reason for the wait; the plain form is the
+    /// SHADOW table's, which has no readers and pays for none of it. The statement text is the whole
+    /// fix, so it is pinned here rather than only in an engine suite: a rewrite that quietly puts
+    /// `CONCURRENTLY` back on a first build — or takes it off the live table — dies in this test.
+    #[tokio::test]
+    async fn the_two_index_forms_send_their_own_statements() {
+        use crate::target::decls::IndexWait;
+
+        fn want(name: &str, parts: &str, unique: bool) -> crate::target::decls::Wanted {
+            crate::target::decls::Wanted {
+                name: name.into(),
+                declared: name.into(),
+                stmts: vec![],
+                cols: vec![name.into()],
+                parts: parts.into(),
+                unique,
+                fulltext: false,
+            }
+        }
+
+        /// Every statement the pass sent, and the wait it meets: `parked` makes each `CREATE` die at
+        /// the session's lock bound — the error `is_mdl_wait` reads as the server's 55P03 — which is
+        /// what a stranger's older snapshot does to a `CREATE INDEX CONCURRENTLY`.
+        #[derive(Default)]
+        struct Sent {
+            ddl: std::sync::Mutex<Vec<String>>,
+            parked: bool,
+        }
+
+        impl IndexServer for Sent {
+            async fn index_ddl(&self, sql: &str) -> Result<()> {
+                self.ddl.lock().unwrap().push(sql.to_string());
+                if self.parked && sql.starts_with("CREATE ") {
+                    return Err(crate::target::SwapLockWait {
+                        per_try_s: 1,
+                        tries: 1,
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+
+            /// A `CREATE … CONCURRENTLY` that was sent and gave up left its INVALID index behind; a
+            /// plain build that failed left nothing at all.
+            async fn invalid_index_on(&self, _: &str, _: &str, name: &str) -> Result<bool> {
+                Ok(self
+                    .ddl
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.starts_with("CREATE ") && s.contains(&format!("\"{name}\" ON"))))
+            }
+
+            async fn index_wait_holder(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<Option<(i32, Option<i64>)>> {
+                Ok(Some((4711, Some(120))))
+            }
+        }
+
+        let adds = vec![
+            want("i_total", "\"total\"", false),
+            want("u_dup", "\"n\"", true),
+        ];
+        let drops = vec!["i_gone".to_string()];
+
+        // (a) the live table: every statement online, and nothing left unswept when one gives up.
+        let s = Sent::default();
+        converge_indexes(
+            &s,
+            "sc",
+            "item_totals",
+            &drops,
+            &adds,
+            IndexForm::Concurrently,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            &*s.ddl.lock().unwrap(),
+            &[
+                "DROP INDEX CONCURRENTLY IF EXISTS \"sc\".\"i_gone\"".to_string(),
+                "CREATE INDEX CONCURRENTLY \"i_total\" ON \"sc\".\"item_totals\" (\"total\")"
+                    .to_string(),
+                "CREATE UNIQUE INDEX CONCURRENTLY \"u_dup\" ON \"sc\".\"item_totals\" (\"n\")"
+                    .to_string(),
+            ],
+            "the live table's statements: drops then adds, each one CONCURRENTLY"
+        );
+
+        let s = Sent {
+            parked: true,
+            ..Default::default()
+        };
+        let e = converge_indexes(&s, "sc", "item_totals", &[], &adds, IndexForm::Concurrently)
+            .await
+            .unwrap_err();
+        assert!(
+            e.downcast_ref::<IndexWait>().is_some(),
+            "a concurrent build that met its lock bound must carry its `IndexWait`, the pass's cue \
+             to pause this index and name what it waited for: {e:#}"
+        );
+        assert!(
+            s.ddl
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d == "DROP INDEX CONCURRENTLY IF EXISTS \"sc\".\"i_total\""),
+            "the INVALID index the abandoned concurrent build left goes at once: {:?}",
+            s.ddl.lock().unwrap()
+        );
+
+        // (b) the shadow table of a build: the same plan in the plain words, and a bound it meets is
+        // the BUILD's failure (the engine retries it), not an index the engine pauses.
+        let s = Sent::default();
+        let refused = converge_indexes(&s, "sc", "item_totals", &drops, &adds, IndexForm::Plain)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "nothing was refused: {refused:?}");
+        assert_eq!(
+            &*s.ddl.lock().unwrap(),
+            &[
+                "DROP INDEX IF EXISTS \"sc\".\"i_gone\"".to_string(),
+                "CREATE INDEX \"i_total\" ON \"sc\".\"item_totals\" (\"total\")".to_string(),
+                "CREATE UNIQUE INDEX \"u_dup\" ON \"sc\".\"item_totals\" (\"n\")".to_string(),
+            ],
+            "the shadow table's statements: the same names, the same order, no CONCURRENTLY \
+             anywhere (#819: a table nobody has read yet waits for no stranger's snapshot)"
+        );
+
+        let s = Sent {
+            parked: true,
+            ..Default::default()
+        };
+        let e = converge_indexes(&s, "sc", "item_totals", &[], &adds, IndexForm::Plain)
+            .await
+            .unwrap_err();
+        assert!(
+            e.downcast_ref::<IndexWait>().is_none(),
+            "the plain form waits for no snapshot and so names no one to wait for: {e:#}"
+        );
+        assert_eq!(
+            &*s.ddl.lock().unwrap(),
+            &["CREATE INDEX \"i_total\" ON \"sc\".\"item_totals\" (\"total\")".to_string()],
+            "a plain build that met its bound is one statement and an error: no `IndexWait` for the \
+             engine to pause on, and no sweep of a leftover a plain build never leaves"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4942,7 +5124,13 @@ mod live {
                 wanted("cv_bad", "\"v\"", true, &["v"]), // `dup` twice: the build is refused
             ];
             let refused = c
-                .converge_declarations(&s, "cv", &["cv_gone".to_string()], &adds)
+                .converge_declarations(
+                    &s,
+                    "cv",
+                    &["cv_gone".to_string()],
+                    &adds,
+                    IndexForm::Concurrently,
+                )
                 .await
                 .unwrap();
             let bad_left = c.invalid_index_on(&s, "cv", "cv_bad").await.unwrap();
@@ -4963,7 +5151,13 @@ mod live {
                 .is_err();
             let inv_visible = c.invalid_index_on(&s, "cv", "cv_inv").await.unwrap();
             let refused_again = c
-                .converge_declarations(&s, "cv", &[], &[wanted("cv_inv", "\"v\"", true, &["v"])])
+                .converge_declarations(
+                    &s,
+                    "cv",
+                    &[],
+                    &[wanted("cv_inv", "\"v\"", true, &["v"])],
+                    IndexForm::Concurrently,
+                )
                 .await
                 .unwrap();
             let inv_swept = c.invalid_index_on(&s, "cv", "cv_inv").await.unwrap();

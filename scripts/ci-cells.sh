@@ -172,11 +172,12 @@ tests/soak.rs                            base lts slow soak soak30
 tests/targets.rs                         base lts slow multi pgall
 tests/regressions.rs                     base lts slow multi
 tests/regressions/*                      base lts slow multi
-# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): six of its cases run
+# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): eight of its cases run
 # over BOTH target families -- sup_hot_units_converge_without_reordering (the hot-unit convergence
 # case the row names), sup_timed_out_writes_are_fenced (the zombie fence, whose PostgreSQL form
-# is pg_terminate_backend) the two dead-target cases of #789 and the two late-row cases of #811 -- so the route is the one tests/indexes.rs, tests/xa.rs and
-# tests/bench_throughput.rs below use. The LEGS line further down keeps every sup_* name in the
+# is pg_terminate_backend), the two dead-target cases of #789, the two late-row cases of #811,
+# sup_a_build_for_one_target_keeps_what_it_buffered and the missed version of #846 -- so the route is the one
+# tests/indexes.rs, tests/xa.rs and tests/bench_throughput.rs below use. The LEGS line further down keeps every sup_* name in the
 # cells (their MySQL-family legs, exactly as before row 9 -- the row names cells, so the cells never
 # --skip them) and hands the same filter to integration-pg, whose step supervisor (postgres target)
 # runs those legs with the views materialized on a PostgreSQL server; where no such server exists
@@ -407,6 +408,12 @@ src/tls.rs                               base groups pg multi pgsrc
 # the lib tests (the cells run them with no server, where they skip). A change here that broke
 # the harness would otherwise ship while both live steps stayed green on the old binary shape.
 src/livetest.rs                          base pg pgsrc
+# the shared cfg(test) wire fake of the answered-ErrorResponse PostgreSQL server (the same fake both
+# supervisor::is_overload and engine::connect::server_gone are judged against): cfg(test)-only, never
+# compiled into the library or the binary. Its consuming tests are the lib unit tests of the supervisor
+# and of the engine slots module: no server needed, they run in the lib binary of the base job, so a
+# change that broke the canned wire could not hide behind those two classifiers staying green.
+src/testutil.rs                          base
 src/pgsrc/*                              base pgsrc
 src/pgoutput*                            base pgsrc
 # replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
@@ -764,7 +771,8 @@ src/lib.rs                               base lts
 # case body over BOTH families (the case_both / with_pg shape of tests/indexes.rs, its
 # pg_target_or_note included): the hot-unit convergence case the row names and the zombie-fence case.
 # The two dead-target cases of #789 and the two of #811 (a row only a target's own
-# retry or build saw) joined them the same way.
+# retry or build saw) joined them the same way, and so did what a build for one target buffers and
+# the one of #846 (a version that went live without a target).
 # The ci.yml step "supervisor (postgres target)" of integration-pg runs them -- mysql84 next to pg17
 # on the full tier and pg19 on the fast one, the pair the throughput leg above uses -- with
 # LAZYVIEW_TEST_STRICT=sup_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is a FAILED test, the
@@ -823,7 +831,10 @@ src/lib.rs                               base lts
 # idx_pg_restart_serves_while_owed_builds_wait (#782) is routed the same way for the same reason: its
 # subject is the index DDL a restarted engine owes a PostgreSQL TARGET. So is
 # idx_pg_open_snapshot_doubles_the_pause (#807): its subject is a CREATE INDEX CONCURRENTLY on one that
-# waits for an older snapshot.
+# waits for an older snapshot. And so is idx_pg_first_build_waits_for_no_stranger (#819): its subject
+# is the index build of a FIRST build on a PostgreSQL TARGET — the statements the new shadow table
+# receives while an unrelated transaction holds an older snapshot — and a MySQL cell has no PostgreSQL
+# server for it at all, so there it could only print a SKIP that STRICT=idx_ turns red.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -842,6 +853,7 @@ chaos               common::                                        none tests/c
 chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
+soak                soak_source_pause                               soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 binlog_stream       *                                               cells cluster
@@ -860,6 +872,7 @@ indexes             idx_pg_interrupted_index_build_converges_after_restart  pg p
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 indexes             idx_pg_open_snapshot_doubles_the_pause          pg pgall
 indexes             idx_pg_index_ddl_lock_wait_does_not_stall_writes  pg pgall
+indexes             idx_pg_first_build_waits_for_no_stranger        pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
@@ -1305,9 +1318,9 @@ explain() {
   echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
   echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
-  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
+  echo "- soak: soak (soak_smoke_30m bounded to 5 min, then soak_source_pause, 2 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the four both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, and the two dead-target cases of #789 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eight both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"

@@ -27,6 +27,13 @@ An upgrade is the setup run of the new build first, then the operations run. Wha
 changes for an operator, and what to do about it, is listed per release in
 [upgrading](upgrading.md).
 
+## Install
+
+The service is one static Linux binary (x86_64 and aarch64) from the
+[releases page](https://github.com/kirmorozov/lazyview/releases), or the distroless Docker image
+(linux/amd64, linux/arm64) at `ghcr.io/kirmorozov/lazyview`. On macOS run the image (native
+linux/arm64 on Apple Silicon); on Windows use WSL 2 with the Linux binary, or Docker.
+
 ## Running with Docker
 
 ```sh
@@ -34,23 +41,28 @@ docker run -d --name lazyview --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 8080:8080 \
   --env-file lazyview.env \
-  ghcr.io/kirmorozov/lazyview:0.1.0
+  ghcr.io/kirmorozov/lazyview:edge
 ```
 
+* **Until the v0.2.0 release, use `edge` in both commands here** (service and setup): the published
+  0.1.0 image has no `setup` command — it fails with ``unknown argument `setup` `` — and mixing a
+  newer setup run with the 0.1.0 service can leave lazyview's tables in a shape the older service
+  does not know. Move both to the release tag with the release.
 * `lazyview.env` holds `NAME=value` lines (`LAZYVIEW_HOST=…`, `LAZYVIEW_USER=…`,
   `LAZYVIEW_PASSWORD=…`, `LAZYVIEW_DATABASE=…`). This keeps the password out of your shell history.
   Docker takes the values literally: no quotes, no `$` expansion.
 * Before the first start of the service, and once per upgrade, run the setup run with the same
   file ([the two runs](#the-two-runs)): `docker run --rm --env-file lazyview.env
-  ghcr.io/kirmorozov/lazyview:0.1.0 setup`. It creates and migrates lazyview's own tables and
+  ghcr.io/kirmorozov/lazyview:edge setup`. It creates and migrates lazyview's own tables and
   validates the definitions; the operations run above creates and alters none of them and refuses
   to start until they exist.
 * The image runs as `65532:65532` and writes no files, so `--read-only`, `--cap-drop ALL` and
   `--security-opt no-new-privileges` work.
 * The endpoint binds `127.0.0.1:8080` inside the container, which is not the host: `-p 8080:8080`
   publishes `/metrics`, `/stats`, `/livez`, `/readyz` and `/startupz` only together with
-  `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` in `lazyview.env`. Before 0.1.0 the default was
-  `0.0.0.0:8080`, so an upgrade that scraped `/metrics` from the host has to add that line once.
+  `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` in `lazyview.env`. Before 0.2.0 the default was
+  `0.0.0.0:8080` — the published 0.1.0 image bound that address — so an upgrade of a container
+  whose `/metrics` the host scraped has to add that line once.
   The image's own `HEALTHCHECK` and `docker exec lazyview /lazyview healthcheck` need nothing: they
   run inside the container.
 * A password can stay out of the environment: `LAZYVIEW_PASSWORD_FILE` names a file the container
@@ -76,12 +88,13 @@ docker run -d --name lazyview --restart unless-stopped \
 
 As Compose services for an existing database — the two runs, so the one-shot setup run comes
 first and the service starts only once it exits `0`
-([docker-compose.example.yml](../docker-compose.example.yml) is this, with a database of its own):
+([docker-compose.example.yml](../docker-compose.example.yml) is this, with a database of its own;
+the `edge` tags below follow the note above and move to the release tag with it):
 
 ```yaml
 services:
   lazyview-setup:                            # the setup run: once, at install and at upgrade
-    image: ghcr.io/kirmorozov/lazyview:0.1.0
+    image: ghcr.io/kirmorozov/lazyview:edge
     command: ["setup"]
     restart: "no"
     healthcheck:
@@ -95,7 +108,7 @@ services:
       LAZYVIEW_PASSWORD: change-me
       LAZYVIEW_DATABASE: lazyview
   lazyview:                                  # the operations run
-    image: ghcr.io/kirmorozov/lazyview:0.1.0
+    image: ghcr.io/kirmorozov/lazyview:edge
     restart: unless-stopped
     depends_on:
       lazyview-setup:
@@ -321,13 +334,17 @@ None of these states holds the binlog reader. A target that stops accepting writ
 failure in its `_lazyview_state` row — `state` and `last_error` on that `(name, target)` — while
 the view's other targets stay current; what it is owed is kept and retried, never dropped and
 never answered by a rebuild of the view. A behind target caught up from its kept keys counts
-one `target_catchups`. What a target owes is normally keys, and it becomes the whole view in three
+one `target_catchups`. What a target owes is normally keys, and it becomes the whole view in four
 cases: its kept keys reached the deadline above; the view was rebuilt on the targets that answer
 anyway, because the change could not be traced to keys — a cascading foreign key the cascade cache
 cannot keep ([foreign keys](views.md#foreign-key-cascades)), a lookup that overflowed, or another
 untraced change — and a target behind at that moment is then owed everything, not the keys the
-flushes named; or a resumed run could not read its rows while replaying what the run before it may
-have written to some targets only ([restart and resume](#restart-and-resume)). Each of the three is
+flushes named; the view was given a new version of its table — a changed definition, or the rows a
+rebuild found without a key — and a target that was behind at that moment had no part in the swap,
+because it was down or the build failed on it, so the units it owed the old table name nothing of
+the new one ([`still_owed`](../src/engine/build.rs)); or a resumed run could not read its rows
+while replaying what the run before it may have written to some targets only
+([restart and resume](#restart-and-resume)). Each of the four is
 paid by the same streamed catch-up build, and it counts one `target_catchups` and logs `target
 caught up` only once that build has been swapped in. Failed writes to PostgreSQL-family targets are
 counted per error class in `target_write_err_reset`, `_closed`, `_terminated`, `_server`, `_connect`
@@ -721,6 +738,12 @@ SELECT id, user, host, time FROM information_schema.PROCESSLIST
  WHERE command LIKE 'Binlog Dump%';                   -- lazyview's replication connection
 ```
 
+A `building` row whose `last_error` is set names a retry lazyview is running by itself, normally
+after a server went away: it needs nobody, and the view's live table keeps serving. `error` is the
+state to act on — it is what the `LazyviewViewsInError` alert keys on
+([Kubernetes](kubernetes.md#metrics)), and [rebuilding a
+view](views.md#rebuilding-a-view) says what a failed rebuild does to the row while it retries.
+
 ## Start modes
 
 | `LAZYVIEW_START_MODE` | behaviour |
@@ -792,6 +815,14 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   A set that cannot be used is refused, never guessed with: the message names it
   (`the saved GTID set "…" leaves no transaction to resume after`, MariaDB says
   `the saved GTID list …`) and the fix is the same as for a purged position below.
+* The set a save writes is the set of transactions the stream had **consumed** when it last stood
+  at a position the saved rows have reached (`ExecutedRenders::marked`,
+  [`src/engine/fence.rs`](../src/engine/fence.rs)): what a restart reads again is the gap between
+  that position and the saved one — the binlog the stream read while the saved position caught up
+  with the boundary the set was taken at, not everything since the source last went quiet. A set
+  never claims more than the position it travels with can back: a save below its boundary takes the
+  older marked set, or the set the row already holds, never the set the stream has run ahead to,
+  because an over-claiming set would let a GTID resume skip changes the views never got.
 * Five things can hold one run back from the set to file-and-offset, each named in the startup line
   `binlog dump anchored on the consumed GTID set` / `… the file and position` (its `held_back`
   field says which): the seeding read's high-water mark is not consumed through yet, so the set
@@ -995,6 +1026,7 @@ position for the views of its own instance.
 | `fatal: TLS CA file … not found` (exit 1) | the path in `LAZYVIEW_TLS_CA` does not exist in the container (mount it) |
 | `saved binlog position … is no longer available on the server` (also in `last_error` of every view) | binlogs were purged while lazyview was down; see [restart and resume](#restart-and-resume) |
 | `the saved GTID set "…" leaves no transaction to resume after`, `the saved GTID set names a source id that is not a uuid: …` | the saved set is unusable, and lazyview refused to ask the server rather than silently restart the stream from its oldest binlog; start once with `LAZYVIEW_START_MODE=rebuild` to begin fresh, or report the row of `_lazyview_status` |
+| `the server no longer has the binlogs the saved GTID set needs (…): the stream goes on from the saved file position, and the set is read from the server again` (warning) | nothing to do: the saved file position is a resume point of its own on the server that wrote it, so the stream continues from it and the set is read from that server again (the line names both the set it left and the position it kept). If it comes back at every start, the source removes binlogs faster than lazyview is ever stopped — compare the line's position with `SHOW BINARY LOGS` and see [restart and resume](#restart-and-resume) |
 | `another replica connected with the same server_id N` | give every lazyview instance and every real replica a unique `LAZYVIEW_SERVER_ID` |
 | `Amazon RDS/Aurora binlog retention is …` (warning) | `CALL mysql.rds_set_configuration('binlog retention hours', 24);` |
 | a view in `error`: ``name `x` already used by row #N`` | the view name of its `CREATE VIEW` statement belongs to row N; rename one of the two views |
@@ -1039,8 +1071,8 @@ position for the views of its own instance.
    (view, target), `access same`, `access changed (stored X, now Y)` or `access new (no state)`.
    A change is not an error — the new binary may plan better — but `access changed` lists the
    views whose routes or traced columns differ from what the running instance stored.
-6. The health and metrics endpoint now binds `127.0.0.1:8080` by default (it used to listen on
-   `0.0.0.0:8080`). A deployment that scrapes `/metrics` from another host must set
+6. From 0.2.0 the health and metrics endpoint binds `127.0.0.1:8080` by default (the published
+   0.1.0 image listened on `0.0.0.0:8080`). A deployment that scrapes `/metrics` from another host must set
    `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` explicitly — and once the endpoint is reachable beyond the
    host, set `LAZYVIEW_HEALTH_TOKEN` (or `LAZYVIEW_HEALTH_TOKEN_FILE`) so `/metrics` and `/stats`
    answer only to `Authorization: Bearer <token>`; the probes stay open. Details:

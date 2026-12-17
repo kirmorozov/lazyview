@@ -114,14 +114,15 @@ Four rules ask the bundle (#57 S4d):
   refusal is lazyview's own and not the server's limit (the live legs named below run both of them,
   which is how that is known).
 
-The analyzer still plans for `analyze::vocab::PLAN_FAMILY` — the MySQL family, since a
-`postgres://` source DSN is refused at config until #57 lands the rest of the source path — so the
-PostgreSQL answers reach a plan only through `analyzer::plan_for`: the lib tests of
-`src/analyzer/tests/group_scope.rs` prove both directions of each rule by asking with the other
-family's bundle and pin `Scoping::MYSQL` byte for byte (a MySQL-family plan is what those answers
-have always produced, so a change to that bundle is a MySQL plan change with its own guard), and
-the live legs of `src/pgsrc/group_scope.rs` measure the PostgreSQL answers on pg17, pg18 and pg19
-(CI's `integration-pgsrc` leg "GROUP BY scoping live SQL leg",
+A definition carries the server family whose SQL it is (`ParsedDef::family`), and its plan carries
+the same one (`ViewPlan::family`). `parse_definition` gives every definition the MySQL family,
+since a `postgres://` source DSN is refused at config until #57 lands the rest of the source path.
+So the PostgreSQL answers reach a plan only in tests that set the family of a parsed definition
+(`plan_for`, [`src/analyzer/tests.rs`](../src/analyzer/tests.rs)): the lib tests of `src/analyzer/tests/group_scope.rs` prove both directions of each rule by asking
+with the other family's bundle and pin `Scoping::MYSQL` byte for byte (a MySQL-family plan is what
+those answers have always produced, so a change to that bundle is a MySQL plan change with its own
+guard), and the live legs of `src/pgsrc/group_scope.rs` measure the PostgreSQL answers on pg17,
+pg18 and pg19 (CI's `integration-pgsrc` leg "GROUP BY scoping live SQL leg",
 `scripts/pgsrc-legs.d/20-group-scope-live-sql.sh`).
 
 Contract: `analyzer::analyze(def, schema, tables, opts) -> Outcome` with `Outcome::Plan`,

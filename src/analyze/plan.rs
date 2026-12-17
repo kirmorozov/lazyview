@@ -258,6 +258,8 @@ pub struct Edge {
 
 #[derive(Debug, Clone)]
 pub struct ViewPlan {
+    /// The server family the statements of this plan are for: the definition's.
+    pub family: crate::dialect::Family,
     pub schema: String,
     pub name: String,
     pub hash: String,

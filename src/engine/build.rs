@@ -5,7 +5,7 @@ use crate::binlog::{self, Position};
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
-    connect_retry_delay, connect_source, connect_target, TARGET_CONNECT_TIMEOUT,
+    connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
@@ -877,13 +877,12 @@ impl Engine {
             n.buffering = false;
             let Some(Catch {
                 layout,
-                first_err,
+                mut first_err,
                 since: handed,
             }) = n.catch.take()
             else {
                 unreachable!("checked above")
             };
-            let mut first_err = first_err.map(|s| anyhow!(s));
             // What the run's own statements cost, from the task's own tally. Not folded into the
             // view's per-refresh statistics: this version does not serve yet, and `note_refresh`
             // belongs to a live refresh's round with its lag and floor bookkeeping (the inline
@@ -918,7 +917,9 @@ impl Engine {
                 .as_ref()
                 .map(|l| Arc::ptr_eq(&l.plan, &n.plan))
                 .unwrap_or(false);
-            let recent = std::mem::take(&mut b.recent);
+            // Kept with the version across its swap: changes that arrive meanwhile are looked up
+            // together with these images ([`Lookback`]).
+            n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
             self.finish_serving(
@@ -931,7 +932,6 @@ impl Engine {
                 was_live_same_plan,
                 false,
                 true,
-                Some(recent),
             )
             .await;
             return;
@@ -1054,7 +1054,7 @@ impl Engine {
                 n.buffering = true;
                 n.catch = Some(Catch {
                     layout: layout.clone(),
-                    first_err: first_err.map(|e| format!("{e:#}")),
+                    first_err,
                     since: since.clone(),
                 });
                 n.task = self
@@ -1121,7 +1121,6 @@ impl Engine {
             was_live_same_plan,
             full_again,
             catch_up,
-            None,
         )
         .await;
     }
@@ -1147,7 +1146,6 @@ impl Engine {
         was_live_same_plan: bool,
         full_again: bool,
         dispatch_swap: bool,
-        recent: Option<Lookback>,
     ) {
         if dispatch_swap {
             // EVERY swap is done off the binlog loop (N-02): the DDL takes seconds on some
@@ -1621,8 +1619,7 @@ impl Engine {
             (a, b) => a.or(b),
         };
         let replan_after = std::mem::take(&mut self.slots[i].replan_after);
-        // The version's lookback, or the one the apply task kept up to date while it ran (N-03).
-        let recent = recent.unwrap_or_else(|| std::mem::take(&mut n.recent));
+        let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
         let mut carried = (pending_ids(&live_dirty, &n.plan), 0);
         match self.slots[i].live.as_mut().filter(|_| n.partial) {
@@ -1651,19 +1648,9 @@ impl Engine {
             }
             None => {
                 let empty = live_dirty.is_empty();
-                // (#214) Targets still behind carry into the new version: the ones that
-                // were swapped in got the complete view and owe nothing (their entries
-                // would only delay a needed `ready`), but a target that was not — it
-                // failed the build or the swap above, or it already lagged — keeps its
-                // entry, or nothing would ever catch it up: it is in none of the version's
-                // targets, and `retry_down` no longer rebuilds onto it.
-                let (mut lag, mut behind) = self.slots[i]
-                    .live
-                    .take()
-                    .map(|l| (l.lag, l.behind))
-                    .unwrap_or_default();
-                lag.retain(|t, _| !swapped.iter().any(|s| s == t));
-                behind.retain(|t, _| !swapped.iter().any(|s| s == t));
+                let s = &mut self.slots[i];
+                let old = s.live.take().map(|l| l.lag).unwrap_or_default();
+                let lag = still_owed(old, &swapped, &s.targets);
                 let table_from = table_from_build(&n.started, n.catalog_head.as_ref());
                 self.slots[i].live = Some(Version {
                     plan: n.plan,
@@ -1674,7 +1661,8 @@ impl Engine {
                     frozen: false,
                     since: if empty { None } else { since },
                     lag,
-                    behind,
+                    // A flagged target was swapped in, or the build failed on it and `down` has it.
+                    behind: BTreeMap::new(),
                     // One read wrote every target of this version.
                     own_reads: BTreeMap::new(),
                     recent,
@@ -2016,15 +2004,35 @@ impl Engine {
                 break;
             }
         }
-        if self
-            .slots
-            .iter()
-            .any(|s| s.error.is_some() || !s.down.is_empty())
-        {
+        if self.slots.iter().any(|s| {
+            // A failure whose retry is enough leaves no `error`, but this mode runs no retry.
+            s.error.is_some() || !s.down.is_empty() || self.failures.contains_key(&s.def_id)
+        }) {
             bail!("some views failed to build; see _lazyview_state");
         }
         Ok(())
     }
+}
+
+/// The lag entries a version takes over from the one it replaces (#214), given the targets it was
+/// `swapped` in on and the `targets` of its definition. A target that was swapped in has the complete
+/// view, and one that the definition no longer lists is owed nothing.
+///
+/// Any other target has the table of the version before. What it owed there were units of that version,
+/// and no list of units names what the new one changed: a new definition, or the rows a rebuild found
+/// without a key. So it owes the whole view (#846). With its units alone it was reported caught up on
+/// the old table, and for good, because catching up also ends the `down` entry that would have had the
+/// table built again. An entry that the bound released stays released ([`Engine::lag_release`]).
+fn still_owed(
+    mut lag: BTreeMap<String, Lag>,
+    swapped: &[String],
+    targets: &[String],
+) -> BTreeMap<String, Lag> {
+    lag.retain(|t, _| !swapped.contains(t) && targets.contains(t));
+    for g in lag.values_mut().filter(|g| !g.shed) {
+        g.owe_whole_view();
+    }
+    lag
 }
 
 /// The build that would give target `t` of slot `s` the whole view it is owed next to the live
@@ -2081,7 +2089,7 @@ async fn dial_target(
     let dial = connect_target(opts, kind, lock_wait_s, row_lock_wait, metrics);
     match tokio::time::timeout(TARGET_CONNECT_TIMEOUT * 3, dial).await {
         Ok(r) => r.with_context(|| format!("connecting to target {t}")),
-        Err(_) => bail!("connecting to target {t}: timed out"),
+        Err(_) => Err(no_answer(format!("connecting to target {t}: timed out"))),
     }
 }
 
@@ -2195,7 +2203,7 @@ pub(super) async fn swap_task(
             .await
             {
                 Ok(r) => r?,
-                Err(_) => bail!("connecting to target {t}: timed out"),
+                Err(_) => return Err(no_answer(format!("connecting to target {t}: timed out"))),
             };
             // A reader holding the old table's metadata lock: the swap waits for it only its
             // own operator setting, `swap_lock_wait_s`, a bounded number of tries
@@ -2961,6 +2969,38 @@ pub(super) mod tests {
         assert!(Engine::view_table_hits(&built, "other", &own, &pos(f3, 4)).is_empty());
         let other = vec![("db".to_string(), format!("{name}__lv_old"))];
         assert!(Engine::view_table_hits(&built, "db", &other, &pos(f3, 4)).is_empty());
+    }
+
+    /// #846: who owes what once a version is live on `t1` alone. `t2` and `t3` were behind and have no
+    /// part in it, `t4` was released by the bound, and the definition no longer lists `t5`.
+    #[test]
+    fn a_version_owes_the_whole_view_to_a_target_it_went_live_without() {
+        let names = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let mut old = BTreeMap::new();
+        for t in ["t1", "t2", "t3", "t4", "t5"] {
+            let mut g = lag(("binlog.000002", 7), t == "t3");
+            g.units.insert_int(21);
+            g.posted.insert_int(21);
+            g.shed = t == "t4";
+            old.insert(t.to_string(), g);
+        }
+        let owed = still_owed(old, &names(&["t1"]), &names(&["t1", "t2", "t3", "t4"]));
+        assert_eq!(
+            owed.keys().collect::<Vec<_>>(),
+            ["t2", "t3", "t4"],
+            "t1 has the version, t5 is no target any more"
+        );
+        for t in ["t2", "t3"] {
+            let g = &owed[t];
+            assert!(g.all && g.units.is_empty() && g.posted.is_empty(), "{t}");
+            assert_eq!(
+                g.since,
+                pos("binlog.000002", 7),
+                "{t} still holds the floor"
+            );
+        }
+        assert!(owed["t3"].down, "a target that was down is still down");
+        assert!(!owed["t4"].all, "an operator's, not a build's");
     }
 
     /// #789: an answer starts a build only when the slot is free, one build at a time, and only for a

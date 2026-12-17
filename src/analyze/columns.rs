@@ -1,5 +1,7 @@
 use super::*;
 use super::{expr::*, parse::*, vocab::*};
+use crate::analyzer::{binary, call, cast, number};
+use sqlparser::ast::{DataType, ExactNumberInfo, TimezoneInfo, TrimWhereField};
 
 /// What an expression's value is, as far as converting it to a column type goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,7 +46,7 @@ fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
 }
 
 /// The kind of value of a generation expression over the columns of `t` (named unqualified).
-fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
+fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
     use ValueKind::*;
     let numeric = |k: ValueKind| match k {
         Num | Dbl | Null => k,
@@ -79,7 +81,7 @@ fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
         }
     };
     match e {
-        Expr::Nested(x) => value_kind(x, t),
+        Expr::Nested(x) => value_kind(x, t, family),
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             let name = match e {
                 Expr::Identifier(i) => ident_name(i),
@@ -97,20 +99,20 @@ fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
             Value::Null => Null,
             _ => Unknown,
         },
-        Expr::Prefixed { value, .. } => match value_kind(value, t) {
+        Expr::Prefixed { value, .. } => match value_kind(value, t, family) {
             Str => Str,
             _ => Unknown,
         },
         Expr::UnaryOp {
             op: UnaryOperator::Minus | UnaryOperator::Plus,
             expr,
-        } => numeric(value_kind(expr, t)),
+        } => numeric(value_kind(expr, t, family)),
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             ..
         } => Num,
         Expr::BinaryOp { left, op, right } => {
-            let (l, r) = (value_kind(left, t), value_kind(right, t));
+            let (l, r) = (value_kind(left, t, family), value_kind(right, t, family));
             match op {
                 BinaryOperator::Plus
                 | BinaryOperator::Minus
@@ -141,25 +143,27 @@ fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
         }
         Expr::Function(f) => {
             let a = args(f);
-            let kinds = |xs: &[Expr]| xs.iter().map(|x| value_kind(x, t)).collect::<Vec<_>>();
+            let kinds = |xs: &[Expr]| {
+                xs.iter()
+                    .map(|x| value_kind(x, t, family))
+                    .collect::<Vec<_>>()
+            };
             // The name groups are the dialect's answer; what a group means for a column's type
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
-                n if crate::dialect::str_functions(PLAN_FAMILY).contains(&n) => Str,
-                n if crate::dialect::numeric_functions(PLAN_FAMILY).contains(&n) => a
+                n if crate::dialect::str_functions(family).contains(&n) => Str,
+                n if crate::dialect::numeric_functions(family).contains(&n) => a
                     .first()
-                    .map(|x| numeric(value_kind(x, t)))
+                    .map(|x| numeric(value_kind(x, t, family)))
                     .unwrap_or(Unknown),
-                n if crate::dialect::num_functions(PLAN_FAMILY).contains(&n) => Num,
-                n if crate::dialect::common_kind_functions(PLAN_FAMILY).contains(&n) => {
+                n if crate::dialect::num_functions(family).contains(&n) => Num,
+                n if crate::dialect::common_kind_functions(family).contains(&n) => {
                     common(kinds(&a))
                 }
-                n if crate::dialect::conditional_functions(PLAN_FAMILY).contains(&n)
-                    && a.len() == 3 =>
-                {
+                n if crate::dialect::conditional_functions(family).contains(&n) && a.len() == 3 => {
                     common(kinds(&a[1..]))
                 }
-                n if crate::dialect::date_functions(PLAN_FAMILY).contains(&n) => Date,
+                n if crate::dialect::date_functions(family).contains(&n) => Date,
                 _ => Unknown,
             }
         }
@@ -170,8 +174,8 @@ fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
         } => common(
             conditions
                 .iter()
-                .map(|w| value_kind(&w.result, t))
-                .chain(else_result.iter().map(|x| value_kind(x, t)))
+                .map(|w| value_kind(&w.result, t, family))
+                .chain(else_result.iter().map(|x| value_kind(x, t, family)))
                 .collect(),
         ),
         Expr::Cast { data_type, .. } => {
@@ -202,8 +206,13 @@ fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
     }
 }
 
-/// How the server converts a value of `kind` (`?`) to `c`'s declared type when it reads a
-/// VIRTUAL column, as SQL; `None` where no exact SQL form is known. Measured on MySQL 8.4 / 26.7 /
+/// The place of the value in a [`virtual_conversion`].
+fn value_place() -> Expr {
+    Expr::value(Value::Placeholder("?".into()))
+}
+
+/// How the server converts a value of `kind` to `c`'s declared type when it reads a VIRTUAL
+/// column, over a [`value_place`]; `None` where no exact SQL form is known. Measured on MySQL 8.4 / 26.7 /
 /// 26.10, Percona 8.4 / 9.7 and MariaDB 10.11 / 13.0 / 13.2 (B1, F1, F2): integer columns round
 /// a DOUBLE half to even (as `CAST(… AS SIGNED)` does) and an exact number or a string half away
 /// from zero (through `DECIMAL(65,0)`), and clip to their range (before the CAST, which wraps an
@@ -215,8 +224,10 @@ fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
 /// prints 9 decimals in the column on MySQL 8.4 and MariaDB, 4 on MySQL 9, 4 by CONVERT
 /// everywhere), a temporal value into a string short enough to cut it, DATE from a string (MySQL
 /// stores zero dates), TEXT / TINYTEXT byte limits, other types.
-fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<String> {
+fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Expr> {
     use ValueKind::*;
+    let int = || DataType::Signed;
+    let decimal = |p, s| DataType::Decimal(ExactNumberInfo::PrecisionAndScale(p, s));
     let ct = &c.column_type;
     let unsigned = ct.contains("unsigned");
     let type_args: Vec<u64> = ct
@@ -231,13 +242,34 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Str
             (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
         }
     };
+    let word = |w: &str| ObjectName(vec![ObjectNamePart::Identifier(Ident::new(w))]);
     let text = |cs: &str, co: &str, len: Option<u64>, trim: bool| {
-        let cast = crate::dialect::mysql::charset_coercion(cs, len);
-        if trim {
-            format!("TRIM(TRAILING ' ' FROM {cast}) COLLATE {co}")
-        } else {
-            format!("{cast} COLLATE {co}")
+        let mut e = Expr::Convert {
+            is_try: false,
+            expr: Box::new(value_place()),
+            data_type: None,
+            charset: Some(word(cs)),
+            target_before_value: false,
+            styles: vec![],
+        };
+        if let Some(n) = len {
+            e = call("LEFT", [e, number(n)]);
         }
+        if trim {
+            e = Expr::Trim {
+                trim_where: Some(TrimWhereField::Trailing),
+                trim_what: Some(Box::new(Expr::value(Value::SingleQuotedString(" ".into())))),
+                expr: Box::new(e),
+                trim_characters: None,
+            };
+        }
+        Expr::Collate {
+            expr: Box::new(e),
+            collation: word(co),
+        }
+    };
+    let clip = |e: Expr, min: i128, max: i128| {
+        call("LEAST", [call("GREATEST", [e, number(min)]), number(max)])
     };
     Some(match c.data_type.as_str() {
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
@@ -253,51 +285,68 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Str
                 // Clipped in the DECIMAL domain, then cast: DECIMAL(65,0) rounds half away from
                 // zero and parses a string like the column, and the CAST never sees a value out
                 // of its range (CAST(… AS SIGNED) of an unsigned value >= 2^63 wraps, F1).
-                Num | Str | Null => format!(
-                    "CAST(LEAST(GREATEST(CAST(? AS DECIMAL(65,0)), {min}), {max}) AS {})",
+                Num | Str | Null => cast(
+                    clip(cast(value_place(), decimal(65, 0)), min, max),
                     if unsigned && bits == 64 {
-                        "UNSIGNED"
+                        DataType::Unsigned
                     } else {
-                        "SIGNED"
-                    }
+                        int()
+                    },
                 ),
                 // A DOUBLE rounds half to even as CAST does; it is clipped first because MySQL
                 // raises ERROR 1690 for a function result out of BIGINT range (F2).
-                Dbl if bits < 64 => format!("CAST(LEAST(GREATEST(?, {min}), {max}) AS SIGNED)"),
-                Dbl if !unsigned => "IF(? >= 9.223372036854775807e18, 9223372036854775807, \
-                     CAST(GREATEST(?, -9.223372036854775808e18) AS SIGNED))"
-                    .into(),
+                Dbl if bits < 64 => cast(clip(value_place(), min, max), int()),
+                Dbl if !unsigned => {
+                    let most = number("9.223372036854775807e18");
+                    let least = number("-9.223372036854775808e18");
+                    call(
+                        "IF",
+                        [
+                            binary(value_place(), BinaryOperator::GtEq, most),
+                            number(i64::MAX),
+                            cast(call("GREATEST", [value_place(), least]), int()),
+                        ],
+                    )
+                }
                 _ => return None,
             }
         }
         "decimal" | "numeric" if matches!(kind, Num | Dbl | Str | Null) => {
             let (p, s) = match type_args.as_slice() {
-                [p, s] => (*p, *s),
+                [p, s] => (*p, i64::try_from(*s).ok()?),
                 [p] => (*p, 0),
                 _ => (10, 0),
             };
-            let cast = format!("CAST(? AS DECIMAL({p},{s}))");
+            let e = cast(value_place(), decimal(p, s));
             if unsigned {
-                format!("GREATEST({cast}, 0)")
+                call("GREATEST", [e, number(0)])
             } else {
-                cast
+                e
             }
         }
         "double" | "real"
             if !unsigned && type_args.is_empty() && matches!(kind, Num | Dbl | Str | Null) =>
         {
-            "CAST(? AS DOUBLE)".into()
+            cast(value_place(), DataType::Double(ExactNumberInfo::None))
         }
         "date" => match kind {
-            Date | Null => "CAST(? AS DATE)".into(),
-            DateTime => "CAST(CAST(? AS DATETIME) AS DATE)".into(),
+            Date | Null => cast(value_place(), DataType::Date),
+            DateTime => cast(
+                cast(value_place(), DataType::Datetime(None)),
+                DataType::Date,
+            ),
             _ => return None,
         },
         "datetime" if matches!(kind, Date | DateTime | Null) => {
-            format!("CAST(? AS DATETIME({}))", type_args.first().unwrap_or(&0))
+            let digits = type_args.first().copied().unwrap_or(0);
+            cast(value_place(), DataType::Datetime(Some(digits)))
         }
         "time" if matches!(kind, DateTime | Time | Null) => {
-            format!("CAST(? AS TIME({}))", type_args.first().unwrap_or(&0))
+            let digits = type_args.first().copied().unwrap_or(0);
+            cast(
+                value_place(),
+                DataType::Time(Some(digits), TimezoneInfo::None),
+            )
         }
         "char" | "varchar" => {
             let (Some(cs), Some(co), Some(&n)) = (&c.charset, &c.collation, type_args.first())
@@ -334,6 +383,7 @@ pub(crate) fn virtual_expansion(
     alias: &str,
     t: &TableInfo,
     c: usize,
+    family: Family,
 ) -> std::result::Result<Expr, String> {
     // Nested VIRTUAL columns are copied per reference (fan-out^depth, F4): the size is measured
     // first, memoized per column, so an expansion past the budget is refused before it is built.
@@ -387,6 +437,7 @@ pub(crate) fn virtual_expansion(
         alias: &str,
         t: &TableInfo,
         c: usize,
+        family: Family,
         depth: usize,
     ) -> std::result::Result<Expr, String> {
         let col = &t.columns[c];
@@ -401,8 +452,8 @@ pub(crate) fn virtual_expansion(
             return Err(unreadable());
         }
         let mut e = parse_sql(&g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
-        let kind = value_kind(&e, t);
-        let conversion = virtual_conversion(col, kind).ok_or_else(|| {
+        let kind = value_kind(&e, t, family);
+        let mut converted = virtual_conversion(col, kind).ok_or_else(|| {
             format!(
                 "VIRTUAL generated column `{}`.`{}` of type {}: no exact SQL conversion of its expression ({kind}) to that type",
                 t.name, col.name, col.column_type
@@ -418,7 +469,7 @@ pub(crate) fn virtual_expansion(
             if let Some(i) = name.and_then(|n| t.col_index(&n)) {
                 let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
                 *x = if nested_virtual {
-                    match expand(alias, t, i, depth + 1) {
+                    match expand(alias, t, i, family, depth + 1) {
                         Ok(v) => v,
                         Err(r) => {
                             failed.get_or_insert(r);
@@ -434,15 +485,20 @@ pub(crate) fn virtual_expansion(
         if let Some(r) = failed {
             return Err(r);
         }
-        let value = match &e {
-            Expr::Nested(_) => e.to_string(),
-            _ => format!("({e})"),
+        let value = match e {
+            Expr::Nested(_) => e,
+            _ => Expr::Nested(Box::new(e)),
         };
-        let sql = conversion.replace('?', &value);
-        let e = parse_sql(&sql, |p| p.parse_expr()).ok_or_else(unreadable)?;
-        Ok(Expr::Nested(Box::new(e)))
+        let place = value_place();
+        let _ = visit_expressions_mut(&mut converted, |x: &mut Expr| {
+            if *x == place {
+                *x = value.clone();
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        Ok(Expr::Nested(Box::new(converted)))
     }
-    expand(alias, t, c, 0)
+    expand(alias, t, c, family, 0)
 }
 
 /// Replaces every reference to a VIRTUAL generated column in the SELECT (and in the top-N
@@ -453,14 +509,17 @@ pub(crate) fn inline_virtual_columns(
     select: &mut Select,
     order_by: Option<&mut OrderBy>,
     scope: &Scope,
+    family: Family,
 ) -> Result<Option<String>> {
     let virtual_of = |e: &Expr| -> Option<(usize, usize)> {
         let (a, c) = scope.resolve(e)?;
         let col = &scope.aliases[a].1.columns[c];
         col.generated.as_ref().filter(|g| !g.stored).map(|_| (a, c))
     };
-    let expansion =
-        |a: usize, c: usize| virtual_expansion(&scope.aliases[a].0, &scope.aliases[a].1, c);
+    let expansion = |a: usize, c: usize| {
+        let (alias, t) = &scope.aliases[a];
+        virtual_expansion(alias, t, c, family)
+    };
     // (Checked as written: the inlined strings carry a COLLATE of their own.)
     let mut collate = false;
     let mut find_collate = |x: &Expr| {
