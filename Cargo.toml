@@ -238,3 +238,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
