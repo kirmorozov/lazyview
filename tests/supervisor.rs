@@ -1600,6 +1600,18 @@ impl Owed {
         Ok(())
     }
 
+    /// Holds the next statement that contains `needle`, in the place of what was held before, and waits
+    /// until one stands there.
+    async fn held_at(&self, needle: &str, what: &str) -> Result<()> {
+        let before = self.far.parked().len();
+        self.far.hold(needle);
+        wait_until(what, t_ready(), || {
+            let is = self.far.parked().len() > before;
+            async move { Ok(is) }
+        })
+        .await
+    }
+
     /// Cuts the connections to `far` until `view` has lost a write. A cut between two writes can be
     /// healed before the next one.
     async fn lose_a_write(&self, view: &str) -> Result<()> {
@@ -1702,16 +1714,18 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
         .await?;
     }
     if build == Build::Crash {
-        let parked = o.far.parked().len();
-        // The build goes on. The next statement that writes to the live table itself is of the flush that
-        // writes what came under the hold.
-        let quote = if o.pgmap.is_empty() { '`' } else { '"' };
-        o.far.hold(&format!("{quote}o_total{quote} ("));
-        wait_until("the flush after the swap to reach far", t_ready(), || {
-            let is = o.far.parked().len() > parked;
-            async move { Ok(is) }
-        })
-        .await?;
+        let (rename, quote) = match o.pgmap.is_empty() {
+            true => ("RENAME TABLE ", '`'),
+            false => (" RENAME TO ", '"'),
+        };
+        // The build goes on and takes in what came under the hold. It stands again at its rename, and
+        // what comes now is in neither table.
+        o.held_at(rename, "the build to reach its rename").await?;
+        let late = o.write().await?;
+        o.flush().await?;
+        // The next statement that writes to the live table itself is of the first flush after the swap.
+        let live = format!("{quote}o_total{quote} (");
+        o.held_at(&live, "the flush after the swap to reach far").await?;
         ensure!(
             o.lines("target caught up") == 1,
             "{}: far was written before its build had landed: {:?}",
@@ -1723,8 +1737,8 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
         o.far.release();
         let saved = soakchaos::saved_position(&o.src).await?;
         ensure!(
-            saved < held,
-            "{}: the saved position {saved} passed {held}, and far never got what came before it",
+            saved < late,
+            "{}: the saved position {saved} passed {late}, and far never got what came before it",
             o.leg
         );
         o.eng = ctx.start_engine(&o.src, &ov_refs(&o.env))?;
@@ -1761,9 +1775,15 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
 }
 
 /// #855, the database is away for longer than `LAZYVIEW_LAG_HOLD_MAX_MS`: source and target are one
-/// server, as in most installations, and every connection of the engine goes to it. When it is back it
-/// takes what it is owed, so no view may be given up for the time it was away.
-async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
+/// server, as in most installations, and every connection of the engine goes to it. It goes while a
+/// write of `view`, made by `change`, stands at it. When it is back it takes what it is owed, so the
+/// view must not be given up for the time it was away.
+async fn owed_through_an_outage(
+    ctx: &Arc<Ctx>,
+    tag: &str,
+    view: &str,
+    change: &str,
+) -> Result<()> {
     const LIMIT: Duration = Duration::from_secs(3);
     let max = LIMIT.as_millis().to_string();
     let ov = [("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str())];
@@ -1771,25 +1791,17 @@ async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
         bail!("the source is always there");
     };
     let log = o.eng.log_path.clone();
-    let of = |view: &str, what: &str| lines_with(&log, &[what, &format!("view={view} ")]);
-    // The flush writes one view after the other. The server goes while the first write stands at it, so
-    // that one is lost and the second finds no server: one view owes its row, the other a key.
-    o.far.hold("`o_total` (");
-    let both = [
-        "START TRANSACTION",
-        "INSERT INTO ow VALUES (3, 11)",
-        "UPDATE hot SET n = n + 1 WHERE id = 1",
-        "COMMIT",
-    ];
-    exec_all(&mut o.c, &both).await?;
-    wait_until("the first write to reach the server", t_ready(), || {
+    let of = |what: &str| lines_with(&log, &[what, &format!("view={view} ")]);
+    o.far.hold(&format!("`{view}` ("));
+    exec(&mut o.c, change).await?;
+    wait_until("the write to reach the server", t_ready(), || {
         let is = !o.far.parked().is_empty();
         async move { Ok(is) }
     })
     .await?;
     o.far.switch(REFUSES);
-    wait_until("both writes to be lost", t_ready(), || {
-        let is = of("o_total", "write failed") > 0 && of("o_hot", "write failed") > 0;
+    wait_until("the write to be lost", t_ready(), || {
+        let is = of("write failed") > 0;
         async move { Ok(is) }
     })
     .await?;
@@ -1802,28 +1814,21 @@ async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
         async move { Ok(is) }
     })
     .await?;
-    let tries = of("o_total", "its catch-up is the streamed build");
+    let tries = of("its catch-up is the streamed build");
     o.far.switch(&o.upstream);
-    let given_up = "its catch-up build never landed";
+    let given_up = || of("its catch-up build never landed");
     wait_until("the server to be caught up", t_catchup(), || {
-        let done = |view| of(view, "target caught up") + of(view, given_up) > 0;
-        let is = done("o_total") && done("o_hot");
+        let is = of("target caught up") + given_up() > 0;
         async move { Ok(is) }
     })
     .await?;
     ctx.log(format!(
-        "{tries} tries to build o_total while the server was away; builds after it was back: o_total {}, \
-         o_hot {}",
-        o.builds(),
-        of("o_hot", " building ") - 1
+        "{view}: {tries} tries to build it while the server was away, {} build(s) in all for the lost write",
+        of(" building ") - 1
     ));
-    let up = [of("o_total", given_up), of("o_hot", given_up)];
     ensure!(
-        up == [0, 0],
-        "the server was away for longer than the limit and is back: o_total was given up {} time(s), \
-         o_hot {} time(s)",
-        up[0],
-        up[1]
+        given_up() == 0,
+        "the server was away for longer than the limit and is back, and {view} was given up"
     );
     wait_ready(&mut o.c, &mut o.eng, &["o_total", "o_hot"], t_ready()).await?;
     o.verify("after the outage").await?;
@@ -1960,12 +1965,20 @@ fn sup_the_hold_limit_spares_a_target_whose_build_landed() {
 }
 
 /// #855, the server of the source and the target is away for longer than the hold limit
-/// ([`owed_through_an_outage`]).
+/// ([`owed_through_an_outage`]), for a view that owes its one row and for one that owes a key.
 #[test]
 fn sup_an_outage_longer_than_the_hold_limit_gives_no_view_up() {
     let name = "sup_an_outage_longer_than_the_hold_limit_gives_no_view_up";
     scenario(name, |ctx| async move {
-        owed_through_an_outage(&ctx, "sup_owed_out").await
+        let legs = [
+            ("o_total", "INSERT INTO ow VALUES (3, 11)"),
+            ("o_hot", "UPDATE hot SET n = n + 1 WHERE id = 1"),
+        ];
+        late_row_legs(legs.map(|(view, change)| {
+            let ctx = ctx.clone();
+            async move { owed_through_an_outage(&ctx, "sup_owed_out", view, change).await }
+        }))
+        .await
     });
 }
 
