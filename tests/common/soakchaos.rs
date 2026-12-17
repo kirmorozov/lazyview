@@ -1386,17 +1386,20 @@ async fn wait_each_ready(eng: &mut Engine, src: &Db, specs: &[ViewSpec]) -> Resu
     while !left.is_empty() {
         eng.check_alive()?;
         let states = view_states(&mut c).await?;
-        let of = |v: &str| states.iter().filter(move |r| r.name == v);
         let before = left.len();
-        left.retain(|v| of(v).next().is_none() || of(v).any(|r| r.state != "ready"));
+        left.retain(|v| {
+            let mut of = states.iter().filter(|r| r.name == *v).peekable();
+            of.peek().is_none() || of.any(|r| r.state != "ready")
+        });
         if left.len() < before {
             moved = Instant::now();
         }
         ensure!(
             moved.elapsed() < stall,
-            "not ready once within {stall:?}: {:?}",
-            left.iter()
-                .flat_map(|v| of(v))
+            "not ready once within {stall:?}: {left:?}; their rows: {:?}",
+            states
+                .iter()
+                .filter(|r| left.contains(r.name.as_str()))
                 .map(|r| format!("{} {} {:?}", r.name, r.state, r.last_error))
                 .collect::<Vec<_>>()
         );
@@ -1482,7 +1485,7 @@ impl Builds {
     }
 
     /// The views of `specs` that are maintained incrementally and were built more often than `most`.
-    fn over(&self, most: u64, specs: &[ViewSpec]) -> Vec<&str> {
+    fn over<'a>(&self, most: u64, specs: &'a [ViewSpec]) -> Vec<&'a str> {
         specs
             .iter()
             .filter(|s| s.kind == Kind::Incremental)
