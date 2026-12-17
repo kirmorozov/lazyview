@@ -27,6 +27,13 @@ An upgrade is the setup run of the new build first, then the operations run. Wha
 changes for an operator, and what to do about it, is listed per release in
 [upgrading](upgrading.md).
 
+## Install
+
+The service is one static Linux binary (x86_64 and aarch64) from the
+[releases page](https://github.com/kirmorozov/lazyview/releases), or the distroless Docker image
+(linux/amd64, linux/arm64) at `ghcr.io/kirmorozov/lazyview`. On macOS run the image (native
+linux/arm64 on Apple Silicon); on Windows use WSL 2 with the Linux binary, or Docker.
+
 ## Running with Docker
 
 ```sh
@@ -34,15 +41,19 @@ docker run -d --name lazyview --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 8080:8080 \
   --env-file lazyview.env \
-  ghcr.io/kirmorozov/lazyview:0.1.0
+  ghcr.io/kirmorozov/lazyview:edge
 ```
 
+* **Until the v0.2.0 release, use `edge` in both commands here** (service and setup): the published
+  0.1.0 image has no `setup` command — it fails with ``unknown argument `setup` `` — and mixing a
+  newer setup run with the 0.1.0 service can leave lazyview's tables in a shape the older service
+  does not know. Move both to the release tag with the release.
 * `lazyview.env` holds `NAME=value` lines (`LAZYVIEW_HOST=…`, `LAZYVIEW_USER=…`,
   `LAZYVIEW_PASSWORD=…`, `LAZYVIEW_DATABASE=…`). This keeps the password out of your shell history.
   Docker takes the values literally: no quotes, no `$` expansion.
 * Before the first start of the service, and once per upgrade, run the setup run with the same
   file ([the two runs](#the-two-runs)): `docker run --rm --env-file lazyview.env
-  ghcr.io/kirmorozov/lazyview:0.1.0 setup`. It creates and migrates lazyview's own tables and
+  ghcr.io/kirmorozov/lazyview:edge setup`. It creates and migrates lazyview's own tables and
   validates the definitions; the operations run above creates and alters none of them and refuses
   to start until they exist.
 * The image runs as `65532:65532` and writes no files, so `--read-only`, `--cap-drop ALL` and
@@ -76,12 +87,13 @@ docker run -d --name lazyview --restart unless-stopped \
 
 As Compose services for an existing database — the two runs, so the one-shot setup run comes
 first and the service starts only once it exits `0`
-([docker-compose.example.yml](../docker-compose.example.yml) is this, with a database of its own):
+([docker-compose.example.yml](../docker-compose.example.yml) is this, with a database of its own;
+the `edge` tags below follow the note above and move to the release tag with it):
 
 ```yaml
 services:
   lazyview-setup:                            # the setup run: once, at install and at upgrade
-    image: ghcr.io/kirmorozov/lazyview:0.1.0
+    image: ghcr.io/kirmorozov/lazyview:edge
     command: ["setup"]
     restart: "no"
     healthcheck:
@@ -95,7 +107,7 @@ services:
       LAZYVIEW_PASSWORD: change-me
       LAZYVIEW_DATABASE: lazyview
   lazyview:                                  # the operations run
-    image: ghcr.io/kirmorozov/lazyview:0.1.0
+    image: ghcr.io/kirmorozov/lazyview:edge
     restart: unless-stopped
     depends_on:
       lazyview-setup:
