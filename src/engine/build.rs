@@ -1648,19 +1648,9 @@ impl Engine {
             }
             None => {
                 let empty = live_dirty.is_empty();
-                // (#214) Targets still behind carry into the new version: the ones that
-                // were swapped in got the complete view and owe nothing (their entries
-                // would only delay a needed `ready`), but a target that was not — it
-                // failed the build or the swap above, or it already lagged — keeps its
-                // entry, or nothing would ever catch it up: it is in none of the version's
-                // targets, and `retry_down` no longer rebuilds onto it.
-                let (mut lag, mut behind) = self.slots[i]
-                    .live
-                    .take()
-                    .map(|l| (l.lag, l.behind))
-                    .unwrap_or_default();
-                lag.retain(|t, _| !swapped.iter().any(|s| s == t));
-                behind.retain(|t, _| !swapped.iter().any(|s| s == t));
+                let s = &mut self.slots[i];
+                let old = s.live.take().map(|l| l.lag).unwrap_or_default();
+                let lag = still_owed(old, &swapped, &s.targets);
                 let table_from = table_from_build(&n.started, n.catalog_head.as_ref());
                 self.slots[i].live = Some(Version {
                     plan: n.plan,
@@ -1671,7 +1661,8 @@ impl Engine {
                     frozen: false,
                     since: if empty { None } else { since },
                     lag,
-                    behind,
+                    // A flagged target was swapped in, or the build failed on it and `down` has it.
+                    behind: BTreeMap::new(),
                     // One read wrote every target of this version.
                     own_reads: BTreeMap::new(),
                     recent,
@@ -2021,6 +2012,27 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// The lag entries a version takes over from the one it replaces (#214), given the targets it was
+/// `swapped` in on and the `targets` of its definition. A target that was swapped in has the complete
+/// view, and one that the definition no longer lists is owed nothing.
+///
+/// Any other target has the table of the version before. What it owed there were units of that version,
+/// and no list of units names what the new one changed: a new definition, or the rows a rebuild found
+/// without a key. So it owes the whole view (#846). With its units alone it was reported caught up on
+/// the old table, and for good, because catching up also ends the `down` entry that would have had the
+/// table built again. An entry that the bound released stays released ([`Engine::lag_release`]).
+fn still_owed(
+    mut lag: BTreeMap<String, Lag>,
+    swapped: &[String],
+    targets: &[String],
+) -> BTreeMap<String, Lag> {
+    lag.retain(|t, _| !swapped.contains(t) && targets.contains(t));
+    for g in lag.values_mut().filter(|g| !g.shed) {
+        g.owe_whole_view();
+    }
+    lag
 }
 
 /// The build that would give target `t` of slot `s` the whole view it is owed next to the live
@@ -2957,6 +2969,38 @@ pub(super) mod tests {
         assert!(Engine::view_table_hits(&built, "other", &own, &pos(f3, 4)).is_empty());
         let other = vec![("db".to_string(), format!("{name}__lv_old"))];
         assert!(Engine::view_table_hits(&built, "db", &other, &pos(f3, 4)).is_empty());
+    }
+
+    /// #846: who owes what once a version is live on `t1` alone. `t2` and `t3` were behind and have no
+    /// part in it, `t4` was released by the bound, and the definition no longer lists `t5`.
+    #[test]
+    fn a_version_owes_the_whole_view_to_a_target_it_went_live_without() {
+        let names = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let mut old = BTreeMap::new();
+        for t in ["t1", "t2", "t3", "t4", "t5"] {
+            let mut g = lag(("binlog.000002", 7), t == "t3");
+            g.units.insert_int(21);
+            g.posted.insert_int(21);
+            g.shed = t == "t4";
+            old.insert(t.to_string(), g);
+        }
+        let owed = still_owed(old, &names(&["t1"]), &names(&["t1", "t2", "t3", "t4"]));
+        assert_eq!(
+            owed.keys().collect::<Vec<_>>(),
+            ["t2", "t3", "t4"],
+            "t1 has the version, t5 is no target any more"
+        );
+        for t in ["t2", "t3"] {
+            let g = &owed[t];
+            assert!(g.all && g.units.is_empty() && g.posted.is_empty(), "{t}");
+            assert_eq!(
+                g.since,
+                pos("binlog.000002", 7),
+                "{t} still holds the floor"
+            );
+        }
+        assert!(owed["t3"].down, "a target that was down is still down");
+        assert!(!owed["t4"].all, "an operator's, not a build's");
     }
 
     /// #789: an answer starts a build only when the slot is free, one build at a time, and only for a

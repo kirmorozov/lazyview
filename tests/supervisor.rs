@@ -1014,6 +1014,29 @@ fn sup_a_lost_target_is_one_line_not_one_per_view() {
     });
 }
 
+/// A schema on a server of `family` for a case's second target, as its handle of that family and its
+/// DSN. `None`: the leg has no PostgreSQL server ([`pg_target_or_note`]).
+async fn far_target(
+    ctx: &Ctx,
+    tag: &str,
+    family: Family,
+) -> Result<Option<(Option<Db>, Option<pg::PgDb>, String)>> {
+    Ok(match family {
+        Family::Mysql => {
+            let db = ctx.new_db(&format!("{tag}_far")).await?;
+            Some((Some(db.clone()), None, db.dsn))
+        }
+        Family::Pg => match pg_target_or_note(ctx, tag) {
+            None => None,
+            Some(server) => {
+                let pgdb = pg::new_pg_db(&server, tag).await?;
+                pg::leg_ran(&ctx.test, family.label(), &server);
+                Some((None, Some(pgdb.clone()), pgdb.dsn))
+            }
+        },
+    })
+}
+
 /// How the target of [`dead_target_case`] comes to owe the whole view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dies {
@@ -1037,19 +1060,8 @@ enum Dies {
 /// owed was kept.
 async fn dead_target_case(ctx: &Arc<Ctx>, tag: &str, family: Family, dies: Dies) -> Result<()> {
     let leg = family.label();
-    let (far, pgdb, base) = match family {
-        Family::Mysql => {
-            let db = ctx.new_db(&format!("{tag}_dead")).await?;
-            (Some(db.clone()), None, db.dsn)
-        }
-        Family::Pg => {
-            let Some(server) = pg_target_or_note(ctx, tag) else {
-                return Ok(());
-            };
-            let pgdb = pg::new_pg_db(&server, tag).await?;
-            pg::leg_ran(&ctx.test, leg, &server);
-            (None, Some(pgdb.clone()), pgdb.dsn)
-        }
+    let Some((far, pgdb, base)) = far_target(ctx, tag, family).await? else {
+        return Ok(());
     };
     let upstream = endpoint::host_port(&base)?;
     let dead = endpoint::Endpoint::bind(&upstream)?;
@@ -1199,6 +1211,246 @@ fn sup_a_dead_targets_catch_up_holds_no_build_slot() {
 fn sup_a_target_dead_at_the_start_holds_no_build_slot() {
     scenario("sup_dead_start", |ctx| async move {
         dead_target_both(&ctx, "sup_dead_start", Dies::Stopped).await
+    });
+}
+
+/// What [`missed_version_case`] does to the target that a version of its view goes live without.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Missed {
+    /// It is down, and owes units, when the definitions change: the builds of the new versions fail
+    /// on it.
+    Definition,
+    /// It dies inside a rebuild it has a part in, and owes units before that rebuild is over.
+    Rebuild,
+    /// It owes units already, so a rebuild leaves it out, and its retry writes those units afterwards.
+    Retry,
+}
+
+/// #846: a version of a view that goes live without one of its targets owes that target the whole view.
+/// `far` owes units at that moment, and no list of units names what the version changed: once it
+/// answers, the units alone must not count as caught up. A target that the definition no longer lists is
+/// owed nothing.
+///
+/// `m_grp` groups `mc`, whose rows of parent `k` (1 to 4) are all of group `10 + k`. A deleted parent
+/// takes them along through a foreign key and the table has no key, so the view is rebuilt, and that
+/// rebuild is what empties the group where the server does not log the cascaded rows. Every step is
+/// held or waited for by its own effect; `far` is a name the case moves ([`endpoint::Endpoint`]).
+async fn missed_version_case(
+    ctx: &Arc<Ctx>,
+    tag: &str,
+    family: Family,
+    missed: Missed,
+) -> Result<()> {
+    let leg = format!("{} {missed:?}", family.label());
+    let Some((far_db, pgdb, base)) = far_target(ctx, tag, family).await? else {
+        return Ok(());
+    };
+    let upstream = endpoint::host_port(&base)?;
+    let far = endpoint::Endpoint::bind(&upstream)?;
+    let src = ctx.new_db(&format!("{tag}_{}", family.label())).await?;
+    let mut c = src.conn().await?;
+    for sql in [
+        "CREATE TABLE mp (id INT PRIMARY KEY)",
+        "CREATE TABLE mc (pid INT NOT NULL, grp INT NOT NULL, v INT NOT NULL, \
+         FOREIGN KEY (pid) REFERENCES mp (id) ON DELETE CASCADE)",
+        "INSERT INTO mp VALUES (1), (2), (3), (4), (9)",
+        "INSERT INTO mc VALUES (1, 11, 7), (2, 12, 7), (3, 13, 7), (4, 14, 7), (9, 1, 5), (9, 2, 7)",
+    ] {
+        exec(&mut c, sql).await?;
+    }
+    let view = |name: &str, kind, cols: &str, cond: &str, targets: &str| {
+        let sql = format!("SELECT grp, COUNT(*) AS n, {cols} FROM mc{cond} GROUP BY grp");
+        ViewSpec::new(name, kind, &sql).with_targets(targets)
+    };
+    let both = "source,far";
+    let names: &[&str] = match missed {
+        Missed::Definition => &["m_grp", "m_cols", "m_mode", "m_gone"],
+        _ => &["m_grp"],
+    };
+    let plain = |name: &&str| view(name, Kind::Incremental, "SUM(v) AS s", "", both);
+    let mut specs: Vec<ViewSpec> = names.iter().map(plain).collect();
+    let mut env = target_env(&[("far", &far.dsn(&base)?)]);
+    for (k, v) in [
+        ("LAZYVIEW_SUPERVISOR", "fixed"),
+        // A rebuild starts in the round that asks for it, whatever cadence a CI leg sets.
+        ("LAZYVIEW_FULL_REFRESH_MS", "0"),
+        // The held statements wait for the case, not for a bound.
+        ("LAZYVIEW_TARGET_TIMEOUT_MS", "120000"),
+    ] {
+        env.push((k.to_string(), v.to_string()));
+    }
+    let tmap: HashMap<String, Db> = far_db.map(|db| ("far".into(), db)).into_iter().collect();
+    let pgmap: HashMap<String, pg::PgDb> = pgdb.map(|db| ("far".into(), db)).into_iter().collect();
+    let (mut eng, ids) = start_with_views(ctx, &src, &specs, &ov_refs(&env)).await?;
+    let what = format!("{leg}: initial");
+    verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
+
+    let log = eng.log_path.clone();
+    // The lines about `far` that say all of `what`, for the view that has the fewest of them.
+    let said = |what: &[&str]| {
+        let of = |name: &&str| {
+            let view = format!("view={name} ");
+            lines_with(&log, &[what, &[view.as_str(), "target=far"]].concat())
+        };
+        names.iter().map(of).min().unwrap_or(0)
+    };
+    let rebuilt = || lines_with(&log, &["rebuilt", "view=m_grp"]);
+    let traced = "INSERT INTO mc VALUES (9, 1, 1)";
+    // The fifth failure in a row reports a target down: of the retry of its units, or of the build that
+    // it is owed instead.
+    let down = || {
+        let units = said(&["lagged target refresh failed", "failures=5 "]);
+        units + said(&["it is reported down"]) > 0
+    };
+
+    match missed {
+        Missed::Definition => {
+            far.switch(REFUSES);
+            exec(&mut c, traced).await?;
+            wait_until("far to be reported down", t_ready(), || {
+                let is = down();
+                async move { Ok(is) }
+            })
+            .await?;
+            // Every row of the old tables is wrong now, and only `m_cols` shows it in its columns: the sum
+            // of the others keeps its name and its type. `m_mode` becomes a full-mode view, and `m_gone`
+            // no longer wants `far`.
+            let (cond, inc) = (" WHERE grp <> 2", Kind::Incremental);
+            let full = format!("{cond} AND NOW() > '2000-01-01'");
+            specs = vec![
+                view("m_grp", inc, "SUM(pid) AS s", cond, both),
+                view("m_cols", inc, "SUM(pid) AS s, MAX(v) AS top", cond, both),
+                view("m_mode", Kind::Full, "SUM(pid) AS s", &full, both),
+                view("m_gone", inc, "SUM(pid) AS s", cond, "source"),
+            ];
+            for s in &specs {
+                let sql = format!(
+                    "UPDATE _lazyview SET definition = {}, targets = '{}' WHERE id = {}",
+                    q(&s.definition),
+                    s.targets.as_deref().unwrap_or_default(),
+                    ids[&s.name]
+                );
+                exec(&mut c, &sql).await?;
+            }
+            let on = tokio::sync::Mutex::new(src.conn().await?);
+            wait_until("the new versions on the source", t_ready(), || {
+                let on = &on;
+                async move {
+                    let of =
+                        |name: &&str| format!("SELECT COUNT(*) AS n FROM {name} WHERE grp = 2");
+                    let of: Vec<String> = names.iter().map(of).collect();
+                    let sql = format!("SELECT SUM(n) FROM ({}) t", of.join(" UNION ALL "));
+                    Ok(scalar_i64(&mut *on.lock().await, &sql).await? == 0)
+                }
+            })
+            .await?;
+            far.switch(&upstream);
+        }
+        Missed::Rebuild => {
+            let before = rebuilt();
+            far.hold("m_grp__lv_new");
+            exec(&mut c, "DELETE FROM mp WHERE id = 1").await?;
+            wait_until("the rebuild to make its table on far", t_ready(), || {
+                let is = !far.parked().is_empty();
+                async move { Ok(is) }
+            })
+            .await?;
+            // From here on the live table's statements wait too, so the flush stands at `far` and the
+            // rebuild cannot end before the flush has noted what `far` owes.
+            far.hold("m_grp");
+            exec(&mut c, traced).await?;
+            let on = tokio::sync::Mutex::new(src.conn().await?);
+            wait_until("the flush to stand at far", t_ready(), || {
+                let on = &on;
+                let live = |s: &String| !s.starts_with("m_grp__lv_new");
+                let stands = far.parked().iter().any(live);
+                async move {
+                    let sql = "SELECT COUNT(*) FROM m_grp WHERE grp = 1 AND n = 2";
+                    Ok(stands && scalar_i64(&mut *on.lock().await, sql).await? == 1)
+                }
+            })
+            .await?;
+            far.switch(REFUSES);
+            far.release();
+            wait_until("the rebuild without far to go live", t_ready(), || {
+                let is = said(&["write failed"]) > 0 && rebuilt() > before;
+                async move { Ok(is) }
+            })
+            .await?;
+            wait_until("far to be reported down", t_ready(), || {
+                let is = down();
+                async move { Ok(is) }
+            })
+            .await?;
+            far.switch(&upstream);
+        }
+        Missed::Retry => {
+            let mut formed = false;
+            // The engine's 10 s connect bound can end the retry first on a loaded host: another parent.
+            for k in 1..=4 {
+                let (claimed, failed) = ("lag refresh claimed", "write failed");
+                let (before, fails) = (rebuilt(), said(&[failed]));
+                far.switch(REFUSES);
+                exec(&mut c, traced).await?;
+                wait_until("the flush to lose its write to far", t_ready(), || {
+                    let is = said(&[failed]) > fails;
+                    async move { Ok(is) }
+                })
+                .await?;
+                let claims = said(&[claimed]);
+                far.silence();
+                wait_until("far's retry to wait for its connect", t_ready(), || {
+                    let is = said(&[claimed]) > claims && far.newest().is_some();
+                    async move { Ok(is) }
+                })
+                .await?;
+                exec(&mut c, &format!("DELETE FROM mp WHERE id = {k}")).await?;
+                wait_until("the rebuild without far to go live", t_ready(), || {
+                    let is = rebuilt() > before;
+                    async move { Ok(is) }
+                })
+                .await?;
+                let wrote = said(&["lag retry wrote its claim"]);
+                far.answer(&upstream);
+                wait_ready_tolerant(&mut c, &mut eng, names, t_ready()).await?;
+                let what = format!("{leg}: parent {k}");
+                verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
+                // The units were written, and what the rebuild added was still owed.
+                formed = said(&["lag retry wrote its claim"]) > wrote;
+                if formed {
+                    break;
+                }
+            }
+            ensure!(
+                formed,
+                "{leg}: no retry of far was still under way after the rebuild"
+            );
+        }
+    }
+    wait_ready_tolerant(&mut c, &mut eng, names, t_ready()).await?;
+    let what = format!("{leg}: far answers again");
+    verify_targets(ctx, &mut eng, &src, &tmap, &pgmap, &specs, &what).await?;
+    let gone = "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'm_gone' AND target = 'far'";
+    ensure!(
+        scalar_i64(&mut c, gone).await? == 0,
+        "{leg}: far is kept as a target of a view whose definition no longer lists it"
+    );
+    c.disconnect().await.ok();
+    eng.stop().await
+}
+
+/// #846 ([`missed_version_case`]) over both target families. A red names every leg that failed.
+#[test]
+fn sup_a_version_that_misses_a_target_owes_it_the_view() {
+    let name = "sup_a_version_that_misses_a_target_owes_it_the_view";
+    scenario(name, |ctx| async move {
+        let all = [Missed::Definition, Missed::Rebuild, Missed::Retry];
+        let legs = Family::ALL.map(|f| all.map(|missed| (f, missed)));
+        late_row_legs(legs.into_iter().flatten().map(|(family, missed)| {
+            let ctx = ctx.clone();
+            async move { missed_version_case(&ctx, "sup_missed", family, missed).await }
+        }))
+        .await
     });
 }
 
@@ -1510,7 +1762,12 @@ const LATE: [&str; 2] = ["l_row", "l_none"];
 
 /// The lines of the engine's log that contain every word of `what`.
 fn log_lines(eng: &Engine, what: &[&str]) -> usize {
-    let text = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    lines_with(&eng.log_path, what)
+}
+
+/// [`log_lines`] for a case that uses the engine meanwhile.
+fn lines_with(log: &std::path::Path, what: &[&str]) -> usize {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
     text.lines()
         .filter(|l| what.iter().all(|w| l.contains(w)))
         .count()
