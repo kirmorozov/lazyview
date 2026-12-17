@@ -675,7 +675,11 @@ impl Engine {
                 self.plan_failed(i, &e).await
             }
             Err(e) => {
-                self.slot_error(i, &e).await;
+                if self.retry_is_enough(i, &e) {
+                    self.slot_building(i, &e).await;
+                } else {
+                    self.slot_error(i, &e).await;
+                }
                 // Transient causes (connection loss, table briefly missing) heal on retry.
                 self.schedule_replan(id, freeze, true);
             }
