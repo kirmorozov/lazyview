@@ -10,7 +10,7 @@ mod common;
 
 use std::sync::Arc;
 
-use anyhow::{bail, ensure};
+use anyhow::{bail, ensure, Result};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
@@ -715,7 +715,7 @@ fn selftest_an_outage_ends_when_every_session_is_replaced() {
         )];
         let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
         let metrics = eng.metrics.clone();
-        let beat = move || Metrics::get(&metrics.gauges.leader_last_beat_ok);
+        let beat = move || lazyview::Metrics::get(&metrics.gauges.leader_last_beat_ok);
         let last = beat();
         wait_until("an answered beat", t_ready(), || {
             let fresh = beat() != last;
