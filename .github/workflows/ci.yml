@@ -1039,6 +1039,20 @@ jobs:
           SET=$(q pxc84-1 "SELECT @@GLOBAL.gtid_executed" | tr -d '\n ')
           echo "node 1 gtid_executed=$SET"
           for n in 1 2 3; do
+            # A replica makes a transaction's effect visible before it records the transaction's
+            # GTID (lv-worker-failover-race, 2026-12-17: 198 of 200 observations on the async pair
+            # showed the writer's row while the reader's gtid_executed still lacked its UUID:seq),
+            # so ONE look at a member's gtid_executed is not a bound on it: it can read short on a
+            # member that already serves the write, and the subset line below would then be a coin
+            # flip that has been green so far by luck. Ask the member to wait for the set first,
+            # the same wait the async pair's wiring step asks of its reader ("... never reached
+            # $SET", line 486), and name the node's own set when it never gets there. On node 1 the
+            # wait answers 0 at once: a server has always executed its own set.
+            if [ "$(q pxc84-$n "SELECT WAIT_FOR_EXECUTED_GTID_SET('$SET', 60)")" != 0 ]; then
+              own=$(q pxc84-$n "SELECT @@GLOBAL.gtid_executed" | tr -d '\n ')
+              echo "::error::pxc84-$n never reached $SET (its own gtid_executed=$own): a cursor saved on any member could not resume on it"
+              exit 1
+            fi
             [ "$(q pxc84-$n "SELECT GTID_SUBSET('$SET', @@GLOBAL.gtid_executed)")" = 1 ] || { echo "::error::pxc84-$n does not cover $SET: a cursor saved on any member could not resume on it"; exit 1; }
           done
           for n in 2 3; do
