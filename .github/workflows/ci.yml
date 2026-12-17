@@ -2464,13 +2464,13 @@ jobs:
         # The same output is also teed into $LV_TEST_LOGS so the job's skip guard step below sees
         # this suite too: a printed SKIP or an ignored libtest count fails the job there (no allowlist).
         # R (PR #307, the kill-recovery suite), the chaos_recovery entry of the filter list in the
-        # script below. Two of its five tests print SKIP in every group cell because this cell has
+        # script below. Two of its six tests print SKIP in every group cell because this cell has
         # no toxiproxy daemon (LAZYVIEW_TEST_TOXI unset, so m3's reset_peer cut has no link to arm)
         # and no PostgreSQL target (LAZYVIEW_TEST_PG_DSNS unset, so the two-target kill has no
         # second family); under #285's job-ending skip guard a printed SKIP is a red. They are
         # filtered here by test NAME -- the same subject-filter shape as soak_smoke_30m /
         # chaos_tgt_pg_ in the list below: the binary stays auto-discovered in the catch-all, so
-        # m1_sigkill_at_seeded_kill_points, m1_crash_loop and m2_pull_the_plug run for real against
+        # m1_sigkill_at_seeded_kill_points, m1_crash_loop and the two m2 tests run for real against
         # this group's servers (neither needs the daemon nor PG), and a test added tomorrow still
         # surfaces and skips VISIBLY (red, as #285 asks) instead of vanishing. Where the two run for
         # real -- both steps set LAZYVIEW_TEST_STRICT=rec_, so a SKIP there is a FAILED test, and

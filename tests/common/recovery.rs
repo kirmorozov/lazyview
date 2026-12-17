@@ -802,6 +802,14 @@ type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
 /// only witness of it: every MySQL command it swallows is kept, worded, for [`SilentLink::heard`]
 /// — whether or not the process that sent it is still alive to be scraped.
 ///
+/// One command is no news: the execute of a statement whose prepare was the connection's last command
+/// before the silence. The engine asked its write gate before it began that statement, and a freeze can
+/// fall between the two packets (CI run 49950411419, mariadb131); no gate can take the second one back.
+/// So that execute, at most one per connection, goes on to the server, and [`SilentLink::finished`]
+/// keeps the server's answer: the `epoch` in its `WHERE` has to make it match no row. An execute of a
+/// statement that was prepared earlier begins anew and is heard like everything else, although a freeze
+/// between the gate and that one packet would look the same.
+///
 /// Why M2 needs it: `SIGSTOP` alone freezes the process but not its kernel, which still takes the
 /// server's close of the expired lock session and hands it over at `SIGCONT`, so the woken beat fails
 /// within microseconds and the window in which only the write gate can stop a flush is a scheduler's
@@ -815,29 +823,64 @@ pub struct SilentLink {
     listen: u16,
     generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     heard: Shared<Vec<String>>,
+    finished: Shared<Vec<Finished>>,
+    hold: std::sync::Arc<Hold>,
     conns: Shared<Vec<tokio::task::JoinHandle<()>>>,
     accept: tokio::task::JoinHandle<()>,
+}
+
+/// A statement begun before the silence and executed after it ([`SilentLink::finished`]).
+#[derive(Debug, Clone)]
+pub struct Finished {
+    pub sql: String,
+    /// What the server answered, once it has: `Rows matched: 0  Changed: 0  Warnings: 0`.
+    pub answer: Option<String>,
+}
+
+/// The answer to one prepare, kept back on purpose ([`SilentLink::hold_prepare`]).
+struct Hold {
+    /// Part of the statement's text; taken by the first prepare that has it.
+    of: std::sync::Mutex<Option<String>>,
+    at: tokio::sync::watch::Sender<HoldAt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HoldAt {
+    Open,
+    Held,
+    Released,
+    Delivered,
 }
 
 impl SilentLink {
     /// Listens on a loopback port and forwards each connection to `db`'s server.
     pub async fn start(db: &Db) -> Result<SilentLink> {
-        use std::sync::atomic::Ordering;
         let o = mysql_async::Opts::from_url(&db.dsn).context("the DSN the link forwards to")?;
-        let upstream = format!("{}:{}", o.ip_or_hostname(), o.tcp_port());
+        SilentLink::to(format!("{}:{}", o.ip_or_hostname(), o.tcp_port())).await
+    }
+
+    async fn to(upstream: String) -> Result<SilentLink> {
+        use std::sync::atomic::Ordering;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .context("bind the silent link's listener")?;
         let listen = l.local_addr().context("the silent link's port")?.port();
         let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let heard: Shared<Vec<String>> = Default::default();
+        let finished: Shared<Vec<Finished>> = Default::default();
+        let hold = std::sync::Arc::new(Hold {
+            of: Default::default(),
+            at: tokio::sync::watch::Sender::new(HoldAt::Open),
+        });
         let conns: Shared<Vec<tokio::task::JoinHandle<()>>> = Default::default();
         let (g, h, c) = (generation.clone(), heard.clone(), conns.clone());
+        let (f, held) = (finished.clone(), hold.clone());
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = l.accept().await {
                 // The generation this connection belongs to: a silence ends it, not the ones after.
                 let born = g.load(Ordering::SeqCst);
                 let (g, h, upstream) = (g.clone(), h.clone(), upstream.clone());
+                let (f, held) = (f.clone(), held.clone());
                 let task = tokio::spawn(async move {
                     let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
                         return;
@@ -846,8 +889,17 @@ impl SilentLink {
                     let (sr, sw) = server.into_split();
                     let wire: Shared<Wire> = Default::default();
                     tokio::join!(
-                        silent_pipe(cr, sw, born, g.clone(), wire.clone(), Some(h)),
-                        silent_pipe(sr, cw, born, g, wire, None)
+                        silent_pipe(
+                            cr,
+                            sw,
+                            born,
+                            g.clone(),
+                            wire.clone(),
+                            Side::Engine(h),
+                            &f,
+                            &held
+                        ),
+                        silent_pipe(sr, cw, born, g, wire, Side::Server, &f, &held)
                     );
                 });
                 c.lock().unwrap().push(task);
@@ -857,6 +909,8 @@ impl SilentLink {
             listen,
             generation,
             heard,
+            finished,
+            hold,
             conns,
             accept,
         })
@@ -886,6 +940,45 @@ impl SilentLink {
     pub fn heard(&self) -> Vec<String> {
         self.heard.lock().unwrap().clone()
     }
+
+    /// The statements the engine had begun before the silence and executed after it.
+    pub fn finished(&self) -> Vec<Finished> {
+        self.finished.lock().unwrap().clone()
+    }
+
+    /// Closes every connection open through the link, so that the engine opens new ones, on which no
+    /// statement has been prepared yet.
+    pub fn cut(&self) {
+        for h in self.conns.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+
+    /// Keeps back the server's answer to the next prepare of a statement with `part` in its text: the
+    /// engine then stands between the prepare and the execute until [`SilentLink::release`].
+    pub fn hold_prepare(&self, part: &str) {
+        *self.hold.of.lock().unwrap() = Some(part.to_string());
+    }
+
+    /// Waits until such an answer is kept back.
+    pub async fn held(&self, bound: Duration) -> Result<()> {
+        self.hold_reaches(HoldAt::Held, bound).await
+    }
+
+    /// Hands the answer over: it is in the engine's socket when this returns, read or not.
+    pub async fn release(&self, bound: Duration) -> Result<()> {
+        self.hold.at.send_replace(HoldAt::Released);
+        self.hold_reaches(HoldAt::Delivered, bound).await
+    }
+
+    async fn hold_reaches(&self, at: HoldAt, bound: Duration) -> Result<()> {
+        let mut now = self.hold.at.subscribe();
+        tokio::time::timeout(bound, now.wait_for(|x| *x == at))
+            .await
+            .with_context(|| format!("the kept answer was not {at:?} within {bound:?}"))?
+            .context("the link is gone")?;
+        Ok(())
+    }
 }
 
 impl Drop for SilentLink {
@@ -905,20 +998,35 @@ struct Wire {
     /// The text of a `COM_STMT_PREPARE` whose answer has not come back yet.
     asked: Option<String>,
     prepared: std::collections::HashMap<u32, String>,
+    /// The text of the last prepare while no other command has followed it: the statement a freeze at
+    /// this moment would cut in two.
+    begun: Option<String>,
+    /// The [`Finished`] statement whose answer is next.
+    answering: Option<usize>,
 }
 
-/// One direction of a [`SilentLink`] connection; `heard` is set on the client's. Until the silence
-/// it forwards every byte and reads the MySQL packets as they pass (a 3-byte length, a sequence id,
-/// the payload) for the [`Wire`]. After it, what arrives — bytes or the close — is lost on the way
-/// and both ends are held open: the peer reads nothing, ever. The client's direction still reads
-/// the lost bytes, and every command in them is kept, worded, in `heard`.
+/// Whose bytes a [`silent_pipe`] reads; the engine's come with the list its lost commands go to.
+enum Side {
+    Engine(Shared<Vec<String>>),
+    Server,
+}
+
+/// One direction of a [`SilentLink`] connection. Until the silence it forwards every byte and reads
+/// the MySQL packets as they pass (a 3-byte length, a sequence id, the payload) for the [`Wire`].
+/// After it, what arrives — bytes or the close — is lost on the way and both ends are held open: the
+/// peer reads nothing, ever. The engine's direction still reads the lost bytes, and every command in
+/// them is kept, worded, in its list, but for the execute that completes a statement
+/// ([`SilentLink::finished`]): that one is forwarded, and the server's direction reads its answer.
+#[allow(clippy::too_many_arguments)]
 async fn silent_pipe(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     born: u64,
     now: std::sync::Arc<std::sync::atomic::AtomicU64>,
     wire: Shared<Wire>,
-    heard: Option<Shared<Vec<String>>>,
+    side: Side,
+    finished: &Shared<Vec<Finished>>,
+    hold: &Hold,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = vec![0u8; 16 * 1024];
@@ -926,43 +1034,85 @@ async fn silent_pipe(
     loop {
         let n = from.read(&mut buf).await.unwrap_or(0);
         let silenced = now.load(std::sync::atomic::Ordering::SeqCst) != born;
-        if n > 0 && (heard.is_some() || !silenced) {
-            unread.extend_from_slice(&buf[..n]);
+        unread.extend_from_slice(&buf[..n]);
+        let mut through = Vec::new();
+        let mut keep_back = false;
+        for (seq, payload) in mysql_packets(&mut unread) {
             let mut w = wire.lock().unwrap();
-            for (seq, payload) in mysql_packets(&mut unread) {
-                match &heard {
-                    Some(h) if silenced && seq == 0 => {
-                        if let Some(said) = command_words(&payload, &w) {
-                            h.lock().unwrap().push(said);
+            match &side {
+                Side::Engine(heard) if seq == 0 => {
+                    let Some(said) = command_words(&payload, &w) else {
+                        continue;
+                    };
+                    let begun = w.begun.take();
+                    match begun.filter(|sql| said == execute_words(sql)) {
+                        Some(sql) if silenced => {
+                            let mut f = finished.lock().unwrap();
+                            w.answering = Some(f.len());
+                            f.push(Finished { sql, answer: None });
+                            through = mysql_packet(seq, &payload);
                         }
-                    }
-                    Some(_) if seq == 0 && payload.first() == Some(&0x16) => {
-                        w.asked = Some(sql_text(&payload[1..]));
-                    }
-                    // The first answer to a prepare: `0x00`, then the statement id.
-                    None if seq == 1 && w.asked.is_some() => {
-                        let sql = w.asked.take().unwrap_or_default();
-                        if payload.len() >= 5 && payload[0] == 0x00 {
-                            let id = u32::from_le_bytes([
-                                payload[1], payload[2], payload[3], payload[4],
-                            ]);
-                            w.prepared.insert(id, sql);
+                        _ if silenced => heard.lock().unwrap().push(said),
+                        _ if payload[0] == COM_STMT_PREPARE => {
+                            w.asked = Some(sql_text(&payload[1..]));
+                            w.begun = w.asked.clone();
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Side::Server if silenced => {
+                    if let Some(i) = w.answering.take() {
+                        let all = String::from_utf8_lossy(&payload);
+                        let info = all.find("Rows matched").map_or(&*all, |at| &all[at..]);
+                        finished.lock().unwrap()[i].answer = Some(info.to_string());
+                    }
+                }
+                // The first answer to a prepare: `0x00`, then the statement id.
+                Side::Server if seq == 1 && w.asked.is_some() => {
+                    let sql = w.asked.take().unwrap_or_default();
+                    if payload.len() >= 5 && payload[0] == 0x00 {
+                        let mut of = hold.of.lock().unwrap();
+                        if of.as_ref().is_some_and(|part| sql.contains(part)) {
+                            *of = None;
+                            keep_back = true;
+                        }
+                        let id =
+                            u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                        w.prepared.insert(id, sql);
+                    }
+                }
+                _ => {}
             }
         }
         if silenced {
-            if heard.is_some() && n > 0 {
-                continue;
+            if n == 0 || (!through.is_empty() && to.write_all(&through).await.is_err()) {
+                std::future::pending::<()>().await;
             }
-            std::future::pending::<()>().await;
+            continue;
+        }
+        if keep_back {
+            let mut at = hold.at.subscribe();
+            hold.at.send_replace(HoldAt::Held);
+            if at.wait_for(|x| *x == HoldAt::Released).await.is_err() {
+                return;
+            }
         }
         if n == 0 || to.write_all(&buf[..n]).await.is_err() {
             return;
         }
+        if keep_back {
+            hold.at.send_replace(HoldAt::Delivered);
+        }
     }
+}
+
+const COM_STMT_PREPARE: u8 = 0x16;
+
+fn mysql_packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = (payload.len() as u32).to_le_bytes()[..3].to_vec();
+    out.push(seq);
+    out.extend_from_slice(payload);
+    out
 }
 
 /// The packets complete in `bytes`, drained as `(sequence id, payload)`; a packet that has not fully
@@ -988,17 +1138,23 @@ fn sql_text(p: &[u8]) -> String {
     String::from_utf8_lossy(p).chars().take(160).collect()
 }
 
-/// A client command, worded for [`SilentLink::heard`]; `None` for `COM_QUIT`, a goodbye.
+fn execute_words(sql: &str) -> String {
+    format!("COM_STMT_EXECUTE `{sql}`")
+}
+
+/// A client command, worded for [`SilentLink::heard`]; `None` for the two that ask the server for
+/// nothing: `COM_QUIT`, a goodbye, and `COM_STMT_CLOSE`, with which the driver's statement cache drops
+/// an old entry, also between a prepare and its execute.
 fn command_words(payload: &[u8], w: &Wire) -> Option<String> {
     let c = *payload.first()?;
     Some(match c {
-        0x01 => return None,
+        0x01 | 0x19 => return None,
         0x03 => format!("COM_QUERY `{}`", sql_text(&payload[1..])),
-        0x16 => format!("COM_STMT_PREPARE `{}`", sql_text(&payload[1..])),
+        COM_STMT_PREPARE => format!("COM_STMT_PREPARE `{}`", sql_text(&payload[1..])),
         0x17 if payload.len() >= 5 => {
             let id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
             match w.prepared.get(&id) {
-                Some(sql) => format!("COM_STMT_EXECUTE `{sql}`"),
+                Some(sql) => execute_words(sql),
                 None => format!("COM_STMT_EXECUTE of statement {id}"),
             }
         }
@@ -1263,4 +1419,104 @@ pub fn takeover_mechanism(log: &str) -> &'static str {
 /// killed process's peak RSS).
 pub fn measured(what: impl AsRef<str>) {
     engineproc::measured(what);
+}
+
+#[cfg(test)]
+mod silent_link_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that gives the statements it prepares the ids 1, 2, … and answers every execute with
+    /// "no row matched".
+    async fn server() -> Result<String> {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let at = l.local_addr()?.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let (mut buf, mut unread, mut id) = ([0u8; 1024], Vec::new(), 0u32);
+                    while let Ok(n @ 1..) = c.read(&mut buf).await {
+                        unread.extend_from_slice(&buf[..n]);
+                        for (_, p) in mysql_packets(&mut unread) {
+                            let mut answer = vec![0u8];
+                            if p[0] == COM_STMT_PREPARE {
+                                id += 1;
+                                answer.extend_from_slice(&id.to_le_bytes());
+                            } else {
+                                answer.extend_from_slice(
+                                    b"\0\0\x02\0\0\0(Rows matched: 0  Changed: 0  Warnings: 0",
+                                );
+                            }
+                            let _ = c.write_all(&mysql_packet(1, &answer)).await;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(at)
+    }
+
+    async fn say(c: &mut tokio::net::TcpStream, command: u8, rest: &[u8]) -> Result<()> {
+        let payload = [&[command][..], rest].concat();
+        Ok(c.write_all(&mysql_packet(0, &payload)).await?)
+    }
+
+    async fn prepare(c: &mut tokio::net::TcpStream, sql: &str) -> Result<()> {
+        say(c, COM_STMT_PREPARE, sql.as_bytes()).await?;
+        Ok(c.read_exact(&mut [0u8; 9]).await.map(|_| ())?)
+    }
+
+    /// What may cross the silence is exactly the execute of the statement prepared last, once. All
+    /// else a woken engine sends is heard: the same execute again, one of a statement prepared
+    /// earlier, a new prepare; and on a connection that stood between two statements, every execute.
+    #[tokio::test]
+    async fn only_the_statement_cut_in_two_crosses_the_silence() -> Result<()> {
+        let link = SilentLink::to(server().await?).await?;
+        let mut cut = tokio::net::TcpStream::connect(("127.0.0.1", link.listen)).await?;
+        prepare(&mut cut, "first").await?;
+        prepare(&mut cut, "second").await?;
+        let mut whole = tokio::net::TcpStream::connect(("127.0.0.1", link.listen)).await?;
+        prepare(&mut whole, "third").await?;
+        say(&mut whole, 0x17, &1u32.to_le_bytes()).await?;
+        whole.read_exact(&mut [0u8; 8]).await?;
+        link.silence();
+
+        for id in [2u32, 2, 1] {
+            say(&mut cut, 0x17, &id.to_le_bytes()).await?;
+        }
+        say(&mut cut, 0x19, &1u32.to_le_bytes()).await?;
+        say(&mut cut, COM_STMT_PREPARE, b"fourth").await?;
+        wait_until("the first connection's commands", T, || {
+            let done =
+                link.heard().len() >= 3 && link.finished().iter().any(|f| f.answer.is_some());
+            async move { Ok(done) }
+        })
+        .await?;
+        say(&mut whole, 0x17, &1u32.to_le_bytes()).await?;
+        wait_until("the second connection's command", T, || {
+            let done = link.heard().len() >= 4;
+            async move { Ok(done) }
+        })
+        .await?;
+
+        assert_eq!(
+            link.heard(),
+            [
+                "COM_STMT_EXECUTE `second`",
+                "COM_STMT_EXECUTE `first`",
+                "COM_STMT_PREPARE `fourth`",
+                "COM_STMT_EXECUTE `third`"
+            ]
+        );
+        let f = link.finished();
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].sql, "second");
+        assert_eq!(
+            f[0].answer.as_deref(),
+            Some("Rows matched: 0  Changed: 0  Warnings: 0")
+        );
+        Ok(())
+    }
+
+    const T: Duration = Duration::from_secs(20);
 }

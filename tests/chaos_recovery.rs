@@ -150,6 +150,29 @@ async fn status_epoch(db: &Db) -> Result<i64> {
     Ok(e)
 }
 
+/// The saved position and the state rows, as the server has them.
+async fn control_rows(db: &Db) -> Result<(Position, Vec<Vec<Option<String>>>)> {
+    let mut c = db.conn().await?;
+    let status = rows(
+        &mut c,
+        "SELECT `binlog_file`, `binlog_pos` FROM `_lazyview_status` WHERE `instance_id` = 'test'",
+    )
+    .await?;
+    let at = status.first().context("no status row")?;
+    let cell = |i: usize| at[i].clone().unwrap_or_default();
+    let pos = Position {
+        file: cell(0),
+        pos: cell(1).parse().context("binlog_pos")?,
+    };
+    let state = rows(
+        &mut c,
+        "SELECT `name`, `target`, `state`, `last_error` FROM `_lazyview_state` ORDER BY `name`, `target`",
+    )
+    .await?;
+    c.disconnect().await.ok();
+    Ok((pos, state))
+}
+
 /// The four reasons the engine's reader says a binlog stream came back for, and no others: a cut
 /// that lands moves these and nothing else does (F6 — a scenario whose fault never reached the
 /// counters is a broken test, not a recovered system).
@@ -463,7 +486,20 @@ fn m1_crash_loop_each_kill_lands_during_the_previous_recovery() {
 
 #[test]
 fn m2_pull_the_plug_sigstop_takeover() {
-    scenario("rec_m2_stop", |ctx| async move {
+    sigstop_takeover(false);
+}
+
+/// The same with the freeze where it can do the most: between the two packets of a position save, the
+/// prepare answered and the execute not yet sent. The engine asked its write gate before the first, so
+/// the second goes out on the wake, after the takeover, and only the `epoch` in its `WHERE` is left to
+/// stop it (CI run 49950411419 met this order by chance).
+#[test]
+fn m2_sigstop_between_prepare_and_execute() {
+    sigstop_takeover(true);
+}
+
+fn sigstop_takeover(mid_statement: bool) {
+    scenario("rec_m2_stop", move |ctx| async move {
         let seed = ctx.sub_seed("m2");
         let (db, views) = setup(&ctx, "rec_m2", seed, true).await?;
         let mut table = Table::default();
@@ -491,11 +527,31 @@ fn m2_pull_the_plug_sigstop_takeover() {
         // writes after the takeover is the defect, not a race with the workload.
         let backlog = burst(&db, seed, 1500).await?;
         recovery::wait_kill_point(&old, KillPoint::Steady, &backlog, &None, T_STREAM).await?;
+        if mid_statement {
+            // A new session has prepared nothing yet, so its next position save has both packets. The
+            // write that makes one due is to a table no view reads: no row of a view moves with it.
+            meta_link.hold_prepare("SET `binlog_file` = ?, `binlog_pos` = ? WHERE");
+            meta_link.cut();
+            let mut c = db.conn().await?;
+            exec_all(
+                &mut c,
+                &[
+                    "CREATE TABLE nobody_reads (id INT PRIMARY KEY)",
+                    "INSERT INTO nobody_reads VALUES (1)",
+                ],
+            )
+            .await?;
+            c.disconnect().await.ok();
+            meta_link.held(T_BOOT).await?;
+        }
         let quiet = WriteCounters::of(&old.scrape().await?);
         let epoch0 = status_epoch(&db).await?;
 
         old.freeze()?;
         recovery::wait_frozen(old.pid(), Duration::from_secs(5)).await?;
+        if mid_statement {
+            meta_link.release(T_BOOT).await?;
+        }
         // Its control links die with it, before the server's lease runs out: the close of the
         // expired lock session never reaches it.
         lock_link.silence();
@@ -545,6 +601,7 @@ fn m2_pull_the_plug_sigstop_takeover() {
         // deadline. A flush cycle counts even when it wrote no row: the cycle is where the
         // refreshes, the state rows and the position save are issued, and the gate it passed is
         // the one that must have been shut since the lease ran out (#472).
+        let (held_pos, held_rows) = control_rows(&db).await?;
         old.resume()?;
         let t0 = Instant::now();
         let (q_rows, q_flushes) = (quiet.rows, quiet.flushes);
@@ -625,6 +682,40 @@ fn m2_pull_the_plug_sigstop_takeover() {
         let _ = old.wait_exit(Duration::from_secs(20));
         // Gone now (or killed): what it sent on its way out was witnessed too.
         silent_on_meta(&meta_link)?;
+        // What it had begun before the freeze, at most one statement, reached the server, and the
+        // server says that it matched no row. So the control rows are the replacement's, as before.
+        let one = if mid_statement { 1..=1 } else { 0..=1 };
+        wait_until(
+            "the server's answer to the completed statement",
+            T_FENCE,
+            || {
+                let f = meta_link.finished();
+                let done = one.contains(&f.len()) && f.iter().all(|f| f.answer.is_some());
+                async move { Ok(done) }
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "expected {one:?} statements, got {:?}",
+                meta_link.finished()
+            )
+        })?;
+        for f in meta_link.finished() {
+            ctx.log(format!("completed after the takeover: {f:?}"));
+            ensure!(
+                f.answer
+                    .as_deref()
+                    .is_some_and(|a| a.starts_with("Rows matched: 0 ")),
+                "the replaced instance's statement reached a row after the takeover: {f:?}"
+            );
+        }
+        let (pos, rows) = control_rows(&db).await?;
+        ensure!(
+            pos >= held_pos && rows == held_rows && status_epoch(&db).await? == epoch1,
+            "the control rows are not the replacement's any more: {held_pos} {held_rows:?}, now {pos} \
+             {rows:?}"
+        );
         recovery::assert_views_exact(&db, &views).await?;
         let s = next.scrape().await?;
         recovery::assert_first_builds(
