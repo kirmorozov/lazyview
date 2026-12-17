@@ -1764,7 +1764,7 @@ async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) 
 /// server, as in most installations, and every connection of the engine goes to it. When it is back it
 /// takes what it is owed, so no view may be given up for the time it was away.
 async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
-    const LIMIT: Duration = Duration::from_secs(5);
+    const LIMIT: Duration = Duration::from_secs(3);
     let max = LIMIT.as_millis().to_string();
     let ov = [("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str())];
     let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
@@ -1796,8 +1796,9 @@ async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
     let lost = std::time::Instant::now();
     o.far.release();
     o.write().await?;
-    wait_until("the hold limit to pass", LIMIT * 2, || {
-        let is = lost.elapsed() > LIMIT;
+    // Far past it, so attempts that the outage itself fails would show: two of them give a target up.
+    wait_until("the hold limit to pass three times", LIMIT * 4, || {
+        let is = lost.elapsed() > LIMIT * 3;
         async move { Ok(is) }
     })
     .await?;
