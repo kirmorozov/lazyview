@@ -48,6 +48,8 @@ mod routes;
 mod slots;
 mod startup;
 mod state;
+#[cfg(test)]
+mod statements;
 mod stream;
 // `pub(crate)` for two readers outside the engine, both of them about the same fact this file owns:
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
@@ -392,6 +394,22 @@ impl Next {
     /// steps from overlapping with anything that reads the version's buffer or its tables.
     fn parked(&self) -> bool {
         self.swapping || self.buffering
+    }
+
+    /// The oldest change whose images this build may still look up ([`Lookback`]); the saved position
+    /// waits for it ([`lag::floor_pins_of`]). The run that applies what the build buffered looks the
+    /// images up later than the live version did, so against a newer source, and may have to remember
+    /// them for changes the live version has long read past. A restart from a later position has them
+    /// nowhere, and a partial build's target is `ready` by then.
+    ///
+    /// `None` for a view that remembers no images ([`read::plain_lookups`]): what its build buffered is
+    /// in the new table before the table is swapped in, and from then on ([`Self::parked`]) the live
+    /// version holds every change itself.
+    fn images_floor(&self) -> Option<&Position> {
+        read::plain_lookups(&self.plan).nth(1)?;
+        let handed = self.catch.as_ref().and_then(|c| c.since.as_ref());
+        let held = [self.since.as_ref(), handed, self.recent.floor()];
+        held.into_iter().flatten().min()
     }
 }
 

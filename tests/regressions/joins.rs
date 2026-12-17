@@ -591,6 +591,78 @@ fn reg_case_only_change_of_join_partner() {
     });
 }
 
+/// A string literal with a backslash keeps its value where the analyzer moves the expression that
+/// holds it: out of a derived table on the NULL side, out of a scalar subquery, into the subquery
+/// of a NOT IN (#833: `'a\\b'` reached the server as `'a\b'`, an `a` and a backspace).
+#[test]
+fn reg_backslash_literal_in_a_moved_expression() {
+    scenario(
+        "reg_backslash_literal_in_a_moved_expression",
+        |ctx| async move {
+            let view = |name, sql| ViewSpec::new(name, Kind::Incremental, sql);
+            let specs = [
+                view(
+                    "r_null_side",
+                    r"SELECT o.id, d.x FROM orders o LEFT JOIN (SELECT id, COALESCE(note, 'a\\b') AS x FROM customers) d ON d.id = o.customer_id",
+                ),
+                view(
+                    "r_scalar",
+                    r"SELECT o.id, (SELECT COALESCE(c.note, 'a\\b') FROM customers c WHERE c.id = o.customer_id) AS x FROM orders o",
+                ),
+                view(
+                    "r_not_in",
+                    r"SELECT o.id, o.status FROM orders o WHERE CONCAT(o.status, 'a\\b') NOT IN (SELECT c.name FROM customers c)",
+                ),
+            ];
+            let extra = [r"INSERT INTO customers VALUES (4, 'newa\\b', NULL)"];
+            let (db, mut eng) = setup(&ctx, "reg_backslash", &extra, &specs, &[]).await?;
+            let mut c = db.conn().await?;
+            for (what, change) in [
+                ("new order", "INSERT INTO orders VALUES (14, 2, 'new')"),
+                (
+                    "other name",
+                    r"UPDATE customers SET name = 'paida\\b' WHERE id = 4",
+                ),
+            ] {
+                exec_all(&mut c, &[change]).await?;
+                verify(&ctx, &mut eng, &db, &specs, what).await?;
+            }
+            eng.stop().await
+        },
+    );
+}
+
+/// An AND as the column of an IN subquery is one operand of the lookup's equality (#834: without
+/// parentheses the server read `a AND (b = x)`, and a row that became 0 reached no unit).
+#[test]
+fn reg_and_as_the_column_of_an_in_subquery() {
+    scenario(
+        "reg_and_as_the_column_of_an_in_subquery",
+        |ctx| async move {
+            let specs = [ViewSpec::new(
+            "r_in_and",
+            Kind::Incremental,
+            "SELECT o.id, o.status FROM orders o WHERE o.customer_id IN (SELECT f.a AND f.b FROM flags f)",
+        )];
+            let extra = [
+                "CREATE TABLE flags (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)",
+                "INSERT INTO flags VALUES (1, 1, 1)",
+                "INSERT INTO orders VALUES (20, 0, 'zero')",
+            ];
+            let (db, mut eng) = setup(&ctx, "reg_in_and", &extra, &specs, &[]).await?;
+            let mut c = db.conn().await?;
+            for (what, change) in [
+                ("1 → 0: order 20 enters", "UPDATE flags SET a = 0"),
+                ("0 → 1: order 20 leaves", "UPDATE flags SET a = 1"),
+            ] {
+                exec_all(&mut c, &[change]).await?;
+                verify(&ctx, &mut eng, &db, &specs, what).await?;
+            }
+            eng.stop().await
+        },
+    );
+}
+
 /// Updating a column no view reads, on the parent of a cascading FK, must cost nothing (it
 /// cannot cascade); it caused two full rebuilds of the child views.
 #[test]

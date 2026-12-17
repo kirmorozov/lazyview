@@ -172,11 +172,12 @@ tests/soak.rs                            base lts slow soak soak30
 tests/targets.rs                         base lts slow multi pgall
 tests/regressions.rs                     base lts slow multi
 tests/regressions/*                      base lts slow multi
-# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): six of its cases run
+# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): seven of its cases run
 # over BOTH target families -- sup_hot_units_converge_without_reordering (the hot-unit convergence
 # case the row names), sup_timed_out_writes_are_fenced (the zombie fence, whose PostgreSQL form
-# is pg_terminate_backend) the two dead-target cases of #789 and the two late-row cases of #811 -- so the route is the one tests/indexes.rs, tests/xa.rs and
-# tests/bench_throughput.rs below use. The LEGS line further down keeps every sup_* name in the
+# is pg_terminate_backend), the two dead-target cases of #789, the two late-row cases of #811 and
+# sup_a_build_for_one_target_keeps_what_it_buffered beside them -- so the route is the one
+# tests/indexes.rs, tests/xa.rs and tests/bench_throughput.rs below use. The LEGS line further down keeps every sup_* name in the
 # cells (their MySQL-family legs, exactly as before row 9 -- the row names cells, so the cells never
 # --skip them) and hands the same filter to integration-pg, whose step supervisor (postgres target)
 # runs those legs with the views materialized on a PostgreSQL server; where no such server exists
@@ -764,7 +765,7 @@ src/lib.rs                               base lts
 # case body over BOTH families (the case_both / with_pg shape of tests/indexes.rs, its
 # pg_target_or_note included): the hot-unit convergence case the row names and the zombie-fence case.
 # The two dead-target cases of #789 and the two of #811 (a row only a target's own
-# retry or build saw) joined them the same way.
+# retry or build saw) joined them the same way, and so did what a build for one target buffers.
 # The ci.yml step "supervisor (postgres target)" of integration-pg runs them -- mysql84 next to pg17
 # on the full tier and pg19 on the fast one, the pair the throughput leg above uses -- with
 # LAZYVIEW_TEST_STRICT=sup_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is a FAILED test, the
