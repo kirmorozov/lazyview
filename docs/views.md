@@ -827,7 +827,9 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    LOCK=NONE` on MariaDB, or `ALGORITHM=NOCOPY` alone where the table already carries a
    `FULLTEXT` (which forbids `LOCK=NONE` outright), with the documented plain-`INPLACE` fallback
    for when the server refuses `NOCOPY`; and `CREATE INDEX CONCURRENTLY` on PostgreSQL
-   ([`src/target/decls.rs`](../src/target/decls.rs) module docs, `MYSQL_RULES` and the `Algorithm` enum).
+   ([`src/target/decls.rs`](../src/target/decls.rs) module docs, `MYSQL_RULES` and the `Algorithm` enum) —
+   and that concurrent form belongs to the live table alone: the shadow table of a build takes the
+   plain statements, for the reason item 2 gives.
    The clause is an assertion that the server refused to copy the table, not an optimization. The
    two things the family cannot serve online — a `FULLTEXT` missing from a live MySQL-family
    table, and a change of the [declared `PRIMARY KEY`](#the-declared-primary-key) — the pass
@@ -841,7 +843,18 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    schema-wide while the live table is still there holding them, so a rebuild leaves both kinds to
    the pass that runs immediately after the swap (`finish_serving`, [`src/engine/build.rs`](../src/engine/build.rs)); a first
    build, with no live table to collide with, creates them on the shadow like every other family
-   (`Owed`, [`src/target/decls.rs`](../src/target/decls.rs)).
+   (`Owed`, [`src/target/decls.rs`](../src/target/decls.rs)) — and with the **plain** statements,
+   `CREATE [UNIQUE] INDEX` and `DROP INDEX`, not the `CONCURRENTLY` ones item 1 describes. The
+   online form is there to protect readers, and a table that has been filled but not swapped in has
+   none; `CREATE INDEX CONCURRENTLY` would still wait for every transaction whose snapshot is older
+   than it, so a stranger's open transaction on some unrelated table of the target database would
+   hold the first build to its `lock_timeout`, the build would fail and be retried into the same
+   wait, and the view would sit in `building` serving nothing until that transaction ended
+   ([#819](https://github.com/kirmorozov/lazyview/issues/819), `IndexForm`,
+   [`src/target/postgres.rs`](../src/target/postgres.rs)). The refusal rule is the same in both
+   forms: a declaration the rows refuse is recorded in `failed_indexes` in one `ERROR` line and the
+   build goes on without it. Only the concurrent form can leave an `INVALID` index behind for the
+   next pass to sweep: a plain `CREATE INDEX` is one transaction that leaves nothing when it fails.
 
    The hand-made indexes of the table a rebuild replaces are read off it before the swap and
    re-created on the new table. One that cannot be re-created — its column is not in the new
@@ -1146,7 +1159,10 @@ It does not matter whether that transaction reads the view. After 60 s (the sess
 the unfinished index at once, so that writes do not pay for it, and tries again later: after 1
 minute, then 2, 4, 8, 16 and from there every 30 minutes. The pause belongs to that one index on
 that one target. The view's other indexes are not held back, and a changed declaration is tried at
-once. A restart tries once and starts over with the short pause.
+once. A restart tries once and starts over with the short pause. A first build meets none of this:
+the table it fills is not the live one yet and takes the plain statements, which wait for no
+snapshot ([when the reconciler runs](#when-the-reconciler-runs),
+[#819](https://github.com/kirmorozov/lazyview/issues/819)).
 
 The view is served and maintained without the index meanwhile, and the index stays in
 `pending_indexes`. The log says it once, at WARN, with what to look at:
