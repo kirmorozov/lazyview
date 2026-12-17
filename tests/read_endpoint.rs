@@ -1951,10 +1951,12 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             let mut holder = connect(&dsn_with_db(&base, &db.name)).await?;
             // Bounded client-side, like the rejoin: this is the same class of statement (the server
             // doing group work on the session's behalf), and a case must not spend the scenario's
-            // whole timeout discovering that it sits there. Silence is not a refusal: whether the
-            // member really left is decided by the premise below, which asks the member itself.
+            // whole timeout discovering that it sits there. The bound is generous because the
+            // measured STOP of a member with readers on it takes 3 to 9 s. Silence is not a refusal:
+            // whether the member really left is decided by the premise below, which asks the member
+            // itself.
             let stopped = tokio::time::timeout(
-                Duration::from_secs(20),
+                Duration::from_secs(60),
                 exec(&mut holder, "STOP GROUP_REPLICATION"),
             )
             .await;
@@ -1967,7 +1969,7 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                     return Ok(());
                 }
                 Err(_) => ctx.log(
-                    "gr: STOP GROUP_REPLICATION answered nothing inside 20 s; asking the member \
+                    "gr: STOP GROUP_REPLICATION answered nothing inside 60 s; asking the member \
                      whether it left"
                         .to_string(),
                 ),
@@ -2120,24 +2122,36 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             .await;
             // Release: the member goes back into the group, and the time it takes to reach the set
             // again is the measurement this half exists to have. Asked on a fresh connection,
-            // because the session that issued the STOP is the one whose member left. The named form
-            // is the one this family needs: the lane's wiring starts the group with inline
-            // credentials (ci.yml: `START GROUP_REPLICATION USER='lvdoc', PASSWORD='doc'`) that are
-            // stored nowhere, and distributed recovery cannot authenticate without them, so the
-            // rejoin asks as the account the lane gives the engine (`engine_user`, which on this
-            // lane is that account).
+            // because the session that issued the STOP is the one whose member left.
+            //
+            // It has to name a recovery account. Distributed recovery authenticates to a donor, and
+            // the lane's wiring starts the group with inline credentials (ci.yml: `START
+            // GROUP_REPLICATION USER='lvdoc', PASSWORD='doc'`) that are stored nowhere: measured on
+            // a live trio 2026-12-17, a rejoin without them returns in 7 s, reports nothing wrong,
+            // and leaves the member in RECOVERING forever — "Fatal error: Invalid (empty) username
+            // when attempting to connect to the source server" and MY-011582 in its error log —
+            // while with them the member was ONLINE 6.6 s later and covered the writer's set. So two
+            // accounts are tried in order: the one the lane gives the engine (on this lane that is
+            // the same account), then the one the wiring itself used.
             //
             // The statement is bounded client-side and its return value is not trusted:
-            // `START GROUP_REPLICATION` is the server performing a join, and a session that asks
-            // for one can be held inside it — measured on a live trio 2026-12-17, a bare START
-            // never answered at all and the case spent its whole 900 s scenario timeout there with
-            // the member still OFFLINE. Dropping the connection closes the socket and the server
-            // gets on with the join; what the case waits for is the fact that matters, the member
-            // reaching the set the writer committed.
-            let release =
-                async {
-                    let t_back = Instant::now();
-                    let cred = engine_user();
+            // START GROUP_REPLICATION is the server performing a join, and a session that asks for
+            // one can be held inside it — measured in this case's own setting, with the engine's
+            // read pool still asking the member its 5 s questions, a START answered never at all and
+            // the scenario spent its whole 900 s timeout there with the member still OFFLINE.
+            // Dropping the connection closes the socket and the server gets on with the join; what
+            // the case waits for is the fact that matters, the member reaching the committed set.
+            let release = {
+                let t_back = Instant::now();
+                let mut creds = vec![engine_user()];
+                for c in ["lvdoc:doc"] {
+                    if !creds.iter().any(|e| e == c) {
+                        creds.push(c.to_string());
+                    }
+                }
+                let mut outcomes = Vec::new();
+                let mut reached = false;
+                for cred in &creds {
                     let (u, p) = cred.split_once(':').unwrap_or((cred.as_str(), ""));
                     let sql = format!("START GROUP_REPLICATION USER='{u}', PASSWORD='{p}'");
                     let mut back = connect(&dsn_with_db(&base, &db.name)).await?;
@@ -2150,14 +2164,27 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                             Ok(Ok(())) => "answered".to_string(),
                         };
                     drop(back);
-                    wait_reader_has(&base, &set, ctx.server().is_mariadb(), t_catchup())
-                        .await
-                        .with_context(|| {
-                            format!("the read endpoint never came back into the group: {said}")
-                        })?;
-                    Ok::<Duration, anyhow::Error>(t_back.elapsed())
+                    outcomes.push(format!("{cred}: {said}"));
+                    if wait_reader_has(
+                        &base,
+                        &set,
+                        ctx.server().is_mariadb(),
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        reached = true;
+                        break;
+                    }
                 }
-                .await;
+                ensure!(
+                    reached,
+                    "the read endpoint never came back into the group and reached {set}: {}",
+                    outcomes.join("; ")
+                );
+                Ok::<Duration, anyhow::Error>(t_back.elapsed())
+            };
             if let Ok(took) = &release {
                 engineproc::measured(format!(
                     "gr: the read endpoint rejoined the group and reached {set} again in {took:?} \
