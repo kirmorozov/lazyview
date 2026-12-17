@@ -1948,13 +1948,68 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             // behind the writer must never answer a read). The statement is one this harness
             // already runs as the case's own user on this family (`failover_gr_primary_change`),
             // and the member is put back before anything this block claims is reported.
-            let mut holder = connect(&dsn_with_db(&base, &db.name)).await?;
+            //
+            // The block is instrumented with its own clock and its own witness, because three live
+            // runs failed it the same uninformative way: the healthy `MEASURED` line above, then
+            // `FAILED after 900.0s: scenario timed out after 900s`, with nothing printed in between.
+            // The harness bounds a scenario and nothing smaller, and what happens here is a sequence
+            // of statements a server can sit on. So each step announces itself through [`staged`]
+            // (the `[case/gr84 +Ns]` prefix the harness puts on every line is then also the
+            // timeline), and a watchdog reads *both servers'* process lists and group view once any
+            // one step has been in flight for 150 s: which session is running what, and what the
+            // server says it is waiting for.
+            let stage = std::sync::Arc::new(std::sync::Mutex::new(Stage {
+                what: "the hold had not started".to_string(),
+                since: Instant::now(),
+            }));
+            let watchdog = {
+                let stage = stage.clone();
+                let writer = db.dsn.clone();
+                let member = dsn_with_db(&base, &db.name);
+                tokio::spawn(async move {
+                    let mut told: Option<String> = None;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        let (what, since) = {
+                            let s = stage.lock().unwrap();
+                            (s.what.clone(), s.since)
+                        };
+                        if since.elapsed() < Duration::from_secs(150)
+                            || told.as_deref() == Some(what.as_str())
+                        {
+                            continue;
+                        }
+                        told = Some(what.clone());
+                        let mut report = format!(
+                            "no step finished for {:?}; the step in flight was: {what}; ",
+                            since.elapsed()
+                        );
+                        report.push_str(&session_report("the writer", &writer).await);
+                        report.push_str("; ");
+                        report.push_str(&session_report("the read endpoint", &member).await);
+                        engineproc::measured(format!("gr: WATCHDOG {report}"));
+                    }
+                })
+            };
+            let mut holder = staged(
+                &stage,
+                &ctx,
+                "connect to the read endpoint to ask it to leave the group",
+                Duration::from_secs(20),
+                connect(&dsn_with_db(&base, &db.name)),
+            )
+            .await?;
             // Bounded client-side, like the rejoin: this is the same class of statement (the server
             // doing group work on the session's behalf), and a case must not spend the scenario's
             // whole timeout discovering that it sits there. The bound is generous because the
             // measured STOP of a member with readers on it takes 3 to 9 s. Silence is not a refusal:
             // whether the member really left is decided by the premise below, which asks the member
             // itself.
+            mark(
+                &stage,
+                &ctx,
+                "asking the endpoint to leave the group (STOP GROUP_REPLICATION)",
+            );
             let stopped = tokio::time::timeout(
                 Duration::from_secs(60),
                 exec(&mut holder, "STOP GROUP_REPLICATION"),
@@ -2003,13 +2058,46 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 refuse_from = std::fs::metadata(&eng.log_path)
                     .map(|m| m.len())
                     .unwrap_or(0);
-                let mut wc = db.conn().await?;
-                exec(&mut wc, "UPDATE entities SET val = val + 7 WHERE id = 1").await?;
-                wc.disconnect().await.ok();
-                // The writer's own state, asked after the UPDATE returned: the server has recorded a
-                // transaction it has committed, so this set names the change the frozen member is
-                // missing. Nothing is timed here — one read of the writer's set.
-                set = writer_set(&db, ctx.server().is_mariadb()).await?;
+                // The write and the writer's own state, as one bounded step: the set is read only
+                // after the UPDATE returned, because that set names the transaction the committed
+                // write contains and the frozen member cannot apply — and neither statement is
+                // allowed to decide how long the case lasts. The set used to be taken once, before
+                // this loop, and that is what made the negative half unable to fail.
+                set = match staged(
+                    &stage,
+                    &ctx,
+                    &format!(
+                        "writing while the endpoint is out of the group, then reading the writer's \
+                         set (attempt {})",
+                        attempt + 1
+                    ),
+                    Duration::from_secs(25),
+                    async {
+                        let mut wc = db.conn().await?;
+                        exec(&mut wc, "UPDATE entities SET val = val + 7 WHERE id = 1").await?;
+                        let s = writer_set(&db, ctx.server().is_mariadb()).await;
+                        wc.disconnect().await.ok();
+                        s
+                    },
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    // The step the premise is built on did not run: that is a premise that was not
+                    // established, not a case failure — the release still has to happen, so the
+                    // loop is allowed to say so and try again.
+                    Err(e) => {
+                        ctx.log(format!(
+                            "gr: hold attempt {}: the write did not complete ({e:#}); the premise \
+                             cannot be established without it",
+                            attempt + 1
+                        ));
+                        consumed = false;
+                        held = false;
+                        stale_row = false;
+                        continue;
+                    }
+                };
                 // The fence lives on the run's own read, not on a raw SELECT at the reader (which
                 // answers whatever that server holds, guard or no guard), and it can only be asked
                 // at a position the run has actually consumed — so wait for the stream to take the
@@ -2040,16 +2128,42 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 .is_err();
                 // The third leg asks the same row on both members: the writer's carries the value
                 // the UPDATE committed, the endpoint's has to still carry the one before it. So the
-                // premise never rests on the wait function alone.
-                stale_row = {
-                    let q = "SELECT val FROM entities WHERE id = 1";
-                    let mut w = db.conn().await?;
-                    let on_writer = scalar_i64(&mut w, q).await.ok();
-                    w.disconnect().await.ok();
-                    let mut m = connect(&dsn_with_db(&base, &db.name)).await?;
-                    let on_reader = scalar_i64(&mut m, q).await.ok();
-                    m.disconnect().await.ok();
-                    on_writer.is_some() && on_reader.is_some() && on_writer != on_reader
+                // premise never rests on the wait function alone. A step that could not be asked is
+                // a leg that was not established, never a leg that passed.
+                stale_row = match staged(
+                    &stage,
+                    &ctx,
+                    &format!(
+                        "asking the same row on the writer and on the endpoint (attempt {})",
+                        attempt + 1
+                    ),
+                    Duration::from_secs(25),
+                    async {
+                        let q = "SELECT val FROM entities WHERE id = 1";
+                        let mut w = db.conn().await?;
+                        let on_writer = scalar_i64(&mut w, q).await.ok();
+                        w.disconnect().await.ok();
+                        let mut m = connect(&dsn_with_db(&base, &db.name)).await?;
+                        let on_reader = scalar_i64(&mut m, q).await.ok();
+                        m.disconnect().await.ok();
+                        ensure!(
+                            on_writer.is_some() && on_reader.is_some(),
+                            "one of the two answered nothing: the writer {on_writer:?}, the \
+                             endpoint {on_reader:?}"
+                        );
+                        Ok(on_writer != on_reader)
+                    },
+                )
+                .await
+                {
+                    Ok(same_or_not) => same_or_not,
+                    Err(e) => {
+                        ctx.log(format!(
+                            "gr: hold attempt {}: the row could not be compared ({e:#})",
+                            attempt + 1
+                        ));
+                        false
+                    }
                 };
                 if consumed && held && stale_row {
                     break;
@@ -2077,6 +2191,11 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 } else {
                     let mut from = refuse_from;
                     let authority = authority_of(&base);
+                    mark(
+                        &stage,
+                        &ctx,
+                        "waiting for the engine's own refusal line naming this read endpoint",
+                    );
                     let seen = converge(
                         "the engine's own refusal line naming this reader",
                         Duration::from_secs(30),
@@ -2154,7 +2273,26 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 for cred in &creds {
                     let (u, p) = cred.split_once(':').unwrap_or((cred.as_str(), ""));
                     let sql = format!("START GROUP_REPLICATION USER='{u}', PASSWORD='{p}'");
-                    let mut back = connect(&dsn_with_db(&base, &db.name)).await?;
+                    mark(
+                        &stage,
+                        &ctx,
+                        &format!("rejoining the endpoint into the group as {cred}"),
+                    );
+                    let mut back = match staged(
+                        &stage,
+                        &ctx,
+                        &format!("connecting to the endpoint to rejoin it as {cred}"),
+                        Duration::from_secs(20),
+                        connect(&dsn_with_db(&base, &db.name)),
+                    )
+                    .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            outcomes.push(format!("{cred}: could not even be asked ({e:#})"));
+                            continue;
+                        }
+                    };
                     let said =
                         match tokio::time::timeout(Duration::from_secs(20), exec(&mut back, &sql))
                             .await
@@ -2165,11 +2303,17 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                         };
                     drop(back);
                     outcomes.push(format!("{cred}: {said}"));
-                    if wait_reader_has(
-                        &base,
-                        &set,
-                        ctx.server().is_mariadb(),
-                        Duration::from_secs(60),
+                    if staged(
+                        &stage,
+                        &ctx,
+                        &format!("waiting for the endpoint to reach {set} again as {cred}"),
+                        Duration::from_secs(90),
+                        wait_reader_has(
+                            &base,
+                            &set,
+                            ctx.server().is_mariadb(),
+                            Duration::from_secs(60),
+                        ),
                     )
                     .await
                     .is_ok()
@@ -2191,10 +2335,21 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                      (the same read at convergence took at most {healthy:?})"
                 ));
             }
+            // The witness has seen everything this block could ask of the servers; the two claims
+            // it holds are already computed, and each statement after here is an ordinary one with
+            // its own bound.
+            watchdog.abort();
             // The product claim first, the case's own tidy-up second.
             verdict?;
             release?;
-            let rows = guarded_select(&rd).await?;
+            let rows = staged(
+                &stage,
+                &ctx,
+                "one guarded read after the endpoint was put back",
+                Duration::from_secs(30),
+                guarded_select(&rd),
+            )
+            .await?;
             ensure!(
                 rows > 0,
                 "the guarded read answered nothing after the release"
@@ -2806,6 +2961,96 @@ async fn guarded_select(dsn: &str) -> Result<i64> {
     .await;
     c.disconnect().await.ok();
     r
+}
+
+// ------------------------------------------------------- the gr84 hold's own instrument (section J)
+
+/// What the gr84 guard case's hold is doing right now, and since when. Written by [`staged`], read
+/// by the watchdog that case starts; see the comment where that block begins.
+struct Stage {
+    what: String,
+    since: Instant,
+}
+
+/// Announces the step the gr84 hold is in without running anything: for the steps that keep their
+/// own `tokio::time::timeout` — because there a refusal and a silence have to be told apart, and
+/// [`staged`] cannot tell a caller which of the two it got — rather than for the plain ones.
+fn mark(stage: &std::sync::Arc<std::sync::Mutex<Stage>>, ctx: &Ctx, label: &str) {
+    {
+        let mut s = stage.lock().unwrap();
+        s.what = label.to_string();
+        s.since = Instant::now();
+    }
+    ctx.log(format!("gr: {label}"));
+}
+
+/// One statement (or one helper that issues a few) asked with a client-side bound and a label.
+///
+/// The harness bounds a *scenario*, not a statement, and every statement the gr84 hold issues is
+/// one the server can sit on: `START`/`STOP GROUP_REPLICATION` is the server doing group work on
+/// the session's behalf, and a read of a member that has left the group is a read of a server whose
+/// replication is stopped. The first three live runs of that block ended the same way — the healthy
+/// `MEASURED` line, then the scenario's 900 s timeout, with nothing printed in between — which is
+/// no way to learn which statement sat there. So each one is asked with a bound and a label, and a
+/// statement that gives up names itself in the failure.
+///
+/// The bound abandons the future, which drops the connection and closes the socket, so callers pass
+/// a statement on a connection the case owns and drops anyway: never the engine's, never a shared
+/// one. Callers whose result decides a *claim* must treat a timeout as "not established" rather than
+/// as the answer they hoped for, and say so where they call this.
+async fn staged<T>(
+    stage: &std::sync::Arc<std::sync::Mutex<Stage>>,
+    ctx: &Ctx,
+    label: &str,
+    bound: Duration,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    mark(stage, ctx, label);
+    match tokio::time::timeout(bound, fut).await {
+        Err(_) => bail!("{label}: the server never answered inside {bound:?}"),
+        Ok(r) => r.with_context(|| format!("{label} failed")),
+    }
+}
+
+/// One server's own answer to "what are your sessions doing", for the watchdog: the statements
+/// running there with their state, and where the group stands. Best effort on purpose — a server
+/// that does not answer is reported as not answering, because the value of the watchdog is that it
+/// asks both the writer and the member and never adds to the stall of the case that is stuck.
+async fn session_report(tag: &str, dsn: &str) -> String {
+    let inner = async {
+        let mut c = connect_once(dsn).await?;
+        let flat = |rows: Vec<Vec<Option<String>>>| -> String {
+            rows.into_iter()
+                .map(|r| r[0].clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let group = rows(
+            &mut c,
+            "SELECT CONCAT('member=', IFNULL(member_state, '-'), ',', IFNULL(member_role, '-')) \
+             FROM performance_schema.replication_group_members",
+        )
+        .await
+        .unwrap_or_default();
+        let running = rows(
+            &mut c,
+            "SELECT CONCAT('(', id, ' ', IFNULL(user, '?'), ' ', time, 's [', \
+             IFNULL(state, '-'), '] ', LEFT(IFNULL(info, '-'), 70), ')') \
+             FROM information_schema.processlist \
+             WHERE command = 'Query' AND id <> CONNECTION_ID()",
+        )
+        .await?;
+        Ok::<String, anyhow::Error>(format!(
+            "{tag} reports group [{}] running [{}]",
+            flat(group),
+            flat(running)
+        ))
+    };
+    match tokio::time::timeout(Duration::from_secs(15), inner).await {
+        Err(_) => format!("{tag}: did not answer inside 15 s"),
+        Ok(Err(e)) => format!("{tag}: did not report ({e:#})"),
+        Ok(Ok(s)) => s,
+    }
 }
 
 // ---------------------------------------------------------------------------------- cluster seats
