@@ -505,6 +505,11 @@ pub(super) fn floor_pins_of<'a>(
                 );
             }
         }
+        if held {
+            if let Some(p) = s.next.as_ref().and_then(Next::images_floor) {
+                visit(FloorPin::Lookback { def_id: s.def_id }, p);
+            }
+        }
         if let Some(p) = building_floor(s) {
             visit(
                 FloorPin::Building {
@@ -539,15 +544,17 @@ pub(super) fn since_after_round(kept: &ViewDirty, since: Option<Position>) -> Op
 /// ([`Engine::live_begin`]'s no-target arm). Kept apart from the arm because both of its rules were
 /// measured and one is a guard rule, so each has its own line and its own test.
 ///
+/// A round that owes no rebuild gives up exactly what the owed sets took over ([`RoundDebt::Units`]:
+/// `units`, `partial`, `all`) and keeps everything else, so a kind of key added to the buffer later is
+/// kept without a word here. What stays are the keys whose units are only known after a lookup or a
+/// computation that such a round cannot do (`images`, `derive`, `marks`, `holds`, `name_pending`), and
+/// the record that travels with the buffer (`tally`, `cache`).
+///
 /// A rebuild round keeps its WHOLE buffer: the view's own maintenance lives in it, and clearing it
 /// left a Full view with nothing pending — after the black-holed `t1` failed one build,
 /// `w_union_kinds` was never rebuilt again and its HEALTHY targets froze at the rows of the last
 /// swap (percona84, seed 472297954799: `rebuilding view=w_union_kinds` appears exactly once in the
-/// run), and with the writers stopped no new change would ever re-arm it. Any other round keeps the
-/// base-row keys no owed set can name (`images`, `marks`, `holds`) and the record that travels with
-/// the buffer (`tally`, `cache`): those keys' units exist only after a lookup against the
-/// materialized table, which is exactly what a round with no target cannot do, and neither the marks
-/// nor the cascade state can be re-derived once the buffer is gone.
+/// run), and with the writers stopped no new change would ever re-arm it.
 ///
 /// The whole-view flag goes with a Full-mode view alone (guard R1, owner rule 2026-11-26): what a
 /// re-derive changes is not knowable per key, so a Full view's owed maintenance IS the view. An
@@ -558,35 +565,19 @@ pub(super) fn since_after_round(kept: &ViewDirty, since: Option<Position>) -> Op
 /// lets the Incremental arm keep its debt, and wake the flush for it
 /// ([`Engine::flush_deadline`]'s `rebuild` test), without the flag.
 pub(super) fn kept_after_no_target_round(taken: ViewDirty, full_mode: bool) -> ViewDirty {
-    if taken.rebuild {
-        let mut kept = taken;
+    let mut kept = taken;
+    if kept.rebuild {
         kept.all = full_mode;
-        kept
     } else {
-        // What no owed set can name (`images`, `marks`, `holds`), plus what cannot be re-derived:
-        // `tally` and `cache` are not debt. `ViewDirty::take` keeps them with the buffer by design,
-        // `publish_stats` folds this view's `/stats` counters out of `tally`, and the published
-        // counter is cumulative — a mark dropped here is never reported at all (the
-        // `reg_cascade_short_image_minimal` CI red at seed 892225811605, ruled in msg_15a6a77fbab9).
-        // A dropped `cache` is the same kind of loss on the other side of the map: a distrusted map,
-        // or an open gap window, would look clean again.
-        let ViewDirty {
-            images,
-            marks,
-            holds,
-            tally,
-            cache,
-            ..
-        } = taken;
-        ViewDirty {
-            images,
-            marks,
-            holds,
-            tally,
-            cache,
-            ..Default::default()
-        }
+        // `tally` and `cache` stay although they are not debt: `publish_stats` folds this view's
+        // `/stats` counters out of `tally`, and the published counter is cumulative, so a mark dropped
+        // here is never reported at all. A dropped `cache` is the same kind of loss on the other side of
+        // the map: a distrusted map, or an open gap window, would look clean again.
+        kept.units = UnitSet::default();
+        kept.partial = Vec::new();
+        kept.all = false;
     }
+    kept
 }
 
 /// The lowest pin of [`floor_pins_of`]: what the position is actually stuck behind. `None` when
@@ -693,7 +684,8 @@ pub(super) fn stale_from(stale: &mut Option<Position>, since: Option<Position>) 
 /// version's own position for the round (at or before the change), which the round then clears
 /// ([`since_after_round`]), so the slot is pinned there ([`stale_from`]): nothing else holds it.
 /// [`building_floor`] holds nothing for a routine or partial build, a new version's read can be
-/// past the change, and `n.since` is not a pin at all. Without the pin `applied()` and the saved
+/// past the change, and `n.since` holds only the save of a view that remembers images
+/// ([`Next::images_floor`]). Without the pin `applied()` and the saved
 /// position passed the change while the live table did not show it, and a crash in that window
 /// left the view without it for good (#507).
 ///
@@ -2449,6 +2441,7 @@ pub(super) const FLOOR_STALL_WARN: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::datum::{Datum, Key};
     use crate::engine::slots::tests::*;
     use crate::engine::*;
     use anyhow::anyhow;
@@ -2813,6 +2806,36 @@ pub(super) mod tests {
                 "units belong to the owed sets, not to the slot, in mode {full_mode:?}"
             );
         }
+    }
+
+    /// Every kind of key whose units such a round cannot know stays in the buffer; what the owed sets
+    /// took over does not.
+    #[test]
+    pub(crate) fn a_round_without_a_target_keeps_every_key_it_cannot_hand_over() {
+        let key = || -> Key { vec![Datum::Int(7)].into() };
+        let mut taken = ViewDirty::for_aliases(1);
+        taken.units.insert_int(21);
+        taken.partial = vec![UnitSet::default()];
+        taken.partial[0].insert_int(3);
+        taken.all = true;
+        taken.images[0].insert(key());
+        taken.derive = vec![KeySet::from_iter([key()])];
+        taken.marks.push((0, Datum::Int(7)));
+        taken.holds.push((0, Datum::Int(8)));
+        taken.name_cascade(0, key());
+        let kept = kept_after_no_target_round(taken, false);
+        assert_eq!(
+            (kept.images[0].len(), kept.derive[0].len()),
+            (1, 1),
+            "images, and base values of a generated column: {kept:?}"
+        );
+        assert_eq!(
+            (kept.marks.len(), kept.holds.len(), kept.name_pending.len()),
+            (1, 1, 1),
+            "keys of cascade parents: {kept:?}"
+        );
+        assert_eq!(kept.key_count(), 5, "the owed sets hold the rest: {kept:?}");
+        assert!(!kept.all, "the whole view is owed, not kept: {kept:?}");
     }
 
     /// The same round keeps what it cannot re-derive either. `ViewDirty::take` documents `tally`
@@ -3797,6 +3820,56 @@ pub(super) mod tests {
             Some(&pos("binlog.000004", 400)),
         );
         assert_eq!(held, pos("binlog.000004", 400), "the XA hold still applies");
+    }
+
+    /// A build that brings one target back may look images up that the live version has forgotten
+    /// ([`Next::images_floor`]): the saved position waits for the oldest of them in every phase, from the
+    /// buffer over the run that applies it to the swap. The reported position does not: the target's row
+    /// says when it is there. A view that remembers no images holds nothing.
+    #[test]
+    pub(crate) fn the_saved_position_waits_for_the_images_a_build_may_still_look_up() {
+        let boundary = pos("binlog.000009", 9000);
+        let first = pos("binlog.000005", 500);
+        let later = pos("binlog.000007", 700);
+        let images = "CREATE VIEW v AS SELECT i.kind_id, COUNT(*) AS n FROM items i \
+                      JOIN owners o ON o.id = i.owner_id JOIN item_links l ON l.parent_id = o.id \
+                      GROUP BY i.kind_id";
+        let keys = "CREATE VIEW v AS SELECT i.id, o.name FROM items i \
+                    JOIN owners o ON o.id = i.owner_id";
+        for (sql, waits) in [(images, true), (keys, false)] {
+            let p = Arc::new(plan(sql));
+            let build = |since: Option<&Position>| {
+                let mut n = next(&p, pos("binlog.000002", 200), since.cloned());
+                n.partial = true;
+                n
+            };
+            let mut applying = build(Some(&later));
+            applying.buffering = true;
+            applying.catch = Some(Catch {
+                layout: layout(),
+                first_err: None,
+                since: Some(first.clone()),
+            });
+            let mut swapping = build(Some(&later));
+            swapping.swapping = true;
+            let image = KeySet::from_iter([vec![Datum::Int(1)].into()]);
+            let per_alias = vec![image; p.aliases.len()];
+            swapping
+                .recent
+                .remember(boundary.clone(), first.clone(), &[1], &per_alias);
+            for (phase, n) in [
+                ("buffering", build(Some(&first))),
+                ("applying", applying),
+                ("swapping", swapping),
+            ] {
+                let slots = [slot(Some(live(&p, false, None)), Some(n))];
+                let saved = save_floor_of(&boundary, &slots, |_| None, None);
+                let want = if waits { &first } else { &boundary };
+                assert_eq!(saved, *want, "{phase}: {sql}");
+                let reported = pending_floor_of(&boundary, &slots, |_| None, false);
+                assert_eq!(reported, boundary, "{phase}, reported: {sql}");
+            }
+        }
     }
 
     /// #57: an idle beat moves a PostgreSQL source's boundary over WAL no view reads, and the same

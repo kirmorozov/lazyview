@@ -315,15 +315,15 @@ static NULL_EXPR: Expr = Expr::Value(sqlparser::ast::ValueWithSpan {
 /// `||` is not among the operators: the servers read it as OR in the default sql_mode (the
 /// definition is refused at parse time); `<=>`, AND / OR / XOR, CASE, IS NULL, IN and every
 /// unlisted function count as able to yield a value for NULL.
-pub(crate) fn null_propagating(e: &Expr) -> bool {
+pub(crate) fn null_propagating(e: &Expr, family: Family) -> bool {
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => true,
-        Expr::Nested(x) => null_propagating(x),
+        Expr::Nested(x) => null_propagating(x, family),
         Expr::UnaryOp { op, expr } => {
             matches!(
                 op,
                 UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::Not
-            ) && null_propagating(expr)
+            ) && null_propagating(expr, family)
         }
         Expr::BinaryOp { left, op, right } => {
             matches!(
@@ -347,18 +347,18 @@ pub(crate) fn null_propagating(e: &Expr) -> bool {
                     | BinaryOperator::PGBitwiseShiftRight
                     | BinaryOperator::Arrow
                     | BinaryOperator::LongArrow
-            ) && null_propagating(left)
-                && null_propagating(right)
+            ) && null_propagating(left, family)
+                && null_propagating(right, family)
         }
         Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Collate { expr, .. } => {
-            null_propagating(expr)
+            null_propagating(expr, family)
         }
-        Expr::Extract { expr, .. } => null_propagating(expr),
+        Expr::Extract { expr, .. } => null_propagating(expr, family),
         Expr::Function(f) => {
             f.over.is_none()
-                && crate::dialect::null_strict(PLAN_FAMILY).contains(&function_name(f).as_str())
+                && crate::dialect::null_strict(family).contains(&function_name(f).as_str())
                 && function_args(f)
-                    .map(|a| a.into_iter().all(null_propagating))
+                    .map(|a| a.into_iter().all(|x| null_propagating(x, family)))
                     .unwrap_or(false)
         }
         _ => false,
@@ -367,9 +367,9 @@ pub(crate) fn null_propagating(e: &Expr) -> bool {
 
 /// The predicate is never TRUE when a column it references is NULL (so it removes the
 /// NULL-extended rows of a LEFT JOIN instead of accepting them).
-pub(crate) fn null_rejecting(e: &Expr) -> bool {
+pub(crate) fn null_rejecting(e: &Expr, family: Family) -> bool {
     match e {
-        Expr::Nested(x) => null_rejecting(x),
+        Expr::Nested(x) => null_rejecting(x, family),
         Expr::BinaryOp {
             left,
             op:
@@ -380,24 +380,28 @@ pub(crate) fn null_rejecting(e: &Expr) -> bool {
                 | BinaryOperator::Gt
                 | BinaryOperator::GtEq,
             right,
-        } => null_propagating(left) && null_propagating(right),
+        } => null_propagating(left, family) && null_propagating(right, family),
         Expr::BinaryOp {
             left,
             op: BinaryOperator::And,
             right,
-        } => null_rejecting(left) || null_rejecting(right),
+        } => null_rejecting(left, family) || null_rejecting(right, family),
         Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
-            null_propagating(expr) && null_propagating(pattern)
+            null_propagating(expr, family) && null_propagating(pattern, family)
         }
         Expr::In {
             expr,
             target: InTarget::List(list),
             ..
-        } => null_propagating(expr) && list.iter().all(null_propagating),
+        } => null_propagating(expr, family) && list.iter().all(|x| null_propagating(x, family)),
         Expr::Between {
             expr, low, high, ..
-        } => null_propagating(expr) && null_propagating(low) && null_propagating(high),
-        Expr::IsNotNull(x) => null_propagating(x),
+        } => {
+            null_propagating(expr, family)
+                && null_propagating(low, family)
+                && null_propagating(high, family)
+        }
+        Expr::IsNotNull(x) => null_propagating(x, family),
         _ => false,
     }
 }
@@ -620,7 +624,7 @@ pub(crate) fn col_refs(e: &Expr, scope: &Scope) -> Vec<ColRef> {
 /// MySQL, the `jsonb_*` family on PostgreSQL, [`crate::dialect::postgres`]'s tables read live by
 /// `crate::pgsrc::fn_vocab`). Who acts on the answer is a plan-time rule of the family too —
 /// [`crate::dialect::Scoping::jsonb_units`] decides whether a `true` here refuses the view or is a
-/// plan (`crate::analyze::plan_block_for`, PR S4e) — but the answer itself is the server's, so it
+/// plan (`crate::analyze::plan_block`, PR S4e) — but the answer itself is the server's, so it
 /// is always asked of the family the block is planned for.
 pub(crate) fn json_computed(e: &Expr, for_family: crate::dialect::Family) -> bool {
     match e {
@@ -650,7 +654,7 @@ pub(crate) fn json_computed(e: &Expr, for_family: crate::dialect::Family) -> boo
 /// `COALESCE`, `NULLIF`, `IF`, `CASE`). Text and scalars over JSON (`->>`, JSON_UNQUOTE,
 /// JSON_VALUE, JSON_LENGTH, `CAST(… AS CHAR)`) are not. The three choice tables are the family's,
 /// so the whole question is asked of `for_family` — the family whose `Scoping::jsonb_units` answer
-/// acts on it in `crate::analyze::plan_block_for`.
+/// acts on it in `crate::analyze::plan_block`.
 pub(crate) fn json_valued(
     e: &Expr,
     json_col: &dyn Fn(&Expr) -> bool,
@@ -690,7 +694,10 @@ pub(crate) fn json_valued(
 
 /// Reasons the query cannot be maintained incrementally, whether it aggregates, and the
 /// PARTITION BY expressions of each window function call.
-pub(crate) fn scan_exprs(select: &Select) -> (Option<String>, bool, Vec<Vec<Expr>>) {
+pub(crate) fn scan_exprs(
+    select: &Select,
+    family: Family,
+) -> (Option<String>, bool, Vec<Vec<Expr>>) {
     let mut reason = None;
     let mut has_agg = false;
     let mut windows = Vec::new();
@@ -728,7 +735,7 @@ pub(crate) fn scan_exprs(select: &Select) -> (Option<String>, bool, Vec<Vec<Expr
                     });
                 } else if AGGREGATES.contains(&n.as_str()) {
                     has_agg = true;
-                } else if crate::dialect::nondeterministic(PLAN_FAMILY).contains(&n.as_str()) {
+                } else if crate::dialect::nondeterministic(family).contains(&n.as_str()) {
                     reason.get_or_insert_with(|| format!("non-deterministic function {n}"));
                 }
             }

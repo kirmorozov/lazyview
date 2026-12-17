@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::plan as analyzer_plan;
-use crate::analyze::{parse_definition, Mode, ViewPlan};
+use crate::analyze::{parse_definition, Mode, ParsedDef, ViewPlan};
 use crate::analyzer::{analyze, ast, normalize, referenced_tables, validate, Options, Outcome};
 use crate::catalog::test_catalog::{table, typed, wide_catalog, VIEW_CORPUS};
 use crate::catalog::{Column, TableInfo, TableRef};
+use crate::dialect::Family;
 
 mod catalog_formulations;
 mod cte_inlining;
@@ -25,6 +26,18 @@ mod virtuals;
 fn p(sql: &str) -> ViewPlan {
     let d = parse_definition(sql).unwrap();
     analyzer_plan(&d, "db", &wide_catalog()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+}
+
+/// `def` planned as if a server of `family` had given it.
+fn plan_for(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    family: Family,
+) -> anyhow::Result<ViewPlan> {
+    let mut def = def.clone();
+    def.family = family;
+    analyzer_plan(&def, default_schema, tables)
 }
 
 fn reason(sql: &str) -> String {

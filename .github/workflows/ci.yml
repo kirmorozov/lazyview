@@ -1458,7 +1458,14 @@ jobs:
         # transient EOF then ok, registry down for both, image cached; container healthy, missing,
         # exited, unhealthy, still starting -- through a stubbed docker, so no registry and no
         # container is involved. No cargo, no servers: the gates checking their own eyes.
+        # scripts/ci-reserve-ports.sh, which the first one calls, derives the test servers' host ports
+        # from docker-compose.test.yml: its self-test fails on a published port it would not reserve.
+        # scripts/ci-docker-login.sh, which it calls too, drops the runner's Docker Hub login only when
+        # Docker Hub refuses it: its self-test holds both texts of 2026-12-16 and the answers that must
+        # change nothing.
         run: |
+          scripts/ci-docker-login.sh --self-test
+          scripts/ci-reserve-ports.sh --self-test
           scripts/ci-compose-pull.sh --self-test
           scripts/ci-compose-require-up.sh --self-test
       - name: image build carve-out self-tests (#376)
@@ -4045,10 +4052,11 @@ jobs:
       # MySQL-family, and this suite's chunked-cursor case asserts the chunked form, so that leg is
       # row 6's and not a green that measured the refusal.
       - name: supervisor (postgres target)
-        # six cases, each over both families: the seeded corpus, the build of every view on both
+        # seven cases, each over both families: the seeded corpus, the build of every view on both
         # target kinds, the writers, the lock holder on the leg's own target, the monitor that fails
         # on a reordering, the fenced timeout, the two ways a dead target comes to owe a whole view
-        # (#789), the row only a target's own retry or build saw (#811), and the exact oracle compares at
+        # (#789), the row only a target's own retry or build saw (#811), the changes a build for one target
+        # buffers (held at its swap, with and without a crash), and the exact oracle compares at
         # convergence. Above the indexes, XA and throughput
         # legs in cost, under the job's own bound.
         timeout-minutes: 30
@@ -4066,7 +4074,7 @@ jobs:
           # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
-        # --color never: the greps below read these files as plain text. --exact with the six names:
+        # --color never: the greps below read these files as plain text. --exact with the seven names:
         # only this suite's both-family cases run, so no other test of the binary can put a line into
         # the files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
         # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
@@ -4092,6 +4100,7 @@ jobs:
             sup_a_target_dead_at_the_start_holds_no_build_slot \
             sup_a_row_only_a_retry_saw_is_taken_back \
             sup_a_row_only_a_build_saw_is_taken_back \
+            sup_a_build_for_one_target_keeps_what_it_buffered \
             >"$log" 2>"$sup" || rc=$?
           cat "$log" "$sup"   # the step's console output: both streams, one after the other
           # Required by name, the gate of the XA, indexes and throughput steps above. ALL names: a
@@ -4102,11 +4111,11 @@ jobs:
           # tests/common/mod.rs strict_spec), which is why the two lists below are the labels for one
           # gate and the libtest names for the other. REQUIRE_PG plus STRICT must have turned a lost
           # server or a lost opt-in into a failure, so a SKIP at all means a leg did not run for real.
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered; do
             grep -qF "SKIP $s:" "$log" "$sup" \
               && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
           done
-          # the same six names as the --exact list above, one per line here too: this loop is what turns
+          # the same seven names as the --exact list above, one per line here too: this loop is what turns
           # a filtered-out or skipped case into a RED step, so the two lists have to read side by side, and
           # only lines with one name each make that a comparison of names rather than of paragraphs
           for t in sup_hot_units_converge_without_reordering \
@@ -4114,14 +4123,15 @@ jobs:
                    sup_a_dead_targets_catch_up_holds_no_build_slot \
                    sup_a_target_dead_at_the_start_holds_no_build_slot \
                    sup_a_row_only_a_retry_saw_is_taken_back \
-                   sup_a_row_only_a_build_saw_is_taken_back; do
+                   sup_a_row_only_a_build_saw_is_taken_back \
+                   sup_a_build_for_one_target_keeps_what_it_buffered; do
             grep -q "^test $t \.\.\. ok\$" "$log" \
               || { echo "::error::$t did not run and pass on the PostgreSQL target (see $log)"; exit 1; }
           done
-          # The libtest summary beside the by-name greps: six passed and none failed, so no name
+          # The libtest summary beside the by-name greps: seven passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 6 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the six both-family cases did not all pass (no 'test result: ok. 6 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 7 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the seven both-family cases did not all pass (no 'test result: ok. 7 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server, keyed by the case's own scenario label (tests/common/mod.rs Ctx::test). Zero means
           # the target was never there; one means a case ran its MySQL leg alone.
@@ -4131,11 +4141,11 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "supervisor (postgres target): ${n} PostgreSQL leg(s) executed"
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered; do
             printf '%s\n' "$legs" | grep -qE "^PG-LEG $s pg: ran on [a-z0-9]+$" \
               || { echo "::error::the $s case left no PG-LEG line: its PostgreSQL leg never reached a server, so the case proved its MySQL leg only (LAZYVIEW_TEST_PG_DSNS lost?) (see $sup)"; exit 1; }
           done
-          [ "$n" -eq 6 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the six names (see $sup)"; exit 1; }
+          [ "$n" -eq 7 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the seven names (see $sup)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 8 (O2/P5, 2026-12-14): the lag gauge and the shipped behind-source
       # alert over a PostgreSQL target. The tests of the health binary that measure seconds
@@ -4819,6 +4829,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: drop a Docker Hub login that is refused
+        # The two setup actions below and the Dockerfile's base image come from Docker Hub.
+        run: scripts/ci-docker-login.sh
       # QEMU only runs the finished arm64 image for its smoke test; the Dockerfile
       # cross-compiles on the runner platform (no emulation during the build).
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -4964,6 +4977,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: drop a Docker Hub login that is refused
+        # setup-buildx-action pulls its BuildKit image from Docker Hub.
+        run: scripts/ci-docker-login.sh
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build linux/amd64 (cache hit from the e2e job)
         # The same Dockerfile publish-image.yml publishes, so what is scanned

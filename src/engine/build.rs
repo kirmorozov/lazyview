@@ -5,7 +5,7 @@ use crate::binlog::{self, Position};
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
-    connect_retry_delay, connect_source, connect_target, TARGET_CONNECT_TIMEOUT,
+    connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
@@ -877,13 +877,12 @@ impl Engine {
             n.buffering = false;
             let Some(Catch {
                 layout,
-                first_err,
+                mut first_err,
                 since: handed,
             }) = n.catch.take()
             else {
                 unreachable!("checked above")
             };
-            let mut first_err = first_err.map(|s| anyhow!(s));
             // What the run's own statements cost, from the task's own tally. Not folded into the
             // view's per-refresh statistics: this version does not serve yet, and `note_refresh`
             // belongs to a live refresh's round with its lag and floor bookkeeping (the inline
@@ -918,7 +917,9 @@ impl Engine {
                 .as_ref()
                 .map(|l| Arc::ptr_eq(&l.plan, &n.plan))
                 .unwrap_or(false);
-            let recent = std::mem::take(&mut b.recent);
+            // Kept with the version across its swap: changes that arrive meanwhile are looked up
+            // together with these images ([`Lookback`]).
+            n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
             self.finish_serving(
@@ -931,7 +932,6 @@ impl Engine {
                 was_live_same_plan,
                 false,
                 true,
-                Some(recent),
             )
             .await;
             return;
@@ -1054,7 +1054,7 @@ impl Engine {
                 n.buffering = true;
                 n.catch = Some(Catch {
                     layout: layout.clone(),
-                    first_err: first_err.map(|e| format!("{e:#}")),
+                    first_err,
                     since: since.clone(),
                 });
                 n.task = self
@@ -1121,7 +1121,6 @@ impl Engine {
             was_live_same_plan,
             full_again,
             catch_up,
-            None,
         )
         .await;
     }
@@ -1147,7 +1146,6 @@ impl Engine {
         was_live_same_plan: bool,
         full_again: bool,
         dispatch_swap: bool,
-        recent: Option<Lookback>,
     ) {
         if dispatch_swap {
             // EVERY swap is done off the binlog loop (N-02): the DDL takes seconds on some
@@ -1621,8 +1619,7 @@ impl Engine {
             (a, b) => a.or(b),
         };
         let replan_after = std::mem::take(&mut self.slots[i].replan_after);
-        // The version's lookback, or the one the apply task kept up to date while it ran (N-03).
-        let recent = recent.unwrap_or_else(|| std::mem::take(&mut n.recent));
+        let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
         let mut carried = (pending_ids(&live_dirty, &n.plan), 0);
         match self.slots[i].live.as_mut().filter(|_| n.partial) {
@@ -2016,11 +2013,10 @@ impl Engine {
                 break;
             }
         }
-        if self
-            .slots
-            .iter()
-            .any(|s| s.error.is_some() || !s.down.is_empty())
-        {
+        if self.slots.iter().any(|s| {
+            // A failure whose retry is enough leaves no `error`, but this mode runs no retry.
+            s.error.is_some() || !s.down.is_empty() || self.failures.contains_key(&s.def_id)
+        }) {
             bail!("some views failed to build; see _lazyview_state");
         }
         Ok(())
@@ -2081,7 +2077,7 @@ async fn dial_target(
     let dial = connect_target(opts, kind, lock_wait_s, row_lock_wait, metrics);
     match tokio::time::timeout(TARGET_CONNECT_TIMEOUT * 3, dial).await {
         Ok(r) => r.with_context(|| format!("connecting to target {t}")),
-        Err(_) => bail!("connecting to target {t}: timed out"),
+        Err(_) => Err(no_answer(format!("connecting to target {t}: timed out"))),
     }
 }
 
@@ -2195,7 +2191,7 @@ pub(super) async fn swap_task(
             .await
             {
                 Ok(r) => r?,
-                Err(_) => bail!("connecting to target {t}: timed out"),
+                Err(_) => return Err(no_answer(format!("connecting to target {t}: timed out"))),
             };
             // A reader holding the old table's metadata lock: the swap waits for it only its
             // own operator setting, `swap_lock_wait_s`, a bounded number of tries
