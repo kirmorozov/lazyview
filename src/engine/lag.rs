@@ -3035,12 +3035,18 @@ pub(super) mod tests {
             g.all = true;
             asks.iter().fold(false, |_, over| g.out_of_tries(*over))
         };
-        assert!(!given_up(&[true]), "away for the whole time, or never tried");
+        assert!(
+            !given_up(&[true]),
+            "away for the whole time, or never tried"
+        );
         assert!(
             !given_up(&[false, false, true]),
             "tried before the bound: an outage began, and it is over now"
         );
-        assert!(given_up(&[false, true, true]), "the last attempt failed too");
+        assert!(
+            given_up(&[false, true, true]),
+            "the last attempt failed too"
+        );
         assert!(
             !given_up(&[true, false, true]),
             "the byte share was passed, then not, then again: a new last attempt"

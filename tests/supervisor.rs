@@ -1964,7 +1964,9 @@ fn sup_the_hold_limit_spares_a_target_whose_build_landed() {
 #[test]
 fn sup_an_outage_longer_than_the_hold_limit_gives_no_view_up() {
     let name = "sup_an_outage_longer_than_the_hold_limit_gives_no_view_up";
-    scenario(name, |ctx| async move { owed_through_an_outage(&ctx, "sup_owed_out").await });
+    scenario(name, |ctx| async move {
+        owed_through_an_outage(&ctx, "sup_owed_out").await
+    });
 }
 
 /// #855, the engine dies between the swap and the flush that writes what came during the build
