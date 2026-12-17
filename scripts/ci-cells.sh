@@ -407,6 +407,13 @@ src/tls.rs                               base groups pg multi pgsrc
 # the lib tests (the cells run them with no server, where they skip). A change here that broke
 # the harness would otherwise ship while both live steps stayed green on the old binary shape.
 src/livetest.rs                          base pg pgsrc
+# the shared cfg(test) wire fake of the answered-ErrorResponse PostgreSQL server (the same fake both
+# supervisor::is_overload and engine::connect::server_gone are judged against): cfg(test)-only, never
+# compiled into the library or the binary. Its consuming tests are lib unit tests (the answered-error
+# rows of supervisor::tests and of engine::slots::tests a_server_that_answers_is_not_gone), which need
+# no server and run in the lib binary of the base job, so base is the whole answer. A change here that
+# broke the canned wire would otherwise ship while the two classifiers stayed green on the old shape.
+src/testutil.rs                          base
 src/pgsrc/*                              base pgsrc
 src/pgoutput*                            base pgsrc
 # replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
