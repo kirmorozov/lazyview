@@ -157,8 +157,8 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
         out.push(("presence", p.key_lookup_sql(&x.holds(&v))));
     }
     lookups(p, &mut out);
-    for site in 0..p.sql.derive.len() {
-        out.extend(p.sql.derive[site].as_ref().map(|d| match d {
+    for d in &p.sql.derive {
+        out.extend(d.as_ref().map(|d| match d {
             Ok(d) => ("derive", format!("{} / {}", d.sql(1), d.sql(3))),
             Err(why) => ("derive", why.clone()),
         }));
