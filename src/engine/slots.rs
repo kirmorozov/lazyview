@@ -420,6 +420,9 @@ pub(super) mod tests {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            // The panic hook's counters: the helper's slots are used by tests that never arm
+            // `LAZYVIEW_TEST_PANIC_VIEW`, and `Engine::test_panic_take` is the only reader.
+            test_panics: [(0, 0); 5],
             whole_refusals: 0,
             replan_after: false,
             rebuild_asked: None,

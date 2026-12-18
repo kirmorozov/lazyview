@@ -1727,6 +1727,9 @@ impl Engine {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            // The `LAZYVIEW_TEST_PANIC_VIEW` hook's per-op counters ([`Slot::test_panics`]): no view
+            // has failed yet, and a run without the hook never reads them.
+            test_panics: Default::default(),
             whole_refusals: 0,
             replan_after: false,
             rebuild_asked: None,

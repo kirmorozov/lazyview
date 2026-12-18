@@ -493,6 +493,12 @@ struct Slot {
     /// `lazyview_view_refresh_failures` (see [`Self::publish_stats`] and src/stats.rs): a view
     /// whose refresh fails on every attempt stays `ready`, so this is its alert signal (O-02).
     refresh_failures: u32,
+    /// The `LAZYVIEW_TEST_PANIC_VIEW` hook's counters for this view: how many times each op (indexed
+    /// by [`crate::config::TestPanicOp::index`]) has been asked, and how many of those calls the
+    /// hook panicked in. Only [`Engine::test_panic_take`] reads them, and only when the hook is
+    /// armed: an op runs once per flush per view, never per binlog event, and a run without the hook
+    /// leaves the array at zeroes it never touches.
+    test_panics: [(u32, u32); 5],
     /// Times this slot's whole-view read was refused by the XA pot in a row (review R-2'1 of the
     /// 2026-12-05 reconciliation, PR #588): the attempt number of the refusal's backoff, reset by the
     /// round whose read the pot admitted. It is NOT [`Self::refresh_failures`] and must not share that
