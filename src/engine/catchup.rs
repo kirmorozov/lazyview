@@ -59,7 +59,7 @@ use crate::engine::connect::{connect_source, connect_target, no_answer, SourceCo
 use crate::engine::read::{
     derive_pending, lookups, name_lookups, presence_lookups, MvFut, PosFut, Reads, RowsFut,
 };
-use crate::engine::refresh::{finish_refresh, run_pending};
+use crate::engine::refresh::{finish_refresh, run_pending, view_op};
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::{Buffered, BuildDone, BuildReport, Built, Engine, PendingRefresh, Refreshed};
 use crate::lookback::Lookback;
