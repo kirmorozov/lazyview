@@ -737,6 +737,21 @@ pub(crate) fn scan_exprs(
                     has_agg = true;
                 } else if crate::dialect::nondeterministic(family).contains(&n.as_str()) {
                     reason.get_or_insert_with(|| format!("non-deterministic function {n}"));
+                } else if crate::analyzer::is_semi_marker(&n) {
+                    // The planner's own semi-join predicate marker: the analyzer's semi-join
+                    // rewrite renders the watched predicate as a call to it, so it is the
+                    // planner's vocabulary, not a server function the allow-list must vouch for
+                    // (a user who writes that name is refused as reserved at the definition gate,
+                    // `crate::engine`).
+                } else if !crate::dialect::deterministic(family).contains(&n.as_str()) {
+                    // G8 (advisor R8): the check is an ALLOW-list. A scalar call the family's
+                    // deterministic table does not name — a new server built-in, an extension,
+                    // a loadable UDF — cannot be proven deterministic, so it is treated as
+                    // non-deterministic and the view is kept in full (zero false-deterministic;
+                    // the deny-list above is asked first so a known refusal keeps its wording).
+                    reason.get_or_insert_with(|| {
+                        format!("unknown function {n}: not a built-in lazyview knows to be deterministic on this server")
+                    });
                 }
             }
             _ => {}

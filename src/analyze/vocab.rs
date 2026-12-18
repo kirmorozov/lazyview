@@ -12,11 +12,11 @@ pub(crate) fn semi_table_marker(alias: usize) -> String {
     format!("__lv_semi_table_{alias}__")
 }
 
-// The function vocabularies (NONDETERMINISTIC, NULL_STRICT, STAR_USING) live in the dialect
+// The function vocabularies (NULL_STRICT, STAR_USING) live in the dialect
 // (`crate::dialect::mysql`), which travels with the copy set; these are the analyzer's old
-// paths, kept for the call sites `dialect-call-sites` closes.
-/// The MySQL family's nondeterministic builtins; the answer is the dialect's.
-pub(crate) use crate::dialect::mysql::NONDETERMINISTIC;
+// paths, kept for the call sites `dialect-call-sites` closes. G8 moved the function check to
+// the dialect's pair of tables (`crate::dialect::nondeterministic` / `deterministic`), so the
+// old `NONDETERMINISTIC` re-export is gone: the last caller was `plan_block`'s top-N check.
 
 /// Why `SELECT *` over a USING / NATURAL join is not planned; the answer is the dialect's.
 pub(crate) use crate::dialect::mysql::STAR_USING;

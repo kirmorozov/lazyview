@@ -3323,3 +3323,200 @@ fn rows_identified_by_the_unit_a_from_table_carries() {
         assert!(!v.rows_identified(), "{sql}");
     }
 }
+
+// --------------------------------------------------------------------------- G8 (advisor R2/R8):
+// the function check is an ALLOW-list. Unknown = non-deterministic (owner: zero
+// false-deterministic). The PostgreSQL family's legs run `scan_exprs` directly: a `postgres://`
+// source is refused at connect until S5d-2, so no live plan asks the PostgreSQL tables yet —
+// this is the exact question that wiring will ask.
+
+/// The PostgreSQL family's function check through `scan_exprs`: `(refusal reason, aggregates)`.
+fn scan_pg(sql: &str) -> (Option<String>, bool) {
+    let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+    let select = match *d.query.body {
+        SetExpr::Select(s) => *s,
+        _ => panic!("{sql}: expected a plain SELECT"),
+    };
+    let (reason, has_agg, _windows) = super::expr::scan_exprs(&select, Family::Postgres);
+    (reason, has_agg)
+}
+
+/// G8(a): the PostgreSQL functions the advisor's probe P6 found volatile or per-connection on
+/// the server, and main's deny-list lacked, now refuse the view as non-deterministic. Before
+/// this change every one of these scanned with NO reason at all (red fail-before on main).
+#[test]
+fn g8_pg_volatile_functions_become_full() {
+    for (sql, name) in [
+        ("SELECT timeofday() FROM t", "TIMEOFDAY"),
+        ("SELECT random_normal(0, 1) FROM t", "RANDOM_NORMAL"),
+        ("SELECT uuidv4() FROM t", "UUIDV4"),
+        ("SELECT uuidv7() FROM t", "UUIDV7"),
+        ("SELECT pg_backend_pid() FROM t", "PG_BACKEND_PID"),
+        ("SELECT inet_client_addr() FROM t", "INET_CLIENT_ADDR"),
+        ("SELECT inet_client_port() FROM t", "INET_CLIENT_PORT"),
+        ("SELECT pg_current_xact_id() FROM t", "PG_CURRENT_XACT_ID"),
+        ("SELECT setval('s', 5) FROM t", "SETVAL"),
+        // The two-argument date form is volatile as a name-level sibling of `random()` (P6):
+        // it refuses through the name `RANDOM`, which was already on the deny-list — the
+        // regression half of this leg (green before too, and it must stay green).
+        (
+            "SELECT random(CAST('2020-01-01' AS DATE), CAST('2020-01-02' AS DATE)) FROM t",
+            "RANDOM",
+        ),
+        // The old per-transaction and per-call entries, re-asserted.
+        ("SELECT clock_timestamp() FROM t", "CLOCK_TIMESTAMP"),
+        ("SELECT now() FROM t", "NOW"),
+    ] {
+        let (reason, _) = scan_pg(sql);
+        assert_eq!(
+            reason.as_deref(),
+            Some(format!("non-deterministic function {name}").as_str()),
+            "{sql}"
+        );
+    }
+    // A catalog read (P6: `current_setting` is stable, the advisor's Catalog class is
+    // conservative ND) is unknown to the allow-list: refused as unknown, naming it.
+    let (reason, _) = scan_pg("SELECT current_setting('search_path') FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function CURRENT_SETTING")),
+        "{reason:?}"
+    );
+}
+
+/// G8: a name NEITHER table knows — the advisor's R8 corpus shape — is refused as unknown,
+/// naming the function, on both families; the deny-list keeps its exact wording (asked first,
+/// golden-stable). Fail-before: on main each "unknown" case below scanned as deterministic.
+#[test]
+fn g8_unknown_function_names_refuse() {
+    // MySQL family, end to end (the analyzer's own decision, not just the scan).
+    assert!(
+        full_reason("CREATE VIEW v AS SELECT made_up_fn(id) FROM orders")
+            .starts_with("unknown function MADE_UP_FN"),
+    );
+    // The shared corpus's own view (golden `-- = Spj` until now: accepted deterministic):
+    // the first unknown name in projection order is named.
+    assert!(
+        full_reason(
+            "CREATE VIEW v AS SELECT id, my_fn(total), app.calc(id) FROM orders WHERE UPPER(status) = 'X'"
+        )
+        .starts_with("unknown function MY_FN"),
+    );
+    // PostgreSQL family through the scan.
+    let (reason, _) = scan_pg("SELECT made_up_fn(x) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function MADE_UP_FN")),
+        "{reason:?}"
+    );
+    // The per-connection MySQL values (advisor G8(b)) and the choice function (G6) refuse with
+    // the deny-list wording.
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT ps_current_thread_id() FROM orders"),
+        "non-deterministic function PS_CURRENT_THREAD_ID"
+    );
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT id, ANY_VALUE(total) FROM orders GROUP BY id"),
+        "non-deterministic function ANY_VALUE"
+    );
+    // The deny-list is asked first: the golden refusal wordings are untouched.
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT id, NOW() FROM orders"),
+        "non-deterministic function NOW"
+    );
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT id FROM orders ORDER BY RAND() LIMIT 2"),
+        "non-deterministic function RAND in the ORDER BY of a top-N view"
+    );
+    // The top-N ORDER BY check (the other half of G8): an unknown name there refuses, naming it…
+    assert!(
+        full_reason("CREATE VIEW v AS SELECT id FROM orders ORDER BY made_up_fn(id) LIMIT 3")
+            .starts_with("unknown function MADE_UP_FN in the ORDER BY of a top-N view"),
+    );
+    // …while aggregates (the grouping planner's own, e.g. a top-5-by-SUM view) and window
+    // calls ride their existing paths and stay incremental.
+    let top_by_sum = p(
+        "CREATE VIEW v AS SELECT customer_id FROM orders GROUP BY customer_id ORDER BY SUM(total) DESC LIMIT 2",
+    );
+    assert!(
+        !matches!(top_by_sum.mode, Mode::Full(_)),
+        "an aggregate in the ORDER BY of a top-N view rides the grouping planner, not the \
+         function check: {:?}",
+        top_by_sum.mode
+    );
+    let windowed = p(
+        "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
+    );
+    assert!(
+        !matches!(windowed.mode, Mode::Full(_)),
+        "{:?}",
+        windowed.mode
+    );
+}
+
+/// G8 must not over-refuse: the common deterministic built-ins stay incremental on both
+/// families (advisor R2 — the pure examples, and every function the golden corpus plans today).
+#[test]
+fn g8_common_deterministic_functions_stay_incremental() {
+    for sql in [
+        // The advisor's R2 example for the MySQL family.
+        "SELECT id, UPPER(status), ROUND(total, 2) FROM orders",
+        "SELECT id, CONCAT(status, '-', note), COALESCE(total, 0) FROM orders",
+        "SELECT id, DATE(note), YEAR(note), LENGTH(note), FIND_IN_SET('a', status) FROM orders",
+        "SELECT id, IFNULL(total, 0), HEX(total), ABS(total) FROM orders",
+        "SELECT id, JSON_UNQUOTE(JSON_EXTRACT(note, '$.a')) FROM orders",
+    ] {
+        let v = p(&format!("CREATE VIEW v AS {sql}"));
+        assert!(!matches!(v.mode, Mode::Full(_)), "{sql}: {:?}", v.mode);
+    }
+    // This family's: the immutable built-ins the live leg proves `provolatile = 'i'`.
+    for sql in [
+        "SELECT lower(name), upper(name), md5(name), abs(id), round(id) FROM t",
+        "SELECT replace(name, 'a', 'b'), substr(name, 1, 3), ltrim(name) FROM t",
+        // The jsonb READERS the live leg proves immutable; the builders (`to_jsonb`,
+        // `jsonb_build_object`) answer STABLE on the server and are refused as unknown.
+        "SELECT jsonb_extract_path(id, 'a'), jsonb_extract_path_text(id, 'a') FROM t",
+        "SELECT array_length(string_to_array(name, ','), 1) FROM t",
+        "SELECT g, string_agg(name, ',') FROM t GROUP BY g",
+        "SELECT g, array_agg(id) FROM t GROUP BY g",
+    ] {
+        let (reason, _) = scan_pg(sql);
+        assert_eq!(reason, None, "{sql}");
+    }
+    // The name-level rule's conservative edge (sound until the classifier resolves overloads):
+    // `date_trunc` and `to_char` have stable overloads on the server (P6) and are NOT allowed
+    // by name yet — refused as unknown, not accepted. (`JSON_STRIP_NULLS` is the jsonb one:
+    // PostgreSQL has no `json_strip_nulls`, and the leg proves `jsonb_strip_nulls` immutable.)
+    let (reason, _) = scan_pg("SELECT date_trunc('day', ts) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function DATE_TRUNC")),
+        "{reason:?}"
+    );
+    let (reason, _) = scan_pg("SELECT to_char(ts, 'YYYY') FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function TO_CHAR")),
+        "{reason:?}"
+    );
+    // The jsonb builders are STABLE on the server (the live leg measured `provolatile = 's'` on
+    // every one of them): refused as unknown by name, not accepted, until overload resolution.
+    let (reason, _) = scan_pg("SELECT to_jsonb(id) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function TO_JSONB")),
+        "{reason:?}"
+    );
+    let (reason, _) = scan_pg("SELECT jsonb_build_object('i', id) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function JSONB_BUILD_OBJECT")),
+        "{reason:?}"
+    );
+}

@@ -397,11 +397,24 @@ pub fn plan_block(
             }
             if let Expr::Function(f) = e {
                 let n = function_name(f);
-                if f.over.is_none() && NONDETERMINISTIC.contains(&n.as_str()) {
-                    why = Some(format!(
-                        "non-deterministic function {n} in the ORDER BY of a top-N view"
-                    ));
-                    return ControlFlow::Break(());
+                // Aggregates and window calls ride their own paths (the grouping planner, the
+                // PARTITION BY units); the family's tables answer for every other call, the
+                // deny-list first so a known refusal keeps its wording (G8, as in `scan_exprs`).
+                if f.over.is_none() && !AGGREGATES.contains(&n.as_str()) {
+                    if crate::dialect::nondeterministic(def.family).contains(&n.as_str()) {
+                        why = Some(format!(
+                            "non-deterministic function {n} in the ORDER BY of a top-N view"
+                        ));
+                        return ControlFlow::Break(());
+                    }
+                    if !crate::analyzer::is_semi_marker(&n)
+                        && !crate::dialect::deterministic(def.family).contains(&n.as_str())
+                    {
+                        why = Some(format!(
+                            "unknown function {n} in the ORDER BY of a top-N view: not a built-in lazyview knows to be deterministic on this server"
+                        ));
+                        return ControlFlow::Break(());
+                    }
                 }
             }
             ControlFlow::Continue(())
