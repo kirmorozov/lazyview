@@ -52,9 +52,12 @@ pub(crate) fn lsn_value(text: &str) -> Option<u64> {
 
 /// A cursor's text as this flavor spells it: the canonical LSN, and the optional `[g=…]` carried
 /// field after it — never a `file:pos`. The carried text of this flavor is not a GTID set but the
-/// cluster identity (`system_identifier:database`, the ha plan §3, carried by H3's resume verdict
-/// and compared there, never ordered), which is why the container is split with the shared
-/// [`mysql::split_gtid`] and the payload is left exactly as it came.
+/// cluster identity (`system_identifier:database:timeline=N`, the ha plan §3, written by
+/// [`crate::pgsrc::resume::ClusterIdentity::cursor_text`] and compared by
+/// [`crate::pgsrc::resume::verdict`], never ordered), which is why the payload is left exactly as
+/// it came: the timeline rides at the end because the verdict reads it there, and a field the
+/// order never looks at cannot make a promote a false stop. The container is split with the shared
+/// [`mysql::split_gtid`].
 pub(crate) fn parse(text: &str) -> Option<(Position, Option<String>)> {
     let (at, g) = mysql::split_gtid(text.trim());
     // A text with a colon outside the carried field is a binlog coordinate: a cursor stored under
