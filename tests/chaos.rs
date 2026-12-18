@@ -1178,19 +1178,22 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
 /// 180 s the streaming wait used to be given** — the exact shape of the release-gate death
 /// (`scripts/soak.sh long`, mysql84, nightly run 45086682083 / job 137406816143: the harness
 /// logged `start engine` at +3895.1 s of the run and `timed out after 180s waiting for the
-/// engine streaming again` at +4077.5 s, 182.4 s later, after a `crash` event; the same run's
-/// three other crash restarts attached 0.7–1.3 s after their start lines, so this is a tail and
-/// not a fixed cost). The fault is proven to have landed and to have been *worked on* before
+/// engine streaming again` at +4077.5 s, 182.4 s later, after a `crash` event; the run's two
+/// other `crash` restarts had their event check — which runs *after* this wait — logged 0.7 s and
+/// 1.3 s after their `start engine` lines, so this is a tail and not a fixed cost). The fault is
+/// proven to have landed and to have been *worked on* before
 /// anything is waited on, and both halves of the proof are assertions in this one run:
 ///
 /// * **red, the old bound**: with the fault still armed, the fixed [`Engine::wait_streaming_fixed`]
 ///   — byte for byte what `soakchaos::wait_streaming` was — expires on a live engine whose stream
 ///   loop is still reporting rounds. Had that wait been the re-attach's only bound, as it was,
 ///   this is where #346 failed.
-/// * **green, the engine's own bound**: the same property (`streaming == 1`) reached by
-///   [`Engine::wait_streaming_progressive`], which lets the loop retry as long as it keeps
-///   publishing its own rounds and fails it the moment it goes silent for longer than
-///   `engine_bounds::stall`.
+/// * **green, the engine's own bound**: the same property (`streaming == 1`) reached by the wait
+///   the issue names, called as the soak calls it — `soakchaos::wait_streaming`, now
+///   [`Engine::wait_streaming_progressive`] underneath: the loop may retry as long as it keeps
+///   publishing its own rounds, and fails the moment it goes silent for longer than
+///   `engine_bounds::stall`. A tree where `soakchaos::wait_streaming` is still the fixed wall dies
+///   on this very line with the nightly's message, which is what makes the two halves one proof.
 ///
 /// The engine is then verified exact against the source (writers quiesced, applied up to the
 /// source's position, the owner's convergence rule), and no incremental view may have taken a
@@ -1321,32 +1324,34 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
             stuck.statements - armed.statements,
             stuck.applied,
         ));
-            // --- green: the same property, bounded by the engine's own numbers. The toxic is removed
-            // here, not before: the engine may still be inside a `Policy::CONNECT` run, and the wait
-            // that has to survive it is the one under test.
+            // --- green: the same property, reached by the wait the issue is about, called exactly
+            // the way the soak calls it — `soakchaos::wait_streaming` through the fixture's
+            // wrapper, whose bound is now the engine's own numbers. Driving the scenario's own call
+            // site (instead of `Engine::wait_streaming_progressive` directly) is what makes this
+            // the other half of the red: on a tree where that function is still the fixed
+            // `t_catchup()` wall, this is the line that dies with `timed out after 180s waiting for
+            // the engine streaming again`, the nightly's message verbatim — and the red above is the
+            // proof the engine was alive and retrying when it did. The toxic is removed here, not
+            // before: the engine may still be inside a `Policy::CONNECT` run, and the wait that has
+            // to survive it is the one under test.
             f.disarm("binlog", "black-hole").await?;
             let green = std::time::Instant::now();
-            let attached = f
-                .eng
-                .wait_streaming_progressive(floor)
-                .await
-                .with_context(|| {
-                    format!(
-                        "the progress-aware streaming wait gave up on an engine that was only \
+            f.wait_streaming().await.with_context(|| {
+                format!(
+                    "the streaming wait the soak events use gave up on an engine that was only \
                      reconnecting: detached for {expired:?} under the fault at {} round(s) and \
                      {} re-attach line(s), and the engine's own bound on a silent loop is {:?} \
                      (engine_bounds::stall)",
-                        stuck.rounds,
-                        stuck.statements,
-                        engine_bounds::stall(engine_bounds::default_target_timeout())
-                    )
-                })?;
+                    stuck.rounds,
+                    stuck.statements,
+                    engine_bounds::stall(engine_bounds::default_target_timeout())
+                )
+            })?;
+            let attached = green.elapsed();
             ctx.log(format!(
-                "re-attached {floor:?} past the old bound: streaming again after {:?} from the \
-             fault's end ({} from the wait's start, {} progress tick(s) of the loop's own \
-             witnesses)",
-                green.elapsed(),
-                expired + attached,
+                "re-attached past the old bound: streaming again {attached:?} after the fault's \
+             end (the fixed wall had expired at {expired:?}; {} of the loop's own re-attach \
+             line(s) since the fault)",
                 // The loop's own tally, read one last time through the same reader the wait used.
                 reattach_sig(&f.eng, &mut from).statements - armed.statements,
             ));

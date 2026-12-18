@@ -396,20 +396,21 @@ impl Engine {
     /// re-attach (#346).
     ///
     /// `floor` (the caller's [`t_catchup`]) is exactly what a healthy engine is held to today.
-    /// Every restart of the nightly long soak that ever passed attached well inside it: run
-    /// 45086682083 logged `start engine` for its four `crash` events and each of them reported
-    /// itself streaming again 0.7–1.3 s later; the fourth never did, and the run died at
-    /// `timed out after 180s waiting for the engine streaming again` — the harness asked at
-    /// +3895.1 s of a 4077.5 s run and the wait expired at +4077.5 s, 182.4 s of an engine the
-    /// writers were still feeding at TPS 40. The stream loop retries `Policy::CONNECT` forever
-    /// (`src/engine/stream.rs:600-780`, the `'reconnect` loop): the engine puts **no** bound on
-    /// how long re-attaching takes (refined review N-03/N-05), so a fixed guess fails a live
-    /// engine exactly as it did for #248, and only the engine's own numbers may take the wait
-    /// longer. Past the floor it goes on while the loop keeps publishing its own attempts —
-    /// another ended round, another of its per-round re-attach lines, an `applied()` advance,
-    /// see [`ReattachSig`] — and it fails the moment a living engine goes silent on all three
-    /// for longer than [`engine_bounds::stall`] accounts for. A stream that really is wedged
-    /// therefore still fails, and its message names the bound it died on.
+    /// Every re-attach of the nightly long soak that ever completed happened well inside it: run
+    /// 45086682083 logged `start engine` for its three `crash` restarts, and the two that came
+    /// back had their event's `check` line 0.7 s and 1.3 s after their start lines — and that
+    /// check runs *after* this wait, so the attach was inside those numbers. The third restart
+    /// never attached at all, and the run died at `timed out after 180s waiting for the engine
+    /// streaming again` — the harness asked at +3895.1 s of a 4077.5 s run and the wait expired at
+    /// +4077.5 s, 182.4 s of an engine the writers were still feeding at TPS 40. The stream loop
+    /// retries `Policy::CONNECT` forever (`src/engine/stream.rs:600-780`, the `'reconnect` loop):
+    /// the engine puts **no** bound on how long re-attaching takes (refined review N-03/N-05), so
+    /// a fixed guess fails a live engine exactly as it did for #248, and only the engine's own
+    /// numbers may take the wait longer. Past the floor it goes on while the loop keeps publishing
+    /// its own attempts — another ended round, another of its per-round re-attach lines, an
+    /// `applied()` advance, see [`ReattachSig`] — and it fails the moment a living engine goes
+    /// silent on all three for longer than [`engine_bounds::stall`] accounts for. A stream that
+    /// really is wedged therefore still fails, and its message names the bound it died on.
     ///
     /// Returns how long the wait took, and prints the same number when it ran past the floor:
     /// what re-attaching costs an engine was unmeasured until #346, and an unmeasured bound is
@@ -1621,11 +1622,10 @@ mod tests {
             ] {
                 let start = Instant::now();
                 let mut rule = ReattachProgress::new(start, Duration::from_secs(180), stall);
-                assert!(matches!(
-                    rule.sample(start, &base),
-                    CatchUpVerdict::Waiting,
+                assert!(
+                    matches!(rule.sample(start, &base), CatchUpVerdict::Waiting),
                     "the first sample never fails"
-                ));
+                );
                 let v = rule.sample(start + past, &moved);
                 assert!(
                     matches!(v, CatchUpVerdict::Waiting),

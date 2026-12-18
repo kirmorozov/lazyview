@@ -1379,11 +1379,13 @@ async fn wait_flushed(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> 
 /// and it is what killed the local release gate — `scripts/soak.sh long` on mysql84 died 68 min
 /// into run 45086682083 with `timed out after 180s waiting for the engine streaming again`
 /// (nightly job 137406816143: the engine was started at +3895.1 s of a 4077.5 s run and the wait
-/// expired at +4077.5 s), while the same run's three earlier restarts attached in 0.7–1.3 s. The
-/// stream loop puts no bound on its own retrying ([`Engine::wait_streaming_progressive`], the
-/// rule of #248), so `t_catchup()` is a **floor** here and only the engine's own numbers take it
-/// longer — and a loop that goes silent on every witness it has for longer than
-/// [`engine_bounds::stall`] still fails, with that bound in its message.
+/// expired at +4077.5 s). Its two earlier `crash` restarts were streaming again inside the 0.7 s
+/// and 1.3 s their event check took, and that check runs after this wait — so the wait was never
+/// the cost, it was the guess. The stream loop puts no bound on its own retrying
+/// ([`Engine::wait_streaming_progressive`], the rule of #248), so `t_catchup()` is a **floor**
+/// here and only the engine's own numbers take it longer — and a loop that goes silent on every
+/// witness it has for longer than [`engine_bounds::stall`] still fails, with that bound in its
+/// message.
 pub async fn wait_streaming(eng: &mut Engine) -> Result<()> {
     eng.wait_streaming_progressive(t_catchup())
         .await
