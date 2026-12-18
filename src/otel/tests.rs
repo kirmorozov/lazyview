@@ -112,7 +112,9 @@ impl Capture {
 #[derive(Debug)]
 struct Unreachable {
     attempted_tx: std::sync::mpsc::Sender<()>,
-    attempted_rx: Option<std::sync::mpsc::Receiver<()>>,
+    // The exporter never reads this; it holds the receiver only until `take_attempts` moves it
+    // out. `Mutex` because `SpanExporter: Sync` and `mpsc::Receiver` is not `Sync`.
+    attempted_rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl Default for Unreachable {
@@ -120,7 +122,7 @@ impl Default for Unreachable {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             attempted_tx: tx,
-            attempted_rx: Some(rx),
+            attempted_rx: Some(std::sync::Mutex::new(rx)),
         }
     }
 }
@@ -138,7 +140,7 @@ impl Unreachable {
 }
 
 /// The test-side end of [`Unreachable`]'s attempt signal ([`Unreachable::take_attempts`]).
-struct Attempted(std::sync::mpsc::Receiver<()>);
+struct Attempted(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
 
 impl Attempted {
     /// Waits up to `cap` for a failed export attempt to reach the collector. `recv_timeout` is
@@ -146,7 +148,8 @@ impl Attempted {
     /// the worker running, bounded by `cap` as a hang-guard for one that never will; how long
     /// the runner takes to let it run is the runner's (#604).
     fn await_attempt(&self, cap: Duration) -> bool {
-        self.0.recv_timeout(cap).is_ok()
+        let rx = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        rx.recv_timeout(cap).is_ok()
     }
 }
 
@@ -1248,13 +1251,13 @@ fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
             first.open();
             second.open();
             flush(); // the trigger; the request outlives any capped wait for the answer it earns
-            // Wait on the fake collectors' own signal: each worker records the batch it was
-            // given — thread and spans — on its own thread before the (here already open) gate,
-            // so this waits on the recording arriving, bounded by `ATTEMPT_CAP`: the hang-guard
-            // for a worker that never runs at all. `flush`'s answer is bounded by the SDK and
-            // promises nothing either way, and waiting that answer plus a 5 s poll out is the
-            // time-based wait that expired on 3/30 heavy parallel runs (#604). What each entry
-            // must have received is held by the assertions that follow.
+                     // Wait on the fake collectors' own signal: each worker records the batch it was
+                     // given — thread and spans — on its own thread before the (here already open) gate,
+                     // so this waits on the recording arriving, bounded by `ATTEMPT_CAP`: the hang-guard
+                     // for a worker that never runs at all. `flush`'s answer is bounded by the SDK and
+                     // promises nothing either way, and waiting that answer plus a 5 s poll out is the
+                     // time-based wait that expired on 3/30 heavy parallel runs (#604). What each entry
+                     // must have received is held by the assertions that follow.
             let reached = first.wait_until_reached_within(1, ATTEMPT_CAP)
                 && second.wait_until_reached_within(1, ATTEMPT_CAP);
             assert!(
