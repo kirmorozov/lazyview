@@ -469,12 +469,23 @@ impl Engine {
     /// hard wall: a scenario proving the engine does **not** re-attach, and the red half of the
     /// deterministic #346 reproduction (`chaos_src_streaming_survives_a_slow_reattach`), exactly
     /// as [`Self::wait_applied`] is kept beside [`Self::wait_applied_progressive`] for #248.
-    pub async fn wait_streaming_fixed(&mut self, timeout: Duration) -> Result<()> {
-        let m = self.metrics.clone();
-        wait_until("the engine streaming again", timeout, || async {
-            Ok(m.gauges.streaming.load(Ordering::Relaxed) == 1)
+    ///
+    /// It reads the two numbers it needs — the published metrics and the label for its message —
+    /// instead of `&self`, for the one thing a `&mut self` future cannot do: that scenario holds
+    /// this wall and [`Self::wait_streaming_progressive`] over the **same engine at the same
+    /// instant**, so the old bound and the new one expire (or don't) against one another in a
+    /// single armed window. Two borrows of the engine would be a double borrow.
+    pub async fn wait_streaming_fixed(
+        metrics: Arc<Metrics>,
+        label: String,
+        timeout: Duration,
+    ) -> Result<()> {
+        wait_until("the engine streaming again", timeout, || {
+            let m = metrics.clone();
+            async move { Ok(m.gauges.streaming.load(Ordering::Relaxed) == 1) }
         })
         .await
+        .with_context(|| format!("engine {label} never streamed again within {timeout:?}"))
     }
 
     /// Update statistics of view `view` of `db`, as `GET /stats` reports them (src/stats.rs).
@@ -551,6 +562,19 @@ pub mod engine_bounds {
             .sum::<Duration>()
             + (1..p.attempts).map(|n| backoff(p, n)).sum::<Duration>()
             + p.cap
+    }
+
+    /// The **shortest** a round of the binlog stream loop can be when the source answers nothing:
+    /// one connect attempt that runs into `BINLOG_CONNECT_TIMEOUT` (a `tokio::time::timeout`
+    /// around `Reader::connect`, `src/engine/stream.rs:714-737` — the shared policy retries only
+    /// overload errors, so a timed-out attempt ends the run), then the cap wait the loop sleeps
+    /// after a run that failed entirely (`src/engine/stream.rs:772-778`, which is unconditional on
+    /// that path). A scenario that wants a heal to land *after* some bound the engine is held to
+    /// counts rounds, not wall clock, and this is the arithmetic that makes the count mean
+    /// something: `t_catchup() / silent_round_floor() + 1` rounds is strictly more than the floor
+    /// can contain (`tests/chaos.rs`, #346).
+    pub fn silent_round_floor() -> Duration {
+        BINLOG_CONNECT_TIMEOUT + Policy::CONNECT.cap
     }
 
     /// One statement of a refresh under `Policy::STATEMENTS`, every try at the target's own
@@ -775,13 +799,19 @@ pub struct ReattachSig {
     pub applied: Option<Position>,
 }
 
-/// Reads [`ReattachSig`] of `eng` now. `*from` is the byte offset the previous read stopped at
-/// and moves past every line counted, so the log is read forward once — never from its head
-/// twice, never into memory whole (#438, the discipline of [`engineproc::first_line_with`] with
-/// several needles at once). A log that is not there yet simply holds no lines.
+/// Reads [`ReattachSig`] of `eng` now (see [`reattach_sig_of`] for what the reading is).
 pub fn reattach_sig(eng: &Engine, from: &mut u64) -> ReattachSig {
+    reattach_sig_of(&eng.metrics, &eng.log_path, from)
+}
+
+/// [`reattach_sig`] over the two numbers it reads rather than an `&Engine`, so a scenario can
+/// watch the stream loop of an engine it has no borrow of — `tests/chaos.rs`'s #346 reproduction
+/// polls this from the task that unarms the fault while the wait under test holds the engine.
+/// `*from` is the byte offset the previous read stopped at and moves past every line counted, so
+/// the log is read forward once — never from its head twice, never into memory whole (#438, the
+/// discipline of [`engineproc::first_line_with`]). A log that is not there yet holds no lines.
+pub fn reattach_sig_of(m: &Metrics, log_path: &std::path::Path, from: &mut u64) -> ReattachSig {
     use std::io::{BufRead, Seek, SeekFrom};
-    let m = &eng.metrics;
     let mut sig = ReattachSig {
         streaming: Metrics::get(&m.gauges.streaming) == 1,
         rounds: Metrics::get(&m.stream_reconnect_transient)
@@ -789,9 +819,9 @@ pub fn reattach_sig(eng: &Engine, from: &mut u64) -> ReattachSig {
             + Metrics::get(&m.stream_reconnect_silence)
             + Metrics::get(&m.stream_reconnect_undecodable),
         statements: 0,
-        applied: eng.applied(),
+        applied: m.applied(),
     };
-    let Ok(file) = std::fs::File::open(&eng.log_path) else {
+    let Ok(file) = std::fs::File::open(log_path) else {
         return sig;
     };
     let mut r = std::io::BufReader::new(file);
