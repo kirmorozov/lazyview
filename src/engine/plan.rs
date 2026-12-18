@@ -241,6 +241,18 @@ impl Engine {
                 }
             };
             for (sch, f) in &calls {
+                // A call named like the analyzer's own semi-join marker (`__lv_semi_{id}__`) must
+                // be the user's — the planner mints those only after this gate — and the scan
+                // exempts that shape (it is the planner's vocabulary), so refuse it as a reserved
+                // name here: an unreadable `mysql.func` (no grants, see `catalog_denied_once`)
+                // must never leave a loadable UDF of this shape accepted (G8, zero
+                // false-deterministic).
+                if crate::analyzer::is_semi_marker(f) {
+                    bail!(
+                        "view calls function `{f}`: that name is reserved for lazyview's \
+                         internal semi-join rewrite"
+                    );
+                }
                 let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
                 let stored = routines.as_ref().is_some_and(|r| {
                     r.iter()

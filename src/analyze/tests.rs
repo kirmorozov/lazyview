@@ -3332,7 +3332,7 @@ fn rows_identified_by_the_unit_a_from_table_carries() {
 
 /// The PostgreSQL family's function check through `scan_exprs`: `(refusal reason, aggregates)`.
 fn scan_pg(sql: &str) -> (Option<String>, bool) {
-    let d = parse_definition(sql).unwrap();
+    let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
     let select = match *d.query.body {
         SetExpr::Select(s) => *s,
         _ => panic!("{sql}: expected a plain SELECT"),

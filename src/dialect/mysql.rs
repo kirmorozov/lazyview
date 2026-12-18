@@ -418,6 +418,7 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "GREATEST",
     "INSERT",
     "INSTR",
+    "LEAST",
     "LEFT",
     "LENGTH",
     "LOCATE",
@@ -1120,8 +1121,11 @@ mod tests {
     fn deterministic_allow_list_is_clean() {
         for name in DETERMINISTIC {
             assert!(
-                !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
-                "{name}: a function name is upper-case ASCII letters and underscores"
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "{name}: a function name is upper-case ASCII letters, digits and underscores"
             );
             assert!(
                 !NONDETERMINISTIC.contains(name),

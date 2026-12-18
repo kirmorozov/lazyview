@@ -407,7 +407,9 @@ pub fn plan_block(
                         ));
                         return ControlFlow::Break(());
                     }
-                    if !crate::dialect::deterministic(def.family).contains(&n.as_str()) {
+                    if !crate::analyzer::is_semi_marker(&n)
+                        && !crate::dialect::deterministic(def.family).contains(&n.as_str())
+                    {
                         why = Some(format!(
                             "unknown function {n} in the ORDER BY of a top-N view: not a built-in lazyview knows to be deterministic on this server"
                         ));

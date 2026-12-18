@@ -1320,8 +1320,11 @@ mod tests {
         }
         for name in DETERMINISTIC {
             assert!(
-                !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
-                "{name}: a function name is upper-case ASCII letters and underscores"
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "{name}: a function name is upper-case ASCII letters, digits and underscores"
             );
             assert!(
                 !NONDETERMINISTIC.contains(name),

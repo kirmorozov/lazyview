@@ -63,13 +63,35 @@ fn reason(sql: &str, family: Family) -> String {
 /// comparison is by value — [`crate::pgsrc::jsonb_units`]).
 #[test]
 fn a_jsonb_unit_computed_by_a_function_refuses_on_mysql_and_plans_on_postgresql() {
-    for sql in [
-        "SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT DISTINCT doc -> '$.a' AS k FROM docs",
-        "SELECT grp, JSON_EXTRACT(doc, '$.a') AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT grp, JSON_OBJECT('k', doc) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT grp, CAST(JSON_UNQUOTE(doc) AS JSON) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY k",
+    // (mysql_sql, pg_sql): the MySQL leg keeps its pinned spellings (its refusal wording is
+    // golden); the PostgreSQL leg uses the family's own built-ins — G8's allow-list asks each
+    // family about its own server's functions, so a MySQL spelling on the PostgreSQL family is
+    // now refused as unknown (`unknown function JSON_EXTRACT: …`), not planned.
+    for (sql, pg_sql) in [
+        (
+            "SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "SELECT grp, doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        ),
+        (
+            "SELECT DISTINCT doc -> '$.a' AS k FROM docs",
+            "SELECT DISTINCT doc -> '$.a' AS k FROM docs",
+        ),
+        (
+            "SELECT grp, JSON_EXTRACT(doc, '$.a') AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "SELECT grp, jsonb_extract_path(doc, 'a') AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        ),
+        (
+            "SELECT grp, JSON_OBJECT('k', doc) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "SELECT grp, jsonb_build_object('k', doc) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        ),
+        (
+            "SELECT grp, CAST(JSON_UNQUOTE(doc) AS JSON) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "SELECT grp, CAST(jsonb_build_object('k', doc) AS JSON) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        ),
+        (
+            "SELECT doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY k",
+            "SELECT doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY k",
+        ),
     ] {
         let r = reason(sql, Family::Mysql);
         assert!(
@@ -77,27 +99,36 @@ fn a_jsonb_unit_computed_by_a_function_refuses_on_mysql_and_plans_on_postgresql(
             "{sql}: {r}"
         );
         assert!(
-            !matches!(planned(sql, Family::Postgres).mode, Mode::Full(_)),
-            "{sql}: the PostgreSQL family carries a jsonb unit key — its unit filter compares one \
+            !matches!(planned(pg_sql, Family::Postgres).mode, Mode::Full(_)),
+            "{pg_sql}: the PostgreSQL family carries a jsonb unit key — its unit filter compares one \
              by jsonb value (`crate::pgsrc::jsonb_units`)"
         );
     }
     // The refusal is the MySQL servers' asymmetry, not a rule about JSON in general: the same view
     // with the arrow's text arm is a plan on both families (next test), and the PostgreSQL family's
-    // own jsonb_* spellings were never refused anywhere (they are not in the MySQL family's list —
-    // an accepted function a server does not have fails there loudly, it never mis-plans, the S4c
-    // ruling).
-    for sql in [
-        "SELECT grp, jsonb_build_object('g', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT grp, to_jsonb(grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+    // own jsonb_* spellings are refused on the MySQL family only as UNKNOWN functions (G8 turned
+    // the function check into a per-family allow-list: an accepted function a server does not have
+    // is kept in full there, it never mis-plans — the S4c ruling, restated under R8).
+    for (sql, name) in [
+        (
+            "SELECT grp, jsonb_build_object('g', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "JSONB_BUILD_OBJECT",
+        ),
+        (
+            "SELECT grp, to_jsonb(grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "TO_JSONB",
+        ),
     ] {
-        for family in [Family::Mysql, Family::Postgres] {
-            assert!(
-                !matches!(planned(sql, family).mode, Mode::Full(_)),
-                "{sql} ({family:?}): {:#?}",
-                planned(sql, family).mode
-            );
-        }
+        let r = reason(sql, Family::Mysql);
+        assert!(
+            r.starts_with(&format!("unknown function {name}")),
+            "{sql} (MySQL): {r}"
+        );
+        assert!(
+            !matches!(planned(sql, Family::Postgres).mode, Mode::Full(_)),
+            "{sql} (PostgreSQL): {:#?}",
+            planned(sql, Family::Postgres).mode
+        );
     }
     // And the one shape that is not a refusal even with a JSON-producing function in the list: a key
     // another key of the unit determines is taken **out of the unit** before these rules are read
@@ -107,14 +138,20 @@ fn a_jsonb_unit_computed_by_a_function_refuses_on_mysql_and_plans_on_postgresql(
     // key reads and not the function name: `JSON_OBJECT` is in the MySQL family's JSON-producing list
     // (`crate::dialect::mysql::JSON_PRODUCING`) in both views. This is the "a unit the keys reduce"
     // row of the docs table, seen from the JSON side.
-    for sql in ["SELECT grp, JSON_OBJECT('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k"] {
-        for family in [Family::Mysql, Family::Postgres] {
-            assert!(
-                !matches!(planned(sql, family).mode, Mode::Full(_)),
-                "{sql} ({family:?}): {:#?}",
-                planned(sql, family).mode
-            );
-        }
+    for (sql, pg_sql) in [(
+        "SELECT grp, JSON_OBJECT('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        "SELECT grp, jsonb_build_object('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+    )] {
+        assert!(
+            !matches!(planned(sql, Family::Mysql).mode, Mode::Full(_)),
+            "{sql} (MySQL): {:#?}",
+            planned(sql, Family::Mysql).mode
+        );
+        assert!(
+            !matches!(planned(pg_sql, Family::Postgres).mode, Mode::Full(_)),
+            "{pg_sql} (PostgreSQL): {:#?}",
+            planned(pg_sql, Family::Postgres).mode
+        );
     }
 }
 
@@ -129,13 +166,35 @@ fn a_jsonb_unit_computed_by_a_function_refuses_on_mysql_and_plans_on_postgresql(
 fn a_jsonb_column_in_a_composite_unit_refuses_on_mysql_and_plans_on_postgresql() {
     let composite = "in a composite group key: MySQL compares JSON by representation in multi-row \
                      IN lists";
-    for sql in [
-        "SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc",
-        "SELECT DISTINCT grp, doc FROM docs",
-        "SELECT id, SUM(grp) OVER (PARTITION BY grp, doc) AS s FROM docs",
-        "SELECT grp, COALESCE(doc, CAST('{}' AS JSON)) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT grp, IFNULL(doc, '{}') AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-        "SELECT grp, CASE WHEN grp > 1 THEN doc END AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+    // (mysql_sql, pg_sql): the MySQL leg keeps its pinned spellings (the refusal wording is
+    // golden); G8's allow-list asks each family about its own server's functions, so the
+    // PostgreSQL leg of the `IFNULL` shape uses the family's own `COALESCE` (the MySQL spelling
+    // is refused there as `unknown function IFNULL: …` now, never planned).
+    for (sql, pg_sql) in [
+        (
+            "SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc",
+            "SELECT grp, doc, COUNT(*) AS n FROM docs GROUP BY grp, doc",
+        ),
+        (
+            "SELECT DISTINCT grp, doc FROM docs",
+            "SELECT DISTINCT grp, doc FROM docs",
+        ),
+        (
+            "SELECT id, SUM(grp) OVER (PARTITION BY grp, doc) AS s FROM docs",
+            "SELECT id, SUM(grp) OVER (PARTITION BY grp, doc) AS s FROM docs",
+        ),
+        (
+            "SELECT grp, COALESCE(doc, CAST('{}' AS JSON)) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "SELECT grp, COALESCE(doc, CAST('{}' AS JSON)) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        ),
+        (
+            "SELECT grp, IFNULL(doc, '{}') AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "SELECT grp, COALESCE(doc, '{}') AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        ),
+        (
+            "SELECT grp, CASE WHEN grp > 1 THEN doc END AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+            "SELECT grp, CASE WHEN grp > 1 THEN doc END AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
+        ),
     ] {
         let r = reason(sql, Family::Mysql);
         assert!(
@@ -143,8 +202,8 @@ fn a_jsonb_column_in_a_composite_unit_refuses_on_mysql_and_plans_on_postgresql()
             "{sql}: {r}"
         );
         assert!(
-            !matches!(planned(sql, Family::Postgres).mode, Mode::Full(_)),
-            "{sql}: the PostgreSQL family plans the composite jsonb unit"
+            !matches!(planned(pg_sql, Family::Postgres).mode, Mode::Full(_)),
+            "{pg_sql}: the PostgreSQL family plans the composite jsonb unit"
         );
     }
     // Shapes outside the two refusals: identical plans on both families. A single jsonb key is a
