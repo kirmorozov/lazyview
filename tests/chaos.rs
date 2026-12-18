@@ -1260,8 +1260,8 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
             f.wait_streaming().await?;
             // Where the loop stood before the fault, so "it kept retrying" is a delta of the engine's
             // own counters and not an impression.
-            let mut from = 0u64;
-            let before = reattach_sig(&f.eng, &mut from);
+            let mut rd = ReattachReader::for_engine(&f.eng);
+            let before = rd.read(&f.eng.metrics);
             ensure!(
                 before.streaming,
                 "the scenario's own wait left the engine not streaming (rounds {}, lines {})",
@@ -1298,7 +1298,7 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
             // inside one call writes none of them, and a wedged engine is not a slow one: the
             // reproduction would be watching a hang and proving nothing about a bound.
             let armed = loop {
-                let armed = reattach_sig(&f.eng, &mut from);
+                let armed = rd.read(&f.eng.metrics);
                 if armed.statements > before.statements {
                     break armed;
                 }
@@ -1361,7 +1361,7 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
             let (red, expired) = red;
             let healed = healed?;
             f.eng.check_alive()?;
-            let attached = reattach_sig(&f.eng, &mut from);
+            let attached = rd.read(&f.eng.metrics);
             let attached_at = t0.elapsed();
             // 1. The premise, asserted rather than assumed. A link that outlasted the old wall; a
             // loop that published its own rounds while the wall expired — the round that noticed the

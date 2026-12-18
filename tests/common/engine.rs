@@ -431,20 +431,21 @@ impl Engine {
         ));
         let start = Instant::now();
         let mut rule = ReattachProgress::new(start, floor, engine_bounds::stall(timeout));
-        // The engine's log, read forward once: every sample asks only for the bytes the last one
-        // did not read (#438, [`engineproc::first_line_with`]).
-        let mut from = 0u64;
+        // The engine's log, read forward once by one reader: every sample asks only for the bytes
+        // the last one did not read, and counts what it has seen since it began (#438,
+        // [`engineproc::first_line_with`] and [`ReattachReader`]).
+        let mut rd = ReattachReader::for_engine(self);
         loop {
             // A dead engine has no re-attach to wait for: fail at once, as the other waits do.
             self.check_alive()?;
-            let sig = reattach_sig(self, &mut from);
+            let sig = rd.read(&self.metrics);
             if sig.streaming {
                 let elapsed = start.elapsed();
                 if elapsed > rule.floor() {
                     eprintln!(
                         "streaming-wait measure [{}]: attached in {elapsed:?} past the {:?} floor \
-                         — {} progress tick(s), {} stream round(s), {} re-attach line(s) \
-                         (#346: what re-attaching costs this engine)",
+                         — {} progress tick(s), at {} stream round(s) and {} re-attach line(s) \
+                         since this wait began (#346: what re-attaching costs this engine)",
                         self.label,
                         rule.floor(),
                         rule.ticks(),
@@ -456,8 +457,8 @@ impl Engine {
             }
             if let CatchUpVerdict::Failed(why) = rule.sample(Instant::now(), &sig) {
                 bail!(
-                    "engine {} never streamed again: {why} ({} stream round(s), {} re-attach \
-                     line(s), applied {:?}) metrics={:?} — log {}",
+                    "engine {} never streamed again: {why} (at {} stream round(s), {} re-attach line(s) \
+                      since this wait began, applied {:?}) metrics={:?} — log {}",
                     self.label,
                     sig.rounds,
                     sig.statements,
@@ -786,57 +787,86 @@ pub struct ReattachSig {
     /// The four `stream_reconnect_*` counters summed (`src/metrics.rs:190-193`): the rounds the
     /// loop has ended since this engine started. One per round, never per event.
     pub rounds: u64,
-    /// How many [`REATTACH_LINES`] the engine's log holds so far (one per round: the loop's own
-    /// words about why it is not attached).
+    /// How many [`REATTACH_LINES`] the [`ReattachReader`] that produced this signature has seen
+    /// since it began — one per round, the loop's own words about why it is not attached. A count
+    /// of what the loop *did*, not of what one poll happened to read: see the reader for why that
+    /// distinction is the difference between evidence and a coincidence.
     pub statements: u64,
     /// `applied()` as the engine publishes it: an attached loop that is working advances it.
     pub applied: Option<Position>,
 }
 
-/// Reads [`ReattachSig`] of `eng` now (see [`reattach_sig_of`] for what the reading is).
-pub fn reattach_sig(eng: &Engine, from: &mut u64) -> ReattachSig {
-    reattach_sig_of(&eng.metrics, &eng.log_path, from)
+/// Reads [`ReattachSig`]s of one engine's stream loop, carrying the state a forward-only reader
+/// needs: where the last read stopped, and what it has counted since it began. The second is why
+/// this is a type and not a function over a `&mut u64`: what a wait's failure message and a
+/// scenario's premise both need is "what this loop published **while I watched it**", and the
+/// number of one poll answers a different question — the poll that finds nothing reports 0 about a
+/// loop that has written three lines, which is precisely the misleading evidence #346 is about.
+/// The log is still read forward exactly once: never from its head twice, never into memory whole
+/// (#438, the discipline of [`engineproc::first_line_with`]).
+#[derive(Debug, Clone)]
+pub struct ReattachReader {
+    log_path: std::path::PathBuf,
+    from: u64,
+    statements: u64,
 }
 
-/// [`reattach_sig`] over the two numbers it reads rather than an `&Engine`, so a scenario can
-/// watch the stream loop of an engine it has no borrow of — `tests/chaos.rs`'s #346 reproduction
-/// polls this from the task that unarms the fault while the wait under test holds the engine.
-/// `*from` is the byte offset the previous read stopped at and moves past every line counted, so
-/// the log is read forward once — never from its head twice, never into memory whole (#438, the
-/// discipline of [`engineproc::first_line_with`]). A log that is not there yet holds no lines.
-pub fn reattach_sig_of(m: &Metrics, log_path: &std::path::Path, from: &mut u64) -> ReattachSig {
-    use std::io::{BufRead, Seek, SeekFrom};
-    let mut sig = ReattachSig {
-        streaming: Metrics::get(&m.gauges.streaming) == 1,
-        rounds: Metrics::get(&m.stream_reconnect_transient)
-            + Metrics::get(&m.stream_reconnect_closed)
-            + Metrics::get(&m.stream_reconnect_silence)
-            + Metrics::get(&m.stream_reconnect_undecodable),
-        statements: 0,
-        applied: m.applied(),
-    };
-    let Ok(file) = std::fs::File::open(log_path) else {
-        return sig;
-    };
-    let mut r = std::io::BufReader::new(file);
-    if r.seek(SeekFrom::Start(*from)).is_err() {
-        return sig;
+impl ReattachReader {
+    /// A reader over `eng`'s log, positioned at its beginning: the first [`Self::read`] counts
+    /// every line the engine has written so far.
+    pub fn for_engine(eng: &Engine) -> Self {
+        Self::new(eng.log_path.clone())
     }
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        // A last line without its newline is left for the next sample: its writer has not
-        // finished it (`first_line_with` does the same).
-        if !matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) || buf.last() != Some(&b'\n') {
-            break;
-        }
-        *from += buf.len() as u64;
-        let line = String::from_utf8_lossy(&buf);
-        if REATTACH_LINES.iter().any(|n| line.contains(n)) {
-            sig.statements += 1;
+
+    /// [`Self::for_engine`] over a path directly — what the reader's own scripted test uses.
+    pub fn new(log_path: std::path::PathBuf) -> Self {
+        Self {
+            log_path,
+            from: 0,
+            statements: 0,
         }
     }
-    sig
+
+    /// The loop's signature at this instant: the numbers it publishes itself (`streaming`, the
+    /// rounds it ended, `applied()`) plus every [`REATTACH_LINES`] line written since the last
+    /// read, added to the running total. A log that is not there yet simply holds no new lines,
+    /// and a last line without its newline is left for the next read because its writer has not
+    /// finished it (`first_line_with` does the same).
+    pub fn read(&mut self, m: &Metrics) -> ReattachSig {
+        use std::io::{BufRead, Seek, SeekFrom};
+        let mut sig = ReattachSig {
+            streaming: Metrics::get(&m.gauges.streaming) == 1,
+            rounds: Metrics::get(&m.stream_reconnect_transient)
+                + Metrics::get(&m.stream_reconnect_closed)
+                + Metrics::get(&m.stream_reconnect_silence)
+                + Metrics::get(&m.stream_reconnect_undecodable),
+            statements: self.statements,
+            applied: m.applied(),
+        };
+        let Ok(file) = std::fs::File::open(&self.log_path) else {
+            return sig;
+        };
+        let mut r = std::io::BufReader::new(file);
+        if r.seek(SeekFrom::Start(self.from)).is_err() {
+            return sig;
+        }
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            if !matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0)
+                || buf.last() != Some(&b'\n')
+            {
+                break;
+            }
+            self.from += buf.len() as u64;
+            let line = String::from_utf8_lossy(&buf);
+            if REATTACH_LINES.iter().any(|n| line.contains(n)) {
+                self.statements += 1;
+                sig.statements = self.statements;
+            }
+        }
+        sig
+    }
 }
 
 /// The rule of [`Engine::wait_streaming_progressive`] as a state machine over (`now`, a
@@ -1320,6 +1350,98 @@ mod tests {
             None
         );
         assert_eq!(from as usize, text.len() - unfinished.len());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// #346: what a streaming wait is allowed to *say* about a stream loop. The number it prints
+    /// when it gives up, and the number a scenario asserts on, have to mean "what this loop
+    /// published while I watched it": a count of one poll reports 0 about a loop that has written
+    /// three lines, and a bound that fails on evidence nobody can read is how this became a
+    /// 68-minute nightly mystery. The reading itself stays the #438 discipline — forward once,
+    /// never from the head twice, an unfinished last line left for the reader that sees its newline.
+    #[test]
+    fn the_reattach_reader_counts_what_the_loop_published_while_it_was_watched() {
+        let dir = super::super::logs_root().join("harness-selftest");
+        std::fs::create_dir_all(&dir).expect("the harness's own log dir");
+        let path = dir.join(format!("reattach-reader-{}.log", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let m = Metrics::default();
+        let round = |n: u32| {
+            format!(
+                "2026-11-30T00:00:0{n}Z  WARN lazyview::engine::stream: binlog connect failed: \
+                 opening the binlog connection: timed out; retrying with the shared policy\n"
+            )
+        };
+        let noise = |n: u32| {
+            format!(
+                "2026-11-30T00:00:0{n}Z DEBUG lazyview::supervisor: refreshed concurrently view=v\n"
+            )
+        };
+
+        let mut text = format!("{}{}{}", noise(0), round(1), noise(2));
+        std::fs::write(&path, &text).expect("write the scripted log");
+        let mut rd = ReattachReader::new(path.clone());
+        assert_eq!(
+            rd.read(&m).statements,
+            1,
+            "the first read counts what the log holds, noise included and ignored"
+        );
+        assert_eq!(
+            rd.read(&m).statements,
+            1,
+            "nothing was written since: the same total, and no line counted twice"
+        );
+
+        // The loop works while the wait watches: two more rounds of its own, and a third line its
+        // writer has not finished. The unfinished one is not a statement yet — counting it would
+        // report a round the engine has not written.
+        text.push_str(&round(3));
+        text.push_str(&round(4));
+        let half = "2026-11-30T00:00:05Z  WARN lazyview::engine::stream: no binlog event or \
+                    heartbeat for 15s; reconnecti";
+        text.push_str(half);
+        std::fs::write(&path, &text).expect("append the rounds");
+        assert_eq!(
+            rd.read(&m).statements,
+            3,
+            "two rounds published while the reader was watching, the unfinished line left for the \
+             read that will see its newline"
+        );
+        text.push_str("ng\n");
+        std::fs::write(&path, &text).expect("finish the line");
+        assert_eq!(
+            rd.read(&m).statements,
+            4,
+            "the completed line is counted once, by the read that saw it complete"
+        );
+
+        // The other witnesses are the engine's own published numbers, fresh in every read; the log
+        // total is the reader's, and grows only with the log.
+        Metrics::set(&m.gauges.streaming, 1);
+        Metrics::add(&m.stream_reconnect_transient, 2);
+        let s = rd.read(&m);
+        assert!(s.streaming, "the gauge is the property the wait waits for");
+        assert_eq!(
+            s.rounds, 2,
+            "the rounds are the engine's counter, not the reader's"
+        );
+        assert_eq!(
+            s.statements, 4,
+            "the log total did not move when nothing was written"
+        );
+
+        // A log that is not there yet holds no lines and is not an error: an engine that has not
+        // opened its log is watched the same way, and the wait fails on its own bound, not here.
+        let missing = dir.join(format!(
+            "reattach-reader-missing-{}.log",
+            std::process::id()
+        ));
+        std::fs::remove_file(&missing).ok();
+        assert_eq!(
+            ReattachReader::new(missing).read(&m).statements,
+            0,
+            "no log, no lines, no panic"
+        );
         std::fs::remove_file(&path).ok();
     }
 
