@@ -1834,10 +1834,10 @@ mod tests {
     fn link_seq_fan_block_and_hammer_never_share_a_primary_key() {
         // The sizes of `refresh_failing_while_ready` (tests/chaos.rs). `ENTITIES` is chosen so the
         // fan's LAST row is `(1, 36, …)` — the primary key of the CI red, `1-36-8140` — which is
-        // the row the boundary hand must not be handed back.
+        // the row the boundary hand must not be handed back: (8_000 - 1) % (ENTITIES - 1) + 2 = 36.
         const FANOUT: i64 = 8_000;
         const TOP_UP: i64 = FANOUT / 4;
-        const ENTITIES: i64 = 46; // (8_000 - 1) % (ENTITIES - 1) + 2 == 36
+        const ENTITIES: i64 = 46;
         // A `link_seq` past the seed's rows: the seed leaves the counter on the next free seq.
         let seq = AtomicI64::new(1_000_001);
         // Every `links` primary key the scenario writes, as the two sides write it.
