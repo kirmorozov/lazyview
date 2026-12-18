@@ -364,8 +364,8 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildRepo
     // with no message to say what died.
     let ran = view_op("catch-up", Box::pin(ctx.run())).await;
     let report = match ran {
-        Ok(r) => r,
-        Err(e) => Buffered {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) | Err(e) => Buffered {
             failed: Vec::new(),
             rest: std::mem::take(&mut ctx.dirty),
             recent: std::mem::take(&mut ctx.recent),

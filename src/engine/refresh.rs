@@ -72,7 +72,11 @@ impl Engine {
     /// The ops that run in the engine task call [`Self::test_panic`], which panics with the message.
     /// A build decides at its dispatch and hands the message to its task, because the build's op runs
     /// there and not here.
-    fn test_panic_take(&mut self, i: usize, op: crate::config::TestPanicOp) -> Option<String> {
+    pub(super) fn test_panic_take(
+        &mut self,
+        i: usize,
+        op: crate::config::TestPanicOp,
+    ) -> Option<String> {
         let h = self.cfg.test_panic_view.as_ref()?;
         if op != h.op || !self.slots[i].definition.contains(h.marker.as_str()) {
             return None;
@@ -96,7 +100,7 @@ impl Engine {
     /// hook is the only way a test puts a panic into production code: the production paths of these
     /// ops have none (`tmp/lvs-hygiene-scan.py` keeps it that way), so what the tests prove is the
     /// boundary, not a panic the engine chose to raise.
-    fn test_panic(&mut self, i: usize, op: crate::config::TestPanicOp) {
+    pub(super) fn test_panic(&mut self, i: usize, op: crate::config::TestPanicOp) {
         if let Some(msg) = self.test_panic_take(i, op) {
             panic!("{msg}");
         }

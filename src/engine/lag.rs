@@ -1286,7 +1286,7 @@ impl Engine {
     /// view goes to [`Self::lag_build`] (the streamed build) instead, in either maintenance mode
     /// — a lag catch-up is never the whole-view read of `prepare_refresh` (guard R1).
     pub(super) async fn retry_lag(&mut self, i: usize) {
-        for mut g in self.lag_due(i, true) {
+        for g in self.lag_due(i, true) {
             // The same rule as on the supervised path: what the target owes is the WHOLE view, so
             // its catch-up is the slot's streamed build and never a refresh that reads the view
             // into memory (`Self::lag_build`, #265's R1). `lag_due` left the entry in the map, and
@@ -3385,7 +3385,7 @@ pub(super) mod tests {
         // A build of a version that is not live yet, still running: the position stops at its
         // read, and warning there is what cost the soak its §4.
         let mut n = next(&p, pos("binlog.000004", 90), None);
-        n.task = running();
+        n.task = running().into();
         let slots = [slot(None, Some(n))];
         assert_eq!(
             floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
@@ -3448,7 +3448,7 @@ pub(super) mod tests {
         owed(&mut l);
         let mut n = next(&p, pos("binlog.000005", 120), None);
         n.catch_up = true;
-        n.task = running();
+        n.task = running().into();
         let slots = [slot(Some(l), Some(n))];
         assert_eq!(
             floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
@@ -3483,7 +3483,7 @@ pub(super) mod tests {
         // the red: a routine build adds no pin of its own, but its report and its swap are what
         // the position waits for, and both run in its task.
         let mut n = next(&p, pos("binlog.000004", 410), None);
-        n.task = running();
+        n.task = running().into();
         let slots = [slot(
             Some(live(&p, false, Some(pos("binlog.000004", 400)))),
             Some(n),
@@ -3502,7 +3502,7 @@ pub(super) mod tests {
         // which is the state the line exists to name.
         let other = Arc::new(plan("CREATE VIEW w AS SELECT i.id FROM items i"));
         let mut n = next(&other, pos("binlog.000004", 410), None);
-        n.task = running();
+        n.task = running().into();
         let mut slots = vec![slot(
             Some(live(&p, false, Some(pos("binlog.000004", 400)))),
             None,

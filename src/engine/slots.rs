@@ -364,7 +364,7 @@ pub(super) mod tests {
             targets: vec!["t1".to_string()],
             dirty: ViewDirty::for_aliases(plan.aliases.len()),
             generation: 1,
-            task: idle_task(),
+            task: idle_task().into(),
             done: None,
             partial: false,
             catch_up: false,

@@ -289,7 +289,7 @@ impl Engine {
             name,
             targets,
             generation,
-            task,
+            task: task.into(),
             done: None,
             partial,
             catch_up: matches!(kind, BuildKind::LagCatchUp),
@@ -1116,7 +1116,8 @@ impl Engine {
                         pending,
                         shadow,
                     )
-                    .await;
+                    .await
+                    .into();
                 self.slots[i].next = Some(n);
                 return;
             }
@@ -1240,7 +1241,8 @@ impl Engine {
                     self.cfg.target_timeout,
                     self.metrics.clone(),
                     self.leader_state.clone(),
-                ));
+                ))
+                .into();
                 n.swapping = true;
                 // Lowered, not replaced: `n.dirty` may already hold changes of its own (the ones
                 // that arrived while an off-loop catch-up ran, N-03), and `n.since` is theirs.
@@ -2307,7 +2309,8 @@ pub(super) async fn swap_task(
                 r
             }),
         )
-        .await;
+        .await
+        .flatten();
         match r {
             Ok(()) => swapped.push(t),
             Err(e) if target::is_lock_wait_timeout(&e) => {
@@ -2556,9 +2559,9 @@ pub(super) async fn build_task(
     (def_id, generation): (u64, u64),
     swap: bool,
     test_delay: Option<Duration>,
-    /// The message this build's op panics with, when the `LAZYVIEW_TEST_PANIC_VIEW` hook armed for
-    /// it at the build's dispatch ([`Engine::test_panic_take`]). `None` for every real run: the
-    /// release binary reads no hook at all.
+    // The message this build's op panics with, when the `LAZYVIEW_TEST_PANIC_VIEW` hook armed for it
+    // at the build's dispatch (`Engine::test_panic_take`). `None` for every real run: the release
+    // binary reads no hook at all.
     test_panic: Option<String>,
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,

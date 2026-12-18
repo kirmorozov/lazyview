@@ -346,7 +346,7 @@ struct Next {
     targets: Vec<String>,
     dirty: ViewDirty,
     generation: u64,
-    task: JoinHandle<()>,
+    task: VersionTask,
     done: Option<Result<Built>>,
     /// Only adds these targets to the unchanged live version.
     partial: bool,
@@ -431,29 +431,49 @@ impl Next {
     }
 }
 
-impl Drop for Next {
-    /// The task goes with the version, in every direction.
-    ///
-    /// A version lives in a slot while its off-loop work (build, apply of what it buffered, swap)
-    /// owns the shadow table it is writing. So a version that leaves the slot without being applied
-    /// — retired, replaced, abandoned for its missing report, or unwound out of by the flush's panic
-    /// boundary ([`super::refresh::view_op`]) — must not leave a task behind that goes on renaming
-    /// its shadow into the live table under a version no slot answers for. Every path that tears a
-    /// version down already called `task.abort()` for exactly this reason (`retire_slot`,
-    /// `Engine::next_failed`, the slot's teardown); this is the same rule with nothing left to
-    /// forget, so the one case no call site can be blamed for — a panic that unwound `finish_next`
-    /// after it had taken the version out of the slot — cannot reach a target either.
-    ///
-    /// A completed task ignores the request (`abort` on a finished task is a no-op), which is the
-    /// ordinary case: the report is what ends a version, and by the time the version is applied its
-    /// task has sent it and returned. What the request can interrupt is a task still at work, which
-    /// is precisely the case the rule is about; its connections are dropped by its own unwinding,
-    /// and a statement already on the wire is answered by the server and the fence's rules as for
-    /// any write this instance stopped mid-flight.
+/// The off-loop task that owns a version's shadow table — its build, its catch-up, or its swap —
+/// as the version holds it. The task goes with the version, in every direction.
+///
+/// A version lives in a slot while that task writes the table it will become. So a version that
+/// leaves the slot without being applied — retired, replaced, abandoned for its missing report, or
+/// unwound out of by the flush's panic boundary ([`super::refresh::view_op`]) — must not leave a
+/// task behind that goes on renaming its shadow into the live table under a version no slot answers
+/// for. Every path that tears a version down already called `abort` for exactly this reason
+/// (`retire_slot`, `Engine::next_failed`, the slot's teardown); this is the same rule with nothing
+/// left to forget, so the one case no call site can be blamed for — a panic that unwound
+/// `finish_next` after it had taken the version out of the slot — cannot reach a target either.
+///
+/// A completed task ignores the request (`abort` on a finished task is a no-op), which is the
+/// ordinary case: the report is what ends a version, and by the time the version is applied its
+/// task has sent it and returned. What the request can interrupt is a task still at work, which is
+/// precisely the case the rule is about; its connections go with its own unwinding, and a statement
+/// already on the wire is answered by the server and the fence's rules as for any write this
+/// instance stopped mid-flight.
+struct VersionTask(JoinHandle<()>);
+
+impl VersionTask {
+    /// As [`JoinHandle::abort`], on the task the version is carrying: a request, not a wait, so a
+    /// task that already finished (the ordinary case) ignores it.
+    fn abort(&self) {
+        self.0.abort();
+    }
+
+    /// As [`JoinHandle::is_finished`]: whether the version's task is over (and so, with no report
+    /// either, whether the report is not coming — [`Engine::lost_build_report`]).
+    fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl From<JoinHandle<()>> for VersionTask {
+    fn from(h: JoinHandle<()>) -> Self {
+        VersionTask(h)
+    }
+}
+
+impl Drop for VersionTask {
     fn drop(&mut self) {
-        if !self.task.is_finished() {
-            self.task.abort_handle().abort();
-        }
+        self.abort();
     }
 }
 
