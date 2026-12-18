@@ -315,10 +315,13 @@ impl TestPanic {
         ensure!(!marker.is_empty(), "{key} needs a marker to name the view");
         let op = match it.next() {
             None => TestPanicOp::Refresh,
-            Some(s) => TestPanicOp::parse(s)
-                .with_context(|| format!("{key}: {s} is not an op (the form is \
+            Some(s) => TestPanicOp::parse(s).with_context(|| {
+                format!(
+                    "{key}: {s} is not an op (the form is \
                                   <marker>[:<op>[:<skip>[:<fire>]]], with <op> one of \
-                                  refresh|write|swap|replan|build)"))?,
+                                  refresh|write|swap|replan|build)"
+                )
+            })?,
         };
         let count = |s: &str, what: &str| -> Result<u32> {
             s.parse::<u32>()
@@ -2003,7 +2006,13 @@ mod tests {
                 fire: 2
             })
         );
-        for bad in ["", ":refresh", "/*boom*/:swapsh", "/*boom*/:write:x", "/*boom*/:write:1:1:1"] {
+        for bad in [
+            "",
+            ":refresh",
+            "/*boom*/:swapsh",
+            "/*boom*/:write:x",
+            "/*boom*/:write:1:1:1",
+        ] {
             assert!(
                 cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PANIC_VIEW", bad)]).is_err(),
                 "{bad}"
@@ -2018,8 +2027,14 @@ mod tests {
             skip: 2,
             fire: 2,
         };
-        assert!(!t.fires(0, 0) && !t.fires(1, 0), "the calls before `skip` pass");
-        assert!(t.fires(2, 0) && t.fires(3, 1), "the `fire` calls after it panic");
+        assert!(
+            !t.fires(0, 0) && !t.fires(1, 0),
+            "the calls before `skip` pass"
+        );
+        assert!(
+            t.fires(2, 0) && t.fires(3, 1),
+            "the `fire` calls after it panic"
+        );
         assert!(!t.fires(4, 2), "and the view is let through after them");
         // Every op is spellable, and the array order is the slot's counter order.
         for (n, o) in TestPanicOp::ALL.into_iter().enumerate() {

@@ -431,6 +431,32 @@ impl Next {
     }
 }
 
+impl Drop for Next {
+    /// The task goes with the version, in every direction.
+    ///
+    /// A version lives in a slot while its off-loop work (build, apply of what it buffered, swap)
+    /// owns the shadow table it is writing. So a version that leaves the slot without being applied
+    /// — retired, replaced, abandoned for its missing report, or unwound out of by the flush's panic
+    /// boundary ([`super::refresh::view_op`]) — must not leave a task behind that goes on renaming
+    /// its shadow into the live table under a version no slot answers for. Every path that tears a
+    /// version down already called `task.abort()` for exactly this reason (`retire_slot`,
+    /// `Engine::next_failed`, the slot's teardown); this is the same rule with nothing left to
+    /// forget, so the one case no call site can be blamed for — a panic that unwound `finish_next`
+    /// after it had taken the version out of the slot — cannot reach a target either.
+    ///
+    /// A completed task ignores the request (`abort` on a finished task is a no-op), which is the
+    /// ordinary case: the report is what ends a version, and by the time the version is applied its
+    /// task has sent it and returned. What the request can interrupt is a task still at work, which
+    /// is precisely the case the rule is about; its connections are dropped by its own unwinding,
+    /// and a statement already on the wire is answered by the server and the fence's rules as for
+    /// any write this instance stopped mid-flight.
+    fn drop(&mut self) {
+        if !self.task.is_finished() {
+            self.task.abort_handle().abort();
+        }
+    }
+}
+
 /// What the engine leaves behind while the catch-up task of a new version runs (N-03), so the
 /// round that reads its report can go on with the swap: the layout the shadow table was built
 /// with (the rename is described by it, and the report of the apply does not carry it), the

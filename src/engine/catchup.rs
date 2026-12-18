@@ -356,7 +356,14 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildRepo
         }
         std::future::pending::<()>().await;
     }
-    let report = match ctx.run().await {
+    // The catch-up is one view's op, and this is its boundary: a `panic!` inside the lookups or the
+    // chunked writes becomes this catch-up's failure, reported with the buffer it did not apply so
+    // `finish_next` merges it back and rebuilds the version — the two arms a failed catch-up already
+    // has. Without it the panic would only end the task, and the version would wait for a report
+    // that never comes until the round that owns it notices twice (`Engine::lost_build_report`),
+    // with no message to say what died.
+    let ran = view_op("catch-up", Box::pin(ctx.run())).await;
+    let report = match ran {
         Ok(r) => r,
         Err(e) => Buffered {
             failed: Vec::new(),

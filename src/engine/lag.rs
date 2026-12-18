@@ -5,11 +5,11 @@ use crate::binlog::{self, Position};
 use crate::config::LagOverBudget;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::flush::{buffer_bytes, units_bytes};
-use crate::engine::refresh::{finish_refresh, run_pending};
+use crate::engine::refresh::{finish_refresh, run_pending, view_op};
 use crate::engine::stream::INT_KEY_BYTES;
 use crate::engine::{
-    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, OwnRead, Refreshed, RoundDebt, Slot,
-    Target, Version,
+    on_heap, Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, OwnRead, Refreshed,
+    RoundDebt, Slot, Target, Version,
 };
 use crate::lookback::Lookback;
 use crate::metrics::Metrics;
@@ -1301,20 +1301,46 @@ impl Engine {
                  `lag_build`'s, never a refresh (guard R1)",
                 g.name, g.t
             );
-            let r = self
-                .refresh(
-                    i,
-                    &g.plan,
-                    &g.layout,
-                    &mut g.dirty,
-                    std::slice::from_ref(&g.t),
-                    &g.name,
-                    &mut g.look,
-                    None,
-                )
-                .await;
-            self.lag_end(g, r).await;
+            // One panic boundary per lagging target of this view — the unit the supervised path
+            // gives its detached retries too (`Self::lag_service`, which frees a target whose task
+            // died without its message). This is the sequential path, where `lag_due(.., true)` has
+            // TAKEN the group out of the lag map: a panic that unwound the retry unwound the debt
+            // with it, so the arm below re-arms it rather than let the target answer for rows no
+            // one wrote.
+            let (t, name, plan) = (g.t.clone(), g.name.clone(), g.plan.clone());
+            if let Err(e) = view_op("lag catch-up", on_heap(|| self.retry_lag_one(g))).await {
+                error!(view = %name, target = %t, "lag catch-up panicked: {e:#}");
+                // Whole-view debt for a maintained target of a Full-mode view (its next catch-up is
+                // the streamed build, which re-reads the view); a target that owes units of a
+                // delta-maintained view goes down, and `retry_down` rebuilds it onto when it
+                // answers. Both arms are the ones a failed build of the same version takes (see
+                // `next_failed`), so a panic costs a target's catch-up and nothing else.
+                if !self.lag_after_build_fail(i, &t, &plan) {
+                    self.target_down(i, &name, &t, Some(&plan), &e).await;
+                }
+            }
         }
+    }
+
+    /// One lagging target's catch-up: the read and writes of the units it owes, and the fold of its
+    /// group back into the lag map. The single future [`Engine::retry_lag`] puts behind the per-view
+    /// panic boundary, so that the two halves share one unwinding point (a fold that unwound would
+    /// otherwise lose the group as surely as a read that did).
+    async fn retry_lag_one(&mut self, mut g: LagRetry) {
+        let i = g.i;
+        let r = self
+            .refresh(
+                i,
+                &g.plan,
+                &g.layout,
+                &mut g.dirty,
+                std::slice::from_ref(&g.t),
+                &g.name,
+                &mut g.look,
+                None,
+            )
+            .await;
+        self.lag_end(g, r).await;
     }
 
     /// The lagging targets of slot `i` whose `retry_at` has come due, each with the catch-up it

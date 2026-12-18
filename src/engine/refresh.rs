@@ -357,6 +357,10 @@ impl Engine {
         let Some(mut st) = self.live_begin(i).await else {
             return;
         };
+        // The same hook, same op, same place as in the supervised flush's [`Self::prepare_round`]:
+        // this path is the one `LAZYVIEW_SUPERVISOR=off` runs, and a test of a panicking view has
+        // to be able to arm it whichever maintenance mode the run is in.
+        self.test_panic(i, crate::config::TestPanicOp::Refresh);
         let mut otel_refresh = self.otel_refresh_span(i, &st);
         let r = self
             .refresh(
@@ -1439,6 +1443,14 @@ impl Engine {
         }
         for chunk in chunks {
             self.metrics.beat();
+            // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:write` hook: one chunk of this view's rows, on
+            // the inline (unsupervised) write loop. Its `skip` is what makes the round half-written
+            // — the chunks before this one are committed on the target, this one is not — and the
+            // #399 write order is what makes the redo safe: a unit stopped between its statements
+            // keeps its old rows or gets its new ones, never neither (see [`crate::mv::Diff`]).
+            // The supervised flush writes the same chunks in the supervisor's chunk tasks; a test of
+            // this leg runs with `LAZYVIEW_SUPERVISOR=off`, which is the path that writes them here.
+            self.test_panic(i, crate::config::TestPanicOp::Write);
             // One wait per chunk (PR G §3.2): the chunking is `cfg.query_chunk`, the wait is
             // the chunk's one statement on the read connection.
             self.read_barrier().await?;
@@ -1660,8 +1672,7 @@ impl Engine {
             // never been ill, and the binlog loop is none the wiser. If the panic came after
             // `live_begin` had taken the round's buffer, the buffer unwound with the round and the
             // rebuild `view_panic` arms pays for it (its first bullet names the rule).
-            let prepared =
-                view_op("refresh", on_heap(|| self.prepare_round(i))).await;
+            let prepared = view_op("refresh", on_heap(|| self.prepare_round(i))).await;
             match prepared {
                 Err(e) => {
                     self.view_panic(i, &e).await;
@@ -1756,6 +1767,12 @@ impl Engine {
     /// boundary wraps (see [`Engine::refresh_all_live`]). `None`: this view owes no refresh now.
     async fn prepare_round(&mut self, i: usize) -> Option<(LiveRefresh, Result<PendingRefresh>)> {
         let mut st = self.live_begin(i).await?;
+        // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:refresh` hook, at the op the boundary wraps: this
+        // view's lookups and read plan, with the round's buffer already taken out of the live
+        // version. The supervised flush catches it here; the sequential path has the same hook at
+        // the same place in [`Engine::refresh_live`], and the counters are the view's per-op ones,
+        // so a run arms one of the two.
+        self.test_panic(i, crate::config::TestPanicOp::Refresh);
         let p = self
             .prepare_refresh(
                 &st.plan,

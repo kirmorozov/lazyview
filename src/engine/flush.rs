@@ -796,7 +796,17 @@ impl Engine {
             for (id, freeze) in ready {
                 self.replan.remove(&id);
                 if let Some(i) = self.idx_of(id) {
-                    self.replan_slot(i, freeze).await;
+                    // The re-plan is one view's op behind the panic boundary (see
+                    // [`Engine::view_panic`]): a panic while the view is planned, or while its new
+                    // version is started, is this view's error and its next re-plan, not the end of
+                    // the run. The entry is already out of `replan`, and `view_panic` puts a fresh
+                    // one with its backoff in its place, so the view is neither retried hot nor left
+                    // without a retry.
+                    if let Err(e) =
+                        view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await
+                    {
+                        self.view_panic(i, &e).await;
+                    }
                 }
             }
             self.retry_down();
@@ -825,14 +835,34 @@ impl Engine {
                     .map(|n| n.done.is_some())
                     .unwrap_or(false)
                 {
-                    on_heap(|| self.finish_next(i)).await;
+                    // The apply of a built version and its swap are this view's op, behind the same
+                    // boundary. A panic here unwinds with the version out of the slot: the version
+                    // is gone, and the task that was writing its shadow or renaming it goes with it
+                    // (see [`Next`]'s `Drop`), so nothing of an abandoned version reaches a target.
+                    // What the version had buffered is covered by the rebuild `view_panic` arms, the
+                    // way `next_failed` covers a version whose apply task held its buffer.
+                    if let Err(e) = view_op("swap", on_heap(|| self.finish_next(i))).await {
+                        self.view_panic(i, &e).await;
+                    }
                     slow.push((t0.elapsed(), "swap", i));
                 }
-                // Before the view's next regular rebuild can take the slot (#789).
-                self.take_answers(i).await;
+                // What the asked targets answered is this view's bookkeeping too, and belongs before
+                // the view's next regular rebuild can take the slot (#789): one panic in the answer
+                // of one target must not end the flush of all the others (it reaches the view's own
+                // error path, and the target's entry is what the next flush retries).
+                if let Err(e) = view_op("swap", on_heap(|| self.take_answers(i))).await {
+                    self.view_panic(i, &e).await;
+                }
                 if !together {
                     let t1 = Instant::now();
-                    self.refresh_live(i).await;
+                    // The sequential path (`LAZYVIEW_SUPERVISOR=off`) has no `refresh_all_live` to
+                    // hold the round, so the whole of one view's refresh is the guarded unit: a
+                    // panic inside it unwinds with its round, and the rebuild `view_panic` arms
+                    // re-derives the view from the source (the same argument its first bullet
+                    // makes for a supervised round nobody can hand back).
+                    if let Err(e) = view_op("refresh", on_heap(|| self.refresh_live(i))).await {
+                        self.view_panic(i, &e).await;
+                    }
                     slow.push((t1.elapsed(), "refresh", i));
                 }
             }
