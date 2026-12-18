@@ -176,10 +176,15 @@ async fn null_strict_names_are_strict_on_the_server() {
 /// S5d-2/PR2), so one stable or volatile overload under the same name would make the allow-list
 /// entry a false claim about a real call: this leg reads every `pg_proc` row of every listed
 /// name (per overload) and requires the immutable letter, per name AND per overload. A listed
-/// name the server does not have in `pg_catalog` (an extension, a newer version) is skipped, so
-/// the leg must not be vacuous: the arithmetic/string core must be present.
+/// name the floor server does not have is reported too (on the grid's minimum flavor every listed
+/// name must exist: a name the server lacks is indistinguishable from a typo, and the allow-list
+/// cannot vouch for a function the server does not have — a genuinely newer name joins the leg's
+/// `NEWER` list instead of hiding in a silent skip).
 #[tokio::test]
 async fn deterministic_names_are_immutable_on_the_server() {
+    // Names of PostgreSQL versions newer than the grid's floor (pg17), with the version that
+    // introduced them: the existence check skips these, no other missing name is forgiven.
+    const NEWER: &[&str] = &[];
     let Some(servers) = servers("pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server")
     else {
         return;
@@ -211,6 +216,20 @@ async fn deterministic_names_are_immutable_on_the_server() {
             wrong.is_empty(),
             "{}: listed deterministic but not immutable on the server (a name-level allow-list \
              promises EVERY overload is 'i'): {wrong:?}",
+            server.flavor
+        );
+        // No phantom names: every listed name must be a pg_catalog function on every server
+        // (except the explicitly newer ones). This is what `factorial` and `json_strip_nulls`
+        // were before the check existed — names the server simply does not have.
+        let missing: Vec<&str> = DETERMINISTIC
+            .iter()
+            .filter(|n| !NEWER.contains(n) && !found.iter().any(|f| f.eq_ignore_ascii_case(n)))
+            .copied()
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{}: listed deterministic but no pg_catalog function of this name exists (a typo, or \
+             a newer version that belongs in NEWER): {missing:?}",
             server.flavor
         );
         // The proof must not be vacuous: the core of the table is on every server.

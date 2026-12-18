@@ -294,11 +294,11 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "JSON_ARRAY_LENGTH",
     "JSON_EXTRACT_PATH",
     "JSON_EXTRACT_PATH_TEXT",
-    "JSON_STRIP_NULLS",
     "JSON_TYPEOF",
     "JSONB_ARRAY_LENGTH",
     "JSONB_EXTRACT_PATH",
     "JSONB_EXTRACT_PATH_TEXT",
+    "JSONB_STRIP_NULLS",
     "JSONB_TYPEOF",
     // arrays (non-set-returning members only: the SRFs are never here).
     "ARRAY_LENGTH",
@@ -464,6 +464,8 @@ pub(crate) const COMMON_KIND_FUNCTIONS: &[&str] = &["COALESCE", "GREATEST", "LEA
                     // readers are the PostgreSQL arm of `crate::dialect::json_producing`, this
                     // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const JSON_PRODUCING: &[&str] = &[
+    "JSONB_BUILD_OBJECT",
+    "JSONB_BUILD_ARRAY",
     "JSONB_SET",
     "JSONB_SET_LAX",
     "JSONB_INSERT",
@@ -472,8 +474,10 @@ pub(crate) const JSON_PRODUCING: &[&str] = &[
     "JSONB_MERGE_PATCH",
     "JSONB_MERGE_PRESERVE",
     "JSONB_STRIP_NULLS",
+    "JSONB_AGG",
     "JSONB_OBJECT",
     "JSONB_PRETTY",
+    "TO_JSONB",
     "JSONB",
 ];
 
@@ -1361,7 +1365,7 @@ mod tests {
             "JSONB_EXTRACT_PATH",
             "JSONB_EXTRACT_PATH_TEXT",
             "STRING_TO_ARRAY",
-            "JSON_STRIP_NULLS",
+            "JSONB_STRIP_NULLS",
         ] {
             assert!(DETERMINISTIC.contains(&name), "{name} must be allowed");
         }

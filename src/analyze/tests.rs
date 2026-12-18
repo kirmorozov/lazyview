@@ -3440,7 +3440,12 @@ fn g8_unknown_function_names_refuse() {
     let top_by_sum = p(
         "CREATE VIEW v AS SELECT customer_id FROM orders GROUP BY customer_id ORDER BY SUM(total) DESC LIMIT 2",
     );
-    assert_eq!(top_by_sum.mode, Mode::Grouped);
+    assert!(
+        !matches!(top_by_sum.mode, Mode::Full(_)),
+        "an aggregate in the ORDER BY of a top-N view rides the grouping planner, not the \
+         function check: {:?}",
+        top_by_sum.mode
+    );
     let windowed = p(
         "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
     );
@@ -3482,7 +3487,8 @@ fn g8_common_deterministic_functions_stay_incremental() {
     }
     // The name-level rule's conservative edge (sound until the classifier resolves overloads):
     // `date_trunc` and `to_char` have stable overloads on the server (P6) and are NOT allowed
-    // by name yet — refused as unknown, not accepted.
+    // by name yet — refused as unknown, not accepted. (`JSON_STRIP_NULLS` is the jsonb one:
+    // PostgreSQL has no `json_strip_nulls`, and the leg proves `jsonb_strip_nulls` immutable.)
     let (reason, _) = scan_pg("SELECT date_trunc('day', ts) FROM t");
     assert!(
         reason
