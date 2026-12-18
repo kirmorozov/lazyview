@@ -306,9 +306,8 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "ARRAY_POSITION",
     "ARRAY_UPPER",
     "STRING_TO_ARRAY",
-    // conditionals the parser may hand over as calls.
-    "COALESCE",
-    "NULLIF",
+    // (no conditionals here: `COALESCE`/`NULLIF` are parsed to their own AST nodes and are not
+    // pg_catalog functions at all — the live leg's existence check proves it.)
     // aggregates of the grouping planner's vocabulary (L-AGG; listed so the name-level scan does
     // not refuse them as unknown scalars — the MySQL family filters its own through AGGREGATES
     // first, this family's spellings have no such list yet).
