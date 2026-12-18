@@ -117,6 +117,23 @@ pub const MAX_ERROR_BYTES: usize = MEDIUMTEXT_BYTES - CURSOR_HEADROOM_BYTES;
 /// it was told not to try.
 pub const MAX_INDEX_LIST_BYTES: usize = 4 * 1024 * 1024;
 
+/// The longest access-plan text `_lazyview_state.access` holds whole, and so the longest one
+/// [`set_state`] hands the server (#656). The column is written by the engine alone
+/// ([`crate::access::AccessPlan::of`] and its `Display`: a header line and one line per id part,
+/// occurrence and cascade), and a real view's text is kilobytes, so as for
+/// [`MAX_INDEX_LIST_BYTES`] four MiB is orders of magnitude above any value a view produces and
+/// far under the 16 MiB a MariaDB server caps a statement at — the same reason that bound and not
+/// the column's own: a refusal at the column's own width could never be sent to such a server to
+/// be proven. A text above it means a definition of megabytes was parsed — the writer has lost
+/// its way — and it is refused loudly ([`state_text`]) instead of stored as its first bytes: the
+/// `Display` puts the header (route, ` fp ` fingerprint) first, so a cut row keeps the fingerprint
+/// of the whole plan and loses lines of its body — the operator reads an access plan that quietly
+/// omits occurrences and cascades it has, and the sync check still answers `access same`. The
+/// marker reads back as *no state* ([`crate::access::AccessPlan::fingerprint_of`] finds no ` fp `),
+/// which is the safe answer: nothing acts on an access plan but that comparison and the operator's
+/// read. The bound is checked against the column by `state_rules_match_the_columns_they_widen`.
+pub const MAX_ACCESS_BYTES: usize = 4 * 1024 * 1024;
+
 /// Columns whose width is a rule rather than a nicety, as `(table, column)`. Each holds a value the
 /// engine reads back and acts on, and the MySQL family — `sql_mode` without `STRICT_TRANS_TABLES`,
 /// which is the servers' default — stores the **first bytes** of an over-long value and answers
@@ -138,6 +155,10 @@ const MEDIUMTEXT_RULES: &[(&str, &str)] = &[
     // operator's index with no trace at all — both silent, both from the one server behaviour.
     (STATE, "built_indexes"),
     (STATE, "carry_indexes"),
+    // #656: the last status text of this table still plain `TEXT`, taken in for the same class as
+    // #600 — the engine's own access-plan text ([`MAX_ACCESS_BYTES`]), which the silent cut would
+    // strip of body lines under a header that still carries the whole plan's fingerprint.
+    (STATE, "access"),
 ];
 
 /// What to store in one of the [`MEDIUMTEXT_RULES`] columns for `value`.
@@ -187,7 +208,8 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// rebuild request, and this table is the only one the service writes (see `serve_rebuild`).
 ///
 /// Every text column here is `MEDIUMTEXT` and bounded ([`MEDIUMTEXT_RULES`], [`MAX_ERROR_BYTES`],
-/// [`MAX_INDEX_LIST_BYTES`]), on #347's precedent — `last_error` first among them, because the
+/// [`MAX_INDEX_LIST_BYTES`], [`MAX_ACCESS_BYTES`] for the `access` text the `MIGRATIONS` entry
+/// adds), on #347's precedent — `last_error` first among them, because the
 /// message of a stopped view quotes the saved cursor: `file:pos[g=…]`, and that set is the server's
 /// whole history once the consumed set seeds from the server's own GTID state
 /// ([`crate::source::consumed_state`]). The `TEXT` column of the day kept the first 65,535 bytes and
@@ -195,7 +217,8 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// `stale: lazyview stopped: saved binlog position mariadb-bin.000011:…` with no verdict after it,
 /// which is the half-sentence that tells them what to do (issue #600). Nothing here can overflow the
 /// width either: a cursor above [`MAX_CURSOR_BYTES`] is refused by [`save_position`] rather than
-/// stored, and a longer message or index record is refused by [`state_text`] — never cut.
+/// stored, and a longer message, index record or access-plan text (#656) is refused by
+/// [`state_text`] — never cut.
 const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   `target` VARCHAR(64) NOT NULL,
@@ -279,7 +302,17 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ),
     (STATUS, "server_identity", "VARCHAR(255) NULL AFTER `epoch`"),
     (STATE, "route", "VARCHAR(16) NULL AFTER `detail`"),
-    (STATE, "access", "TEXT NULL AFTER `route`"),
+    (
+        // #656: the view's access-plan text, written by the engine with every state row and read
+        // back by the sync check ([`crate::access::AccessPlan::fingerprint_of`]). `MEDIUMTEXT`
+        // (#600's pattern): a fresh install gets the width from this entry — the column is not in
+        // `CREATE_STATE` — and an install that already has the old `TEXT` is widened by [`ensure`]
+        // from [`MEDIUMTEXT_RULES`]; the writer refuses what even `MEDIUMTEXT` could not hold
+        // whole ([`state_text`], [`MAX_ACCESS_BYTES`]) rather than keep its first bytes in silence.
+        STATE,
+        "access",
+        "MEDIUMTEXT NULL AFTER `route`",
+    ),
     (
         STATE,
         "rebuild_served",
@@ -1255,7 +1288,11 @@ pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
             u.mode.into(),
             u.detail.into(),
             u.route.into(),
-            u.access.into(),
+            // Bounded like the other state texts (#656): the access-plan text is the engine's own
+            // writer, and one the column could not hold whole is refused rather than stored as
+            // its first bytes under a header that still quotes the whole plan's fingerprint
+            // ([`state_text`], [`MAX_ACCESS_BYTES`]).
+            state_text("access", MAX_ACCESS_BYTES, u.access).into(),
             u.state.into(),
             u.managed.into(),
             // Bounded like the two other writers of this column: the message of a stopped view
@@ -2378,9 +2415,11 @@ mod tests {
         );
     }
 
-    /// Every column [`MEDIUMTEXT_RULES`] names is created `MEDIUMTEXT` and migrated to `MEDIUMTEXT`,
-    /// and every bound that guards one sits inside the width it guards and past the 65,535 the
-    /// `TEXT` columns stopped at (#600, the promise #347's cursor has:
+    /// Every column [`MEDIUMTEXT_RULES`] names is created `MEDIUMTEXT` — or, for a column the
+    /// first release did not have (`access`), added `MEDIUMTEXT` by `MIGRATIONS`, the entry that
+    /// gives it to a fresh install too — and migrated to `MEDIUMTEXT`, and every bound that guards
+    /// one sits inside the width it guards and past the 65,535 the `TEXT` columns stopped at
+    /// (#600, #656, the promise #347's cursor has:
     /// `cursor_column_is_the_mediumtext_the_bound_measures`). A rule that outlives the column it
     /// describes is the bug this catches: `ensure` and `verify` read this table, so a name that
     /// drifts silently stops widening or stops refusing.
@@ -2392,11 +2431,26 @@ mod tests {
                 STATE => CREATE_STATE,
                 other => panic!("{other} is in MEDIUMTEXT_RULES but has no CREATE_* here"),
             };
-            assert!(
-                create.contains(&format!("`{col}` MEDIUMTEXT NULL")),
-                "{table}.{col} is a width rule but {table} is not created MEDIUMTEXT"
-            );
-            if let Some((_, _, def)) = MIGRATIONS.iter().find(|(t, c, _)| t == table && c == col) {
+            let migration = MIGRATIONS.iter().find(|(t, c, _)| t == table && c == col);
+            if create.contains(&format!("`{col}`")) {
+                assert!(
+                    create.contains(&format!("`{col}` MEDIUMTEXT NULL")),
+                    "{table}.{col} is a width rule but {table} is not created MEDIUMTEXT"
+                );
+            } else {
+                // A column added after the first release (route/access shape): a fresh install
+                // gets it — and its width — from the MIGRATIONS entry, so that entry has to be the
+                // wide one or every fresh install is the one `verify` then refuses to start.
+                let (_, _, def) = migration.unwrap_or_else(|| {
+                    panic!("{table}.{col} is a width rule, created by neither CREATE_* nor MIGRATIONS")
+                });
+                assert!(
+                    def.starts_with("MEDIUMTEXT"),
+                    "{table}.{col} exists only in MIGRATIONS, as {def:?}: the width a fresh \
+                     install gets is the width verify refuses"
+                );
+            }
+            if let Some((_, _, def)) = migration {
                 assert!(
                     def.starts_with("MEDIUMTEXT"),
                     "{table}.{col} is added by MIGRATIONS as {def:?}, so an install that predates \
@@ -2409,6 +2463,7 @@ mod tests {
         const {
             assert!(MAX_ERROR_BYTES > 65_535 && MAX_ERROR_BYTES <= MEDIUMTEXT_BYTES);
             assert!(MAX_INDEX_LIST_BYTES > 65_535 && MAX_INDEX_LIST_BYTES <= MEDIUMTEXT_BYTES);
+            assert!(MAX_ACCESS_BYTES > 65_535 && MAX_ACCESS_BYTES <= MEDIUMTEXT_BYTES);
             // A message that quotes one whole saved cursor is never the value refused: the column
             // behind `last_error` has to hold the widest cursor `save_position` can store.
             assert!(MAX_ERROR_BYTES >= MAX_CURSOR_BYTES);
