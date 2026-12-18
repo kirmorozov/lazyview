@@ -597,8 +597,7 @@ impl Engine {
                 schema: schema.clone(),
                 conn: None,
                 ddl_conn: None,
-                write: None,
-                sql_mode: None,
+                settings: None,
                 retry_at: None,
                 failures: 0,
                 ddl_retry_at: None,
@@ -624,8 +623,7 @@ impl Engine {
                     schema: ts,
                     conn: None,
                     ddl_conn: None,
-                    write: None,
-                    sql_mode: None,
+                    settings: None,
                     retry_at: None,
                     failures: 0,
                     ddl_retry_at: None,
@@ -1327,15 +1325,19 @@ impl Engine {
 
     /// [`retry_src`] for the stream server ([`Engine::on_stream`]): the same policy and the same
     /// WARNs, and the connection it re-opens between tries is that server's (`ctrl_opts`, never the
-    /// read endpoint's).
+    /// read endpoint's). The two `Send` bounds are the step's requirement, not this function's:
+    /// the read's future is boxed as `Send`, and the retry step holds it, its closure and the read
+    /// itself across the wait between tries.
     pub(super) async fn retry_stream<T, F>(&mut self, what: &str, f: F) -> Result<T>
     where
+        T: Send,
         F: for<'a> FnMut(
             usize,
             &'a mut SourceConn,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
         >,
+        F: Send,
     {
         let (metrics, lock_wait_s, query_opts) =
             (&self.metrics, self.cfg.lock_wait_s, &self.query_opts);
