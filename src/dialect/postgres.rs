@@ -306,8 +306,12 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "ARRAY_POSITION",
     "ARRAY_UPPER",
     "STRING_TO_ARRAY",
-    // (no conditionals here: `COALESCE`/`NULLIF` are parsed to their own AST nodes and are not
-    // pg_catalog functions at all — the live leg's existence check proves it.)
+    // SQL-core conditionals the parser hands over as calls: every server evaluates them as a
+    // pure function of their arguments by the definition of the language, and `pg_catalog` has
+    // no function of these names by design (the live leg's `PARSER_SYNTAX` exempts them from the
+    // existence check and finds no volatility row for them).
+    "COALESCE",
+    "NULLIF",
     // aggregates of the grouping planner's vocabulary (L-AGG; listed so the name-level scan does
     // not refuse them as unknown scalars — the MySQL family filters its own through AGGREGATES
     // first, this family's spellings have no such list yet).
@@ -1365,6 +1369,10 @@ mod tests {
             "JSONB_EXTRACT_PATH_TEXT",
             "STRING_TO_ARRAY",
             "JSONB_STRIP_NULLS",
+            // The parser hands these over as calls (the composite-jsonb corpus leg is the
+            // witness): the scan must know them even though `pg_catalog` has no such function.
+            "COALESCE",
+            "NULLIF",
         ] {
             assert!(DETERMINISTIC.contains(&name), "{name} must be allowed");
         }

@@ -492,10 +492,10 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "WEEKDAY",
     "WEEKOFYEAR",
     "YEARWEEK",
-    // conditionals and casts the parser hands over as function calls (`IF`, `IFNULL`;
-    // `NULLIF`/`CONVERT` arrive as their own AST nodes in this sqlparser, `COALESCE` as
-    // `Expr::Coalesce` — listed as the documented deterministic built-ins they are, should
-    // the parser hand one over).
+    // conditionals and casts the parser hands over as function calls on one path or another
+    // (`COALESCE` reaches the scan as a call; `IF`/`IFNULL` always do on this family) — every
+    // entry a documented deterministic built-in, should the parser hand one over or hand over
+    // another on a future upgrade.
     "COALESCE",
     "CONVERT",
     "IF",

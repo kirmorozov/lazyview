@@ -184,7 +184,11 @@ async fn null_strict_names_are_strict_on_the_server() {
 async fn deterministic_names_are_immutable_on_the_server() {
     // Names of PostgreSQL versions newer than the grid's floor (pg17), with the version that
     // introduced them: the existence check skips these, no other missing name is forgiven.
+    // Alongside them the SQL-core conditionals: the parser hands them to the scan as calls, but
+    // `pg_catalog` has no function of these names by design (they are language syntax, pure
+    // functions of their arguments on every server by the definition of the language).
     const NEWER: &[&str] = &[];
+    const PARSER_SYNTAX: &[&str] = &["COALESCE", "NULLIF"];
     let Some(servers) = servers("pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server")
     else {
         return;
@@ -223,7 +227,11 @@ async fn deterministic_names_are_immutable_on_the_server() {
         // were before the check existed — names the server simply does not have.
         let missing: Vec<&str> = DETERMINISTIC
             .iter()
-            .filter(|n| !NEWER.contains(n) && !found.iter().any(|f| f.eq_ignore_ascii_case(n)))
+            .filter(|n| {
+                !NEWER.contains(n)
+                    && !PARSER_SYNTAX.contains(n)
+                    && !found.iter().any(|f| f.eq_ignore_ascii_case(n))
+            })
             .copied()
             .collect();
         assert!(
