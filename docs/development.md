@@ -437,7 +437,22 @@ PostgreSQL-as-source logical-replication smoke), `pgsrc_resume` (the resume guar
 walsender client and the source-floor refusal included — and check each answer against a second,
 ordinary SQL reading of the same fact from the same server: `systemid` against `pg_control_system()`,
 `timeline` against the timeline prefix of `pg_walfile_name(pg_current_wal_lsn())`, and `xlogpos`
-bracketed by two `pg_current_wal_lsn()` readings around the session. The second leg then drives
+bracketed by two `pg_current_wal_flush_lsn()` readings around the session — the flush end is the end
+`IDENTIFY_SYSTEM` answers with (PostgreSQL's `IdentifySystem()` prints `GetFlushRecPtr()`) and the
+end that only moves forward, while the write end `pg_current_wal_lsn()` prints is no bound for it:
+WAL reaches the operating system before it reaches the platter, and PostgreSQL leaves such a written
+tail unflushed until `wal_writer_flush_after` bytes accumulate or `wal_writer_delay` passes. So the
+leg drives that tail on purpose before it opens the session — a second session inserts inside one
+transaction that is never committed and is rolled back at the end, and the driving loop's condition
+is the server's own pair of ends, read in one statement, with a round bound that FAILS the leg when
+the ends never separate. The bracket this leg replaced read the WRITE end, and #867 went red on it
+88 bytes under a write end that had not moved: a server in order, not a server disagreeing with
+itself. So the bracket is now checked with the two ends apart — the leg asserts `flush <= write` at
+both readings, so a helper that read one end twice cannot pass, and `flush < write` at the first, so
+a leg that quietly stopped driving says so here instead of going green having measured nothing.
+Reading a replication position from the flush end is the suite's convention: `pgsrc_cursor`,
+`pgsrc_metrics` and `pgsrc_slot` read theirs from `pg_current_wal_flush_lsn()` too. The second leg
+then drives
 `verdict` on those live facts: the identity the server just printed goes on, one digit changed in it
 stops naming both clusters, a saved timeline above the server's stops with no branch point to name,
 and a cursor carrying no identity stops naming the row that has to save one
