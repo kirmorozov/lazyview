@@ -362,6 +362,219 @@ fn or_join(parts: Vec<String>) -> String {
     }
 }
 
+/// The resume predicate of a keyset-paginated units read ([`TargetUnitsPg`]): every row that
+/// sorts **strictly after** `after` under `ORDER BY <cols> NULLS LAST`.
+///
+/// This is the ORDER BY's own lexicographic order written out term by term, because a tuple is
+/// not comparable with a prefix of itself: one OR term per column, the earlier columns equal to
+/// the cursor and this one strictly later. Equal to a NULL cursor value is `IS NULL` — the only
+/// comparison a NULL takes part in — and strictly later means what `NULLS LAST` puts after the
+/// cursor's value: above a real value that is greater-or-NULL (a NULL row does sort last), above
+/// a NULL it is nothing at all, so that term is left out. When the cursor has walked only a
+/// prefix of the columns, the tuple whose whole prefix equals the cursor's closes the walk:
+/// every such row sorts after it, whatever the rest holds.
+///
+/// One parameter per non-NULL cursor value ([`bind_key`]'s text, which is the key the cursor
+/// itself read — the server's own input form for the column, so the comparison lands on the same
+/// value the walk ordered by); the equal and the greater test of a column share its placeholder,
+/// numbered from 1 in statement order. The caller has checked [`crate::mv::streamable`], so
+/// `after` is no longer than `cols`.
+fn keyset_after(cols: &[String], after: &[Datum], types: &[&MvCol]) -> (String, Vec<Option<String>>) {
+    // The placeholder of each cursor value: values are introduced by the term that turns on
+    // their column, in ascending column order, so numbering them here is numbering them in
+    // statement order. A NULL value belongs to no placeholder (its tests are `IS NULL`/absent).
+    let texts: Vec<Option<String>> = after
+        .iter()
+        .enumerate()
+        .map(|(i, d)| bind_key(d, types.get(i).copied()))
+        .collect();
+    let mut params: Vec<String> = Vec::new();
+    let mut slot: Vec<usize> = Vec::with_capacity(after.len());
+    for t in texts.iter() {
+        match t {
+            Some(s) => {
+                params.push(s.clone());
+                slot.push(params.len());
+            }
+            None => slot.push(0),
+        }
+    }
+    let mut terms: Vec<String> = Vec::new();
+    let mut prefix: Vec<String> = Vec::new();
+    for i in 0..after.len() {
+        let Some(col) = cols.get(i) else { break };
+        let expr = format!("({col})");
+        // The term that turns on this column: everything so far equal, this one strictly later.
+        let gt = match texts[i] {
+            None => None, // nothing sorts after a NULL under `NULLS LAST`
+            Some(_) => Some(format!(
+                "({expr} > ${} OR {expr} IS NULL)",
+                slot[i]
+            )),
+        };
+        if let Some(gt) = gt {
+            let mut term = prefix.clone();
+            term.push(gt);
+            terms.push(format!("({})", term.join(" AND ")));
+        }
+        prefix.push(match texts[i] {
+            None => format!("{expr} IS NULL"),
+            Some(_) => format!("{expr} = ${}", slot[i]),
+        });
+        let _ = d;
+    }
+    if !prefix.is_empty() && prefix.len() < cols.len() {
+        // The cursor is a strict prefix: every row equal on all of it sorts after it.
+        terms.push(format!("({})", prefix.join(" AND ")));
+    }
+    (or_join(terms), params)
+}
+
+/// The statement of one chunk of [`TargetUnitsPg`]: the distinct units `schema`.`table` holds,
+/// `limit` of them, ordered by the unit columns and resumed strictly after `after`. The twin of
+/// [`crate::mv::target_units_sql`] for the family whose client buffers a whole result set.
+///
+/// The units are grouped and ordered by the **raw** columns and projected as text: a raw grouping
+/// rides the table's `_lv_unit` index (a text projection would sort the whole table every chunk),
+/// the walk resumes on the raw comparison too, and the keys leave as the same [`PgConn::read_old`]
+/// texts — a chunk this hands out is a chunk the delete path binds and answers for key for key
+/// (T2's text currency). `NULLS LAST` on every column makes the order total over NULLable units,
+/// the one thing a resume needs to neither repeat nor skip a unit. `after` is the last key the
+/// cursor handed out, `None` before the first chunk. The caller has checked
+/// [`crate::mv::streamable`], so there is at least one unit column.
+fn units_chunk_sql(
+    layout: &Layout,
+    schema: &str,
+    table: &str,
+    after: Option<&[Datum]>,
+    limit: usize,
+) -> (String, Vec<Param>) {
+    let (cols, types) = unit_cols(layout, &layout.unit_pos);
+    let proj: Vec<String> = cols.iter().map(|c| format!("({c})::text")).collect();
+    let order: Vec<String> = cols.iter().map(|c| format!("({c}) NULLS LAST")).collect();
+    let (filter, texts) = match after {
+        Some(a) if !a.is_empty() => keyset_after(&cols, a, &types),
+        _ => ("TRUE".to_string(), Vec::new()),
+    };
+    let sql = format!(
+        "SELECT {} FROM {}.{} WHERE {filter} GROUP BY {} ORDER BY {} LIMIT {limit}",
+        proj.join(", "),
+        quote_ident(schema),
+        quote_ident(table),
+        cols.join(", "),
+        order.join(", "),
+    );
+    (sql, texts.into_iter().map(Param).collect())
+}
+
+/// The units a PostgreSQL target holds, chunked: the target's twin of [`crate::mv::UnitStream`]
+/// for the family with no result set that outlives a query. tokio-postgres reads a statement's
+/// whole answer into memory, so the MySQL cursor's open result set has no equivalent, and a
+/// server-side `DECLARE CURSOR` would pin a session and a snapshot for the sweep's whole run to
+/// buy what the sweep does not need; instead each chunk is its own bounded statement — the units
+/// ordered by the unit columns and resumed after the last key handed out ([`units_chunk_sql`],
+/// [`keyset_after`]) — so between chunks the cursor holds **no connection at all** and its
+/// memory is one chunk of keys.
+///
+/// The walk is by unit *values*, not by physical position: rows a concurrent write adds or
+/// removes between chunks only move units across the chunk lines, and a chunk is an idempotent
+/// re-write (lv-super's ruling 5, the same rule that makes a re-started sweep safe). Started
+/// once per whole refresh by the sweep's pass T, never per binlog event; its state is engine
+/// memory only, so a restart re-runs the pass from the start.
+pub(crate) struct TargetUnitsPg<'a> {
+    conn: &'a PgConn,
+    schema: String,
+    table: String,
+    layout: &'a Layout,
+    metrics: &'a Metrics,
+    /// Unit keys per chunk: the caller's `cfg.query_chunk`, clamped to what a chunk filter binds
+    /// (the same bound `mv::vanished` and [`PgConn::read_old`] bind under), as in
+    /// [`crate::mv::target_units`].
+    limit: usize,
+    /// The last key handed out; the next statement resumes after it. `None` before the first.
+    after: Option<Vec<Datum>>,
+    /// Keys handed out so far.
+    seen: usize,
+    /// The table has no more units for the cursor.
+    done: bool,
+}
+
+impl<'a> TargetUnitsPg<'a> {
+    pub(crate) fn new(
+        conn: &'a PgConn,
+        schema: &str,
+        table: &str,
+        layout: &'a Layout,
+        chunk: usize,
+        metrics: &'a Metrics,
+    ) -> Self {
+        Self {
+            conn,
+            schema: schema.to_string(),
+            table: table.to_string(),
+            layout,
+            metrics,
+            limit: crate::mv::chunk_limit(layout.unit_pos.len(), chunk),
+            after: None,
+            seen: 0,
+            done: false,
+        }
+    }
+
+    /// The next chunk of units, `None` when the table holds no more — the keys
+    /// [`crate::mv::UnitStream::next_keys`] hands the MySQL leg of pass T, for the same callers.
+    pub(crate) async fn next_keys(&mut self) -> Result<Option<Vec<Key>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let (sql, params) =
+            units_chunk_sql(self.layout, &self.schema, &self.table, self.after.as_deref(), self.limit);
+        let binds = refs(&params);
+        let rows = self
+            .conn
+            .client
+            .query(sql.as_str(), &binds)
+            .await
+            .with_context(|| format!("reading the units of {}.{}", self.schema, self.table))?;
+        Metrics::add(&self.metrics.mv_queries, 1);
+        let keys: Vec<Key> = rows
+            .iter()
+            .map(|r| {
+                (0..self.layout.unit_pos.len())
+                    .map(|i| {
+                        r.try_get::<_, Option<String>>(i)
+                            .map(|v| match v {
+                                Some(s) => Datum::Bytes(s.into_bytes()),
+                                None => Datum::Null,
+                            })
+                            .with_context(|| {
+                                format!("decoding unit column {i} of {}.{}", self.schema, self.table)
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if keys.is_empty() {
+            self.done = true;
+            return Ok(None);
+        }
+        if keys.len() < self.limit {
+            // The last chunk: the table cannot fill one, so nothing follows it. (The walk could
+            // ask once more and learn this from an empty answer; it does not have to.)
+            self.done = true;
+        }
+        self.after = keys.last().map(|k| k.to_vec());
+        self.seen += keys.len();
+        Ok(Some(keys))
+    }
+
+    /// How many units have been handed out (the sweep logs it, a test counts on it —
+    /// [`crate::mv::UnitStream::units`] for the MySQL leg).
+    pub(crate) fn units(&self) -> usize {
+        self.seen
+    }
+}
+
 /// One parameter of a PostgreSQL statement: the text form [`param_text`] renders, sent to the
 /// server in its **text** format whatever type the server infers for the position — the server then
 /// runs that type's own input function on the bytes, which is how a value crosses both engines as

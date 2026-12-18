@@ -31,13 +31,18 @@
 //! * the vanished-unit pass asks the source once per chunk of the target's units (ruling 2), the
 //!   price of not merging two ordered streams across servers.
 //!
-//! What still reads the whole view at once, and why: a global aggregate is one row, and a view whose
-//! rows are not a set of units (a window function, a top-N, a non-incremental plan, a plan with no
-//! unit) has no unit list to walk — [`crate::mv`] keeps those reads behind its own `streamable`
-//! guard, and [`whole_read_reason`] here is the engine's mirror of it, so such a view keeps the read
-//! it has today. A PostgreSQL target is the same case: its unit cursor comes with the sweep's PostgreSQL
-//! leg (lv-super's ruling 7), so a view with one is refreshed as it is today rather than half
-//! swept, which would leave the units that vanished from the source in the table.
+//! What still reads the whole view at once, and why: a global aggregate is one row (or the few a
+//! `LIMIT` caps), and a view whose rows are not a set of units — a non-incremental plan or a plan
+//! with no unit — has no unit list to walk: [`crate::mv`] keeps those reads behind its own
+//! `streamable` guard, and [`whole_read_reason`] here is the engine's mirror of it. A window
+//! whose plan is grouped IS swept: its unit is the PARTITION BY the windows share, so a chunk
+//! filter keeps whole partitions (see [`crate::mv::streamable`]). A PostgreSQL target walks its
+//! units by keyset pagination ([`crate::target::postgres::TargetUnitsPg`]): its client has no
+//! result set that outlives a query, so each chunk is one bounded statement on the pass's own
+//! backend. The one whole read that survives of this file's own choosing is
+//! [`WholeReason::PoolPermits`]: pools too small to spare a permit beside the cursors, which
+//! `LAZYVIEW_MAX_SOURCE_CONCURRENCY` and `LAZYVIEW_MAX_TARGET_CONCURRENCY` turn back into a
+//! sweep.
 
 use crate::accumulate::{UnitChunk, ViewDirty};
 use crate::analyze::ViewPlan;
@@ -162,28 +167,49 @@ impl Sweep {
                 // connection serves the whole pass.
                 for p in passes {
                     // A read session (`mv::target_units` selects): the #416 row-lock bound is
-                    // for the sessions that carry target WRITES, so `None` here.
+                    // for the sessions that carry target WRITES, so `None` here. One backend per
+                    // pass, either family: the MySQL cursor streams on it, the PostgreSQL one
+                    // runs one bounded keyset statement per chunk on it (#588).
                     let mut c =
                         connect_target(&p.opts, p.kind, lock_wait_s, None, &metrics).await?;
-                    let target::Conn::Mysql(mc) = &mut c else {
-                        continue; // (a PostgreSQL target never gets here: [`WholeReason::NonMysqlTarget`])
-                    };
-                    let mut cur =
-                        mv::target_units(mc, &p.schema, &table, &plan, &layout, chunk, &metrics)
+                    match &mut c {
+                        target::Conn::Mysql(mc) => {
+                            let mut cur = mv::target_units(
+                                mc, &p.schema, &table, &plan, &layout, chunk, &metrics,
+                            )
                             .await?;
-                    while let Some(keys) = cur.next_keys().await? {
-                        if tx
-                            .send(Ok(Chunk::Target {
-                                target: p.name.clone(),
-                                keys,
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(());
+                            while let Some(keys) = cur.next_keys().await? {
+                                if tx
+                                    .send(Ok(Chunk::Target {
+                                        target: p.name.clone(),
+                                        keys,
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            cur.finish().await?;
+                        }
+                        target::Conn::Postgres(pc) => {
+                            let mut cur = crate::target::postgres::TargetUnitsPg::new(
+                                pc, &p.schema, &table, &layout, chunk, &metrics,
+                            );
+                            while let Some(keys) = cur.next_keys().await? {
+                                if tx
+                                    .send(Ok(Chunk::Target {
+                                        target: p.name.clone(),
+                                        keys,
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
-                    cur.finish().await?;
                 }
                 Ok(())
             }
@@ -228,20 +254,21 @@ impl Drop for Sweep {
 /// made to wait".
 ///
 /// The plan conjuncts mirror [`crate::mv`]'s `streamable` guard one for one (see
-/// [`whole_read_reason`]); the
-/// target conjunct is the engine's own, because `mv` does not know who the rows are being written to.
+/// [`whole_read_reason`]). `PoolPermits` is the runtime's own conjunct, and after #588's chunked
+/// whole-read task it is the only one that reads a sweepable view whole on purpose: the plan
+/// conjuncts below stand as the honest floor for shapes the analyzer already routes elsewhere
+/// (a global aggregate and a top-N are `Mode::Global`, a plan with no unit of its own is
+/// `Mode::Full`), so seeing one rise on a live view means a plan that should have been routed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WholeReason {
-    /// A target of the view is not of the MySQL family: its unit cursor is the sweep's deferred
-    /// PostgreSQL leg (lv-super's ruling 7), so the view is refreshed as it was before the sweep
-    /// rather than half swept, which would leave the units that vanished from the source sitting in
-    /// the table.
-    NonMysqlTarget,
     /// The plan has no unit list at all: there is nothing for a cursor to walk.
     NoUnits,
     /// The plan is not incremental (its rows are not a set of units the cursors could enumerate).
     NotIncremental,
-    /// A window function: its rows depend on other rows, so no unit chunk is a complete answer.
+    /// A window whose plan is not grouped: its partitions are not the unit, so no unit chunk keeps
+    /// the window's values whole. (A grouped window plan IS swept — see
+    /// [`crate::mv::streamable`]; a window with no shared partition is `Mode::Global`, which never
+    /// asks this question.)
     Window,
     /// A top-N (`ORDER BY … LIMIT`): the rows it holds are a property of the whole view.
     OrderLimit,
@@ -259,8 +286,7 @@ impl WholeReason {
     /// ([`install_xa_bound`]) so an operator scraping an idle instance sees every reason with its `0`
     /// beside it and can tell "this view never went whole" from "this engine was never asked", which
     /// a missing row cannot.
-    pub(crate) const ALL: [WholeReason; 7] = [
-        WholeReason::NonMysqlTarget,
+    pub(crate) const ALL: [WholeReason; 6] = [
         WholeReason::NoUnits,
         WholeReason::NotIncremental,
         WholeReason::Window,
@@ -273,7 +299,6 @@ impl WholeReason {
     /// and its neighbours.
     pub(crate) fn kind(self) -> &'static str {
         match self {
-            WholeReason::NonMysqlTarget => "whole_non_mysql",
             WholeReason::NoUnits => "whole_no_units",
             WholeReason::NotIncremental => "whole_not_incremental",
             WholeReason::Window => "whole_window",
@@ -286,16 +311,14 @@ impl WholeReason {
     /// The reason in the words an operator, a log line and a test message read.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            WholeReason::NonMysqlTarget => {
-                "a target is not of the MySQL family, whose unit cursor \
-                                            the sweep's PostgreSQL leg still owes"
-            }
             WholeReason::NoUnits => "the plan has no unit list for a cursor to walk",
             WholeReason::NotIncremental => {
                 "the plan is not incremental: its rows are not a set of \
                                             units"
             }
-            WholeReason::Window => "the view has a window function",
+            WholeReason::Window => {
+                "the view has a window whose partitions are not the unit"
+            }
             WholeReason::OrderLimit => "the view has an ORDER BY / LIMIT",
             WholeReason::UnitPosMismatch => {
                 "the layout's unit columns and the plan's unit \

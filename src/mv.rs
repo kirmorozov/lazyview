@@ -1414,12 +1414,22 @@ pub(crate) enum UnitRead {
 }
 
 /// Whether a view's rows are the set of units a cursor can walk, and its chunks can be written
-/// unit by unit: the guard of both unit cursors ([`units_sql`] and [`target_units`]) and of the
-/// existence read ([`vanished`]). `Err` for the views that have no such unit list: a
-/// non-incremental plan (its SELECT is the user's text: there is no FROM clause of our own to
-/// project, and its `dirty.all` is a rebuild), a plan without units, or a view whose rows are not
-/// a set of units — a window function or a top-N. There the unit list is wider than the view, and
-/// a chunk of it would delete rows the view keeps, so the caller keeps the read it has today.
+/// unit by unit: the guard of both unit cursors ([`units_sql`] and [`target_units`], and their
+/// PostgreSQL twin [`crate::target::postgres::TargetUnitsPg`]) and of the existence read
+/// ([`vanished`]). `Err` for the views that have no such unit list: a non-incremental plan (its
+/// SELECT is the user's text: there is no FROM clause of our own to project, and its `dirty.all`
+/// is a rebuild), a plan without units, or a view whose rows are not a set of units — a top-N,
+/// or a window with no unit that keeps its partitions whole. There the unit list is wider than
+/// the view, and a chunk of it would delete rows the view keeps, so the caller keeps the read it
+/// has today.
+///
+/// A window whose plan is `Mode::Grouped` IS streamable: the analyzer makes the PARTITION BY the
+/// windows share the unit (`analyze/build.rs`, "filtering on them keeps whole partitions"), so a
+/// chunk filter selects whole partitions and each chunk read computes the window values over
+/// exactly the rows the whole view computes them over — the same read the incremental unit path
+/// already performs for these views. A window with no shared partition is `Mode::Global` (one
+/// unit, its read the whole statement) and a top-N is one too: neither reaches this guard as a
+/// sweep candidate.
 pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     if !plan.is_incremental() {
         bail!(
@@ -1430,9 +1440,15 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     if plan.unit_exprs.is_empty() {
         bail!("view `{}`: the unit cursor needs a unit", plan.name);
     }
-    if plan.window_sql.is_some() || plan.order_limit_sql.is_some() {
+    if plan.order_limit_sql.is_some() {
         bail!(
-            "view `{}`: a window or a top-N view has no unit list to stream",
+            "view `{}`: a top-N view has no unit list to stream",
+            plan.name
+        );
+    }
+    if plan.window_sql.is_some() && !matches!(plan.mode, Mode::Grouped) {
+        bail!(
+            "view `{}`: its window partitions are not a unit a chunk keeps whole",
             plan.name
         );
     }
@@ -1731,8 +1747,9 @@ impl<'a> UnitStream<'a> {
 
 /// Unit keys a chunk of a cursor may hold: the caller's `cfg.query_chunk`, at least one and at
 /// most what a chunk filter can bind (one parameter per key column of every key in it, the bound
-/// [`read_source`] binds under).
-fn chunk_limit(n_units: usize, chunk: usize) -> usize {
+/// [`read_source`] binds under). Also clamps the PostgreSQL leg's chunks
+/// ([`crate::target::postgres::TargetUnitsPg`]), which hand the same chunks on.
+pub(crate) fn chunk_limit(n_units: usize, chunk: usize) -> usize {
     chunk.max(1).min(MAX_PARAMS / n_units.max(1))
 }
 
@@ -1799,9 +1816,10 @@ fn target_units_sql(layout: &Layout, schema: &str, table: &str) -> (String, Vec<
 /// a chunk this cursor hands out is a chunk both can use. `Err` for a view whose rows are not a set
 /// of units, which keeps the whole read it has today (see [`streamable`]).
 ///
-/// MySQL family targets, as `Conn` is: a PostgreSQL target is read by its own client
-/// ([`crate::target::postgres::PgConn::read_old`]), and its cursor comes with the sweep's PostgreSQL
-/// leg rather than as code nothing calls yet (lv-super's ruling 7).
+/// MySQL family targets, as `Conn` is: a PostgreSQL target is read by its own client and walks
+/// its units by keyset pagination instead of an open result set
+/// ([`crate::target::postgres::TargetUnitsPg`], #588's chunked whole-read task), the same chunks
+/// and the same keys.
 pub async fn target_units<'a>(
     conn: &'a mut Conn,
     schema: &str,
