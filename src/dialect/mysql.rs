@@ -333,6 +333,205 @@ pub(crate) const NONDETERMINISTIC: &[&str] = &[
     "SOURCE_POS_WAIT",
     "WAIT_FOR_EXECUTED_GTID_SET",
     "MASTER_GTID_WAIT",
+    // Per-connection values (advisor G8(b) / PerConn): new on every connection, so a view keyed
+    // or ordered on one is not reproducible across the engine's connection pool.
+    "PS_CURRENT_THREAD_ID",
+    "PS_THREAD_ID",
+    // The choice function (advisor G6): the server picks which grouped row's value to answer, so
+    // the same rows may give different values on two evaluations (witness P6).
+    "ANY_VALUE",
+];
+
+/// Builtins lazyview KNOWS to be deterministic on this family: the documented built-ins whose
+/// value is a function of their arguments and of the session environment (the advisor's R2 Pure
+/// class, plus its Session/Env classes — deterministic given E, assumption A-ENV: the times-zone/
+/// collation/`lc_time_names`-reading functions are deterministic once the session is fixed, and
+/// the engine pins its session). G8 turned the function check into an ALLOW-list: `scan_exprs`
+/// and the top-N check refuse every scalar call whose name is not here (and not an aggregate or
+/// a window), so an unlisted name — a new server function, an extension, a loadable UDF — is
+/// treated as non-deterministic and the view kept in full, never deterministic-by-absence (owner:
+/// zero false-deterministic). The refusals run deny-first, so a name both lists refuses with the
+/// `NONDETERMINISTIC` wording (golden-stable); disjointness of the two lists is a test here.
+///
+/// The list is deliberately NOT exhaustive: an omission costs a view its incrementality (the safe
+/// direction) and reads as `Full("unknown function …")` in `tests/source_statements.sql`, where
+/// a dropped common function becomes a reviewable golden diff. Entries follow the family's own
+/// documentation; the advisor's §10.3 live leg (each name called twice over 10⁵ rows, on two
+/// connections) arrives with PR2.
+pub(crate) const DETERMINISTIC: &[&str] = &[
+    // arithmetic (pure)
+    "ABS",
+    "ACOS",
+    "ASIN",
+    "ATAN",
+    "ATAN2",
+    "CEIL",
+    "CEILING",
+    "COS",
+    "COT",
+    "DEGREES",
+    "DIV",
+    "EXP",
+    "FLOOR",
+    "LN",
+    "LOG",
+    "LOG10",
+    "LOG2",
+    "MOD",
+    "PI",
+    "POW",
+    "POWER",
+    "RADIANS",
+    "ROUND",
+    "SIGN",
+    "SIN",
+    "SQRT",
+    "TAN",
+    "TRUNCATE",
+    // base conversion, digests, bitwise
+    "ASCII",
+    "BIN",
+    "BIN_TO_UUID",
+    "BIT_COUNT",
+    "CHAR",
+    "CONV",
+    "CRC32",
+    "HEX",
+    "MD5",
+    "OCT",
+    "ORD",
+    "SHA",
+    "SHA1",
+    "SHA2",
+    "UNHEX",
+    "UUID_TO_BIN",
+    // strings (pure)
+    "CHAR_LENGTH",
+    "CHARACTER_LENGTH",
+    "CONCAT",
+    "CONCAT_WS",
+    "ELT",
+    "EXPORT_SET",
+    "FIELD",
+    "FIND_IN_SET",
+    "FORMAT",
+    "GREATEST",
+    "INSERT",
+    "INSTR",
+    "LEFT",
+    "LENGTH",
+    "LOCATE",
+    "LOWER",
+    "LPAD",
+    "LTRIM",
+    "MAKE_SET",
+    "MID",
+    "OCTET_LENGTH",
+    "POSITION",
+    "QUOTE",
+    "REPEAT",
+    "REPLACE",
+    "REVERSE",
+    "RIGHT",
+    "RPAD",
+    "RTRIM",
+    "SOUNDEX",
+    "SPACE",
+    "STRCMP",
+    "SUBSTRING",
+    "SUBSTRING_INDEX",
+    "TRIM",
+    "UPPER",
+    // dates and times read no clock: their value is fixed by their arguments (the clock
+    // functions live in NONDETERMINISTIC).
+    "ADDDATE",
+    "ADDTIME",
+    "DATE",
+    "DATE_ADD",
+    "DATE_SUB",
+    "DATETIME",
+    "DAY",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFYEAR",
+    "FROM_DAYS",
+    "HOUR",
+    "LAST_DAY",
+    "MAKEDATE",
+    "MAKETIME",
+    "MICROSECOND",
+    "MINUTE",
+    "MONTH",
+    "PERIOD_ADD",
+    "PERIOD_DIFF",
+    "QUARTER",
+    "SEC_TO_TIME",
+    "SECOND",
+    "STR_TO_DATE",
+    "SUBDATE",
+    "SUBTIME",
+    "TIME",
+    "TIMESTAMP",
+    "TIMESTAMPADD",
+    "TIMESTAMPDIFF",
+    "TIME_TO_SEC",
+    "TO_DAYS",
+    "TO_SECONDS",
+    "YEAR",
+    // Session(var) class (advisor §3.3): deterministic given the pinned/pinned-or-recorded
+    // session (A-ENV); main accepts them today and the classifier lists them as D.
+    "CONVERT_TZ",
+    "DATE_FORMAT",
+    "DAYNAME",
+    "FROM_UNIXTIME",
+    "ISO_WEEK",
+    "MONTHNAME",
+    "TIME_FORMAT",
+    "WEEK",
+    "WEEKDAY",
+    "WEEKOFYEAR",
+    "YEARWEEK",
+    // conditionals and casts the parser hands over as function calls (`IF`, `IFNULL`;
+    // `NULLIF`/`CONVERT` arrive as their own AST nodes in this sqlparser, `COALESCE` as
+    // `Expr::Coalesce` — listed as the documented deterministic built-ins they are, should
+    // the parser hand one over).
+    "COALESCE",
+    "CONVERT",
+    "IF",
+    "IFNULL",
+    "NULLIF",
+    // JSON, pure functions of their arguments (the family's own comparison rules are the
+    // analyzer's question, not this list's).
+    "JSON_ARRAY",
+    "JSON_CONTAINS",
+    "JSON_CONTAINS_PATH",
+    "JSON_DEPTH",
+    "JSON_EXTRACT",
+    "JSON_INSERT",
+    "JSON_KEYS",
+    "JSON_LENGTH",
+    "JSON_MERGE",
+    "JSON_MERGE_PATCH",
+    "JSON_MERGE_PRESERVE",
+    "JSON_OBJECT",
+    "JSON_QUOTE",
+    "JSON_REMOVE",
+    "JSON_REPLACE",
+    "JSON_SET",
+    "JSON_TYPE",
+    "JSON_UNQUOTE",
+    "JSON_VALID",
+    "JSON_VALUE",
+    // Env class (advisor §3.3): the value is the connection's fixed environment, D under A-ENV.
+    // (USER and its SQL-standard kin stay refused: `NONDETERMINISTIC` is asked first and the
+    // golden corpus keeps their exact refusal wording.)
+    "CHARSET",
+    "COERCIBILITY",
+    "COLLATION",
+    "CURRENT_ROLE",
+    "DATABASE",
+    "SCHEMA",
+    "VERSION",
 ];
 
 /// Builtins that are NULL whenever one of their arguments is NULL (strict). Any function not
@@ -909,5 +1108,77 @@ mod tests {
             ),
             "REAL_AS_FLOAT,ONLY_FULL_GROUP_BY,NO_ENGINE_SUBSTITUTION"
         );
+    }
+
+    /// G8: the deterministic table is an ALLOW-list (advisor R2/R8), so it must be a clean table:
+    /// every entry a documented built-in, no name in both lists (the deny-list is asked first, so
+    /// an overlap would silently refuse a "deterministic" entry), no aggregate (those are the
+    /// grouping planner's, filtered by `AGGREGATES` before this table is ever asked), and the
+    /// functions the golden corpus plans incrementally must all be present — losing one is a
+    /// golden diff, not a silent Full.
+    #[test]
+    fn deterministic_allow_list_is_clean() {
+        for name in DETERMINISTIC {
+            assert!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'_'),
+                "{name}: a function name is upper-case ASCII letters and underscores"
+            );
+            assert!(
+                !NONDETERMINISTIC.contains(name),
+                "{name}: listed deterministic AND non-deterministic (the deny-list wins, so the \
+                 allow-list entry is a lie or the refusal is)"
+            );
+            assert!(
+                !crate::analyzer::AGGREGATES.contains(name),
+                "{name}: an aggregate is the grouping planner's, not a deterministic scalar"
+            );
+        }
+        // The per-connection and choice functions the advisor's G8/G6 call out are refused.
+        for name in [
+            "PS_CURRENT_THREAD_ID",
+            "PS_THREAD_ID",
+            "ANY_VALUE",
+            "RAND",
+            "NOW",
+            "UUID",
+        ] {
+            assert!(NONDETERMINISTIC.contains(&name), "{name} must be refused");
+            assert!(!DETERMINISTIC.contains(&name), "{name} must not be allowed");
+        }
+        // Every function the golden corpus plans as Spj/Grouped/Global today (a miss here turns
+        // a green golden view into Full — the corpus test is the live half of this claim).
+        for name in [
+            "ABS",
+            "CHAR",
+            "CHARSET",
+            "COALESCE",
+            "COERCIBILITY",
+            "CONCAT",
+            "CONVERT",
+            "DATE",
+            "DATE_FORMAT",
+            "FIND_IN_SET",
+            "HEX",
+            "IF",
+            "IFNULL",
+            "JSON_EXTRACT",
+            "JSON_LENGTH",
+            "JSON_OBJECT",
+            "JSON_UNQUOTE",
+            "JSON_VALUE",
+            "LENGTH",
+            "LOWER",
+            "ROUND",
+            "UPPER",
+            "VERSION",
+            "YEAR",
+        ] {
+            assert!(DETERMINISTIC.contains(&name), "{name} keeps a golden view incremental");
+        }
+        // The advisor's R2 example (MySQL): UPPER/ROUND are the archetype of the Pure class.
+        assert!(DETERMINISTIC.contains(&"UPPER") && DETERMINISTIC.contains(&"ROUND"));
     }
 }

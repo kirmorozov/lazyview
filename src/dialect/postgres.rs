@@ -169,6 +169,168 @@ pub(crate) const NONDETERMINISTIC: &[&str] = &[
     "PG_SLEEP",
     "PG_SLEEP_FOR",
     "PG_SLEEP_UNTIL",
+    // The G8 gap (advisor §9): volatile or per-connection on the server (probe P6, pg19) and
+    // missing until now. The times that change within a statement, the new UUID/random forms,
+    // and the per-connection identity — a view keyed or ordered on any is not reproducible.
+    "TIMEOFDAY",
+    "RANDOM_NORMAL",
+    "UUIDV4",
+    "UUIDV7",
+    "SETVAL",
+    "PG_BACKEND_PID",
+    "INET_CLIENT_ADDR",
+    "INET_CLIENT_PORT",
+    "PG_CURRENT_XACT_ID",
+    "PG_CURRENT_XACT_ID_IF_ASSIGNED",
+    "TXID_CURRENT_IF_ASSIGNED",
+];
+
+/// Builtins lazyview KNOWS to be deterministic on this family: the advisor's R2 Pure class, and
+/// for PostgreSQL that is the server's own contract — every `pg_catalog` overload of the name is
+/// `provolatile = 'i'` (P6; trusting the server's volatility labels for its own built-ins is
+/// sound because it is the server's contract, doc pg-volatility). The live leg
+/// `crate::pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server` checks exactly that
+/// claim, per name and per overload, on every CI server, so a misclassified name reads red there
+/// and never silently in a plan.
+///
+/// A NAME is listed only when EVERY overload is immutable: `scan_exprs` decides by name (argument
+/// types reach the classifier only with the S5d-2/PR2 wiring), so one stable or volatile overload
+/// would make the name's allow-list entry false. That is why `date_trunc` (its
+/// `(text, timestamptz)` overload is `s`, P6), `to_char` (every overload `s`, P6), `timezone`,
+/// `greatest`/`least` (`s`) and the setting/`current_*` reads are NOT here: they are refused as
+/// unknown until the classifier resolves overloads and the advisor's Session/Env classes (D
+/// under A-ENV, §3.3) can be wired soundly. Aggregates and window functions ride their own paths
+/// (`AGGREGATES`, `OVER`), but the common aggregate names are listed too: `scan_exprs` filters
+/// only the MySQL family's aggregate spellings before this table is asked, and these are
+/// documented deterministic members of the grouping planner's own vocabulary (L-AGG), never
+/// volatile scalars.
+///
+/// G8: this is the ALLOW side — a name not here (and not an aggregate or a window call) is
+/// treated as non-deterministic and the view kept in full (advisor R8; owner: zero
+/// false-deterministic). An omission costs a view its incrementality, never correctness.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s function check (an unknown
+                    // name refuses, G8); today its only readers are the PostgreSQL arm of
+                    // `crate::dialect::deterministic`, this module's tests and the live leg of
+                    // `crate::pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server`.
+pub(crate) const DETERMINISTIC: &[&str] = &[
+    // arithmetic and rounding: every overload immutable.
+    "ABS",
+    "ACOS",
+    "ASIN",
+    "ATAN",
+    "ATAN2",
+    "CBRT",
+    "CEIL",
+    "CEILING",
+    "COS",
+    "COT",
+    "DEGREES",
+    "DIV",
+    "EXP",
+    "FACTORIAL",
+    "FLOOR",
+    "GCD",
+    "LCM",
+    "LN",
+    "LOG",
+    "LOG10",
+    "MIN_SCALE",
+    "MOD",
+    "PI",
+    "POW",
+    "POWER",
+    "RADIANS",
+    "ROUND",
+    "SIGN",
+    "SIN",
+    "SQRT",
+    "TAN",
+    "TRUNC",
+    // strings: immutable text transformations.
+    "ASCII",
+    "BTRIM",
+    "CHR",
+    "INITCAP",
+    "LEFT",
+    "LENGTH",
+    "LOWER",
+    "LPAD",
+    "LTRIM",
+    "MD5",
+    "OCTET_LENGTH",
+    "OVERLAY",
+    "POSITION",
+    "REPEAT",
+    "REPLACE",
+    "RIGHT",
+    "RPAD",
+    "RTRIM",
+    "SPLIT_PART",
+    "STRPOS",
+    "SUBSTR",
+    "SUBSTRING",
+    "TO_ASCII",
+    "TO_HEX",
+    "TRANSLATE",
+    "UPPER",
+    // bytea<->text codecs.
+    "DECODE",
+    "ENCODE",
+    // digests (PG 11+).
+    "SHA224",
+    "SHA256",
+    "SHA384",
+    "SHA512",
+    // hashes of the text representation (index-internal helpers, immutable).
+    "HASHTEXT",
+    "HASHTEXTEXTENDED",
+    // json / jsonb: pure builders, readers and conversions.
+    "JSON_ARRAY_LENGTH",
+    "JSON_BUILD_ARRAY",
+    "JSON_BUILD_OBJECT",
+    "JSON_EXTRACT_PATH",
+    "JSON_EXTRACT_PATH_TEXT",
+    "JSON_OBJECT",
+    "JSON_OBJECT_KEYS",
+    "JSON_STRIP_NULLS",
+    "JSON_TYPEOF",
+    "JSONB_ARRAY_LENGTH",
+    "JSONB_BUILD_ARRAY",
+    "JSONB_BUILD_OBJECT",
+    "JSONB_EXTRACT_PATH",
+    "JSONB_EXTRACT_PATH_TEXT",
+    "JSONB_OBJECT_KEYS",
+    "JSONB_TYPEOF",
+    "ROW_TO_JSON",
+    "TO_JSON",
+    "TO_JSONB",
+    // arrays (non-set-returning members only: the SRFs are never here).
+    "ARRAY_LENGTH",
+    "ARRAY_LOWER",
+    "ARRAY_POSITION",
+    "ARRAY_UPPER",
+    "ARRAY_TO_STRING",
+    "STRING_TO_ARRAY",
+    // conditionals the parser may hand over as calls.
+    "COALESCE",
+    "NULLIF",
+    // aggregates of the grouping planner's vocabulary (L-AGG; listed so the name-level scan does
+    // not refuse them as unknown scalars — the MySQL family filters its own through AGGREGATES
+    // first, this family's spellings have no such list yet).
+    "ARRAY_AGG",
+    "AVG",
+    "BOOL_AND",
+    "BOOL_OR",
+    "COUNT",
+    "EVERY",
+    "JSON_AGG",
+    "JSONB_AGG",
+    "JSONB_OBJECT_AGG",
+    "MAX",
+    "MIN",
+    "STRING_AGG",
+    "SUM",
 ];
 
 /// Builtins that are NULL whenever one of their arguments is NULL (this server marks EVERY overload
@@ -1127,6 +1289,76 @@ mod tests {
         assert!(
             super::super::mysql::NONDETERMINISTIC.contains(&"RAND")
                 && !NONDETERMINISTIC.contains(&"RAND")
+        );
+    }
+
+    /// G8: the volatile list now also carries the names probe P6 found `provolatile = 'v'` on the
+    /// server and main's deny-list lacked — `timeofday`, `random_normal`, `uuidv4`, `uuidv7` and
+    /// the per-connection identities (`pg_backend_pid`, the current-xact reads, the client-address
+    /// reads) — and the deterministic table is a clean allow-list: names the live leg can check
+    /// (`pg_catalog`, every overload `i`, per `crate::pgsrc::fn_vocab`), disjoint from the
+    /// refusal list, and never one of the names P6 caught NOT immutable as a whole
+    /// (`date_trunc`/`to_char`/`timezone` have stable overloads, `greatest`/`least` are stable).
+    #[test]
+    fn the_deterministic_list_is_the_immutable_set() {
+        for name in [
+            "TIMEOFDAY",
+            "RANDOM_NORMAL",
+            "UUIDV4",
+            "UUIDV7",
+            "SETVAL",
+            "PG_BACKEND_PID",
+            "INET_CLIENT_ADDR",
+            "INET_CLIENT_PORT",
+            "PG_CURRENT_XACT_ID",
+            "TXID_CURRENT_IF_ASSIGNED",
+        ] {
+            assert!(
+                NONDETERMINISTIC.contains(&name),
+                "P6 (pg19) has {name} volatile or per-connection: it must be refused"
+            );
+        }
+        for name in DETERMINISTIC {
+            assert!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'_'),
+                "{name}: a function name is upper-case ASCII letters and underscores"
+            );
+            assert!(
+                !NONDETERMINISTIC.contains(name),
+                "{name}: listed immutable AND non-deterministic — one of the two tables lies"
+            );
+        }
+        // P6 witnesses these are NOT immutable across every overload: a name-level allow-list
+        // would be false until the classifier resolves overloads (S5d-2/PR2).
+        for name in [
+            "DATE_TRUNC",
+            "TO_CHAR",
+            "TIMEZONE",
+            "GREATEST",
+            "LEAST",
+            "CURRENT_SETTING",
+            "GENERATE_SERIES",
+        ] {
+            assert!(
+                !DETERMINISTIC.contains(&name),
+                "{name} has stable/volatile overloads (P6): it must not be allowed by name yet"
+            );
+        }
+        // The advisor's R2 example for this family and the corpus's jsonb fixtures.
+        for name in ["LOWER", "UPPER", "MD5", "ABS", "ROUND", "TO_JSONB", "JSONB_BUILD_OBJECT"] {
+            assert!(DETERMINISTIC.contains(&name), "{name} must be allowed");
+        }
+        // The dialect answers each family from its own table.
+        assert_eq!(
+            crate::dialect::deterministic(Family::Postgres),
+            DETERMINISTIC
+        );
+        assert_eq!(
+            crate::dialect::deterministic(Family::Mysql),
+            super::super::mysql::DETERMINISTIC
         );
     }
 
