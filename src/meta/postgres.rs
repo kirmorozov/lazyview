@@ -4,10 +4,11 @@
 //! texts live in [`crate::meta`]) in PostgreSQL's dialect, and the overview is a plain
 //! view: PostgreSQL has no `SQL SECURITY INVOKER`, and nothing on the view carries a
 //! `CHECK` or a `BEGIN ATOMIC` body — who may read what is the base tables' privileges,
-//! not a clause on the view. `position` is a `TEXT` column (F5's opaque cursor): the
-//! LSN text [`crate::pgsrc::slot::cursor_text`] renders is the one spelling a PostgreSQL
-//! source's position has ever had, so the `binlog_file`/`binlog_pos` pair the MySQL row
-//! keeps as the one-time format bump's fallback has no PostgreSQL history to fall back
+//! not a clause on the view. `position` is a `TEXT` column (F5's opaque cursor): its text is
+//! the LSN a PostgreSQL source prints (`0/1C298628`), optionally carrying the cluster identity
+//! in a `[g=…]` field (`0/1C298628[g=<system id>:<database>]`), and [`Flavor::Postgres`]'s own
+//! grammar is the one judge of what that text may be. So the `binlog_file`/`binlog_pos` pair the
+//! MySQL row keeps as the one-time format bump's fallback has no PostgreSQL history to fall back
 //! on — a PostgreSQL install is born on the cursor. The commit fence's table is absent
 //! by plan: that fence is not ported to this family. `updated_at` keeps its
 //! `DEFAULT pg_catalog.now()` and every lazyview `UPDATE` sets it itself — a trigger would be
@@ -23,11 +24,12 @@
 //! Host code (D5): it reaches PostgreSQL through `tokio_postgres`, quotes
 //! through the target's **one** PostgreSQL identifier quoter
 //! ([`crate::target::postgres::quote_ident`] — a second quoter or text codec is a guard
-//! finding, source plan §0.2) and reads and writes the LSN text through
-//! [`crate::pgsrc::slot`]. The MySQL accessors' `sql_mode`/truncation guards (#347) have
-//! no twins here: a PostgreSQL server refuses a bad value loudly; the read-back check
-//! of [`save_position`] stays anyway, because the rule is never to trust a position the
-//! row does not hold, on any server.
+//! finding, source plan §0.2) and judges and normalises the position text — its `[g=…]` cluster
+//! identity included — through [`Flavor::Postgres`]'s own cursor grammar (the numeric LSN codec
+//! stays the one in [`crate::pgsrc::slot`], shared with the source's host paths). The MySQL
+//! accessors' `sql_mode`/truncation guards (#347) have no twins here: a PostgreSQL server refuses
+//! a bad value loudly; the read-back check of [`save_position`] stays anyway, because the rule is
+//! never to trust a position the row does not hold, on any server.
 
 use std::collections::HashMap;
 
@@ -37,9 +39,12 @@ use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, Row};
 
 use crate::meta::{
-    def_row, required_cols, state_row, DefRow, SetupRequired, StateRow, DEFS, STATE, STATUS,
+    def_row, render_built_indexes, render_carry_indexes, render_failed_indexes,
+    render_pending_indexes, required_cols, state_row, DefRow, SetupRequired, StateRow, StateUpdate,
+    DEFS, STATE, STATUS,
 };
-use crate::pgsrc::slot;
+use crate::source::Flavor;
+use crate::stats::{BuiltIndex, CarryIndex, FailedIndex, PendingIndex};
 use crate::target::postgres::quote_ident;
 
 /// The convenience view, named (the MySQL side spells it inline).
@@ -240,6 +245,123 @@ pub(crate) fn saved_position_sql(schema: &str) -> String {
     format!(
         "SELECT pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8, \"epoch\" \
          FROM {} WHERE \"instance_id\" = $1",
+        qname(schema, STATUS)
+    )
+}
+
+/// [`serve_rebuild`]'s statement: the counter and the `updated_at` bump the MySQL `ON UPDATE`
+/// gives for free, guarded the same way — same definition, same name, a listed `target` (the
+/// `= ANY` over a `text[]`, the PostgreSQL twin of the MySQL `IN (…)`), and `rebuild_served <>
+/// served` so an already-current row is not rewritten.
+pub(crate) fn serve_rebuild_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {} SET \"rebuild_served\" = $1, \"updated_at\" = pg_catalog.now() \
+         WHERE \"definition_id\" = $2 AND \"name\" = $3 AND \"target\" = ANY($4::text[]) \
+         AND \"rebuild_served\" <> $5",
+        qname(schema, STATE)
+    )
+}
+
+/// [`set_state`]'s upsert: the same INSERT column set as the MySQL arm (`refreshed_at` is
+/// `now()` for a `ready` row and `NULL` otherwise, driven by the same `$12`), and on the
+/// `(name, target)` conflict the same update set — every descriptive column taken from the
+/// incoming row via `EXCLUDED`, `managed` kept sticky with `OR` (never cleared: PostgreSQL's
+/// `GREATEST` has no boolean ordering, and for two booleans `OR` is what the MySQL arm's
+/// `GREATEST` computes), `refreshed_at` refreshed only when `$12` says the row reached `ready`
+/// (else left as the row holds it), `rebuild_served` left alone (`serve_rebuild` owns it;
+/// INSERT-only), and `updated_at` set. The target row is aliased `s` so the self-references read
+/// unambiguously.
+pub(crate) fn set_state_sql(schema: &str) -> String {
+    let table = qname(schema, STATE);
+    format!(
+        "INSERT INTO {table} AS \"s\" (\"name\", \"target\", \"definition_id\", \
+         \"definition_hash\", \"mode\", \"detail\", \"route\", \"access\", \"state\", \
+         \"managed\", \"last_error\", \"refreshed_at\", \"rebuild_served\") \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
+         CASE WHEN $12 THEN pg_catalog.now() ELSE NULL END, $13) \
+         ON CONFLICT (\"name\", \"target\") DO UPDATE SET \
+         \"definition_id\" = EXCLUDED.\"definition_id\", \
+         \"definition_hash\" = EXCLUDED.\"definition_hash\", \
+         \"mode\" = EXCLUDED.\"mode\", \"detail\" = EXCLUDED.\"detail\", \
+         \"route\" = EXCLUDED.\"route\", \"access\" = EXCLUDED.\"access\", \
+         \"state\" = EXCLUDED.\"state\", \
+         \"managed\" = \"s\".\"managed\" OR EXCLUDED.\"managed\", \
+         \"last_error\" = EXCLUDED.\"last_error\", \
+         \"refreshed_at\" = CASE WHEN $12 THEN pg_catalog.now() ELSE \"s\".\"refreshed_at\" END, \
+         \"updated_at\" = pg_catalog.now()"
+    )
+}
+
+/// [`mark_all_error`]'s statement: every row to `error` with the reason, and the `updated_at`
+/// bump. No `WHERE` (the whole table), and `refreshed_at` untouched — a row stopped this way is
+/// not being refreshed.
+pub(crate) fn mark_all_error_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {} SET \"state\" = 'error', \"last_error\" = $1, \
+         \"updated_at\" = pg_catalog.now()",
+        qname(schema, STATE)
+    )
+}
+
+/// [`set_last_error`]'s statement: one `ready` row's `last_error` (set or cleared), the
+/// `updated_at` bump, and no touch of `state` or `refreshed_at` (a live view whose refreshes fail
+/// stays `ready` and keeps being retried).
+pub(crate) fn set_last_error_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {} SET \"last_error\" = $1, \"updated_at\" = pg_catalog.now() \
+         WHERE \"name\" = $2 AND \"target\" = $3 AND \"state\" = 'ready'",
+        qname(schema, STATE)
+    )
+}
+
+/// The one statement the four index-record setters share: one JSON column and the `updated_at`
+/// bump, keyed on `(name, target)`, `state`/`managed`/`refreshed_at` untouched. `column` is one of
+/// the four record columns (a literal from the callers, quoted here).
+pub(crate) fn set_index_list_sql(schema: &str, column: &str) -> String {
+    format!(
+        "UPDATE {} SET {} = $1, \"updated_at\" = pg_catalog.now() \
+         WHERE \"name\" = $2 AND \"target\" = $3",
+        qname(schema, STATE),
+        quote_ident(column)
+    )
+}
+
+/// [`delete_stale_state`]'s statement: the error rows of a definition under other names, dropped
+/// only while unmanaged (`managed = FALSE`, the Boolean twin of MySQL's `managed = 0`).
+pub(crate) fn delete_stale_state_sql(schema: &str) -> String {
+    format!(
+        "DELETE FROM {} WHERE \"definition_id\" = $1 AND \"name\" <> $2 AND \"managed\" = FALSE",
+        qname(schema, STATE)
+    )
+}
+
+/// [`touch_refreshed`]'s statement: `refreshed_at` for the `ready` rows whose name is listed (the
+/// `= ANY` twin of the MySQL `IN (…)`), with the `updated_at` bump.
+pub(crate) fn touch_refreshed_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {} SET \"refreshed_at\" = pg_catalog.now(), \"updated_at\" = pg_catalog.now() \
+         WHERE \"state\" = 'ready' AND \"name\" = ANY($1::text[])",
+        qname(schema, STATE)
+    )
+}
+
+/// [`save_position_pair`]'s statement. The MySQL twin writes the two pre-cursor columns
+/// `binlog_file`/`binlog_pos`; this family has neither (a run is born on the cursor), and the
+/// cursor column belongs to [`save_position`] alone — so the pair save here is the epoch-fenced
+/// time the row keeps live, `updated_at`, and nothing else.
+pub(crate) fn save_position_pair_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {} SET \"updated_at\" = pg_catalog.now() \
+         WHERE \"instance_id\" = $1 AND \"epoch\" = $2",
+        qname(schema, STATUS)
+    )
+}
+
+/// The epoch [`save_position_pair`]'s `UPDATE` did not report, when it matched no row: the re-read
+/// that tells a takeover (stop) from a row that is still ours.
+pub(crate) fn save_position_pair_epoch_sql(schema: &str) -> String {
+    format!(
+        "SELECT \"epoch\" FROM {} WHERE \"instance_id\" = $1",
         qname(schema, STATUS)
     )
 }
@@ -646,13 +768,13 @@ pub async fn save_identity(
     Ok(())
 }
 
-/// The saved resume point of the PostgreSQL family: the LSN text the row holds, or
-/// `None` for no row and for the empty text (a claimed row that never saved). Text
-/// that is not an LSN is an error, never a fresh start — the same rule as the MySQL
-/// arm's `load_position` (`LAZYVIEW_ON_MISSING_BINLOG=fail` keeps a wrong one from
-/// being quietly rebuilt over), and [`crate::pgsrc::slot::parse_cursor`] is the one
-/// judge of what a PostgreSQL cursor is (it also refuses a `file:pos` text: a saved
-/// position written by the other family is broken metadata, not a position).
+/// The saved resume point of the PostgreSQL family: the whole cursor text the row holds — the
+/// LSN with its optional `[g=…]` cluster identity — or `None` for no row and for the empty text
+/// (a claimed row that never saved). Text the source's own grammar refuses is an error, never a
+/// fresh start — the same rule as the MySQL arm's `load_position` (`LAZYVIEW_ON_MISSING_BINLOG=fail`
+/// keeps a wrong one from being quietly rebuilt over) — and [`Flavor::parse_cursor`] is the one
+/// judge of what a PostgreSQL cursor is (it refuses a `file:pos` text: a saved position written by
+/// the other family is broken metadata, not a position).
 pub async fn load_position(
     client: &Client,
     schema: &str,
@@ -671,21 +793,24 @@ pub async fn load_position(
     let Some(text) = text.filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
-    slot::parse_cursor(&text)
+    Flavor::Postgres
+        .parse_cursor(&text)
         .with_context(|| format!("the saved position {text:?} is no cursor this source speaks"))?;
     Ok(Some(text))
 }
 
-/// Writes the whole cursor — the LSN text — and reads back what the server kept. The
-/// counterpart of [`crate::meta::save_position`] for this family, and the same three
-/// promises: a cursor that is not an LSN is **refused** before anything reaches the
-/// server ([`crate::pgsrc::slot::parse_cursor`] refuses even a MySQL `file:pos`, so a
-/// row can never end up holding the other family's position); the save is fenced on
-/// `epoch` (another instance took over → error, stop); and the row is read back, because
-/// the rule is never to trust a position it does not hold. The stored text is the
-/// canonical [`crate::pgsrc::slot::cursor_text`] rendering of what was parsed, so a save
-/// round-trips an LSN exactly and [`load_position`] hands the next start byte-identical
-/// text. `epoch` is `i64`: the row's `BIGINT` (a takeover counter, never near the sign
+/// Writes the whole cursor — the LSN text with its `[g=…]` cluster identity, kept verbatim —
+/// and reads back what the server kept. The counterpart of [`crate::meta::save_position`] for
+/// this family, and the same three promises: text the source's own grammar refuses is **refused**
+/// before anything reaches the server ([`Flavor::parse_cursor`] refuses a MySQL `file:pos`, a half
+/// LSN and an over-long coordinate, so a row can never end up holding another family's position);
+/// the save is fenced on `epoch` (another instance took over → error, stop); and the row is read
+/// back, because the rule is never to trust a position it does not hold. The stored text is the
+/// canonical rendering of what was parsed — the LSN normalised, the identity carried through — so a
+/// save round-trips exactly and [`load_position`] hands the next start byte-identical text. The
+/// `TEXT` column is wide enough for the longest legitimate cursor (a little over a hundred bytes:
+/// the 63-byte database name, the numeric system identifier and the LSN), so no width bound is
+/// enforced here. `epoch` is `i64`: the row's `BIGINT` (a takeover counter, never near the sign
 /// bit), where the MySQL arm keeps the engine's `u64`.
 pub async fn save_position(
     client: &Client,
@@ -694,10 +819,14 @@ pub async fn save_position(
     text: &str,
     epoch: i64,
 ) -> Result<String> {
-    let at = slot::parse_cursor(text).with_context(|| {
-        format!("the position a PostgreSQL source saves must be an LSN (`0/1C298628`): {text:?}")
+    let at = Flavor::Postgres.parse_cursor(text).with_context(|| {
+        format!(
+            "the position a PostgreSQL source saves must be an LSN (`0/1C298628`), its `[g=…]` \
+             cluster identity included — a MySQL `file:pos` binlog coordinate, a half LSN or an \
+             over-long coordinate is refused here: {text:?}"
+        )
     })?;
-    let canonical = slot::cursor_text(at);
+    let canonical = at.to_string();
     client
         .execute(&save_position_sql(schema), &[&canonical, &instance, &epoch])
         .await?;
@@ -726,6 +855,253 @@ pub async fn save_position(
         );
     }
     Ok(canonical)
+}
+
+/// Marks the listed `targets` of one definition as served up to `served`, under the same guards as
+/// the MySQL arm of [`crate::meta::serve_rebuild`]: only rows of this `definition_id` and `name`,
+/// only the targets listed, and only those not already at `served` (so a row at the value is not
+/// rewritten). An empty target list is nothing to do. `definition_id` and `served` are the row's
+/// `BIGINT` (`i64`), where the MySQL arm keeps the engine's `u64`.
+pub async fn serve_rebuild(
+    client: &Client,
+    schema: &str,
+    definition_id: u64,
+    name: &str,
+    targets: &[String],
+    served: u64,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let (definition_id, served) = (definition_id as i64, served as i64);
+    client
+        .execute(
+            &serve_rebuild_sql(schema),
+            &[&served, &definition_id, &name, &targets.to_vec(), &served],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Inserts the state row or updates the one that is there — the PostgreSQL arm of
+/// [`crate::meta::set_state`], the same columns and the same two rules the MySQL upsert holds:
+/// `managed` is sticky (once set, never cleared, via `OR`) and `rebuild_served` is written
+/// only on insert (`serve_rebuild` owns that column). `refreshed_at` moves to `now()` exactly when
+/// the row reached `ready` and is otherwise left as the row holds it; `updated_at` always moves.
+/// The text columns (`detail`, `route`, `access`, `last_error`) pass through whole — `TEXT`/
+/// `VARCHAR` refuse a bad value loudly, so there is no `state_text` bound to enforce here.
+pub async fn set_state(client: &Client, schema: &str, u: StateUpdate<'_>) -> Result<()> {
+    let refreshed = u.state == "ready";
+    let (definition_id, rebuild_served) = (u.definition_id as i64, u.rebuild_served as i64);
+    client
+        .execute(
+            &set_state_sql(schema),
+            &[
+                &u.name,
+                &u.target,
+                &definition_id,
+                &u.hash,
+                &u.mode,
+                &u.detail,
+                &u.route,
+                &u.access,
+                &u.state,
+                &u.managed,
+                &u.error,
+                &refreshed,
+                &rebuild_served,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Puts every state row into `error` with `reason`, with the `updated_at` bump and no touch of
+/// `refreshed_at` (a view stopped this way is not being refreshed). The PostgreSQL arm of
+/// [`crate::meta::mark_all_error`].
+pub async fn mark_all_error(client: &Client, schema: &str, reason: &str) -> Result<()> {
+    client
+        .execute(&mark_all_error_sql(schema), &[&reason])
+        .await?;
+    Ok(())
+}
+
+/// Sets (`Some`) or clears (`None`) `last_error` of a `ready` row without touching its `state` or
+/// `refreshed_at` — the PostgreSQL arm of [`crate::meta::set_last_error`]. The `state = 'ready'`
+/// guard means a row that stopped mid-flight is not silently reopened by a late error write.
+pub async fn set_last_error(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    target: &str,
+    error: Option<&str>,
+) -> Result<()> {
+    client
+        .execute(&set_last_error_sql(schema), &[&error, &name, &target])
+        .await?;
+    Ok(())
+}
+
+/// Writes the declared indexes the online pass still owes one view and target — the PostgreSQL
+/// arm of [`crate::meta::set_pending_indexes`]. Only this column and `updated_at` move; the record
+/// is `NULL` when the list is empty (`render_pending_indexes` answers `None`), and a row that does
+/// not exist yet is not created here.
+pub async fn set_pending_indexes(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    target: &str,
+    list: &[PendingIndex],
+) -> Result<()> {
+    let rendered = render_pending_indexes(list);
+    client
+        .execute(
+            &set_index_list_sql(schema, "pending_indexes"),
+            &[&rendered.as_deref(), &name, &target],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Writes the indexes lazyview built on one view and target — the PostgreSQL arm of
+/// [`crate::meta::set_built_indexes`]. One column and `updated_at`; `NULL` when nothing was built.
+pub async fn set_built_indexes(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    target: &str,
+    list: &[BuiltIndex],
+) -> Result<()> {
+    let rendered = render_built_indexes(list);
+    client
+        .execute(
+            &set_index_list_sql(schema, "built_indexes"),
+            &[&rendered.as_deref(), &name, &target],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Writes the hand-made indexes the online pass owes one view and target — the PostgreSQL arm of
+/// [`crate::meta::set_carry_indexes`]. One column and `updated_at`; `NULL` while nothing is owed.
+pub async fn set_carry_indexes(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    target: &str,
+    list: &[CarryIndex],
+) -> Result<()> {
+    let rendered = render_carry_indexes(list);
+    client
+        .execute(
+            &set_index_list_sql(schema, "carry_indexes"),
+            &[&rendered.as_deref(), &name, &target],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Writes the indexes that failed to build for one view and target — the PostgreSQL arm of
+/// [`crate::meta::set_failed_indexes`]. One column and `updated_at`; `NULL` when none failed.
+pub async fn set_failed_indexes(
+    client: &Client,
+    schema: &str,
+    name: &str,
+    target: &str,
+    list: &[FailedIndex],
+) -> Result<()> {
+    let rendered = render_failed_indexes(list);
+    client
+        .execute(
+            &set_index_list_sql(schema, "failed_indexes"),
+            &[&rendered.as_deref(), &name, &target],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Removes the leftover `error` rows of a definition filed under other names (the `#7` a definition
+/// had before it parsed), but only the unmanaged ones — the PostgreSQL arm of
+/// [`crate::meta::delete_stale_state`]. `managed = FALSE` is the Boolean twin of MySQL's
+/// `managed = 0`; a managed row is the engine's own and stays.
+pub async fn delete_stale_state(
+    client: &Client,
+    schema: &str,
+    definition_id: u64,
+    keep_name: &str,
+) -> Result<()> {
+    let definition_id = definition_id as i64;
+    client
+        .execute(
+            &delete_stale_state_sql(schema),
+            &[&definition_id, &keep_name],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Bumps `refreshed_at` (with `updated_at`) of the `ready` rows whose name is listed — the
+/// PostgreSQL arm of [`crate::meta::touch_refreshed`]. The caller (the flush loop) passes a
+/// non-empty list; an empty one simply matches no row here.
+pub async fn touch_refreshed(client: &Client, schema: &str, names: &[String]) -> Result<()> {
+    client
+        .execute(&touch_refreshed_sql(schema), &[&names.to_vec()])
+        .await?;
+    Ok(())
+}
+
+/// Both halves of the resume point as the row actually holds them: the cursor text
+/// [`load_position`] validates, and the `binlog_file`/`binlog_pos` pair the same save writes on
+/// the MySQL family. This family has no pair columns (a run is born on the cursor), so the second
+/// half is always the empty position `('', 0)` — the pair is the MySQL row's fallback, and there
+/// is none here. The cursor half is the whole text identity included, exactly as [`load_position`]
+/// hands it; text the source's grammar refuses is an error, never a fresh start.
+pub async fn load_position_row(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+) -> Result<(Option<String>, crate::binlog::Position)> {
+    let cursor = load_position(client, schema, instance).await?;
+    Ok((
+        cursor,
+        crate::binlog::Position {
+            file: String::new(),
+            pos: 0,
+        },
+    ))
+}
+
+/// Saves the position's *time* alone — the PostgreSQL arm of [`crate::meta::save_position_pair`],
+/// the half a flush sends when the whole cursor cannot go on the wire. On this family the pair
+/// columns the MySQL twin writes do not exist and the cursor column belongs to [`save_position`]
+/// alone, so the only thing this moves is `updated_at`, under the same `WHERE instance_id AND
+/// epoch` fence: it never touches `binlog_cursor`. A `UPDATE` that matched no row re-reads the
+/// epoch and stops on a takeover — the PostgreSQL `UPDATE` counts the rows its `WHERE` matched, so
+/// one matched row means the epoch was still ours.
+pub async fn save_position_pair(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+    epoch: i64,
+) -> Result<()> {
+    let matched = client
+        .execute(&save_position_pair_sql(schema), &[&instance, &epoch])
+        .await?;
+    if matched == 0 {
+        let row = client
+            .query_opt(&save_position_pair_epoch_sql(schema), &[&instance])
+            .await?;
+        let cur = match row {
+            Some(r) => Some(field::<i64>(&r, 0, "_lazyview_status.epoch")?),
+            None => None,
+        };
+        if cur != Some(epoch) {
+            anyhow::bail!(
+                "another lazyview instance took over (epoch {cur:?}, ours {epoch}); stopping"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -922,24 +1298,60 @@ mod tests {
         assert!(create_defs("mgmt").contains("CONSTRAINT \"uq_lazyview_name\""));
     }
 
-    /// `save_position` round-trips an LSN string: the text it stores is the canonical
-    /// [`crate::pgsrc::slot::cursor_text`] rendering, `parse_cursor` reads it back to
-    /// the same position, and a cursor the family does not speak — above all a MySQL
-    /// `file:pos` — is refused by the save's guard before anything is sent, the way the
-    /// MySQL arm refuses a cursor past the column's bound.
+    /// `save_position`'s judge is the source's own cursor grammar: a plain LSN and an LSN carrying
+    /// its cluster identity in `[g=…]` both round-trip whole (the identity kept verbatim, the LSN
+    /// normalised to the server's spelling), and what that grammar refuses — a MySQL `file:pos`, a
+    /// half LSN, an over-long coordinate — is refused before anything reaches the server.
+    /// `load_position` judges with the same grammar, so the two agree on what a saved cursor is.
     #[test]
-    fn pg_save_position_round_trips_an_lsn() {
-        for at in [0u64, 1, 0x1C29_8628, 0xFFFF_FFFF_FFFF_FFFF] {
-            let text = slot::cursor_text(at);
-            assert_eq!(slot::parse_cursor(&text).unwrap(), at, "{text}");
+    fn pg_save_position_round_trips_the_whole_cursor_text() {
+        // The canonical LSN, and one with the identity a real run carries: both come back byte for
+        // byte — the LSN normalised to uppercase, the `[g=…]` field carried through untouched. A
+        // text with a colon inside the identity is accepted here where the old slot codec refused
+        // every colon (a real save would have died on its first identity-bearing cursor).
+        for (given, want) in [
+            ("0/1C298628", "0/1C298628"),
+            (
+                "0/1c298628[g=7001234567890123456:lvtest]",
+                "0/1C298628[g=7001234567890123456:lvtest]",
+            ),
+        ] {
+            let at = Flavor::Postgres
+                .parse_cursor(given)
+                .expect("a cursor this source speaks");
+            assert_eq!(at.to_string(), want, "{given}");
         }
-        // The save's guard is that very parse: a `file:pos` never reaches the server.
-        let guarded = slot::parse_cursor("binlog.000003:4");
-        assert!(guarded.is_err());
-        assert!(guarded
-            .unwrap_err()
-            .to_string()
-            .contains("binlog coordinate"));
+        // The longest cursor a real run can save — the widest LSN, a 20-digit system identifier and
+        // a 63-byte database name. The `TEXT` column is unbounded so it fits; this pins the length
+        // the read-back measures and the number the docs quote.
+        let db = "d".repeat(63);
+        let longest = format!("FFFFFFFF/FFFFFFFF[g=18446744073709551615:{db}]");
+        let at = Flavor::Postgres
+            .parse_cursor(&longest)
+            .expect("the longest legitimate cursor");
+        assert_eq!(
+            at.to_string(),
+            longest,
+            "the longest cursor must survive whole"
+        );
+        assert_eq!(
+            longest.len(),
+            105,
+            "the longest legitimate cursor is 105 bytes"
+        );
+        // Refused, each before anything is sent: another family's coordinate, a coordinate with no
+        // slash, a half with a ninth hex digit (`pg_lsn` cannot hold it), an unterminated `[g=…]`.
+        for not_a_cursor in [
+            "binlog.000003:4",
+            "1C298628",
+            "123456789/0",
+            "0/1C298628[g=unterminated",
+        ] {
+            assert!(
+                Flavor::Postgres.parse_cursor(not_a_cursor).is_none(),
+                "{not_a_cursor} must be refused"
+            );
+        }
         let sql = save_position_sql("app");
         assert!(sql.starts_with("UPDATE \"app\".\"_lazyview_status\" SET \"binlog_cursor\" = $1"));
         assert!(sql.contains("WHERE \"instance_id\" = $2 AND \"epoch\" = $3"));
@@ -1016,6 +1428,16 @@ mod tests {
             migration_sql("app", STATE, "name", "TEXT"),
             add_uq_name_sql("mgmt"),
             save_position_sql("app"),
+            saved_position_sql("app"),
+            serve_rebuild_sql("app"),
+            set_state_sql("app"),
+            mark_all_error_sql("app"),
+            set_last_error_sql("app"),
+            set_index_list_sql("app", "pending_indexes"),
+            delete_stale_state_sql("app"),
+            touch_refreshed_sql("app"),
+            save_position_pair_sql("app"),
+            save_position_pair_epoch_sql("app"),
         ];
         for text in all {
             for mysql_only in ["`", "ENGINE=", "MEDIUMTEXT", "MODIFY", "SQL SECURITY"] {
@@ -1031,5 +1453,128 @@ mod tests {
             let m: crate::meta::MetaConn<'a> = c.into();
             assert!(matches!(m, crate::meta::MetaConn::Mysql(_)));
         }
+    }
+
+    /// Every state `UPDATE` this module renders bumps `updated_at` — the MySQL `ON UPDATE
+    /// CURRENT_TIMESTAMP` the twin leans on, which PostgreSQL grants no table for free — and only
+    /// the two statements that own `refreshed_at` write it (`touch_refreshed`, and `set_state`'s
+    /// update half for a `ready` row). The rest must leave it alone, or a stopped view would read
+    /// as freshly refreshed.
+    #[test]
+    fn pg_state_writers_bump_updated_at_and_leave_refreshed_alone() {
+        for sql in [
+            serve_rebuild_sql("app"),
+            set_state_sql("app"),
+            mark_all_error_sql("app"),
+            set_last_error_sql("app"),
+            set_index_list_sql("app", "pending_indexes"),
+            set_index_list_sql("app", "built_indexes"),
+            set_index_list_sql("app", "carry_indexes"),
+            set_index_list_sql("app", "failed_indexes"),
+            touch_refreshed_sql("app"),
+        ] {
+            assert!(
+                sql.contains("\"updated_at\" = pg_catalog.now()"),
+                "a state UPDATE that does not bump updated_at: {sql}"
+            );
+        }
+        // The update-only writers never name the refresh column at all.
+        for sql in [
+            set_last_error_sql("app"),
+            mark_all_error_sql("app"),
+            set_index_list_sql("app", "pending_indexes"),
+            serve_rebuild_sql("app"),
+        ] {
+            assert!(
+                !sql.contains("refreshed_at"),
+                "a state UPDATE that touches refreshed_at: {sql}"
+            );
+        }
+        let touch = touch_refreshed_sql("app");
+        assert!(
+            touch.contains("\"refreshed_at\" = pg_catalog.now()"),
+            "{touch}"
+        );
+        assert!(touch.contains("\"name\" = ANY($1::text[])"), "{touch}");
+        assert!(touch.contains("\"state\" = 'ready'"), "{touch}");
+    }
+
+    /// `set_state` is a PostgreSQL upsert, not a MySQL `ON DUPLICATE KEY`: the conflict target is
+    /// `(name, target)`, `managed` stays sticky through `OR` (never cleared), `rebuild_served` is INSERT-only
+    /// (absent from the update half — `serve_rebuild` owns it), and `refreshed_at` moves only for a
+    /// `ready` row (the same `$12` drives both halves).
+    #[test]
+    fn pg_set_state_upsert_is_postgres_dialect() {
+        let sql = set_state_sql("app");
+        assert!(
+            sql.starts_with(
+                "INSERT INTO \"app\".\"_lazyview_state\" AS \"s\" (\"name\", \"target\""
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("ON CONFLICT (\"name\", \"target\") DO UPDATE SET"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("\"managed\" = \"s\".\"managed\" OR EXCLUDED.\"managed\""),
+            "managed must stay sticky: {sql}"
+        );
+        assert!(
+            sql.contains("CASE WHEN $12 THEN pg_catalog.now() ELSE NULL END"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("CASE WHEN $12 THEN pg_catalog.now() ELSE \"s\".\"refreshed_at\" END"),
+            "{sql}"
+        );
+        let update_half = sql.split("DO UPDATE SET").nth(1).expect("an update half");
+        assert!(
+            !update_half.contains("rebuild_served"),
+            "rebuild_served leaked into the update half (serve_rebuild owns it): {sql}"
+        );
+    }
+
+    /// The twins carry their MySQL guards across: `serve_rebuild` keeps the target set (`= ANY`,
+    /// the PostgreSQL `IN (…)`) and the `rebuild_served <> served` no-op guard; `delete_stale_state`
+    /// drops unmanaged rows only (`managed = FALSE`); `save_position_pair` moves only the time and
+    /// never the cursor, under the epoch fence, with the takeover re-read behind it.
+    #[test]
+    fn pg_twins_carry_their_mysql_guards() {
+        let serve = serve_rebuild_sql("app");
+        assert!(serve.contains("\"target\" = ANY($4::text[])"), "{serve}");
+        assert!(serve.contains("\"rebuild_served\" <> $5"), "{serve}");
+        assert!(serve.contains("\"definition_id\" = $2"), "{serve}");
+
+        let stale = delete_stale_state_sql("app");
+        assert!(
+            stale.starts_with("DELETE FROM \"app\".\"_lazyview_state\" WHERE"),
+            "{stale}"
+        );
+        assert!(stale.contains("\"name\" <> $2"), "{stale}");
+        assert!(stale.contains("\"managed\" = FALSE"), "{stale}");
+
+        let pair = save_position_pair_sql("app");
+        assert!(
+            pair.starts_with(
+                "UPDATE \"app\".\"_lazyview_status\" SET \"updated_at\" = pg_catalog.now()"
+            ),
+            "the pair save moves only the time: {pair}"
+        );
+        assert!(
+            !pair.contains("binlog_cursor") && !pair.contains("binlog_file"),
+            "the pair save must not touch the cursor or a pre-cursor column: {pair}"
+        );
+        assert!(
+            pair.contains("WHERE \"instance_id\" = $1 AND \"epoch\" = $2"),
+            "{pair}"
+        );
+
+        let reread = save_position_pair_epoch_sql("app");
+        assert!(
+            reread.contains("SELECT \"epoch\" FROM \"app\".\"_lazyview_status\""),
+            "{reread}"
+        );
+        assert!(reread.contains("WHERE \"instance_id\" = $1"), "{reread}");
     }
 }

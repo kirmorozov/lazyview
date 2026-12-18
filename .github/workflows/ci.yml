@@ -3291,6 +3291,10 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_PG: "1"
           # No pgsrc_meta_ddl_ test may report SKIP here (the rule the targets_pg_ legs use).
           LAZYVIEW_TEST_STRICT: "pgsrc_meta_ddl_"
+          # The cross-family twin test (below) needs a MySQL server too, to run the SAME accessor
+          # sequence through the MySQL twins; mysql84 is this job's baseline source (the target step
+          # above already runs against it), so the comparison needs no server the job does not boot.
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
@@ -3302,6 +3306,16 @@ jobs:
               | tee "$log"
             grep -q "^test pgsrc_meta_ddl_full_schema_migrations_and_position_converge \.\.\. ok$" "$log" \
               || { echo "::error::$name: pgsrc_meta_ddl_full_schema_migrations_and_position_converge did not run and pass"; exit 1; }
+            # The twelve PostgreSQL twins do field-for-field what their MySQL arms do: the same
+            # accessor sequence runs through both families (this binary reads both LAZYVIEW_TEST_DSNS
+            # and the PG DSN, both set here) and the rows are compared field by field.
+            local tlog="$LV_TEST_LOGS/pg-meta-twin-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_meta_twin -- \
+              --test-threads=1 --color never --exact pgsrc_meta_twin_matches_mysql_field_by_field 2>&1 \
+              | tee "$tlog"
+            grep -q "^test pgsrc_meta_twin_matches_mysql_field_by_field \.\.\. ok$" "$tlog" \
+              || { echo "::error::$name: the PostgreSQL/MySQL twin parity test did not run and pass"; exit 1; }
           }
           if [ "$FULL" = true ]; then
             pgmeta pg17 35433
