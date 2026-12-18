@@ -565,12 +565,14 @@ impl Fix {
         self.toxi.remove_toxic(p, name).await
     }
 
-    /// `PATCH {"enabled":false}` on the role's proxy: the proxy stops serving and its live streams
-    /// end, while the listen socket itself stays open (`tests/common/toxi.rs`, pinned by
-    /// `selftest_toxi_restart_drops_live_streams`). The **long outage**, where an attempt through the
-    /// proxy can neither complete nor be refused; [`Self::arm`] is a toxic on a stream that keeps
-    /// handshaking, which is a different fault and — for a wait whose subject is the `streaming`
-    /// gauge — the wrong one (see `chaos_src_streaming_survives_a_slow_reattach`).
+    /// `PATCH {"enabled":false}` on the role's proxy: the proxy stops serving and every live stream
+    /// ends, while the listen socket itself stays open (`tests/common/toxi.rs`, pinned by
+    /// `selftest_toxi_restart_drops_live_streams`, whose `Toxi::restart` is this pair of calls). An
+    /// attempt through it is accepted at the socket and closed without a greeting: it fails fast, and
+    /// it never reaches the instant at which a completed connect would publish the `streaming` gauge.
+    /// That is the **long outage**; [`Self::arm`] is a toxic on a stream that keeps handshaking — a
+    /// different fault, and for a wait whose subject is that gauge the wrong one (see
+    /// `chaos_src_streaming_survives_a_slow_reattach`).
     async fn down(&self, role: &str) -> Result<()> {
         let p = self.proxy(role)?;
         self.toxi.disable(p).await
@@ -1196,25 +1198,42 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
 /// `tmp/out/lvs-cascseed/fix5-m97-tps400/a2-135857Z`).
 ///
 /// The fault is the **proxy stopped**, not a toxic on a live stream: `PATCH {"enabled":false}` ends
-/// the dump stream and stops the proxy serving while the listen socket stays open
-/// (`tests/common/toxi.rs`), so an attempt at a new dump link can neither register nor be refused —
-/// it sits in `BINLOG_CONNECT_TIMEOUT`, and the loop publishes `binlog connect failed` once per
-/// `Policy::CONNECT` run. That distinction is the whole difficulty of this scenario, and the two
-/// runs that got it wrong are the record of it:
+/// the dump stream and stops the proxy serving while its listen socket stays open
+/// (`tests/common/toxi.rs`), so an attempt is accepted at the socket and then closed without a
+/// greeting (`opening the binlog connection: Input/output error: connection closed`). It fails
+/// fast, it never reaches the point where the gauge is published, and the loop's report of it is one
+/// `binlog connect failed` per `Policy::CONNECT` run. The fault's own engine log is the evidence
+/// that this is a fault a gauge-bound wait can be proved against: the whole run holds **one**
+/// `streaming binlog` line — the pre-fault attach — and no other, while the fault is armed
+/// (`tmp/out/lv-worker-fix-346/evidence-red-run/engine-0.log`).
 ///
-/// * `timeout{0}`, the black hole of `chaos_src_binlog_blackhole`: after the loop's `no binlog event
-///   or heartbeat for 15s` verdict the next reconnect *registered as a replica* — `binlog dump
-///   anchored on the consumed GTID set`, `streaming = 1` — and stayed there ~10 s, until the
-///   following silence verdict (`tmp/out/lv-worker-fix-346/evidence-v1/`).
-/// * `reset_peer{0}`: attempts failed fast and the loop wrote `binlog connect failed` every ~68 s —
-///   with `binlog dump anchored` in between, once per round (`…/red-tree/tmp/out/test-logs/
-///   lvt_chaos_s346_cfbdha/engine-0.log`, the first red run of this scenario).
+/// Choosing it is the whole difficulty of this scenario, and the two runs that got it wrong are the
+/// record of it:
 ///
-/// Both are the same engine truth #264 already writes down for the *recovery* proofs: the `streaming`
-/// gauge is published the moment a connect returns — registered as a replica, zero events read
-/// (`src/engine/stream.rs:794-800`). The subject of the wait under test *is* that gauge, so a fault
-/// that lets registration complete even briefly turns the old wall's death into a coin toss instead
-/// of a fact. A stopped proxy is the fault that cannot register.
+/// * `timeout{0}`, the black hole of `chaos_src_binlog_blackhole`, makes every attempt *hang* in the
+///   20 s handshake timeout, so the loop says nothing at all until a whole `Policy::CONNECT` run
+///   ends: that run died at 110.3 s with "the fault landed but the engine never said a word about
+///   retrying the dump link … timed out after 90s waiting for the stream loop to report a failed
+///   connect" (`…/evidence-v1/red-suite-v1.log`). A loop that quiet for that long cannot be told
+///   apart from a wedged one, and this scenario's green half must not be built on an assumption.
+/// * `reset_peer{0}` fails fast but ends each round at the top of the loop, so the rhythm was one
+///   `binlog connect failed` every ~66 s — and the version that *gated* the heal on "two of those
+///   lines past the floor, within one `connect_cycle`" fired its own valve at floor + 152.5 s and
+///   failed the scenario ("the stream loop published nothing for the whole 152.5s past the 180s
+///   floor and the fault came off on the valve, not on its own rounds"). A gate that can move the
+///   fault's end is a moving goalpost: the heal is now timed and liveness is asserted after the join.
+///
+/// What decided both rests on a distinction between two lines that read alike, so it is worth
+/// writing down. The one that publishes `streaming = 1` is `streaming binlog`, set in the same
+/// `Metrics::set_and_report` call as the gauge the moment `get_binlog_stream` returns — registered as
+/// a replica with zero events read, before the `UNIX_TIMESTAMP()` round trip (#437, and the truth
+/// #264 records for the recovery proofs; `src/engine/stream.rs:785-800`). `binlog dump anchored on
+/// the consumed GTID set` is **not** that: it names the anchor the round is about to try and is
+/// written *before* `Reader::connect` (`src/engine/stream.rs:698-703`), so it appears once per round
+/// whether the connect then succeeds or fails — the stopped-proxy log above holds three of them and
+/// no gauge. A fault that lets a connect complete can therefore still flip the gauge inside a window
+/// the wait is watching, which is why the fault's landing is *waited for* below (the gauge to 0,
+/// then a line of the loop's own) instead of assumed from the shape of the toxic.
 ///
 /// Its landing is waited for (the gauge, then a line of the loop's own), and then **two waits run
 /// over the one engine in the one armed window**:
