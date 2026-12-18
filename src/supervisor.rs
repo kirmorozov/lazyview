@@ -195,7 +195,7 @@ pub(crate) fn timed_out(e: &anyhow::Error) -> bool {
 /// this arm a lost PostgreSQL write is never retried while the MySQL one is. Scoped to chains
 /// that actually carry a `tokio_postgres::Error` so it never widens the MySQL retry (a local io
 /// failure of a kind `is_transient` does not list stays non-retried there, §4.2).
-fn pg_backend_lost(e: &anyhow::Error) -> bool {
+pub(crate) fn pg_backend_lost(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<tokio_postgres::Error>().is_some_and(|e| {
             e.is_closed()

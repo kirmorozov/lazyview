@@ -190,8 +190,7 @@ impl Engine {
         };
         self.otel_batch = otel_flush.as_ref().and_then(otel::Span::trace_parent);
         let r = {
-            let flush = self.flush();
-            tokio::pin!(flush);
+            let mut flush = on_heap(|| self.flush());
             loop {
                 if !full && drained.full() {
                     full = true;
@@ -445,7 +444,7 @@ impl Engine {
                     // where it was, which is what lets the view whose reads did not change swap in
                     // place instead of rebuilding. The re-plan is the same call the binlog `QUERY`
                     // event reaches, so it is fallible the same way and its error aborts the flush.
-                    self.on_tables_changed(&tables, true, since).await?;
+                    on_heap(|| self.on_tables_changed(&tables, true, since)).await?;
                 }
                 Recheck::Lost { tables, why } => {
                     for t in &tables {
@@ -744,7 +743,7 @@ impl Engine {
                             + self.cfg.visibility_delay.max(Duration::from_millis(50)) * 10,
                     )
                 };
-                if let Err(e) = self.reload_definitions().await {
+                if let Err(e) = on_heap(|| self.reload_definitions()).await {
                     // Read again once the metadata connection is back.
                     self.defs_dirty = true;
                     self.meta_failed(e, "reading _lazyview").await?;

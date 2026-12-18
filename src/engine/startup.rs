@@ -7,8 +7,8 @@ use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::build::seed_cache;
 use crate::engine::connect::{
-    connect_source, connect_wait, retry_src, role_opts, same_endpoint, server_identity,
-    session_sql_mode, with_access_hint, SourceConn,
+    connect_meta, connect_source, connect_wait, retry_src, role_opts, same_endpoint,
+    server_identity, session_sql_mode, with_access_hint, RoleConn, SourceConn,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
@@ -18,7 +18,7 @@ use crate::engine::{
     LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, Target, Version, Writes,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, SOURCE_TARGET};
+use crate::meta::{self, MetaStore, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::mv;
 use crate::otel;
@@ -70,14 +70,15 @@ pub(super) async fn run_engine(
         .and_then(|o| o.db_name().map(str::to_string))
         .unwrap_or_default();
     let r = async {
-        let Some((mut engine, start)) = Engine::start(cfg, metrics, shutdown, replica).await?
+        let Some((mut engine, start)) =
+            on_heap(|| Engine::start(cfg, metrics, shutdown, replica)).await?
         else {
             return Ok(());
         };
         let Some(start) = start else {
             return Ok(());
         };
-        engine.stream(start, shutdown).await
+        on_heap(|| engine.stream(start, shutdown)).await
     }
     .await;
     // The last spans go out on the exit path, bounded by a timeout so a collector that has gone
@@ -361,7 +362,8 @@ impl Engine {
             return Ok(None);
         };
         // From here on, every round trip on the query role runs while the source answers (#542).
-        let mut src = SourceConn::new(src, &query_opts, cfg.target_timeout, &metrics);
+        let peer = target::Opts::Mysql(query_opts.clone());
+        let mut src = SourceConn::new(src, peer, cfg.target_timeout, &metrics);
         let info = src.run(async |c| binlog::server_info(c).await).await?;
         info!(
             "connected to {} at {}:{}, schema `{schema}`",
@@ -381,7 +383,13 @@ impl Engine {
             return Ok(None);
         };
         // From here on, every round trip on the metadata role runs while its endpoint answers (#549).
-        let mut meta_conn = SourceConn::new(meta_conn, &meta_opts, cfg.target_timeout, &metrics);
+        let meta_opts = target::Opts::Mysql(meta_opts);
+        let mut meta_conn = RoleConn::new(
+            MetaStore::Mysql(meta_conn),
+            meta_opts.clone(),
+            cfg.target_timeout,
+            &metrics,
+        );
         // The read endpoint in effect (PR G): the server's own answers decide (§6), on the read
         // connection itself — grants, the wait function and the GTID state all answer through
         // it, in the server's own words; identity decides too (a reader that is the writer or
@@ -399,7 +407,8 @@ impl Engine {
                          DDL and the writes stay on the writer"
                         .to_string()
                 })?;
-            let mut ctrl = SourceConn::new(ctrl, &ctrl_opts, cfg.target_timeout, &metrics);
+            let peer = target::Opts::Mysql(ctrl_opts.clone());
+            let mut ctrl = SourceConn::new(ctrl, peer, cfg.target_timeout, &metrics);
             let winfo = ctrl.run(async |c| binlog::server_info(c).await).await?;
             if winfo.flavor != info.flavor {
                 bail!(
@@ -419,7 +428,10 @@ impl Engine {
                 .run(async |c| server_identity(c, info.flavor, None, 1).await)
                 .await?;
             let meta_id = meta_conn
-                .run(async |c| server_identity(c, info.flavor, None, 1).await)
+                .run(async |c| {
+                    let c = c.mysql("the source server's identity")?;
+                    server_identity(c, info.flavor, None, 1).await
+                })
                 .await?;
             if reader_id == meta_id {
                 bail!(
@@ -1340,8 +1352,14 @@ impl Engine {
         let (metrics, lock_wait_s, query_opts) =
             (&self.metrics, self.cfg.lock_wait_s, &self.query_opts);
         match &mut self.read_role {
-            Some(rr) => retry_src(metrics, what, &mut rr.ctrl, &rr.ctrl_opts, lock_wait_s, f).await,
-            None => retry_src(metrics, what, &mut self.src, query_opts, lock_wait_s, f).await,
+            Some(rr) => {
+                let dial = || connect_source(&rr.ctrl_opts, lock_wait_s, metrics);
+                retry_src(metrics, what, &mut rr.ctrl, dial, f).await
+            }
+            None => {
+                let dial = || connect_source(query_opts, lock_wait_s, metrics);
+                retry_src(metrics, what, &mut self.src, dial, f).await
+            }
         }
     }
 
@@ -1417,7 +1435,7 @@ impl Engine {
     }
 
     /// Re-opens the metadata connection after a connection-class error, or after a round trip gave
-    /// it up because its endpoint stopped answering ([`SourceConn`], #549): the one reconnect path
+    /// it up because its endpoint stopped answering ([`RoleConn`], #549): the one reconnect path
     /// of the metadata role, run by [`Self::meta_failed`]. Nothing leadership-related
     /// is settled here any more (review A-06): the lock died with this connection only while it
     /// rode it, and it does not any more. The lock's own task holds and re-confirms it on its own
@@ -1425,7 +1443,7 @@ impl Engine {
     /// refuses the position write of an instance whose epoch moved. `Ok(false)`: still
     /// unreachable, try again later.
     pub(super) async fn heal_meta(&mut self) -> Result<bool> {
-        let conn = connect_source(&self.meta_opts, self.cfg.lock_wait_s, &self.metrics).await;
+        let conn = connect_meta(&self.meta_opts, self.cfg.lock_wait_s, &self.metrics).await;
         self.metrics.beat();
         match conn {
             Ok(c) => {
@@ -1457,12 +1475,12 @@ impl Engine {
         // A start that cannot read its state fails; whoever supervises the process retries the
         // whole start.
         let fail_state = self.cfg.test_fail_state_read;
+        let (opts, wait, metrics) = (&self.meta_opts, self.cfg.lock_wait_s, &self.metrics);
         let states = retry_src(
-            &self.metrics,
+            metrics,
             "reading _lazyview_state (the served rebuild counters)",
             &mut self.meta,
-            &self.meta_opts,
-            self.cfg.lock_wait_s,
+            || connect_meta(opts, wait, metrics),
             |try_no, conn| {
                 Box::pin(async move {
                     if fail_state.is_some_and(|n| try_no <= n) {
@@ -1593,6 +1611,7 @@ impl Engine {
             let marked: Vec<String> = self
                 .meta
                 .run(async |c| {
+                    let c = c.mysql("the source's leftover view tables")?;
                     Ok(c.exec(
                         "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES \
                          WHERE TABLE_SCHEMA = ? AND TABLE_COMMENT LIKE ?",
@@ -1621,7 +1640,10 @@ impl Engine {
                 let (schema, metrics) = (&self.schema, &self.metrics);
                 let dropped = self
                     .meta
-                    .run(async |c| target::mysql::drop_table(c, schema, &table, metrics).await)
+                    .run(async |c| {
+                        let c = c.mysql("dropping a leftover view table")?;
+                        target::mysql::drop_table(c, schema, &table, metrics).await
+                    })
                     .await;
                 if let Err(e) = dropped {
                     warn!("dropping {table}: {e:#}");

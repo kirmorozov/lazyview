@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::coord;
 use crate::engine::indexes::decl_fingerprint;
 use crate::lookback::Lookback;
+use crate::meta::MetaStore;
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout};
 use crate::otel;
@@ -57,8 +58,8 @@ mod stream;
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
 pub(crate) mod sweep;
 
-use self::connect::SourceConn;
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
+use self::connect::{RoleConn, SourceConn};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
@@ -1269,7 +1270,7 @@ struct Engine {
     /// The read endpoint in effect; `None` = today (see [`ReadRole`]).
     read_role: Option<ReadRole>,
     /// The metadata role: the catalog writes, the fencing epoch, the leadership lock.
-    meta_opts: Opts,
+    meta_opts: target::Opts,
     /// The binlog dump role: the one connection that reads the stream.
     binlog_opts: Opts,
     schema: String,
@@ -1299,8 +1300,8 @@ struct Engine {
     /// answers ([`SourceConn`], #542).
     src: SourceConn,
     /// The metadata role: the position saves, the state rows, the definitions reads. Every round
-    /// trip runs while its endpoint answers ([`SourceConn`], #549).
-    meta: SourceConn,
+    /// trip runs while its endpoint answers ([`RoleConn`], #549).
+    meta: RoleConn<MetaStore>,
     targets: BTreeMap<String, Target>,
     catalog: Catalog,
     slots: Vec<Slot>,
