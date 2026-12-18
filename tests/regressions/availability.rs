@@ -1196,3 +1196,203 @@ fn reg_undecodable_event_names_one_position_under_a_persist_flush() {
         undecodable_rounds(&ctx, "reg_undecodable_persist", Some("1000")).await
     });
 }
+
+/// How many times the reader opened the binlog stream in this run: one `streaming binlog` line per
+/// opened connection ([`crate::engine::stream`]), so a count that does not move across an event is
+/// the proof the loop was never restarted.
+fn binlog_opens(eng: &Engine) -> usize {
+    std::fs::read_to_string(&eng.log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("streaming binlog"))
+        .count()
+}
+
+/// P-01: a `panic!` inside one view's refresh is THAT view's failure, not the service's. The flush's
+/// boundary catches it at the op and funnels it into the path the view's other failures already use:
+/// one ERROR naming the panic, the existing `error` state rows with their `last_error`, and the
+/// existing re-plan backoff whose re-plan rebuilds the view from the source (the round's buffer went
+/// with the unwound frame, so the re-read is what pays for it). What must not happen is everything
+/// else: the other view of the same source keeps applying changes while this one waits its backoff
+/// out, the process stays up, and the binlog loop is never restarted — no reconnect, no lost
+/// position, no second view disturbed. `LAZYVIEW_TEST_PANIC_VIEW=<marker>:refresh` panics the first
+/// round that has changes to apply, once; the round after the rebuild is unhooked.
+#[test]
+fn reg_panic_in_one_view_leaves_the_other_running() {
+    scenario("reg_panic_view", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_boom",
+                Kind::Incremental,
+                "SELECT id, grp, status FROM entities /*boom*/",
+            ),
+            ViewSpec::new(
+                "r_quiet",
+                Kind::Incremental,
+                "SELECT id, grp FROM entities WHERE status = 'paid'",
+            ),
+        ];
+        let ov = [("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:refresh")];
+        let (db, mut eng) = setup(&ctx, "reg_panic_view", ENTITIES, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        let before = eng.snapshot();
+        // The startup stream: the count every later assertion is compared to.
+        let opened = binlog_opens(&eng);
+        ensure!(
+            opened >= 1,
+            "the binlog stream never opened: log {}",
+            eng.log_path.display()
+        );
+
+        // One change, for both views: r_boom's round is the one the hook panics.
+        exec(&mut c, "INSERT INTO entities VALUES (20, 5, 'new')").await?;
+        let row = wait_state(&mut c, &mut eng, "r_boom", "error", t_catchup()).await?;
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("hook panicked the refresh of")),
+            "the error row of the panicking view does not name the panic: {row:?}"
+        );
+        // Exactly one ERROR for the one panic: the boundary's rule is that the view's failure is
+        // reported once, in the words the panic said. (The panic's own line from the runtime's hook
+        // is a second line with the same words and no level: it is the message, not a report.)
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        let named = log
+            .lines()
+            .filter(|l| l.contains("ERROR") && l.contains("hook panicked the refresh of"))
+            .count();
+        ensure!(
+            named == 1,
+            "one panic was reported as {named} ERROR lines: log {}",
+            eng.log_path.display()
+        );
+
+        // The other view of the same source is untouched by it: the change the panicking round lost
+        // reached its own target, and the run is still alive.
+        eng.check_alive()?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &[specs[1].clone()],
+            "while the other view is in error",
+        )
+        .await?;
+        // And it keeps up: a second change while r_boom waits out its backoff is applied as usual.
+        exec(&mut c, "INSERT INTO entities VALUES (21, 5, 'paid')").await?;
+        verify(&ctx, &mut eng, &db, &[specs[1].clone()], "next change").await?;
+        eng.check_alive()?;
+        ensure!(
+            binlog_opens(&eng) == opened,
+            "a view's panic restarted the binlog loop: log {}",
+            eng.log_path.display()
+        );
+
+        // The view the panic stopped recovers by itself: the re-plan rebuilds it, and the rows are
+        // the oracle's — including the change its own round never applied.
+        wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the rebuild").await?;
+        eng.check_alive()?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.full_rebuilds == 0,
+            "a view's panic pushed an incremental view into a full-mode rebuild: {}",
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            binlog_opens(&eng) == opened,
+            "a view's panic restarted the binlog loop across the whole run: log {}",
+            eng.log_path.display()
+        );
+        eng.stop().await
+    });
+}
+
+/// P-02: the round a panic stopped halfway through its writes is safe to write again. With
+/// `LAZYVIEW_QUERY_CHUNK=1` each row is its own statement group, so `write:1` lets the first row
+/// land and panics on the second: the target is left holding half the round, which is exactly the
+/// state a defect in the write loop would leave. The redo is the same one #399 argues for any
+/// stopped unit — the unit is either its old rows or its new ones, never neither — so after the
+/// view's error and its rebuild the table is the oracle's exactly: no row applied twice, none
+/// missing. The engine runs unsupervised: that is the path that writes the chunks itself, in
+/// `Engine::refresh`.
+#[test]
+fn reg_panic_half_way_through_the_writes_is_written_again() {
+    scenario("reg_panic_write", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "r_boom",
+            Kind::Incremental,
+            "SELECT id, grp, status FROM entities /*boom*/",
+        )];
+        let ov = [
+            ("LAZYVIEW_SUPERVISOR", "off"),
+            ("LAZYVIEW_QUERY_CHUNK", "1"),
+            ("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:write:1"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_panic_write", ENTITIES, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        // Three rows in one transaction: one round, three chunks, the panic on the second.
+        exec(
+            &mut c,
+            "INSERT INTO entities VALUES (30, 8, 'new'), (31, 8, 'paid'), (32, 8, 'new')",
+        )
+        .await?;
+        let row = wait_state(&mut c, &mut eng, "r_boom", "error", t_catchup()).await?;
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("hook panicked the write of")),
+            "the error row of the view whose write panicked does not name the panic: {row:?}"
+        );
+        eng.check_alive()?;
+        // The rows of the chunk that landed are on the target while the view reads `error`: this is
+        // a round really stopped halfway through its writes, not one that never started. A run
+        // whose rebuild already finished is the same fact seen later (all the rows), so the bound
+        // allows it; what it cannot allow is a first chunk that never landed.
+        let ids: Vec<(i64,)> = typed_rows(&mut c, "SELECT id FROM r_boom ORDER BY id").await?;
+        let ids: Vec<i64> = ids.into_iter().map(|t| t.0).collect();
+        ensure!(
+            ids.contains(&30) || ids.len() == 7,
+            "the round that panicked at its second chunk wrote neither its first row nor the \
+             whole set: {ids:?}"
+        );
+        wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the half-written round").await?;
+        eng.stop().await
+    });
+}
+
+/// P-03: a `panic!` inside a view's build — its own task, off the binlog loop — ends as that build's
+/// failure rather than a task that died quietly. Without the boundary the version is left with no
+/// report and the round that owns it has to find its task finished twice (`Engine::lost_build_report`)
+/// before anything is rebuilt, with no message to say what died; with it the report carries the
+/// panic's text, the view's state rows say `error` with it, and the retried build is the ordinary
+/// one. The initial build is let through (`build:1`): the request below is the second call of the
+/// op for this view, and the version the panic abandoned cannot rename its shadow (the task goes
+/// with the version, `VersionTask`'s `Drop`).
+#[test]
+fn reg_panic_in_a_build_is_that_builds_failure() {
+    scenario("reg_panic_build", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "r_boom",
+            Kind::Incremental,
+            "SELECT id, grp, status FROM entities /*boom*/",
+        )];
+        let ov = [("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:build:1")];
+        let (db, mut eng) = setup(&ctx, "reg_panic_build", ENTITIES, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        request_rebuild(&mut c, "r_boom").await?;
+        let row = wait_state(&mut c, &mut eng, "r_boom", "error", t_catchup()).await?;
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("hook panicked the build of")),
+            "the error row of the view whose build panicked does not name the panic: {row:?}"
+        );
+        eng.check_alive()?;
+        wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the build was retried").await?;
+        eng.check_alive()?;
+        eng.stop().await
+    });
+}

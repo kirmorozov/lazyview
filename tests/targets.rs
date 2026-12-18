@@ -1133,6 +1133,83 @@ fn targets_pg_unsupervised_refresh() {
     });
 }
 
+/// P-01 on a PostgreSQL target: the panic boundary is the engine's, so the target family a view
+/// writes to must not change what a panic does. The view's refresh panics once (`LAZYVIEW_TEST_PANIC_VIEW`);
+/// the view's state rows go to `error` with the panic's text, the engine stays up, and the re-plan
+/// that follows brings the view back — the rows on the PostgreSQL target equal the oracle, with the
+/// change the panicking round never applied included. Nothing about the PostgreSQL writes is under
+/// test here beyond that they end correct: which is the point, the boundary sits above them.
+#[test]
+fn targets_pg_panic_recovery() {
+    let Some(pgs) = pg::servers_or_skip("targets_pg_panic_recovery") else {
+        return;
+    };
+    scenario("tg_pgpanic", move |ctx| {
+        let pgs1 = pgs.clone();
+        async move {
+            let src = ctx.new_db("tg_pgp_src").await?;
+            let pgdb = pg::new_pg_db(&pgs1[0], "tg_pgp").await?;
+            let mut c = src.conn().await?;
+            exec_all(
+                &mut c,
+                &[
+                    "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL)",
+                    "CREATE TABLE items (id INT PRIMARY KEY, entity_id INT NOT NULL, amount DECIMAL(10,2) NOT NULL)",
+                    "INSERT INTO entities VALUES (1,'alpha'),(2,'beta')",
+                    "INSERT INTO items VALUES (1,1,10.50),(2,2,5.00)",
+                ],
+            )
+            .await?;
+            ensure_lazyview_table(&mut c).await?;
+            let spec = ViewSpec::new(
+                "links",
+                Kind::Incremental,
+                "SELECT i.id AS id, e.name AS name, i.amount AS amount FROM items i JOIN entities e ON e.id = i.entity_id /*boom*/",
+            )
+            .with_targets("pg");
+            add_views(&mut c, std::slice::from_ref(&spec)).await?;
+            let mut env = target_env(&[("pg", &pgdb.dsn)]);
+            env.push((
+                "LAZYVIEW_TEST_PANIC_VIEW".to_string(),
+                "/*boom*/:refresh".to_string(),
+            ));
+            let mut eng = ctx.start_engine(&src, &ov_refs(&env))?;
+            wait_ready(&mut c, &mut eng, &["links"], t_ready()).await?;
+
+            // A change, so the view has a round to run: that round is the one the hook panics.
+            exec(&mut c, "INSERT INTO items VALUES (5, 1, 3.25)").await?;
+            let row = wait_state(&mut c, &mut eng, "links", "error", t_catchup()).await?;
+            ensure!(
+                row.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("hook panicked the refresh of")),
+                "the error row of the view on the PostgreSQL target does not name the panic: {row:?}"
+            );
+            eng.check_alive()?;
+
+            // The recovery is the same one a MySQL target gets, and the PostgreSQL table is the
+            // oracle's once it is over.
+            wait_ready_tolerant(&mut c, &mut eng, &["links"], t_catchup()).await?;
+            eng.check_alive()?;
+            let tmap: HashMap<String, Db> = HashMap::new();
+            let pgmap: HashMap<String, pg::PgDb> = [("pg".to_string(), pgdb.clone())].into();
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &src,
+                &tmap,
+                &pgmap,
+                std::slice::from_ref(&spec),
+                "after a refresh panic on a PostgreSQL target",
+            )
+            .await?;
+            eng.stop().await?;
+            pg::drop_dbs(std::slice::from_ref(&pgdb)).await?;
+            Ok(())
+        }
+    });
+}
+
 /// `relfilenode` of a table: the bytes of one table, so a rebuild (shadow + swap) changes it and
 /// a resume cannot.
 async fn pg_filenode(client: &tokio_postgres::Client, schema: &str, table: &str) -> Result<i64> {
