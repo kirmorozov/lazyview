@@ -1,7 +1,7 @@
 //! connections: the three source roles, the target, retries, and the errors each of them answers.
 use crate::binlog::{self, Flavor};
-use crate::engine::Target;
 use crate::engine::*;
+use crate::engine::{ServerSettings, Target};
 use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
@@ -125,61 +125,95 @@ pub(super) async fn connect_wait(
     }
 }
 
-/// Tries of one idempotent read of the source connection before it is given up on
-/// (see [`retry_src`]).
-pub(super) const SRC_TRIES: usize = 5;
+/// What one pass of [`retry_src`] through the supervisor's retry step owns: the read itself, the
+/// session it rides, the answers a re-open of that session needs, and which try this is (1-based,
+/// so the read can fail its first tries and the WARN can name the try that just failed). The read
+/// lives HERE, beside the session it borrows, rather than in the retry step's closure: the step
+/// hands its state to every try, so a future that borrows both of them is allowed to leave the
+/// closure ([`supervisor::retrying_mut`]).
+struct SrcRetry<'a, F> {
+    src: &'a mut SourceConn,
+    opts: &'a Opts,
+    lock_wait_s: u64,
+    try_no: usize,
+    read: F,
+}
 
-/// Repeats one idempotent read of the source connection: [`SRC_TRIES`] tries, 200 ms × 2ⁿ
-/// capped at 2 s, `metrics.beat()` between tries, and a re-opened connection before a retry
-/// after a connection-class error (the reconnect half of [`Engine::heal_src`]: this early in a
-/// start nothing is fenced yet, so there is no verdict to drop). `f` gets the 1-based try
-/// number, so a read can fail its first tries (a test hook). A read that keeps failing is an
-/// `Err`, never a default: a value a correctness guard depends on must stay an error.
-/// R2 replaces this copy with the shared `retry_source`. `src` is a [`SourceConn`] of the query
-/// role or of the metadata role: a given-up connection is re-opened like a lost one.
+/// Repeats one idempotent read of the source connection: the supervisor's one retry step
+/// ([`supervisor::retrying_mut`]) under [`supervisor::Policy::SRC_READS`] — 5 retries, the 200 ms
+/// doubling to 2 s of every source-boundary read, `metrics.beat()` between tries — and a re-opened
+/// connection before a retry after a connection-class error (the reconnect half of
+/// [`Engine::heal_src`]: this early in a start nothing is fenced yet, so there is no verdict to
+/// drop). `f` gets the 1-based try number, so a read can fail its first tries (a test hook). A read
+/// that keeps failing is an `Err`, never a default: a value a correctness guard depends on must
+/// stay an error. `src` is a [`SourceConn`] of the query role or of the metadata role: a given-up
+/// connection is re-opened like a lost one.
+///
+/// The one thing the step does not own is this function's WARN: every try that is going to be
+/// repeated gets its own line naming the read and the try that failed, which is what
+/// `reg_transient_snapshot_failure_keeps_exact_fence` and
+/// `reg_failed_state_read_never_asks_for_a_rebuild` read as the proof that a read was retried and
+/// not given up. The step's own operator line is the OVERLOAD one and is rate-limited per op by
+/// design (#260): a plain error of the source is no overload, and folding these proofs into it
+/// would both misname them and hide them.
 pub(super) async fn retry_src<T, F>(
     metrics: &Metrics,
     what: &str,
     src: &mut SourceConn,
     opts: &Opts,
     lock_wait_s: u64,
-    mut f: F,
+    f: F,
 ) -> Result<T>
 where
+    T: Send,
     F: for<'a> FnMut(
         usize,
         &'a mut SourceConn,
     ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+    F: Send,
 {
-    let mut backoff = Duration::from_millis(200);
-    let mut try_no = 0;
-    loop {
-        try_no += 1;
-        let err = match f(try_no, src).await {
-            Ok(v) => return Ok(v),
-            Err(e) => e,
-        };
-        if try_no >= SRC_TRIES {
-            return Err(err);
-        }
-        warn!(
-            "{what} failed (try {try_no} of {SRC_TRIES}): {}; retrying in {backoff:?}",
-            err.root_cause()
-        );
-        metrics.beat();
-        if src.gone(&err) {
-            match connect_source(opts, lock_wait_s, metrics).await {
-                Ok(c) => src.replace(c),
-                Err(e) => warn!(
-                    "{what}: source database still unreachable: {}",
-                    e.root_cause()
-                ),
+    let policy = supervisor::Policy::SRC_READS;
+    // The last try that a retry follows (`next_try` repeats a failure while fewer than
+    // `policy.attempts` retries are spent): the try after it gets no WARN, because nothing retries
+    // it — its error is what the caller reports.
+    let last_retried = policy.attempts as usize;
+    let mut st = SrcRetry {
+        src,
+        opts,
+        lock_wait_s,
+        try_no: 0,
+        read: f,
+    };
+    supervisor::retrying_mut(metrics, what, policy, &mut st, |st| {
+        Box::pin(async move {
+            st.try_no += 1;
+            let try_no = st.try_no;
+            let r = (st.read)(try_no, &mut *st.src).await;
+            if let Err(e) = r.as_ref() {
+                // Naming the try that failed is what a test reads as the proof the read was
+                // retried at all; the wait itself is the step's to own (it is jittered, so a
+                // number here would be a guess).
+                if try_no <= last_retried {
+                    warn!(
+                        "{what} failed (try {try_no} of {}): {}; retrying",
+                        policy.attempts + 1,
+                        e.root_cause()
+                    );
+                    if st.src.gone(e) {
+                        match connect_source(st.opts, st.lock_wait_s, metrics).await {
+                            Ok(c) => st.src.replace(c),
+                            Err(e) => warn!(
+                                "{what}: source database still unreachable: {}",
+                                e.root_cause()
+                            ),
+                        }
+                    }
+                }
             }
-        } else {
-            tokio::time::sleep(backoff).await;
-        }
-        backoff = (backoff * 2).min(Duration::from_secs(2));
-    }
+            r
+        })
+    })
+    .await
 }
 
 /// One connect attempt to a target (TCP + handshake), well inside the liveness window.
@@ -700,11 +734,16 @@ impl Engine {
             match r {
                 Ok((c, w, srv, mode)) => {
                     target.conn = Some(c);
-                    target.write = Some(w);
+                    // The connection and the answers of its server come from one connect and go
+                    // into one value: a caller holding the session holds its limits (see
+                    // [`ServerSettings`]).
+                    target.settings = Some(ServerSettings {
+                        write: w,
+                        sql_mode: mode,
+                    });
                     // The server's own answer, read with the write options it already gave: this is
                     // the target's one product answer from here on (#332).
                     target.srv = srv;
-                    target.sql_mode = Some(mode);
                     target.failures = 0;
                     target.retry_at = None;
                 }
@@ -716,6 +755,22 @@ impl Engine {
             }
         }
         Ok(target.conn.as_mut().unwrap())
+    }
+
+    /// [`Engine::target_conn`] for a caller that needs the target's server answers as values: the
+    /// engine's write session if the target has none yet, then the two answers that connect read
+    /// (`write` limits and session sql_mode, see [`ServerSettings`]). The invariant is this
+    /// function's own and its callers ask for no second proof of it — the one arm that puts a
+    /// connection on the target puts these on it with it.
+    pub(super) async fn dial_settings(&mut self, t: &str) -> Result<ServerSettings> {
+        self.target_conn(t).await?;
+        Ok(self
+            .targets
+            .get_mut(t)
+            .unwrap()
+            .settings
+            .clone()
+            .expect("target_conn fills the server answers with the connection"))
     }
 
     /// [`Engine::target_conn`] together with the target's one product answer (#332). The two travel

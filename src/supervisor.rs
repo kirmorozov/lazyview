@@ -61,6 +61,13 @@ pub struct Policy {
     pub base: Duration,
     pub cap: Duration,
     pub jitter: bool,
+    /// Whether a failed try is repeated for **any** error rather than only an overload one
+    /// ([`is_overload`]). `false` is every edge the supervisor calls: a statement that fails for a
+    /// reason of its own (a syntax error, a missing table) fails at once, and repeating it only
+    /// holds up the flush for nothing. `true` is [`Policy::SRC_READS`] alone: those reads are the
+    /// engine's own source session and have no other path, so giving up on the first failure is
+    /// itself the failure the operator must be told about.
+    pub any_error: bool,
 }
 
 impl Policy {
@@ -72,6 +79,7 @@ impl Policy {
         base: Duration::from_millis(50),
         cap: Duration::from_millis(500),
         jitter: true,
+        any_error: false,
     };
     /// An idempotent read at a source boundary: 5 retries, 200 ms doubling to 2 s, jittered.
     pub const READS: Policy = Policy {
@@ -80,6 +88,18 @@ impl Policy {
         base: Duration::from_millis(200),
         cap: Duration::from_secs(2),
         jitter: true,
+        any_error: false,
+    };
+    /// An idempotent read of the engine's OWN source session (`Engine::retry_src`: the
+    /// `_lazyview_state` rows of a start, the stream server's identity, the consistent-snapshot
+    /// position): [`Policy::READS`]'s shape, and every failure is repeated, not only an overload
+    /// one — these reads have no other path to their answer and the run that needs them does not
+    /// continue without it (`reg_failed_state_read_never_asks_for_a_rebuild`,
+    /// `reg_transient_snapshot_failure_keeps_exact_fence`).
+    pub const SRC_READS: Policy = Policy {
+        name: "src_reads",
+        any_error: true,
+        ..Policy::READS
     };
     /// A repeat of a connect: 5 retries, 1 s doubling to 30 s, jittered.
     pub const CONNECT: Policy = Policy {
@@ -88,6 +108,7 @@ impl Policy {
         base: Duration::from_secs(1),
         cap: Duration::from_secs(30),
         jitter: true,
+        any_error: false,
     };
     /// The shadow swap (N-01): the lock wait is the operator's own setting
     /// (`Config::swap_lock_wait_s`), one try per statement group and a single retry for
@@ -101,6 +122,7 @@ impl Policy {
         base: Duration::from_millis(50),
         cap: Duration::from_millis(50),
         jitter: false,
+        any_error: false,
     };
 }
 /// Diffs (old + new rows) of at least this many rows run off the async threads...
@@ -1584,13 +1606,14 @@ fn note_overload(
 }
 
 /// One failed try of [`retrying`] / [`retrying_mut`]: the wait before the next try, or `None`
-/// when `e` is not repeated or `policy`'s retries are spent. Overload errors are repeated; a
-/// write's failed connect is not one, and neither is a zombie fence that could not confirm (one
-/// retry policy per edge, see [`is_write_connect`] and [`is_unfenced`]). A write the flush handed to
-/// its target's own retry ([`TargetLost`]) is counted here as the failed and repeated try it is, and
-/// not repeated here. Counts the overload
-/// error and the retry, logs it ([`note_overload`]) and beats the liveness heartbeat, so a retry
-/// loop cannot starve /livez.
+/// when `e` is not repeated or `policy`'s retries are spent. Overload errors are repeated, and so
+/// is every other error of a policy that says [`Policy::any_error`] (the engine's own source
+/// reads, [`crate::engine::connect::retry_src`]); a write's failed connect is repeated by neither,
+/// and neither is a zombie fence that could not confirm (one retry policy per edge, see
+/// [`is_write_connect`] and [`is_unfenced`]). A write the flush handed to its target's own retry
+/// ([`TargetLost`]) is counted here as the failed and repeated try it is, and not repeated here.
+/// Counts the overload error and the retry, logs an overload ([`note_overload`]) and beats the
+/// liveness heartbeat, so a retry loop cannot starve /livez.
 fn next_try(
     metrics: &Metrics,
     what: &str,
@@ -1598,10 +1621,13 @@ fn next_try(
     attempt: &mut u32,
     e: &anyhow::Error,
 ) -> Option<Duration> {
-    if !is_overload(e) || is_write_connect(e) || is_unfenced(e) {
+    let overloaded = is_overload(e);
+    if !(overloaded || policy.any_error) || is_write_connect(e) || is_unfenced(e) {
         return None;
     }
-    Metrics::add(&metrics.supervisor_overload_errors, 1);
+    if overloaded {
+        Metrics::add(&metrics.supervisor_overload_errors, 1);
+    }
     if *attempt >= policy.attempts {
         return None;
     }
@@ -1609,7 +1635,13 @@ fn next_try(
     *attempt += 1;
     Metrics::add(&metrics.supervisor_retries, 1);
     debug!("{what}: {e:#}; retry {attempt} of {}", policy.attempts);
-    note_overload(metrics, what, policy, *attempt, e);
+    // The rate-limited operator line is the OVERLOAD one (#260). A policy that repeats any error
+    // has its caller's own WARN per try instead (`engine::connect::retry_src`): a plain error of
+    // the source is no overload, and folding it into this line would both misname it and hide the
+    // per-try line a test reads as the proof that the read was retried at all.
+    if overloaded {
+        note_overload(metrics, what, policy, *attempt, e);
+    }
     metrics.beat();
     (!handed_over).then(|| backoff(*attempt, policy.base, policy.cap, policy.jitter))
 }
@@ -3209,6 +3241,7 @@ mod tests {
             base: Duration::from_millis(1),
             cap: Duration::from_millis(1),
             jitter: false,
+            any_error: false,
         };
         // A unique `what` per test: the rate-limit table is a process-wide static and the unit
         // tests run in parallel.
@@ -3267,6 +3300,7 @@ mod tests {
             base: Duration::from_millis(1),
             cap: Duration::from_millis(1),
             jitter: false,
+            any_error: false,
         };
         let e = anyhow::Error::new(Timeout(Duration::from_millis(1))).context("write op");
         let what = "unit: per-engine trace";
