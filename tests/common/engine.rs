@@ -571,19 +571,6 @@ pub mod engine_bounds {
             + p.cap
     }
 
-    /// The **shortest** a round of the binlog stream loop can be when the source answers nothing:
-    /// one connect attempt that runs into `BINLOG_CONNECT_TIMEOUT` (a `tokio::time::timeout`
-    /// around `Reader::connect`, `src/engine/stream.rs:714-737` — the shared policy retries only
-    /// overload errors, so a timed-out attempt ends the run), then the cap wait the loop sleeps
-    /// after a run that failed entirely (`src/engine/stream.rs:772-778`, which is unconditional on
-    /// that path). A scenario that wants a heal to land *after* some bound the engine is held to
-    /// counts rounds, not wall clock, and this is the arithmetic that makes the count mean
-    /// something: `t_catchup() / silent_round_floor() + 1` rounds is strictly more than the floor
-    /// can contain (`tests/chaos.rs`, #346).
-    pub fn silent_round_floor() -> Duration {
-        BINLOG_CONNECT_TIMEOUT + Policy::CONNECT.cap
-    }
-
     /// One statement of a refresh under `Policy::STATEMENTS`, every try at the target's own
     /// timeout: the cost of a target that answers nothing until `LAZYVIEW_TARGET_TIMEOUT_MS`.
     pub fn statement_op(target_timeout: Duration) -> Duration {
