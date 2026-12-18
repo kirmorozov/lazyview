@@ -45,7 +45,7 @@
 //! sweep.
 
 use crate::accumulate::{UnitChunk, ViewDirty};
-use crate::analyze::ViewPlan;
+use crate::analyze::{Mode, ViewPlan};
 use crate::datum::Key;
 use crate::engine::connect::{connect_source, connect_target};
 use crate::engine::Engine;
@@ -316,9 +316,7 @@ impl WholeReason {
                 "the plan is not incremental: its rows are not a set of \
                                             units"
             }
-            WholeReason::Window => {
-                "the view has a window whose partitions are not the unit"
-            }
+            WholeReason::Window => "the view has a window whose partitions are not the unit",
             WholeReason::OrderLimit => "the view has an ORDER BY / LIMIT",
             WholeReason::UnitPosMismatch => {
                 "the layout's unit columns and the plan's unit \
@@ -331,25 +329,25 @@ impl WholeReason {
 
 /// Why this view's whole refresh cannot be a sweep, if it cannot: `None` means a cursor can walk it
 /// (and the read is bounded by its chunks, so the XA pot has nothing to say about it). `Some` is the
-/// first conjunct that fails, in the order they are checked below and then the target family, so
-/// the reason is the same fact the decision is made from and not a second guess about it.
+/// first conjunct that fails, in the order they are checked below, so the reason is the same fact
+/// the decision is made from and not a second guess about it.
 ///
 /// Mirrored rather than exported from `mv` so the engine can decide before it spends a connection on
 /// a cursor that would refuse the plan; this function and
 /// [`crate::supervisor::Supervisor::sweep_permits`] (through [`pool_permits`]) are the two places that
-/// keep the guard.
-pub(crate) fn whole_read_reason(
-    plan: &ViewPlan,
-    layout: &Layout,
-    mut target_kinds: impl Iterator<Item = Kind>,
-) -> Option<WholeReason> {
+/// keep the guard. After #588's chunked whole-read task there is no target-family conjunct: a
+/// PostgreSQL target walks its units by keyset pagination
+/// ([`crate::target::postgres::TargetUnitsPg`]) like any other target.
+pub(crate) fn whole_read_reason(plan: &ViewPlan, layout: &Layout) -> Option<WholeReason> {
     if !plan.is_incremental() {
         return Some(WholeReason::NotIncremental);
     }
     if plan.unit_exprs.is_empty() {
         return Some(WholeReason::NoUnits);
     }
-    if plan.window_sql.is_some() {
+    if plan.window_sql.is_some()
+        && (!matches!(plan.mode, Mode::Grouped) || plan.having_sql.is_some())
+    {
         return Some(WholeReason::Window);
     }
     if plan.order_limit_sql.is_some() {
@@ -357,9 +355,6 @@ pub(crate) fn whole_read_reason(
     }
     if layout.unit_pos.len() != plan.unit_exprs.len() {
         return Some(WholeReason::UnitPosMismatch);
-    }
-    if target_kinds.any(|k| k != Kind::Mysql) {
-        return Some(WholeReason::NonMysqlTarget);
     }
     None
 }
@@ -493,8 +488,9 @@ pub(crate) fn admit_whole_read(reason: WholeReason) -> Option<WholeRead> {
 /// its `failed` list, so a completed sweep and the unit path that follows it report as one refresh.
 pub(super) enum SweepRound {
     /// No sweep for this view: the caller keeps the single read of the whole view it has today, and
-    /// `WholeReason` is why no cursor could walk it (asked of the pot before the read starts, see
-    /// [`admit_whole_read`]).
+    /// `WholeReason` is why this whole refresh is not a sweep — a plan a chunk cannot hold whole, or
+    /// [`WholeReason::PoolPermits`], the pools too small to carry the cursors beside the chunk ops
+    /// (asked of the pot before the read starts, see [`admit_whole_read`]).
     Whole(WholeReason),
     /// Chunks were applied and the cursors have more: the sweep stands on the slot, and the round
     /// reports no refresh (`Refreshed::all` stays false, so the sweep counts once, at the end).
@@ -529,11 +525,7 @@ impl Engine {
         work: &mut Work,
         failed: &mut Vec<(String, anyhow::Error)>,
     ) -> Result<SweepRound> {
-        if let Some(reason) = whole_read_reason(
-            plan,
-            layout,
-            targets.iter().map(|t| self.targets[t.as_str()].kind),
-        ) {
+        if let Some(reason) = whole_read_reason(plan, layout) {
             return Ok(SweepRound::Whole(reason));
         }
         let chunk = self.cfg.query_chunk;

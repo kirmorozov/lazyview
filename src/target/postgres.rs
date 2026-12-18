@@ -362,6 +362,16 @@ fn or_join(parts: Vec<String>) -> String {
     }
 }
 
+/// The conjunction of a keyset term: the one part unwrapped, the parts ANDed in parentheses
+/// (`filter_bind`'s `({})` shape for a key, which every caller here wants).
+fn and_join(parts: Vec<String>) -> String {
+    match parts.len() {
+        0 => "TRUE".to_string(),
+        1 => parts.into_iter().next().unwrap(),
+        _ => format!("({})", parts.join(" AND ")),
+    }
+}
+
 /// The resume predicate of a keyset-paginated units read ([`TargetUnitsPg`]): every row that
 /// sorts **strictly after** `after` under `ORDER BY <cols> NULLS LAST`.
 ///
@@ -379,7 +389,11 @@ fn or_join(parts: Vec<String>) -> String {
 /// value the walk ordered by); the equal and the greater test of a column share its placeholder,
 /// numbered from 1 in statement order. The caller has checked [`crate::mv::streamable`], so
 /// `after` is no longer than `cols`.
-fn keyset_after(cols: &[String], after: &[Datum], types: &[&MvCol]) -> (String, Vec<Option<String>>) {
+fn keyset_after(
+    cols: &[String],
+    after: &[Datum],
+    types: &[&MvCol],
+) -> (String, Vec<Option<String>>) {
     // The placeholder of each cursor value: values are introduced by the term that turns on
     // their column, in ascending column order, so numbering them here is numbering them in
     // statement order. A NULL value belongs to no placeholder (its tests are `IS NULL`/absent).
@@ -388,12 +402,12 @@ fn keyset_after(cols: &[String], after: &[Datum], types: &[&MvCol]) -> (String, 
         .enumerate()
         .map(|(i, d)| bind_key(d, types.get(i).copied()))
         .collect();
-    let mut params: Vec<String> = Vec::new();
+    let mut params: Vec<Option<String>> = Vec::new();
     let mut slot: Vec<usize> = Vec::with_capacity(after.len());
     for t in texts.iter() {
         match t {
             Some(s) => {
-                params.push(s.clone());
+                params.push(Some(s.clone()));
                 slot.push(params.len());
             }
             None => slot.push(0),
@@ -405,27 +419,19 @@ fn keyset_after(cols: &[String], after: &[Datum], types: &[&MvCol]) -> (String, 
         let Some(col) = cols.get(i) else { break };
         let expr = format!("({col})");
         // The term that turns on this column: everything so far equal, this one strictly later.
-        let gt = match texts[i] {
-            None => None, // nothing sorts after a NULL under `NULLS LAST`
-            Some(_) => Some(format!(
-                "({expr} > ${} OR {expr} IS NULL)",
-                slot[i]
-            )),
-        };
-        if let Some(gt) = gt {
+        if texts[i].is_some() {
             let mut term = prefix.clone();
-            term.push(gt);
-            terms.push(format!("({})", term.join(" AND ")));
+            term.push(format!("({expr} > ${} OR {expr} IS NULL)", slot[i]));
+            terms.push(and_join(term));
         }
         prefix.push(match texts[i] {
             None => format!("{expr} IS NULL"),
             Some(_) => format!("{expr} = ${}", slot[i]),
         });
-        let _ = d;
     }
     if !prefix.is_empty() && prefix.len() < cols.len() {
         // The cursor is a strict prefix: every row equal on all of it sorts after it.
-        terms.push(format!("({})", prefix.join(" AND ")));
+        terms.push(and_join(prefix));
     }
     (or_join(terms), params)
 }
@@ -436,9 +442,10 @@ fn keyset_after(cols: &[String], after: &[Datum], types: &[&MvCol]) -> (String, 
 ///
 /// The units are grouped and ordered by the **raw** columns and projected as text: a raw grouping
 /// rides the table's `_lv_unit` index (a text projection would sort the whole table every chunk),
-/// the walk resumes on the raw comparison too, and the keys leave as the same [`PgConn::read_old`]
-/// texts — a chunk this hands out is a chunk the delete path binds and answers for key for key
-/// (T2's text currency). `NULLS LAST` on every column makes the order total over NULLable units,
+/// the walk resumes on the raw comparison too, and each projected text is decoded by
+/// [`cell_value`] — the currency [`PgConn::read_old`] reads the target's rows in, so a chunk this
+/// hands out is a chunk the delete path binds and answers for key for key (T2's text currency).
+/// `NULLS LAST` on every column makes the order total over NULLable units,
 /// the one thing a resume needs to neither repeat nor skip a unit. `after` is the last key the
 /// cursor handed out, `None` before the first chunk. The caller has checked
 /// [`crate::mv::streamable`], so there is at least one unit column.
@@ -493,8 +500,6 @@ pub(crate) struct TargetUnitsPg<'a> {
     limit: usize,
     /// The last key handed out; the next statement resumes after it. `None` before the first.
     after: Option<Vec<Datum>>,
-    /// Keys handed out so far.
-    seen: usize,
     /// The table has no more units for the cursor.
     done: bool,
 }
@@ -516,7 +521,6 @@ impl<'a> TargetUnitsPg<'a> {
             metrics,
             limit: crate::mv::chunk_limit(layout.unit_pos.len(), chunk),
             after: None,
-            seen: 0,
             done: false,
         }
     }
@@ -527,8 +531,13 @@ impl<'a> TargetUnitsPg<'a> {
         if self.done {
             return Ok(None);
         }
-        let (sql, params) =
-            units_chunk_sql(self.layout, &self.schema, &self.table, self.after.as_deref(), self.limit);
+        let (sql, params) = units_chunk_sql(
+            self.layout,
+            &self.schema,
+            &self.table,
+            self.after.as_deref(),
+            self.limit,
+        );
         let binds = refs(&params);
         let rows = self
             .conn
@@ -537,23 +546,40 @@ impl<'a> TargetUnitsPg<'a> {
             .await
             .with_context(|| format!("reading the units of {}.{}", self.schema, self.table))?;
         Metrics::add(&self.metrics.mv_queries, 1);
-        let keys: Vec<Key> = rows
-            .iter()
-            .map(|r| {
-                (0..self.layout.unit_pos.len())
-                    .map(|i| {
-                        r.try_get::<_, Option<String>>(i)
-                            .map(|v| match v {
-                                Some(s) => Datum::Bytes(s.into_bytes()),
-                                None => Datum::Null,
-                            })
-                            .with_context(|| {
-                                format!("decoding unit column {i} of {}.{}", self.schema, self.table)
-                            })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // A unit column holds a NULL only where the unit index is not the primary key (T3.2 — the
+        // same reading [`PgConn::read_old`] applies to its rows), and every text is decoded by
+        // [`cell_value`]: the currency of the target's own rows. That is what makes a key this
+        // hands out the key the diff compares and the delete path binds, and for the ordinary
+        // column types the key the source itself answers with (`mv::vanished`), which is what
+        // keeps that read on its fast path; where the two spellings cannot agree (a `jsonb` unit
+        // is the case) the read degrades to `Vanished::Ambiguous` and the chunk is refreshed from
+        // the source instead — still one bounded read of one chunk, never the view.
+        let primary = matches!(
+            unit_index(
+                self.layout,
+                &KeyPlan::for_layout(self.layout, Kind::Postgres)
+            ),
+            Some((true, _))
+        );
+        let mut keys: Vec<Key> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut k: Vec<Datum> = Vec::with_capacity(self.layout.unit_pos.len());
+            for (j, &pos) in self.layout.unit_pos.iter().enumerate() {
+                let col = &self.layout.cols[pos];
+                let text = r.try_get::<_, Option<String>>(j).with_context(|| {
+                    format!(
+                        "decoding unit column {} ({}) of {}.{}",
+                        pos, col.name, self.schema, self.table
+                    )
+                })?;
+                k.push(Datum::from_value(cell_value(
+                    text.as_deref(),
+                    col,
+                    !primary,
+                )));
+            }
+            keys.push(k.into_boxed_slice());
+        }
         if keys.is_empty() {
             self.done = true;
             return Ok(None);
@@ -564,14 +590,7 @@ impl<'a> TargetUnitsPg<'a> {
             self.done = true;
         }
         self.after = keys.last().map(|k| k.to_vec());
-        self.seen += keys.len();
         Ok(Some(keys))
-    }
-
-    /// How many units have been handed out (the sweep logs it, a test counts on it —
-    /// [`crate::mv::UnitStream::units`] for the MySQL leg).
-    pub(crate) fn units(&self) -> usize {
-        self.seen
     }
 }
 
@@ -3620,6 +3639,115 @@ mod tests {
             declared_unique: Vec::new(),
             decl_pk: None,
         }
+    }
+
+    /// The units cursor's first statement: the table's distinct units, in the unit columns' own
+    /// order, `LIMIT` a chunk, and NOTHING else — no open result set, no cursor on the server.
+    /// The projection is `::text` and the grouping and the ordering are the RAW columns, which is
+    /// what lets the walk ride the `_lv_unit` index instead of sorting the table as text.
+    #[test]
+    fn units_chunk_sql_first_chunk() {
+        let l = layout(
+            vec![
+                col("note", "varchar", "varchar(20)"),
+                col("_lv_u0", "bigint", "bigint"),
+                col("_lv_u1", "varchar", "varchar(20)"),
+            ],
+            1,
+            vec![1, 2],
+            false,
+        );
+        let (sql, params) = units_chunk_sql(&l, "s", "items", None, 64);
+        assert_eq!(
+            sql,
+            "SELECT (\"_lv_u0\")::text, (\"_lv_u1\")::text FROM \"s\".\"items\" WHERE TRUE \
+             GROUP BY \"_lv_u0\", \"_lv_u1\" ORDER BY (\"_lv_u0\") NULLS LAST, \
+             (\"_lv_u1\") NULLS LAST LIMIT 64"
+        );
+        assert!(
+            params.is_empty(),
+            "the first chunk binds nothing: {params:?}"
+        );
+    }
+
+    /// The resume predicate, in the three shapes the walk takes: a full key (one OR term per
+    /// column, the earlier columns equal), a key with a NULL in it (that column's `IS NULL` closes
+    /// the prefix and opens no term of its own — nothing sorts after a NULL under `NULLS LAST`),
+    /// and a key that is a strict prefix of the columns (every row equal on the whole prefix sorts
+    /// after it, so the prefix itself is a term). Placeholders are numbered by first appearance,
+    /// and a column's equal and greater tests share one parameter.
+    #[test]
+    fn keyset_after_closes_the_walk() {
+        let l = layout(
+            vec![
+                col("note", "varchar", "varchar(20)"),
+                col("_lv_u0", "bigint", "bigint"),
+                col("_lv_u1", "varchar", "varchar(20)"),
+            ],
+            1,
+            vec![1, 2],
+            false,
+        );
+        let (cols, types) = unit_cols(&l, &l.unit_pos);
+        let key = |ds: &[Datum]| ds.iter().cloned().collect::<Key>();
+
+        let (f, p) = keyset_after(
+            &cols,
+            &key(&[Datum::Int(5), Datum::Bytes(b"x".to_vec())]),
+            &types,
+        );
+        assert_eq!(
+            f,
+            "(((\"_lv_u0\") > $1 OR (\"_lv_u0\") IS NULL) \
+             OR ((\"_lv_u0\") = $1 AND ((\"_lv_u1\") > $2 OR (\"_lv_u1\") IS NULL)))"
+        );
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("5"), Some("x")]
+        );
+
+        let (f, p) = keyset_after(
+            &cols,
+            &key(&[Datum::Null, Datum::Bytes(b"x".to_vec())]),
+            &types,
+        );
+        assert_eq!(
+            f,
+            "((\"_lv_u0\") IS NULL AND ((\"_lv_u1\") > $1 OR (\"_lv_u1\") IS NULL))"
+        );
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("x")]
+        );
+
+        let (f, p) = keyset_after(&cols, &key(&[Datum::Int(7)]), &types);
+        assert_eq!(
+            f,
+            "(((\"_lv_u0\") > $1 OR (\"_lv_u0\") IS NULL) OR (\"_lv_u0\") = $1)"
+        );
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("7")]
+        );
+
+        // One unit column, the shape of the common `GROUP BY g`: no prefix term (the key is the
+        // whole unit), and one parameter for the one column.
+        let one = layout(
+            vec![
+                col("note", "varchar", "varchar(20)"),
+                col("_lv_u0", "int", "int"),
+            ],
+            1,
+            vec![1],
+            true,
+        );
+        let (cols, types) = unit_cols(&one, &one.unit_pos);
+        let (f, p) = keyset_after(&cols, &key(&[Datum::Int(-3)]), &types);
+        assert_eq!(f, "((\"_lv_u0\") > $1 OR (\"_lv_u0\") IS NULL)");
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("-3")]
+        );
     }
 
     /// The PostgreSQL DDL of one build (T3.2): the target's own types, `NOT NULL` exactly where

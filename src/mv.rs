@@ -1427,9 +1427,10 @@ pub(crate) enum UnitRead {
 /// windows share the unit (`analyze/build.rs`, "filtering on them keeps whole partitions"), so a
 /// chunk filter selects whole partitions and each chunk read computes the window values over
 /// exactly the rows the whole view computes them over — the same read the incremental unit path
-/// already performs for these views. A window with no shared partition is `Mode::Global` (one
-/// unit, its read the whole statement) and a top-N is one too: neither reaches this guard as a
-/// sweep candidate.
+/// already performs for these views. A `HAVING` on such a plan takes it back out (a row of a
+/// partition, not the partition, is what it drops). A window with no shared partition is
+/// `Mode::Global` (one unit, its read the whole statement) and a top-N is one too: neither
+/// reaches this guard as a sweep candidate.
 pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     if !plan.is_incremental() {
         bail!(
@@ -1446,11 +1447,25 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
             plan.name
         );
     }
-    if plan.window_sql.is_some() && !matches!(plan.mode, Mode::Grouped) {
-        bail!(
-            "view `{}`: its window partitions are not a unit a chunk keeps whole",
-            plan.name
-        );
+    if plan.window_sql.is_some() {
+        if !matches!(plan.mode, Mode::Grouped) {
+            bail!(
+                "view `{}`: its window partitions are not a unit a chunk keeps whole",
+                plan.name
+            );
+        }
+        // The unit IS the partition the windows share, so a chunk filter selects whole partitions
+        // and each chunk read computes the window over exactly the rows the whole view computes it
+        // over. A `HAVING` is the one thing that breaks that: it can drop rows INSIDE a partition
+        // (the incremental unit path has the same dependence today, the cursors must not add a
+        // worse one — and a units statement projects the unit expressions only, so a HAVING
+        // written against a window alias would name a column the server never heard of).
+        if plan.having_sql.is_some() {
+            bail!(
+                "view `{}`: its HAVING filters rows of a window partition",
+                plan.name
+            );
+        }
     }
     if layout.unit_pos.len() != plan.unit_exprs.len() {
         bail!(

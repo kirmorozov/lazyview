@@ -3840,11 +3840,11 @@ jobs:
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv xa -- \
             --test-threads=1 --color never --exact \
-            xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read 2>&1 \
+            xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep 2>&1 \
             | tee "$LV_TEST_LOGS/xa-pg-target.log"
           rc=${PIPESTATUS[0]}
           log="$LV_TEST_LOGS/xa-pg-target.log"
-          t=xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read
+          t=xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep
           # Required by name, the gate of the TLS leg above: strict must have turned a missing server or a
           # missing opt-in into a failure, so a printed SKIP here means the leg did not run for real.
           grep -qF "SKIP $t:" "$log" \
@@ -4062,10 +4062,11 @@ jobs:
       # names are required BY NAME and all must pass (a step that ran one of them proves one), and the PG-LEG count pin of the indexes step above
       # (tests/common/pg.rs leg_ran) must hold one line per case, so a case whose PostgreSQL leg
       # quietly ran nothing cannot read green — the vacuous-green class row 1 found, in the step
-      # instead of the test. The whole-view refresh strategy is deliberately not here:
-      # src/engine/sweep.rs still answers SweepRound::Whole(NonMysqlTarget) for a target that is not
-      # MySQL-family, and this suite's chunked-cursor case asserts the chunked form, so that leg is
-      # row 6's and not a green that measured the refusal.
+      # instead of the test. The whole-view refresh strategy is not in this list: the two unit-cursor
+      # cases of this suite declare no PostgreSQL target, so there is no family for the leg to add —
+      # the engine no longer refuses one (since 02-mem-chunk-whole-read the sweep walks a PostgreSQL
+      # target, pass T paging its units by keyset statement, src/target/postgres.rs TargetUnitsPg),
+      # and the chunked form of that family's whole read is this job's XA leg, required by name.
       - name: supervisor (postgres target)
         # eight cases, each over both families: the seeded corpus, the build of every view on both
         # target kinds, the writers, the lock holder on the leg's own target, the monitor that fails

@@ -508,12 +508,7 @@ impl Engine {
         // never per binlog event.
         let mut whole_read = None;
         if owes_all && !matches!(plan.mode, Mode::Global) {
-            let why = sweep::whole_read_reason(
-                &plan,
-                &layout,
-                targets.iter().map(|t| self.targets[t.as_str()].kind),
-            )
-            .or_else(|| {
+            let why = sweep::whole_read_reason(&plan, &layout).or_else(|| {
                 // The supervisor's conjunct of the same guard, asked here too so the answer this
                 // gate refuses on is the answer `Supervisor::run` would have taken: pools too small
                 // to spare a permit for each cursor mean the run reads the view whole even for a
@@ -1111,21 +1106,25 @@ impl Engine {
             // branch, in either maintenance mode.
             //
             // What the sweep covers, and what it does not (R-02, and the correction PR #588's review
-            // R-7 asked for): [`crate::engine::sweep`] walks a plan a cursor CAN walk from two server
-            // cursors, a chunk per statement, across rounds of the flush loop — for those views no path
-            // holds the view and no round starves the binlog reader. The claim does NOT cover the read
-            // below. A view no cursor can walk — no unit list to stream, a window or a top-N, or a
-            // PostgreSQL target whose unit cursor is the sweep's deferred leg (lv-super's ruling 7, so
-            // it is refreshed as it was rather than half swept, which would leave the units that
-            // vanished from the source sitting in the table) — takes ONE `SELECT` over the whole view
-            // and holds every row of it, plus the `Prepared` converted from them, in this process until
-            // the apply returns. Its peak is `O(view size)`, and that is the one exposure chunking has
-            // left open (lv-super's ruling of 2026-12-06, its own task `02-mem-chunk-whole-read`). What
-            // this PR does bound is how many such reads run at once, and it does it before the read
-            // starts: `live_begin` asked the XA pot for this round's share and would not start the round
-            // without it, so `k` views marked `all` by one shed XA table cannot each hold a whole view in
-            // memory at the same moment. `swept` says the sweep answered the debt in this round: then the
-            // single read is skipped and the unit path below finishes the round's work.
+            // R-7 asked for, closed by #588's chunked whole-read task): [`crate::engine::sweep`]
+            // walks every plan a cursor CAN walk from two server cursors, a chunk per statement,
+            // across rounds of the flush loop — for those views no path holds the view and no round
+            // starves the binlog reader. That now includes a PostgreSQL target (its units walk by
+            // keyset pagination, `crate::target::postgres::TargetUnitsPg`) and a grouped window
+            // plan (its unit is the PARTITION BY the windows share, `crate::mv::streamable`). The
+            // claim does NOT cover the read below: a plan conjunct of
+            // `sweep::whole_read_reason` — each one the honest floor for a shape the analyzer
+            // already routes to a rebuild or to `Mode::Global` (exempted above), so seeing one on a
+            // live view means a plan that should have been routed — or pools too small to spare a
+            // permit beside the cursors (`WholeReason::PoolPermits`, the knobs are
+            // `LAZYVIEW_MAX_SOURCE_CONCURRENCY` / `LAZYVIEW_MAX_TARGET_CONCURRENCY`). Such a read
+            // takes ONE `SELECT` over the whole view and holds every row of it, plus the `Prepared`
+            // converted from them, in this process until the apply returns; what bounds how many
+            // run at once is the XA pot, asked before the read starts: `live_begin` took this
+            // round's share and would not start the round without it, so `k` views marked `all` by
+            // one shed XA table cannot each hold a whole view in memory at the same moment.
+            // `swept` says the sweep answered the debt in this round: then the single read is
+            // skipped and the unit path below finishes the round's work.
             let mut whole_reason: Option<sweep::WholeReason> = None;
             match self
                 .sweep_round(
