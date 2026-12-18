@@ -3432,7 +3432,7 @@ fn g8_unknown_function_names_refuse() {
     );
     // The top-N ORDER BY check (the other half of G8): an unknown name there refuses, naming it…
     assert!(
-        full_reason("CREATE VIEW v AS SELECT id FROM orders ORDER BY made_up(id) LIMIT 3")
+        full_reason("CREATE VIEW v AS SELECT id FROM orders ORDER BY made_up_fn(id) LIMIT 3")
             .starts_with("unknown function MADE_UP_FN in the ORDER BY of a top-N view"),
     );
     // …while aggregates (the grouping planner's own, e.g. a top-5-by-SUM view) and window
