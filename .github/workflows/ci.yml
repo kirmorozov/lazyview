@@ -1408,6 +1408,16 @@ jobs:
         # this to the one step beside the other lint-level cargo runs, and the unit-tests job
         # compiles nothing (it runs the build-tests artifact).
         run: 'cargo test --locked --lib --features copyset-serde-compat otel::'
+      - name: golden plan corpus is current (PR0)
+        # tests/golden/corpus.tsv and tests/golden/catalog.tsv have one writer,
+        # scripts/extract-golden-corpus.py: the extractor scans the suites' own sources
+        # (VIEW_CORPUS plus every static case(...)/ViewSpec::new definition and CREATE
+        # TABLE literal) and writes the corpus the golden plan check of `unit tests`
+        # replans (src/analyzer/tests/golden_plans.rs). That check READS these files, so
+        # it cannot notice an edited suite definition on its own -- this step re-extracts
+        # from the sources and fails when the checked-in corpus is not the current
+        # extraction, exactly like the other gates that check their own inputs.
+        run: python3 scripts/extract-golden-corpus.py --check
       - name: guard (mechanical)
         # The MECHANICAL half of the generic guard (.claude/agents/generic-guard.md), as one step of the
         # job scripts/ci-cells.sh --required already names for every code diff: no model call, no

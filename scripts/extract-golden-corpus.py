@@ -21,8 +21,9 @@ format! template is listed as a `# skipped:` line, never silently dropped):
     src/catalog.rs                 every literal of `pub const VIEW_CORPUS`
     tests/cte/*.rs                 the `select` of every static `case(...)` call
                                    and `ViewSpec::new` (wrapped as the suites wrap it)
-    tests/common/workload.rs       the `ViewSpec::new` inside `fn ecommerce_views`
-    tests/rename_invariance.rs     the `ViewSpec::new` inside `fn views`
+    tests/common/workload.rs       the `ViewSpec::new` inside `fn all_ecommerce_views`
+                                   (the `ecommerce_views` set)
+    tests/rename_invariance.rs     every `ViewSpec::new`
     tests/efficiency.rs            every `ViewSpec::new`
     tests/regressions/*.rs         every `ViewSpec::new`
 
@@ -48,8 +49,8 @@ SOURCES = [
     ("tests/cte/routes.rs", "calls"),
     ("tests/cte/semi_joins.rs", "calls"),
     ("tests/cte/virtuals.rs", "calls"),
-    ("tests/common/workload.rs", "fn:ecommerce_views"),
-    ("tests/rename_invariance.rs", "fn:views"),
+    ("tests/common/workload.rs", "fn:all_ecommerce_views"),
+    ("tests/rename_invariance.rs", "calls"),
     ("tests/efficiency.rs", "calls"),
     ("tests/regressions/availability.rs", "calls"),
     ("tests/regressions/builds.rs", "calls"),
@@ -300,7 +301,8 @@ def extract_defs(rel, mode, src, code, strings, skipped):
             lits = [literal_at(src, a) for a in args]
             got = pick(lits)
             if got is None:
-                skipped.append((line_of(src, m.start(1)), m.group(1)))
+                skipped.append((line_of(src, m.start(1)),
+                                "%s(...) built at runtime (not a static literal)" % m.group(1)))
                 continue
             out.append((got[0], got[1], line_of(src, m.start(1))))
 
@@ -316,14 +318,14 @@ def extract_defs(rel, mode, src, code, strings, skipped):
         mode = "calls"
 
     if mode == "view_corpus":
-        m = re.search(r"pub\s+const\s+VIEW_CORPUS\s*:\s*&\s*\[\s*&str\s*\]\s*=\s*\[", src)
+        m = re.search(r"pub\s+const\s+VIEW_CORPUS\s*:\s*&\s*\[\s*&str\s*\]\s*=\s*&\s*\[", src)
         if not m:
             raise SystemExit("%s: VIEW_CORPUS not found" % rel)
         bracket = src.index("[", m.end() - 1)
         close = skip_code(code, src, bracket, "[", "]")
         idx = 0
         for s in strings:
-            if bracket < s.start < close - 1 and code[s.start]:
+            if bracket < s.start < close - 1:
                 idx += 1
                 name = view_name_of(s.value, "entry%d" % idx)
                 out.append((name, s.value, line_of(src, s.start)))
@@ -450,6 +452,8 @@ def parse_ddl(text, tables, seen_order):
         r"^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\w.]+)\s*\(", text, re.I
     )
     if not m:
+        if re.match(r"^\s*CREATE\s+TABLE\s.*\bLIKE\b", text, re.I):
+            return  # gh-ost/pt-osc copies: internal tables, no view names them
         raise SystemExit("unparsed CREATE TABLE: %.60s" % text)
     name = bare(m.group(1).split(".")[-1])
     # find the body: from the first top-level ( to its match
@@ -537,12 +541,12 @@ def parse_ddl(text, tables, seen_order):
         up = [t.upper() for t in rest]
         if "NOT" in up and up.index("NOT") + 1 < len(up) and up[up.index("NOT") + 1] == "NULL":
             nullable = False
-        for j, t in enumerate(up):
-            if t == "CHARACTER" and j + 2 < len(up) and up[j + 1] == "SET":
+        for j, u in enumerate(up):
+            if u == "CHARACTER" and j + 2 < len(up) and up[j + 1] == "SET":
                 charset = rest[j + 2].lower()
-            elif t == "CHARSET" and j + 1 < len(rest):
+            elif u == "CHARSET" and j + 1 < len(rest):
                 charset = rest[j + 1].lower().split("=")[-1]
-            elif t == "COLLATE" and j + 1 < len(rest):
+            elif u == "COLLATE" and j + 1 < len(rest):
                 collation = rest[j + 1].lower()
         if "PRIMARY" in up and "KEY" in up:
             pk_inline.append(col)
@@ -600,10 +604,16 @@ def build():
         if mode == "view_corpus":
             continue
         for s in strings:
-            if not code[s.start]:
+            if not re.match(r"^\s*CREATE\s+TABLE\s", s.value, re.I):
                 continue
-            if re.match(r"^\s*CREATE\s+TABLE\s", s.value, re.I):
-                parse_ddl(s.value, tables, seen_order)
+            # format!-built DDL of the `CREATE TABLE {s}.name (...)` shape is static
+            # once its schema-prefix placeholder is dropped; anything with a
+            # remaining placeholder is dynamic and only noted.
+            val = re.sub(r"\{\s*\w+\s*\}\s*\.\s*", "", s.value, count=1)
+            if "{" in val:
+                skipped.append((rel, line_of(src, s.start), "dynamic DDL (format! template)"))
+                continue
+            parse_ddl(val, tables, seen_order)
 
     for name in seen_order:
         t = tables[name]
@@ -641,9 +651,8 @@ def build():
         "# col<TAB>table<TAB>pk_ord<TAB>col<TAB>data_type<TAB>column_type<TAB>nullable<TAB>charset<TAB>collation",
         "# uq<TAB>table<TAB>cols        fk<TAB>child<TAB>parent<TAB>childcols<TAB>parentcols<TAB>on_delete<TAB>on_update",
     ]
-    for rel, line, fn in skipped:
-        header_c.append("# skipped: %s:%d %s(...) built at runtime (not a static literal)"
-                        % (rel, line, fn))
+    for rel, line, text in skipped:
+        header_c.append("# skipped: %s:%d %s" % (rel, line, text))
     corpus = "\n".join(header_c + corpus_lines) + "\n"
     catalog = "\n".join(header_k + catalog_lines) + "\n"
     return corpus, catalog, n_defs, len(skipped)
