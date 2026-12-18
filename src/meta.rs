@@ -2442,7 +2442,9 @@ mod tests {
                 // gets it — and its width — from the MIGRATIONS entry, so that entry has to be the
                 // wide one or every fresh install is the one `verify` then refuses to start.
                 let (_, _, def) = migration.unwrap_or_else(|| {
-                    panic!("{table}.{col} is a width rule, created by neither CREATE_* nor MIGRATIONS")
+                    panic!(
+                        "{table}.{col} is a width rule, created by neither CREATE_* nor MIGRATIONS"
+                    )
                 });
                 assert!(
                     def.starts_with("MEDIUMTEXT"),

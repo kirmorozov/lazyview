@@ -3650,30 +3650,35 @@ fn access_state_update<'a>(
 /// `MEDIUMTEXT` widening and the `lazyview::meta::state_text` bound.
 #[test]
 fn lifecycle_state_holds_the_whole_access_text_past_the_old_wall() {
-    scenario("lifecycle_state_holds_the_whole_access_text_past_the_old_wall", |ctx| async move {
-        use mysql_async::prelude::Queryable;
-        let db = ctx.new_db("lc_access_whole").await?;
-        let mut c = db.conn().await?;
-        setup_run(&db).await?;
-        // Past the old `TEXT` wall, far inside the new one (the constant itself and its place
-        // inside the column are pinned by the lib's `state_rules_match_the_columns_they_widen`,
-        // so this case names only the 65,535 that the old column stopped at).
-        let wanted = access_text_of(100_000);
-        ensure!(
-            wanted.len() > 65_535,
-            "the text is {} bytes: it has to pass the old TEXT wall to prove anything",
-            wanted.len()
-        );
-        lazyview::meta::set_state(&mut c, access_state_update("lc_access_whole", Some(&wanted)))
-            .await?;
-        let (bytes, chars, text): (u64, u64, String) = c
-            .query_first(
-                "SELECT LENGTH(access), CHAR_LENGTH(access), CAST(access AS CHAR) \
-                 FROM `_lazyview_state` WHERE `name` = 'lc_access_whole' AND `target` = 'source'",
+    scenario(
+        "lifecycle_state_holds_the_whole_access_text_past_the_old_wall",
+        |ctx| async move {
+            use mysql_async::prelude::Queryable;
+            let db = ctx.new_db("lc_access_whole").await?;
+            let mut c = db.conn().await?;
+            setup_run(&db).await?;
+            // Past the old `TEXT` wall, far inside the new one (the constant itself and its place
+            // inside the column are pinned by the lib's `state_rules_match_the_columns_they_widen`,
+            // so this case names only the 65,535 that the old column stopped at).
+            let wanted = access_text_of(100_000);
+            ensure!(
+                wanted.len() > 65_535,
+                "the text is {} bytes: it has to pass the old TEXT wall to prove anything",
+                wanted.len()
+            );
+            lazyview::meta::set_state(
+                &mut c,
+                access_state_update("lc_access_whole", Some(&wanted)),
             )
-            .await?
-            .context("the state row the engine wrote is gone")?;
-        ensure!(
+            .await?;
+            let (bytes, chars, text): (u64, u64, String) = c
+                .query_first(
+                    "SELECT LENGTH(access), CHAR_LENGTH(access), CAST(access AS CHAR) \
+                 FROM `_lazyview_state` WHERE `name` = 'lc_access_whole' AND `target` = 'source'",
+                )
+                .await?
+                .context("the state row the engine wrote is gone")?;
+            ensure!(
             bytes as usize == wanted.len()
                 && chars as usize == wanted.len()
                 && text == wanted,
@@ -3682,20 +3687,21 @@ fn lifecycle_state_holds_the_whole_access_text_past_the_old_wall() {
             chars,
             wanted.len()
         );
-        // And the read the engine itself performs on every start sees the same whole text.
-        let rows = lazyview::meta::load_state(&mut c).await?;
-        let row = rows
-            .get(&("lc_access_whole".to_string(), "source".to_string()))
-            .context("load_state does not see the row set_state wrote")?;
-        ensure!(
-            row.access.as_deref() == Some(wanted.as_str()),
-            "the engine's own load_state reads back {} bytes of the {} it wrote",
-            row.access.as_deref().map_or(0, str::len),
-            wanted.len()
-        );
-        c.disconnect().await.ok();
-        Ok(())
-    });
+            // And the read the engine itself performs on every start sees the same whole text.
+            let rows = lazyview::meta::load_state(&mut c).await?;
+            let row = rows
+                .get(&("lc_access_whole".to_string(), "source".to_string()))
+                .context("load_state does not see the row set_state wrote")?;
+            ensure!(
+                row.access.as_deref() == Some(wanted.as_str()),
+                "the engine's own load_state reads back {} bytes of the {} it wrote",
+                row.access.as_deref().map_or(0, str::len),
+                wanted.len()
+            );
+            c.disconnect().await.ok();
+            Ok(())
+        },
+    );
 }
 
 /// The upgrade path for that column, walking the same three promises #600 draws for its siblings
@@ -3712,86 +3718,94 @@ fn lifecycle_state_holds_the_whole_access_text_past_the_old_wall() {
 /// one `MEDIUMTEXT_RULES` table that drives it.
 #[test]
 fn lifecycle_setup_widens_the_old_access_column() {
-    scenario("lifecycle_setup_widens_the_old_access_column", |ctx| async move {
-        use mysql_async::prelude::Queryable;
-        let db = ctx.new_db("lc_access_widen").await?;
-        let mut c = db.conn().await?;
-        // A new install gets the wide column: `access` is a MIGRATIONS-only column, so on a fresh
-        // table the entry's own `MEDIUMTEXT` definition is what the table ends up with.
-        setup_run(&db).await?;
-        ensure!(
-            state_column_type(&mut c, "access").await? == "mediumtext",
-            "a new install did not get a MEDIUMTEXT access column"
-        );
-        // The old install: the width the column had, with a state row under it. Cleared first —
-        // strict mode rightly refuses to shrink a column under a value it cannot hold, and this
-        // leg is about the width, not that refusal.
-        exec(&mut c, "UPDATE _lazyview_state SET access = NULL").await?;
-        exec(&mut c, "ALTER TABLE `_lazyview_state` MODIFY `access` TEXT NULL").await?;
-        ensure!(
-            state_column_type(&mut c, "access").await? == "text",
-            "the simulated old install is not a TEXT column"
-        );
-        exec(
+    scenario(
+        "lifecycle_setup_widens_the_old_access_column",
+        |ctx| async move {
+            use mysql_async::prelude::Queryable;
+            let db = ctx.new_db("lc_access_widen").await?;
+            let mut c = db.conn().await?;
+            // A new install gets the wide column: `access` is a MIGRATIONS-only column, so on a fresh
+            // table the entry's own `MEDIUMTEXT` definition is what the table ends up with.
+            setup_run(&db).await?;
+            ensure!(
+                state_column_type(&mut c, "access").await? == "mediumtext",
+                "a new install did not get a MEDIUMTEXT access column"
+            );
+            // The old install: the width the column had, with a state row under it. Cleared first —
+            // strict mode rightly refuses to shrink a column under a value it cannot hold, and this
+            // leg is about the width, not that refusal.
+            exec(&mut c, "UPDATE _lazyview_state SET access = NULL").await?;
+            exec(
+                &mut c,
+                "ALTER TABLE `_lazyview_state` MODIFY `access` TEXT NULL",
+            )
+            .await?;
+            ensure!(
+                state_column_type(&mut c, "access").await? == "text",
+                "the simulated old install is not a TEXT column"
+            );
+            exec(
             &mut c,
             "INSERT INTO _lazyview_state (name, target, definition_id, definition_hash, mode, state) \
              VALUES ('lc_access_widen', 'source', 1, '0123456789abcdef', 'incremental', 'ready')",
         )
         .await?;
-        // The operations run says so at startup, naming the column and the fix, instead of
-        // starting and later comparing a cut plan's surviving header against a live fingerprint.
-        let err = lazyview::meta::verify(&mut c, &db.name, &db.name)
-            .await
-            .expect_err("the operations run must not accept a narrow access column");
-        let msg = format!("{err:#}");
-        ensure!(
-            msg.contains("access") && msg.contains("lazyview setup"),
-            "the pre-flight says {msg:?}, which names neither the column nor the fix"
-        );
-        // `lazyview setup` migrates it, and does it twice without minding: idempotent, like every
-        // other column change on this path.
-        setup_run(&db).await?;
-        ensure!(
-            state_column_type(&mut c, "access").await? == "mediumtext",
-            "`lazyview setup` left an old TEXT access column narrow"
-        );
-        setup_run(&db).await?;
-        ensure!(
-            state_column_type(&mut c, "access").await? == "mediumtext",
-            "the second setup run narrowed the access column"
-        );
-        lazyview::meta::verify(&mut c, &db.name, &db.name)
-            .await
-            .context("the operations run still refuses after the migration")?;
-        // The point of the width, measured the way #347 and #600 measure it: a plan past the wall
-        // the old column stopped at comes back whole through the engine's own writer — the
-        // server's two length measures and the text itself agree with what was written.
-        let wanted = access_text_of(70_000);
-        ensure!(
-            wanted.len() > 65_535,
-            "the plan is {} bytes: it has to pass the old TEXT wall",
-            wanted.len()
-        );
-        lazyview::meta::set_state(&mut c, access_state_update("lc_access_widen", Some(&wanted)))
-            .await?;
-        let (bytes, chars, text): (u64, u64, String) = c
-            .query_first(
-                "SELECT LENGTH(access), CHAR_LENGTH(access), CAST(access AS CHAR) \
-                 FROM `_lazyview_state` WHERE `name` = 'lc_access_widen' AND `target` = 'source'",
+            // The operations run says so at startup, naming the column and the fix, instead of
+            // starting and later comparing a cut plan's surviving header against a live fingerprint.
+            let err = lazyview::meta::verify(&mut c, &db.name, &db.name)
+                .await
+                .expect_err("the operations run must not accept a narrow access column");
+            let msg = format!("{err:#}");
+            ensure!(
+                msg.contains("access") && msg.contains("lazyview setup"),
+                "the pre-flight says {msg:?}, which names neither the column nor the fix"
+            );
+            // `lazyview setup` migrates it, and does it twice without minding: idempotent, like every
+            // other column change on this path.
+            setup_run(&db).await?;
+            ensure!(
+                state_column_type(&mut c, "access").await? == "mediumtext",
+                "`lazyview setup` left an old TEXT access column narrow"
+            );
+            setup_run(&db).await?;
+            ensure!(
+                state_column_type(&mut c, "access").await? == "mediumtext",
+                "the second setup run narrowed the access column"
+            );
+            lazyview::meta::verify(&mut c, &db.name, &db.name)
+                .await
+                .context("the operations run still refuses after the migration")?;
+            // The point of the width, measured the way #347 and #600 measure it: a plan past the wall
+            // the old column stopped at comes back whole through the engine's own writer — the
+            // server's two length measures and the text itself agree with what was written.
+            let wanted = access_text_of(70_000);
+            ensure!(
+                wanted.len() > 65_535,
+                "the plan is {} bytes: it has to pass the old TEXT wall",
+                wanted.len()
+            );
+            lazyview::meta::set_state(
+                &mut c,
+                access_state_update("lc_access_widen", Some(&wanted)),
             )
-            .await?
-            .context("the state row this scenario inserted is gone")?;
-        ensure!(
-            bytes as usize == wanted.len()
-                && chars as usize == wanted.len()
-                && text == wanted,
-            "the row holds {bytes} bytes ({} chars) of the {} the engine wrote",
-            chars,
-            wanted.len()
-        );
-        c.disconnect().await.ok();
-        Ok(())
-    });
+            .await?;
+            let (bytes, chars, text): (u64, u64, String) = c
+                .query_first(
+                    "SELECT LENGTH(access), CHAR_LENGTH(access), CAST(access AS CHAR) \
+                 FROM `_lazyview_state` WHERE `name` = 'lc_access_widen' AND `target` = 'source'",
+                )
+                .await?
+                .context("the state row this scenario inserted is gone")?;
+            ensure!(
+                bytes as usize == wanted.len() && chars as usize == wanted.len() && text == wanted,
+                "the row holds {bytes} bytes ({} chars) of the {} the engine wrote",
+                chars,
+                wanted.len()
+            );
+            c.disconnect().await.ok();
+            Ok(())
+        },
+    );
 }
 
 /// The other half of the rule on this column (#656, the twin of `lc_state_refuse`): a plan the
@@ -3806,66 +3820,72 @@ fn lifecycle_setup_widens_the_old_access_column() {
 /// the 5 MiB text is exactly what the old column cut in silence, marker nowhere.
 #[test]
 fn lifecycle_state_refuses_an_access_text_the_column_cannot_hold() {
-    scenario("lifecycle_state_refuses_an_access_text_the_column_cannot_hold", |ctx| async move {
-        use mysql_async::prelude::Queryable;
-        let db = ctx.new_db("lc_access_refuse").await?;
-        let mut c = db.conn().await?;
-        setup_run(&db).await?;
-        // Past the bound, by a megabyte: a real view's plan is kilobytes (a header and one line
-        // per id part, occurrence and cascade), so a plan this size is the engine's own writer
-        // having lost its way — exactly what the refusal is for.
-        let bound = 4 * 1024 * 1024;
-        let wanted = access_text_of(bound + 1024 * 1024);
-        ensure!(
-            wanted.len() > bound,
-            "the plan the case built is {} bytes, not over the {bound} bound",
-            wanted.len()
-        );
-        lazyview::meta::set_state(&mut c, access_state_update("lc_access_refuse", Some(&wanted)))
+    scenario(
+        "lifecycle_state_refuses_an_access_text_the_column_cannot_hold",
+        |ctx| async move {
+            use mysql_async::prelude::Queryable;
+            let db = ctx.new_db("lc_access_refuse").await?;
+            let mut c = db.conn().await?;
+            setup_run(&db).await?;
+            // Past the bound, by a megabyte: a real view's plan is kilobytes (a header and one line
+            // per id part, occurrence and cascade), so a plan this size is the engine's own writer
+            // having lost its way — exactly what the refusal is for.
+            let bound = 4 * 1024 * 1024;
+            let wanted = access_text_of(bound + 1024 * 1024);
+            ensure!(
+                wanted.len() > bound,
+                "the plan the case built is {} bytes, not over the {bound} bound",
+                wanted.len()
+            );
+            lazyview::meta::set_state(
+                &mut c,
+                access_state_update("lc_access_refuse", Some(&wanted)),
+            )
             .await?;
-        let stored: String = c
-            .query_first(
-                "SELECT CAST(access AS CHAR) FROM `_lazyview_state` \
+            let stored: String = c
+                .query_first(
+                    "SELECT CAST(access AS CHAR) FROM `_lazyview_state` \
                  WHERE `name` = 'lc_access_refuse' AND `target` = 'source'",
-            )
-            .await?
-            .context("the state row the engine wrote is gone")?;
-        ensure!(
-            stored.starts_with("[lazyview] access not stored:"),
-            "the row holds {stored:?}, which is not the refusal marker"
-        );
-        let over = wanted.len() - bound;
-        ensure!(
-            stored.contains(&format!("{} bytes", wanted.len()))
-                && stored.contains(&format!("{over} over the {bound}-byte bound")),
-            "the marker does not state the value's size and the dropped count: {stored:?}"
-        );
-        ensure!(
-            !stored.contains("idx_") && !stored.contains("route dedup"),
-            "the row holds part of the plan that was refused: {stored:?}"
-        );
-        // The row is not left in the old half-value state either: it is one short statement's
-        // worth of text, which is what the marker is.
-        let (bytes,): (u64,) = c
-            .query_first(
-                "SELECT LENGTH(access) FROM `_lazyview_state` \
+                )
+                .await?
+                .context("the state row the engine wrote is gone")?;
+            ensure!(
+                stored.starts_with("[lazyview] access not stored:"),
+                "the row holds {stored:?}, which is not the refusal marker"
+            );
+            let over = wanted.len() - bound;
+            ensure!(
+                stored.contains(&format!("{} bytes", wanted.len()))
+                    && stored.contains(&format!("{over} over the {bound}-byte bound")),
+                "the marker does not state the value's size and the dropped count: {stored:?}"
+            );
+            ensure!(
+                !stored.contains("idx_") && !stored.contains("route dedup"),
+                "the row holds part of the plan that was refused: {stored:?}"
+            );
+            // The row is not left in the old half-value state either: it is one short statement's
+            // worth of text, which is what the marker is.
+            let (bytes,): (u64,) = c
+                .query_first(
+                    "SELECT LENGTH(access) FROM `_lazyview_state` \
                  WHERE `name` = 'lc_access_refuse' AND `target` = 'source'",
-            )
-            .await?
-            .context("the state row the engine wrote is gone")?;
-        ensure!(
-            (bytes as usize) < 512,
-            "the refusal marker is {bytes} bytes, which is not short"
-        );
-        // And the sync check reads that row as no stored plan — the safe answer: nothing acts on
-        // an access plan but the fingerprint comparison and the operator's honest read.
-        ensure!(
-            lazyview::access::AccessPlan::fingerprint_of(&stored).is_none(),
-            "the refusal marker reads back as a plan fingerprint: {stored:?}"
-        );
-        c.disconnect().await.ok();
-        Ok(())
-    });
+                )
+                .await?
+                .context("the state row the engine wrote is gone")?;
+            ensure!(
+                (bytes as usize) < 512,
+                "the refusal marker is {bytes} bytes, which is not short"
+            );
+            // And the sync check reads that row as no stored plan — the safe answer: nothing acts on
+            // an access plan but the fingerprint comparison and the operator's honest read.
+            ensure!(
+                lazyview::access::AccessPlan::fingerprint_of(&stored).is_none(),
+                "the refusal marker reads back as a plan fingerprint: {stored:?}"
+            );
+            c.disconnect().await.ok();
+            Ok(())
+        },
+    );
 }
 
 /// The upgrade path of #347's cursor column, in the order an operator meets it: the operations run
