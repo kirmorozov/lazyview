@@ -3637,9 +3637,11 @@ fn access_state_update<'a>(
 }
 
 /// #656, the reproduced failure: `_lazyview_state.access` was the last status text still plain
-/// `TEXT` with no bound — the same class as #600's `last_error` and the index records. The MySQL
-/// family without `STRICT_TRANS_TABLES` (the servers' default) keeps the **first bytes** of a
-/// value over the column width and answers success, and the access plan hides behind its own
+/// `TEXT` with no bound — the same class as #600's `last_error` and the index records. A family
+/// session without `STRICT_TRANS_TABLES` — which is the session lazyview itself opens every one of
+/// its connections under (`dialect/mysql.rs`'s `permissive_sql_mode`, and the case replays it the
+/// way #347's cursor legs do) — keeps the **first bytes** of a value over the column width and
+/// answers success, and the access plan hides behind its own
 /// header: `Display` writes the route and the ` fp ` fingerprint first, so a text cut at the old
 /// 65,535 wall came back still naming the plan it had stopped being — the sync check compared the
 /// fingerprint of the whole plan and answered `access same` while the operator's read quietly
@@ -3657,6 +3659,13 @@ fn lifecycle_state_holds_the_whole_access_text_past_the_old_wall() {
             let db = ctx.new_db("lc_access_whole").await?;
             let mut c = db.conn().await?;
             setup_run(&db).await?;
+            // The writer's real session: lazyview opens every connection it owns with a
+            // `sql_mode` without `STRICT_TRANS_TABLES` (`dialect/mysql.rs`'s
+            // `permissive_sql_mode`), so this is the mode the value reaches the server in from
+            // the engine — and the mode in which the old `TEXT` column kept the first bytes and
+            // answered success instead of refusing. #347's cursor legs set the same session
+            // mode for the same reason.
+            exec(&mut c, "SET SESSION sql_mode = ''").await?;
             // Past the old `TEXT` wall, far inside the new one (the constant itself and its place
             // inside the column are pinned by the lib's `state_rules_match_the_columns_they_widen`,
             // so this case names only the 65,535 that the old column stopped at).
@@ -3777,7 +3786,9 @@ fn lifecycle_setup_widens_the_old_access_column() {
                 .context("the operations run still refuses after the migration")?;
             // The point of the width, measured the way #347 and #600 measure it: a plan past the wall
             // the old column stopped at comes back whole through the engine's own writer — the
-            // server's two length measures and the text itself agree with what was written.
+            // server's two length measures and the text itself agree with what was written. On the
+            // engine's own permissive session (`dialect/mysql.rs`), the mode the writer really uses.
+            exec(&mut c, "SET SESSION sql_mode = ''").await?;
             let wanted = access_text_of(70_000);
             ensure!(
                 wanted.len() > 65_535,
@@ -3827,6 +3838,10 @@ fn lifecycle_state_refuses_an_access_text_the_column_cannot_hold() {
             let db = ctx.new_db("lc_access_refuse").await?;
             let mut c = db.conn().await?;
             setup_run(&db).await?;
+            // The engine's own permissive session (`dialect/mysql.rs`): the mode the 5 MiB value
+            // reaches the server in from the engine, and the mode in which the unfixed column
+            // would cut it in silence instead of the refusal this case proves.
+            exec(&mut c, "SET SESSION sql_mode = ''").await?;
             // Past the bound, by a megabyte: a real view's plan is kilobytes (a header and one line
             // per id part, occurrence and cascade), so a plan this size is the engine's own writer
             // having lost its way — exactly what the refusal is for.
