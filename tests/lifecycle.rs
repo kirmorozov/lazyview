@@ -3647,7 +3647,7 @@ fn access_state_update<'a>(
 /// one text past the old wall through its own writer, and the server's two length measures and
 /// the text itself have to agree with it byte for byte, as does the engine's own `load_state`.
 /// Red on the commit before the fix (the row holds 65,535 bytes of the ~100 KiB); green after the
-/// `MEDIUMTEXT` widening and the [`lazyview::meta::state_text`] bound.
+/// `MEDIUMTEXT` widening and the `lazyview::meta::state_text` bound.
 #[test]
 fn lifecycle_state_holds_the_whole_access_text_past_the_old_wall() {
     scenario("lifecycle_state_holds_the_whole_access_text_past_the_old_wall", |ctx| async move {
