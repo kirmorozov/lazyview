@@ -180,8 +180,7 @@ async fn null_strict_names_are_strict_on_the_server() {
 /// the leg must not be vacuous: the arithmetic/string core must be present.
 #[tokio::test]
 async fn deterministic_names_are_immutable_on_the_server() {
-    let Some(servers) =
-        servers("pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server")
+    let Some(servers) = servers("pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server")
     else {
         return;
     };

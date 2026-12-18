@@ -242,9 +242,10 @@ impl Engine {
             };
             for (sch, f) in &calls {
                 let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
-                let stored = routines
-                    .as_ref()
-                    .is_some_and(|r| r.iter().any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f)));
+                let stored = routines.as_ref().is_some_and(|r| {
+                    r.iter()
+                        .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f))
+                });
                 let udf = udfs
                     .as_ref()
                     .is_some_and(|u| u.iter().any(|x| x.eq_ignore_ascii_case(f)));

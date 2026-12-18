@@ -3378,7 +3378,7 @@ fn g8_pg_volatile_functions_become_full() {
     // conservative ND) is unknown to the allow-list: refused as unknown, naming it.
     let (reason, _) = scan_pg("SELECT current_setting('search_path') FROM t");
     assert!(
-        reason.is_some_and(|r| r.starts_with("unknown function CURRENT_SETTING")),
+        reason.as_deref().is_some_and(|r| r.starts_with("unknown function CURRENT_SETTING")),
         "{reason:?}"
     );
 }
@@ -3404,7 +3404,7 @@ fn g8_unknown_function_names_refuse() {
     // PostgreSQL family through the scan.
     let (reason, _) = scan_pg("SELECT made_up_fn(x) FROM t");
     assert!(
-        reason.is_some_and(|r| r.starts_with("unknown function MADE_UP_FN")),
+        reason.as_deref().is_some_and(|r| r.starts_with("unknown function MADE_UP_FN")),
         "{reason:?}"
     );
     // The per-connection MySQL values (advisor G8(b)) and the choice function (G6) refuse with
@@ -3440,7 +3440,11 @@ fn g8_unknown_function_names_refuse() {
     let windowed = p(
         "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
     );
-    assert!(!matches!(windowed.mode, Mode::Full(_)), "{:?}", windowed.mode);
+    assert!(
+        !matches!(windowed.mode, Mode::Full(_)),
+        "{:?}",
+        windowed.mode
+    );
 }
 
 /// G8 must not over-refuse: the common deterministic built-ins stay incremental on both
@@ -3474,12 +3478,12 @@ fn g8_common_deterministic_functions_stay_incremental() {
     // by name yet — refused as unknown, not accepted.
     let (reason, _) = scan_pg("SELECT date_trunc('day', ts) FROM t");
     assert!(
-        reason.is_some_and(|r| r.starts_with("unknown function DATE_TRUNC")),
+        reason.as_deref().is_some_and(|r| r.starts_with("unknown function DATE_TRUNC")),
         "{reason:?}"
     );
     let (reason, _) = scan_pg("SELECT to_char(ts, 'YYYY') FROM t");
     assert!(
-        reason.is_some_and(|r| r.starts_with("unknown function TO_CHAR")),
+        reason.as_deref().is_some_and(|r| r.starts_with("unknown function TO_CHAR")),
         "{reason:?}"
     );
 }

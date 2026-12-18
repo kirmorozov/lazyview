@@ -1120,10 +1120,7 @@ mod tests {
     fn deterministic_allow_list_is_clean() {
         for name in DETERMINISTIC {
             assert!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b == b'_'),
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
                 "{name}: a function name is upper-case ASCII letters and underscores"
             );
             assert!(
@@ -1176,7 +1173,10 @@ mod tests {
             "VERSION",
             "YEAR",
         ] {
-            assert!(DETERMINISTIC.contains(&name), "{name} keeps a golden view incremental");
+            assert!(
+                DETERMINISTIC.contains(&name),
+                "{name} keeps a golden view incremental"
+            );
         }
         // The advisor's R2 example (MySQL): UPPER/ROUND are the archetype of the Pure class.
         assert!(DETERMINISTIC.contains(&"UPPER") && DETERMINISTIC.contains(&"ROUND"));

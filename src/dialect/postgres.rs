@@ -1320,10 +1320,7 @@ mod tests {
         }
         for name in DETERMINISTIC {
             assert!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b == b'_'),
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
                 "{name}: a function name is upper-case ASCII letters and underscores"
             );
             assert!(
@@ -1348,7 +1345,15 @@ mod tests {
             );
         }
         // The advisor's R2 example for this family and the corpus's jsonb fixtures.
-        for name in ["LOWER", "UPPER", "MD5", "ABS", "ROUND", "TO_JSONB", "JSONB_BUILD_OBJECT"] {
+        for name in [
+            "LOWER",
+            "UPPER",
+            "MD5",
+            "ABS",
+            "ROUND",
+            "TO_JSONB",
+            "JSONB_BUILD_OBJECT",
+        ] {
             assert!(DETERMINISTIC.contains(&name), "{name} must be allowed");
         }
         // The dialect answers each family from its own table.
