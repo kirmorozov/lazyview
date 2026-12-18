@@ -1174,33 +1174,43 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
     );
 }
 
-/// Issue #346, reproduced on purpose: the dump link stays black-holed **longer than the fixed
-/// 180 s the streaming wait used to be given** — the exact shape of the release-gate death
+/// Issue #346, reproduced on purpose: the dump link stays dead **longer than the fixed 180 s the
+/// streaming wait used to be given** — the exact shape of the release-gate death
 /// (`scripts/soak.sh long`, mysql84, nightly run 45086682083 / job 137406816143: the harness
 /// logged `start engine` at +3895.1 s of the run and `timed out after 180s waiting for the
 /// engine streaming again` at +4077.5 s, 182.4 s later, after a `crash` event; the run's two
 /// other `crash` restarts had their event check — which runs *after* this wait — logged 0.7 s and
-/// 1.3 s after their `start engine` lines, so this is a tail and not a fixed cost). The fault is
-/// proven to have landed and to have been *worked on* before
-/// anything is waited on, and both halves of the proof are assertions in this one run:
+/// 1.3 s after their `start engine` lines, so this is a tail and not a fixed cost; the same
+/// message at 180.2 s is on disk from `reg_cascade_refusal_seed_replay` on mysql97 at TPS 400,
+/// `tmp/out/lvs-cascseed/fix5-m97-tps400/a2-135857Z`).
 ///
-/// The fault is armed, its landing is waited for (the gauge, the silence verdict, and the loop's
-/// own first `binlog connect failed` line), and then **two waits run over the one engine in the
-/// one armed window**, with the link healed only after the loop has published more rounds than the
-/// old floor can contain — `t_catchup() / engine_bounds::silent_round_floor() + 1`, a count of the
-/// engine's own attempts rather than a window of clock:
+/// The fault is `reset_peer{timeout:0}` on the dump link — every attempt to open it is killed the
+/// moment it opens — armed, proven landed (the gauge, then a line of the loop's own), and then
+/// **two waits run over the one engine in the one armed window**:
 ///
 /// * **the old bound** ([`Engine::wait_streaming_fixed`], byte for byte what `soakchaos
 ///   ::wait_streaming` was) must expire at `t_catchup()` on a live engine whose loop is still
-///   reporting rounds. Both of those are asserted, not assumed: an `ensure!` fails the scenario if
-///   the fixed wait caught the engine, or if the heal landed inside the floor, or if the loop went
-///   silent for the whole `stall` (a wedged engine is not a slow one).
+///   publishing rounds.
 /// * **the engine's own bound** — the wait the issue names, called as the soak calls it,
 ///   `soakchaos::wait_streaming` with [`Engine::wait_streaming_progressive`] underneath — must
 ///   reach the same property (`streaming == 1`): the loop may retry as long as it keeps publishing
-///   its own rounds, and fails the moment it goes silent for longer than `engine_bounds::stall`.
+///   its own attempts, and fails the moment they stop for longer than `engine_bounds::stall`.
 ///
-/// On a tree where `soakchaos::wait_streaming` is still the fixed wall, the second is the line
+/// The link is healed only once the window is a poll of the wait under test past that floor
+/// ([`HARNESS_POLL`]) *and* the loop has published two more rounds of its own since the waits began
+/// — a count of the engine's attempts, not a stretch of clock. Every one of those is asserted after
+/// the join, so the scenario fails rather than quietly proving nothing: if the fixed wall caught the
+/// engine, if the heal landed inside the floor, if the loop went silent for a whole
+/// `engine_bounds::connect_cycle` (a wedged engine is not a slow one), or if a healthy engine needed
+/// more than a cycle to attach *after* the link healed (a different defect, and a finding).
+///
+/// `reset_peer{0}` and not the `timeout{0}` black hole of `chaos_src_binlog_blackhole` is the point
+/// of this fault: on this scenario's first run that black hole still let one reconnect register as a
+/// replica and publish `streaming = 1` for the ~10 s the silence detector then took to correct it.
+/// The subject of this wait *is* that gauge, so a fault that flickers it cannot carry the proof: the
+/// old wall would have "caught" the engine by luck and the red half would be a race.
+///
+/// On a tree where `soakchaos::wait_streaming` is still the fixed wall, the second wait is the line
 /// that dies, with the nightly's message: that is this PR's red run, and it is the same binary and
 /// the same scenario, which is what makes the two halves one proof.
 ///
@@ -1230,16 +1240,20 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
                 before.rounds,
                 before.statements
             );
-            f.arm("binlog", &Toxic::timeout(0).named("black-hole"))
+            // `reset_peer{timeout:0}`: every stream this proxy carries is killed the moment it
+            // opens, established or brand new (tests/common/toxi.rs — the house's "kill the
+            // connection now"). See the doc above for why the `timeout{0}` black hole is not the
+            // fault this scenario can be built on.
+            let t_arm = Instant::now();
+            f.arm("binlog", &Toxic::reset_peer(0).named("reset-dump"))
                 .await?;
-            // The fault landed, and the engine's verdicts on it are waited for rather than sampled at
-            // an instant — the #437 shape of `chaos_src_binlog_catchup_after_a_slow_reconnect`, where
-            // the gauge and the silence line are two statements and a single read of one right after
-            // the other races the publication. Each wait keeps its own bound and its own "the fault
-            // never landed" claim.
+            // The engine's verdicts on the fault are waited for rather than sampled at an instant —
+            // the #437 shape of `chaos_src_binlog_blackhole`, where the gauge and the silence line
+            // are two statements and one read of each races the publication. Each keeps its own
+            // bound and its own "the fault never landed" claim.
             let m = f.eng.metrics.clone();
             wait_until(
-                "the engine to stop reporting the black-holed dump stream",
+                "the engine to stop reporting the reset dump stream",
                 FAULT,
                 || {
                     let m = m.clone();
@@ -1250,76 +1264,61 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
             .with_context(|| {
                 format!(
                     "the fault never landed: the engine still reported itself streaming through a \
-                 black-holed dump link after {} of silence across it",
+                     dump link that is killed the moment it opens, {} of it later",
                     FAULT.as_secs()
                 )
             })?;
-            wait_until(
-                "the silence detector to declare the stream dead",
-                FAULT,
-                || {
-                    let f = &f;
-                    async move { Ok(f.log_line("no binlog event or heartbeat")?.is_some()) }
-                },
-            )
-            .await
-            .with_context(|| {
-                format!(
-                "the fault never landed: {} of silence across the dump link and the engine never \
-                 logged 'no binlog event or heartbeat'",
-                FAULT.as_secs()
-            )
-            })?;
-            // And the loop is *working* on it: its first failed `Policy::CONNECT` run is its own words
-            // that it tried (`src/engine/stream.rs:772`, one line per run: a 20 s try plus the 30 s
-            // cap of `Policy::CONNECT`, so 90 s is two runs and the silence verdict before them).
-            // Without this the red half below could be a wedged engine and the test would prove
-            // nothing about the bound.
-            wait_until(
-            "the stream loop to report a failed connect run",
-            Duration::from_secs(90),
-            || {
-                let f = &f;
-                async move { Ok(f.log_line("binlog connect failed")?.is_some()) }
-            },
-        )
-        .await
-        .with_context(|| {
-            "the fault landed but the engine never said a word about retrying the dump link: the \
-             reproduction is not one — the wait below would then be watching a wedged loop, not \
-             a slow one"
-        })?;
-            let armed = reattach_sig(&f.eng, &mut from);
+            // And the loop is *working* on it, which is all the two waits below are allowed to lean
+            // on: one line of its own — the silence verdict (`no binlog event or heartbeat`,
+            // src/engine/stream.rs:908) or the per-round `binlog connect failed` (:772) — inside one
+            // whole `Policy::CONNECT` cycle. A loop wedged inside one call writes neither, and a
+            // wedged engine is not a slow one: the reproduction would be watching a hang and proving
+            // nothing about a bound. `stream_reconnect_*` is not the witness at this point because a
+            // round whose *connect* failed never reaches the round end that bumps it.
+            let armed = loop {
+                let armed = reattach_sig(&f.eng, &mut from);
+                if armed.statements > before.statements {
+                    break armed;
+                }
+                ensure!(
+                    t_arm.elapsed() < engine_bounds::connect_cycle(),
+                    "the fault landed on the dump link and the engine never said a word about it: \
+                     no re-attach line at all within {:?} (one whole `Policy::CONNECT` cycle) — a \
+                     stream loop silent for a cycle is wedged, and #346's waits would be watching a \
+                     hang, not a slow re-attach",
+                    engine_bounds::connect_cycle()
+                );
+                tokio::time::sleep(HARNESS_POLL).await;
+            };
             ensure!(
                 !armed.streaming,
-                "the engine attached again while the black hole was still armed"
+                "the engine attached again while every attempt to open the dump link was being \
+                 killed (rounds {}, lines {}): this is not the fault #346 is about",
+                armed.rounds,
+                armed.statements
             );
-            // --- one armed window, two waits on the same engine at the same instant: the bound
-            // #346 died on, and the bound that replaced it.
+            // --- one armed window, two waits on the one engine at the one instant: the bound #346
+            // died on, and the bound that replaced it.
             //
-            // The toxic is **not** removed when the waits start. It comes off only after the
-            // stream loop has published `heal_after` further rounds of its own — a round of a
-            // black-holed loop costs no less than `engine_bounds::silent_round_floor()` (one
-            // `BINLOG_CONNECT_TIMEOUT` attempt plus the cap wait the loop sleeps after a failed
-            // `Policy::CONNECT` run), so the heal lands strictly later than the fixed wall the old
-            // code stopped at, and the engine spends longer than `t_catchup()` alive, detached,
-            // and publishing its own attempts. That is the nightly's shape on demand: `soakchaos
-            // ::wait_streaming` on a tree where it is still that hard 180 s expires here (the red
-            // run of this PR is such a tree) while the engine's own numbers bring it streaming.
-            //
-            // Everything the two waits and the heal read is a clone taken here: the fixture's
+            // The toxic comes off only once the window is a poll of the wait under test past the old
+            // floor AND the loop has published two more rounds of its own since the waits began. The
+            // first condition is what makes the old wall die — it expires at exactly `t_catchup()`
+            // and the engine cannot attach while the link is killed — and the poll of margin is what
+            // makes that a fact instead of a race: without it the wall could still have a look at the
+            // gauge left after the heal. The second is what makes it the death of a bound on a
+            // *live* engine. Everything the three futures read is a clone taken here: the fixture's
             // `wait_streaming` holds the engine for its whole future, so the other two may not
-            // borrow it too (which is also why `Engine::wait_streaming_fixed` takes the metrics
-            // and the label rather than `&self`).
+            // borrow it too (which is also why `Engine::wait_streaming_fixed` takes the metrics and
+            // the label instead of `&self`).
             let floor = t_catchup();
             let stall = engine_bounds::stall(engine_bounds::default_target_timeout());
-            let round = engine_bounds::silent_round_floor();
-            let heal_after = floor.as_secs() / round.as_secs() + 1;
+            let cycle = engine_bounds::connect_cycle();
             let base = armed.statements;
-            let wall = {
+            let t0 = Instant::now();
+            let red = {
                 let (m, label) = (f.eng.metrics.clone(), f.eng.label.clone());
                 async move {
-                    let t = std::time::Instant::now();
+                    let t = Instant::now();
                     let r = Engine::wait_streaming_fixed(m, label, floor).await;
                     (r, t.elapsed())
                 }
@@ -1332,97 +1331,107 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
                     f.eng.log_path.clone(),
                 );
                 async move {
-                    let t = std::time::Instant::now();
                     let mut from = 0u64;
-                    // The rounds are the clock. The bound is only the valve: a loop that goes
-                    // silent on every witness for longer than the engine's own `stall` gets the
-                    // fault removed anyway, so the thing that fails is the wait under test, on its
-                    // own bound, and not this helper.
-                    let (healed, by_rounds) = loop {
+                    // The loop's own rounds are the clock; the cycle past the floor is only the
+                    // valve, so a loop that goes silent fails on the wait's own bound with the engine
+                    // still detached rather than here, in the helper that arms and unarms the fault.
+                    let (lines, wedged) = loop {
                         let sig = reattach_sig_of(&m, &log, &mut from);
-                        let by_rounds = sig.statements >= base + heal_after;
-                        if by_rounds || t.elapsed() > stall {
-                            break (t.elapsed(), by_rounds);
+                        let past =
+                            sig.statements >= base + 2 && t0.elapsed() > floor + HARNESS_POLL;
+                        if past || t0.elapsed() > floor + cycle {
+                            break (sig.statements, !past);
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(HARNESS_POLL).await;
                     };
-                    toxi.remove_toxic(&proxy, "black-hole").await?;
-                    Ok::<_, anyhow::Error>((healed, by_rounds))
+                    let healed = t0.elapsed();
+                    toxi.remove_toxic(&proxy, "reset-dump").await?;
+                    Ok::<_, anyhow::Error>((healed, lines, wedged))
                 }
             };
-            let (red, green, healed) = tokio::join!(wall, f.wait_streaming(), heal);
+            let green = f.wait_streaming();
+            let (red, green, healed) = tokio::join!(red, green, heal);
             let (red, expired) = red;
-            // 1. The premise, asserted rather than assumed: the old hard wall is what dies here,
-            // on an engine that is alive and working. Had it caught the engine, no re-attach of
-            // this shape could have timed out and #346's premise would need re-reading.
-            ensure!(
-                red.is_err(),
-                "the reproduction is not one: the fixed streaming bound of {floor:?} caught the \
-                 engine anyway ({expired:?}), so no re-attach of this shape could have timed out \
-                 — #346's premise needs re-reading. Underlying error: {red:#?}"
-            );
-            ensure!(
-                expired >= floor,
-                "the fixed wait gave up at {expired:?}, before its own bound of {floor:?}"
-            );
-            let (healed, by_rounds) = healed?;
+            let (healed, lines, wedged) = healed?;
             f.eng.check_alive()?;
+            let attached = reattach_sig(&f.eng, &mut from);
+            let attached_at = t0.elapsed();
+            // 1. The premise, asserted rather than assumed: a dead link that outlasted the old wall,
+            // a loop that kept publishing while the wall expired, and a wall that really did expire.
+            // If any of those is false the reproduction is not one and #346's premise needs
+            // re-reading — and the green half below must not be built on a hang.
             ensure!(
-                by_rounds,
-                "the loop published nothing for the whole {:?} `engine_bounds::stall` and the \
-                 fault came off on the valve, not on {} of its own rounds: the engine is wedged, \
-                 and #346's green half must not be built on one",
-                stall,
-                heal_after
+                !wedged,
+                "the stream loop published nothing for the whole {cycle:?} past the {floor:?} floor \
+                 and the fault came off on the valve, not on its own rounds: the engine is wedged, \
+                 and #346's green half must not be built on one"
             );
             ensure!(
                 healed > floor,
                 "the reproduction is not one: the link healed after {healed:?}, inside the \
                  {floor:?} the old wall allowed, so nothing here ever outran that bound"
             );
-            let stuck = reattach_sig(&f.eng, &mut from);
             ensure!(
-                stuck.statements >= base + heal_after && stuck.rounds > before.rounds,
-                "the stream loop published too little while the fixed bound expired: rounds \
-                 {} -> {}, re-attach lines {} -> {} — a loop that says nothing is a stalled \
-                 engine, and #346's green half must not be built on one",
-                before.rounds,
-                stuck.rounds,
-                before.statements,
-                stuck.statements
+                lines >= base + 2,
+                "the stream loop published too little while the fixed bound expired: re-attach \
+                 lines {base} -> {lines} — a loop that says nothing is a stalled engine"
+            );
+            ensure!(
+                red.is_err(),
+                "the reproduction is not one: the fixed streaming bound of {floor:?} caught the \
+                 engine anyway ({expired:?}), so no re-attach of this shape could have timed out — \
+                 #346's premise needs re-reading. Underlying error: {red:#?}"
+            );
+            ensure!(
+                expired >= floor,
+                "the fixed wait gave up at {expired:?}, before its own bound of {floor:?}"
             );
             ctx.log(format!(
-                "reproduced #346: the fixed streaming bound expired at {expired:?} on a live \
-                 engine that had ended {} round(s) and written {} re-attach line(s) since the \
-                 fault (applied {:?}); the black hole came off {healed:?} into the window — past \
-                 the {:?} the old wall allowed — and the loop attached on its {}th line(s)",
-                stuck.rounds - before.rounds,
-                stuck.statements - before.statements,
-                stuck.applied,
-                floor,
-                stuck.statements - before.statements,
+                "reproduced #346: the fixed streaming bound expired at {expired:?} on a live engine \
+                 that had written {} of its own re-attach line(s) and ended {} round(s) since the \
+                 fault (applied {:?}); the link stopped being killed {healed:?} into the window, \
+                 past the {floor:?} the old wall allowed",
+                attached.statements - before.statements,
+                attached.rounds - before.rounds,
+                attached.applied,
             ));
             // 2. The half that is red on a tree without the fix: `soakchaos::wait_streaming`, the
-            // wait the soak events use, called exactly as they call it. On `origin/main` this is
-            // where the run stops, with `timed out after 180s waiting for the engine streaming
-            // again` — the message of the nightly that started this.
+            // wait the soak's `crash` and `source_pause` events use, called exactly as they call it.
+            // On `origin/main` this is where the run stops — `timed out after 180s waiting for the
+            // engine streaming again`, the message of the nightly that started this — on a tree whose
+            // only difference from this branch is that one function (this PR's red run).
             green.with_context(|| {
                 format!(
-                    "the streaming wait the soak events use gave up on an engine that was only \
-                     reconnecting: it was detached for {healed:?} of this window at {} round(s) \
-                     and {} re-attach line(s), and the engine's own bound on a silent loop is \
-                     {stall:?} (engine_bounds::stall)",
-                    stuck.rounds, stuck.statements
+                    "the streaming wait the soak events use gave up on an engine that was only being \
+                     killed back from every attempt at the dump link: detached for {healed:?} of this \
+                     window at {} round(s) and {} re-attach line(s), and the engine's own bound on a \
+                     silent loop is {stall:?} (engine_bounds::stall)",
+                    attached.rounds, attached.statements
                 )
             })?;
+            ensure!(
+                attached_at >= healed,
+                "the engine reported itself streaming at {attached_at:?}, before the link stopped \
+                 being killed at {healed:?}: something attached through an armed fault, and then \
+                 neither wait measured what it thinks it measured"
+            );
+            ensure!(
+                attached_at - healed <= cycle,
+                "the engine took {:?} to attach after the link healed — more than one whole \
+                 `Policy::CONNECT` cycle ({cycle:?}): a healthy attach after a healed link is not the \
+                 tail #346 is about, so this is a different defect and a finding",
+                attached_at - healed
+            );
             ctx.log(format!(
-                "#346 green: streaming again with the engine's own bound, in a window whose \
-                 fixed wall died at {expired:?}"
+                "#346 green: streaming again {attached_at:?} into the window — {:?} after the link \
+                 healed, in a window whose fixed wall died at {expired:?}",
+                attached_at - healed
             ));
+
             finish(&ctx, &mut f, &mut w, "after the slow re-attach").await?;
             ensure!(
                 f.counter("full_rebuilds") == 0,
-                "a black-holed dump link cost {} whole rebuild(s) of the engine",
+                "a dump link killed on every attempt cost {} whole rebuild(s) of the engine",
                 f.counter("full_rebuilds")
             );
             Ok(())

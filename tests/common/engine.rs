@@ -4,6 +4,13 @@ use super::*;
 // Engine handle
 // ---------------------------------------------------------------------------------------------
 
+/// The interval every bounded wait in this harness polls at, named because #346's reproduction has
+/// to reason about it: a scenario that heals a fault *after* a wait's bound has passed must be past
+/// the bound **by at least one poll**, or the wait under demonstration still had a look at the state
+/// left and the "red" it is supposed to prove would be a race instead of a fact
+/// (`chaos_src_streaming_survives_a_slow_reattach`).
+pub const HARNESS_POLL: Duration = Duration::from_millis(50);
+
 /// An engine running `lazyview::engine::run` on its own runtime + thread.
 ///
 /// Dropping the handle kills the engine (like `kill -9`: its futures are dropped, its runtime shut
@@ -459,7 +466,7 @@ impl Engine {
                     self.log_path.display(),
                 );
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(HARNESS_POLL).await;
         }
     }
 
