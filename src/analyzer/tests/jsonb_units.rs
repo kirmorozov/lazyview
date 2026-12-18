@@ -138,21 +138,20 @@ fn a_jsonb_unit_computed_by_a_function_refuses_on_mysql_and_plans_on_postgresql(
     // key reads and not the function name: `JSON_OBJECT` is in the MySQL family's JSON-producing list
     // (`crate::dialect::mysql::JSON_PRODUCING`) in both views. This is the "a unit the keys reduce"
     // row of the docs table, seen from the JSON side.
-    for (sql, pg_sql) in [(
+    let (sql, pg_sql) = (
         "SELECT grp, JSON_OBJECT('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
         "SELECT grp, jsonb_build_object('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k",
-    )] {
-        assert!(
-            !matches!(planned(sql, Family::Mysql).mode, Mode::Full(_)),
-            "{sql} (MySQL): {:#?}",
-            planned(sql, Family::Mysql).mode
-        );
-        assert!(
-            !matches!(planned(pg_sql, Family::Postgres).mode, Mode::Full(_)),
-            "{pg_sql} (PostgreSQL): {:#?}",
-            planned(pg_sql, Family::Postgres).mode
-        );
-    }
+    );
+    assert!(
+        !matches!(planned(sql, Family::Mysql).mode, Mode::Full(_)),
+        "{sql} (MySQL): {:#?}",
+        planned(sql, Family::Mysql).mode
+    );
+    assert!(
+        !matches!(planned(pg_sql, Family::Postgres).mode, Mode::Full(_)),
+        "{pg_sql} (PostgreSQL): {:#?}",
+        planned(pg_sql, Family::Postgres).mode
+    );
 }
 
 /// The second refusal, the composite unit of G5: a `jsonb` **column** beside another key. MySQL

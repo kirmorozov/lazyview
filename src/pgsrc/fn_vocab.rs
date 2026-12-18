@@ -196,17 +196,23 @@ async fn deterministic_names_are_immutable_on_the_server() {
         let rows = db.rows(&sql).await.unwrap();
         db.cleanup().await;
         let mut found = std::collections::HashSet::new();
+        let mut wrong: Vec<String> = Vec::new();
         for r in &rows {
             let name = r[0].as_deref().unwrap_or_default().to_string();
             let vol = r[1].as_deref().unwrap_or_default().to_string();
             found.insert(name.clone());
-            assert_eq!(
-                vol, "i",
-                "{}: {name} is listed deterministic but one overload is provolatile='{vol}' \
-                 (a name-level allow-list promises EVERY overload is immutable)",
-                server.flavor
-            );
+            if vol != "i" {
+                wrong.push(format!("{name}={vol}"));
+            }
         }
+        // One report, every offender: the suite boots a server per run, so the leg names the
+        // whole false claim at once rather than one name per iteration.
+        assert!(
+            wrong.is_empty(),
+            "{}: listed deterministic but not immutable on the server (a name-level allow-list \
+             promises EVERY overload is 'i'): {wrong:?}",
+            server.flavor
+        );
         // The proof must not be vacuous: the core of the table is on every server.
         for core in ["lower", "upper", "md5", "abs", "round"] {
             assert!(
