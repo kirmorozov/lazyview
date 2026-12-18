@@ -10478,8 +10478,14 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
 ///
 /// Everything is judged at convergence: writers quiet, `wait_caught_up`, then the exact
 /// comparison (owner rule — no sleeps, and no state comparison mid-stream).
+///
+/// It takes the scenarios' lock ([`toxi::exclusive`]) like every chaos server scenario (#670):
+/// its writes land in the binlog a scenario holding a slow link reads at 500 B/s, which starved
+/// this test's own catch-up when the two ran side by side (mysql84, 2 test threads, seed
+/// 141592043213).
 #[test]
 fn chaos_cascade_budget_bounds_and_repairs() {
+    let _one = toxi::exclusive();
     scenario("chaos_casc_budget", |ctx| async move {
         cascade_budget_bounds_and_repairs(&ctx).await
     });
