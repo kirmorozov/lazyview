@@ -327,7 +327,7 @@ fn check(name: &str, got: &str) {
             if first_diff.is_none() {
                 first_diff = Some(i);
             }
-            if ids.len() < 10 && !ids.iter().any(|x| *x == last_id) {
+            if ids.len() < 10 && !ids.contains(&last_id) {
                 ids.push(last_id);
             }
         }
