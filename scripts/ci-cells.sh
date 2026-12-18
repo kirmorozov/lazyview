@@ -123,6 +123,14 @@ Cargo.lock                               full
 .github/workflows/nightly.yml            base
 scripts/scale-check.sh                   base
 scripts/throughput-check.sh              base
+# The regression half of the same report (nightly.yml guards with scripts/throughput-guard.sh and its
+# throughput-guard-report job opens the owner issue). Same scope for the same reason: no pull request
+# reaches the nightly, so `base` is the whole cost, and `lint` is where both self-tests run — the one of
+# the script (--self-test) and the one of the committed band (--validate-baseline). The baseline is
+# numbers a script generates and a human reviews in the diff: one line of it can stop gating anything
+# without failing any test, and those two lint steps are the only thing that says whether it gates.
+scripts/throughput-guard.sh              base
+scripts/throughput-baseline.tsv           base
 .github/*                                base
 .claude/*                                base
 # prose
@@ -2256,10 +2264,59 @@ src/totally_new_module.rs                 | full                                
     grep -qF -- "$want" <<<"$tp" \
       || err "the nightly throughput job lost '$want': the table, the trust gate, the release build, the engine it spawns, the rounds it promises, the three legs or the artifact -- the report a doc cites is exactly this list"
   done
+  # The REGRESSION half of the nightly (the owner's brief of 2026-12-13: "make sure mysql-like does not
+  # get any degradation" while the PostgreSQL source work lands). `throughput-check.sh` holds no rate at
+  # all, so a table that quietly halved would stay green forever; scripts/throughput-guard.sh is the
+  # check that can see it, and each of these pins is one way that check could stop guarding without a
+  # single test failing: no baseline path (nothing to compare), no `--legs` (gates nothing and prints
+  # green), no `--cells` (it would judge a run that was never trusted), no re-measure (a red on one draw
+  # — the noise rule is the whole reason 30 cells a night are usable), or no verdict in the artifact the
+  # report job downloads (the owner would be told nothing). ONE step, by lv-super's ruling of 2026-12-13:
+  # the guard drives its own second draw, so a workflow that grew a second measure-and-guard pass here
+  # would be the design being wrong twice.
+  for want in 'scripts/throughput-guard.sh' '--baseline scripts/throughput-baseline.tsv' \
+              '--cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv"' \
+              '--legs "${{ matrix.leg }}"' '--verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict"' \
+              '--issue-body' 'if: ${{ !cancelled() }}' \
+              '--remeasure-cmd' 'tee "$LV_GUARD_REMEASURE_LOG"' \
+              'tmp/out/ci-test-logs/'; do
+    grep -qF -- "$want" <<<"$tp" \
+      || err "the nightly throughput job lost '$want': the guard, the committed band it gates on, the cells of the run it may judge, the leg it gates, the verdict the report job reads, or the second independent draw a red needs -- a guard that lost one of these still prints green"
+  done
+  # The report job: the red's only route to an owner. Advisory jobs that darken no gate are invisible
+  # unless their finding arrives as an issue, so this pins the issue side of the contract (one label,
+  # the one open issue, `issues: write` on this job alone) and the two lint steps that keep the guard
+  # and the committed baseline honest.
+  local tgr tgr_if
+  tgr=$(awk '/^  throughput-guard-report:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl" 2>/dev/null)
+  [ -n "$tgr" ] || err "$nl has no throughput-guard-report job: a confirmed regression would darken a step of a continue-on-error job and reach no owner (the brief: a red needs an owner)"
+  grep -qF -- 'scripts/throughput-guard.sh --report guard-out' <<<"$tgr" \
+    || err "the throughput-guard-report job does not ask the script what it found (--report): the decision of what counts as reportable has a self-test, and it is not in the workflow's bash"
+  grep -qF -- 'pattern: throughput-*' <<<"$tgr" \
+    || err "the throughput-guard-report job downloads no throughput-* artifacts: it would report on the verdicts of runs that never uploaded them"
+  grep -qF -- 'gh issue create' <<<"$tgr" \
+    || err "the throughput-guard-report job opens no issue: a confirmed regression that nobody is told about is a guard that stopped guarding"
+  grep -qF -- 'gh issue comment' <<<"$tgr" \
+    || err "the throughput-guard-report job never comments on an open issue: a weeks-long regression would open one issue a night"
+  grep -qF -- '      issues: write' <<<"$tgr" \
+    || err "the throughput-guard-report job has no issues: write: it cannot open the issue it exists for"
+  grep -qF -- '    needs: [throughput]' <<<"$tgr" \
+    || err "the throughput-guard-report job does not need throughput: it would read artifacts of a run that measured nothing"
+  # positive pin, not a substring ban: this job's `if` EXCLUDES pull requests in so many words, so the
+  # string pull_request has to appear — what must not drift is the exclusion itself (and `on:` of this
+  # workflow has no pull_request trigger at all, which the rule above already pins).
+  tgr_if=$(awk '/^  throughput-guard-report:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
+  grep -qF -- "github.event_name != 'pull_request'" <<<"$tgr_if" \
+    || err "the throughput-guard-report job no longer excludes pull requests (its if is [$tgr_if]): no pull request runs the nightly, and a branch's numbers are not a baseline of anything"
+  for want in 'scripts/throughput-guard.sh --self-test' 'scripts/throughput-guard.sh --validate-baseline scripts/throughput-baseline.tsv'; do
+    grep -qF -- "$want" "$CI_YML" \
+      || err "ci.yml's lint job lost '$want': the band's rules and the committed baseline's self-consistency are proven nowhere else, and both fail silently (a guard that gates nothing prints green)"
+  done
   # the two files of the report cost a pull request the base jobs (they run no pull request job at all),
   # and the suite keeps its real correctness gate in the cells (a nightly that goes quiet must not be
   # able to hide a broken throughput suite).
-  for want in "$nl" scripts/throughput-check.sh scripts/scale-check.sh; do
+  for want in "$nl" scripts/throughput-check.sh scripts/scale-check.sh scripts/throughput-guard.sh \
+              scripts/throughput-baseline.tsv; do
     pin_u=$(select_units "$want")
     [ "$pin_u" = base ] \
       || err "$want selects [$pin_u]: the nightly reports run no pull request job, so the base jobs are the whole cost a change to them may cause -- widened, a typo in a report costs the comprehensive matrix; narrowed to none, scripts/throughput-check.sh --self-test stops running (lint is where it runs)"
