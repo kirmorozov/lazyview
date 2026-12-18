@@ -145,7 +145,13 @@ impl Engine {
     ///   stopped between statements leaves each unit with its old rows or with its new ones, never
     ///   with neither. The redo writes the same units with the same idempotent statements, which is
     ///   what makes it a redo and not a second copy of the world; the leg that puts the panic between
-    ///   two committed chunks is `reg_panic_mid_chunk_write_is_redone`.
+    ///   two committed chunks is `reg_panic_half_way_through_the_writes_is_written_again`.
+    /// * **A chunk the refresh core was holding in flight.** The core's executor answers every job it
+    ///   took, so a job whose frame unwound is answered by the boundary that caught it
+    ///   ([`Engine::run_dedup_job`]): `JobResult::failed`, which puts the chunk back to pending for
+    ///   the lane's own backoff. Its items were never the unwound frame's to lose, so the chunk is
+    ///   neither dropped nor applied twice — and the rebuild this funnels to re-derives the rows the
+    ///   half-run chunk may have written.
     /// * **A version mid-swap.** A build still in the slot goes to [`Self::next_failed`] (the swap
     ///   arm's caller), which aborts its task, hands its changes back to the live version and drops
     ///   the shadow it was writing. A version a task owns rather than the loop is answered by the rule

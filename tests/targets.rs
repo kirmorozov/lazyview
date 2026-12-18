@@ -1169,16 +1169,48 @@ fn targets_pg_panic_recovery() {
             .with_targets("pg");
             add_views(&mut c, std::slice::from_ref(&spec)).await?;
             let mut env = target_env(&[("pg", &pgdb.dsn)]);
+            // `skip` of 6 lets the start's own rounds through (a build, the catch-up of what it
+            // buffered and the round that applied the seed each call the op, and how many a start
+            // makes is not what this leg measures); every row the loop below inserts is one more
+            // round for the view, and `fire` of 1 makes it one panic — the round after the rebuild
+            // is unhooked.
             env.push((
                 "LAZYVIEW_TEST_PANIC_VIEW".to_string(),
-                "/*boom*/:refresh".to_string(),
+                "/*boom*/:refresh:6".to_string(),
             ));
             let mut eng = ctx.start_engine(&src, &ov_refs(&env))?;
             wait_ready(&mut c, &mut eng, &["links"], t_ready()).await?;
 
-            // A change, so the view has a round to run: that round is the one the hook panics.
-            exec(&mut c, "INSERT INTO items VALUES (5, 1, 3.25)").await?;
-            let row = wait_state(&mut c, &mut eng, "links", "error", t_catchup()).await?;
+            // Changes until the armed round arrives: the error row is caught as it appears, not
+            // after the view has already recovered from it (a caught panic waits one backoff).
+            let mut ids = 100i64;
+            let t = std::time::Instant::now();
+            let row = 'watch: loop {
+                eng.check_alive()?;
+                ids += 1;
+                exec(
+                    &mut c,
+                    &format!("INSERT INTO items VALUES ({ids}, 1, 3.25)"),
+                )
+                .await?;
+                for _ in 0..60 {
+                    if let Some(r) = view_state(&mut c, "links")
+                        .await?
+                        .into_iter()
+                        .find(|r| r.state == "error")
+                    {
+                        break 'watch r;
+                    }
+                    // The cadence the harness's own waits poll at; the row stands for one re-plan's
+                    // backoff, which is longer than a turn of this loop.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                ensure!(
+                    t.elapsed() < t_catchup(),
+                    "the hook never panicked this view's refresh after {ids} changes: log {}",
+                    eng.log_path.display()
+                );
+            };
             ensure!(
                 row.last_error
                     .as_deref()
