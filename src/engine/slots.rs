@@ -364,7 +364,7 @@ pub(super) mod tests {
             targets: vec!["t1".to_string()],
             dirty: ViewDirty::for_aliases(plan.aliases.len()),
             generation: 1,
-            task: idle_task(),
+            task: idle_task().into(),
             done: None,
             partial: false,
             catch_up: false,
@@ -420,6 +420,9 @@ pub(super) mod tests {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            // The panic hook's counters: the helper's slots are used by tests that never arm
+            // `LAZYVIEW_TEST_PANIC_VIEW`, and `Engine::test_panic_take` is the only reader.
+            test_panics: [(0, 0); 5],
             whole_refusals: 0,
             replan_after: false,
             rebuild_asked: None,
@@ -529,6 +532,79 @@ pub(super) mod tests {
             let e = crate::testutil::pg_answered(code, "the fake server answered").await;
             assert_eq!(server_gone(&e), gone, "SQLSTATE {code}: {e:#}");
         }
+    }
+
+    /// The version's task goes with the version, in every direction (`VersionTask`'s `Drop`): a
+    /// version that leaves the slot without being applied must not leave its task behind to rename
+    /// the shadow it was writing. The teardown sites (`retire_slot`, `Engine::next_failed`, the
+    /// slot's teardown) all asked for the abort by hand; what no call site can be blamed for is the
+    /// flush's panic boundary unwinding out of `finish_next` with the version already taken out of
+    /// the slot — so the rule is on the handle, and this test drops a version whose task is at work
+    /// with nothing but the drop in between.
+    #[test]
+    fn a_version_dropped_while_its_task_works_aborts_that_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // A runtime kept alive for the task: as in the floor tests, a runtime that goes takes its
+        // tasks with it, which would read as the very thing this asserts.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime for a version's task");
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+
+        // A build still at work: it says so, and waits. Nothing that is coming to it is asked for
+        // by the test — an aborted future is dropped where it waits, so the guard's `Drop` is the
+        // only thing that can put the flag back, and a task that finished by itself is ruled out.
+        let running = Arc::new(AtomicBool::new(false));
+        let h = {
+            let running = running.clone();
+            struct Stopped(Arc<AtomicBool>);
+            impl Drop for Stopped {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            rt.spawn(async move {
+                running.store(true, Ordering::SeqCst);
+                let _stopped = Stopped(running.clone());
+                std::future::pending::<()>().await;
+            })
+        };
+
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.task = h.into();
+        rt.block_on(async {
+            while !running.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(running.load(Ordering::SeqCst), "the task never started");
+
+        // The version leaves the slot: `drop`, and nothing else.
+        drop(n);
+        // An abort is a request, so the runtime has to poll the task once more for it to land;
+        // bounded, and the assertion is the flag, not the count of rounds.
+        let done = rt.block_on(async {
+            for _ in 0..10_000u32 {
+                if !running.load(Ordering::SeqCst) {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+            false
+        });
+        assert!(
+            done,
+            "the task of a dropped version was still running: nothing aborted it"
+        );
+        assert!(!running.load(Ordering::SeqCst));
+
+        // And the ordinary case stays ordinary: the report is what ends a version, so by the time
+        // a version leaves the slot its task has returned, and asking then is ignored rather than
+        // a panic or a wait (which is why the drop may sit on a path that must not block).
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.task = idle_task().into();
+        drop(n);
     }
 
     /// The connect of a build to a source that accepts and then says nothing: gone for the view, and
