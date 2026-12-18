@@ -104,11 +104,57 @@ impl Capture {
 }
 
 /// An exporter whose collector is not there: every export fails, which the module must survive.
-#[derive(Default, Debug)]
-struct Unreachable;
+/// Every attempt is also signalled on a channel ([`Attempted::await_attempt`]): the counter a
+/// failed export leaves behind is written by the batch worker's thread after `export` returns
+/// (#496), so a test asserting it waits for the attempt itself — the worker's arrival at the
+/// collector — instead of reading the counter on any assumption about when the runner lets that
+/// thread run (#604).
+#[derive(Debug)]
+struct Unreachable {
+    attempted_tx: std::sync::mpsc::Sender<()>,
+    attempted_rx: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Default for Unreachable {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            attempted_tx: tx,
+            attempted_rx: Some(rx),
+        }
+    }
+}
+
+impl Unreachable {
+    /// Detaches the test-side handle of the attempt signal (the exporter keeps the sending half);
+    /// call it before the exporter is handed to a window, which moves it.
+    fn take_attempts(&mut self) -> Attempted {
+        Attempted(
+            self.attempted_rx
+                .take()
+                .expect("the attempt handle is taken once, before the window"),
+        )
+    }
+}
+
+/// The test-side end of [`Unreachable`]'s attempt signal ([`Unreachable::take_attempts`]).
+struct Attempted(std::sync::mpsc::Receiver<()>);
+
+impl Attempted {
+    /// Waits up to `cap` for a failed export attempt to reach the collector. `recv_timeout` is
+    /// the event itself — the worker's own thread sends when it gets there — so this waits on
+    /// the worker running, bounded by `cap` as a hang-guard for one that never will; how long
+    /// the runner takes to let it run is the runner's (#604).
+    fn await_attempt(&self, cap: Duration) -> bool {
+        self.0.recv_timeout(cap).is_ok()
+    }
+}
 
 impl SpanExporter for Unreachable {
     async fn export(&self, _batch: Vec<SpanData>) -> OTelSdkResult {
+        // The send is the worker saying "I am here and this attempt is real", on the worker's
+        // own thread, before the failure it must not hide.
+        let _ = self.attempted_tx.send(());
         Err(OTelSdkError::InternalFailure("connection refused".into()))
     }
 }
@@ -142,6 +188,16 @@ const END_BOUND: Duration = Duration::from_secs(1);
 const CONVERGE_CAP: Duration = Duration::from_secs(5);
 const CONVERGE_POLL: Duration = Duration::from_millis(10);
 
+/// How long a test lets the batch worker take to run an export attempt at all. This caps the
+/// waits whose subject is the worker showing up — an attempt arriving on [`Unreachable`]'s
+/// signal, a recording landing in [`Held`] — and unlike [`CONVERGE_CAP`], which bounds the read
+/// of a state a signal has already put past its writer, it is a hang-guard for a worker that
+/// will never run, not a timing promise about the scheduler: a runner under load may keep the
+/// worker's thread unscheduled as long as it likes, and when the whole budget the two #604 tests
+/// had — one flush attempt (the SDK's 5 s), one shutdown attempt (3 s) and a [`CONVERGE_CAP`]
+/// poll — expired that way, they failed on 5/30 and 3/30 of the heavy parallel runs.
+const ATTEMPT_CAP: Duration = Duration::from_secs(120);
+
 /// A batch `schedule_delay` far beyond any test's lifetime, for the one test whose claim is that the
 /// worker has *not* exported yet: on a runner that keeps this test's threads off the CPU for seconds
 /// at a time, even the shipped [`config::BATCH_SCHEDULE_DELAY`] can fall due mid-test and export the
@@ -161,8 +217,16 @@ const HOLD_SCHEDULE: Duration = Duration::from_secs(600);
 /// at convergence, and the fix for #505, where `export_errors` was read as though the flush that
 /// triggered the attempt had also completed it. `false` out of here is the assertion failing, not a
 /// run that was cut short.
-fn wait_until(mut done: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + CONVERGE_CAP;
+fn wait_until(done: impl FnMut() -> bool) -> bool {
+    wait_until_for(done, CONVERGE_CAP)
+}
+
+/// The body of [`wait_until`], for a wait that bounds itself differently: a wait on the worker
+/// producing its own signal passes [`ATTEMPT_CAP`], because the thing awaited is the worker running
+/// at all — which the runner may delay as long as it likes — and the bound is the hang-guard for
+/// a worker that never will, not a scheduling promise.
+fn wait_until_for(mut done: impl FnMut() -> bool, cap: Duration) -> bool {
+    let deadline = std::time::Instant::now() + cap;
     loop {
         if done() {
             return true;
@@ -223,14 +287,25 @@ impl Held {
     /// asserts on them after a flush has to wait for the condition rather than trust the flush
     /// (#505). `true` when they arrived; the assertions that follow say what did not.
     fn wait_until_reached(&self, want: usize) -> bool {
-        wait_until(|| {
-            self.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .threads
-                .len()
-                >= want
-        })
+        self.wait_until_reached_within(want, CONVERGE_CAP)
+    }
+
+    /// [`Held::wait_until_reached`] with the bound the caller chooses: for the waits whose subject
+    /// is the worker running the export at all, this recording is the fake collector's own signal
+    /// and the bound is [`ATTEMPT_CAP`] — the hang-guard for a worker that never runs, not a promise
+    /// about when the scheduler will (#604).
+    fn wait_until_reached_within(&self, want: usize, cap: Duration) -> bool {
+        wait_until_for(
+            || {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .threads
+                    .len()
+                    >= want
+            },
+            cap,
+        )
     }
 
     /// Lets every held export finish. A test calls this before the provider is shut down, so the
@@ -1172,7 +1247,20 @@ fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
             } // `end` is Drop: the moment a simple processor would have exported here.
             first.open();
             second.open();
-            flush();
+            flush(); // the trigger; the request outlives any capped wait for the answer it earns
+            // Wait on the fake collectors' own signal: each worker records the batch it was
+            // given — thread and spans — on its own thread before the (here already open) gate,
+            // so this waits on the recording arriving, bounded by `ATTEMPT_CAP`: the hang-guard
+            // for a worker that never runs at all. `flush`'s answer is bounded by the SDK and
+            // promises nothing either way, and waiting that answer plus a 5 s poll out is the
+            // time-based wait that expired on 3/30 heavy parallel runs (#604). What each entry
+            // must have received is held by the assertions that follow.
+            let reached = first.wait_until_reached_within(1, ATTEMPT_CAP)
+                && second.wait_until_reached_within(1, ATTEMPT_CAP);
+            assert!(
+                reached,
+                "a `simple` entry's batch worker never exported the span to its own exporter"
+            );
             // Read inside the window: `with_plan`'s trailing reset takes the provider, the notes and
             // the installer's report with it.
             Run {
@@ -1183,8 +1271,8 @@ fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
     );
 
     for (which, held) in [("first", &first), ("second", &second)] {
-        // Both entries' exports are the batch worker's, and the flush above only waited for that
-        // worker to answer (#505): take each entry's state once it has been reached.
+        // The wait in the window already took each worker's own recording, so this ends at
+        // once; it stays so the failure below keeps its per-entry wording (#505, #604).
         held.wait_until_reached(1);
         let names = held.names();
         assert!(
@@ -1579,7 +1667,8 @@ fn the_provider_resource_reaches_the_exporter_through_the_wrappers() {
 /// sees, and never a log line per batch.
 #[test]
 fn a_dead_collector_changes_nothing_about_the_run() {
-    let dead = Unreachable;
+    let mut dead = Unreachable::default();
+    let attempted = dead.take_attempts();
     with_telemetry(&host(), dead, || {
         for i in 0..50 {
             let mut s = span(span::VIEW_FLUSH, |a| a.u64(attr::EPOCH, i));
@@ -1590,17 +1679,28 @@ fn a_dead_collector_changes_nothing_about_the_run() {
             span(span::VIEW_REFRESH, |_| {}).sampled(),
             "a failing exporter never takes the pipeline down"
         );
-        // The counter is the worker thread's to write (#496), so ask for the batch's turn, take the
-        // exit path, and read the count only once it is there. `flush`'s answer is the SDK saying
-        // the worker got through the attempt; `shutdown` is what a run's exit actually does, and it
-        // gives up on the worker after `FLUSH_TIMEOUT` and says nothing about it — which is how
-        // #505 was read: an attempt still owed by the worker, and a counter of 0 on this thread.
-        flush();
-        shutdown();
+        // The counter is the worker thread's to write (#496), and it is written after the
+        // collector answers — here with a failure — so this waits on the attempt itself, which
+        // the fake collector signals from the worker's own thread. The runner may take as long
+        // as it likes to let that thread run, and no SDK-bounded attempt budget can promise it
+        // one way or the other: waiting `flush` + `shutdown` + a 5 s poll out instead is how
+        // this assertion went red on 5/30 heavy parallel runs (#604), after #505 had already
+        // taught the test not to trust the flush's issuing.
+        flush(); // the trigger; the request outlives any capped wait for the answer it earns
+        assert!(
+            attempted.await_attempt(ATTEMPT_CAP),
+            "the failed export was never attempted: the batch worker never reached the collector"
+        );
+        // Past the signal, the count follows within the same thread's next instructions — a
+        // bounded read of a condition the signal has put underway (the #505 shape), never an
+        // observation window. The assertion is what says when it still does not.
         assert!(
             wait_until(|| export_errors() > 0),
             "the failed exports are counted (the WARN they carry is rate-limited)"
         );
+        // `shutdown` is what a run's exit actually does; the worker is running by now, so its
+        // drain is the exit path taken for real — not the giving-up path #505 was read on.
+        shutdown();
     });
 }
 
