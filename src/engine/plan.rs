@@ -56,6 +56,24 @@ pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
     }
 }
 
+/// A function-catalog read that failed, logged exactly once per catalog per process: the
+/// least-privilege source user has no grant on `mysql.*` (`docker/initdb/01-lazyview.sql`), so
+/// the `mysql.func` read denies on every plan of every view that calls a function, and a warning
+/// per plan would bury the log (G8: the denial used to be swallowed by `unwrap_or_default()` and
+/// a loadable UDF read as "no UDFs exist"). Correctness does not depend on the read: the
+/// analyzer's deterministic allow-list (`crate::analyze::expr::scan_exprs`, advisor R8) treats
+/// any called name it does not know as non-deterministic, so an unreadable catalog costs only
+/// the sharper "loadable function" refusal wording, never a false-deterministic plan.
+fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err: &anyhow::Error) {
+    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!(
+            "function catalog `{catalog}` is not readable by the source user ({err:#}): a call to \
+             a name that is not a built-in lazyview knows to be deterministic is planned as a \
+             full rebuild, not refused as a loadable function"
+        );
+    }
+}
+
 impl Engine {
     // ---------------------------------------------------------------- definitions & planning
 
@@ -186,22 +204,50 @@ impl Engine {
         // Stored / loadable functions read tables lazyview cannot see.
         let calls = analyze::function_calls(&parsed.query);
         if !calls.is_empty() {
-            let routines: Vec<(String, String)> = self
+            // G8: a failed catalog read is NOT an empty catalog. The engine's least-privilege
+            // source user has no grant on `mysql.*` (`docker/initdb/01-lazyview.sql`), so the
+            // `mysql.func` read denies for it on every plan: `unwrap_or_default()` here used to
+            // turn that denial into "no UDFs exist" and a loadable function was accepted as
+            // deterministic (advisor G8(c)). An unreadable catalog is now kept distinct from an
+            // empty one: names cannot be identified through it, and a call whose name is not a
+            // built-in lazyview knows to be deterministic is planned as a full rebuild by
+            // `analyze::expr::scan_exprs` (the allow-list, R8) — the safe side, never accepted.
+            // The reads only sharpen the refusal text ("loadable/stored function"), so a denial
+            // is logged once per process (`catalog_denied_once`), not swallowed.
+            static ROUTINES_DENIED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            static FUNC_DENIED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let routines: Option<Vec<(String, String)>> = match self
                 .src
                 .run(async |c| Ok(c.query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'").await?))
                 .await
-                .unwrap_or_default();
-            let udfs: Vec<String> = self
+            {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    catalog_denied_once(&ROUTINES_DENIED, "information_schema.ROUTINES", &e);
+                    None
+                }
+            };
+            let udfs: Option<Vec<String>> = match self
                 .src
                 .run(async |c| Ok(c.query("SELECT CAST(name AS CHAR) FROM mysql.func").await?))
                 .await
-                .unwrap_or_default();
+            {
+                Ok(u) => Some(u),
+                Err(e) => {
+                    catalog_denied_once(&FUNC_DENIED, "mysql.func", &e);
+                    None
+                }
+            };
             for (sch, f) in &calls {
                 let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
                 let stored = routines
-                    .iter()
-                    .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f));
-                let udf = udfs.iter().any(|u| u.eq_ignore_ascii_case(f));
+                    .as_ref()
+                    .is_some_and(|r| r.iter().any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f)));
+                let udf = udfs
+                    .as_ref()
+                    .is_some_and(|u| u.iter().any(|x| x.eq_ignore_ascii_case(f)));
                 if stored || udf {
                     bail!(
                         "view calls {} function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct",
