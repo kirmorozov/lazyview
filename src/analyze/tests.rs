@@ -3470,7 +3470,10 @@ fn g8_common_deterministic_functions_stay_incremental() {
     for sql in [
         "SELECT lower(name), upper(name), md5(name), abs(id), round(id) FROM t",
         "SELECT replace(name, 'a', 'b'), substr(name, 1, 3), ltrim(name) FROM t",
-        "SELECT to_jsonb(id), jsonb_build_object('i', id) FROM t",
+        // The jsonb READERS the live leg proves immutable; the builders (`to_jsonb`,
+        // `jsonb_build_object`) answer STABLE on the server and are refused as unknown.
+        "SELECT jsonb_extract_path(id, 'a'), jsonb_extract_path_text(id, 'a') FROM t",
+        "SELECT array_length(string_to_array(name, ','), 1) FROM t",
         "SELECT g, string_agg(name, ',') FROM t GROUP BY g",
         "SELECT g, array_agg(id) FROM t GROUP BY g",
     ] {
@@ -3492,6 +3495,22 @@ fn g8_common_deterministic_functions_stay_incremental() {
         reason
             .as_deref()
             .is_some_and(|r| r.starts_with("unknown function TO_CHAR")),
+        "{reason:?}"
+    );
+    // The jsonb builders are STABLE on the server (the live leg measured `provolatile = 's'` on
+    // every one of them): refused as unknown by name, not accepted, until overload resolution.
+    let (reason, _) = scan_pg("SELECT to_jsonb(id) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function TO_JSONB")),
+        "{reason:?}"
+    );
+    let (reason, _) = scan_pg("SELECT jsonb_build_object('i', id) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function JSONB_BUILD_OBJECT")),
         "{reason:?}"
     );
 }

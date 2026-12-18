@@ -228,7 +228,6 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "DEGREES",
     "DIV",
     "EXP",
-    "FACTORIAL",
     "FLOOR",
     "GCD",
     "LCM",
@@ -247,13 +246,13 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "SQRT",
     "TAN",
     "TRUNC",
-    // strings: immutable text transformations.
+    // strings: immutable text transformations. (`LENGTH` is absent: its `timestamptz` overloads
+    // count characters in the TimeZone-dependent rendering and answer STABLE — the live leg.)
     "ASCII",
     "BTRIM",
     "CHR",
     "INITCAP",
     "LEFT",
-    "LENGTH",
     "LOWER",
     "LPAD",
     "LTRIM",
@@ -285,32 +284,27 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     // hashes of the text representation (index-internal helpers, immutable).
     "HASHTEXT",
     "HASHTEXTEXTENDED",
-    // json / jsonb: pure builders, readers and conversions.
+    // json / jsonb readers and conversions — only the names the live leg proves `i` on EVERY
+    // overload. The builders are NOT here: `json_build_object`, `jsonb_build_object`,
+    // `json_build_array`, `jsonb_build_array`, `to_json`, `to_jsonb`, `row_to_json`, `json_agg`
+    // and `jsonb_agg` answer STABLE on the server (`provolatile='s'`, measured per overload by
+    // `crate::pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server` — their output
+    // depends on the type-output catalog), so a name-level allow-list must refuse them until the
+    // classifier resolves overloads; `json_object_keys`/`jsonb_object_keys` are set-returning.
     "JSON_ARRAY_LENGTH",
-    "JSON_BUILD_ARRAY",
-    "JSON_BUILD_OBJECT",
     "JSON_EXTRACT_PATH",
     "JSON_EXTRACT_PATH_TEXT",
-    "JSON_OBJECT",
-    "JSON_OBJECT_KEYS",
     "JSON_STRIP_NULLS",
     "JSON_TYPEOF",
     "JSONB_ARRAY_LENGTH",
-    "JSONB_BUILD_ARRAY",
-    "JSONB_BUILD_OBJECT",
     "JSONB_EXTRACT_PATH",
     "JSONB_EXTRACT_PATH_TEXT",
-    "JSONB_OBJECT_KEYS",
     "JSONB_TYPEOF",
-    "ROW_TO_JSON",
-    "TO_JSON",
-    "TO_JSONB",
     // arrays (non-set-returning members only: the SRFs are never here).
     "ARRAY_LENGTH",
     "ARRAY_LOWER",
     "ARRAY_POSITION",
     "ARRAY_UPPER",
-    "ARRAY_TO_STRING",
     "STRING_TO_ARRAY",
     // conditionals the parser may hand over as calls.
     "COALESCE",
@@ -324,8 +318,6 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "BOOL_OR",
     "COUNT",
     "EVERY",
-    "JSON_AGG",
-    "JSONB_AGG",
     "JSONB_OBJECT_AGG",
     "MAX",
     "MIN",
@@ -472,8 +464,6 @@ pub(crate) const COMMON_KIND_FUNCTIONS: &[&str] = &["COALESCE", "GREATEST", "LEA
                     // readers are the PostgreSQL arm of `crate::dialect::json_producing`, this
                     // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const JSON_PRODUCING: &[&str] = &[
-    "JSONB_BUILD_OBJECT",
-    "JSONB_BUILD_ARRAY",
     "JSONB_SET",
     "JSONB_SET_LAX",
     "JSONB_INSERT",
@@ -482,10 +472,8 @@ pub(crate) const JSON_PRODUCING: &[&str] = &[
     "JSONB_MERGE_PATCH",
     "JSONB_MERGE_PRESERVE",
     "JSONB_STRIP_NULLS",
-    "JSONB_AGG",
     "JSONB_OBJECT",
     "JSONB_PRETTY",
-    "TO_JSONB",
     "JSONB",
 ];
 
@@ -1332,7 +1320,10 @@ mod tests {
             );
         }
         // P6 witnesses these are NOT immutable across every overload: a name-level allow-list
-        // would be false until the classifier resolves overloads (S5d-2/PR2).
+        // would be false until the classifier resolves overloads (S5d-2/PR2). The json/jsonb
+        // builders and conversions, `array_to_string` and `length` join them on the live leg's
+        // word (`provolatile = 's'` on some overload, measured on pg17): their output depends on
+        // the type-output catalog, so the server itself calls them STABLE.
         for name in [
             "DATE_TRUNC",
             "TO_CHAR",
@@ -1341,6 +1332,19 @@ mod tests {
             "LEAST",
             "CURRENT_SETTING",
             "GENERATE_SERIES",
+            "JSON_BUILD_OBJECT",
+            "JSON_BUILD_ARRAY",
+            "JSONB_BUILD_OBJECT",
+            "JSONB_BUILD_ARRAY",
+            "TO_JSON",
+            "TO_JSONB",
+            "ROW_TO_JSON",
+            "JSON_AGG",
+            "JSONB_AGG",
+            "ARRAY_TO_STRING",
+            "LENGTH",
+            "JSON_OBJECT_KEYS",
+            "JSONB_OBJECT_KEYS",
         ] {
             assert!(
                 !DETERMINISTIC.contains(&name),
@@ -1354,8 +1358,10 @@ mod tests {
             "MD5",
             "ABS",
             "ROUND",
-            "TO_JSONB",
-            "JSONB_BUILD_OBJECT",
+            "JSONB_EXTRACT_PATH",
+            "JSONB_EXTRACT_PATH_TEXT",
+            "STRING_TO_ARRAY",
+            "JSON_STRIP_NULLS",
         ] {
             assert!(DETERMINISTIC.contains(&name), "{name} must be allowed");
         }
