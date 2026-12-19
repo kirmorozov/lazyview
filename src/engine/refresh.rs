@@ -1082,7 +1082,12 @@ impl Engine {
             // one row and says nothing, a window whose windows share no PARTITION BY is the size of
             // the view and says this line ([`crate::engine::sweep::note_whole_read_size`]).
             let chunk = self.cfg.query_chunk;
-            sweep::note_whole_read_size(plan, rows.len(), chunk, &mut self.slots[i].loud_global_read);
+            sweep::note_whole_read_size(
+                plan,
+                rows.len(),
+                chunk,
+                &mut self.slots[i].loud_global_read,
+            );
             work.source_queries += 1;
             // Converted once for the chunk and shared by every target of it (`Prepared` is
             // immutable, `diff` only reads it), as the supervisor's chunk op does.
