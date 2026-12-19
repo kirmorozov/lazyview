@@ -3817,7 +3817,9 @@ mod tests {
         );
         assert!(is_refusal(&verdict), "and a real refusal stays one");
         // An error that is not the server's answer at all (a lost link) is never either.
-        let lost = anyhow::Error::new(mysql_async::Error::Io(std::io::Error::other("gone")));
+        let lost = anyhow::Error::new(mysql_async::Error::Io(mysql_async::IoError::Io(
+            std::io::Error::other("gone"),
+        )));
         assert!(!is_duplicate_name(&lost) && !is_online_log_full(&lost));
     }
 }
