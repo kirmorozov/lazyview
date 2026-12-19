@@ -2628,6 +2628,10 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "1"
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
+          # idx_late_dup_online_log_overflow_stays_pending (#809) changes GLOBAL
+          # innodb_online_alter_log_max_size for a few seconds and restores it (tests/common/globals.rs);
+          # this step runs the binary one test at a time, so no other suite shares the window.
+          LAZYVIEW_TEST_GLOBAL_ONLINE_LOG: "1"
         run: |
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
           set +o pipefail
@@ -3723,6 +3727,9 @@ jobs:
           LAZYVIEW_TEST_STRICT: "idx_"
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
+          # The #809 1799 case also runs on this cell (its source is mysql84): same opt-in as the
+          # shard-d indexes step, which restores the GLOBAL it changes.
+          LAZYVIEW_TEST_GLOBAL_ONLINE_LOG: "1"
         run: |
           set +o pipefail
           mkdir -p "$LV_TEST_LOGS"
