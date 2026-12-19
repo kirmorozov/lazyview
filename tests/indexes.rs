@@ -14761,7 +14761,8 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
         );
         let rows = view_state(&mut sc, V).await?;
         ensure!(
-            rows.iter().any(|r| r.state == "ready" && r.target.as_deref() == Some("pg")),
+            rows.iter()
+                .any(|r| r.state == "ready" && r.target.as_deref() == Some("pg")),
             "#809: the view is not `ready` on the PostgreSQL target: {rows:?}"
         );
         p.stop()?;
