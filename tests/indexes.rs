@@ -14443,11 +14443,13 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
             );
         let cl = pg::connect(&pgdb.dsn).await?;
         let (wit, schema) = (&cl, pgdb.schema.clone());
-        let owed = [IDX.to_string()];
+        // Borrowed, not moved: `wait_until` needs an `FnMut`, and a closure that moves its own
+        // `Vec` out of the environment is `FnOnce`. The array outlives the wait either way.
+        let owed = &[IDX.to_string()];
         let parked = move || {
             let schema = schema.clone();
             async move {
-                let engine_ddl = pg::pg_index_ddl_any(wit, &schema, V, &owed).await?;
+                let engine_ddl = pg::pg_index_ddl_any(wit, &schema, V, owed).await?;
                 let gate_held = pg_gate_parked(wit).await?;
                 let build = pg_build_waiting(wit, KILLED_APP).await?;
                 // The live engine's own build has to be IN the server and WAITING before the gate
