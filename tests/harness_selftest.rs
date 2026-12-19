@@ -1202,7 +1202,9 @@ fn selftest_engineproc_sampler_vs_time() {
         {
             panic!(
                 "selftest_engineproc_sampler_vs_time: {why}; on CI this leg must run — a runner \
-                 without GNU time is the runner breaking, not a reason to skip"
+                 without GNU time is the runner breaking, not a reason to skip: install the \
+                 `time` package in this job (ubuntu-24.04 ships it; `apt-get install -y time` \
+                 restores it after an image regression) or run this leg where GNU time exists"
             );
         }
         skip_scenario("selftest_engineproc_sampler_vs_time", why);
