@@ -139,7 +139,10 @@ pub(crate) struct Actual {
 }
 
 impl Actual {
-    fn matches(&self, w: &Wanted) -> bool {
+    /// Whether the table carries this index as the pass wants it: same physical name, same shape,
+    /// valid. The engine's own test for "the declaration is served" — the periodic plan owes such a
+    /// index nothing, and a failed record of it is a memory, not a verdict (#809).
+    pub(crate) fn matches(&self, w: &Wanted) -> bool {
         !self.invalid
             && self.name.eq_ignore_ascii_case(&w.name)
             && self.unique == w.unique
@@ -1639,6 +1642,45 @@ async fn mysql_apply(
         };
         match r {
             Ok(()) => {}
+            // #809 — the online build was thrown away because the table was written to faster than
+            // the build could read it: a MOMENT with an operator-side remedy, never a verdict, and
+            // never said again once this pass has said it (the engine's wait record says it once).
+            Err(e) if is_online_log_full(&e) => {
+                return Err(e.context(IndexWait {
+                    want: w.clone(),
+                    holder: "the writes to its table: the online ALTER log filled before the \
+                             build caught up (innodb_online_alter_log_max_size)"
+                        .into(),
+                    online_log_full: true,
+                }))
+            }
+            // #809 — the server says this name is already taken: not a verdict, a MEMORY. The build
+            // that took the name may be one this engine family sent and no longer remembers — the
+            // statement of an engine killed mid-build finishes on the server after its process is
+            // gone — so the pass FORGETS the read it planned from, reads the table again, and
+            // decides once from what is there: the index present (the answer the periodic pass
+            // already gives, "present → owed nothing"), arrived at late; or still absent, which is
+            // the server genuinely refusing this name, the declaration's verdict as today.
+            Err(e) if is_duplicate_name(&e) => {
+                let now = mysql_index_set(conn, schema, table).await?;
+                if now.iter().any(|a| a.name == w.name) {
+                    tracing::info!(
+                        view = %table, index = %w.name,
+                        "the server already carries this index: {} is the memory of a build this \
+                         engine no longer remembers (its process died before it could say so), not \
+                         a verdict on the declaration",
+                        format!("{e:#}")
+                    );
+                    continue;
+                }
+                tracing::debug!(
+                    view = %table, index = %w.name,
+                    "the name is taken and the re-read does not carry this index: {} is the \
+                     server's verdict on this declaration",
+                    format!("{e:#}")
+                );
+                refused.push(Refusal::of_wanted(w, &e));
+            }
             Err(e) if is_refusal(&e) => refused.push(Refusal::of_wanted(w, &e)),
             Err(e) => return Err(e),
         }
@@ -1657,6 +1699,12 @@ pub(crate) struct IndexWait {
     pub(crate) want: Wanted,
     /// Whose transaction it waits for, as far as the server shows it to this session.
     pub(crate) holder: String,
+    /// #809 — this is not a lock wait but MySQL-family `ERROR 1799`
+    /// (`ER_INNODB_ONLINE_LOG_TOO_BIG`): the online build was thrown away because the table was
+    /// written to faster than the build read it. It is a moment, not a verdict, and it asks for
+    /// something the operator can change, so the engine says it once, naming the setting
+    /// (`innodb_online_alter_log_max_size`) instead of the lock holder it has no way to name.
+    pub(crate) online_log_full: bool,
 }
 
 impl std::fmt::Display for IndexWait {
@@ -1671,13 +1719,56 @@ pub(crate) fn is_mdl_wait(e: &anyhow::Error) -> bool {
     super::is_lock_wait_timeout(e)
 }
 
+/// The server's answer to an ADD was "a thing under this name is already here": MySQL-family
+/// `ERROR 1061` (`Duplicate key name`) or PostgreSQL `42P07` (`relation already exists`).
+///
+/// This is NOT one of [`is_refusal`]'s verdicts on the declaration (#809): a name the server
+/// already holds is usually the memory of a build THIS engine family started and no longer
+/// remembers — the statement of an engine that was killed mid-build, which finishes on the server
+/// after its process is gone — or a build this session has no read of. What it means about the
+/// declaration is only answerable by reading the table again, which is what the callers do; a name
+/// that is really held by another table's object is a verdict, and the re-read finds that out.
+pub(crate) fn is_duplicate_name(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<mysql_async::Error>()
+            .and_then(|e| match e {
+                mysql_async::Error::Server(s) => Some(s.code),
+                _ => None,
+            })
+            .is_some_and(|code| code == 1061)
+            || c
+                .downcast_ref::<tokio_postgres::Error>()
+                .and_then(|p| p.code())
+                .is_some_and(|code| code == &tokio_postgres::error::SqlState::DUPLICATE_TABLE)
+    })
+}
+
+/// MySQL-family `ERROR 1799` (`ER_INNODB_ONLINE_LOG_TOO_BIG`): an online `ALTER`/`CREATE INDEX`
+/// gave up because the row changes that arrived while it read the table overflowed
+/// `innodb_online_alter_log_max_size`.
+///
+/// Neither a verdict on the declaration nor a lock wait ([`is_refusal`]'s classes, #809): the table
+/// is simply busier than the build can keep up with at the setting the server runs. It is a
+/// MOMENT, and the remedy is the operator's — raise the setting or build off the peak — so the
+/// engine retries it on the wait pause and says so once, naming the setting.
+pub(crate) fn is_online_log_full(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<mysql_async::Error>()
+            .and_then(|e| match e {
+                mysql_async::Error::Server(s) => Some(s.code),
+                _ => None,
+            })
+            .is_some_and(|code| code == 1799)
+    })
+}
+
 /// Whether the target's answer to a declaration's own statement is a verdict about the
 /// declaration — the owner's failure rule applies ([`Refusal`]) — rather than about the moment:
 /// the server answered with an error code, and the code is not one of the transient classes (a
 /// lock wait, a deadlock, a server or connection going away, too many connections), which the
 /// pass retries. No answer at all (a timeout, a dropped link) is never a verdict.
 pub(crate) fn is_refusal(e: &anyhow::Error) -> bool {
-    if is_mdl_wait(e) || crate::source::is_transient(e) {
+    if is_mdl_wait(e) || is_online_log_full(e) || crate::source::is_transient(e) {
         return false;
     }
     e.chain().any(|c| {
@@ -3690,5 +3781,41 @@ mod tests {
         let honest = carried.iter().find(|h| h.name == "hm_c").unwrap();
         assert!(honest.why.is_none());
         assert_eq!(honest.cols, vec!["c".to_string()]);
+    }
+
+    /// #809: the two answers that are NOT a verdict on the declaration are told from the codes
+    /// that are. The server's 1061 (the name is already taken — usually the memory of a build whose
+    /// engine died) and MySQL-family 1799 (the online ALTER log filled while the table was written
+    /// to) are moments the pass answers by reading the table again or by waiting; every other
+    /// server code stays the declaration's own verdict.
+    #[test]
+    fn a_late_duplicate_and_a_full_online_log_are_not_verdicts() {
+        let server = |code: u16, msg: &str| -> anyhow::Error {
+            anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: msg.into(),
+                state: "HY000".into(),
+            }))
+            .context("MySQL-family CREATE INDEX `i_total` of `item_totals`")
+        };
+        let dup = server(1061, "Duplicate key name 'i_total'");
+        let full = server(
+            1799,
+            "ALTER TABLE command aborted because the onlineAlter log is full. Please \
+             increase innodb_online_alter_log_max_size and try again",
+        );
+        let verdict = server(1072, "Key column 'total' does not exist in table");
+        assert!(is_duplicate_name(&dup) && !is_online_log_full(&dup));
+        assert!(is_online_log_full(&full) && !is_duplicate_name(&full));
+        assert!(!is_duplicate_name(&verdict) && !is_online_log_full(&verdict));
+        // The seam the two arms of `mysql_apply` rely on: both ride among the codes `is_refusal`
+        // calls a verdict, so an ADD that does not ask the table again before that question is
+        // asked would bury a declaration the table contradicts. 1799 is not a verdict at all.
+        assert!(is_refusal(&dup), "1061 reaches the verdict class by code");
+        assert!(!is_refusal(&full), "1799 is transient by nature, not a verdict");
+        assert!(is_refusal(&verdict), "and a real refusal stays one");
+        // An error that is not the server's answer at all (a lost link) is never either.
+        let lost = anyhow::Error::new(mysql_async::Error::Io(std::io::Error::other("gone")));
+        assert!(!is_duplicate_name(&lost) && !is_online_log_full(&lost));
     }
 }

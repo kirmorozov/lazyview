@@ -372,6 +372,11 @@ impl Engine {
         let have = got.remove(name).unwrap_or_default();
         let srv = self.targets[t].srv.clone();
         let job = self.idx_job(idx, t, name, layout, true, 0);
+        // #809: this start's read of the table is what a record left by the last run is judged
+        // against. An index the table carries was built — by the run whose death the record
+        // remembers, or by any earlier one — and a record of it "failed" contradicts the table:
+        // it goes, and the declaration is tried again (the pass that finds it missing builds it).
+        self.clear_idx_failed_present(idx, t, &job, &have).await;
         let owed = target::decls::owed_online(
             name,
             layout,
@@ -394,6 +399,64 @@ impl Engine {
             self.record_idx_failures(idx, t, refused).await;
         }
         Ok(())
+    }
+
+    /// #809 — forgets the failed records of one target that the table itself contradicts: an index
+    /// the read CARRIES, in the shape the declaration asks, is not a declaration that failed, no
+    /// matter which engine wrote the record or when. This is the rule the periodic pass already
+    /// answers from (`Actual::matches`: present → owed nothing), applied to the record instead of
+    /// to the plan: without it, a build whose process died before it could say what the server
+    /// made of it leaves a declaration buried until the user edits the definition.
+    ///
+    /// A same-named index of a DIFFERENT shape is not cleared: that record is the server's verdict
+    /// on a real refusal, and the plan's drop-and-replace is what answers the mismatch.
+    pub(super) async fn clear_idx_failed_present(
+        &mut self,
+        idx: usize,
+        t: &str,
+        job: &crate::engine::reconcile::IdxJob,
+        have: &[target::decls::Actual],
+    ) {
+        if self.slots[idx].idx_failed.is_empty() {
+            return;
+        }
+        // The same wanted set the pass plans from, taken from what the DEFINITION declares (not
+        // from the job's set: the job is already without the declarations a record filters out,
+        // which are exactly the ones this rule judges). The record's name is the DECLARATION's,
+        // the table's is the PHYSICAL one, and the shape both sides agree on is the statement's.
+        let s = &self.slots[idx];
+        let (want, _) = target::decls::desired(
+            &job.name,
+            &s.decls,
+            &job.layout,
+            &self.targets[t].srv,
+            &job.naming,
+        );
+        let s = &mut self.slots[idx];
+        let gone: Vec<String> = s
+            .idx_failed
+            .iter()
+            .filter(|f| f.target == t)
+            .filter(|f| {
+                want.iter()
+                    .any(|w| w.declared == f.index && have.iter().any(|h| h.matches(w)))
+            })
+            .map(|f| f.index.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        {
+            let list = Arc::make_mut(&mut s.idx_failed);
+            list.retain(|f| !(f.target == t && gone.contains(&f.index)));
+        }
+        s.idx_unsaved.insert(t.to_string());
+        for name in &gone {
+            info!(view = %s.name, target = %t, index = %name,
+                  "the table carries this index: the failed record is the memory of a build this \
+                   engine no longer remembers, not a verdict on the declaration, and it is forgotten");
+        }
+        self.save_idx_records(idx).await;
     }
 
     /// The engine's side of a converge that answered: what the engine remembers about the table it
