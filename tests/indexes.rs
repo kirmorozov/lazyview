@@ -14680,7 +14680,7 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
         // with no timeout that could end it before the case releases it.
         let gate = pg::connect(&pgdb.dsn).await?;
         pg_park_gate_held(&gate, &pgdb.schema, V).await?;
-        let mut old = pg::connect(&pgdb.dsn).await?;
+        let old = pg::connect(&pgdb.dsn).await?;
         old.batch_execute(&format!(
             "SET application_name = '{KILLED_APP}'; SET statement_timeout = 0; \
              SET idle_in_transaction_session_timeout = 0; SET lock_timeout = 0"
@@ -14748,13 +14748,14 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
         }
         // (5) and the end of it: the index on the table as declared, valid, nothing owed, nothing
         // failed, no ERROR naming it.
+        let sc = tokio::sync::Mutex::new(sc);
         wait_until(
             "PG-late-dup: the records say the index the server finished is served",
             t_ready(),
             || async {
                 let got = pg_idx(&cl, &pgdb.schema, V).await?;
                 let invalid = pg_invalid(&cl, &pgdb.schema, V).await?;
-                let mut c = &mut sc;
+                let mut c = sc.lock().await;
                 let failed = failed_record(&mut c, V, "pg").await?;
                 Ok(got.iter().any(|(n, _, _, _)| n == IDX)
                     && invalid.is_empty()
@@ -14775,13 +14776,14 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
             invalid.is_empty(),
             "PG-late-dup: an INVALID index was left behind: {invalid:?}"
         );
-        let failed = failed_record(&mut sc, V, "pg").await?;
+        let mut c = sc.lock().await;
+        let failed = failed_record(&mut c, V, "pg").await?;
         ensure!(
             failed.is_empty(),
             "#809: the late duplicate was recorded as a failed declaration while the table carries \
              the index: {failed:?}"
         );
-        let pending = pending_record(&mut sc, V, "pg").await?;
+        let pending = pending_record(&mut c, V, "pg").await?;
         ensure!(
             matches!(pending, None | Some(None)),
             "#809: an index the table carries stayed owed: {pending:?}"
@@ -14791,7 +14793,7 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
             n == 0,
             "#809: {n} ERROR line(s) named `{IDX}` failed on a table that carries it"
         );
-        let rows = view_state(&mut sc, V).await?;
+        let rows = view_state(&mut c, V).await?;
         ensure!(
             rows.iter()
                 .any(|r| r.state == "ready" && r.target.as_deref() == Some("pg")),
