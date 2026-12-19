@@ -9356,7 +9356,7 @@ async fn wait_at_rest_arm_within(
     let deadline = Instant::now() + bound;
     let mut why = "its row counters moved";
     let mut last_inflight;
-    let mut last_build_writes = 0u64;
+    let mut last_build_writes;
     let mut last_saved: Option<lazyview::binlog::Position> = None;
     let mut last_claim: Option<FloorClaim> = None;
     let mut rest_rows;
@@ -9683,7 +9683,10 @@ fn chaos_selftest_rest_step_arms_never_substitute() {
         RestStep::Waiting(_)
     ));
     // The one rest shape: no op holds a pool permit, no build/swap phase is held, counters still.
-    assert_eq!(rest_step(false, Some(0), true, true, 0, 0, 0), RestStep::Rest);
+    assert_eq!(
+        rest_step(false, Some(0), true, true, 0, 0, 0),
+        RestStep::Rest
+    );
 
     // --- supervisor off: the floor claim replaces the gauge; this is None-as-zero's opposite. ---
     // Quiet counters alone are the pre-#581 lie: the save (the delivery floor) must have landed.
@@ -10044,19 +10047,24 @@ fn chaos_build_write_phase_blocks_rest() {
         // 90 s: the build must spawn, plan, and be admitted within it; the 20 s delay then
         // guarantees the rest of the battery its window (the anchor fires at admission).
         let (anchor, s) = a
-            .wait_scrape(Duration::from_secs(90), "the gated build holding its write phase", |s| {
-                let pool_quiet = if off_leg {
-                    s.write_ops_in_flight().is_none()
-                } else {
-                    s.write_ops_in_flight() == Some(0)
-                };
-                pool_quiet && s.build_writes_in_flight() >= 1 && s.gauge("views_building") >= 1.0
-            })
+            .wait_scrape(
+                Duration::from_secs(90),
+                "the gated build holding its write phase",
+                |s| {
+                    let pool_quiet = if off_leg {
+                        s.write_ops_in_flight().is_none()
+                    } else {
+                        s.write_ops_in_flight() == Some(0)
+                    };
+                    pool_quiet
+                        && s.build_writes_in_flight() >= 1
+                        && s.gauge("views_building") >= 1.0
+                },
+            )
             .await?;
         ctx.log(format!(
-            "gated build caught in its write window: {} scrape(s), pool {:?}, views_building \
+            "gated build caught in its write window: {anchor:?} in, pool {:?}, views_building \
              {}, build_writes_in_flight {} (supervisor {})",
-            anchor,
             s.write_ops_in_flight(),
             s.gauge("views_building"),
             s.build_writes_in_flight(),
@@ -10115,13 +10123,11 @@ fn chaos_build_write_phase_blocks_rest() {
             || async {
                 let mut c = db.conn().await?;
                 let exists: Option<i64> = c
-                    .query_first(
-                        &format!(
-                            "SELECT COUNT(*) FROM information_schema.tables WHERE \
+                    .query_first(&format!(
+                        "SELECT COUNT(*) FROM information_schema.tables WHERE \
                              table_schema = DATABASE() AND table_name = {}",
-                            q(&shadow)
-                        ),
-                    )
+                        q(&shadow)
+                    ))
                     .await?;
                 let n = if exists.unwrap_or(0) > 0 {
                     c.query_first(&format!("SELECT COUNT(*) FROM {}", ident(&shadow)))
