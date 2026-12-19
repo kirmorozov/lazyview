@@ -677,7 +677,7 @@ struct FullWindow {
 
 /// What the judged windows of one `mode = full` view add up to on the current engine, for the
 /// report's rate row and for the two-in-a-row rule of [`Ledger::judge_full_rate`].
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct FullRateTotals {
     /// Rebuilds of judged windows.
     rebuilds: u64,
@@ -693,6 +693,9 @@ struct FullRateTotals {
     streak: u64,
     /// The highest rebuilds-per-flush any judged window of this view showed.
     peak_per_flush: f64,
+    /// What the last reading of this view said, judged or not: the report row carries it, so a run
+    /// whose windows were all unjudgeable says why instead of looking like a rate of zero.
+    last: String,
 }
 
 /// What [`Ledger::judge_full_rate`] made of one `mode = full` view in one check window (#357).
@@ -901,27 +904,26 @@ impl Ledger {
             },
         );
         let Some(p) = prev else {
-            return FullRate::Unjudged("first check of this engine".to_string());
+            return self.full_unjudged(key, "first check of this engine");
         };
         if refreshes < p.refreshes || flushes < p.flushes || txns < p.txns {
-            return FullRate::Unjudged(
-                "the engine restarted inside the window, and /stats counters are per start"
-                    .to_string(),
+            return self.full_unjudged(
+                key,
+                "the engine restarted inside the window, and /stats counters are per start",
             );
         }
         if !quiet || self.wave_open() {
-            return FullRate::Unjudged(
-                "a chaos event or a source outage is in this window".to_string(),
-            );
+            return self.full_unjudged(key, "a chaos event or a source outage is in this window");
         }
         let rebuilds = refreshes - p.refreshes;
         let window_flushes = flushes - p.flushes;
         let window_txns = txns - p.txns;
         let approved = bar - p.bar;
         if window_flushes < FULL_REFRESH_MIN_FLUSHES || window_txns < FULL_REFRESH_MIN_TXNS {
-            return FullRate::Unjudged(format!(
-                "only {window_flushes} flushes and {window_txns} committed transactions"
-            ));
+            return self.full_unjudged(
+                key,
+                format!("only {window_flushes} flushes and {window_txns} committed transactions"),
+            );
         }
         let per_1k = rebuilds as f64 * 1000.0 / window_txns as f64;
         let allowed = window_flushes + approved + FULL_REFRESH_SLACK;
@@ -936,6 +938,9 @@ impl Ledger {
         if rebuilds > allowed {
             t.violations += 1;
             t.streak += 1;
+            t.last = format!(
+                "over the bound: {rebuilds} rebuilds in {window_flushes} flushes, {allowed} allowed"
+            );
             FullRate::Over {
                 rebuilds,
                 flushes: window_flushes,
@@ -946,6 +951,7 @@ impl Ledger {
             }
         } else {
             t.streak = 0;
+            t.last = format!("{rebuilds} rebuilds in {window_flushes} flushes");
             FullRate::Ok {
                 rebuilds,
                 flushes: window_flushes,
@@ -955,25 +961,26 @@ impl Ledger {
         }
     }
 
+    /// Records why a window of `key` could not be judged, and returns that verdict. The reason ends
+    /// up in the report row of [`Self::full_refresh_row`]: a run whose windows were all unjudgeable
+    /// must say why, not look like a view that rebuilt nothing.
+    fn full_unjudged(&mut self, key: &str, why: impl Into<String>) -> FullRate {
+        let why: String = why.into();
+        self.full_rate.entry(key.to_string()).or_default().last = why.clone();
+        FullRate::Unjudged(why)
+    }
+
     /// The `## views` companion row of [`Self::judge_full_rate`]: the rate each `mode = full` view
     /// of the current engine actually ran at, over the windows the rule judged. It reports and
     /// never gates — a window over the bound twice in a row is a failed check inside
     /// [`check_once`], and a run that only ever met unjudged windows says so here rather than
     /// showing a rate of nothing.
     pub fn full_refresh_row(&self) -> Check {
-        if self.full_rate.is_empty() {
-            return Check::reported(
-                "full_refresh_rate",
-                format!(
-                    "no check window of this engine was judgeable (a window needs \
-                     {FULL_REFRESH_MIN_FLUSHES} flushes and {FULL_REFRESH_MIN_TXNS} committed \
-                     transactions, and none of a chaos event, a source outage or an engine restart)"
-                ),
-            );
-        }
-        let rows: Vec<String> = self
+        // `full_rate` is a BTreeMap, so the rows come out in view order and the report is stable.
+        let judged: Vec<String> = self
             .full_rate
             .iter()
+            .filter(|(_, t)| t.windows > 0)
             .map(|(key, t)| {
                 format!(
                     "{key}: {:.1} whole-view rebuilds per 1k txns over {} judged window(s) \
@@ -991,7 +998,30 @@ impl Ledger {
                 )
             })
             .collect();
-        Check::reported("full_refresh_rate", rows.join(" · "))
+        if !judged.is_empty() {
+            return Check::reported("full_refresh_rate", judged.join(" · "));
+        }
+        // Nothing was ever judged: say what the last reading of each view could not get past, so a
+        // reader can tell "every window had an event in it" from "this run barely flushed".
+        let mut why: Vec<&str> = Vec::new();
+        for t in self.full_rate.values() {
+            if !t.last.is_empty() && !why.contains(&t.last.as_str()) {
+                why.push(t.last.as_str());
+            }
+        }
+        let why = if why.is_empty() {
+            String::new()
+        } else {
+            format!("{}; ", why.join("; "))
+        };
+        Check::reported(
+            "full_refresh_rate",
+            format!(
+                "no check window of this engine was judgeable ({why}a window needs \
+                 {FULL_REFRESH_MIN_FLUSHES} flushes and {FULL_REFRESH_MIN_TXNS} committed \
+                 transactions, and none of a chaos event, a source outage or an engine restart)"
+            ),
+        )
     }
 
     /// The F5 verdict for one incremental view: does its counter pass? `Ok` says why (an empty
@@ -1232,7 +1262,11 @@ async fn check_once(
     // window's flushes ([`Ledger::judge_full_rate`] for the rule, its reasons and its tolerances).
     // A window with an event, an outage or a restart in it is not judged, and neither is one too
     // quiet to carry a rate.
-    let flushes = counter(&counters, "flushes");
+    //
+    // The flush count comes from the engine's own `Snapshot`, not from [`counters`]: that table is
+    // the seven budget counters the check gates on, and reading a name it does not carry through
+    // [`counter`] answers `0` — which here would have quietly unjudged every window of every run.
+    let flushes = eng.snapshot().flushes;
     let quiet = writers_running && attribution.outages.iter().all(|o| o.ended.is_some());
     let mut rate_notes: Vec<String> = Vec::new();
     let mut rate_problems: Vec<String> = Vec::new();

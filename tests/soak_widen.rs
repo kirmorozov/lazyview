@@ -41,14 +41,17 @@
 //!   explains exactly the one refresh it is the record of, a counter that moves with no new record
 //!   behind it credits nothing, and a jump past the records the check read fails rather than being
 //!   adopted into the ledger.
-//! * [`the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them`] pins the other half of
+//! * [`the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them`] and
+//!   [`the_full_rate_rule_lets_the_measured_runs_pass_and_a_storm_fail`] pin the other half of
 //!   the rebuild rule, the one for the views that rebuild **by design** (issue #357: a `mode = full`
 //!   view did 168.8 whole-view rebuilds per 1k transactions in one run and 0.6–2.5 in the reference
 //!   runs, and no rule in the soak could see either). Its bound is the flush loop's own — the
 //!   rebuilds of a check window cannot outnumber that window's flushes, which is what
 //!   `docs/views.md:357-360` promises at the open cadence the harness runs the soak at — together
 //!   with what the run's events approved, and with the windows a chaos event, an outage or an engine
-//!   restart makes unjudgeable.
+//!   restart makes unjudgeable. The second test replays the counters of the runs #357 names, so the
+//!   bound is pinned against the measurements it was written from: they pass, and a view that
+//!   rebuilds more often than the engine flushes does not.
 
 mod common;
 
@@ -1101,6 +1104,17 @@ fn the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them() {
         "a run with no judgeable window says so instead of reporting a rate of nothing: {}",
         empty.detail
     );
+    // And it says *why*, which is the difference between "every window of this run had an event in
+    // it" and "this run never flushed" — the two read the same from a row that only counts.
+    let mut ju = Ledger::default();
+    ju.judge_full_rate(VIEW, 1, 0, 0, quiet);
+    ju.judge_full_rate(VIEW, 3, 20, 9_500, false);
+    let row = ju.full_refresh_row();
+    assert!(
+        row.detail.contains("chaos event"),
+        "the row carries the reason the last reading gave: {}",
+        row.detail
+    );
     // A restarted engine empties the ledger, window and totals with it: the bars, the windows and
     // the rates were all earned against counters that no longer exist.
     l.clear();
@@ -1112,4 +1126,98 @@ fn the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them() {
         "clear() must drop the window as well as the bars, or the first check of the new engine \
          reads the old engine's counters as its baseline"
     );
+}
+
+/// The rule of [`Ledger::judge_full_rate`] replayed on the counters #357 was opened with — the
+/// runs of `tmp/out/lv-super-deputy/soak-rebuild-c/counters.md`, one check window each — and the
+/// shape it fails.
+///
+/// This is the finding the issue asked for, in test form. The red run rebuilt `w_union_kinds`
+/// 5,696 times in 893 s and 33,742 transactions (168.8 per 1k, against 0.6–2.5 at the PR head),
+/// and the deputy's own normalization already said why the number is not a defect of its own: the
+/// same run did those rebuilds on 72 % of the flushes that touched its base tables, where the
+/// reference runs do them on 17–28 % — and the harness runs the soak with the rebuild cadence at
+/// `0` (`tests/common/mod.rs:1061-1066`), where **one rebuild per flush that marks the view is the
+/// documented behaviour** (`docs/views.md:357-360`, "0 rebuilds as soon as possible"). What
+/// separates a healthy run from a sick one is therefore not how often it rebuilds per transaction
+/// — that is the host's speed and the build's cost, and an absolute bound on it is a bound on the
+/// CI box — but whether every rebuild had a flush to start it. The five recorded shapes below are
+/// inside that invariant; the storm at the end of the test is not.
+///
+/// The `flushes` column is the deputy's flush proxy, the `refreshed concurrently view=w_items_direct`
+/// lines of the same engine's log: an incremental view is refreshed once per flush that feeds it,
+/// so that count is a **lower** bound on the run's flushes — using it holds each run to a bound
+/// tighter than the run itself had. The rebuild counts are the `rebuilding view=w_union_kinds`
+/// lines (the counter `full_rebuilds` starts on `src/engine/build.rs:245`, one per build), which is
+/// at least the `whole_view_refreshes` the rule reads, so it is the same direction. The `txns` of
+/// the rows counters.md records are its own `transactions:` line; the rest is the harness's paced
+/// 40 TPS (`soakwork::soak_rate`) times the run's wall clock — a floor, because transactions are
+/// the rate's denominator and the [`FULL_REFRESH_MIN_TXNS`] gate, never the bound.
+#[test]
+fn the_full_rate_rule_lets_the_measured_runs_pass_and_a_storm_fail() {
+    const VIEW: &str = "w_union_kinds@source";
+    let quiet = true;
+    let runs: [(&str, u64, u64, u64); 5] = [
+        // the red run of #357: mysql84, a649a2f, 893 s, 33,742 txns, 168.8 rebuilds per 1k.
+        ("red 2026-11-23-110853", 5_696, 8_293, 33_742),
+        // the mariadb1011 smoke of the same counter's triage, 1,845 s: e0's pair, as the deputy
+        // recorded it (its run did 2,467 rebuilds over its five engine starts). The transactions
+        // are the run's total over those five starts: the denominator of the reported rate only.
+        ("green 2026-11-21-203451 e0", 1_670, 9_992, 70_865 / 5),
+        // the mysql84 reference runs, e0 of each.
+        ("ref 2026-11-21-214926", 753, 2_942, 12_000),
+        ("ref 2026-11-21-221911", 913, 3_582, 12_000),
+        ("ref 2026-11-21-231246", 548, 1_958, 12_000),
+    ];
+    for (what, rebuilds, flushes, txns) in runs {
+        let mut l = Ledger::default();
+        l.judge_full_rate(VIEW, 1, 0, 0, quiet); // opens the window, with the view's initial build
+        let r = l.judge_full_rate(VIEW, 1 + rebuilds, flushes, txns, quiet);
+        assert!(
+            matches!(&r, FullRate::Ok { .. }),
+            "{what} rebuilt {rebuilds} times over at least {flushes} flushes, which is the flush \
+             loop's own rate at the open cadence: the rule must let the measured runs through, \
+             and it said {r:?}"
+        );
+        let per_flush = rebuilds as f64 / flushes as f64;
+        assert!(
+            per_flush < 1.0,
+            "{what}: {rebuilds} rebuilds over {flushes} flushes is {per_flush:.2} rebuilds per \
+             flush, which no run of #357's data shows and the rule would fail"
+        );
+        // The same shape one window later: a healthy run is healthy in every window, not once.
+        let next = rebuilds / 4 + 1;
+        let r = l.judge_full_rate(
+            VIEW,
+            1 + rebuilds + next,
+            flushes * 5 / 4,
+            txns * 5 / 4,
+            quiet,
+        );
+        assert!(
+            matches!(&r, FullRate::Ok { .. }),
+            "{what}: the next window said {r:?}"
+        );
+    }
+
+    // The shape that is not the flush loop's: the view rebuilds more often than the engine
+    // flushes, twice in a row. #357's question — what marks this view dirty on every flush — is
+    // answered by the report's rate for the run that does this, and by this failure.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 0, 0, quiet);
+    for round in 1..=2 {
+        let base = (round - 1) as u64;
+        let r = l.judge_full_rate(
+            VIEW,
+            1 + base * 3_000 + 1_200,
+            base * 1_000 + 800,
+            base * 12_000 + 12_000,
+            quiet,
+        );
+        assert!(
+            matches!(&r, FullRate::Over { consecutive, .. } if *consecutive == round),
+            "1,200 rebuilds in 800 flushes is 1.5 rebuilds per flush: a rebuild the flush loop \
+             did not start, and window {round} of two: {r:?}"
+        );
+    }
 }
