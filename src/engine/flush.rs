@@ -681,7 +681,10 @@ impl Engine {
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
-        let next = [urgent, batch, persist, idle_save].into_iter().flatten().min();
+        let next = [urgent, batch, persist, idle_save]
+            .into_iter()
+            .flatten()
+            .min();
         match (next, self.leader_hold) {
             (Some(d), Some(hold)) => Some(d.max(hold)),
             (None, hold) => hold,

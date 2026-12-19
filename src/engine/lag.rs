@@ -4233,7 +4233,10 @@ pub(super) mod tests {
             Duration::from_secs(60)
         );
         // Below the floor: a test's 50 ms interval still gets the floor, never a 600 ms loop.
-        assert_eq!(idle_save_interval(Duration::from_millis(50)), IDLE_SAVE_FLOOR);
+        assert_eq!(
+            idle_save_interval(Duration::from_millis(50)),
+            IDLE_SAVE_FLOOR
+        );
         assert_eq!(
             idle_save_interval(Duration::from_millis(4999)),
             IDLE_SAVE_FLOOR

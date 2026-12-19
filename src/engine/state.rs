@@ -812,7 +812,8 @@ impl Engine {
         // decision, at a floor of [`crate::engine::lag::IDLE_SAVE_FLOOR`] instead of the flush
         // interval.
         let position_moved = (self.persist_needed
-            || self.last_persist.elapsed() >= idle_save_interval(self.cfg.position_persist_interval))
+            || self.last_persist.elapsed()
+                >= idle_save_interval(self.cfg.position_persist_interval))
             && pos != self.persisted_at;
         if !force && !position_moved && !self.set_pending && self.gtid_seed_hiw.is_none() {
             self.last_persist = Instant::now();
