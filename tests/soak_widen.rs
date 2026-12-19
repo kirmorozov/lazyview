@@ -41,6 +41,14 @@
 //!   explains exactly the one refresh it is the record of, a counter that moves with no new record
 //!   behind it credits nothing, and a jump past the records the check read fails rather than being
 //!   adopted into the ledger.
+//! * [`the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them`] pins the other half of
+//!   the rebuild rule, the one for the views that rebuild **by design** (issue #357: a `mode = full`
+//!   view did 168.8 whole-view rebuilds per 1k transactions in one run and 0.6–2.5 in the reference
+//!   runs, and no rule in the soak could see either). Its bound is the flush loop's own — the
+//!   rebuilds of a check window cannot outnumber that window's flushes, which is what
+//!   `docs/views.md:357-360` promises at the open cadence the harness runs the soak at — together
+//!   with what the run's events approved, and with the windows a chaos event, an outage or an engine
+//!   restart makes unjudgeable.
 
 mod common;
 
@@ -49,7 +57,10 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 use common::soakchaos::{occ_tables, plan_tables, stale_closure};
-use common::soakcheck::{view_rows, Ledger, ViewRow, UNOWNED_REASONS, WAVE_REASONS};
+use common::soakcheck::{
+    view_rows, FullRate, Ledger, ViewRow, FULL_REFRESH_MIN_FLUSHES, FULL_REFRESH_MIN_TXNS,
+    FULL_REFRESH_SLACK, UNOWNED_REASONS, WAVE_REASONS,
+};
 use common::workload::names;
 use common::*;
 
@@ -890,5 +901,215 @@ fn the_wave_credits_only_the_refreshes_it_read() {
     assert!(
         l.judge(OWNED, 4, Some(&rec(t + 5)), t + 6).is_err(),
         "two refreshes slipped between the reads; one record explains one"
+    );
+}
+
+/// #357, without a server: the whole-view rebuild RATE rule of [`Ledger::judge_full_rate`].
+///
+/// The rule is the flush-loop invariant of `docs/views.md:357-360`: a rebuild of a `mode = full`
+/// view is started by a round of the flush loop, at most one at a time ("Changes during it
+/// schedule one more rebuild after it; they never restart it"), and the test harness runs the soak
+/// with the cadence wide open (`LAZYVIEW_FULL_REFRESH_MS=0`, `tests/common/mod.rs:1061-1066`) —
+/// so the only thing left pacing the rebuilds is the flushes themselves. Hence the bound: the
+/// window's rebuilds cannot outnumber the window's flushes plus what its events approved. The
+/// four reference runs of `tmp/out/lv-super-deputy/soak-rebuild-c/counters.md` sit under it
+/// (0.17–0.72 rebuilds per flush, the #357 red run at the top of that range); the shape that does
+/// not is a rebuild with no flush behind it — a build that re-arms itself with no source change,
+/// which is what the `full_due` gate (`src/engine/refresh.rs:425`) and the one-build-in-flight
+/// rule above it exist to prevent. The cases below are asserted on counters, with no server.
+#[test]
+fn the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them() {
+    const VIEW: &str = "w_union_kinds@source";
+    const SECOND: &str = "w_another_full@source";
+    let quiet = true;
+
+    // A healthy run at the rates the reference runs measured. The first check only opens the
+    // window: the view's initial build is inside it and no flush started it.
+    let mut l = Ledger::default();
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 1, 0, 0, quiet),
+            FullRate::Unjudged(_)
+        ),
+        "the first check of an engine opens its window and judges nothing: the initial build of \
+         the view is in that window"
+    );
+    let r = l.judge_full_rate(VIEW, 25, 240, 4000, quiet);
+    assert!(
+        matches!(&r, FullRate::Ok { rebuilds: 24, flushes: 240, approved: 0, per_1k } if (per_1k - 6.0).abs() < 0.01),
+        "24 rebuilds over 240 flushes and 4,000 txns is the shape of a healthy run, 6.0 per 1k: \
+         {r:?}"
+    );
+
+    // The shape the rule exists for: rebuilds with no flush behind them, in two consecutive
+    // windows. The bound is the window's flushes plus the slack, so 620 rebuilds in 200 flushes is
+    // over it, and #357's question — what marks this view dirty on every flush — is exactly a run
+    // that answers to it.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 10, 500, quiet);
+    let first = l.judge_full_rate(VIEW, 621, 210, 4500, quiet);
+    assert!(
+        matches!(
+            &first,
+            FullRate::Over {
+                rebuilds: 620,
+                flushes: 200,
+                allowed: 203,
+                consecutive: 1,
+                ..
+            }
+        ),
+        "the first window over the bound is a report, not yet a failure (200 flushes + 0 approved \
+         + {FULL_REFRESH_SLACK} slack account for 203 of the 620 rebuilds): {first:?}"
+    );
+    let second = l.judge_full_rate(VIEW, 1240, 410, 9000, quiet);
+    assert!(
+        matches!(&second, FullRate::Over { rebuilds: 619, consecutive: 2, per_1k, .. } if (per_1k - 137.6).abs() < 0.1),
+        "the second judged window in a row over the bound is the failure #357 asked for: {second:?}"
+    );
+
+    // One window over the bound, then a quiet one: the streak breaks, and a later single one is
+    // not the second in a row. This is the case the rule must not chase — the streamed builds a
+    // target does on its way back up land one window after the event that caused them, when the
+    // event has already read its own numbers and raised its bars.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 10, 500, quiet);
+    assert!(matches!(
+        l.judge_full_rate(VIEW, 621, 210, 4500, quiet),
+        FullRate::Over { consecutive: 1, .. }
+    ));
+    assert!(matches!(
+        l.judge_full_rate(VIEW, 640, 410, 9000, quiet),
+        FullRate::Ok { .. }
+    ));
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 1260, 610, 13500, quiet),
+            FullRate::Over { consecutive: 1, .. }
+        ),
+        "one late window after a clean one is a report again: the run does not fail on the sum of \
+         its single windows"
+    );
+
+    // What the run's events approved is accounted for, the same credit F5 gives an incremental
+    // view — a chaos event that rebuilt the view ten times per flush owns those rebuilds.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 10, 500, quiet);
+    l.approve(VIEW, 500);
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 621, 210, 4500, quiet),
+            FullRate::Ok { approved: 500, .. }
+        ),
+        "the 500 rebuilds the events accounted for are theirs, as in F5; the rest are covered by \
+         the window's 200 flushes"
+    );
+
+    // A window the run cannot judge is dropped, not deferred: its rebuilds do not wait in the
+    // ledger for the next window to explain them, or every event would be followed by a false red.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 10, 500, quiet);
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 900, 210, 4500, false),
+            FullRate::Unjudged(_)
+        ),
+        "the writers were not running through this window: it has no rate in it"
+    );
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 901, 410, 9000, quiet),
+            FullRate::Ok { rebuilds: 1, .. }
+        ),
+        "the 899 rebuilds of the unjudged window are not carried into this one"
+    );
+    // The same for a rebuild wave in flight: those rebuilds are the event's, not a rate.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 10, 500, quiet);
+    l.open_wave(HashSet::from([VIEW.to_string()]), 0, u64::MAX);
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 900, 210, 4500, quiet),
+            FullRate::Unjudged(_)
+        ),
+        "a wave is open, so the window's rebuilds belong to the event that opened it"
+    );
+    // A fresh engine restarts the `/stats` counters: a difference across it says nothing, and a
+    // counter that went down is not a negative rate.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 900, 500, 9000, quiet);
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 3, 20, 9500, quiet),
+            FullRate::Unjudged(_)
+        ),
+        "counters that went backwards are a restarted engine"
+    );
+    // And a window too quiet to carry a rate at all is not judged either way.
+    for (f, t) in [
+        (FULL_REFRESH_MIN_FLUSHES - 1, 4_000),
+        (FULL_REFRESH_MIN_FLUSHES + 10, FULL_REFRESH_MIN_TXNS - 1),
+    ] {
+        let mut l = Ledger::default();
+        l.judge_full_rate(VIEW, 1, 0, 0, quiet);
+        assert!(
+            matches!(
+                l.judge_full_rate(VIEW, 50, f, t, quiet),
+                FullRate::Unjudged(_)
+            ),
+            "{f} flushes and {t} transactions is under the floor of \
+             {FULL_REFRESH_MIN_FLUSHES}/{FULL_REFRESH_MIN_TXNS}, so no rate may be read from it"
+        );
+    }
+
+    // The rate is per view: `w_union_kinds` being quiet says nothing about another full-mode view,
+    // so a storm on one of them cannot hide behind the other's numbers.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 10, 500, quiet);
+    l.judge_full_rate(SECOND, 1, 10, 500, quiet);
+    assert!(matches!(
+        l.judge_full_rate(VIEW, 21, 210, 4500, quiet),
+        FullRate::Ok { .. }
+    ));
+    assert!(
+        matches!(
+            l.judge_full_rate(SECOND, 621, 210, 4500, quiet),
+            FullRate::Over { consecutive: 1, .. }
+        ),
+        "the second full-mode view of the same window is judged on its own counter"
+    );
+
+    // The report row of the rule: what was measured, in the units #357 was written in, and an
+    // honest statement when nothing was.
+    let mut l = Ledger::default();
+    l.judge_full_rate(VIEW, 1, 10, 500, quiet);
+    l.judge_full_rate(VIEW, 25, 240, 4500, quiet);
+    let row = l.full_refresh_row();
+    assert_eq!(row.name, "full_refresh_rate");
+    assert!(
+        row.pass.is_none(),
+        "the row reports the rate; the gate is the scheduled check that judged it"
+    );
+    assert!(
+        row.detail.contains(VIEW) && row.detail.contains("per 1k txns"),
+        "the row must name the view and the rate it ran at: {}",
+        row.detail
+    );
+    let empty = Ledger::default().full_refresh_row();
+    assert!(
+        empty.detail.contains("judgeable"),
+        "a run with no judgeable window says so instead of reporting a rate of nothing: {}",
+        empty.detail
+    );
+    // A restarted engine empties the ledger, window and totals with it: the bars, the windows and
+    // the rates were all earned against counters that no longer exist.
+    l.clear();
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 400, 600, 12_000, quiet),
+            FullRate::Unjudged(_)
+        ),
+        "clear() must drop the window as well as the bars, or the first check of the new engine \
+         reads the old engine's counters as its baseline"
     );
 }

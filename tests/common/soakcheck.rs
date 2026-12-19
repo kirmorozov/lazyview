@@ -493,18 +493,20 @@ impl Report {
             );
         }
         s.push_str(
-            "\n## views\n\n| view | target | mode | route | whole_view_refreshes | ids_pending \
-             | cascade_cached_rows |\n|---|---|---|---|---|---|---|\n",
+            "\n## views\n\n| view | target | mode | route | whole_view_refreshes | rebuilds/1k \
+             txns | ids_pending | cascade_cached_rows |\n|---|---|---|---|---|---|---|---|\n",
         );
         for v in &self.views {
             let _ = writeln!(
                 s,
-                "| {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} |",
                 v.name,
                 v.target,
                 v.mode,
                 v.route,
                 v.whole_view_refreshes,
+                v.whole_view_refreshes_per_1k
+                    .map_or("-".to_string(), |r| format!("{r:.1}")),
                 v.ids_pending,
                 v.cascade_cached_rows
             );
@@ -555,6 +557,7 @@ impl Report {
             "views": self.views.iter().map(|v| serde_json::json!({
                 "name": v.name, "target": v.target, "mode": v.mode, "route": v.route,
                 "whole_view_refreshes": v.whole_view_refreshes,
+                "whole_view_refreshes_per_1k": v.whole_view_refreshes_per_1k,
                 "last_whole_view_refresh": v.last_whole_view_refresh,
                 "ids_pending": v.ids_pending,
                 "cascade_cached_rows": v.cascade_cached_rows,
@@ -902,7 +905,8 @@ impl Ledger {
         };
         if refreshes < p.refreshes || flushes < p.flushes || txns < p.txns {
             return FullRate::Unjudged(
-                "the engine restarted inside the window, and /stats counters are per start".to_string(),
+                "the engine restarted inside the window, and /stats counters are per start"
+                    .to_string(),
             );
         }
         if !quiet || self.wave_open() {
@@ -926,7 +930,9 @@ impl Ledger {
         t.flushes += window_flushes;
         t.txns += window_txns;
         t.windows += 1;
-        t.peak_per_flush = t.peak_per_flush.max(rebuilds as f64 / window_flushes as f64);
+        t.peak_per_flush = t
+            .peak_per_flush
+            .max(rebuilds as f64 / window_flushes as f64);
         if rebuilds > allowed {
             t.violations += 1;
             t.streak += 1;
@@ -1114,7 +1120,16 @@ pub async fn quiesce_and_check(
     // rate rule divides by is the number of transactions of the window it describes.
     let txns = writers.txns();
     let out = check_once(
-        ctx, eng, src, targets, specs, ledger, attribution, txns, running, what,
+        ctx,
+        eng,
+        src,
+        targets,
+        specs,
+        ledger,
+        attribution,
+        txns,
+        running,
+        what,
     )
     .await;
     if running {
@@ -1249,7 +1264,9 @@ async fn check_once(
                 // after the event that caused them, when its bars are already read. A rate that is
                 // not that is over the bound in every window of the run.
                 if consecutive >= 2 {
-                    rate_problems.push(format!("{named}, {consecutive} judged windows over it in a row"));
+                    rate_problems.push(format!(
+                        "{named}, {consecutive} judged windows over it in a row"
+                    ));
                 } else {
                     rate_notes.push(format!("{named}, first window over the bound"));
                 }
