@@ -486,6 +486,24 @@ fn soak_xa_writer_start_sweeps_prepared_remnants() {
                                           // `ids.xa_prefix` and awaits it before it returns, so what the probe below reads
                                           // is the state a writer start leaves, not a race with a spawned task.
             let mut wr = PacedWriters::start(&db, &ids, seed, 2, soak_rate()).await?;
+            // The start is awaited *through* the sweep, so what it saw is evidence here rather
+            // than an assumption: it must have listed the remnant this test forged (under the
+            // run's own prefix) and resolved everything it listed. Asserting on the report is what
+            // tells "the sweep cleared it" apart from "the sweep never got there" — which is
+            // exactly how this leg first failed (3 pass/1 fail on mariadb1011: the sweep was still
+            // queued inside the writer's task while the probe below ran).
+            let swept = wr.swept_at_start();
+            let seen = swept.summary(&ids.xa_prefix);
+            ctx.log(format!("writer start swept: {seen}"));
+            ensure!(
+                !swept.refused,
+                "the sweep says XA RECOVER was refused although xa_recover_supported answered yes \
+                 for this account: {seen}"
+            );
+            ensure!(
+                swept.listed >= 1 && swept.cleared == swept.listed,
+                "the writer start did not clear the remnant it was given: {seen}"
+            );
             let wrote = wr.pause().await?;
             ctx.log(format!(
                 "writers started and paused after {wrote} txns; probing the remnant"

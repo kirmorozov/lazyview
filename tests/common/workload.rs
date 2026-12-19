@@ -1870,6 +1870,36 @@ pub async fn xa_recover_supported(conn: &mut Conn) -> Result<bool> {
     }
 }
 
+/// What one [`sweep_prepared_xa_branches`] pass actually did, so a caller can **observe** the
+/// cleanup instead of inferring it from an id that happens to be free — the difference between
+/// "the sweep resolved the remnant" and "the sweep never got there", which an id probe cannot see.
+/// `listed` counts the branches under our prefix the server named; `cleared` counts the ones this
+/// pass resolved (a branch crash recovery had already resolved counts: it holds nothing). A pass
+/// that listed 1 and cleared 0 is a sweep that ran and could not resolve — the case an assertion
+/// on the free id alone would have read as a pass.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XaSweep {
+    pub listed: usize,
+    pub cleared: usize,
+    /// `XA RECOVER` was refused for want of the privilege: nothing was listed and the writers run
+    /// uncleared (the function prints the visible SKIP line for exactly this case).
+    pub refused: bool,
+}
+
+impl XaSweep {
+    /// One line for the test log, naming the prefix it worked on.
+    pub fn summary(&self, prefix: &str) -> String {
+        if self.refused {
+            format!("{XA_RECOVER_STMT} refused: nothing listed under '{prefix}%'")
+        } else {
+            format!(
+                "listed {} '{prefix}%' branch(es), cleared {}",
+                self.listed, self.cleared
+            )
+        }
+    }
+}
+
 /// Clears the PREPARED branches whose id starts with `prefix` off the server (the #575 crash
 /// cleanup, run at every paced-writer start): a writer a chaos crash caught between
 /// `XA PREPARE` and its resolve leaves its branch behind, and the server keeps a PREPARED
@@ -1885,14 +1915,14 @@ pub async fn xa_recover_supported(conn: &mut Conn) -> Result<bool> {
 /// resolved answers it `1397/XAER_NOTA` and holds nothing, so there is nothing else to clear —
 /// there is no second statement to try (`XA FORGET` is answered `ERROR 1064` by both families,
 /// measured on 8.0.46 and 10.11.20, so it is not sent).
-/// Answers `false` (after a visible SKIP line on stderr, so the leg that did not run reads as
-/// one) when the server refuses `XA RECOVER` for want of the privilege: the writers then run
-/// uncleared, which cannot hurt them, and the test that pins this sweep skips on the same
-/// answer through [`xa_recover_supported`] — while the leg that pins the privilege,
+/// Reports [`refused`](XaSweep::refused) (after a visible SKIP line on stderr, so the leg that did
+/// not run reads as one) when the server refuses `XA RECOVER` for want of the privilege: the
+/// writers then run uncleared, which cannot hurt them, and the test that pins this sweep skips on
+/// the same answer through [`xa_recover_supported`] — while the leg that pins the privilege,
 /// `soak_xa_recover_privilege_is_provisioned`, fails by name in the same run, and the CI step's
 /// `LAZYVIEW_TEST_STRICT=soak_xa_` refuses the skip (both directions proven by
 /// `tmp/lv-worker-fix-575-redpriv-live.sh`).
-pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result<bool> {
+pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result<XaSweep> {
     let found = match conn.query::<mysql_async::Row, _>(XA_RECOVER_STMT).await {
         Ok(r) => r,
         Err(e) => {
@@ -1906,12 +1936,18 @@ pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result
                      list the branches (this is not the account the grid provisions — \
                      soak_xa_recover_privilege_is_provisioned names what is missing)"
                 );
-                return Ok(false);
+                return Ok(XaSweep {
+                    refused: true,
+                    ..Default::default()
+                });
             }
             return Err(e).context(format!("sweep: {XA_RECOVER_STMT}"));
         }
     };
-    let mut cleared = 0usize;
+    let mut rep = XaSweep::default();
+    // The first reason a branch of ours would not resolve, kept for the log line: "listed 1,
+    // cleared 0" without a reason is a dead end a reader cannot follow.
+    let mut first_err: Option<String> = None;
     for row in found {
         let num = |i: usize| -> Option<i64> {
             match row.get::<mysql_async::Value, _>(i)? {
@@ -1937,28 +1973,41 @@ pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result
         if !data.starts_with(prefix.as_bytes()) {
             continue;
         }
+        rep.listed += 1;
         // The same string form that created it (`XA START '<id>'`, the shape of
         // [`xa_kill_branch`] and `tests/xa.rs`), which both families answer; a hex literal is
         // MySQL dialect and there is no reason to reach for it. A branch crash recovery already
         // resolved answers `1397/XAER_NOTA`: it holds nothing, so the id is free and the sweep has
-        // done its job. Any other answer leaves the branch exactly as it found it.
+        // done its job. Any other answer leaves the branch exactly as it found it — and is
+        // reported, because a sweep that listed 1 and cleared 0 is the case a free-id probe reads
+        // as a pass.
         let Ok(id) = std::str::from_utf8(&data) else {
+            first_err.get_or_insert_with(|| "the branch id is not UTF-8".to_string());
             continue;
         };
         match exec(conn, &format!("XA ROLLBACK '{id}'")).await {
-            Ok(()) => cleared += 1,
-            Err(e) if matches!(server_code(&e), Some(1397)) => cleared += 1,
-            Err(_) => {}
+            Ok(()) => rep.cleared += 1,
+            Err(e) if matches!(server_code(&e), Some(1397)) => rep.cleared += 1,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("XA ROLLBACK '{id}': {e:#}"));
+                }
+            }
         }
     }
-    if cleared > 0 {
+    if rep.listed > 0 {
         use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr(),
-            "[harness] xa sweep: cleared {cleared} prepared '{prefix}%' branch(es) left by a crash"
+            "[harness] xa sweep: {}{}",
+            rep.summary(prefix),
+            match &first_err {
+                Some(e) if rep.cleared < rep.listed => format!(" (first refusal: {e})"),
+                _ => String::new(),
+            }
         );
     }
-    Ok(true)
+    Ok(rep)
 }
 
 /// Runs `n` batches from `wl` on `conn`; returns the number of transactions executed.

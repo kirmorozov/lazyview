@@ -1705,6 +1705,9 @@ pub struct PacedWriters {
     stops: Vec<watch::Sender<bool>>,
     tasks: Vec<tokio::task::JoinHandle<Result<usize>>>,
     txns: u64,
+    /// What the sweep [`Self::start`] awaited actually did (see
+    /// [`super::workload::XaSweep`]).
+    swept: crate::common::workload::XaSweep,
 }
 
 impl PacedWriters {
@@ -1728,9 +1731,11 @@ impl PacedWriters {
     ) -> Result<Self> {
         // One sweep for the set, on a session that opens no branch: XA RECOVER lists the
         // server's branches globally, so this does not need a writer's own connection, and doing
-        // it once instead of once per writer keeps the start to a single round trip.
+        // it once instead of once per writer keeps the start to a single round trip. The report is
+        // kept, not dropped: the leg that pins this cleanup asserts on what the sweep *saw*
+        // (`listed`/`cleared`), not on an id that happens to be free.
         let mut c = db.conn().await?;
-        sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await?;
+        let swept = sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await?;
         c.disconnect().await.ok();
         let mut w = Self {
             db: db.clone(),
@@ -1741,9 +1746,16 @@ impl PacedWriters {
             stops: Vec::with_capacity(n),
             tasks: Vec::with_capacity(n),
             txns: 0,
+            swept,
         };
         w.resume();
         Ok(w)
+    }
+
+    /// What the awaited sweep of [`Self::start`] did. A leg that needs to prove the start cleared
+    /// something reads this rather than inferring it from server state.
+    pub fn swept_at_start(&self) -> crate::common::workload::XaSweep {
+        self.swept
     }
 
     /// Whether a set is running: started or resumed, and not paused since.
