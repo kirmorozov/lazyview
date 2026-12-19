@@ -807,18 +807,28 @@ fn m2_lost_answer_ends_the_statement() {
         e.wait_ready(T_BOOT).await?;
 
         // The link carries saves: the first backlog is applied and its position reaches the row.
+        // The quiescence is the witness that no save is still owed (an unsaved position re-arms
+        // the save every `LAZYVIEW_POSITION_PERSIST_MS`, and each one puts bytes on the link),
+        // and the read-back is the assertion — the trap must arm on a link that demonstrably
+        // saves, not on a claim in a log line.
         let backlog1 = burst(&db, seed, 1500).await?;
-        let saved1 = recovery::wait_position_saved(&db, &None, T_STREAM).await?;
+        recovery::wait_position_saved(&db, &None, T_STREAM).await?;
+        meta_link.quiet_for(2 * T_SAVE, T_STREAM).await?;
+        let saved1 = recovery::saved_position(&db).await?;
+        ensure!(
+            saved1.as_ref().is_some_and(|at| at >= &backlog1),
+            "the first backlog was never saved (row {saved1:?}, burst {backlog1}): the lost \
+             answer would be armed on a metadata link that cannot save, proving nothing"
+        );
         ctx.log(format!(
-            "rec_m2la: saved {saved1} (>= burst {backlog1}); arming the lost answer on the \
-             metadata link"
+            "rec_m2la: saved {saved1:?} past burst {backlog1} and the link fell quiet; arming \
+             the lost answer on the metadata link"
         ));
 
         // Arm the trap on a fresh session — nothing prepared yet, so the save really sends its
         // prepare (the statement cache would otherwise replay only an execute): the link keeps
         // that prepare's answer back, and then carries nothing more on the open connections.
         // The answer is lost the way a firewall loses it: no answer, no FIN, no RST.
-        meta_link.quiet_for(2 * T_SAVE, T_STREAM).await?;
         meta_link.hold_prepare("`binlog_file` = ?");
         meta_link.cut();
         let mut c = db.conn().await?;
