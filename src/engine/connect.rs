@@ -617,27 +617,24 @@ impl SourceConn {
         }
         let r = match self.statement_deadline {
             None => {
-                super::build::on_source(
-                    &self.peer,
-                    self.every,
-                    &self.metrics,
-                    f(&mut self.conn),
-                )
-                .await
+                super::build::on_source(&self.peer, self.every, &self.metrics, f(&mut self.conn))
+                    .await
             }
-            Some(bound) => supervisor::within(bound, f(&mut self.conn)).await.map_err(|e| {
-                if e.is::<supervisor::Timeout>() {
-                    e.context(format!(
-                        "the statement got no answer on its own connection within {bound:?}: \
+            Some(bound) => supervisor::within(bound, f(&mut self.conn))
+                .await
+                .map_err(|e| {
+                    if e.is::<supervisor::Timeout>() {
+                        e.context(format!(
+                            "the statement got no answer on its own connection within {bound:?}: \
                          its answer was lost (#852: the endpoint may well still answer new \
                          connections — a probe asks the server, not this statement — but a \
                          control-store statement is not waited for past its deadline). The \
                          connection is given up and the round trip is retried on a new one."
-                    ))
-                } else {
-                    e
-                }
-            }),
+                        ))
+                    } else {
+                        e
+                    }
+                }),
         };
         if r.as_ref().is_err_and(supervisor::timed_out) {
             self.lost = true;
