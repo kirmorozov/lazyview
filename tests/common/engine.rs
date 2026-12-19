@@ -4,6 +4,13 @@ use super::*;
 // Engine handle
 // ---------------------------------------------------------------------------------------------
 
+/// The interval every bounded wait in this harness polls at, named because #346's reproduction has
+/// to reason about it: a scenario that heals a fault *after* a wait's bound has passed must be past
+/// the bound **by at least one poll**, or the wait under demonstration still had a look at the state
+/// left and the "red" it is supposed to prove would be a race instead of a fact
+/// (`chaos_src_streaming_survives_a_slow_reattach`).
+pub const HARNESS_POLL: Duration = Duration::from_millis(50);
+
 /// An engine running `lazyview::engine::run` on its own runtime + thread.
 ///
 /// Dropping the handle kills the engine (like `kill -9`: its futures are dropped, its runtime shut
@@ -391,6 +398,104 @@ impl Engine {
         self.wait_caught_up_rounds_progressive(src, floor, 3).await
     }
 
+    /// Waits until this engine reports itself attached to the binlog stream again
+    /// (`streaming == 1`, `src/metrics.rs:252`), with the rule of #248 applied to the
+    /// re-attach (#346).
+    ///
+    /// `floor` (the caller's [`t_catchup`]) is exactly what a healthy engine is held to today.
+    /// Every re-attach of the nightly long soak that ever completed happened well inside it: run
+    /// 45086682083 logged `start engine` for its three `crash` restarts, and the two that came
+    /// back had their event's `check` line 0.7 s and 1.3 s after their start lines — and that
+    /// check runs *after* this wait, so the attach was inside those numbers. The third restart
+    /// never attached at all, and the run died at `timed out after 180s waiting for the engine
+    /// streaming again` — the harness asked at +3895.1 s of a 4077.5 s run and the wait expired at
+    /// +4077.5 s, 182.4 s of an engine the writers were still feeding at TPS 40. The stream loop
+    /// retries `Policy::CONNECT` forever (`src/engine/stream.rs:600-780`, the `'reconnect` loop):
+    /// the engine puts **no** bound on how long re-attaching takes (refined review N-03/N-05), so
+    /// a fixed guess fails a live engine exactly as it did for #248, and only the engine's own
+    /// numbers may take the wait longer. Past the floor it goes on while the loop keeps publishing
+    /// its own attempts — another ended round, another of its per-round re-attach lines, an
+    /// `applied()` advance, see [`ReattachSig`] — and it fails the moment a living engine goes
+    /// silent on all three for longer than [`engine_bounds::stall`] accounts for. A stream that
+    /// really is wedged therefore still fails, and its message names the bound it died on.
+    ///
+    /// Returns how long the wait took, and prints the same number when it ran past the floor:
+    /// what re-attaching costs an engine was unmeasured until #346, and an unmeasured bound is
+    /// what turned this into a 68-minute nightly mystery.
+    pub async fn wait_streaming_progressive(&mut self, floor: Duration) -> Result<Duration> {
+        // The same op bound `wait_applied_progressive` reads from this handle's engine: an
+        // operator (or a scenario, `tests/chaos.rs`'s `setup_extra`) who lowers
+        // `LAZYVIEW_TARGET_TIMEOUT_MS` is still bounded by the harness's patience floor.
+        let timeout = self.cfg.target_timeout.max(Duration::from_millis(
+            lazyview::config::DEFAULT_TARGET_TIMEOUT_MS,
+        ));
+        let start = Instant::now();
+        let mut rule = ReattachProgress::new(start, floor, engine_bounds::stall(timeout));
+        // The engine's log, read forward once by one reader: every sample asks only for the bytes
+        // the last one did not read, and counts what it has seen since it began (#438,
+        // [`engineproc::first_line_with`] and [`ReattachReader`]).
+        let mut rd = ReattachReader::for_engine(self);
+        loop {
+            // A dead engine has no re-attach to wait for: fail at once, as the other waits do.
+            self.check_alive()?;
+            let sig = rd.read(&self.metrics);
+            if sig.streaming {
+                let elapsed = start.elapsed();
+                if elapsed > rule.floor() {
+                    eprintln!(
+                        "streaming-wait measure [{}]: attached in {elapsed:?} past the {:?} floor \
+                         — {} progress tick(s), at {} stream round(s) and {} re-attach line(s) \
+                         since this wait began (#346: what re-attaching costs this engine)",
+                        self.label,
+                        rule.floor(),
+                        rule.ticks(),
+                        sig.rounds,
+                        sig.statements
+                    );
+                }
+                return Ok(elapsed);
+            }
+            if let CatchUpVerdict::Failed(why) = rule.sample(Instant::now(), &sig) {
+                bail!(
+                    "engine {} never streamed again: {why} (at {} stream round(s), {} re-attach line(s) \
+                      since this wait began, applied {:?}) metrics={:?} — log {}",
+                    self.label,
+                    sig.rounds,
+                    sig.statements,
+                    sig.applied.map(|p| p.to_string()),
+                    self.metrics.snapshot(),
+                    self.log_path.display(),
+                );
+            }
+            tokio::time::sleep(HARNESS_POLL).await;
+        }
+    }
+
+    /// The **fixed wall-clock** variant of [`Self::wait_streaming_progressive`]: a hard deadline,
+    /// extended by nothing. This is precisely what `soakchaos::wait_streaming` was before #346 —
+    /// the bound that killed `scripts/soak.sh long` — and it stays for the waits that *want* a
+    /// hard wall: a scenario proving the engine does **not** re-attach, and the red half of the
+    /// deterministic #346 reproduction (`chaos_src_streaming_survives_a_slow_reattach`), exactly
+    /// as [`Self::wait_applied`] is kept beside [`Self::wait_applied_progressive`] for #248.
+    ///
+    /// It reads the two numbers it needs — the published metrics and the label for its message —
+    /// instead of `&self`, for the one thing a `&mut self` future cannot do: that scenario holds
+    /// this wall and [`Self::wait_streaming_progressive`] over the **same engine at the same
+    /// instant**, so the old bound and the new one expire (or don't) against one another in a
+    /// single armed window. Two borrows of the engine would be a double borrow.
+    pub async fn wait_streaming_fixed(
+        metrics: Arc<Metrics>,
+        label: String,
+        timeout: Duration,
+    ) -> Result<()> {
+        wait_until("the engine streaming again", timeout, || {
+            let m = metrics.clone();
+            async move { Ok(m.gauges.streaming.load(Ordering::Relaxed) == 1) }
+        })
+        .await
+        .with_context(|| format!("engine {label} never streamed again within {timeout:?}"))
+    }
+
     /// Update statistics of view `view` of `db`, as `GET /stats` reports them (src/stats.rs).
     /// Every flush hands them to the aggregator task before it advances the applied position;
     /// this waits (at most 5 s) until the task published every batch handed over so far, so
@@ -646,6 +751,194 @@ impl ReadyProgress {
 
     /// Progress ticks so far — reported by the ready waits when they run past their floor, so
     /// the unmeasured build length (review N-04) is measured in every flake-adjacent run.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// The floor the wait was given (what a healthy engine is held to).
+    pub fn floor(&self) -> Duration {
+        self.floor
+    }
+}
+
+/// The lines the binlog stream loop writes **once per round** while it is not attached
+/// (`src/engine/stream.rs`): a `Policy::CONNECT` run that failed outright (:772), a round the
+/// silence detector ended (:908), a round the server closed (:954) and a round that ended on a
+/// stream error (:975). Each is one per round — never per binlog event — so counting them counts
+/// what the loop actually did, and a loop wedged inside one connect writes none of them. With the
+/// `stream_reconnect_*` counters this is the witness that lets the streaming wait of #346 go past
+/// its floor while the engine is honestly retrying: the counter only moves at a round's end
+/// (`src/engine/stream.rs:1078-1131`), and a round whose *connect* failed moves no counter at all,
+/// so the words the loop prints about that failure are the only record that it tried.
+pub const REATTACH_LINES: &[&str] = &[
+    "binlog connect failed",
+    "no binlog event or heartbeat",
+    "binlog stream closed by server",
+    "binlog stream error:",
+];
+
+/// Everything [`Engine::wait_streaming_progressive`] can see of one engine's stream loop at one
+/// instant. Everything in it is the engine's own published number or its own log line: the wait
+/// measures the loop by what the loop reports, never by how much time has passed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReattachSig {
+    /// `streaming == 1`: the stream is attached — the property the wait is for.
+    pub streaming: bool,
+    /// The four `stream_reconnect_*` counters summed (`src/metrics.rs:190-193`): the rounds the
+    /// loop has ended since this engine started. One per round, never per event.
+    pub rounds: u64,
+    /// How many [`REATTACH_LINES`] the [`ReattachReader`] that produced this signature has seen
+    /// since it began — one per round, the loop's own words about why it is not attached. A count
+    /// of what the loop *did*, not of what one poll happened to read: see the reader for why that
+    /// distinction is the difference between evidence and a coincidence.
+    pub statements: u64,
+    /// `applied()` as the engine publishes it: an attached loop that is working advances it.
+    pub applied: Option<Position>,
+}
+
+/// Reads [`ReattachSig`]s of one engine's stream loop, carrying the state a forward-only reader
+/// needs: where the last read stopped, and what it has counted since it began. The second is why
+/// this is a type and not a function over a `&mut u64`: what a wait's failure message and a
+/// scenario's premise both need is "what this loop published **while I watched it**", and the
+/// number of one poll answers a different question — the poll that finds nothing reports 0 about a
+/// loop that has written three lines, which is precisely the misleading evidence #346 is about.
+/// The log is still read forward exactly once: never from its head twice, never into memory whole
+/// (#438, the discipline of [`engineproc::first_line_with`]).
+#[derive(Debug, Clone)]
+pub struct ReattachReader {
+    log_path: std::path::PathBuf,
+    from: u64,
+    statements: u64,
+}
+
+impl ReattachReader {
+    /// A reader over `eng`'s log, positioned at its beginning: the first [`Self::read`] counts
+    /// every line the engine has written so far.
+    pub fn for_engine(eng: &Engine) -> Self {
+        Self::new(eng.log_path.clone())
+    }
+
+    /// [`Self::for_engine`] over a path directly — what the reader's own scripted test uses.
+    pub fn new(log_path: std::path::PathBuf) -> Self {
+        Self {
+            log_path,
+            from: 0,
+            statements: 0,
+        }
+    }
+
+    /// The loop's signature at this instant: the numbers it publishes itself (`streaming`, the
+    /// rounds it ended, `applied()`) plus every [`REATTACH_LINES`] line written since the last
+    /// read, added to the running total. A log that is not there yet simply holds no new lines,
+    /// and a last line without its newline is left for the next read because its writer has not
+    /// finished it (`first_line_with` does the same).
+    pub fn read(&mut self, m: &Metrics) -> ReattachSig {
+        use std::io::{BufRead, Seek, SeekFrom};
+        let mut sig = ReattachSig {
+            streaming: Metrics::get(&m.gauges.streaming) == 1,
+            rounds: Metrics::get(&m.stream_reconnect_transient)
+                + Metrics::get(&m.stream_reconnect_closed)
+                + Metrics::get(&m.stream_reconnect_silence)
+                + Metrics::get(&m.stream_reconnect_undecodable),
+            statements: self.statements,
+            applied: m.applied(),
+        };
+        let Ok(file) = std::fs::File::open(&self.log_path) else {
+            return sig;
+        };
+        let mut r = std::io::BufReader::new(file);
+        if r.seek(SeekFrom::Start(self.from)).is_err() {
+            return sig;
+        }
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            if !matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0)
+                || buf.last() != Some(&b'\n')
+            {
+                break;
+            }
+            self.from += buf.len() as u64;
+            let line = String::from_utf8_lossy(&buf);
+            if REATTACH_LINES.iter().any(|n| line.contains(n)) {
+                self.statements += 1;
+                sig.statements = self.statements;
+            }
+        }
+        sig
+    }
+}
+
+/// The rule of [`Engine::wait_streaming_progressive`] as a state machine over (`now`, a
+/// [`ReattachSig`]), so its arithmetic is testable without an engine and without a server — the
+/// shape [`CatchUp`] established for #248 and [`ReadyProgress`] for #231.
+///
+/// A stream loop is **progressing** while any of its own witnesses moves: an ended round
+/// (`stream_reconnect_*`), another per-round line in its log, or `applied()`. What no living
+/// engine can do is stay silent on all three for longer than [`engine_bounds::stall`] accounts
+/// for — one failed `Policy::CONNECT` run of the stream loop, then one timed-out statement of the
+/// flush that runs between its rounds — so that is the bound the stall is measured against, and
+/// `t_catchup()` stays a **floor**: an engine that re-attaches in time is held to exactly what it
+/// is held to today, and the wait that runs past it prints what it measured.
+pub struct ReattachProgress {
+    floor: Duration,
+    stall: Duration,
+    start: Instant,
+    last_advance: Instant,
+    last_sig: Option<ReattachSig>,
+    ticks: u64,
+}
+
+impl ReattachProgress {
+    /// `floor` is the fixed bound a healthy engine is held to (its `t_catchup()`), `stall` the
+    /// engine's own bound on one silent stretch across all three witnesses. As in
+    /// [`CatchUp::new`] and [`ReadyProgress::new`], a bound never comes out *shorter* than the
+    /// wait its caller asked for.
+    pub fn new(start: Instant, floor: Duration, stall: Duration) -> ReattachProgress {
+        ReattachProgress {
+            floor,
+            stall: stall.max(floor),
+            start,
+            last_advance: start,
+            last_sig: None,
+            ticks: 0,
+        }
+    }
+
+    /// One sample of the clock and of the witnesses (see [`CatchUp::sample`] for the rule on
+    /// `applied` alone). The **first** sample is not progress: the stall clock starts when the
+    /// caller started waiting, so a loop that was already wedged when the wait began is measured
+    /// from then.
+    pub fn sample(&mut self, now: Instant, sig: &ReattachSig) -> CatchUpVerdict {
+        match &self.last_sig {
+            None => self.last_sig = Some(sig.clone()),
+            Some(p) if p != sig => {
+                self.last_advance = now;
+                self.last_sig = Some(sig.clone());
+                self.ticks += 1;
+            }
+            Some(_) => {}
+        }
+        let stalled = now.saturating_duration_since(self.last_advance);
+        if stalled <= self.stall {
+            return CatchUpVerdict::Waiting;
+        }
+        let elapsed = now.saturating_duration_since(self.start);
+        CatchUpVerdict::Failed(format!(
+            "the binlog stream loop published no new round, no re-attach line and no `applied` \
+             advance for {stalled:?}, past the {:?} a living engine can account for ({} progress \
+             tick(s) so far, floor {:?}, {elapsed:?} elapsed): one failed connect cycle of {:?} \
+             plus one timed-out statement of {:?}",
+            self.stall,
+            self.ticks,
+            self.floor,
+            engine_bounds::connect_cycle(),
+            engine_bounds::statement_op(engine_bounds::default_target_timeout()),
+        ))
+    }
+
+    /// Progress ticks so far — reported when the wait runs past its floor, so what re-attaching
+    /// costs an engine is measured in every run instead of guessed at.
     pub fn ticks(&self) -> u64 {
         self.ticks
     }
@@ -1060,6 +1353,98 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// #346: what a streaming wait is allowed to *say* about a stream loop. The number it prints
+    /// when it gives up, and the number a scenario asserts on, have to mean "what this loop
+    /// published while I watched it": a count of one poll reports 0 about a loop that has written
+    /// three lines, and a bound that fails on evidence nobody can read is how this became a
+    /// 68-minute nightly mystery. The reading itself stays the #438 discipline — forward once,
+    /// never from the head twice, an unfinished last line left for the reader that sees its newline.
+    #[test]
+    fn the_reattach_reader_counts_what_the_loop_published_while_it_was_watched() {
+        let dir = super::super::logs_root().join("harness-selftest");
+        std::fs::create_dir_all(&dir).expect("the harness's own log dir");
+        let path = dir.join(format!("reattach-reader-{}.log", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let m = Metrics::default();
+        let round = |n: u32| {
+            format!(
+                "2026-11-30T00:00:0{n}Z  WARN lazyview::engine::stream: binlog connect failed: \
+                 opening the binlog connection: timed out; retrying with the shared policy\n"
+            )
+        };
+        let noise = |n: u32| {
+            format!(
+                "2026-11-30T00:00:0{n}Z DEBUG lazyview::supervisor: refreshed concurrently view=v\n"
+            )
+        };
+
+        let mut text = format!("{}{}{}", noise(0), round(1), noise(2));
+        std::fs::write(&path, &text).expect("write the scripted log");
+        let mut rd = ReattachReader::new(path.clone());
+        assert_eq!(
+            rd.read(&m).statements,
+            1,
+            "the first read counts what the log holds, noise included and ignored"
+        );
+        assert_eq!(
+            rd.read(&m).statements,
+            1,
+            "nothing was written since: the same total, and no line counted twice"
+        );
+
+        // The loop works while the wait watches: two more rounds of its own, and a third line its
+        // writer has not finished. The unfinished one is not a statement yet — counting it would
+        // report a round the engine has not written.
+        text.push_str(&round(3));
+        text.push_str(&round(4));
+        let half = "2026-11-30T00:00:05Z  WARN lazyview::engine::stream: no binlog event or \
+                    heartbeat for 15s; reconnecti";
+        text.push_str(half);
+        std::fs::write(&path, &text).expect("append the rounds");
+        assert_eq!(
+            rd.read(&m).statements,
+            3,
+            "two rounds published while the reader was watching, the unfinished line left for the \
+             read that will see its newline"
+        );
+        text.push_str("ng\n");
+        std::fs::write(&path, &text).expect("finish the line");
+        assert_eq!(
+            rd.read(&m).statements,
+            4,
+            "the completed line is counted once, by the read that saw it complete"
+        );
+
+        // The other witnesses are the engine's own published numbers, fresh in every read; the log
+        // total is the reader's, and grows only with the log.
+        Metrics::set(&m.gauges.streaming, 1);
+        Metrics::add(&m.stream_reconnect_transient, 2);
+        let s = rd.read(&m);
+        assert!(s.streaming, "the gauge is the property the wait waits for");
+        assert_eq!(
+            s.rounds, 2,
+            "the rounds are the engine's counter, not the reader's"
+        );
+        assert_eq!(
+            s.statements, 4,
+            "the log total did not move when nothing was written"
+        );
+
+        // A log that is not there yet holds no lines and is not an error: an engine that has not
+        // opened its log is watched the same way, and the wait fails on its own bound, not here.
+        let missing = dir.join(format!(
+            "reattach-reader-missing-{}.log",
+            std::process::id()
+        ));
+        std::fs::remove_file(&missing).ok();
+        assert_eq!(
+            ReattachReader::new(missing).read(&m).statements,
+            0,
+            "no log, no lines, no panic"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
     fn pos(file: &str, pos: u64) -> Position {
         Position {
             file: file.to_string(),
@@ -1291,6 +1676,177 @@ mod tests {
         ));
         assert!(matches!(
             rule.sample(start + Duration::from_secs(601), "same"),
+            CatchUpVerdict::Failed(_)
+        ));
+    }
+
+    // ---- the re-attach rule of #346, scripted: fake stream loops, no engine, no sleep ----
+
+    /// The same witness the live wait reads, with every field at its silent value.
+    fn sig(streaming: bool, rounds: u64, statements: u64, at: Option<(&str, u64)>) -> ReattachSig {
+        ReattachSig {
+            streaming,
+            rounds,
+            statements,
+            applied: at.map(|(f, p)| pos(f, p)),
+        }
+    }
+
+    /// A stream loop that keeps retrying is never cut off at the floor — the case the old fixed
+    /// `t_catchup()` bound got wrong, and the shape of the nightly long soak's death
+    /// (`timed out after 180s waiting for the engine streaming again`, 68 min into the run). The
+    /// loop here publishes one of its own witnesses every 25 s, which is well inside what a live
+    /// `Policy::CONNECT` run costs (20 s per try, a 30 s cap after a failed run), and the wait
+    /// still runs to more than twice the floor.
+    #[test]
+    fn a_retrying_stream_loop_outlives_the_streaming_floor() {
+        let start = Instant::now();
+        let stall = engine_bounds::stall(engine_bounds::default_target_timeout());
+        let mut rule = ReattachProgress::new(start, Duration::from_secs(180), stall);
+        let step = Duration::from_secs(25);
+        for n in 1..=20u64 {
+            // 8⅓ minutes of honest retrying: 2.8× the floor, three witnesses turning in turn.
+            let s = match n % 3 {
+                0 => sig(false, n, 3, Some(("mysql-bin.000007", 4096))),
+                1 => sig(false, 2, n, Some(("mysql-bin.000007", 4096))),
+                _ => sig(false, 2, 3, Some(("mysql-bin.000007", 1024 * n))),
+            };
+            let v = rule.sample(start + step * (n as u32), &s);
+            assert!(
+                matches!(v, CatchUpVerdict::Waiting),
+                "sample {n} ended a wait whose stream loop was still reporting rounds: {v:?}"
+            );
+        }
+        assert!(
+            step * 20 > Duration::from_secs(180),
+            "the scripted case must run past the floor it replaces"
+        );
+        // 19, not 20: the **first** sample is the baseline, not progress (same rule as `CatchUp`).
+        assert_eq!(
+            rule.ticks(),
+            19,
+            "every sample after the first moved a witness"
+        );
+    }
+
+    /// Each witness alone is progress: the counters move without the log (a round that ended
+    /// quietly), the log moves without the counters (a failed `Policy::CONNECT` run bumps no
+    /// counter at all — `src/engine/stream.rs:750-776`), and `applied()` moves while the loop is
+    /// attached and flushing. A rule that needed all three at once would fail a live engine. The
+    /// sample lands *past* the bound on purpose: the same instant at which the unchanged witness
+    /// below fails, so the only thing that can keep the wait alive is the one field that moved.
+    #[test]
+    fn each_reattach_witness_alone_is_progress() {
+        let stall = engine_bounds::stall(engine_bounds::default_target_timeout());
+        let past = stall + Duration::from_millis(1);
+        let bases = [
+            sig(false, 1, 1, Some(("mysql-bin.000007", 100))),
+            sig(false, 0, 0, None),
+        ];
+        for base in bases {
+            // The same base twice is not progress: the bound that follows has to fail.
+            let start = Instant::now();
+            let mut rule = ReattachProgress::new(start, Duration::from_secs(180), stall);
+            rule.sample(start, &base);
+            assert!(
+                matches!(rule.sample(start + past, &base), CatchUpVerdict::Failed(_)),
+                "a witness that never moved must fail the wait (base {base:?})"
+            );
+            for moved in [
+                ReattachSig {
+                    rounds: base.rounds + 1,
+                    ..base.clone()
+                },
+                ReattachSig {
+                    statements: base.statements + 1,
+                    ..base.clone()
+                },
+                ReattachSig {
+                    applied: Some(pos("mysql-bin.000007", 9_999)),
+                    ..base.clone()
+                },
+            ] {
+                let start = Instant::now();
+                let mut rule = ReattachProgress::new(start, Duration::from_secs(180), stall);
+                assert!(
+                    matches!(rule.sample(start, &base), CatchUpVerdict::Waiting),
+                    "the first sample never fails"
+                );
+                let v = rule.sample(start + past, &moved);
+                assert!(
+                    matches!(v, CatchUpVerdict::Waiting),
+                    "one witness moving for the whole bound must keep the wait alive: {v:?} \
+                     (base {base:?} -> {moved:?})"
+                );
+            }
+        }
+    }
+
+    /// A wedged loop still fails, at the bound the engine's numbers allow — not at 180 s, and
+    /// not forever. This is the half the owner rule asks for: a wait that only ever gets longer
+    /// proves nothing.
+    #[test]
+    fn a_wedged_stream_loop_fails_at_the_engines_own_bound() {
+        let start = Instant::now();
+        let stall = engine_bounds::stall(engine_bounds::default_target_timeout());
+        let mut rule = ReattachProgress::new(start, Duration::from_secs(180), stall);
+        let frozen = sig(false, 1, 1, Some(("mysql-bin.000007", 1841)));
+        // Past the floor and inside what one failed connect run plus one timed-out statement
+        // explain: the wait that died on main is allowed to run.
+        assert!(matches!(
+            rule.sample(start + Duration::from_secs(200), &frozen),
+            CatchUpVerdict::Waiting
+        ));
+        assert!(matches!(
+            rule.sample(start + stall - Duration::from_millis(1), &frozen),
+            CatchUpVerdict::Waiting
+        ));
+        match rule.sample(start + stall + Duration::from_millis(1), &frozen) {
+            CatchUpVerdict::Failed(why) => {
+                assert!(why.contains("no new round"), "{why}");
+                assert!(why.contains("0 progress tick(s)"), "{why}");
+                // The bound it died on, named (#453's rule: not a substring of anything else).
+                assert!(why.contains(&format!("{:?}", stall)), "{why}");
+            }
+            CatchUpVerdict::Waiting => {
+                panic!("a loop silent past the engine's own bound must fail")
+            }
+        }
+    }
+
+    /// A loop that never reported anything at all — an engine wedged in `Engine::start`, before
+    /// the stream loop's first round — fails on the same clock, so the wait the soak events use
+    /// cannot hang on a start that never reached a connect.
+    #[test]
+    fn a_stream_loop_that_never_reports_fails_on_the_same_clock() {
+        let start = Instant::now();
+        let stall = engine_bounds::stall(engine_bounds::default_target_timeout());
+        let mut rule = ReattachProgress::new(start, Duration::from_secs(180), stall);
+        let nothing = ReattachSig::default();
+        assert!(matches!(
+            rule.sample(start + stall, &nothing),
+            CatchUpVerdict::Waiting
+        ));
+        match rule.sample(start + stall + Duration::from_millis(1), &nothing) {
+            CatchUpVerdict::Failed(why) => assert!(why.contains("no new round"), "{why}"),
+            CatchUpVerdict::Waiting => panic!("no witness forever must fail"),
+        }
+    }
+
+    /// The floor is a floor here too: the streaming wait never ends earlier than the bound its
+    /// caller asked for, so making it progress-aware cannot make the soak or chaos legs fail
+    /// sooner than the fixed `t_catchup()` they had.
+    #[test]
+    fn the_streaming_floor_is_never_shortened() {
+        let start = Instant::now();
+        let mut rule =
+            ReattachProgress::new(start, Duration::from_secs(600), Duration::from_secs(60));
+        assert!(matches!(
+            rule.sample(start + Duration::from_secs(599), &ReattachSig::default()),
+            CatchUpVerdict::Waiting
+        ));
+        assert!(matches!(
+            rule.sample(start + Duration::from_secs(601), &ReattachSig::default()),
             CatchUpVerdict::Failed(_)
         ));
     }
