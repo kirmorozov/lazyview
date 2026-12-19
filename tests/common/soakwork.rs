@@ -1648,10 +1648,13 @@ pub async fn run_paced(
         let stop = stop.clone();
         handles.push(tokio::spawn(async move {
             let mut c = db.conn().await?;
-            // #575: clear the PREPARED branches this run's own earlier phases left on
-            // the server (a chaos crash between `XA PREPARE` and its resolve outlives
-            // the session). Best effort: a server without the privilege reads it as a
-            // visible SKIP, never as a writer failure.
+            // #575 (best effort here): clear the PREPARED branches this run's own earlier
+            // phases left on the server (a chaos crash between `XA PREPARE` and its resolve
+            // outlives the session). [`PacedWriters::start`] sweeps and *awaits* it, so a
+            // caller that needs the property has it; this copy covers the paths that spawn
+            // `run_paced` straight — `resume`'s fresh sets after a pause, chaos's own writers.
+            // Best effort: a server without the privilege reads it as a visible SKIP, never as
+            // a writer failure.
             sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await?;
             let mut wl = SoakWorkload::new(super::derive_seed(seed, &format!("soak{w}")), ids);
             let start = Instant::now();
@@ -1705,8 +1708,30 @@ pub struct PacedWriters {
 }
 
 impl PacedWriters {
-    /// Starts `n` writers of `per_writer` transactions per second each.
-    pub fn start(db: &Db, ids: &Arc<SoakIds>, seed: u64, n: usize, per_writer: u32) -> Self {
+    /// Starts `n` writers of `per_writer` transactions per second each, **after** clearing the
+    /// PREPARED branches this run's own earlier phases left on the server (#575).
+    ///
+    /// The sweep is awaited here, not inside a writer task, and that is the whole point of the
+    /// signature: "the writer start swept the remnants" has to be a property of this call
+    /// returning, not a race a test can win. It used to live in [`run_paced`]'s spawned body, and
+    /// `soak_xa_writer_start_sweeps_prepared_remnants` then lost that race on mariadb1011 — it
+    /// probed the id the sweep was about to free and read `1440/XAER_DUPID` (measured 3 pass / 1
+    /// fail, consistently, not a flake). [`run_paced`] keeps a best-effort sweep of its own for
+    /// the paths that spawn it directly: [`Self::resume`]'s fresh sets after a pause, and chaos's
+    /// own writers.
+    pub async fn start(
+        db: &Db,
+        ids: &Arc<SoakIds>,
+        seed: u64,
+        n: usize,
+        per_writer: u32,
+    ) -> Result<Self> {
+        // One sweep for the set, on a session that opens no branch: XA RECOVER lists the
+        // server's branches globally, so this does not need a writer's own connection, and doing
+        // it once instead of once per writer keeps the start to a single round trip.
+        let mut c = db.conn().await?;
+        sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await?;
+        c.disconnect().await.ok();
         let mut w = Self {
             db: db.clone(),
             ids: ids.clone(),
@@ -1718,7 +1743,7 @@ impl PacedWriters {
             txns: 0,
         };
         w.resume();
-        w
+        Ok(w)
     }
 
     /// Whether a set is running: started or resumed, and not paused since.

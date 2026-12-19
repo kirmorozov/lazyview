@@ -96,7 +96,7 @@ fn soak_writers_pause_joins_every_writer() {
         let seed = ctx.sub_seed("seed");
         let db = ctx.new_db("soak_pause").await?;
         let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
-        let mut w = PacedWriters::start(&db, &ids, seed, soak_writers(), 10);
+        let mut w = PacedWriters::start(&db, &ids, seed, soak_writers(), 10).await?;
         let first = w.pause().await?;
         ensure!(!w.running(), "a writer is still running after the pause");
         // Nothing writes while paused: the same fingerprint on every one of five reads.
@@ -482,8 +482,10 @@ fn soak_xa_writer_start_sweeps_prepared_remnants() {
             exec(&mut left, &s).await?;
         }
             left.disconnect().await.ok(); // the crash: the branch outlives the session
-                                          // Writer start = sweep (scoped to `ids.xa_prefix`, this run's own).
-            let mut wr = PacedWriters::start(&db, &ids, seed, 2, soak_rate());
+                                          // Writer start IS the sweep: PacedWriters::start resolves the branches under
+                                          // `ids.xa_prefix` and awaits it before it returns, so what the probe below reads
+                                          // is the state a writer start leaves, not a race with a spawned task.
+            let mut wr = PacedWriters::start(&db, &ids, seed, 2, soak_rate()).await?;
             let wrote = wr.pause().await?;
             ctx.log(format!(
                 "writers started and paused after {wrote} txns; probing the remnant"
@@ -752,7 +754,7 @@ async fn soak_run(
 
     let n_writers = soak_writers();
     let per_writer = ((usize::try_from(soak_rate()).unwrap_or(1)) / n_writers).max(1) as u32;
-    let mut writers = PacedWriters::start(&db, &ids, seed, n_writers, per_writer);
+    let mut writers = PacedWriters::start(&db, &ids, seed, n_writers, per_writer).await?;
     let began = Instant::now();
     let deadline = began + Duration::from_secs(u64::from(minutes) * 60);
     let mut next_check = began + Duration::from_secs(check_s);
