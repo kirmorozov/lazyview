@@ -1210,8 +1210,10 @@ fn reg_undecodable_event_names_one_position_under_a_persist_flush() {
 /// one policy (`Engine::src_heal`, the shared `Policy::CONNECT` ladder), a held connect is neither
 /// dialled nor logged twice, and the loop wakes once a second while a hold runs instead of every turn
 /// of itself. The fault is only the engine's read link — the binlog role, the metadata role and the
-/// target keep answering — and when the name answers again the heal path is proven alive and the view
-/// is compared exact, so nothing was given up on the way to the quiet log.
+/// target keep answering. Its third step is the other half of the claim: when the name answers again
+/// the rows the window owed land within the ladder's bound, the end of the outage is on the record
+/// once (`reconnected to source database`, and the `src_heals` count, whichever half of the ladder
+/// re-dialled), and the view is compared exact — nothing was given up on the way to the quiet log.
 #[test]
 fn reg_unreachable_source_lets_the_flush_sleep() {
     scenario(
@@ -1261,8 +1263,9 @@ fn reg_unreachable_source_lets_the_flush_sleep() {
                     .filter(|l| l.contains(needle))
                     .count()
             };
-            const HEALED: &str = "source database still unreachable";
+            const AWAY: &str = "source database still unreachable";
             const LADDER: &str = "failed (try 1 of 5)";
+            const BACK: &str = "reconnected to source database";
 
             // 1. The source dies to the engine's read link, its open session with it.
             let dead = {
@@ -1280,7 +1283,7 @@ fn reg_unreachable_source_lets_the_flush_sleep() {
             );
             let before = eng.snapshot();
             let accepted0 = ep.accepted();
-            let healed0 = logged(&eng, HEALED);
+            let away0 = logged(&eng, AWAY);
             let ladder0 = logged(&eng, LADDER);
 
             // 2. The window: thirty rows travel from the writer to the engine's reader, and every
@@ -1314,11 +1317,11 @@ fn reg_unreachable_source_lets_the_flush_sleep() {
             }
             let d = eng.snapshot().since(&before);
             let attempts = ep.accepted() - accepted0;
-            let healed = logged(&eng, HEALED) - healed0;
+            let away = logged(&eng, AWAY) - away0;
             let ladder = logged(&eng, LADDER) - ladder0;
             ctx.log(format!(
                 "{attempts} connects of the query role and {} heals while {seen} rows travelled to \
-                 the reader; {healed} `{HEALED}` and {ladder} `{LADDER}` lines, {} flushes — log {}",
+                 the reader; {away} `{AWAY}` and {ladder} `{LADDER}` lines, {} flushes — log {}",
                 d.src_heals,
                 d.flushes,
                 eng.log_path.display()
@@ -1337,24 +1340,51 @@ fn reg_unreachable_source_lets_the_flush_sleep() {
                 eng.log_path.display()
             );
             ensure!(
-                healed + ladder <= 12,
-                "{} WARN lines of one unreachable source while {seen} rows travelled to the reader \
-                 ({healed} `{HEALED}`, {ladder} `{LADDER}`): the same fact said once per attempt is \
+                away + ladder <= 12,
+                "{} lines of one unreachable source while {seen} rows travelled to the reader \
+                 ({away} `{AWAY}`, {ladder} `{LADDER}`): the same fact said once per attempt is \
                  what the operator of #845 got 2 949 lines of in 33 s — log {}",
-                healed + ladder,
+                away + ladder,
                 eng.log_path.display()
             );
 
-            // 3. The source answers again: the hold is not a give-up — the heal path reconnects,
-            //    everything the window owed arrives, and the view is compared exact.
+            // 3. The source answers again: the hold is a wait, not a give-up. What drives the
+            //    recovery is what the window still owes — an idle engine with an empty buffer has
+            //    no reason to ask the source anything (a fence with nothing to fence answers
+            //    itself), so the rows are the trigger and being caught up is the condition. The
+            //    bound is the ladder's own reach: its step is at most the `Policy::CONNECT` cap
+            //    (30 s) plus 50 % jitter, the loop wakes within `SRC_HEAL_WAKE` (1 s) of the hold's
+            //    deadline, and the dial and the apply are milliseconds — 90 s is that with room for
+            //    a loaded host, and half of `t_catchup`.
             ep.answer(&upstream);
-            let healed0 = eng.snapshot().since(&before).src_heals;
-            wait_until("the engine reconnected to the source", t_catchup(), || {
-                let n = eng.snapshot().since(&before).src_heals;
-                async move { Ok(n > healed0) }
-            })
-            .await?;
-            eng.wait_caught_up(&mut c, t_catchup()).await?;
+            let back0 = logged(&eng, BACK);
+            let heals0 = eng.snapshot().since(&before).src_heals;
+            eng.wait_caught_up(&mut c, Duration::from_secs(90))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e}: the source answered again and the engine stayed held (#845's hold is \
+                         a wait, not a give-up) — log {}",
+                        eng.log_path.display()
+                    )
+                })?;
+            // And it says so: the end of an outage is one line, as its start is one line. Half of
+            // the report's flavors re-dialled in `retry_src`'s ladder, whose reconnect used to be
+            // silent — the operator got the WARN and never the end — so both halves of the ladder
+            // are held to the same record and the same count.
+            let back = logged(&eng, BACK) - back0;
+            let heals = eng.snapshot().since(&before).src_heals - heals0;
+            ctx.log(format!(
+                "the source answering again: the window's {seen} rows applied, {back} `{BACK}` \
+                 lines and {heals} heals"
+            ));
+            ensure!(
+                (1..=3).contains(&back) && heals > heals0,
+                "the recovery of the query role is not on the record: {back} `{BACK}` lines and \
+                 {heals} heals after the source answered again — the operator of #845 is owed the \
+                 start and the end of an outage, once each (log {})",
+                eng.log_path.display()
+            );
             verify(
                 &ctx,
                 &mut eng,
