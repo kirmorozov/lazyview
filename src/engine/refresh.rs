@@ -1062,6 +1062,10 @@ impl Engine {
                 .src
                 .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
                 .await?;
+            // The one whole read not bounded by the shape that asked for it: a global aggregate is
+            // one row and says nothing, a window whose windows share no PARTITION BY is the size of
+            // the view and says this line ([`crate::engine::sweep::note_whole_read_size`]).
+            sweep::note_whole_read_size(plan, rows.len(), self.cfg.query_chunk);
             work.source_queries += 1;
             // Converted once for the chunk and shared by every target of it (`Prepared` is
             // immutable, `diff` only reads it), as the supervisor's chunk op does.

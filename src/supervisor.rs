@@ -1882,6 +1882,14 @@ async fn read_chunk(
 /// reaches the target through [`write_op`] directly.
 async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Value>>) -> Result<()> {
     let job = &run.job;
+    if chunk.is_none() {
+        // The whole read of this run, and the one whole read whose peak is not bounded by the shape
+        // that asked for it: a global aggregate is one row and says nothing, a window whose windows
+        // share no PARTITION BY is the size of the view and says this line. The chunked ops pass a
+        // chunk, so this is at most one line per whole refresh (the unsupervised arm logs the same
+        // line in `Engine::refresh`'s Global branch).
+        crate::engine::sweep::note_whole_read_size(&job.plan, rows.len(), job.max_chunk);
+    }
     run.note_chunk_rows(rows.len());
     let _held = run.budget.hold(rows.len());
     let prepared = if rows.len() >= OFFLOAD_ROWS {

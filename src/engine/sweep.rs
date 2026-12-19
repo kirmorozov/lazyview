@@ -34,7 +34,11 @@
 //! What still reads the whole view at once, and why: a global aggregate is one row (or the few a
 //! `LIMIT` caps), and a view whose rows are not a set of units — a non-incremental plan or a plan
 //! with no unit — has no unit list to walk: [`crate::mv`] keeps those reads behind its own
-//! `streamable` guard, and [`whole_read_reason`] here is the engine's mirror of it. A window
+//! `streamable` guard, and [`whole_read_reason`] here is the engine's mirror of it. The one
+//! `O(view size)` peak left among them is a window the unit cannot be: windows that share no
+//! PARTITION BY are `Mode::Global`, one unit whose read is the whole statement, and no chunk filter
+//! can select part of a partition a window computes over (open follow-up, named in the PR body of
+//! `02-mem-chunk-whole-read`; the incremental unit path reads the same single unit today). A window
 //! whose plan is grouped IS swept: its unit is the PARTITION BY the windows share, so a chunk
 //! filter keeps whole partitions (see [`crate::mv::streamable`]). A PostgreSQL target walks its
 //! units by keyset pagination ([`crate::target::postgres::TargetUnitsPg`]): its client has no
@@ -54,6 +58,8 @@ use crate::mv::{self, Layout};
 use crate::stats::Work;
 use crate::target::{self, Kind, Opts};
 use anyhow::{Context, Result};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -377,6 +383,58 @@ pub(crate) const WHOLE_READ_SHARES: u64 = 4;
 /// `LAZYVIEW_MAX_TARGET_CONCURRENCY` are the knobs that make it a sweep again.
 pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item = usize>) -> bool {
     read_max >= 2 && target_maxes.all(|m| m >= 2)
+}
+
+/// The one whole read whose peak is the size of the view, said out loud.
+///
+/// Every plan conjunct of [`whole_read_reason`] except one refuses a shape that is bounded by being
+/// what it is: a global aggregate is one row, a top-N the few its `LIMIT` caps, a `Mode::Full` plan
+/// rides the chunked fill rather than this read. The exception is the analyzer's own mode rule
+/// (`analyze/build.rs`: `windowed && (partition.is_empty() || has_agg || …)` is `Mode::Global`): a
+/// view whose windows share **no** PARTITION BY — or whose window sits beside an aggregate — plans
+/// Global, and a Global plan has no unit, so there is nothing for a cursor to page and
+/// [`crate::mv::read_source`] with no chunk reads every row of the view in one statement. It is the
+/// same branch as the one-row aggregate, which is why the row count and not the mode is the fact
+/// worth reporting: this line fires when the shape that reads "global aggregate" is holding the view.
+///
+/// The remedy is in the view, not the engine — give the windows a PARTITION BY they share, and the
+/// plan is `Mode::Grouped` with that partition as its unit, which the sweep walks (see
+/// [`crate::mv::streamable`]). Chunking a global window from the engine would mean deciding what a
+/// partition is that the definition never named, i.e. choosing the view's row identity: the open
+/// follow-up of `02-mem-chunk-whole-read`, filed as its own issue rather than folded in here.
+///
+/// The views whose [note_whole_read_size] line this process has already said: bounded by the
+/// distinct view names it serves, cleared only by a restart (which says the line again, as much to
+/// a restarted operator as to a re-read definition).
+static LOUD_GLOBAL_READS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// The set behind [`LOUD_GLOBAL_READS`], made on first use (the repo's idiom for a process-lifetime
+/// set: `OnceLock` + `get_or_init`, as the target modules' separators).
+fn loud_global_reads() -> &'static Mutex<HashSet<String>> {
+    LOUD_GLOBAL_READS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+/// Once per view per process, not once per refresh: which views have this shape is a property of
+/// their definition, and a Global view is marked whole by any change of its tables, so a line per
+/// refresh would put a WARN behind every binlog event of a busy view. The frequency is the counters'
+/// job; this line is the fact the operator has to know before they read a `/stats` row. `chunk` is
+/// the batch the sweep would have used (`LAZYVIEW_QUERY_CHUNK`): the read is loud when it held more
+/// rows than one chunk of that.
+pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize) {
+    if !(matches!(plan.mode, Mode::Global) && plan.window_sql.is_some() && rows > chunk) {
+        return;
+    }
+    if !crate::metrics::lock(loud_global_reads()).insert(plan.name.clone()) {
+        return;
+    }
+    warn!(
+        view = %plan.name,
+        rows,
+        chunk,
+        "whole-view refresh: this view's windows share no PARTITION BY, so its plan is one global \
+         unit no cursor can page and the read was one statement over every row of the view — give \
+         the windows a PARTITION BY they share to have it swept in chunks (the chunked global read \
+         is the open follow-up)"
+    );
 }
 
 /// One whole-view read that drew its share from the XA pot: the RAII half of [`admit_whole_read`],
