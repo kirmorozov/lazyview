@@ -9970,17 +9970,26 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
 /// test-delay window (`LAZYVIEW_TEST_BUILD_DELAY`, the same knob the health and supervisor
 /// suites gate fills with) and asserts what must be true while the phase is held:
 ///
-/// * the anchor — one scrape witnessing all of it at once: the pool quiet (the #593 blindness,
-///   `Some(0)` on the on leg, absent on the off leg), the version building, and
-///   `lazyview_build_writes_in_flight` at 1. On main the last clause never holds: the series
-///   does not exist and a scrape reads it as 0 while the build really is in its 20-second
-///   write window. That is the red;
-/// * the bar refuses inside the window ([`wait_at_rest_arm_within`] with a bound ending well
-///   before the delay releases, so a refusal is a verdict and not a timeout): its ensure text
-///   must print `build/swap write phases in flight: 1` on BOTH legs — on main that number is
-///   always 0 and both legs are red; on the on leg the refusal's own reason must additionally
-///   be the #593 hold (the off leg refuses through the building pin, which predates #593 and
-///   is kept as a witness, not as the subject);
+/// * the anchor — one scrape witnessing the window with numbers main ALSO publishes: the pool
+///   quiet (the #593 blindness itself: `Some(0)` on the on leg while a build is about to
+///   write, absent on the off leg) and the version building. Deliberately no clause on the
+///   new gauge: a red whose only cause is a metric name missing from `/metrics` would prove
+///   the test depends on the gauge, not that main's rest predicate is wrong;
+/// * THE RACE (this leg's red on main): [`wait_at_rest_arm_within`] with a bound ending well
+///   before the delay releases must REFUSE while the phase is held — on main it returns `Ok`,
+///   which is the defect: the bar's own polls saw the pool quiet and the row counters still
+///   (they charge per chunk, so between chunks they stand still across the whole shadow DDL,
+///   seed and read phase) and called it rest over an admitted build. The failure message
+///   names the held phase and what the instance's own build-write counter read at the anchor
+///   (0, absent from `/metrics` on main); that counter is only the OBSERVATION — the
+///   assertion never requires it to be anything for the red to fire, so a hypothetical main
+///   that published the gauge but kept `rest_step` blind to it would fail here exactly the
+///   same. With the fix the refusal comes from `rest_step` itself, and its ensure line must
+///   print `build/swap write phases in flight: 1` on BOTH legs (on main that number is
+///   always 0: the bar refused, if at all, without ever seeing the population — the off leg's
+///   red on main is this witness clause, because main's off arm already blocks through the
+///   building pin, which predates #593 and is kept as a witness, not as the subject); on the
+///   on leg the refusal's own reason must additionally name the #593 hold;
 /// * the writes themselves: the shadow table of the gated fill is caught holding rows, so the
 ///   refusal was about a phase that writes, not a flag;
 /// * convergence — after the build completes, the same bar at its normal bound passes on the
@@ -10040,39 +10049,45 @@ fn chaos_build_write_phase_blocks_rest() {
         }
         let mut a = EngineProc::start(&ctx, &db, &ov).await?;
         a.wait_startup(t_ready()).await?;
-        // The anchor: the instant the gated build holds its write phase, witnessed by one
-        // scrape: pool quiet + version building + the #593 gauge at 1. The pool clause is the
-        // defect's shape — the supervisor's own gauge calling a writing instance idle — and
-        // the loop waits out the engine's startup save so the pool really reads quiet.
-        // 90 s: the build must spawn, plan, and be admitted within it; the 20 s delay then
-        // guarantees the rest of the battery its window (the anchor fires at admission).
+        // The anchor: the window is open, witnessed by numbers main also publishes — pool
+        // quiet (the #593 blindness: the supervisor's own gauge calling an about-to-write
+        // instance idle) and the version building. The loop waits out the engine's startup
+        // save so the pool really reads quiet. 90 s: the build must spawn, plan and be
+        // admitted within it; the 20 s delay then guarantees the rest of the battery its
+        // window. NO clause on the new gauge here: the red must be the race below, not a
+        // metric name that main does not have.
         let (anchor, s) = a
             .wait_scrape(
                 Duration::from_secs(90),
-                "the gated build holding its write phase",
+                "the gated build admitted into its write window (pool quiet)",
                 |s| {
                     let pool_quiet = if off_leg {
                         s.write_ops_in_flight().is_none()
                     } else {
                         s.write_ops_in_flight() == Some(0)
                     };
-                    pool_quiet
-                        && s.build_writes_in_flight() >= 1
-                        && s.gauge("views_building") >= 1.0
+                    pool_quiet && s.gauge("views_building") >= 1.0
                 },
             )
             .await?;
+        // The observation, not a precondition: the new counter reads what it sees, and on
+        // main it reads 0 because the series does not exist (`gauge()` is 0 on absence).
+        let observed_holds = s.build_writes_in_flight();
         ctx.log(format!(
             "gated build caught in its write window: {anchor:?} in, pool {:?}, views_building \
-             {}, build_writes_in_flight {} (supervisor {})",
+             {}, build_writes_in_flight reads {observed_holds} (0 on main, where the series is \
+             absent — the red is the bar call below, not this number) (supervisor {})",
             s.write_ops_in_flight(),
             s.gauge("views_building"),
-            s.build_writes_in_flight(),
             if off_leg { "off" } else { "on" },
         ));
-        // The bar refuses inside the window. A 5 s bound ends a quarter of the way into the
-        // still-held 20 s delay, so the refusal is the predicate's verdict, and the scenario
-        // ends by running the same bar at its normal bound and requiring it to PASS.
+        // THE RACE assertion, and the on-leg red on main: a bar that trusts the pool gauge
+        // has nothing left to look at here — the pool is quiet, the row counters cannot move
+        // (the build is asleep before its first statement) — so main's predicate returns Ok,
+        // declaring rest over an admitted build whose next acts are DDLs and fill chunks on a
+        // target connection of its own. 5 s ends a quarter of the way into the still-held
+        // 20 s delay, so the refusal (required below) is the predicate's verdict; the
+        // scenario ends by running the same bar at its normal bound and requiring it to PASS.
         let refused = wait_at_rest_arm_within(
             &db,
             &a,
@@ -10083,17 +10098,26 @@ fn chaos_build_write_phase_blocks_rest() {
         .await;
         ensure!(
             refused.is_err(),
-            "wait_at_rest DECLARED REST over the gated build: the pool read quiet, the row \
-             counters stood still between the fill's chunks, and the bar still called it rest \
-             — the #593 population the write-pool gauge is blind to ({})",
-            match refused.as_ref().ok() {
+            "RED-PROOF (the race half): rest was DECLARED over the gated build. {} was \
+             admitted to its slot and still held the write phase (views_building {}, pool {:?} \
+             at an anchor {anchor:?} into the run, and the bar itself only answers Ok after \
+             three polls with the row counters standing still — the shape of a fill between \
+             its chunks), yet wait_at_rest_arm_within returned Ok: {ok_desc}. The instance's \
+             own build-write counter read {observed_holds} — on main the series is absent from \
+             /metrics, which is how the phase hid; nothing in this assertion depends on that \
+             number, so a main that published the gauge yet still let `rest_step` run during a \
+             held phase would fail here exactly the same.",
+            spec.name,
+            s.gauge("views_building"),
+            s.write_ops_in_flight(),
+            ok_desc = match refused.as_ref().ok() {
                 Some(s) => format!(
-                    "scrape: build_writes {} at applied {:?}",
-                    s.build_writes_in_flight(),
-                    s.applied_position()
+                    "applied {:?} with build_writes {} on the rest scrape",
+                    s.applied_position(),
+                    s.build_writes_in_flight()
                 ),
                 None => "impossible".to_string(),
-            }
+            },
         );
         let msg = refused
             .as_ref()
@@ -10105,8 +10129,9 @@ fn chaos_build_write_phase_blocks_rest() {
         // is red in either mode — the bar cannot prove what it never measured.
         ensure!(
             msg.contains("build/swap write phases in flight: 1"),
-            "the refusal did not witness the held build/swap phase (the ensure line read \
-             {msg}): the bar refused, but not because it saw the #593 gauge count the build"
+            "RED-PROOF (the witness half, the off leg's red on main): the refusal did not \
+             witness the held build/swap phase (the ensure line read {msg}): the bar refused, \
+             but not because it saw the #593 gauge count the build"
         );
         if !off_leg {
             ensure!(
@@ -10123,14 +10148,14 @@ fn chaos_build_write_phase_blocks_rest() {
             || async {
                 let mut c = db.conn().await?;
                 let exists: Option<i64> = c
-                    .query_first(&format!(
+                    .query_first(format!(
                         "SELECT COUNT(*) FROM information_schema.tables WHERE \
                              table_schema = DATABASE() AND table_name = {}",
                         q(&shadow)
                     ))
                     .await?;
                 let n = if exists.unwrap_or(0) > 0 {
-                    c.query_first(&format!("SELECT COUNT(*) FROM {}", ident(&shadow)))
+                    c.query_first(format!("SELECT COUNT(*) FROM {}", ident(&shadow)))
                         .await?
                         .unwrap_or(0)
                 } else {
