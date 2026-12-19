@@ -1660,10 +1660,14 @@ async fn mysql_apply(
             // gone — so the pass FORGETS the read it planned from, reads the table again, and
             // decides once from what is there: the index present (the answer the periodic pass
             // already gives, "present → owed nothing"), arrived at late; or still absent, which is
-            // the server genuinely refusing this name, the declaration's verdict as today.
+            // the server genuinely refusing this name, the declaration's verdict as today. PRESENT
+            // is the plan's own test, `Actual::matches` (name, columns, uniqueness, kind, valid):
+            // a name held by another SHAPE is not the declared index, and the pass that let it pass
+            // would owe the build forever — the plan filters on `matches` too, so it would still ask
+            // for what this arm said was there.
             Err(e) if is_duplicate_name(&e) => {
                 let now = mysql_index_set(conn, schema, table).await?;
-                if now.iter().any(|a| a.name == w.name) {
+                if now.iter().any(|a| a.matches(w)) {
                     tracing::info!(
                         view = %table, index = %w.name,
                         "the server already carries this index: {} is the memory of a build this \

@@ -717,10 +717,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
         // another table out of the drop.
         if is_duplicate_name(&e) {
             let now = server.current_index_set(schema, table).await?;
-            if now
-                .iter()
-                .any(|a| a.name.eq_ignore_ascii_case(&w.name) && !a.invalid)
-            {
+            if now.iter().any(|a| a.matches(w)) {
                 tracing::info!(
                     view = %table, index = %w.name,
                     "the server already carries this index: {} is the memory of a build this \
