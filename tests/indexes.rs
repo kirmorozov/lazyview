@@ -14215,7 +14215,7 @@ async fn late_dup_device(
     )
     .await?;
     // (4) the new engine: its own `CREATE INDEX` queues behind the statement it cannot see.
-    let mut p = engineproc::EngineProc::start_with(ctx, &db, &[], &[]).await?;
+    let p = engineproc::EngineProc::start_with(ctx, &db, &[], &[]).await?;
     wait_until(
         "the new engine's own build queued behind it",
         t_ready(),
@@ -14249,7 +14249,7 @@ fn idx_late_dup_killed_build_is_not_a_failure() {
         "idx_late_dup_killed_build_is_not_a_failure",
         |ctx| async move {
             let (_db, mut p, sc) = late_dup_device(&ctx, "idx_late_dup").await?;
-            let mut sc = sc;
+            let sc = sc;
             // The premise, from the engine's own answer: its statement met the duplicate. The engine
             // must SHOW that answer in its log one way (the ERROR of a recorded refusal, red today) or
             // the other (the INFO of the re-read that forgets it, green after the fix) — a run where
@@ -14336,7 +14336,7 @@ fn idx_late_dup_start_clears_record_the_table_carries() {
         "idx_late_dup_start_clears_record_the_table_carries",
         |ctx| async move {
             let (db, mut p, sc) = late_dup_device(&ctx, "idx_late_dup_restart").await?;
-            let mut sc = sc;
+            let sc = sc;
             // The premise again: the engine's own statement was answered 1061. Whatever that engine
             // decided about it (today: a permanent failure record), the next start has to answer the
             // same question from the table it reads.
@@ -14664,16 +14664,14 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
         );
         let h = tokio::spawn(async move { old.batch_execute(&stale).await.map_err(Into::into) });
         let cl = pg::connect(&pgdb.dsn).await?;
-        let parked = {
-            let (cl, schema) = (cl.clone(), pgdb.schema.clone());
-            move || {
-                let (cl, schema) = (cl.clone(), schema.clone());
-                async move {
-                    let on_server = pg::pg_ddl_in_flight(&cl, &schema, V).await?;
-                    let gate_held = pg_gate_parked(&cl).await?;
-                    let build = pg_build_waiting(&cl, KILLED_APP).await?;
-                    Ok(build && gate_held && on_server.is_empty())
-                }
+        let (wit, schema) = (&cl, pgdb.schema.clone());
+        let parked = move || {
+            let schema = schema.clone();
+            async move {
+                let on_server = pg::pg_ddl_in_flight(wit, &schema, V).await?;
+                let gate_held = pg_gate_parked(wit).await?;
+                let build = pg_build_waiting(wit, KILLED_APP).await?;
+                Ok(build && gate_held && on_server.is_empty())
             }
         };
         // (4) the live engine: its own `CONCURRENTLY` build queued behind the one it cannot see.
@@ -14681,7 +14679,7 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
         wait_until(
             "PG-late-dup: both builds are on the server, the gate still holding them",
             t_ready(),
-            parked.clone(),
+            parked,
         )
         .await
         .with_context(|| format!("engine log:\n{}", p.log_tail(40)))?;
@@ -14763,7 +14761,7 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
         );
         let rows = view_state(&mut sc, V).await?;
         ensure!(
-            rows.iter().any(|r| r.state == "ready" && r.target == "pg"),
+            rows.iter().any(|r| r.state == "ready" && r.target.as_deref() == Some("pg")),
             "#809: the view is not `ready` on the PostgreSQL target: {rows:?}"
         );
         p.stop()?;
