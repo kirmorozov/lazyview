@@ -57,8 +57,8 @@ mod stream;
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
 pub(crate) mod sweep;
 
-use self::connect::SourceConn;
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
+use self::connect::{HealBackoff, SourceConn};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
@@ -1298,6 +1298,11 @@ struct Engine {
     /// Source reads: lookups, refresh SELECTs, catalog. Every round trip runs while the source
     /// answers ([`SourceConn`], #542).
     src: SourceConn,
+    /// #845: the query role's connect backoff — who may dial [`Engine::heal_src`], and what it is
+    /// allowed to log while the source is away. `flush_deadline` reads it, so an unreachable source
+    /// costs the loop one wake a second and one connect per step of the ladder instead of one of
+    /// each per turn of the loop (the measured storm: 589 attempts in a second).
+    src_heal: HealBackoff,
     /// The metadata role: the position saves, the state rows, the definitions reads. Every round
     /// trip runs while its endpoint answers ([`SourceConn`], #549).
     meta: SourceConn,

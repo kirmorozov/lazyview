@@ -245,6 +245,17 @@ impl Endpoint {
         r.upstream.send_replace(Some(upstream.to_string()));
     }
 
+    /// How many connections the name has accepted since it was opened. A client that keeps
+    /// reconnecting to a name whose server is gone shows here — the name accepts, its own connect
+    /// fails and the client's socket closes — so a test can bound how often a client dials (#845)
+    /// where counting what the client logged would only count what it admitted to.
+    pub fn accepted(&self) -> u64 {
+        self.relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accepted
+    }
+
     /// The newest connection a client holds open right now.
     pub fn newest(&self) -> Option<u64> {
         let r = self.relays.lock().unwrap_or_else(|e| e.into_inner());
