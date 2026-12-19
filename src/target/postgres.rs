@@ -644,7 +644,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
     adds: &[crate::target::decls::Wanted],
     form: IndexForm,
 ) -> Result<Vec<crate::target::decls::Refusal>> {
-    use crate::target::decls::{is_mdl_wait, is_refusal, IndexWait, Refusal};
+    use crate::target::decls::{is_duplicate_name, is_mdl_wait, is_refusal, IndexWait, Refusal};
     let concurrent = matches!(form, IndexForm::Concurrently);
     let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
     let online = if concurrent { "CONCURRENTLY " } else { "" };
