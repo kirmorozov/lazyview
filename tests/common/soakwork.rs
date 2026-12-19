@@ -18,7 +18,7 @@ use mysql_async::Conn;
 use tokio::sync::watch;
 
 use super::oracle::{Kind, ViewSpec};
-use super::workload::{run_txn, Gen, Sizes, Txn};
+use super::workload::{run_txn, sweep_prepared_xa_branches, Gen, Sizes, Txn};
 use super::{exec, q, Db};
 
 /// `NULL` with probability `p`, else the (lazily evaluated) value (the `workload.rs:21` shape).
@@ -423,7 +423,17 @@ pub struct SoakIds {
     pub part_seq: AtomicI64,
     pub set_note: AtomicI64,
     pub ref_seq: AtomicI64,
-    /// XA branch ids (`soak-<n>`), so a branch id is unique per run.
+    /// The prefix every XA branch id of this run carries (#575): `soak-<pid>-<nonce>-`, the
+    /// id drawn as `xa_prefix` + [`SoakIds::xid`]. XA ids are server-global while the soak
+    /// binary runs its tests side by side on one server, so an id must be unique across every
+    /// scenario of every test binary that will ever meet that server — two scenarios drawing
+    /// the same bare `soak-<n>` is how a paced writer met `XA START … XAER_DUPID` on #575 (the
+    /// same collision `binlog_stream.rs:92` `xa_nonce`, #272, solved for that harness). The
+    /// prefix also scopes the crash sweep of
+    /// [`super::workload::sweep_prepared_xa_branches`] to the branches this run itself left.
+    pub xa_prefix: String,
+    /// XA branch ids; the id is [`SoakIds::xa_prefix`] + this counter's value, so a branch id
+    /// is unique per run.
     pub xid: AtomicI64,
 }
 
@@ -447,6 +457,22 @@ impl SoakIds {
     fn max(c: &AtomicI64) -> i64 {
         (c.load(Ordering::SeqCst) - 1).max(1)
     }
+}
+
+/// The per-run part of the XA id prefix (#575). The pid separates the test binaries that
+/// share a server; this counter (seeded by the clock, mixed by an odd multiplier — a bijection
+/// on the low 32 bits) separates the scenarios *within* one binary, whose tests run side by
+/// side against the same server and each build their own `SoakIds`.
+fn xa_nonce() -> u64 {
+    static N: AtomicI64 = AtomicI64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ (N.fetch_add(1, Ordering::SeqCst) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        & 0xffff_ffff
 }
 
 const KINDS: &[&str] = &["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
@@ -700,6 +726,7 @@ pub fn soak_seed_statements(seed: u64, s: &Sizes) -> (Vec<String>, SoakIds) {
         part_seq: AtomicI64::new(part_seq),
         set_note: AtomicI64::new(n_notes + 1),
         ref_seq: AtomicI64::new(ref_seq),
+        xa_prefix: format!("soak-{}-{:x}-", std::process::id(), xa_nonce()),
         xid: AtomicI64::new(1),
     };
     (out, ids)
@@ -861,12 +888,17 @@ impl SoakWorkload {
     /// is **one** `Txn`, which [`run_txn`] recognizes and runs as one unit: when the server rolls
     /// the branch back under the session (deadlock, restart) the entire branch is retried
     /// (`workload.rs` `run_xa_txn`, Q1) — per-statement batches could not, they lost the smoke
-    /// run of S3 at `XA COMMIT`. The branch is still always resolved inside the batch (F5/D5: no
-    /// branch is ever left prepared, so no crash can meet `XA … prepared before this run`; the
-    /// retry resolves a found prepared branch the same way it would have).
+    /// run of S3 at `XA COMMIT`. The branch is resolved inside the attempt: the retry inside
+    /// [`run_txn`] drops what the failed attempt left, and — the
+    /// #575 fix — every retry draws a **fresh** id, because a branch a crash left PREPARED (a
+    /// chaos crash between `XA PREPARE` and its resolve outlives the session and the restart)
+    /// would answer a re-run under the old id with `XAER_DUPID` on `XA START`; the id of a
+    /// failed attempt is never drawn again, and a remnant it left is swept at the next writer
+    /// start ([`super::workload::sweep_prepared_xa_branches`], scoped to
+    /// [`SoakIds::xa_prefix`]).
     fn xa_batch(&mut self) -> Vec<Txn> {
         let n = SoakIds::fresh(&self.ids.xid);
-        let xid = format!("soak-{n}");
+        let xid = format!("{}{n}", self.ids.xa_prefix);
         let label = match self.g.range(0, 2) {
             0 => "xa_commit",
             1 => "xa_rollback",
@@ -1616,6 +1648,11 @@ pub async fn run_paced(
         let stop = stop.clone();
         handles.push(tokio::spawn(async move {
             let mut c = db.conn().await?;
+            // #575: clear the PREPARED branches this run's own earlier phases left on
+            // the server (a chaos crash between `XA PREPARE` and its resolve outlives
+            // the session). Best effort: a server without the privilege reads it as a
+            // visible SKIP, never as a writer failure.
+            sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await?;
             let mut wl = SoakWorkload::new(super::derive_seed(seed, &format!("soak{w}")), ids);
             let start = Instant::now();
             let mut n = 0usize;
@@ -1876,5 +1913,35 @@ mod tests {
             "the first paced hand is not the seq after the reserved block: the block's last seq \
              is back in the range `fresh` hands out (#247)"
         );
+    }
+
+    /// #575: XA ids are server-global while the test binaries share one server, so the
+    /// branch-id prefix must separate every scenario of every binary: it carries the pid
+    /// (two binaries) and a per-`SoakIds` nonce (two scenarios of one binary, whose tests
+    /// run side by side), so two runs can never draw one `soak-<pid>-<nonce>-<n>`. The
+    /// crash sweep of `sweep_prepared_xa_branches` is scoped to this prefix, so uniqueness
+    /// is also what keeps it from ever naming a live branch of another scenario.
+    #[test]
+    fn xa_prefixes_are_unique_per_run() {
+        let sizes = Sizes::tiny();
+        let (_, a) = soak_seed_statements(7, &sizes);
+        let (_, b) = soak_seed_statements(7, &sizes);
+        let (_, c) = soak_seed_statements(8, &sizes);
+        assert!(
+            a.xa_prefix
+                .starts_with(&format!("soak-{}-", std::process::id()))
+                && a.xa_prefix.ends_with('-'),
+            "the prefix must carry the pid: {}",
+            a.xa_prefix
+        );
+        assert_ne!(a.xa_prefix, b.xa_prefix, "two runs share the XA id space");
+        assert_ne!(a.xa_prefix, c.xa_prefix);
+        // Within one run the ids are the prefix over the allocator's values, and the
+        // writers sharing the allocator are handed each value once.
+        let n1 = SoakIds::fresh(&a.xid);
+        let n2 = SoakIds::fresh(&a.xid);
+        assert_ne!(n1, n2);
+        let id = format!("{}{n1}", a.xa_prefix);
+        assert!(id.starts_with(&a.xa_prefix) && id.ends_with(&n1.to_string()));
     }
 }

@@ -1695,27 +1695,47 @@ fn xa_commits(t: &Txn) -> bool {
 /// loop below is what "attempt" means here). The decision to retry is by server code only
 /// ([`server_code`], never message text): `1213`/`1205` (deadlock, lock wait — the branch
 /// survives but its work is gone), `1402` (unknown XID — the branch is not there), `1613`/`1614`
-/// (the server rolled the branch back) and the `1399` (XAER_RMFAIL) that follows them when the
-/// next XA statement meets the lost state; a session that died under the branch is replaced first
-/// ([`reconnect`]). Anything else is fatal, as before. Before every
-/// re-run [`xa_kill_branch`] drops any branch of this xid in any state (the ids are unique per
-/// batch, so a branch under it can only come from this batch's own earlier attempt) — the
-/// re-run therefore cannot meet a duplicate xid. The batch counts as
-/// *done* without a re-run only when the kill found no branch and the failing statement was the
-/// commit: for the two-phase shape `PREPARE` was acknowledged, so a branch that is gone was
-/// committed (only this harness ever resolves a prepared branch, and a prepared branch does not
-/// vanish on its own). `ONE PHASE` commits without an acknowledged prepare, so nothing tells a lost
-/// answer from a lost commit: it runs again. Its rows are upserts, and a view follows the source
-/// whichever of the two it was.
+/// (the server rolled the branch back), the `1399` (XAER_RMFAIL) that follows them when the
+/// next XA statement meets the lost state, `1440` (XAER_DUPID — the id is held by a PREPARED
+/// branch, #575) and `1317` (query interrupted, a chaos KILL landing mid-branch); a session
+/// that died under the branch is replaced first ([`reconnect`]). Anything else is fatal, as
+/// before. Before every re-run [`xa_kill_branch`] drops any branch of the *attempt's own* xid
+/// in any state, and the
+/// re-run draws a **fresh id** (#575): a failed attempt can leave its branch PREPARED on the
+/// server (a crash between `XA PREPARE` and its resolve keeps the branch over the session and
+/// over the restart), and `XA START` under that id answers `XAER_DUPID` before any statement
+/// runs — exactly how the pinned cascade seeds died in the paced writer on #575. The batch
+/// counts as *done* without a re-run only when the kill found no branch and the failing
+/// statement was the commit: for the two-phase shape `PREPARE` was acknowledged, so a branch
+/// that is gone was committed (only this harness ever resolves a prepared branch, and a prepared
+/// branch does not vanish on its own). `ONE PHASE` commits without an acknowledged prepare, so
+/// nothing tells a lost answer from a lost commit: it runs again. Its rows are upserts, and a
+/// view follows the source whichever of the two it was.
 async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
     let last = t.stmts.len() - 1;
     let two_phase_commit = xa_commits(t) && !t.stmts[last].contains("ONE PHASE");
     let mut attempt = 0;
     loop {
         attempt += 1;
+        // #575: attempt 1 runs under the id the batch drew, every retry under a fresh one
+        // (see [`fresh_xa_xid`]) — the previous attempt's id may sit on the server as a
+        // PREPARED branch the kill below could not reach, and re-running under it would die
+        // on `XA START` with XAER_DUPID. The statements carry the id inside their quotes, so
+        // a retry re-renders them with its own.
+        let cur = if attempt == 1 {
+            xid.to_string()
+        } else {
+            fresh_xa_xid(xid)
+        };
+        let stmts: Vec<String> = if cur == xid {
+            t.stmts.clone()
+        } else {
+            let (from, to) = (format!("'{xid}'"), format!("'{cur}'"));
+            t.stmts.iter().map(|s| s.replace(&from, &to)).collect()
+        };
         let mut at = 0usize;
         let res: Result<()> = async {
-            for (i, s) in t.stmts.iter().enumerate() {
+            for (i, s) in stmts.iter().enumerate() {
                 at = i;
                 exec(conn, s).await?;
             }
@@ -1726,10 +1746,15 @@ async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let lost = session_lost(&e);
+                // `1440` (XAER_DUPID, #575) is retryable because the kill below resolves the
+                // branch that collided with the id (a crashed attempt's leftover, or the rare
+                // external one) and the re-run draws a fresh id; `1317` (query interrupted) is
+                // the KILL a chaos run drives into a branch mid-statement, whose branch the
+                // same kill resolves.
                 let retryable = lost
                     || matches!(
                         server_code(&e),
-                        Some(1213 | 1205 | 1399 | 1402 | 1613 | 1614)
+                        Some(1213 | 1205 | 1399 | 1402 | 1613 | 1614 | 1440 | 1317)
                     );
                 if !retryable || attempt >= 30 {
                     return Err(e).with_context(|| {
@@ -1743,7 +1768,7 @@ async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
                     reconnect(conn).await.context("xa recovery")?;
                 }
                 let present = loop {
-                    match xa_kill_branch(conn, xid).await {
+                    match xa_kill_branch(conn, &cur).await {
                         Ok(present) => break present,
                         Err(_) if attempt < 30 => {
                             attempt += 1;
@@ -1766,11 +1791,24 @@ async fn run_xa_txn(conn: &mut Conn, t: &Txn, xid: &str) -> Result<()> {
     }
 }
 
+/// The fresh ids the retry attempts of [`run_xa_txn`] draw (#575): the counter is process-wide,
+/// so no attempt of any writer ever meets another attempt's id either. The token rides on the id
+/// of the attempt it replaces, so a branch under one of these ids still carries the scenario's
+/// own prefix (the `soak-<pid>-<nonce>-` of [`super::soakwork::SoakIds::xa_prefix`]) and the
+/// crash sweep of [`sweep_prepared_xa_branches`] still owns it.
+static XA_RETRY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_xa_xid(base: &str) -> String {
+    format!("{base}-r{}", XA_RETRY_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Drops any branch of `xid` in any state (ACTIVE on this session, IDLE after `XA END`, or
 /// PREPARED — `XA ROLLBACK` is allowed on all three), and answers whether one was there. A
-/// branch under the batch's own xid was put there by this batch's own earlier attempt (ids are
-/// unique per batch), so killing it keeps the F5/D5 rule "no branch is ever left prepared" true
-/// across the retry and makes the re-run apply the branch exactly once. Expected refusals
+/// branch under the attempt's own xid was put there by that attempt (and since #575 no re-run
+/// ever draws an id again, so a branch under the id a *failed* attempt used is either this
+/// batch's leftover, which this kill resolves, or an inert remnant no re-run will meet), so
+/// killing it keeps the F5/D5 rule "no branch is ever left prepared" true across the retry and
+/// makes the re-run apply the branch exactly once. Expected refusals
 /// (1402 unknown XID, 1399 wrong state) just mean "not there in that state"; the pair of
 /// statements covers every state by construction, so no `XA RECOVER` (and its
 /// `XA_RECOVER_ADMIN` privilege) is needed. `Err` is a session that died: no answer either way.
@@ -1786,6 +1824,141 @@ async fn xa_kill_branch(conn: &mut Conn, xid: &str) -> Result<bool> {
         }
     }
     Ok(there)
+}
+
+/// Whether `e` is the server refusing [`XA_RECOVER_STMT`] to this account. The codes are measured,
+/// not guessed (`tmp/lv-worker-fix-575-gate-probe.sh`, on the grid's own pinned images with this
+/// repo's `docker/initdb` mounted): with `XA_RECOVER_ADMIN` revoked from `lv`, MySQL 8.0.46, 8.4.13
+/// and 26.10.0 all answer `XA RECOVER` with `ERROR 1401 (XAE03): XAER_RMERR` — the XA layer's own
+/// refusal, not the generic `1227` privilege error — while revoking `SUPER` changes nothing. `1227`
+/// and `1044` stay in the set because that is how a server refuses a privilege outside the XA
+/// layer, and MariaDB (whose answer to the same revocations was to keep answering: see
+/// `soak_xa_recover_privilege_is_provisioned`) has no XA-layer wrapper.
+///
+/// Narrow on purpose: this is asked only of the error of this one statement, on a session that
+/// never opened a branch, which is the only situation where `XAER_RMERR` here can mean "not for
+/// you". Anywhere else 1401 is a real branch error and stays an `Err`.
+fn xa_recover_refused(e: &anyhow::Error) -> bool {
+    matches!(server_code(e), Some(1227 | 1044 | 1401))
+}
+
+/// `XA RECOVER` with `CONVERT XID` is deliberately not used: that clause turns the data column
+/// into hex digits (the prefix test below would compare ASCII against hex and clear nothing), and
+/// MariaDB does not parse the clause at all (`ERROR 1064`, measured). `SUPER` is not needed for
+/// either form — revoking it left both answering.
+const XA_RECOVER_STMT: &str = "XA RECOVER";
+
+/// Whether `conn`'s server answers `XA RECOVER` at all. MySQL from 8.0.29 gates it on the dynamic
+/// `XA_RECOVER_ADMIN` — the refusal it gives is [`xa_recover_refused`]'s set, whose common case is
+/// `1401/XAER_RMERR`, not `1227` — and lv holds that privilege because its **global**
+/// `GRANT ALL PRIVILEGES ON *.*` (`docker/initdb/01-lazyview.sql`, mirrored by
+/// `scripts/test-servers.sh`) carries the dynamic list too: `SHOW GRANTS` prints it verbatim and
+/// `soak_xa_recover_privilege_is_provisioned` pins that line, so a refusal here means the run is
+/// dialing an account that is not the one the grid provisions. A session that died is an `Err`;
+/// "no" is only a refusal of the statement itself.
+pub async fn xa_recover_supported(conn: &mut Conn) -> Result<bool> {
+    match conn.query::<mysql_async::Row, _>(XA_RECOVER_STMT).await {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let e = anyhow::Error::from(e);
+            if xa_recover_refused(&e) {
+                Ok(false)
+            } else {
+                Err(e).context(format!("xa_recover_supported: {XA_RECOVER_STMT}"))
+            }
+        }
+    }
+}
+
+/// Clears the PREPARED branches whose id starts with `prefix` off the server (the #575 crash
+/// cleanup, run at every paced-writer start): a writer a chaos crash caught between
+/// `XA PREPARE` and its resolve leaves its branch behind, and the server keeps a PREPARED
+/// branch over the session *and* over a restart — nothing else ever names it. Such a remnant
+/// is inert (the ids are never re-drawn: [`fresh_xa_xid`] and the run-unique
+/// `soak-<pid>-<nonce>-` prefix), but it sits in the server's recovered-branch table for the
+/// rest of its life, so the writer clears the ones its own run left. The sweep is scoped to
+/// the prefix on purpose: a live branch of a concurrent scenario carries a different prefix,
+/// and resolving it would turn that writer's `XA COMMIT` into a not-there answer its
+/// committed-inference must never meet.
+///
+/// `XA ROLLBACK` reaches every state a remnant can sit in: a branch crash recovery already
+/// resolved answers it `1397/XAER_NOTA` and holds nothing, so there is nothing else to clear —
+/// there is no second statement to try (`XA FORGET` is answered `ERROR 1064` by both families,
+/// measured on 8.0.46 and 10.11.20, so it is not sent).
+/// Answers `false` (after a visible SKIP line on stderr, so the leg that did not run reads as
+/// one) when the server refuses `XA RECOVER` for want of the privilege: the writers then run
+/// uncleared, which cannot hurt them, and the test that pins this sweep skips on the same
+/// answer through [`xa_recover_supported`] — while the leg that pins the privilege,
+/// `soak_xa_recover_privilege_is_provisioned`, fails by name in the same run, and the CI step's
+/// `LAZYVIEW_TEST_STRICT=soak_xa_` refuses the skip (both directions proven by
+/// `tmp/lv-worker-fix-575-redpriv-live.sh`).
+pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result<bool> {
+    let found = match conn.query::<mysql_async::Row, _>(XA_RECOVER_STMT).await {
+        Ok(r) => r,
+        Err(e) => {
+            let e = anyhow::Error::from(e);
+            if xa_recover_refused(&e) {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "SKIP xa_sweep: {XA_RECOVER_STMT} is refused for this account ({e:#}): it does \
+                     not hold the privilege that gates the statement, so the sweep has no way to \
+                     list the branches (this is not the account the grid provisions — \
+                     soak_xa_recover_privilege_is_provisioned names what is missing)"
+                );
+                return Ok(false);
+            }
+            return Err(e).context(format!("sweep: {XA_RECOVER_STMT}"));
+        }
+    };
+    let mut cleared = 0usize;
+    for row in found {
+        let num = |i: usize| -> Option<i64> {
+            match row.get::<mysql_async::Value, _>(i)? {
+                mysql_async::Value::Int(v) => Some(v),
+                mysql_async::Value::UInt(v) => Some(v as i64),
+                _ => None,
+            }
+        };
+        let (Some(format_id), Some(gtrid_len), Some(bqual_len)) = (num(0), num(1), num(2)) else {
+            continue;
+        };
+        let data = match row.get::<mysql_async::Value, _>(3) {
+            Some(mysql_async::Value::Bytes(b)) => b,
+            _ => continue,
+        };
+        // Ours only when it is the branch this harness draws: a bare gtrid (no branch
+        // qualifier), the formatID the string form of `XA START` gives it (1), the whole id
+        // counted by gtrid_length, text (every id we draw is ASCII), and under our own prefix.
+        // Anything else belongs to another flow and is left exactly as it is.
+        if bqual_len != 0 || gtrid_len < 0 || data.len() as i64 != gtrid_len || format_id != 1 {
+            continue;
+        }
+        if !data.starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        // The same string form that created it (`XA START '<id>'`, the shape of
+        // [`xa_kill_branch`] and `tests/xa.rs`), which both families answer; a hex literal is
+        // MySQL dialect and there is no reason to reach for it. A branch crash recovery already
+        // resolved answers `1397/XAER_NOTA`: it holds nothing, so the id is free and the sweep has
+        // done its job. Any other answer leaves the branch exactly as it found it.
+        let Ok(id) = std::str::from_utf8(&data) else {
+            continue;
+        };
+        match exec(conn, &format!("XA ROLLBACK '{id}'")).await {
+            Ok(()) => cleared += 1,
+            Err(e) if matches!(server_code(&e), Some(1397)) => cleared += 1,
+            Err(_) => {}
+        }
+    }
+    if cleared > 0 {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "[harness] xa sweep: cleared {cleared} prepared '{prefix}%' branch(es) left by a crash"
+        );
+    }
+    Ok(true)
 }
 
 /// Runs `n` batches from `wl` on `conn`; returns the number of transactions executed.
