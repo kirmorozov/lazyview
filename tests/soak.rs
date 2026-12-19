@@ -525,6 +525,12 @@ async fn soak_run(
         }
     }
     report.counters = totals.into_iter().collect();
+    // #357: the rate the run actually ran at, per `mode = full` view, over the windows the rule of
+    // [`Ledger::judge_full_rate`] judged. A report row, not a gate: the gate is inside the
+    // scheduled check (a window over the bound twice in a row fails it), and this is the number
+    // #357 asked to see on the record — the `168.8 per 1k txns` of the red run was read out of a
+    // report that did not carry it, from a log line and a division by hand.
+    report.checks.push(approved.full_refresh_row());
     out
 }
 
