@@ -604,7 +604,7 @@ pub fn set_writers(writers: &[watch::Sender<bool>], stop: bool) {
 ///   section of `docs/views.md`). The paced writers delete parent rows at any time, so no event
 ///   owns these.
 /// * `build on a target that was down` — a target that came back is rebuilt as a whole
-///   (`docs/operations.md:248`, "a target rebuilt after it was down"); the `TargetDown` event has
+///   (`docs/operations.md:667`, "a target rebuilt after it was down"); the `TargetDown` event has
 ///   restarted the engine by then, and a restart resets the per-view counters and empties the
 ///   ledger, so that event cannot have approved it.
 ///
@@ -848,7 +848,7 @@ impl Ledger {
     /// #357: the whole-view rebuild RATE of one `mode = full` view, over the check window that
     /// closed at this call.
     ///
-    /// The rule is the one `docs/views.md:357-360` states as behaviour: a rebuild starts **at most
+    /// The rule is the one `docs/views.md:355-361` states as behaviour: a rebuild starts **at most
     /// once per `LAZYVIEW_FULL_REFRESH_MS`**, "measured from the start of the previous one", and
     /// only a round of the flush loop starts it (`src/engine/refresh.rs:407-472`: `live_begin` is
     /// reached from the flush path alone, and the `Mode::Full` arm starts a build only when no
@@ -881,7 +881,7 @@ impl Ledger {
     ///
     /// One window over the bound is reported; the **second consecutive one fails** the run. A
     /// single over-bound window has a benign reading the rule must not chase — the catch-up of a
-    /// target that came back (`lag_build`, `docs/operations.md:248` "a target rebuilt after it was
+    /// target that came back (`lag_build`, `docs/operations.md:667` "a target rebuilt after it was
     /// down"), whose streamed builds land in the window *after* the event that caused them, past
     /// the moment the event read its own numbers and raised its bars. A storm is not like that: it
     /// is over the bound in every window the run has.

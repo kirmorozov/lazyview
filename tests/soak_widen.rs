@@ -47,7 +47,7 @@
 //!   view did 168.8 whole-view rebuilds per 1k transactions in one run and 0.6–2.5 in the reference
 //!   runs, and no rule in the soak could see either). Its bound is the flush loop's own — the
 //!   rebuilds of a check window cannot outnumber that window's flushes, which is what
-//!   `docs/views.md:357-360` promises at the open cadence the harness runs the soak at — together
+//!   `docs/views.md:355-361` promises at the open cadence the harness runs the soak at — together
 //!   with what the run's events approved, and with the windows a chaos event, an outage or an engine
 //!   restart makes unjudgeable. The second test replays the counters of the runs #357 names, so the
 //!   bound is pinned against the measurements it was written from: they pass, and a view that
@@ -909,7 +909,7 @@ fn the_wave_credits_only_the_refreshes_it_read() {
 
 /// #357, without a server: the whole-view rebuild RATE rule of [`Ledger::judge_full_rate`].
 ///
-/// The rule is the flush-loop invariant of `docs/views.md:357-360`: a rebuild of a `mode = full`
+/// The rule is the flush-loop invariant of `docs/views.md:355-361`: a rebuild of a `mode = full`
 /// view is started by a round of the flush loop, at most one at a time ("Changes during it
 /// schedule one more rebuild after it; they never restart it"), and the test harness runs the soak
 /// with the cadence wide open (`LAZYVIEW_FULL_REFRESH_MS=0`, `tests/common/mod.rs:1061-1066`) —
@@ -1138,7 +1138,7 @@ fn the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them() {
 /// same run did those rebuilds on 72 % of the flushes that touched its base tables, where the
 /// reference runs do them on 17–28 % — and the harness runs the soak with the rebuild cadence at
 /// `0` (`tests/common/mod.rs:1061-1066`), where **one rebuild per flush that marks the view is the
-/// documented behaviour** (`docs/views.md:357-360`, "0 rebuilds as soon as possible"). What
+/// documented behaviour** (`docs/views.md:355-361`, "0 rebuilds as soon as possible"). What
 /// separates a healthy run from a sick one is therefore not how often it rebuilds per transaction
 /// — that is the host's speed and the build's cost, and an absolute bound on it is a bound on the
 /// CI box — but whether every rebuild had a flush to start it. The five recorded shapes below are
@@ -1206,7 +1206,7 @@ fn the_full_rate_rule_lets_the_measured_runs_pass_and_a_storm_fail() {
     let mut l = Ledger::default();
     l.judge_full_rate(VIEW, 1, 0, 0, quiet);
     for round in 1..=2 {
-        let base = (round - 1) as u64;
+        let base = round - 1;
         let r = l.judge_full_rate(
             VIEW,
             1 + base * 3_000 + 1_200,
