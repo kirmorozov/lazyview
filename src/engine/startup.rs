@@ -813,6 +813,7 @@ impl Engine {
             set_refusals: 0,
             in_txn: false,
             txn_foreign: false,
+            txn_view_seen: false,
             persist_needed: false,
             first_dirty: None,
             core_shape_routes: false,

@@ -4,6 +4,7 @@ use crate::analyze::Mode;
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
+use crate::engine::lag::idle_save_interval;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
@@ -669,10 +670,18 @@ impl Engine {
         let batch = self.first_dirty.map(|t| t + self.cfg.batch_window);
         let persist = (self.persist_needed || self.set_pending)
             .then(|| self.last_persist + self.cfg.position_persist_interval);
+        // #853: the row is behind the stream. A position that moved only over transactions
+        // touching no table any view reads never armed `persist_needed` (that is the fix), so
+        // without this wake the row would wait for the next change a view cares about to be
+        // saved again: the backstop save asks on the longer idle cadence. Cost (guard R3): one
+        // in-place position compare and one `Instant` add per deadline call — `is_at` compares
+        // without copying the file name.
+        let idle_save = (!self.boundary.is_at(&self.persisted_at))
+            .then(|| self.last_persist + idle_save_interval(self.cfg.position_persist_interval));
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
-        let next = [urgent, batch, persist].into_iter().flatten().min();
+        let next = [urgent, batch, persist, idle_save].into_iter().flatten().min();
         match (next, self.leader_hold) {
             (Some(d), Some(hold)) => Some(d.max(hold)),
             (None, hold) => hold,

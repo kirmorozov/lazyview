@@ -898,6 +898,25 @@ pub(super) fn set_write_hold_bound(interval: Duration) -> Duration {
     interval * SET_WRITE_HOLD_BOUND_MULTIPLIER
 }
 
+/// #853: how often the backstop save is owed for a position that moved only over transactions
+/// that touch no table any view reads (another instance's own bookkeeping on one shared server
+/// is the case that made this cadence matter: each engine's save used to arm every other engine,
+/// and each of those saves re-armed the first, forever). `persist_needed` is no longer armed by
+/// such a transaction, but the row must not lag the stream without bound either — a position
+/// left far behind costs a long replay after a restart and, past the server's binlog retention,
+/// a rebuild — so the save asks again on this longer interval.
+///
+/// The cadence keeps a floor (owner ruling with the fix, 2026-12-19): a test that shortens
+/// `LAZYVIEW_POSITION_PERSIST_MS` to milliseconds must not turn the backstop into a fast save
+/// loop of its own, so the idle cadence is never below [`IDLE_SAVE_FLOOR`] (and the multiplier
+/// keeps a deployment with a deliberately long interval proportionally idle-quiet).
+pub(super) const IDLE_SAVE_MULTIPLIER: u32 = 12;
+pub(super) const IDLE_SAVE_FLOOR: Duration = Duration::from_secs(60);
+
+pub(super) fn idle_save_interval(interval: Duration) -> Duration {
+    (interval * IDLE_SAVE_MULTIPLIER).max(IDLE_SAVE_FLOOR)
+}
+
 /// The price's own question: may the loop wait on a statement that [`Engine::price_set_write`] priced
 /// at `cost`, against the `budget` [`set_write_budget`] chose for whether work is waiting? `None` —
 /// no probe reading to price with — goes.
@@ -4198,5 +4217,35 @@ pub(super) mod tests {
         s.stale_since = Some(pos("binlog.000007", 700));
         hand_rebuild_to_build(&mut s, Some(handed.clone()));
         assert_eq!(s.stale_since, Some(handed));
+    }
+
+    /// #853: the backstop save for a position that moved only over transactions no view reads
+    /// runs at a much longer cadence than the flush interval, and the cadence keeps a floor:
+    /// shortening `LAZYVIEW_POSITION_PERSIST_MS` for a test must not turn the backstop into a
+    /// fast save loop of its own (the loop this issue is about was one save per instance per
+    /// interval, forever — on a shared server the engines were each other's only traffic).
+    #[test]
+    pub(crate) fn the_idle_save_cadence_is_long_and_floored() {
+        // The shipped interval: twelve times the interval, which at 5 s is the minute that
+        // "a much longer interval" means.
+        assert_eq!(
+            idle_save_interval(Duration::from_secs(5)),
+            Duration::from_secs(60)
+        );
+        // Below the floor: a test's 50 ms interval still gets the floor, never a 600 ms loop.
+        assert_eq!(idle_save_interval(Duration::from_millis(50)), IDLE_SAVE_FLOOR);
+        assert_eq!(
+            idle_save_interval(Duration::from_millis(4999)),
+            IDLE_SAVE_FLOOR
+        );
+        // Above it the multiplier rules: a deployment that asked for a 10 s interval idles the
+        // backstop out proportionally.
+        assert_eq!(
+            idle_save_interval(Duration::from_secs(10)),
+            Duration::from_secs(120)
+        );
+        // The idle cadence is strictly the longer one — the whole point against the flush's
+        // own persist deadline.
+        assert!(idle_save_interval(Duration::from_secs(5)) > Duration::from_secs(5));
     }
 }
