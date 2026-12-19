@@ -1870,6 +1870,11 @@ pub async fn xa_recover_supported(conn: &mut Conn) -> Result<bool> {
     }
 }
 
+/// Whether the "rows came back, none was ours" sample has been printed: the row-shape problem is
+/// systematic (a whole family answers differently), so the harness says it once per process instead
+/// of once per writer start on a server where other flows' branches are the norm.
+static XA_SWEEP_SAMPLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// What one [`sweep_prepared_xa_branches`] pass actually did, so a caller can **observe** the
 /// cleanup instead of inferring it from an id that happens to be free — the difference between
 /// "the sweep resolved the remnant" and "the sweep never got there", which an id probe cannot see.
@@ -1948,30 +1953,67 @@ pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result
     // The first reason a branch of ours would not resolve, kept for the log line: "listed 1,
     // cleared 0" without a reason is a dead end a reader cannot follow.
     let mut first_err: Option<String> = None;
+    // And the shape of a row we did NOT take, in the driver's own words. `listed 0` beside a
+    // non-empty table is the row-shape case, and this leg paid two rounds for reasoning about it
+    // from a manual instead of printing it: the CLI shows both families' `XA RECOVER` identically
+    // (`1 23 0 lv575-probe-…`), which made a value-type difference look like the obvious answer.
+    // It was not — the branch was not in the table at all, because the fixture's session had not
+    // ended (see soak.rs). The sample is what turns the next such guess into a log line.
+    let mut rows_seen = 0usize;
+    let mut sample: Option<String> = None;
     for row in found {
+        rows_seen += 1;
+        let raw = |i: usize| match row.get::<mysql_async::Value, _>(i) {
+            Some(mysql_async::Value::Bytes(b)) => format!("Bytes({})", String::from_utf8_lossy(&b)),
+            Some(mysql_async::Value::Int(v)) => format!("Int({v})"),
+            Some(mysql_async::Value::UInt(v)) => format!("UInt({v})"),
+            // What this driver actually hands back matters more than what the CLI prints: text
+            // columns arrive as `Bytes`, and there is no `String` variant to match (a draft that
+            // assumed one failed to compile, which is how I learned the row shape was not my
+            // `String`-vs-`Bytes` guess at all — see the fixture's comment in soak.rs).
+            Some(v) => format!("{v:?}"),
+            None => "NULL".to_string(),
+        };
+        macro_rules! skip {
+            () => {{
+                if sample.is_none() {
+                    sample = Some((0..4).map(raw).collect::<Vec<_>>().join(" | "));
+                }
+                continue;
+            }};
+        }
         let num = |i: usize| -> Option<i64> {
             match row.get::<mysql_async::Value, _>(i)? {
                 mysql_async::Value::Int(v) => Some(v),
                 mysql_async::Value::UInt(v) => Some(v as i64),
+                // Tolerant on purpose: this driver carries text columns as `Bytes`, so a server
+                // that answers the count columns as text names the same branch. `skip!` above
+                // would have shown the text in the log either way.
+                mysql_async::Value::Bytes(b) => String::from_utf8_lossy(&b).parse().ok(),
                 _ => None,
             }
         };
         let (Some(format_id), Some(gtrid_len), Some(bqual_len)) = (num(0), num(1), num(2)) else {
-            continue;
+            skip!()
         };
+        // The data column: `Bytes`, which is how this driver carries both families' answer (the
+        // CLI prints MySQL's varbinary and MariaDB's string column identically; the driver has no
+        // string variant to tell them apart). A branch MariaDB has not detached yet never reaches
+        // this line at all — it is not in the table, which is the fixture's problem, not the
+        // predicate's (see `soak_xa_writer_start_sweeps_prepared_remnants`).
         let data = match row.get::<mysql_async::Value, _>(3) {
             Some(mysql_async::Value::Bytes(b)) => b,
-            _ => continue,
+            _ => skip!(),
         };
         // Ours only when it is the branch this harness draws: a bare gtrid (no branch
         // qualifier), the formatID the string form of `XA START` gives it (1), the whole id
         // counted by gtrid_length, text (every id we draw is ASCII), and under our own prefix.
         // Anything else belongs to another flow and is left exactly as it is.
         if bqual_len != 0 || gtrid_len < 0 || data.len() as i64 != gtrid_len || format_id != 1 {
-            continue;
+            skip!()
         }
         if !data.starts_with(prefix.as_bytes()) {
-            continue;
+            skip!()
         }
         rep.listed += 1;
         // The same string form that created it (`XA START '<id>'`, the shape of
@@ -1995,8 +2037,8 @@ pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result
             }
         }
     }
+    use std::io::Write as _;
     if rep.listed > 0 {
-        use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr(),
             "[harness] xa sweep: {}{}",
@@ -2005,6 +2047,16 @@ pub async fn sweep_prepared_xa_branches(conn: &mut Conn, prefix: &str) -> Result
                 Some(e) if rep.cleared < rep.listed => format!(" (first refusal: {e})"),
                 _ => String::new(),
             }
+        );
+    } else if rows_seen > 0 && !XA_SWEEP_SAMPLED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // Rows came back and we took none: the row-shape case. Once per process — on a shared
+        // server other flows' branches are the norm, so the systematic problem is worth one
+        // sentence with the driver's own value types in it, not a line per writer start.
+        let _ = writeln!(
+            std::io::stderr(),
+            "[harness] xa sweep: {XA_RECOVER_STMT} answered {rows_seen} row(s) and none was ours; \
+             first row was [{}]",
+            sample.unwrap_or_default()
         );
     }
     Ok(rep)

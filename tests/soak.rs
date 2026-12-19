@@ -481,10 +481,21 @@ fn soak_xa_writer_start_sweeps_prepared_remnants() {
         ] {
             exec(&mut left, &s).await?;
         }
-            left.disconnect().await.ok(); // the crash: the branch outlives the session
-                                          // Writer start IS the sweep: PacedWriters::start resolves the branches under
-                                          // `ids.xa_prefix` and awaits it before it returns, so what the probe below reads
-                                          // is the state a writer start leaves, not a race with a spawned task.
+            // The crash has to be the server's kind of crash, not a pooled drop. `Conn::disconnect`
+            // returns once `COM_QUIT` is written on *our* side; the server ends the session after
+            // that, on its own thread — and MariaDB keeps a PREPARED branch attached to the session
+            // that prepared it until it does, so `XA RECOVER` lists nothing while that session
+            // lives. main pins exactly this in
+            // `xa_branch_resolves_elsewhere_once_its_session_ends` and ends the session through
+            // [`close_session`] for it; MySQL detaches at `XA PREPARE` instead when
+            // `xa_detach_on_prepare` is on. A writer whose process died *is* an ended session, so
+            // this is what the remnant the sweep exists for really looks like — and the `listed 0`
+            // this leg reported on mariadb1011 was the fixture holding its own branch hostage, not
+            // a sweep that swept nothing. Bounded wait (30 s), no sleep.
+            close_session(left, &mut probe).await?;
+            // Writer start IS the sweep: PacedWriters::start resolves the branches under
+            // `ids.xa_prefix` and awaits that before it returns, so what the probe below reads is
+            // the state a writer start leaves rather than a race with a spawned task.
             let mut wr = PacedWriters::start(&db, &ids, seed, 2, soak_rate()).await?;
             // The start is awaited *through* the sweep, so what it saw is evidence here rather
             // than an assumption: it must have listed the remnant this test forged (under the
