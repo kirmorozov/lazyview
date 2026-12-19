@@ -563,6 +563,18 @@ impl Scraped {
         seen
     }
 
+    /// The #593 companion to [`Self::write_ops_in_flight`]: `lazyview_build_writes_in_flight`,
+    /// the build and swap write phases the instance holds right now (the shadow DDLs and fill of
+    /// `build_task`, the renames of `swap_task` and of the loop's tail — all on connections of
+    /// their own, holding no write permit, which is why the pool gauge above never sees them and
+    /// the rest predicate must ask both). The engine publishes the series always (0 at rest), so
+    /// a missing series is an engine older than #593, not a zero: `gauge()`'s 0.0 on absence
+    /// means a rest proof over such an engine is blind to this population — exactly the state the
+    /// red of the #593 test measures.
+    pub fn build_writes_in_flight(&self) -> u64 {
+        self.gauge("build_writes_in_flight").max(0.0).round() as u64
+    }
+
     /// A labelled metric: `("applied_binlog_pos", "file", "binlog.000001")`.
     pub fn labelled(&self, name: &str, key: &str, value: &str) -> Option<f64> {
         let bare = name.strip_prefix("lazyview_").unwrap_or(name);
