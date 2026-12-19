@@ -2059,6 +2059,26 @@ pub(crate) fn online_plan(
     (drops, adds, shadow, refused, waiting)
 }
 
+/// The engine's own mark on a refusal the WRITER recorded, at `Engine::declared_collision` (in
+/// `src/engine/indexes.rs`): the view's ROWS break this declared UNIQUE, so the server is about to be
+/// asked to drop the index. It is a verdict on the data, and the catalog cannot contradict it — the
+/// index IS on the table at that moment, which is why the rows collided with it.
+///
+/// One definition, used by the writer when it prefixes the reason and by
+/// `Engine::clear_idx_failed_present` when it decides what #809's rule may forget: a `failed_indexes`
+/// row carrying this mark is never the memory of a build, so a pass that reads the index onto the
+/// table leaves it alone. The E12 family (`idx_unique_violated_at_apply_*`, `idx_unique_swap_*`,
+/// `idx_unique_case_only_rekey_*`, `idx_unique_two_declared_cycle_*`) is the guard: without the mark,
+/// #809's clearing reopens the loop those tests exist to close — the record goes, the pass builds the
+/// index the data breaks again, and the same failure is said a second time.
+pub(crate) const ROW_BREAKS_IT: &str = "a row the view must hold breaks it: ";
+
+/// Whether a persisted failure reason is that verdict rather than an answer to a build. Text, but
+/// text both sides take from [`ROW_BREAKS_IT`], so the writer cannot reword its way out of the rule.
+pub(crate) fn rows_break_it(reason: &str) -> bool {
+    reason.starts_with(ROW_BREAKS_IT)
+}
+
 /// What one pass can PROVE its target carries, as the physical names of its declarations: the
 /// indexes its own read found in the shape the declaration asks ([`Actual::matches`] — a same-named
 /// index of ANOTHER shape is not this rule's, the plan owes that one its drop-and-replace), plus the
@@ -2070,6 +2090,11 @@ pub(crate) fn online_plan(
 /// `failed_indexes` row or a `pending_indexes` name that contradicts it says the opposite of what the
 /// table says — and while a pause holds a name nothing sends it again, so a record written by a plan
 /// that predates the index would stand until the user edited the definition.
+///
+/// What the READ half cannot say is the boundary [`ROW_BREAKS_IT`] marks: presence in the catalog is
+/// no answer to "a row of this view breaks this key", because a unique index the data collided with is
+/// on the table precisely because it works. The `sent` half can, in the same round trip: a statement
+/// the server answered with a duplicate name cannot also have been answered by the rows.
 pub(crate) fn carried(
     want: &[Wanted],
     have: &[Actual],
@@ -3968,5 +3993,44 @@ mod tests {
         assert_eq!(still_owed(&rec, &wants, &carried), ["i_note"]);
         assert!(still_owed(&["i_total".to_string()], &wants, &carried).is_empty());
         assert_eq!(still_owed(&rec, &wants, &none), rec);
+    }
+
+    /// #809's boundary, and the one thing its rule may not forget: a `failed_indexes` row the WRITER
+    /// marked is a verdict on the view's ROWS, not the memory of a build. The catalog cannot answer it
+    /// — the unique index the rows collided with sits on the table precisely because it works — so the
+    /// pass that reads it there leaves the record alone. Both halves of the mark's contract are pinned
+    /// here: the writer's own [`ROW_BREAKS_IT`] is what the predicate accepts (one definition, so the
+    /// writer cannot reword its way out of the rule), and a duplicate name answered to a BUILD is not
+    /// the mark, so #809's own clearing still works. The E12 family
+    /// (`idx_unique_violated_at_apply_*`, `idx_unique_swap_*`, `idx_unique_case_only_rekey_*`,
+    /// `idx_unique_two_declared_cycle_*`) is the integration guard that the writer applies the mark.
+    #[test]
+    fn a_verdict_of_the_rows_is_not_the_memory_of_a_build() {
+        // The two shapes `Engine::declared_collision` records, each as the writer prefixes it.
+        let duplicate = format!(
+            "{ROW_BREAKS_IT}Server error: `ERROR 1062 (23000): Duplicate entry '1-new' for key \
+             'u_status_grp'`"
+        );
+        let cycle = format!(
+            "{ROW_BREAKS_IT}the writes of one flush pass values of the declared UNIQUE \
+             `u_code_part`, `u_sku` round in a cycle (1): without a transaction no order of \
+             autocommit writes applies"
+        );
+        assert!(rows_break_it(&duplicate), "{duplicate}");
+        assert!(rows_break_it(&cycle), "{cycle}");
+        // The mark goes BEFORE the reason, never over it: the cycle's naming of BOTH declarations and
+        // the duplicate's own error are what the operator reads, and what E12 asserts.
+        assert!(cycle.contains("without a transaction") && cycle.contains("`u_sku`"));
+        assert!(duplicate.contains("1062"));
+        // And the answers to a BUILD are not the mark: these are what #809 forgets.
+        for reason in [
+            "Server error: `ERROR 1061 (42000): Duplicate key name 'i_total'`",
+            "creating declared index `i_total` of \"lvt_idx.item_totals\": db error: ERROR: \
+             relation \"i_total\" already exists",
+            "Server error: `ERROR 1799 (HY000): Creating index 'PRIMARY' required more than \
+             'innodb_online_alter_log_max_size' bytes of modification log. Please try again.`",
+        ] {
+            assert!(!rows_break_it(reason), "{reason}");
+        }
     }
 }

@@ -508,6 +508,12 @@ impl Engine {
             .idx_failed
             .iter()
             .filter(|f| f.target == t)
+            // #809's rule is about the memory of a BUILD. A row the writer marked is a verdict on the
+            // view's ROWS (see `target::decls::ROW_BREAKS_IT`), and the catalog cannot answer it: the
+            // unique index the rows collided with is on the table because it works, and the engine is
+            // about to ask the server to drop it. Forgetting that record reopens the loop the E12
+            // family guards — rebuild, break again, say the same failure twice.
+            .filter(|f| !target::decls::rows_break_it(&f.reason))
             .filter(|f| {
                 target::decls::still_owed(std::slice::from_ref(&f.index), &want, carried).is_empty()
             })
@@ -1059,11 +1065,13 @@ impl Engine {
             .iter()
             .find(|w| w.unique && w.name.eq_ignore_ascii_case(&phys))?;
         let mut r = target::decls::Refusal::of_wanted(w, e);
-        // #650: a cycle of the chunk's writes (a swap) is named by the error itself, which the
-        // writer prefixed with it (`mv::Diff::explain`); anything else is the view's own rows.
-        if e.downcast_ref::<crate::mv::UniqueCycle>().is_none() {
-            r.reason = format!("a row the view must hold breaks it: {}", r.reason);
-        }
+        // Marked as the writer's verdict on the DATA (#809's boundary, see
+        // `target::decls::ROW_BREAKS_IT`): a pass that later reads this index onto the table must not
+        // mistake the record for the memory of a build and forget it. #650: a cycle of the chunk's
+        // writes (a swap) is named by the error itself, which the writer prefixed with it
+        // (`mv::Diff::explain`); anything else is the view's own rows. Both are the rows breaking it,
+        // so both carry the mark and the cycle's own naming stays intact after it.
+        r.reason = format!("{}{}", target::decls::ROW_BREAKS_IT, r.reason);
         Some((w.name.clone(), r))
     }
 
