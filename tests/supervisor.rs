@@ -4032,8 +4032,8 @@ fn sup_a_global_window_view_says_the_size_of_the_read_the_sweep_cannot_take() {
                 ViewSpec::new("g_win_sup", Kind::Incremental, SQL),
                 ViewSpec::new("g_win_engine", Kind::Incremental, SQL),
             ];
-            let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_QUERY_CHUNK", "2")])
-                .await?;
+            let (mut eng, _) =
+                start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_QUERY_CHUNK", "2")]).await?;
             verify(&ctx, &mut eng, &db, &specs, "initial").await?;
             eng.stop().await?;
             // A view row is a links row here, so this is what the whole read has to carry: every row
@@ -4061,7 +4061,11 @@ fn sup_a_global_window_view_says_the_size_of_the_read_the_sweep_cannot_take() {
                 // (`accumulate::mark_all`): the refresh that follows is the whole read, on a running
                 // engine, with no gap window and no restart in the story.
                 let gid = groups + 1 + n as i64;
-                exec(&mut c, &format!("INSERT INTO items VALUES ({gid}, 'i{gid}')")).await?;
+                exec(
+                    &mut c,
+                    &format!("INSERT INTO items VALUES ({gid}, 'i{gid}')"),
+                )
+                .await?;
                 exec(
                     &mut c,
                     &format!(
@@ -4184,13 +4188,8 @@ fn sup_a_grouped_window_whole_view_read_is_taken_when_the_pools_hold_one_permit(
                 "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER w AS rn, SUM(l.pos) OVER w AS s \
                  FROM links l WINDOW w AS (PARTITION BY l.gid ORDER BY l.pos)",
             )];
-            let (mut eng, _) = start_with_views(
-                &ctx,
-                &db,
-                &specs,
-                &[("LAZYVIEW_SUPERVISOR", "fixed")],
-            )
-            .await?;
+            let (mut eng, _) =
+                start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", "fixed")]).await?;
             verify(&ctx, &mut eng, &db, &specs, "initial").await?;
             let mut sc = db.conn().await?;
             eng.stop().await?;
@@ -4220,7 +4219,14 @@ fn sup_a_grouped_window_whole_view_read_is_taken_when_the_pools_hold_one_permit(
             .await?;
             eng.wait_caught_up(&mut sc, t_catchup()).await?;
             // Expensive at a pool of one, and still exactly right.
-            verify(&ctx, &mut eng, &db, &specs, "after the starved-pool whole read").await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                &specs,
+                "after the starved-pool whole read",
+            )
+            .await?;
             let s = eng.stats_of(&db, "s_win_pool")?;
             ensure!(
                 s.whole_view_sweeps == 0 && s.sweep_chunks == 0 && s.whole_view_refreshes >= 1,
