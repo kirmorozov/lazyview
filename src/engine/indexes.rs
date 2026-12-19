@@ -376,7 +376,9 @@ impl Engine {
         // against. An index the table carries was built — by the run whose death the record
         // remembers, or by any earlier one — and a record of it "failed" contradicts the table:
         // it goes, and the declaration is tried again (the pass that finds it missing builds it).
-        self.clear_idx_failed_present(idx, t, &job, &have).await;
+        // Nothing has been sent yet in this pass, so this start's read is the whole witness.
+        let carried = self.idx_carried(idx, t, &job, &have, &[], &[], &[]);
+        self.clear_idx_failed_present(idx, t, &job, &carried).await;
         let owed = target::decls::owed_online(
             name,
             layout,
@@ -401,11 +403,80 @@ impl Engine {
         Ok(())
     }
 
+    /// #809 — the other half of the same rule, applied to the PENDING record instead of the failed
+    /// one: of the names this target's record names, the ones this pass's witness ([`idx_carried`],
+    /// built by [`target::decls::carried`] from what the pass read and what the server answered its
+    /// own statements) proves the table has are not owed. The record is what the operator reads as
+    /// "this view runs without X", so naming a carried index says the opposite of the truth; and
+    /// unlike a failed record it is not even retried while a pause holds the name, so a record written
+    /// by a plan that predates the index — the build of an engine whose process died, arriving late as
+    /// a duplicate the re-read dismissed — would stand until the declaration changed.
+    ///
+    /// Names the witness does NOT carry are kept exactly as they were, the deferred FULLTEXT
+    /// included: the rebuild that would add it has not run, so the view really does run without it.
+    pub(super) async fn clear_idx_owed_present(
+        &mut self,
+        idx: usize,
+        t: &str,
+        job: &crate::engine::reconcile::IdxJob,
+        carried: &[String],
+    ) {
+        let cur: Vec<String> = self.slots[idx]
+            .decl_owed
+            .iter()
+            .filter(|p| p.target == t)
+            .map(|p| p.index.clone())
+            .collect();
+        if cur.is_empty() {
+            return;
+        }
+        let s = &self.slots[idx];
+        let (want, _) = target::decls::desired(
+            &job.name,
+            &s.decls,
+            &job.layout,
+            &self.targets[t].srv,
+            &job.naming,
+        );
+        let keep = target::decls::still_owed(&cur, &want, carried);
+        if keep.len() == cur.len() {
+            return;
+        }
+        self.set_decl_owed(idx, t, &keep).await;
+    }
+
+    /// The indexes one pass may treat its target as carrying, in the names both records use:
+    /// [`target::decls::carried`] over what the pass read (`have`), what it sent itself (`sent`), and
+    /// what the server answered back as a verdict (`refused`) or a pause (`waiting`). A pass's own
+    /// statements belong to its turn, so the fold hands them down here instead of asking the server
+    /// again — the one catalog read per target per period the owner set stands.
+    pub(super) fn idx_carried(
+        &self,
+        idx: usize,
+        t: &str,
+        job: &crate::engine::reconcile::IdxJob,
+        have: &[target::decls::Actual],
+        sent: &[String],
+        refused: &[target::decls::Refusal],
+        waiting: &[String],
+    ) -> Vec<String> {
+        let s = &self.slots[idx];
+        let (want, _) = target::decls::desired(
+            &job.name,
+            &s.decls,
+            &job.layout,
+            &self.targets[t].srv,
+            &job.naming,
+        );
+        target::decls::carried(&want, have, sent, refused, waiting)
+    }
+
     /// #809 — forgets the failed records of one target that the table itself contradicts: an index
-    /// the read CARRIES, in the shape the declaration asks, is not a declaration that failed, no
-    /// matter which engine wrote the record or when. This is the rule the periodic pass already
-    /// answers from (`Actual::matches`: present → owed nothing), applied to the record instead of
-    /// to the plan: without it, a build whose process died before it could say what the server
+    /// the pass's witness CARRIES ([`idx_carried`]: its read in the shape the declaration asks, or a
+    /// statement of this very pass the server neither refused nor paused), is not a declaration that
+    /// failed, no matter which engine wrote the record or when. This is the rule the periodic pass
+    /// already answers from (`Actual::matches`: present → owed nothing), applied to the record instead
+    /// of to the plan: without it, a build whose process died before it could say what the server
     /// made of it leaves a declaration buried until the user edits the definition.
     ///
     /// A same-named index of a DIFFERENT shape is not cleared: that record is the server's verdict
@@ -415,7 +486,7 @@ impl Engine {
         idx: usize,
         t: &str,
         job: &crate::engine::reconcile::IdxJob,
-        have: &[target::decls::Actual],
+        carried: &[String],
     ) {
         if self.slots[idx].idx_failed.is_empty() {
             return;
@@ -438,8 +509,7 @@ impl Engine {
             .iter()
             .filter(|f| f.target == t)
             .filter(|f| {
-                want.iter()
-                    .any(|w| w.declared == f.index && have.iter().any(|h| h.matches(w)))
+                target::decls::still_owed(std::slice::from_ref(&f.index), &want, carried).is_empty()
             })
             .map(|f| f.index.clone())
             .collect();

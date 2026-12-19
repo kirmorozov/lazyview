@@ -2059,6 +2059,66 @@ pub(crate) fn online_plan(
     (drops, adds, shadow, refused, waiting)
 }
 
+/// What one pass can PROVE its target carries, as the physical names of its declarations: the
+/// indexes its own read found in the shape the declaration asks ([`Actual::matches`] — a same-named
+/// index of ANOTHER shape is not this rule's, the plan owes that one its drop-and-replace), plus the
+/// statements this pass sent itself and the server neither refused nor left paused: a DDL statement
+/// that came back with neither a verdict nor a pause is answered by the table having the index,
+/// whoever built it and whoever sent it before this engine did.
+///
+/// Both records of a view are judged against this list and never against their own memory (#809): a
+/// `failed_indexes` row or a `pending_indexes` name that contradicts it says the opposite of what the
+/// table says — and while a pause holds a name nothing sends it again, so a record written by a plan
+/// that predates the index would stand until the user edited the definition.
+pub(crate) fn carried(
+    want: &[Wanted],
+    have: &[Actual],
+    sent: &[String],
+    refused: &[Refusal],
+    waiting: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = want
+        .iter()
+        .filter(|w| have.iter().any(|h| h.matches(w)))
+        .map(|w| w.name.clone())
+        .collect();
+    for n in sent {
+        let w = want.iter().find(|w| w.name.eq_ignore_ascii_case(n));
+        // Each half names the index its own way: a refusal by the name the DECLARATION wrote (see
+        // [`Refusal::name`]), a pause by the PHYSICAL one (see [`online_plan`]'s `waiting`). A name
+        // the server refused or paused is not carried: the first is a verdict, the second a build
+        // still on the server, and this list is only ever evidence of an index that IS there.
+        let refused = refused
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case(n) || w.is_some_and(|w| r.name == w.declared));
+        let paused = waiting.iter().any(|h| h.eq_ignore_ascii_case(n));
+        if refused || paused || out.iter().any(|c| c.eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        out.push(n.clone());
+    }
+    out
+}
+
+/// `names` — a record's, keyed by either name of its declaration — without the ones `carried` proves
+/// the table has. A name no declaration wants any more is matched directly, so only a name this
+/// pass's witness carries can clear it.
+pub(crate) fn still_owed(names: &[String], want: &[Wanted], carried: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| {
+            !carried.iter().any(|c| {
+                c.eq_ignore_ascii_case(n)
+                    || want.iter().any(|w| {
+                        (w.name.eq_ignore_ascii_case(n) || w.declared.eq_ignore_ascii_case(n))
+                            && w.name.eq_ignore_ascii_case(c)
+                    })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Converges the index set of the live table `schema`.`table` to `E ∪ declared ∪ the record's
 /// built set` with the family's online DDL. Idempotent: a table that already matches answers
 /// [`Outcome::Current`] without sending any statement (E2 (c): "the statement is not re-applied once
@@ -3831,5 +3891,82 @@ mod tests {
             std::io::Error::other("gone"),
         )));
         assert!(!is_duplicate_name(&lost) && !is_online_log_full(&lost));
+    }
+
+    /// The other half of #809's rule: what a pass may treat its table as carrying. `pending_indexes`
+    /// is the operator's statement of what a view runs WITHOUT and `failed_indexes` the statement of
+    /// what the server refused, so a name either of them holds that the pass's own witness covers is
+    /// a lie that outlives the moment that wrote it — nothing re-sends a name a pause holds.
+    #[test]
+    fn a_pass_carries_what_it_read_and_what_the_server_answered_it() {
+        let want = Wanted {
+            name: "i_total".into(),
+            declared: "i_total".into(),
+            stmts: vec!["CREATE INDEX `i_total` ON `item_totals` (`total`)".into()],
+            cols: vec!["total".into()],
+            parts: String::new(),
+            unique: false,
+            fulltext: false,
+        };
+        let on_table = |cols: &[&str], invalid: bool| Actual {
+            name: "i_total".into(),
+            cols: cols.iter().map(|c| (*c).to_string()).collect(),
+            unique: false,
+            fulltext: false,
+            invalid,
+            primary: false,
+        };
+        let wants = [want.clone()];
+        let none: [String; 0] = [];
+        let no_refs: [Refusal; 0] = [];
+        // Read from the catalog in the declared shape: carried. In ANOTHER shape, or an INVALID
+        // build of a `CONCURRENTLY` that never finished: not carried, the plan's own rule.
+        assert_eq!(
+            carried(
+                &wants,
+                &[on_table(&["total"], false)],
+                &none,
+                &no_refs,
+                &none
+            ),
+            ["i_total"]
+        );
+        assert!(carried(
+            &wants,
+            &[on_table(&["total", "id"], false)],
+            &none,
+            &no_refs,
+            &none
+        )
+        .is_empty());
+        assert!(carried(
+            &wants,
+            &[on_table(&["total"], true)],
+            &none,
+            &no_refs,
+            &none
+        )
+        .is_empty());
+        assert!(carried(&wants, &[], &none, &no_refs, &none).is_empty());
+        // The pass sent the statement itself and the server answered neither a verdict nor a pause:
+        // the table has it, whatever the pass's (older) read said — the build of an engine whose
+        // process died is what made the name a duplicate in the first place.
+        let sent = ["i_total".to_string()];
+        assert_eq!(carried(&wants, &[], &sent, &no_refs, &none), ["i_total"]);
+        // A refusal is a verdict and a pause a build still on the server: neither is a carry.
+        let refused = [Refusal {
+            name: "i_total".into(),
+            stmts: want.stmts.clone(),
+            reason: "server refused".into(),
+        }];
+        assert!(carried(&wants, &[], &sent, &refused, &none).is_empty());
+        assert!(carried(&wants, &[], &sent, &no_refs, &sent).is_empty());
+        // And a record's names are judged by either name of the declaration, keeping the ones this
+        // witness does not cover: a paused build and a deferred FULLTEXT are still owed.
+        let carried = carried(&wants, &[], &sent, &no_refs, &none);
+        let rec = ["i_total".to_string(), "i_note".to_string()];
+        assert_eq!(still_owed(&rec, &wants, &carried), ["i_note"]);
+        assert!(still_owed(&["i_total".to_string()], &wants, &carried).is_empty());
+        assert_eq!(still_owed(&rec, &wants, &none), rec);
     }
 }

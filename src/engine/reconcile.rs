@@ -219,12 +219,14 @@ pub(super) enum IdxResult {
     /// No answer for this view: the connect, the read, or a statement of the same turn before it.
     NoAnswer(String),
     /// The converge ran: whether the table owed its KEY (read before the statement), the indexes it
-    /// owes that the pass left alone ([`IdxJob::held`]), the verdict, and the index set the pass
-    /// itself read (`have`) — what the fold contradicts a stale failed record with (#809).
+    /// owes that the pass left alone ([`IdxJob::held`]), the verdict, and the two halves of what the
+    /// pass itself witnessed — the index set it read (`have`) and the statements it sent (`sent`).
+    /// The fold contradicts a stale failed or pending record with both (#809, [`target::decls::carried`]).
     Converged {
         key_owed: bool,
         waiting: Vec<String>,
         have: Vec<target::decls::Actual>,
+        sent: Vec<String>,
         r: Result<(Outcome, Vec<Refusal>)>,
     },
 }
@@ -462,6 +464,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
                 continue;
             }
         }
+        let sent: Vec<String> = adds.iter().map(|w| w.name.clone()).collect();
         let converge = target::decls::converge(
             &mut conn,
             &turn.srv,
@@ -489,6 +492,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
                 key_owed,
                 waiting,
                 have: have.to_vec(),
+                sent,
                 r,
             },
         ));
@@ -883,15 +887,21 @@ impl Engine {
                     key_owed,
                     waiting,
                     have,
+                    sent,
                     r,
                 },
                 Some(job),
             ) => match r {
                 Ok((outcome, refused)) => {
-                    // #809: the read this pass made of the table is the witness a stale failed
-                    // record is judged against — an index the table carries is not a declaration
-                    // that failed, whoever wrote the record and whenever it was written.
-                    self.clear_idx_failed_present(idx, t, &job, &have).await;
+                    // #809: the pass's own witness — what it read of the table and what the server
+                    // answered to the statements it sent itself — is what both records are judged
+                    // against. An index the table carries is not a declaration that failed, whoever
+                    // wrote the record and whenever it was written, and is not one the view runs
+                    // without either; while a pause holds a name nothing sends it again, so a record
+                    // the moment outgrew would stand until the user edited the definition.
+                    let carried = self.idx_carried(idx, t, &job, &have, &sent, &refused, &waiting);
+                    self.clear_idx_failed_present(idx, t, &job, &carried).await;
+                    self.clear_idx_owed_present(idx, t, &job, &carried).await;
                     self.fold_converged(idx, t, &job, outcome, &refused, &waiting)
                         .await;
                     self.idx_waits_over(idx, t, &refused, &waiting);
@@ -1191,6 +1201,7 @@ mod tests {
             key_owed: false,
             waiting: Vec::new(),
             have: Vec::new(),
+            sent: Vec::new(),
             r: if ok {
                 Ok((Outcome::Current, Vec::new()))
             } else {

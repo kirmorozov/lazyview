@@ -14272,16 +14272,24 @@ fn idx_late_dup_killed_build_is_not_a_failure() {
             // (c) the view ends WITHOUT a verdict on the declaration: the index on the table, nothing
             // failed, nothing owed, no ERROR naming it. Every wait ends on an observable at ≤50 ms polls.
             let judged = async {
-                wait_until("the record stays clean", t_ready(), || async {
-                    let mut c = sc.lock().await;
-                    let there = myf_idx(&mut c, LATE_DUP_VIEW)
-                        .await?
-                        .iter()
-                        .any(|i| i.0 == "i_total");
-                    let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
-                    let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
-                    Ok(there && failed.is_empty() && matches!(pending, None | Some(None)))
-                })
+                // The wait stops at the round trip that PUBLISHES the answer — either verdict ends it —
+                // and the `ensure!`s below say which side did the work. A wait whose condition only the
+                // fixed product can satisfy makes the red a timeout and the green a pass: two different
+                // observations, and a pair that proves nothing (lv-super, on proof5).
+                wait_until(
+                    "the engine has written its answer to the duplicate",
+                    t_ready(),
+                    || async {
+                        let mut c = sc.lock().await;
+                        let there = myf_idx(&mut c, LATE_DUP_VIEW)
+                            .await?
+                            .iter()
+                            .any(|i| i.0 == "i_total");
+                        let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        Ok(!failed.is_empty() || (there && matches!(pending, None | Some(None))))
+                    },
+                )
                 .await?;
                 let mut c = sc.lock().await;
                 let there = myf_idx(&mut c, LATE_DUP_VIEW)
@@ -14362,12 +14370,25 @@ fn idx_late_dup_start_clears_record_the_table_carries() {
             let mut p = engineproc::EngineProc::start_with(&ctx, &db, &[], &[]).await?;
             p.wait_ready(Duration::from_secs(120)).await?;
             let r = async {
-                wait_until("the stale failed record is gone", t_ready(), || async {
-                    let mut c = sc.lock().await;
-                    let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
-                    let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
-                    Ok(failed.is_empty() && matches!(pending, None | Some(None)))
-                })
+                // Either verdict ends this wait — the record gone (what a start that reads the table
+                // does), or this start having said the record again in its own ERROR line (what a
+                // start that does not does). The `ensure!` below is the judge, so the red over main
+                // fails on a named assertion instead of on a timeout, and both sides of the pair are
+                // measured at the same moment.
+                let log = p.log_path.clone();
+                wait_until(
+                    "the start has said what it makes of the record",
+                    t_ready(),
+                    || async {
+                        let mut c = sc.lock().await;
+                        let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let said = std::fs::read_to_string(&log)
+                            .unwrap_or_default()
+                            .contains("said again at this start");
+                        Ok((failed.is_empty() && matches!(pending, None | Some(None))) || said)
+                    },
+                )
                 .await?;
                 let mut c = sc.lock().await;
                 let there = myf_idx(&mut c, LATE_DUP_VIEW)
@@ -14382,6 +14403,11 @@ fn idx_late_dup_start_clears_record_the_table_carries() {
                 ensure!(
                     failed.is_empty(),
                     "#809: a start kept a failed record for an index the table carries: {failed:?}"
+                );
+                let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                    matches!(pending, None | Some(None)),
+                    "#809: a start left an index the table carries owed: {pending:?}"
                 );
                 let rows = view_state(&mut c, LATE_DUP_VIEW).await?;
                 ensure!(
@@ -14506,20 +14532,24 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
             .await
             .with_context(|| format!("engine log:\n{}", p.log_tail(60)))?;
         }
-        // (5) and the end of it: the index on the table as declared, valid, nothing owed, nothing
-        // failed, no ERROR naming it.
+        // (5) and the end of it. The premise above proves the engine was ANSWERED the duplicate, so
+        // what is judged here is what it wrote down: the wait stops at the round trip that publishes
+        // the answer — EITHER verdict ends it — and the `ensure!`s below are what says which side did
+        // the work. A wait of the full budget whose condition only the fixed product can satisfy
+        // makes the red a timeout and the green a pass: two different observations, and a pair that
+        // proves nothing (lv-super, on proof5).
         let sc = tokio::sync::Mutex::new(sc);
         wait_until(
-            "PG-late-dup: the records say the index the server finished is served",
-            t_ready(),
+            "PG-late-dup: the engine has written its answer to the duplicate",
+            Duration::from_secs(20),
             || async {
                 let got = pg_idx(&cl, &pgdb.schema, V).await?;
-                let invalid = pg_invalid(&cl, &pgdb.schema, V).await?;
                 let mut c = sc.lock().await;
                 let failed = failed_record(&mut c, V, "pg").await?;
-                Ok(got.iter().any(|(n, _, _, _)| n == IDX)
-                    && invalid.is_empty()
-                    && failed.is_empty())
+                let pending = pending_record(&mut c, V, "pg").await?;
+                Ok(!failed.is_empty()
+                    || (matches!(pending, None | Some(None))
+                        && got.iter().any(|(n, _, _, _)| n == IDX)))
             },
         )
         .await?;
