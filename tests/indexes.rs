@@ -14435,7 +14435,7 @@ fn idx_late_dup_online_log_overflow_stays_pending() {
             // ALTER log past the 64 KiB the case pinned: 250 000 rows, the recursive-CTE shape the
             // #806 probes measured on both products.
             let ddl = [
-            "CREATE TABLE busy (id INT PRIMARY KEY, g INT NOT NULL, s VARCHAR(64) NOT NULL)",
+            "CREATE TABLE busy (id INT PRIMARY KEY, g INT NOT NULL, s VARCHAR(255) NOT NULL)",
             "INSERT INTO busy WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500) \
              SELECT (a.i-1)*500+b.i, (a.i*b.i) % 997, CONCAT(SHA1(CONCAT(a.i,'-',b.i))) FROM n a JOIN n b",
         ];
@@ -14481,6 +14481,17 @@ fn idx_late_dup_online_log_overflow_stays_pending() {
                 &[("innodb_online_alter_log_max_size", "65536")],
             )
             .await?;
+            // The pinned size IS the case's device: a server that keeps a bigger log than the floor
+            // never overflows, and the run would judge an index that was never at risk.
+            let applied = scalar_i64(
+                &mut admin,
+                "SELECT @@GLOBAL.innodb_online_alter_log_max_size",
+            )
+            .await?;
+            ensure!(
+                applied <= 1 << 20,
+                "the server runs innodb_online_alter_log_max_size = {applied} bytes after the case                  pinned 65536: too big for the writer to overflow while an online build reads the                  table, so the case would judge an index that was never at risk"
+            );
             let r = overflow_leg(&ctx, &db, &mut eng, &mut sc).await;
             let restored = globals.restore(&mut admin).await;
             let stop = eng.stop().await;
@@ -14502,22 +14513,40 @@ async fn overflow_leg(ctx: &Arc<Ctx>, db: &Db, eng: &mut Engine, sc: &mut Conn) 
     let wstop = stop.clone();
     let writer_task = tokio::spawn(async move {
         let mut id: i64 = 1_000_000;
+        // A row the online ALTER log must carry whole: a few hundred of these ARE the 64 KiB.
+        let pad = "x".repeat(160);
+        let mut refused = 0usize;
         while !wstop.load(Ordering::Relaxed) {
             let mut sql = String::from("INSERT INTO busy VALUES ");
             for _ in 0..500 {
-                sql.push_str(&format!("({},{},'w{id}'),", id, (id * 7) % 997));
+                sql.push_str(&format!("({},{},'{pad}{id}'),", id, (id * 7) % 997));
                 id += 1;
             }
             sql.pop();
-            exec(&mut writer, &sql).await?;
+            if let Err(e) = exec(&mut writer, &sql).await {
+                // The server refuses a WRITE too once its online ALTER log is full. That answer is
+                // the case's evidence, not the writer's failure: the table has to stay hot for the
+                // build the engine retries, so the writer counts it and keeps going.
+                let t = format!("{e:#}");
+                ensure!(
+                    t.contains("1799") || t.contains("innodb_online_alter_log_max_size"),
+                    "the writer died while the index built: {e:#}"
+                );
+                refused += 1;
+            }
         }
-        Ok::<_, anyhow::Error>(())
+        refused
     });
     let log = eng.log_path.clone();
     let r = overflow_judge(ctx, sc, &log).await;
     stop.store(true, Ordering::Relaxed);
-    writer_task.await??;
+    let refused = writer_task.await.expect("the writer task");
+    ctx.log("{refused} write batch(es) the server refused over its full online ALTER log");
     r?;
+    ensure!(
+        refused > 0,
+        "the server never filled its online ALTER log: every write went through untouched, so the          1799 the log quotes came from nothing the case made"
+    );
     // The writes stopped: the paused attempt comes back (the pause is the engine's own, the first
     // one bounded by the case's `lock_wait_s = 2`) and builds it; both records go clean.
     wait_until(
