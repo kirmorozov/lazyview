@@ -14406,6 +14406,17 @@ fn idx_late_dup_online_log_overflow_stays_pending() {
         .await?;
         settle(&mut eng, &mut sc, "809", V, "source", "ready", Duration::from_secs(120)).await?;
         let mut admin = db.conn().await?;
+        // The variable is InnoDB's own: a product that has no online ALTER log has nothing for this
+        // case to overflow, and there is no verdict to draw from its absence.
+        if scalar(&mut admin, "SELECT @@GLOBAL.innodb_online_alter_log_max_size")
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            ctx.skip("this server has no innodb_online_alter_log_max_size to overflow");
+            return Ok(());
+        }
         let mut globals =
             Globals::set(&mut admin, &db.dsn, &[("innodb_online_alter_log_max_size", "65536")])
                 .await?;
