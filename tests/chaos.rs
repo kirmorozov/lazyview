@@ -686,17 +686,54 @@ async fn finish(ctx: &Arc<Ctx>, f: &mut Fix, w: &mut Writers, when: &str) -> Res
 /// One `items` transaction in the `chunked_insert` shape: `rows` rows in statements of 200 rows
 /// each, inside one transaction, so the row events span many network writes (scenario 1) and the
 /// size of the block is known from the seed rather than guessed at run time (scenario 4 derives its
-/// `limit_data{bytes}` from it, per the plan's "never a magic guess"). Ids come from the soak
-/// allocator, so a writer running at the same time cannot collide with them.
+/// `limit_data{bytes}` from it, per the plan's "never a magic guess"). `bytes` counts the `items`
+/// rows only: they are the biggest event of the transaction, and the one scenario 4 cuts in half.
+///
+/// The caller owes the "one transaction" of that name: run the whole vector through `txn`
+/// (`tests/common/mod.rs`), not `exec_all`, so a block of several chunks is still one commit and
+/// the engine sees one change.
+///
+/// The block is an island: its `items.id` and its `entity_id` both come from `soakwork.rs`'s
+/// `BULK_BASE`, above what the paced writers pick randomly (`soakwork.rs`'s `entity` and `item`,
+/// each `1..=SoakIds::max`). It used to take `items.id` from the soak allocator and `entity_id` from
+/// `1..=seed_entities`, and those are exactly the ranges a writer names, so a writer could pick a
+/// row the block had inserted but not committed. Then the two cross: the writer's
+/// `UPDATE items SET label = … WHERE id = 3738` holds the gap lock before the block's next row while
+/// it waits for that row's X lock, and the block's next `INSERT` needs an insert-intention lock in
+/// that same gap — InnoDB kills the writer, the smaller transaction (5 lock structs and 3 row locks
+/// against the block's 25 and 5 060 undo entries; the server's own `LATEST DETECTED DEADLOCK` is
+/// quoted in issue #640). `hammer`'s `UPDATE items SET qty = qty + … WHERE entity_id = e` crossed
+/// the same way over `k_entity`, because the block hung every one of its rows on a seeded entity. A
+/// writer survives one deadlock — the 30 retries of `workload.rs`'s `run_txn` are ~2.3 s of backoff —
+/// but not a block that takes longer than that to commit, and how long a 50 000-row commit takes is
+/// a function of the host, of the target and of an instrumented binary. That is why the scenario
+/// failed only on the D-pg (PostgreSQL target) legs of the coverage run, and at `attempt 30`.
+///
+/// Its `entities` rows are the schema's, written with the fixture (`soakwork::bulk_entities`), for
+/// the reason below: a write to `entities` makes the engine recompute the global aggregate
+/// `w_global_entities` and write it to every target.
+///
+/// `items` is the only table a block may write, and that too is measured rather than theoretical:
+/// `chaos_tgt_lost_write_holds_no_healthy_target` parks one target on a test lock, black-holes its
+/// link, writes a 50-row block and requires (`tests/chaos.rs:4758`, `fenced == 0`) that the healthy
+/// target took it before the engine reached its 15 s "could not confirm that a timed-out write is
+/// gone" on the parked one. The flush refreshes the affected views one after another and waits for
+/// every target in each, so every table the block touches adds a view and every view adds a wait on
+/// the parked target: a block that also wrote `entities` and `tags` ran 23 s instead of 9 s, the
+/// fence fired, and the scenario failed 8 runs out of 8.
 fn items_txn(ids: &SoakIds, rows: usize) -> (Vec<String>, usize) {
-    let entities = ids.seed_entities.max(1);
-    // `SoakIds::reserve` answers with the FIRST id of the block it hands out, so the block is
-    // `from ..= from + rows - 1` and the allocator resumes at `from + rows`: reserving `rows` and
-    // starting at `+ 1` left the block's last id inside the range the paced writers are still
-    // handed, and a writer's `INSERT … ON DUPLICATE KEY` took that row first, so the transaction's
-    // last statement died on ERROR 1062 for `items.PRIMARY` (issue #229's second flake, the same
-    // off-by-one #493 found on `links`).
-    let from = SoakIds::reserve(&ids.item, rows as i64);
+    let Some(ent0) = ids.bulk_ent0() else {
+        panic!(
+            "items_txn: this schema's bulk entities were never created — they come with the fixture \
+             (`soakwork::setup_soak` runs them); items whose `entity_id` names no `entities` row are \
+             dropped by every inner-join view, so the block would quietly stop being checked"
+        );
+    };
+    // `SoakIds::reserve` answers with the FIRST id of the block it hands out and leaves the counter
+    // on the next free value, so the ids are `from ..= from + rows - 1` — the shape whose
+    // off-by-one #229 found on `items` and #493 on `links`. The block has a counter of its own now
+    // (`BULK_BASE`), so two blocks in one schema still never name the same row.
+    let from = SoakIds::reserve(&ids.bulk_item, rows as i64);
     let mut stmts = Vec::new();
     let mut bytes = 0usize;
     let mut done = 0usize;
@@ -705,7 +742,9 @@ fn items_txn(ids: &SoakIds, rows: usize) -> (Vec<String>, usize) {
         let mut vals = Vec::with_capacity(take);
         for k in 0..take {
             let id = from + (done + k) as i64;
-            let entity = (id % entities) + 1;
+            // One of the block's own entities, cycled: a few `k_entity` ranges, all of them above
+            // anything a writer's picker reaches.
+            let entity = ent0 + ((id - from) % soakwork::BLOCK_ENTITIES);
             // `qty > 0` every time: `w_items_direct` filters on it, so every row is visible.
             let row = format!(
                 "({id}, {entity}, {}, {}, {}, 'blk{id}')",
@@ -1117,9 +1156,7 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
             // going too, as they did in the restart test that flaked).
             let (stmts, bytes) = items_txn(&f.ids, 400);
             let mut c = f.db.conn().await?;
-            for s in &stmts {
-                exec(&mut c, s).await?;
-            }
+            txn(&mut c, &stmts, false).await?;
             let target = server_position(&mut c).await?;
             c.disconnect().await.ok();
             let frozen = f
@@ -2179,7 +2216,7 @@ async fn src_blackhole_mid_build_read(
     )
     .await?;
     let (stmts, _) = items_txn(&ids, 50);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     verify_targets(
         ctx,
         &mut eng,
@@ -2500,7 +2537,7 @@ async fn src_blackhole_mid_loop_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         toxi.remove_toxic(&p, name).await?;
     }
     let (stmts, _) = items_txn(&ids, 50);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     c.disconnect().await.ok();
     verify_targets(
         ctx,
@@ -2983,7 +3020,7 @@ async fn meta_blackhole_mid_position_save(ctx: &Ctx, toxi: &Toxi) -> Result<()> 
     .await?;
     let mut c = db.conn().await?;
     let (stmts, _) = items_txn(&ids, 5);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     if let Err(e) = wait_until(
         "the binlog loop's position save to park on the test's lock of the status row",
         FAULT_BUDGET,
@@ -3044,7 +3081,7 @@ async fn meta_blackhole_mid_position_save(ctx: &Ctx, toxi: &Toxi) -> Result<()> 
         toxi.remove_toxic(&p, name).await?;
     }
     let (stmts, _) = items_txn(&ids, 50);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     c.disconnect().await.ok();
     verify_targets(
         ctx,
@@ -3226,7 +3263,7 @@ async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()>
     .await?;
     let mut c = db.conn().await?;
     let (stmts, _) = items_txn(&ids, 5);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     c.disconnect().await.ok();
     wait_until(
         "the flush's position save to park on the test's lock of the status row",
@@ -3295,7 +3332,7 @@ async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()>
     for i in 0..DRIVE {
         let mut tc = db.conn().await?;
         let (st, _) = items_txn(&ids, 4);
-        exec_all(&mut tc, &st).await?;
+        txn(&mut tc, &st, false).await?;
         tc.disconnect().await.ok();
         // Let anything already queued run, then prove the target did not move.
         for _ in 0..3 {
@@ -4733,7 +4770,7 @@ async fn tgt_blackhole_mid_swap(
     tgt.release().await?;
     // New rows for both views, written after the swap's link died: the healthy targets owe them.
     let (stmts, _) = items_txn(&ids, 50);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     exec(
         &mut c,
         "INSERT INTO sets (id, name) VALUES (900379, 'bh379')",
@@ -4958,7 +4995,7 @@ async fn tgt_lost_write(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     }
     let mut c = db.conn().await?;
     let (stmts, _) = items_txn(&ids, 5);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     let lost_at = server_position(&mut c).await?;
     let filter = format!("DB = {} AND INFO LIKE 'INSERT%'", q(&t1.name));
     let poll = tokio::sync::Mutex::new(db.conn().await?);
@@ -4989,7 +5026,7 @@ async fn tgt_lost_write(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     // 1. The next change reaches t2 while the lost write is still unfenced.
     let cut = Instant::now();
     let (stmts, _) = items_txn(&ids, 5);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     wait_target_exact(
         &db,
         "t2",
@@ -5181,7 +5218,7 @@ async fn tgt_blackhole_mid_index_pass(
     tgt.release().await?;
     // New rows, written after the pass's link died: the healthy targets owe them.
     let (stmts, _) = items_txn(&ids, 50);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     wait_target_exact(
         &db,
         "t2",
@@ -5426,7 +5463,7 @@ async fn tgt_blackhole_mid_resume_index_pass(
     .with_context(|| format!("{tag}: the index pass never gave up on {tname}"))?;
     // New rows, written after the pass's link died: the healthy targets owe them.
     let (stmts, _) = items_txn(&ids, 50);
-    exec_all(&mut c, &stmts).await?;
+    txn(&mut c, &stmts, false).await?;
     wait_target_exact(
         &db,
         "t2",
