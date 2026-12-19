@@ -9994,13 +9994,20 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
 }
 
 // The strings the red judge (`tmp/lv-worker-fix-593-red-chain.sh`) greps each leg's log for
-// before it will call that leg EXPECTED_FAIL. Pinned here so that rewording the engine's
-// `building` line (src/engine/build.rs, the `info!(…, "building")` that tracing renders as
-// `build: building view=<name> …`) or rewording a RED-PROOF clause is a one-line,
-// review-visible edit at one place — and so that drift turns into a loud `FAILED` from the
-// judge, never a silent pass. The legs depend on that engine log line: whoever changes its
-// text must move `BUILD_LOG_KEY` with it.
-const BUILD_LOG_KEY: &str = "build: building view=";
+// before it will call that leg EXPECTED_FAIL. Pinned here so that rewording the engine line
+// the anchor keys on, or a RED-PROOF clause, is a one-line review-visible edit in one place
+// — and so that drift turns into a loud `FAILED` from the judge, never a silent pass.
+//
+// The anchor is the ROUTINE arm of the same statement pair in `start_build`
+// (src/engine/build.rs): a build of the unchanged live version — which is exactly what a
+// full-mode refresh is — logs `debug!(view = %name, "rebuilding")`, and only a NON-routine
+// build (the first build of a version) logs `info!(…, "building")` with the same field. So
+// the line this scenario waits for is DEBUG-level, and the engine's filter has to be raised
+// for that module (see the `RUST_LOG` override in `ov`); the `building` line the scenario
+// used to key on is emitted once per view at startup and NEVER for the rebuild it is waiting
+// for, which is why every earlier version of this anchor timed out on both trees. Whoever
+// changes either line's text, or the `routine` condition beside them, moves this const.
+const REBUILD_LOG_KEY: &str = "rebuilding view=";
 const RED_RACE: &str = "RED-PROOF (the race half";
 const RED_OFF_ARM: &str = "RED-PROOF (the off-arm half";
 const RED_WITNESS: &str = "RED-PROOF (the witness half";
@@ -10025,11 +10032,15 @@ const RED_WITNESS: &str = "RED-PROOF (the witness half";
 ///   on the flush that sees the change (an engine AS A PROCESS does not inherit it — its
 ///   default is a 60 s slot, and `live_begin` starts a whole-version rebuild only once that
 ///   slot opens: `full_due`, src/engine/refresh.rs). Nothing writes the base table
-///   again. Its window is anchored on the engine's own line, not on any metric: `build_task`
-///   logs `building view=w_lv593_union` after taking its slot and BEFORE the gated sleep
-///   (src/engine/build.rs), so the SECOND such line (the first is the startup-save build,
-///   awaited through the same log and completed before any measuring) proves the task is
-///   admitted and asleep before its first statement. That key exists identically on main
+///   again. Its window is anchored on the engine's own line, not on any metric: a build of
+///   the unchanged live version — which a full-mode refresh is — logs
+///   `rebuilding view=w_lv593_union` (`debug!` in `start_build`, src/engine/build.rs, whose
+///   INFO sibling `building` belongs to a NON-routine build and so appears only at startup),
+///   and the gated delay `build_task` sleeps in comes after its slot admission, so the line
+///   proves the task exists and is about to hold its write phase. The scenario raises that
+///   module to DEBUG in the engine's `RUST_LOG` to see it, and requires ZERO such lines
+///   before the trigger (the startup build is not a routine one), so the line it waits for IS
+///   the gated build's. That key exists identically on main
 ///   and with the fix, and needs neither the new gauge nor the pool: a red whose only cause
 ///   were a metric name missing from `/metrics` would prove the test depends on the gauge,
 ///   not that main's rest predicate is wrong;
@@ -10105,6 +10116,10 @@ fn chaos_build_write_phase_blocks_rest() {
         }
         ensure_lazyview_table(&mut c).await?;
         add_views(&mut c, &[spec.clone(), inc.clone()]).await?;
+        // The oracle view `_oracle_w_lv593_union` (the same SELECT as a plain view) is what
+        // the convergence check below reads: `add_views` registers the materialized view
+        // only, so the oracle is installed here, from the same connection.
+        oracle::install_oracle(&mut c, &spec).await?;
         c.disconnect().await.ok();
         let mut ov: Vec<(&str, &str)> = vec![
             ("LAZYVIEW_TEST_BUILD_DELAY", "lv593:20000"),
@@ -10120,6 +10135,17 @@ fn chaos_build_write_phase_blocks_rest() {
             // `entities` again before the convergence bar, so no rebuild is owed that the bar
             // must wait out.
             ("LAZYVIEW_FULL_REFRESH_MS", "0"),
+            // The anchor line is DEBUG-level (the `routine` arm of `start_build`'s pair — see
+            // `REBUILD_LOG_KEY`), and `EngineProc` builds the child's `RUST_LOG` from the
+            // TEST's own `LAZYVIEW_TEST_LOG` (default `lazyview=info,warn`): a scenario that
+            // waits for a DEBUG line has to raise the module itself, not hope the leg runs
+            // with a loud filter. `lazyview::health=info` stays because
+            // `EngineProc::health_addr` reads the bound port back from that line, exactly as
+            // the harness appends it (tests/common/engineproc.rs).
+            (
+                "RUST_LOG",
+                "lazyview=info,warn,lazyview::engine::build=debug,lazyview::health=info",
+            ),
         ];
         // The leg's mode is the harness's (`LAZYVIEW_SUPERVISOR` is forwarded to every engine by
         // the harness); the arm below is the arm the engine really runs, and an explicit `off`
@@ -10141,9 +10167,9 @@ fn chaos_build_write_phase_blocks_rest() {
         let mut a = EngineProc::start(&ctx, &db, &ov).await?;
         a.wait_startup(t_ready()).await?;
         // Wait for the STARTUP-save build of the subject view to complete on the engine's
-        // own word: `live view=<name>` is the completion line of a swap-in (the same log the
-        // anchor keys on). Only then is the log count of `building view=` lines a baseline
-        // the trigger's build can be told apart from.
+        // own word: `live view=<name>` is the completion line of a swap-in. Nothing is
+        // measured before it, so the routine-rebuild count the anchor takes next starts from
+        // a settled engine and the gated build's line is the only one it can see.
         let lkey = format!("live view={}", spec.name);
         wait_until(
             "the startup build to complete (`live view=` line)",
@@ -10175,26 +10201,35 @@ fn chaos_build_write_phase_blocks_rest() {
             quiet.build_writes_in_flight(),
             if off_leg { "off" } else { "on" },
         ));
-        // The anchor key: `build_task` logs `building view=<name>` after acquiring its slot
-        // and BEFORE the gated delay sleeps (src/engine/build.rs), so the line appears at
-        // the exact instant the task is admitted and about to hold its write phase. The
-        // engine's own log exists on main and with the fix and needs no metric — the first
-        // occurrence is the startup-save build (which completes before this test can
-        // observe it), the second is the rebuild triggered below.
-        let bkey = format!("{BUILD_LOG_KEY}{}", spec.name);
+        // The anchor key: `start_build` logs the start of a build of the UNCHANGED live
+        // version — which a full-mode refresh is — as `debug!(view = <name>, "rebuilding")`
+        // (src/engine/build.rs, the `routine` arm; the INFO `building` line beside it belongs
+        // to a NON-routine build, so it appears once per view at startup and never for the
+        // rebuild this scenario waits for: keying on it is why every earlier anchor timed
+        // out). The line is logged by the loop right after the task is spawned, and the
+        // gated delay `build_task` sleeps in comes after its slot admission, so the window
+        // this opens is the phase the bar must refuse. The engine's own log exists on main
+        // and with the fix and needs no metric.
+        let bkey = format!("{REBUILD_LOG_KEY}{}", spec.name);
         let logged = || -> Result<usize> {
             Ok(std::fs::read_to_string(&a.log_path)
                 .with_context(|| format!("read {}", a.log_path.display()))?
                 .matches(bkey.as_str())
                 .count())
         };
+        // No routine rebuild may have happened before the trigger: the startup build is not
+        // one (it is a version's first build), and the warm-up write touches only the
+        // incremental companion's table. If this ever reads otherwise, the "second line"
+        // this leg waits for would not be the gated build's, and everything below it would
+        // be measuring somebody else's write phase.
         let baseline = logged()?;
         ensure!(
-            baseline >= 1,
-            "the startup build of {} never logged its start: {} occurrence(s) of \
-             {bkey:?} in {}",
-            spec.name,
+            baseline == 0,
+            "{} routine rebuild(s) of {} were logged before the trigger write ({bkey:?} in \
+             {}): the scenario needs to own the only rebuild it measures, or the line it \
+             waits for is not the gated build's",
             baseline,
+            spec.name,
             a.log_path.display()
         );
         // The trigger: one plain write to the full-mode view's base table. The flush that
@@ -10221,7 +10256,7 @@ fn chaos_build_write_phase_blocks_rest() {
         c.disconnect().await.ok();
         let t0 = Instant::now();
         wait_until(
-            "the gated rebuild to log its start (the second `building view=` line)",
+            "the gated rebuild to log its start (the first `rebuilding view=` line)",
             Duration::from_secs(30),
             || async { Ok(logged()? > baseline) },
         )
@@ -10240,7 +10275,7 @@ fn chaos_build_write_phase_blocks_rest() {
             .await?;
         let observed_holds = s.build_writes_in_flight();
         ctx.log(format!(
-            "gated rebuild caught in its write window: `building` logged {started:?} after \
+            "gated rebuild caught in its write window: `rebuilding` logged {started:?} after \
              the trigger, pool {:?}, views_building {}, build_writes_in_flight reads \
              {observed_holds} (0 on main, where the series is absent — the red is the bar \
              call below, not this number) (supervisor {})",
