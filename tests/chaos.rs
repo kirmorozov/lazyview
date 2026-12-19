@@ -10020,8 +10020,11 @@ const RED_WITNESS: &str = "RED-PROOF (the witness half";
 ///   shares no table with the subject), so the blindness is witnessed as the supervisor's
 ///   own gauge publishing a zero, not as an absent series; the bar at its normal bound then
 ///   passes BEFORE the trigger (the instance really rests when nothing is held). One
-///   base-table write then starts the run's only rebuild: the harness rebuilds full-mode
-///   views on the flush that sees the change (cadence 0), and nothing writes the base table
+///   base-table write then starts the run's only rebuild: the scenario pins
+///   `LAZYVIEW_FULL_REFRESH_MS=0`, the harness's own convention, so a full-mode view rebuilds
+///   on the flush that sees the change (an engine AS A PROCESS does not inherit it — its
+///   default is a 60 s slot, and `live_begin` starts a whole-version rebuild only once that
+///   slot opens: `full_due`, src/engine/refresh.rs). Nothing writes the base table
 ///   again. Its window is anchored on the engine's own line, not on any metric: `build_task`
 ///   logs `building view=w_lv593_union` after taking its slot and BEFORE the gated sleep
 ///   (src/engine/build.rs), so the SECOND such line (the first is the startup-save build,
@@ -10106,10 +10109,17 @@ fn chaos_build_write_phase_blocks_rest() {
         let mut ov: Vec<(&str, &str)> = vec![
             ("LAZYVIEW_TEST_BUILD_DELAY", "lv593:20000"),
             ("LAZYVIEW_WRITE_BATCH_ROWS", "1"),
-            // The harness cadence stays (LAZYVIEW_FULL_REFRESH_MS=0): a full-mode view
-            // rebuilds on the flush that sees its base change, and that flush is what turns
-            // the trigger write below into the gated build. Nothing writes `entities` again
-            // before the convergence bar, so no rebuild is owed that the bar must wait out.
+            // Rebuild the full-mode view on the flush that sees its base change. This is the
+            // harness convention (`test_full_refresh_ms`, default 0, which `Ctx::start_engine`
+            // hands an in-process engine) but an engine AS A PROCESS does not inherit it: the
+            // child's own `LAZYVIEW_FULL_REFRESH_MS` default is 60 s (src/config.rs), and
+            // `live_begin` starts a whole-version rebuild only once that slot opens
+            // (`full_due`, src/engine/refresh.rs) — so with the default the trigger write below
+            // left the view stale for a minute and the gated build was never born. Same reason
+            // `tests/supervisor.rs` and `tests/cte.rs` pass `0` themselves. Nothing writes
+            // `entities` again before the convergence bar, so no rebuild is owed that the bar
+            // must wait out.
+            ("LAZYVIEW_FULL_REFRESH_MS", "0"),
         ];
         // The leg's mode is the harness's (`LAZYVIEW_SUPERVISOR` is forwarded to every engine by
         // the harness); the arm below is the arm the engine really runs, and an explicit `off`
@@ -10138,9 +10148,7 @@ fn chaos_build_write_phase_blocks_rest() {
         wait_until(
             "the startup build to complete (`live view=` line)",
             Duration::from_secs(120),
-            || async {
-                Ok(std::fs::read_to_string(&a.log_path)?.contains(lkey.as_str()))
-            },
+            || async { Ok(std::fs::read_to_string(&a.log_path)?.contains(lkey.as_str())) },
         )
         .await?;
         // Warm the write pool before measuring anything: one fresh `items` row goes to
@@ -10190,8 +10198,8 @@ fn chaos_build_write_phase_blocks_rest() {
             a.log_path.display()
         );
         // The trigger: one plain write to the full-mode view's base table. The flush that
-        // sees it starts the whole-version rebuild (the harness rebuilds full-mode views per
-        // flush); nothing else writes `entities` from here, so this is the run's only
+        // sees it starts the whole-version rebuild (the run's cadence is 0 — see the `ov`
+        // comment); nothing else writes `entities` from here, so this is the run's only
         // measured rebuild and the convergence bar owes nothing beyond it.
         let mut c = db.conn().await?;
         let max: i64 = c
