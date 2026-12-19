@@ -6,7 +6,7 @@ use crate::engine::connect::server_gone;
 use crate::engine::fence::{is_leader_hold, XA_PIN_MAX};
 use crate::engine::lag::{
     pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
-    set_write_hold_bound,
+    set_write_hold_bound, set_write_hold_wait, set_write_wait_is_bounded,
 };
 use crate::engine::plan::{mode_name, pending_ids};
 use crate::engine::*;
@@ -971,19 +971,66 @@ impl Engine {
             };
             let began = Instant::now();
             let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
-            let saved = self
+            let save = self
                 .meta
-                .run(async |c| meta::save_position(c, instance, &wanted, epoch).await)
-                .await;
+                .run(async |c| meta::save_position(c, instance, &wanted, epoch).await);
+            // #658: a save the **price** accepted is one the probe measured inside what the data path
+            // already allows, and the loop may wait for it as long as it takes. A save the **bound**
+            // accepted is one the probe called unaffordable, and nothing but this patience says how
+            // long the loop then sits inside it: on the leg's link, one byte every 2 ms with a
+            // 78,268-byte cursor, that was 126 s of a stopped flush — the stream stopped behind it,
+            // and the transactions the leg wrote next waited on a statement of no business of theirs.
+            // Walking away is safe because the row is written whole or not at all
+            // ([`meta::save_position`]): an abandoned save published nothing, so the row still holds
+            // the pair the loop said last, and the debt is armed for the next bound.
+            let saved = if set_write_wait_is_bounded(cost, budget) {
+                let patience = set_write_hold_wait(self.cfg.position_persist_interval);
+                tokio::time::timeout(patience, save).await.ok()
+            } else {
+                Some(save.await)
+            };
             if let Some(s) = otel_persist.as_mut() {
                 match &saved {
-                    Ok(_) => {
+                    Some(Ok(_)) => {
                         s.set_str(otel::attr::SOURCE_POSITION, pos.to_string());
                         s.ok();
                     }
-                    Err(_) => s.fail("meta"),
+                    Some(Err(_)) => s.fail("meta"),
+                    // The bound's statement, given up on: not a meta failure (the link answered, at
+                    // its own pace) and not a save (the row says what it said before).
+                    None => s.fail("hold-wait"),
                 }
             }
+            let Some(saved) = saved else {
+                info!(
+                    bytes = text_len,
+                    cost_ms = cost.map_or(0, |c| c.as_millis() as u64),
+                    budget_ms = budget.as_millis() as u64,
+                    patience_ms = set_write_hold_wait(self.cfg.position_persist_interval)
+                        .as_millis() as u64,
+                    waited_ms = began.elapsed().as_millis() as u64,
+                    refusals = self.set_refusals as u64,
+                    abandoned = self.set_waits_abandoned as u64,
+                    "the whole-cursor save the hold bound sent did not cross the link inside the \
+                     loop's patience: the metadata connection is given up, the row keeps the cursor \
+                     it had, and the bound's clock starts again — a save may be delayed, never \
+                     denied, and never waited out"
+                );
+                // The connection still holds bytes of a response nobody will read: a round trip on it
+                // after this would read the abandoned statement's answer as the next one's. The one
+                // reconnect path of this role is [`Self::heal_meta`], and a link this slow makes even
+                // the reconnect wait for its bytes — bounded, because a connect is a few hundred bytes
+                // and not the whole consumed set.
+                self.set_held_since = Some(Instant::now());
+                self.set_waits_abandoned += 1;
+                self.heal_meta().await?;
+                // The two lines of the tail that keep the loop honest: the position is still owed,
+                // and the row still does not say what this run would say. The boundary's mark is left
+                // to the next save turn, which the refusal below takes.
+                self.persist_needed = pos < boundary;
+                self.set_pending = pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
+                return Ok(());
+            };
             let saved = saved?;
             // Timed for the log line below, never for the price: a rewrite's duration is not a
             // per-byte rate the next decision may use (#743, [`Self::set_write_cost`]).
@@ -1008,6 +1055,13 @@ impl Engine {
                     cost_ms = cost.map_or(0, |c| c.as_millis() as u64),
                     budget_ms = budget.as_millis() as u64,
                     refusals = self.set_refusals as u64,
+                    abandoned = self.set_waits_abandoned as u64,
+                    // What this accept may cost the loop at most (#658): the bound sends a statement
+                    // the price refused, so the wait is bounded by the loop's own patience and the
+                    // save is given up on when it does not cross. A leg reading a stall off its log
+                    // reads this number first.
+                    patience_ms = set_write_hold_wait(self.cfg.position_persist_interval)
+                        .as_millis() as u64,
                     held_ms = self
                         .set_held_since
                         .map_or(0, |since| since.elapsed().as_millis() as u64),

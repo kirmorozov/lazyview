@@ -6276,6 +6276,58 @@ async fn cursor_carries(
         .is_some_and(|g| g.contains(marker.as_str())))
 }
 
+/// How many whole-cursor saves the engine has *started* that carried a set of at least
+/// `min_bytes`: its own count of the statements that write the row's position and set together,
+/// taken from the line it prints **before** awaiting one. The #658 half of
+/// [`chaos_fragmented_link_catches_up_with_a_fragmented_cursor`] synchronises on this: the instant
+/// the apply loop is inside a multi-kilobyte save is the instant the leg has to write into, and no
+/// wall clock says when that is. The floor is why the line's `bytes=` is read and not just matched:
+/// on a server with no GTIDs the same line prints for a 60-byte save, and waiting for one of those
+/// would prove nothing.
+fn cursor_save_accepts(path: &std::path::Path, min_bytes: usize) -> usize {
+    std::fs::read_to_string(path)
+        .map(|log| {
+            log.lines()
+                .filter(|l| {
+                    l.contains("the status row's whole cursor goes")
+                        && l.split("bytes=")
+                            .nth(1)
+                            .and_then(|t| t.split_whitespace().next())
+                            .and_then(|t| t.trim_end_matches(',').parse::<usize>().ok())
+                            .is_some_and(|n| n >= min_bytes)
+                })
+                .count()
+        })
+        .unwrap_or_default()
+}
+
+/// The longest time this run's apply loop sat inside **one** whole-cursor save, in ms, from the
+/// engine's own log: `elapsed_ms` on the line that says the row went, `waited_ms` on the line that
+/// says the loop gave up on the statement (#658). They are the same quantity — one flush's exposure
+/// to one statement — and a stall is read as a maximum, never as the last line. A save that never
+/// returned at all is not in this number, and is worse: the leg's wall clock is what catches that.
+fn worst_cursor_save_hold_ms(log: &str) -> u64 {
+    let field = |line: &str, name: &str| {
+        line.split(name)
+            .nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .and_then(|t| t.trim_end_matches(',').parse::<u64>().ok())
+            .unwrap_or_default()
+    };
+    log.lines()
+        .map(|l| {
+            if l.contains("the status row's whole cursor went") {
+                field(l, "elapsed_ms=")
+            } else if l.contains("did not cross the link inside the loop's patience") {
+                field(l, "waited_ms=")
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or_default()
+}
+
 /// CI run 45446296665's `chaos_both_sides` red, made deliberate: the fragmentation that matters
 /// there is not only the link's, it is the **set's**. `chaos_both_sides_fragmented` below puts a
 /// one-byte-per-2 ms link in front of an engine whose consumed set is a fresh server's — a few
@@ -6301,6 +6353,17 @@ async fn cursor_carries(
 /// goes whenever it moves, it is green — and what the run pays instead is a restart that re-reads
 /// binlog it has already applied, the case
 /// `lifecycle_resumes_from_a_cursor_behind_the_applied_position` holds to the oracle.
+///
+/// The second half of this leg is #658's fail-before, and it is the part the wall above is not: the
+/// wall only fails when the leg's burst happens to land behind a save the loop is waiting out, which
+/// is why CI's leg was red on a shared server and green on a fresh one. After that wall the leg waits
+/// for the engine to *begin* the save the hold bound sent (`cursor_save_accepts`) and writes its next
+/// transaction into that instant, so the question is asked every run rather than when the timing
+/// cooperates: does the apply loop come out of a statement the price refused in time to read the
+/// stream? `Engine::persist_position` bounds that wait at [`crate::engine::lag::set_write_hold_wait`]
+/// and gives the metadata connection up when the link will not carry the set inside it, which
+/// publishes nothing — the row is written whole or not at all — and leaves the row's set to catch up
+/// when the link can carry it. The leg's own log line names the worst wait it measured.
 #[test]
 fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
     let _one = toxi::exclusive();
@@ -6320,16 +6383,25 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             .await?;
         toxi.wait_listening(&meta_p).await?;
         // The save cadence the CI leg had, so a flush that carries a save is a flush every 200 ms
-        // and the leg asks the question the red leg asked.
+        // and the leg asks the question the red leg asked. Kept as one number, because the leg's own
+        // bar on the flush's wait is counted in these intervals (#658).
+        let persist_ms: u64 = 200;
         let ov: Vec<(String, String)> = vec![
             (
                 "LAZYVIEW_TEST_META_DSN".to_string(),
                 proxied_engine_dsn(&db, meta_p.listen)?,
             ),
             ("LAZYVIEW_HEARTBEAT_MS".to_string(), "200".to_string()),
+            // The lock stays on the server directly, as it does in `chaos_meta_link_gone_...`: what
+            // this leg prices is a *save* on a slow meta link, and a leadership beat throttled by the
+            // same link would gate the writes for a different reason than the one being measured.
+            (
+                "LAZYVIEW_TEST_LOCK_DSN".to_string(),
+                engine_dsn(&db),
+            ),
             (
                 "LAZYVIEW_POSITION_PERSIST_MS".to_string(),
-                "200".to_string(),
+                persist_ms.to_string(),
             ),
         ];
         let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov_refs(&ov)).await?;
@@ -6541,6 +6613,54 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             began.elapsed(),
             fmt_snapshot(&eng.snapshot().since(&before))
         ));
+        // #658's own question, asked at the instant the CI leg asked it instead of leaving it to
+        // luck. The wall above is the symptom, and whether it lands depends on where the leg's one
+        // burst happens to sit: a 78 KB cursor on a link that costs 2 ms a byte prices its whole-row
+        // save at ~157 s, the price refuses that on every flush while the loop has work waiting, and
+        // once the loop goes idle with the row still owing the set, the hold bound sends the
+        // statement regardless of price — and the flush awaits it (`src/engine/flush.rs`), which
+        // stops the stream from being consumed for as long as the link takes. CI's leg had the burst
+        // behind such a statement and failed its 120 s; a run on a fresh server does not and passes
+        // in 2 s. So the leg synchronises on the dangerous instant: the engine prints the accept
+        // *before* it awaits the statement, the leg waits for that line and writes the next
+        // transaction into it. A loop that waits the statement out answers ~126 s late — the bug; a
+        // loop that gives up on it inside its own patience answers at once, and the row keeps the
+        // cursor it had (the row is written whole or not at all, so nothing half-written is stored).
+        if has_set {
+            let accepts = cursor_save_accepts(&eng.log_path, saved);
+            wait_until(
+                "the hold bound to send a whole-cursor save on the sliced link",
+                t_catchup(),
+                || {
+                    let path = eng.log_path.clone();
+                    async move { Ok(cursor_save_accepts(&path, saved) > accepts) }
+                },
+            )
+            .await
+            .with_context(|| format!(
+                "chaos_frag_cursor: no whole-cursor save of at least {saved} bytes went on the \
+                 sliced link within {:?} ({accepts} went since the run started), so the refusals \
+                 never ran out to the hold bound: the leg has no dangerous instant to write into, \
+                 and the finding this leg exists for went unmeasured",
+                t_catchup(),
+            ))?;
+            let n_extra = run_soak_batches(&mut c, &mut wl, 1).await?;
+            let pos_extra = server_position(&mut c).await?;
+            let began_extra = std::time::Instant::now();
+            eng.wait_applied(&pos_extra, Duration::from_secs(120))
+                .await
+                .with_context(|| format!(
+                    "chaos_frag_cursor: {n_extra} transaction never applied while the hold bound's \
+                     save of the {saved}-byte set was in flight on the sliced link — the apply loop \
+                     was waiting inside a statement the price had refused, and the stream waited \
+                     behind it (#658: a save may be delayed, never denied, and never waited out)",
+                ))?;
+            ctx.log(format!(
+                "chaos_frag_cursor: the {n_extra} transaction written while the bound's \
+                 whole-cursor save was in flight applied in {:?} on the same sliced link",
+                began_extra.elapsed()
+            ));
+        }
         toxi.remove_toxic(&meta_p, "su").await?;
         toxi.remove_toxic(&meta_p, "sd").await?;
         let pos = server_position(&mut c).await?;
@@ -6586,6 +6706,33 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
                  set-less run has is the one the apply loop waits on, and it did not run",
             );
         }
+        // The finding's own number, read off the engine's log rather than inferred from a wall: the
+        // longest the apply loop sat inside ONE whole-cursor save over the run — a save that landed
+        // reports it as `elapsed_ms`, one the loop gave up on as `waited_ms`. The bar is the hold
+        // bound itself: the loop may be made to *send* a rewrite the price refused, never to be held
+        // inside it longer than the decision that allowed it. #658 measured 126,502 ms there, and the
+        // wall above saw it only when a burst happened to fall behind the statement. The multipliers
+        // are the engine's `SET_WRITE_HOLD_BOUND_MULTIPLIER` and `SET_WRITE_HOLD_WAIT_MULTIPLIER`,
+        // counted in this leg's `LAZYVIEW_POSITION_PERSIST_MS`.
+        let hold_ms = std::fs::read_to_string(&eng.log_path)
+            .map(|log| worst_cursor_save_hold_ms(&log))
+            .unwrap_or_default();
+        ctx.log(format!(
+            "chaos_frag_cursor: the apply loop's longest wait inside one whole-cursor save was \
+             {hold_ms} ms, against the {} ms hold bound that sends one and the {} ms of patience a \
+             loop is given for it (the {saved}-byte set prices at {} ms on this link)",
+            persist_ms * 30,
+            persist_ms * 8,
+            saved as u64 * 2,
+        ));
+        ensure!(
+            hold_ms < persist_ms * 30,
+            "chaos_frag_cursor: the apply loop waited {hold_ms} ms inside one whole-cursor save of a \
+             {saved}-byte set — longer than the {} ms hold bound whose decision sends such a \
+             statement. A save may be delayed, never denied, and never waited out (#658): the flush \
+             and the stream behind it are what that wait costs.",
+            persist_ms * 30,
+        );
         eng.check_alive()?;
         eng.stop().await?;
         Ok(())
