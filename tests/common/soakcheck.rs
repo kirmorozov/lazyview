@@ -675,8 +675,9 @@ struct FullWindow {
     bar: u64,
 }
 
-/// What the judged windows of one `mode = full` view add up to on the current engine, for the
-/// report's rate row and for the two-in-a-row rule of [`Ledger::judge_full_rate`].
+/// What the judged windows of one `mode = full` view add up to over the run, for the report's rate
+/// row and for the two-in-a-row rule of [`Ledger::judge_full_rate`]. The run's engine starts are all
+/// in it: each window is a difference inside one start (see [`Ledger::clear`]).
 #[derive(Debug, Default, Clone)]
 struct FullRateTotals {
     /// Rebuilds of judged windows.
@@ -778,8 +779,13 @@ pub struct Ledger {
     /// #357: `view@target` → the counters the previous [`Self::judge_full_rate`] read, so the next
     /// reading is a difference. Only `mode = full` views are in it.
     full_seen: HashMap<String, FullWindow>,
-    /// #357: `view@target` → what this engine's judged windows add up to, for the report's rate
-    /// row and the two-in-a-row rule.
+    /// #357: `view@target` → what the run's judged windows add up to, for the report's rate row and
+    /// the two-in-a-row rule. Unlike the rest of the ledger this **survives [`Self::clear`]** on
+    /// purpose: every number in it is a difference the rule took between two checks of one engine
+    /// start (the window that crosses a restart is never judged), so the starts of a run add up into
+    /// a measurement of the run. Clearing it with the engine would report the last start of a long
+    /// run as if it were the run: an hour with five starts and sixteen checks came out of that as
+    /// "2 judged window(s)".
     full_rate: BTreeMap<String, FullRateTotals>,
 }
 
@@ -796,14 +802,16 @@ impl Ledger {
     }
 
     /// A fresh engine: its counters start at zero, so every approval earned against the old ones
-    /// is meaningless, and so is any wave the old engine was still landing.
+    /// is meaningless, and so is any wave the old engine was still landing. The difference base of
+    /// #357's rate rule goes with them, for the same reason — the new engine's zeros would be read as
+    /// a counter that went down. Its **totals do not**: they are sums of differences taken inside
+    /// one start, and the report row that reads them describes the run, not the last engine of it.
     pub fn clear(&mut self) {
         self.bars.clear();
         self.wave = None;
         self.seen.clear();
         self.witnessed.clear();
         self.full_seen.clear();
-        self.full_rate.clear();
     }
 
     /// The `SourceDdl` event's burst has fired at `since`: from now, a documented whole-view
@@ -986,7 +994,8 @@ impl Ledger {
     }
 
     /// The `## views` companion row of [`Self::judge_full_rate`]: the rate each `mode = full` view
-    /// of the current engine actually ran at, over the windows the rule judged. It reports and
+    /// of the run actually ran at, over every window the rule judged, across the run's engine starts.
+    /// It reports and
     /// never gates — a window over the bound twice in a row is a failed check inside
     /// [`check_once`], and a run that only ever met unjudged windows says so here rather than
     /// showing a rate of nothing.

@@ -1247,3 +1247,58 @@ fn the_full_rate_rule_lets_the_measured_runs_pass_and_a_storm_fail() {
         );
     }
 }
+
+/// A soak run restarts its engine — `stop`, `crash` and the target-down event each start a new one —
+/// and `/stats` counters are per start, so the ledger's bars and its difference base go with the old
+/// engine. What must not go with it is what the rule has already measured: every judged window is a
+/// difference taken between two checks of one start, so the starts of a run add up, and the rate row
+/// of the report describes the run. The alternative was measured, not imagined: an hour of long mode
+/// on five starts reported "2 judged window(s)" — the last start's two — while fourteen windows of
+/// real behaviour were dropped for having happened earlier (#357).
+#[test]
+fn the_full_rate_rule_reports_the_run_and_not_only_its_last_engine() {
+    let quiet = true;
+    const VIEW: &str = "w_union_kinds@source";
+    let mut l = Ledger::default();
+    // The first engine: a first check with nothing behind it, then a window of 20 rebuilds in 100
+    // flushes — inside the bound of 100 flushes + 0 the events approved + slack.
+    l.judge_full_rate(VIEW, 0, 0, 0, quiet);
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 20, 100, 2_000, quiet),
+            FullRate::Ok { .. }
+        ),
+        "the first start's window is a rate like any other"
+    );
+    // The chaos driver starts the next engine (`soakchaos`'s `start_engine_with`, which is what
+    // empties the ledger): the counters are zero again, so the window that would span the restart
+    // carries no verdict, and the bars an event earned against the old counters are gone.
+    l.clear();
+    let crossing = l.judge_full_rate(VIEW, 0, 0, 0, quiet);
+    assert!(
+        matches!(&crossing, FullRate::Unjudged(why) if why.contains("first check")),
+        "the first check of a new engine has nothing to take a difference from: {crossing:?}"
+    );
+    // And the second start's own window counts, on top of the first's rather than instead of it.
+    assert!(
+        matches!(
+            l.judge_full_rate(VIEW, 30, 200, 4_000, quiet),
+            FullRate::Ok { .. }
+        ),
+        "30 rebuilds in 200 flushes is inside the bound of 200 + slack"
+    );
+    let row = l.full_refresh_row();
+    assert!(
+        row.detail.contains("2 judged window(s)")
+            && row.detail.contains("50 rebuilds in 300 flushes"),
+        "one statement about the run: the 20 rebuilds in 100 flushes of the first start and the 30 \
+         in 200 of the second — {} judged of it?",
+        row.detail
+    );
+    assert!(
+        l.full_rate_per_1k(VIEW)
+            .is_some_and(|r| (r - 8.34).abs() < 0.01),
+        "50 rebuilds over the 6,000 committed transactions of both starts' judged windows: {:?}",
+        l.full_rate_per_1k(VIEW)
+    );
+}
