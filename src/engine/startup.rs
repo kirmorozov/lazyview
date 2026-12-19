@@ -380,8 +380,14 @@ impl Engine {
         else {
             return Ok(None);
         };
-        // From here on, every round trip on the metadata role runs while its endpoint answers (#549).
-        let mut meta_conn = SourceConn::new(meta_conn, &meta_opts, cfg.target_timeout, &metrics);
+        // From here on, every round trip on the metadata role runs while its endpoint answers (#549),
+        // and under the client-side answer deadline of #852: these are the control store's small
+        // bookkeeping statements (the position saves, the state rows, the definitions reads), and
+        // one whose answer does not come back within the engine's statement bound has lost that
+        // answer — the server answering fresh connections says nothing about it, and waiting on it
+        // is what held the engine loop for the kernel's retransmission limit (#852).
+        let mut meta_conn = SourceConn::new(meta_conn, &meta_opts, cfg.target_timeout, &metrics)
+            .with_statement_deadline(cfg.target_timeout);
         // The read endpoint in effect (PR G): the server's own answers decide (§6), on the read
         // connection itself — grants, the wait function and the GTID state all answer through
         // it, in the server's own words; identity decides too (a reader that is the writer or
