@@ -3798,10 +3798,16 @@ mod tests {
             .context("MySQL-family CREATE INDEX `i_total` of `item_totals`")
         };
         let dup = server(1061, "Duplicate key name 'i_total'");
+        // The wording is the server's own, measured on `mysql:8.4.13` while an in-place rebuild
+        // ALTER ran over a 600k-row table with concurrent writers and
+        // `innodb_online_alter_log_max_size = 65536` (the same answer an `ADD INDEX` of this
+        // engine's shape gets, were a build on this grid to meet the log at all):
+        //   ERROR 1799 (HY000) at line 1: Creating index 'PRIMARY' required more than
+        //   'innodb_online_alter_log_max_size' bytes of modification log. Please try again.
         let full = server(
             1799,
-            "ALTER TABLE command aborted because the onlineAlter log is full. Please \
-             increase innodb_online_alter_log_max_size and try again",
+            "Creating index 'i_total' required more than 'innodb_online_alter_log_max_size' \
+             bytes of modification log. Please try again.",
         );
         let verdict = server(1072, "Key column 'total' does not exist in table");
         assert!(is_duplicate_name(&dup) && !is_online_log_full(&dup));

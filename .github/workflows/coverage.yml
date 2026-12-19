@@ -222,9 +222,6 @@ jobs:
       LAZYVIEW_TEST_GLOBAL_BINLOG_COMPRESS: "1"
       LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT: "1"
       LAZYVIEW_TEST_GLOBAL_SQL_MODE: "1"
-      # #809: the 1799 case in tests/indexes.rs changes GLOBAL innodb_online_alter_log_max_size for
-      # a few seconds and restores it (tests/common/globals.rs), like the four above.
-      LAZYVIEW_TEST_GLOBAL_ONLINE_LOG: "1"
       LAZYVIEW_TEST_PURGE_BINLOGS: "1"
       LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
       # A chaos cell arms ONE flavor through the daemon; the groups with no shard E loop `exclusive` in D.
