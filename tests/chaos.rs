@@ -8359,7 +8359,21 @@ fn chaos_both_sides_fragmented() {
         let mut wl = SoakWorkload::new(ctx.sub_seed("chaos_both_sides_w"), ids.clone());
         let n = run_soak_batches(&mut c, &mut wl, 10).await?;
         let pos = server_position(&mut c).await?;
-        eng.wait_applied(&pos, Duration::from_secs(120))
+        // #620: this wait is bounded by PROGRESS, not by a fixed total. Every source link here
+        // carries one byte every 2 ms in both directions, so the bytes the engine owes drain at
+        // the toxic's rate, and the position it must reach is the SERVER's: on the shared server
+        // a suite run on it also carries every other run's writes. Both recorded failures (the
+        // #585 r3 whole-chaos run, the 12-07 coverage run on mysql84) died at this 120 s with
+        // `applied` 5-6 KB short of the target, `stream_reconnect_*` and `refresh_errors` all
+        // zero and the engine alive: the engine was still walking the stream, the bound was what
+        // ran out (owner rule: a budget a slow-but-correct engine can exceed under load is a
+        // test defect). So the wait is #248's `wait_applied_progressive`: 120 s stays the floor a
+        // healthy engine is held to — nothing is raised for a catch-up that lands inside it — and
+        // beyond it the wait goes on only while `applied()` advances. An engine that stops
+        // advancing still fails, at the engine's own stall bound, which is the finding this
+        // scenario exists to catch. The catch-up *after* the toxics come off keeps the hard wall:
+        // there the link is clean, so reaching the position inside it is what proves the removal.
+        eng.wait_applied_progressive(&pos, Duration::from_secs(120))
             .await
             .context(
                 "chaos_both_sides: applied never caught up through the fragmentation — a \
