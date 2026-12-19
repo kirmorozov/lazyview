@@ -9970,11 +9970,17 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
 /// test-delay window (`LAZYVIEW_TEST_BUILD_DELAY`, the same knob the health and supervisor
 /// suites gate fills with) and asserts what must be true while the phase is held:
 ///
-/// * the anchor — one scrape witnessing the window with numbers main ALSO publishes: the pool
-///   quiet (the #593 blindness itself: `Some(0)` on the on leg while a build is about to
-///   write, absent on the off leg) and the version building. Deliberately no clause on the
-///   new gauge: a red whose only cause is a metric name missing from `/metrics` would prove
-///   the test depends on the gauge, not that main's rest predicate is wrong;
+/// * a quiet baseline — the bar at its normal bound passes BEFORE the trigger (the instance
+///   really rests when nothing is held, and the pool reads quiet at rest); one base-table
+///   write then starts the run's only rebuild (the cadence is parked at a day out). Its
+///   window is anchored on the engine's own line, not on any metric: `build_task` logs
+///   `building view=w_lv593_union` after taking its slot and BEFORE the gated sleep
+///   (src/engine/build.rs), so the SECOND such line (the first is the startup-save build,
+///   which completes before the test can observe it) proves the task is admitted and asleep
+///   before its first statement. That key exists identically on main and with the fix, and
+///   needs neither the new gauge nor the pool: a red whose only cause were a metric name
+///   missing from `/metrics` would prove the test depends on the gauge, not that main's
+///   rest predicate is wrong;
 /// * THE RACE (this leg's red on main): [`wait_at_rest_arm_within`] with a bound ending well
 ///   before the delay releases must REFUSE while the phase is held — on main it returns `Ok`,
 ///   which is the defect: the bar's own polls saw the pool quiet and the row counters still
@@ -10051,34 +10057,87 @@ fn chaos_build_write_phase_blocks_rest() {
         }
         let mut a = EngineProc::start(&ctx, &db, &ov).await?;
         a.wait_startup(t_ready()).await?;
-        // The anchor: the window is open, witnessed by numbers main also publishes — pool
-        // quiet (the #593 blindness: the supervisor's own gauge calling an about-to-write
-        // instance idle) and the version building. The loop waits out the engine's startup
-        // save so the pool really reads quiet. 90 s: the build must spawn, plan and be
-        // admitted within it; the 20 s delay then guarantees the rest of the battery its
-        // window. NO clause on the new gauge here: the red must be the race below, not a
-        // metric name that main does not have.
-        let (anchor, s) = a
+        a.wait_ready(t_ready()).await?;
+        // Quiet baseline: the bar at its normal bound must PASS before anything is held —
+        // the instance really rests when idle, so the mid-write refusal below is a verdict
+        // about the held phase and not a bar that never rests.
+        let quiet = wait_at_rest_arm(&db, &a, off_leg, "before the gated rebuild").await?;
+        ctx.log(format!(
+            "quiet baseline: pool {:?}, build_writes_in_flight {} (supervisor {})",
+            quiet.write_ops_in_flight(),
+            quiet.build_writes_in_flight(),
+            if off_leg { "off" } else { "on" },
+        ));
+        // The anchor key: `build_task` logs `building view=<name>` after acquiring its slot
+        // and BEFORE the gated delay sleeps (src/engine/build.rs), so the line appears at
+        // the exact instant the task is admitted and about to hold its write phase. The
+        // engine's own log exists on main and with the fix and needs no metric — the first
+        // occurrence is the startup-save build (which completes before this test can
+        // observe it), the second is the rebuild triggered below.
+        let bkey = format!("build: building view={}", spec.name);
+        let logged = || -> Result<usize> {
+            Ok(std::fs::read_to_string(&a.log_path)
+                .with_context(|| format!("read {}", a.log_path.display()))?
+                .matches(bkey.as_str())
+                .count())
+        };
+        let baseline = logged()?;
+        ensure!(
+            baseline >= 1,
+            "the startup build of {} never logged its start: {} occurrence(s) of \
+             {bkey:?} in {}",
+            spec.name,
+            baseline,
+            a.log_path.display()
+        );
+        // The trigger: one plain base-table write. Full mode rebuilds on any delta, the
+        // cadence is parked at a day out, so this is the run's only measured rebuild.
+        let mut c = db.conn().await?;
+        let max: i64 = c
+            .query_first("SELECT COALESCE(MAX(id), 0) FROM entities")
+            .await?
+            .unwrap_or(0);
+        let mut vals = String::new();
+        for k in 1..=3 {
+            if !vals.is_empty() {
+                vals.push_str(", ");
+            }
+            vals.push_str(&format!(
+                "({}, 1, '2026-01-01 00:00:00.000000')",
+                max + k
+            ));
+        }
+        exec(
+            &mut c,
+            &format!("INSERT INTO entities (id, grp, created_at) VALUES {vals}"),
+        )
+        .await?;
+        c.disconnect().await.ok();
+        let t0 = Instant::now();
+        wait_until(
+            "the gated rebuild to log its start (the second `building view=` line)",
+            Duration::from_secs(30),
+            || async { Ok(logged()? > baseline) },
+        )
+        .await?;
+        let started = t0.elapsed();
+        // The observation, not a precondition: what the #593 counter reads inside the
+        // window. On main the series is absent and this reads 0; nothing asserted below
+        // depends on it. (The startup-save build's delay already elapsed, so any build
+        // logging right now is the triggered one.)
+        let (_, s) = a
             .wait_scrape(
-                Duration::from_secs(90),
-                "the gated build admitted into its write window (pool quiet)",
-                |s| {
-                    let pool_quiet = if off_leg {
-                        s.write_ops_in_flight().is_none()
-                    } else {
-                        s.write_ops_in_flight() == Some(0)
-                    };
-                    pool_quiet && s.gauge("views_building") >= 1.0
-                },
+                Duration::from_secs(10),
+                "a scrape inside the gated write window",
+                |_| true,
             )
             .await?;
-        // The observation, not a precondition: the new counter reads what it sees, and on
-        // main it reads 0 because the series does not exist (`gauge()` is 0 on absence).
         let observed_holds = s.build_writes_in_flight();
         ctx.log(format!(
-            "gated build caught in its write window: {anchor:?} in, pool {:?}, views_building \
-             {}, build_writes_in_flight reads {observed_holds} (0 on main, where the series is \
-             absent — the red is the bar call below, not this number) (supervisor {})",
+            "gated rebuild caught in its write window: `building` logged {started:?} after \
+             the trigger, pool {:?}, views_building {}, build_writes_in_flight reads \
+             {observed_holds} (0 on main, where the series is absent — the red is the bar \
+             call below, not this number) (supervisor {})",
             s.write_ops_in_flight(),
             s.gauge("views_building"),
             if off_leg { "off" } else { "on" },
@@ -10098,19 +10157,28 @@ fn chaos_build_write_phase_blocks_rest() {
             "while its gated build held a write phase",
         )
         .await;
+        // The label states what THIS leg measures, so the run log names the half next to
+        // the result: on the on leg main's red is the race (the bar declares rest over an
+        // admitted build); on the off leg main's red is the witness (it refuses through the
+        // pre-#593 building pin, so an Ok here means even the pin missed the running build,
+        // and the designed-off failure is the refusal line below reading `phases: 0`).
+        let race_label = if off_leg {
+            "RED-PROOF (the off-arm half: even the building pin let a running build rest)"
+        } else {
+            "RED-PROOF (the race half: rest was DECLARED over the gated build)"
+        };
         ensure!(
             refused.is_err(),
-            "RED-PROOF (the race half): rest was DECLARED over the gated build. {} was \
-             admitted to its slot and still held the write phase (views_building {}, pool {:?} \
-             at an anchor {anchor:?} into the run, and the bar itself only answers Ok after \
-             three polls with the row counters standing still — the shape of a fill between \
-             its chunks), yet wait_at_rest_arm_within returned Ok: {ok_desc}. The instance's \
-             own build-write counter read {observed_holds} — on main the series is absent from \
-             /metrics, which is how the phase hid; nothing in this assertion depends on that \
-             number, so a main that published the gauge yet still let `rest_step` run during a \
-             held phase would fail here exactly the same.",
+            "{race_label}. {} was admitted to its slot and still held the write phase (`{}' \
+             logged {started:?} after the trigger, pool {:?} on the rest scrape, and the bar \
+             itself only answers Ok after three polls with the row counters standing still — \
+             the shape of a fill between its chunks), yet wait_at_rest_arm_within returned \
+             Ok: {ok_desc}. The instance's own build-write counter read {observed_holds} — \
+             on main the series is absent from /metrics, which is how the phase hid; nothing \
+             in this assertion depends on that number, so a main that published the gauge yet \
+             still let `rest_step` run during a held phase would fail here exactly the same.",
             spec.name,
-            s.gauge("views_building"),
+            bkey,
             s.write_ops_in_flight(),
             ok_desc = match refused.as_ref().ok() {
                 Some(s) => format!(
@@ -10131,9 +10199,15 @@ fn chaos_build_write_phase_blocks_rest() {
         // is red in either mode — the bar cannot prove what it never measured.
         ensure!(
             msg.contains("build/swap write phases in flight: 1"),
-            "RED-PROOF (the witness half, the off leg's red on main): the refusal did not \
-             witness the held build/swap phase (the ensure line read {msg}): the bar refused, \
-             but not because it saw the #593 gauge count the build"
+            "RED-PROOF (the witness half{}): the refusal did not witness the held build/swap \
+             phase (the ensure line read {msg}): the bar refused, but not because it saw the \
+             #593 population count the build — on main the gauge is absent from /metrics, so \
+             the count prints 0 even when the off arm's building pin refused",
+            if off_leg {
+                ", the off leg's red on main"
+            } else {
+                ""
+            }
         );
         if !off_leg {
             ensure!(
