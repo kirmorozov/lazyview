@@ -10037,7 +10037,7 @@ fn chaos_build_write_phase_blocks_rest() {
             ("LAZYVIEW_WRITE_BATCH_ROWS", "1"),
             // No cadence rebuilds over this scenario: the only build is the gated one, so the
             // convergence bar below cannot be refused by a rebuild that owes nothing.
-            ("LAZYVIEW_FULL_REFRESH_MS", "86_400_000"),
+            ("LAZYVIEW_FULL_REFRESH_MS", "86400000"),
         ];
         // The leg's mode is the harness's (`LAZYVIEW_SUPERVISOR` is forwarded to every engine by
         // the harness); the arm below is the arm the engine really runs, and an explicit `off`
