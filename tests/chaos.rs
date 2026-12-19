@@ -10008,21 +10008,23 @@ fn chaos_build_write_phase_blocks_rest() {
         let spec = ViewSpec::new(
             "w_lv593_union",
             Kind::Full,
-            "SELECT 'e' AS src, o.id AS id FROM orders o WHERE o.id % 2 = 0
-             UNION SELECT 't', o.id FROM orders o WHERE o.id % 3 = 0 /* lv593 */",
+            "SELECT 'e' AS src, e.id AS id FROM entities e WHERE e.id % 2 = 0
+             UNION SELECT 't', e.id FROM entities e WHERE e.id % 3 = 0 /* lv593 */",
         );
         // Enough fill rows to catch mid-statement: `LAZYVIEW_WRITE_BATCH_ROWS=1` makes every
         // chunk one statement of its own, so the shadow grows row by row for a second or two
-        // after the delay releases, and the shadow poll below cannot miss it.
+        // after the delay releases, and the shadow poll below cannot miss it. (The soak
+        // schema's `entities` is the parent of items/links/entity_refs; fresh ids above the
+        // seed's copy children to nothing, and 8 × 2⁹ stays inside INT.)
         let mut c = db.conn().await?;
         for _ in 0..9 {
-            let max: Option<i64> = c.query_first("SELECT MAX(id) FROM orders").await?;
-            let max = max.context("the soak seeded no orders to grow from")?;
+            let max: Option<i64> = c.query_first("SELECT MAX(id) FROM entities").await?;
+            let max = max.context("the soak seeded no entities to grow from")?;
             exec(
                 &mut c,
                 &format!(
-                    "INSERT INTO orders (id, customer_id, status, created_at)
-                     SELECT id + {max}, customer_id, status, created_at FROM orders"
+                    "INSERT INTO entities (id, grp, created_at)
+                     SELECT id + {max}, grp, created_at FROM entities"
                 ),
             )
             .await?;
