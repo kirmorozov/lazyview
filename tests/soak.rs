@@ -17,7 +17,9 @@ use common::soakwork::{
     run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
     SOAK_TABLES,
 };
-use common::workload::{run_txn, xa_recover_supported, Sizes, Txn, XA_ROLLED_BACK_RETRIES};
+use common::workload::{
+    run_txn, xa_recover_supported, Sizes, Txn, XA_RECOVER_STMT, XA_ROLLED_BACK_RETRIES,
+};
 use common::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -178,17 +180,22 @@ fn soak_xa_retry_survives_a_branch_left_prepared() {
         |ctx| async move {
             let seed = ctx.sub_seed("seed");
             let db = ctx.new_db("soak_xa_dup").await?;
-            setup_soak(&db, seed, Sizes::tiny()).await?;
-            const XID: &str = "soak-575-7";
+            let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+            // The plant's id carries this run's prefix, like every other branch id in the harness.
+            // A PREPARED branch outlives the session *and* the restart, so a literal here would
+            // collide with a leftover an earlier failed run left on a server this one reuses: the
+            // fixture would then be the bug #575 is about. The collision the leg needs is with the
+            // writer's own batch under the SAME id, which is by construction either way.
+            let xid = format!("{}575-7", ids.xa_prefix);
             // The crashed attempt: a branch left PREPARED under the very id the retry uses,
             // then its session gone (a prepared branch survives exactly that — like the
             // crash@+Ns of the chaos runs).
             let mut left = db.conn().await?;
             for s in [
-            format!("XA START '{XID}'"),
+            format!("XA START '{xid}'"),
             "INSERT INTO items (id, entity_id, grp, qty, price, label) VALUES (999998, 1, 1, 1, 1.00, NULL)".to_string(),
-            format!("XA END '{XID}'"),
-            format!("XA PREPARE '{XID}'"),
+            format!("XA END '{xid}'"),
+            format!("XA PREPARE '{xid}'"),
         ] {
             exec(&mut left, &s).await?;
         }
@@ -196,7 +203,7 @@ fn soak_xa_retry_survives_a_branch_left_prepared() {
             // The new batch under the same id: it must run to completion, not die on START.
             let txn = Txn {
                 label: "xa575_dup".to_string(),
-                stmts: xa575_branch(XID, 999999),
+                stmts: xa575_branch(&xid, 999999),
                 rollback: false,
                 retry_duplicate: false,
             };
@@ -216,7 +223,7 @@ fn soak_xa_retry_survives_a_branch_left_prepared() {
             let mut c = db.conn().await?;
             ensure!(
                 count_where(&mut c, "items", "id = 999999").await? == 1,
-                "the branch was not applied exactly once under id {XID}"
+                "the branch was not applied exactly once under id {xid}"
             );
             ensure!(
                 count_where(&mut c, "items", "id = 999998").await? == 0,
@@ -224,19 +231,134 @@ fn soak_xa_retry_survives_a_branch_left_prepared() {
             );
             // The collision is resolved, not walked around: the id answers `XA START` again.
             // (The probe leaves its own branch; END + ROLLBACK clears it.)
-            exec(&mut c, &format!("XA START '{XID}'"))
+            exec(&mut c, &format!("XA START '{xid}'"))
                 .await
                 .context("the leftover branch must be gone after the retry")?;
-            exec(&mut c, &format!("XA END '{XID}'")).await?;
-            exec(&mut c, &format!("XA ROLLBACK '{XID}'")).await?;
+            exec(&mut c, &format!("XA END '{xid}'")).await?;
+            exec(&mut c, &format!("XA ROLLBACK '{xid}'")).await?;
             w.disconnect().await.ok();
             c.disconnect().await.ok();
             ctx.log(format!(
-                "retry survived the leftover under {XID} after {retries} xa retries"
+                "retry survived the leftover under {xid} after {retries} xa retries"
             ));
             Ok(())
         },
     );
+}
+
+/// #575's load-bearing case: a leftover whose session the server has **not** ended.
+///
+/// This is the state a real crashed writer leaves. A process that dies does not close its TCP
+/// session politely — the server holds the session until it times out — and while MariaDB keeps a
+/// PREPARED branch attached to a live session `XA RECOVER` lists nothing. That asymmetry cost this
+/// PR two rounds: the sweep reported `listed 0` for a branch whose own `XA START` was answering
+/// `1440/XAER_DUPID`. It is why this leg asserts the writer's **survival** and never a cleared
+/// branch table: no implementation of a sweep can clear this leftover, on any server, because
+/// there is nothing for it to find. What protects the run is the redraw — a fresh id per retry
+/// attempt, `1440` among the retryable codes under the unchanged 30-attempt bound.
+///
+/// Approved for this PR on the condition that it *discriminates*, and it does: on `origin/main` it
+/// dies on attempt 1 with the issue's own line (`c3095398`, both flavors — see
+/// `tmp/out/lv-worker-fix-575/red-proof/`), here it passes. The two halves of its premise are not
+/// equally true and it says so rather than implying a gate that is not there: "invisible to
+/// `XA RECOVER` while the session lives" is MariaDB's, and MySQL's below 8.0.33 — on the grid's
+/// MySQL flavors `xa_detach_on_prepare` (default on since 8.0.33) detaches at `XA PREPARE`, so
+/// there the branch *is* listed while the session lives. What the leg proves, that a collision
+/// under a held id must be survived, holds on both families. It carries **no skip** on purpose:
+/// the guarantee it pins never goes through `XA RECOVER`, so an account that cannot run the sweep
+/// still gets this protection.
+#[test]
+fn soak_xa_retry_survives_a_branch_its_session_still_holds() {
+    scenario("soak_xa_retry_holds", |ctx| async move {
+        let seed = ctx.sub_seed("seed");
+        let db = ctx.new_db("soak_xa_holds").await?;
+        let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+        // Under this run's own prefix, in the range no writer draws: if the server *has*
+        // detached this branch, the sweep of a writer start would clear it — which is exactly
+        // the case this leg excludes, so no writer is ever started here.
+        let held = format!("{}999997", ids.xa_prefix);
+        // The same batch shape the paced writer runs, minus its resolve: a half-done branch,
+        // not a hand-written insert, so "the leftover's row never lands" means the batch was
+        // never applied rather than that some other statement was skipped.
+        let mut plant = xa575_branch(&held, 999995);
+        plant.pop(); // drop `XA COMMIT`: the crash landed here
+        let mut left = db.conn().await?;
+        for s in &plant {
+            exec(&mut left, s).await?;
+        }
+        // The state is *proven*, not asserted: this session is open on the server (a live
+        // CONNECTION_ID read back on that very session) and no session end is ever asked for.
+        let sess = scalar_i64(&mut left, "SELECT CONNECTION_ID()").await?;
+        let mut c = db.conn().await?;
+        if xa_recover_supported(&mut c).await? {
+            let ours = rows(&mut c, XA_RECOVER_STMT)
+                .await?
+                .into_iter()
+                .filter(|r| {
+                    r.last()
+                        .and_then(|d| d.as_deref())
+                        .is_some_and(|d| d.starts_with(&ids.xa_prefix))
+                })
+                .count();
+            ctx.log(format!(
+                "session {sess} holds '{held}' PREPARED and {XA_RECOVER_STMT} names {ours} \
+                     of our branches: whatever the sweep is, it cannot resolve this one"
+            ));
+        } else {
+            ctx.log(format!(
+                "{XA_RECOVER_STMT} is refused for this account, so the sweep is out of the \
+                     picture entirely and this leg must still pass — the redraw is the guarantee"
+            ));
+        }
+        // The writer's batch draws the very id the held branch carries. Before the fix this
+        // died on attempt 1 with XAER_DUPID; now the collision is a retryable code, the retry
+        // takes a fresh id, and the batch completes.
+        let txn = Txn {
+            label: "xa575_held".to_string(),
+            stmts: xa575_branch(&held, 999994),
+            rollback: false,
+            retry_duplicate: false,
+        };
+        let before = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut w = db.conn().await?;
+        run_txn(&mut w, &txn).await.context(
+            "a branch whose session the server has not ended must not kill the writer: the \
+                 redraw is what #575 rests on, and it has to hold when the sweep cannot reach the \
+                 leftover",
+        )?;
+        let retries = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        ensure!(
+            retries >= 1,
+            "the fixture never collided under '{held}' (session {sess} still open), so this \
+                 leg passed without testing the redraw it exists for"
+        );
+        ensure!(
+            count_where(&mut c, "items", "id = 999994").await? == 1,
+            "the writer's branch must apply exactly once, under a fresh id"
+        );
+        ensure!(
+            count_where(&mut c, "items", "id = 999995").await? == 0,
+            "the held branch's row must never land: nobody resolved it"
+        );
+        // And the half only this state can show: the leftover outlives the run's own cleanup
+        // and becomes reachable *when the server ends the session* — the writer's real crash
+        // path — where one resolve reaches it. Asserted by the server's answer, not claimed:
+        // while the session lived, the sweep could not name it; after the end, the rollback
+        // gets through (or it is already gone, 1397/XAER_NOTA, which holds nothing).
+        close_session(left, &mut c).await?;
+        match exec(&mut c, &format!("XA ROLLBACK '{held}'")).await {
+            Ok(()) => {}
+            Err(e) if matches!(server_code(&e), Some(1397)) => {}
+            Err(e) => return Err(e).context("clearing the branch once its session had ended"),
+        }
+        ctx.log(format!(
+            "survived the id held by open session {sess} after {retries} xa retries; the \
+                 leftover cleared only after that session ended"
+        ));
+        w.disconnect().await.ok();
+        c.disconnect().await.ok();
+        Ok(())
+    });
 }
 
 /// #575's other half: a crash forced mid-XA — the session is KILLED while the branch sits
@@ -251,9 +373,11 @@ fn soak_xa_crash_after_prepare_retries_and_completes() {
         |ctx| async move {
             let seed = ctx.sub_seed("seed");
             let db = ctx.new_db("soak_xa_crash").await?;
-            setup_soak(&db, seed, Sizes::tiny()).await?;
-            const XID: &str = "soak-575-crash";
-            let mut stmts = xa575_branch(XID, 999997);
+            let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+            // Run-unique for the same reason as above: this leg's branch is left PREPARED on purpose
+            // and a KILL can land before its cleanup, so a fixed id would poison the next run.
+            let xid = format!("{}575-crash", ids.xa_prefix);
+            let mut stmts = xa575_branch(&xid, 999997);
             let commit = stmts.pop().expect("the branch ends in its commit");
             stmts.push("SELECT SLEEP(3)".to_string());
             stmts.push(commit);
@@ -278,11 +402,14 @@ fn soak_xa_crash_after_prepare_retries_and_completes() {
             // `XA START` with its own xid is then refused (the bounded condition — no wait —
             // that says `XA PREPARE` was acknowledged and `XA COMMIT` has not run).
             let pdb = db.clone();
+            // The id, copied for the probe closure: `wait_until`'s closure is `move` and the leg
+            // still needs `xid` afterwards for its cleanup.
+            let probe_xid = xid.clone();
             wait_until(
                 "the branch to sit PREPARED on the server",
                 t_catchup(),
                 move || {
-                    let (d, x) = (pdb.clone(), XID);
+                    let (d, x) = (pdb.clone(), probe_xid.clone());
                     async move {
                         let mut c = d.conn().await?;
                         let held = exec(&mut c, &format!("XA START '{x}'")).await.is_err();
@@ -315,11 +442,11 @@ fn soak_xa_crash_after_prepare_retries_and_completes() {
                 count_where(&mut c, "items", "id = 999997").await? == 1,
                 "the crashed branch must be applied exactly once by the retry"
             );
-            exec(&mut c, &format!("XA START '{XID}'"))
+            exec(&mut c, &format!("XA START '{xid}'"))
                 .await
                 .context("no branch may be left under the crashed id")?;
-            exec(&mut c, &format!("XA END '{XID}'")).await?;
-            exec(&mut c, &format!("XA ROLLBACK '{XID}'")).await?;
+            exec(&mut c, &format!("XA END '{xid}'")).await?;
+            exec(&mut c, &format!("XA ROLLBACK '{xid}'")).await?;
             k.disconnect().await.ok();
             c.disconnect().await.ok();
             ctx.log(format!(

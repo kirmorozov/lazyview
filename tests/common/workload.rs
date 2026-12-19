@@ -1846,7 +1846,11 @@ fn xa_recover_refused(e: &anyhow::Error) -> bool {
 /// into hex digits (the prefix test below would compare ASCII against hex and clear nothing), and
 /// MariaDB does not parse the clause at all (`ERROR 1064`, measured). `SUPER` is not needed for
 /// either form — revoking it left both answering.
-const XA_RECOVER_STMT: &str = "XA RECOVER";
+///
+/// Public because a leg that asks the same statement must ask the *same string*: the sweep and
+/// `soak_xa_retry_survives_a_branch_its_session_still_holds` read the same table, and two literals
+/// drift the moment one of them gains a clause.
+pub const XA_RECOVER_STMT: &str = "XA RECOVER";
 
 /// Whether `conn`'s server answers `XA RECOVER` at all. MySQL from 8.0.29 gates it on the dynamic
 /// `XA_RECOVER_ADMIN` — the refusal it gives is [`xa_recover_refused`]'s set, whose common case is
