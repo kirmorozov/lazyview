@@ -934,3 +934,162 @@ fn reg_view_named_like_its_source_table() {
         eng.stop().await
     });
 }
+
+/// #854: the periodic `refreshed_at` touch was the one control-store write with no fencing at all
+/// — no write gate at its call site, no epoch in its `WHERE` — so an instance frozen in the middle
+/// of a flush (a paused VM, a host whose packets are lost) and replaced meanwhile stamped the rows
+/// of the new leader with its own idea of when the views were last refreshed. `meta::touch_refreshed`
+/// now carries the same `instance_id`/`epoch` pair the position save puts in its `WHERE`, and this
+/// is what that guard has to refuse and still allow, on the server itself. The engine's own frozen
+/// leg — the touch on the wire when the takeover happened — is the chaos suite's
+/// `m2_touch_refreshed_matches_no_row`.
+#[test]
+fn reg_touch_refreshed_writes_only_while_its_epoch_is_current() {
+    scenario(
+        "reg_touch_refreshed_writes_only_while_its_epoch_is_current",
+        |ctx| async move {
+            let db = ctx.new_db("reg_touch_fence").await?;
+            setup_run(&db).await?;
+            let mut c = db.conn().await?;
+            // Four rows, all stamped long ago, so every part of the statement has a row that
+            // answers for it alone: the two `r_touch` rows are what a legal touch must move (both
+            // of a view's targets, as the flush's name list asks), `r_stale` is named but not
+            // `ready`, and `r_other` is `ready` but not named. `updated_at` is the `ON UPDATE`
+            // column: the assert is about whether the statement matched the row at all, and an
+            // `UPDATE` that matched nothing leaves every column exactly as it was.
+            exec_all(
+                &mut c,
+                &[
+                    "INSERT INTO _lazyview_state (name, target, definition_id, definition_hash, \
+                     mode, state, refreshed_at) VALUES \
+                     ('r_touch', 'source', 1, 'aaaaaaaaaaaaaaaa', 'incremental', 'ready', '2020-01-01 00:00:00.000'), \
+                     ('r_touch', 't2', 1, 'aaaaaaaaaaaaaaaa', 'incremental', 'ready', '2020-01-01 00:00:00.000'), \
+                     ('r_stale', 'source', 2, 'bbbbbbbbbbbbbbbb', 'incremental', 'error', '2020-01-01 00:00:00.000'), \
+                     ('r_other', 'source', 3, 'cccccccccccccccc', 'incremental', 'ready', '2020-01-01 00:00:00.000')",
+                ],
+            )
+            .await?;
+            // The coordination row as `coord::claim` writes it: this instance, epoch 7 — the epoch
+            // a takeover left behind, which is what the frozen instance's next touch must be refused
+            // for. `reg_other` holds the same epoch under another name: the guard is on the pair,
+            // so a row of someone else's proves nothing.
+            exec(
+                &mut c,
+                "INSERT INTO _lazyview_status (instance_id, binlog_file, binlog_pos, epoch) \
+                 VALUES ('reg_fenced', '', 0, 7), ('reg_other', '', 0, 7)",
+            )
+            .await?;
+            // `ORDER BY name, target` puts them where the indices below name them.
+            async fn stamps(c: &mut mysql_async::Conn) -> Result<Vec<Vec<Option<String>>>> {
+                rows(
+                    c,
+                    "SELECT CAST(`name` AS CHAR), CAST(`target` AS CHAR), \
+                     CAST(`refreshed_at` AS CHAR), CAST(`updated_at` AS CHAR) \
+                     FROM `_lazyview_state` ORDER BY `name`, `target`",
+                )
+                .await
+            }
+            async fn touch(c: &mut mysql_async::Conn, instance: &str, epoch: u64) -> Result<()> {
+                lazyview::meta::touch_refreshed(
+                    c,
+                    &["r_touch".to_string(), "r_stale".to_string()],
+                    instance,
+                    epoch,
+                )
+                .await
+            }
+            /// The rows whose four columns differ between the two reads.
+            fn moved(a: &[Vec<Option<String>>], b: &[Vec<Option<String>>]) -> Vec<usize> {
+                (0..a.len()).filter(|&i| a[i] != b[i]).collect()
+            }
+            const OTHER: usize = 0;
+            const STALE: usize = 1;
+            const SRC: usize = 2;
+            const T2: usize = 3;
+            let old = stamps(&mut c).await?;
+            ensure!(
+                old.len() == 4
+                    && old
+                        .iter()
+                        .all(|r| r[2].as_deref() == Some("2020-01-01 00:00:00.000")),
+                "the four rows did not start at the old stamp: {old:?}"
+            );
+
+            // 1. The replaced instance wakes and sends its touch: epoch 6 was the one it believed,
+            // and the takeover moved the row to 7. Nothing it writes may reach a row — this is
+            // #854 itself, the statement that used to advance the new leader's rows unchecked.
+            touch(&mut c, "reg_fenced", 6).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old, &after).is_empty(),
+                "the touch of an instance whose epoch moved wrote rows {:?}: the row's epoch is \
+                 the fencing rule, and a replaced instance advancing `refreshed_at` is #854 \
+                 (each row is name, target, refreshed_at, updated_at)",
+                moved(&old, &after)
+            );
+
+            // 2. The epoch alone proves nothing: another instance holds 7, we hold no row at all.
+            touch(&mut c, "reg_nobody", 7).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old, &after).is_empty(),
+                "the touch of an instance with no coordination row wrote rows {:?}: the guard is \
+                 the pair `instance_id` AND `epoch`, not the epoch alone",
+                moved(&old, &after)
+            );
+
+            // 3. The current owner's touch works, and only on what its name list and the `ready`
+            // filter allow. Without this leg the two above pass for the wrong reason: a statement
+            // that never wrote anything would look like a perfect fence.
+            touch(&mut c, "reg_fenced", 7).await?;
+            let touched = stamps(&mut c).await?;
+            ensure!(
+                moved(&old, &touched) == vec![SRC, T2],
+                "the current owner's touch wrote rows {:#?}, expected the two r_touch rows {SRC} \
+                 and {T2}: {old:#?} -> {touched:#?}",
+                moved(&old, &touched)
+            );
+            ensure!(
+                touched[SRC][2] != old[SRC][2] && touched[T2][2] != old[T2][2],
+                "r_touch kept the old stamp while its row was written: {touched:?}"
+            );
+
+            // 4. The takeover itself, on the row: the same instance id, a higher epoch. The old
+            // instance's next touch is refused and the new leader's is not, so the guard neither
+            // lets a replaced run advance a row nor ever wedges the row for the real owner. The
+            // stamp is put back to a value of the test's own first: CURRENT_TIMESTAMP(3) is a
+            // millisecond clock, and two touches inside one millisecond would be the one case
+            // where "the value moved" could not be told from "it did not".
+            exec(
+                &mut c,
+                "UPDATE _lazyview_status SET `epoch` = 8 WHERE `instance_id` = 'reg_fenced'",
+            )
+            .await?;
+            exec(
+                &mut c,
+                "UPDATE _lazyview_state SET `refreshed_at` = '2021-02-02 00:00:00.000' \
+                 WHERE `name` = 'r_touch'",
+            )
+            .await?;
+            let old2 = stamps(&mut c).await?;
+            touch(&mut c, "reg_fenced", 7).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old2, &after).is_empty(),
+                "the instance the takeover replaced wrote rows {:?} after its epoch moved to 8",
+                moved(&old2, &after)
+            );
+            touch(&mut c, "reg_fenced", 8).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old2, &after) == vec![SRC, T2]
+                    && after[SRC][2] != old2[SRC][2]
+                    && after[T2][2] != old2[T2][2],
+                "the new leader could not stamp its own rows: {old2:#?} -> {after:#?}"
+            );
+            ctx.log("the fenced touch wrote nothing; the current epoch wrote its two rows");
+            c.disconnect().await.ok();
+            Ok(())
+        },
+    );
+}

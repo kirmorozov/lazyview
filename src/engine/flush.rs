@@ -869,11 +869,23 @@ impl Engine {
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;
         }
-        if !self.refreshed.is_empty() && self.last_touch.elapsed() >= Duration::from_secs(10) {
+        // #854: this is a write of the control store like the save above, so it asks the same
+        // gate. The flush entered while the lock was believed, and the line is reached only after
+        // every refresh, build and index turn of this round: an instance whose beats stopped being
+        // answered (or that was frozen and replaced) in the middle of a long flush would otherwise
+        // advance `refreshed_at` of rows the new leader owns. Held back, never failed: the names
+        // stay in `refreshed`, so the touch follows the next flush the same way `persist_needed`
+        // keeps a held save armed, and `meta::touch_refreshed`'s own epoch is the backstop for the
+        // one touch already on the wire when the gate closed.
+        if !self.refreshed.is_empty()
+            && self.last_touch.elapsed() >= Duration::from_secs(10)
+            && !self.leader_holds_writes()
+        {
             let names: Vec<String> = self.refreshed.drain().collect();
+            let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
             let touched = self
                 .meta
-                .run(async |c| meta::touch_refreshed(c, &names).await)
+                .run(async |c| meta::touch_refreshed(c, &names, instance, epoch).await)
                 .await;
             if let Err(e) = touched {
                 warn!("recording refresh times: {e:#}");
