@@ -1035,6 +1035,22 @@ impl Engine {
             // record. A run that failed is not an answer — the retry counts it when it lands.
             if out.is_ok() && !p.idle && (p.whole || p.global) {
                 self.slots[i].stats.whole_read();
+                // The supervised whole read, priced by the run's own biggest op: a run that read
+                // the view whole held all of it in one statement, and a swept run's biggest op is a
+                // chunk, which is why `swept` is the guard. A global aggregate is one row and says
+                // nothing; the shape that speaks is the window with no shared PARTITION BY (see
+                // [`crate::engine::sweep::note_whole_read_size`]).
+                if let Ok(o) = &out {
+                    if !o.swept {
+                        let chunk = self.cfg.query_chunk;
+                        sweep::note_whole_read_size(
+                            plan,
+                            o.max_chunk_rows as usize,
+                            chunk,
+                            &mut self.slots[i].loud_global_read,
+                        );
+                    }
+                }
             }
             return finish_refresh(dirty, p, out);
         }
@@ -1065,7 +1081,8 @@ impl Engine {
             // The one whole read not bounded by the shape that asked for it: a global aggregate is
             // one row and says nothing, a window whose windows share no PARTITION BY is the size of
             // the view and says this line ([`crate::engine::sweep::note_whole_read_size`]).
-            sweep::note_whole_read_size(plan, rows.len(), self.cfg.query_chunk);
+            let chunk = self.cfg.query_chunk;
+            sweep::note_whole_read_size(plan, rows.len(), chunk, &mut self.slots[i].loud_global_read);
             work.source_queries += 1;
             // Converted once for the chunk and shared by every target of it (`Prepared` is
             // immutable, `diff` only reads it), as the supervisor's chunk op does.
@@ -1565,6 +1582,24 @@ impl Engine {
                     // failed is not an answer: the retry counts it when it lands.
                     if out.is_ok() && p.as_ref().is_ok_and(|p| !p.idle && (p.whole || p.global)) {
                         self.slots[i].stats.whole_read();
+                        // The same pricing as the single-view path of [`Self::refresh`], on the
+                        // dispatch a supervised flush really takes: the run that read the view whole
+                        // held all of it in one statement (its biggest op is that read), and a swept
+                        // run's biggest op is a chunk — which is what `swept` keeps apart. A global
+                        // aggregate is one row and says nothing; the shape that speaks is the window
+                        // with no shared PARTITION BY, whose plan has no unit to page (see
+                        // [`crate::engine::sweep::note_whole_read_size`]).
+                        if let Ok(o) = out.as_ref() {
+                            if !o.swept {
+                                let chunk = self.cfg.query_chunk;
+                                sweep::note_whole_read_size(
+                                    &st.plan,
+                                    o.max_chunk_rows as usize,
+                                    chunk,
+                                    &mut self.slots[i].loud_global_read,
+                                );
+                            }
+                        }
                     }
                 }
                 let r = match (p, out) {

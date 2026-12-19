@@ -58,9 +58,7 @@ use crate::mv::{self, Layout};
 use crate::stats::Work;
 use crate::target::{self, Kind, Opts};
 use anyhow::{Context, Result};
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -403,29 +401,24 @@ pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item
 /// partition is that the definition never named, i.e. choosing the view's row identity: the open
 /// follow-up of `02-mem-chunk-whole-read`, filed as its own issue rather than folded in here.
 ///
-/// The views whose [note_whole_read_size] line this process has already said: bounded by the
-/// distinct view names it serves, cleared only by a restart (which says the line again, as much to
-/// a restarted operator as to a re-read definition).
-static LOUD_GLOBAL_READS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-/// The set behind [`LOUD_GLOBAL_READS`], made on first use (the repo's idiom for a process-lifetime
-/// set: `OnceLock` + `get_or_init`, as the target modules' separators).
-fn loud_global_reads() -> &'static Mutex<HashSet<String>> {
-    LOUD_GLOBAL_READS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-/// Once per view per process, not once per refresh: which views have this shape is a property of
-/// their definition, and a Global view is marked whole by any change of its tables, so a line per
-/// refresh would put a WARN behind every binlog event of a busy view. The frequency is the counters'
-/// job; this line is the fact the operator has to know before they read a `/stats` row. `chunk` is
-/// the batch the sweep would have used (`LAZYVIEW_QUERY_CHUNK`): the read is loud when it held more
-/// rows than one chunk of that.
-pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize) {
-    if !(matches!(plan.mode, Mode::Global) && plan.window_sql.is_some() && rows > chunk) {
+/// Whether this engine has already said this line for this view — `Slot::loud_global_read`, passed
+/// in as `said` below. Per view of per engine, not per process: which views have this shape is a
+/// property of their definition, and a Global view is marked whole by any change of its tables, so a
+/// line per refresh would put a WARN behind every binlog event of a busy view; and a process runs
+/// several engines (a test, a canary, a restart in place), each of which owes the fact to its own
+/// reader again. The frequency is the counters' job (`/stats`' `whole_view_reads`, the
+/// `lazyview_budget_decisions_total{kind=…}` of the reason that made the read whole); this line is
+/// the thing an operator has to know before they read a `/stats` row.
+///
+/// `chunk` is the batch the sweep would have used (`LAZYVIEW_QUERY_CHUNK`): the read is loud when it
+/// held more rows than one chunk of that. `rows` is what the read really held — the rows of the
+/// unsupervised arm's read, and the biggest op of the run on the supervised one, which for a run that
+/// read the view whole IS the whole view (`Outcome::max_chunk_rows`).
+pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize, said: &mut bool) {
+    if *said || !(matches!(plan.mode, Mode::Global) && plan.window_sql.is_some() && rows > chunk) {
         return;
     }
-    if !crate::metrics::lock(loud_global_reads()).insert(plan.name.clone()) {
-        return;
-    }
+    *said = true;
     warn!(
         view = %plan.name,
         rows,

@@ -1728,6 +1728,7 @@ impl Engine {
             last_plan_head: None,
             refresh_failures: 0,
             whole_refusals: 0,
+            loud_global_read: false,
             replan_after: false,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,
