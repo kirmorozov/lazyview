@@ -14535,12 +14535,12 @@ async fn overflow_leg(ctx: &Arc<Ctx>, db: &Db, eng: &mut Engine, sc: &mut Conn) 
                 refused += 1;
             }
         }
-        refused
+        Ok::<_, anyhow::Error>(refused)
     });
     let log = eng.log_path.clone();
     let r = overflow_judge(ctx, sc, &log).await;
     stop.store(true, Ordering::Relaxed);
-    let refused = writer_task.await.expect("the writer task");
+    let refused = writer_task.await.expect("the writer task")?;
     ctx.log("{refused} write batch(es) the server refused over its full online ALTER log");
     r?;
     ensure!(
@@ -14691,7 +14691,10 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
             "CREATE INDEX \"{IDX}\" ON \"{}\".\"{V}\" (\"total\")",
             pgdb.schema
         );
-        let h = tokio::spawn(async move { old.batch_execute(&stale).await.map_err(Into::into) });
+        let h =
+            tokio::spawn(
+                async move { old.batch_execute(&stale).await.map_err(anyhow::Error::from) },
+            );
         let cl = pg::connect(&pgdb.dsn).await?;
         let (wit, schema) = (&cl, pgdb.schema.clone());
         let parked = move || {
