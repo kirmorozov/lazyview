@@ -1031,8 +1031,16 @@ fn selftest_engineproc_kill_points_seeded() {
 /// fixed input measures a different number of samples on every machine class — a fast runner sorted the
 /// first input in 20 ms and the window came out at 9 samples, too few to say anything about a peak. So
 /// the input doubles from the size that proves the claim on a slow host until the run outlasts the
-/// minimum window by a margin. A fast runner gets more work, never a shorter look. The bar below is
+/// minimum window by a margin. A fast runner gets more work, never a shorter look. The bars below are
 /// what has to be cleared either way.
+///
+/// The second bar is in **CPU**, from the reference itself (`time -v`'s user+sys, the kernel's
+/// cumulative figure for the child): the sampler's window can sit below that figure only by the CPU
+/// the child spent before the sampler's first and after its last `/proc` read — a runner-side attach
+/// gap of some tens of ms that no workload size shrinks (on a loaded CI runner a 60 ms gap over a
+/// 160 ms window crossed the old 5 %-with-0.05 s-floor band, #407). A window whose kernel figure is a
+/// multiple of that gap cannot be crossed by it; the same multiple is what keeps the first sample
+/// inside `sort`'s ramp, so "the sampler saw the memory grow" holds under load too.
 #[test]
 fn selftest_engineproc_sampler_vs_time() {
     /// The bar: below it a "peak" is one `/proc` read of one process and nothing more.
@@ -1040,9 +1048,23 @@ fn selftest_engineproc_sampler_vs_time() {
     /// How far above the bar the window is driven, so a runner several times faster than this host
     /// cannot land the sample count on the edge of the bar.
     const WINDOW_MARGIN: usize = 3;
-    /// Ceiling on the growth: room to clear the margin on a very fast runner, small enough that
-    /// `sort` stays a fraction of the harness's own memory.
-    const MAX_LINES: usize = 600_000;
+    /// The CPU bar the growth loop also sizes to, read from the reference (`time -v`'s user+sys;
+    /// the sampler's own window figure when the host has no `time`, which asks nothing of it).
+    /// `sort` of the cap-size file below measured 2.3 s of user+sys on this host, so the bar has
+    /// room for a runner whose `sort` is several times more CPU-efficient; a runner that reaches
+    /// the cap below the bar sorts the cap anyway — it is the work floor, and the band below is
+    /// priced for it.
+    const MIN_KERNEL_CPU: f64 = 1.8;
+    /// The CPU-vs-reference band, as a share of the kernel's cumulative figure plus three clock
+    /// ticks (0.01 s each): one for the `/proc` field's tick resolution, two for `time`'s own 0.01 s
+    /// display rounding of user and sys. At the CPU bar that is 0.21 s — several times the worst
+    /// attach gap observed on a loaded runner (60 ms, #407), while everything this cross-check
+    /// exists to catch (the wrong pid, the wrong field, the wrong tick rate) misses by multiples.
+    const CPU_BAND: f64 = 0.10;
+    /// Ceiling on the growth: room to clear the sample margin and the CPU bar on a very fast
+    /// runner, small enough that `sort` (which holds its whole input) stays a fraction of the
+    /// harness's own memory — 1.92 M lines sorted ~290 MiB here.
+    const MAX_LINES: usize = 1_920_000;
     const INTERVAL: Duration = Duration::from_millis(2);
 
     let dir = logs_root().join(format!("selftest-sampler-{}", std::process::id()));
@@ -1074,19 +1096,30 @@ fn selftest_engineproc_sampler_vs_time() {
         )
         .expect("run sort under the sampler");
         engineproc::measured(format!(
-            "sampler: {lines} lines, {} KiB in: {}",
+            "sampler: {lines} lines, {} KiB in, kernel cpu {:.3}s: {}",
             data.len() / 1024,
+            gnu.map_or(u.cpu_seconds, |t| t.user_s + t.sys_s),
             u.line()
         ));
-        if u.samples >= MIN_SAMPLES * WINDOW_MARGIN {
+        // Both bars, from the reference where it has one: `sort` keeps doubling until the window
+        // is wide enough to say anything (samples) and the kernel's cumulative figure for the run
+        // is far enough above any runner-side attach gap to price a band against it (CPU). The
+        // cap is the work floor: a runner whose `sort` burns little CPU still sorts it.
+        let kernel_cpu = gnu.map_or(u.cpu_seconds, |t| t.user_s + t.sys_s);
+        if u.samples >= MIN_SAMPLES * WINDOW_MARGIN
+            && (gnu.is_none() || kernel_cpu >= MIN_KERNEL_CPU || lines >= MAX_LINES)
+        {
             break (u, gnu);
         }
         assert!(
             lines * 2 <= MAX_LINES,
-            "sort of {} lines still only filled the window with {}/{} samples: {}",
+            "sort of {} lines still only filled the window with {}/{} samples and {:.2}/{:.2}s \
+             of kernel cpu: {}",
             lines,
             u.samples,
             MIN_SAMPLES,
+            kernel_cpu,
+            MIN_KERNEL_CPU,
             u.line()
         );
         lines *= 2;
@@ -1121,14 +1154,28 @@ fn selftest_engineproc_sampler_vs_time() {
         u.line()
     );
     if let Some(t) = gnu {
-        let near = |a: f64, b: f64, floor: f64| (a - b).abs() <= (a.max(b) * 0.05).max(floor);
+        // The reference is the kernel's OWN CUMULATIVE figure for the measured child: `time -v`'s
+        // user+sys is `getrusage` on the waited-for child, the same finalized `utime+stime` the
+        // sampler's `/proc` reads sample. The window it takes is a slice of that total and can sit
+        // below it only by the CPU spent before its first and after its last read — a runner-side
+        // attach gap, not a property of the program (#407: the old `near` with its constant 0.05 s
+        // floor let a 60 ms gap red a 160 ms window on a loaded runner). Priced as a share of the
+        // figure itself, with the window sized to MIN_KERNEL_CPU of it above, no scheduling noise
+        // has room to cross; quantization — three ticks, the `/proc` field's resolution and
+        // `time`'s own display rounding — covers the rest.
+        let kernel = t.user_s + t.sys_s;
         assert!(
-            near(u.cpu_seconds, t.user_s + t.sys_s, 0.05),
-            "sampler cpu {:.3}s vs time -v {:.3}+{:.3}s",
+            (u.cpu_seconds - kernel).abs() <= kernel * CPU_BAND + 0.03,
+            "sampler cpu {:.3}s vs time -v {:.3}+{:.3}s: {:.1}% off the kernel's cumulative \
+             {kernel:.3}s (band {:.0}% + 3 ticks): {}",
             u.cpu_seconds,
             t.user_s,
-            t.sys_s
+            t.sys_s,
+            100.0 * (u.cpu_seconds - kernel).abs() / kernel,
+            CPU_BAND * 100.0,
+            u.line()
         );
+        let near = |a: f64, b: f64, floor: f64| (a - b).abs() <= (a.max(b) * 0.05).max(floor);
         assert!(
             near(u.vmhwm_kib as f64, t.max_rss_kib as f64, 256.0),
             "sampler vmhwm {}KiB vs time -v {}KiB",
