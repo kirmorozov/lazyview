@@ -398,27 +398,51 @@ fn soak_xa_crash_after_prepare_retries_and_completes() {
                 .context("CONNECTION_ID() unreadable")?;
             let before = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
             let h = tokio::spawn(async move { run_txn(&mut w, &txn).await });
-            // The crash window is open when the server holds the branch under this id:
-            // `XA START` with its own xid is then refused (the bounded condition — no wait —
-            // that says `XA PREPARE` was acknowledged and `XA COMMIT` has not run).
+            // The crash window is open while the writer's own session sits in the `SELECT SLEEP(3)`
+            // that follows its acknowledged `XA PREPARE`: the statements go to one connection in
+            // order and `run_txn` awaits each, so seeing the sleep executing proves `XA PREPARE`
+            // was acknowledged and `XA COMMIT` has not run.
+            //
+            // READ-ONLY ON PURPOSE. The first version of this probe asked the question by *taking
+            // the id*: `XA START '<xid>'` from a second session, "refused ⇒ held". That is a
+            // mutation wearing a question's clothes. If the probe won the race at t≈0 it started
+            // the branch itself, the writer's `XA START` then met `1440/XAER_DUPID`, and — this
+            // being the fixed tree — the writer did what #575 now asks it to do: it drew a FRESH id
+            // and carried on. The probe kept asking about an id nobody would ever hold again, and
+            // the leg sat in `wait_until` until the scenario's own 900 s timeout took it
+            // (`soak_xa_crash_after_prepare_retries_and_completes ... FAILED after 900.0s: scenario
+            // timed out after 900s`, fence80, base seed 410248150338; it passed by timing on the
+            // four earlier runs, which is what made it worth catching). A probe that can steal the
+            // thing it waits for is not a probe, and the fix makes it faster as a side effect: a
+            // miss is no longer possible, so the window no longer has to be a race.
             let pdb = db.clone();
-            // The id, copied for the probe closure: `wait_until`'s closure is `move` and the leg
-            // still needs `xid` afterwards for its cleanup.
-            let probe_xid = xid.clone();
+            let probe_tid = tid;
+            let retries_at_start = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(before));
             wait_until(
                 "the branch to sit PREPARED on the server",
                 t_catchup(),
                 move || {
-                    let (d, x) = (pdb.clone(), probe_xid.clone());
+                    let (d, t, r) = (pdb.clone(), probe_tid, retries_at_start.clone());
                     async move {
                         let mut c = d.conn().await?;
-                        let held = exec(&mut c, &format!("XA START '{x}'")).await.is_err();
-                        if !held {
-                            // a probe that started the branch (none was held yet) leaves nothing.
-                            exec(&mut c, &format!("XA END '{x}'")).await.ok();
-                            exec(&mut c, &format!("XA ROLLBACK '{x}'")).await.ok();
+                        // The same process-list view `session_ids` reads (performance_schema where
+                        // the server has it, information_schema otherwise), so this asks both
+                        // families the one question they both answer.
+                        let inside = session_ids(&mut c, &format!("ID = {t} AND COMMAND = 'Query' AND INFO LIKE '%SLEEP%'")).await?;
+                        if !inside.is_empty() {
+                            return Ok(true);
                         }
-                        Ok(held)
+                        // The escape route the old probe could not see: a re-draw means someone
+                        // else held this id, and then this leg is no longer testing what it names.
+                        // Saying so now beats the 900 s silence.
+                        let now = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+                        ensure!(
+                            now == r.load(std::sync::atomic::Ordering::Relaxed),
+                            "the writer re-drew its id before the crash window was observed: the \
+                             branch was held by someone other than this leg (xa retry counter moved \
+                             {now}) — the KILL would not land between PREPARE and COMMIT"
+                        );
+                        Ok(false)
                     }
                 },
             )
@@ -615,10 +639,15 @@ fn soak_xa_writer_start_sweeps_prepared_remnants() {
             // lives. main pins exactly this in
             // `xa_branch_resolves_elsewhere_once_its_session_ends` and ends the session through
             // [`close_session`] for it; MySQL detaches at `XA PREPARE` instead when
-            // `xa_detach_on_prepare` is on. A writer whose process died *is* an ended session, so
-            // this is what the remnant the sweep exists for really looks like — and the `listed 0`
-            // this leg reported on mariadb1011 was the fixture holding its own branch hostage, not
-            // a sweep that swept nothing. Bounded wait (30 s), no sleep.
+            // `xa_detach_on_prepare` is on. A crash has two shapes and this leg is the one the
+            // sweep can reach: the server HAS ended the session, which is what `close_session`
+            // produces (a writer whose process died ends up here too, once the server times the
+            // half-open session out). The other shape — the session the server has *not* ended, so
+            // the branch is attached and `XA RECOVER` names nothing — is pinned by
+            // `soak_xa_retry_survives_a_branch_its_session_still_holds`, where no sweep can help and
+            // the redraw carries the run. The `listed 0` this leg reported on mariadb1011 was the
+            // fixture holding its own branch hostage, not a sweep that swept nothing. Bounded wait
+            // (30 s), no sleep.
             close_session(left, &mut probe).await?;
             // Writer start IS the sweep: PacedWriters::start resolves the branches under
             // `ids.xa_prefix` and awaits that before it returns, so what the probe below reads is
