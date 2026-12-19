@@ -1196,3 +1196,175 @@ fn reg_undecodable_event_names_one_position_under_a_persist_flush() {
         undecodable_rounds(&ctx, "reg_undecodable_persist", Some("1000")).await
     });
 }
+
+/// #845: a source the engine cannot reach must not spin the flush loop. The flush's first act is
+/// its visibility fence, so with the query endpoint refusing every connect a flush applied nothing
+/// and ended where it began — with the same trigger still due — and `flush_deadline` answered `now`
+/// again. Measured in the report: mysql84 wrote 2 949 `source database still unreachable` WARN
+/// lines in 33 s (589 in one second, one connect every ~1.7 ms), mariadb1011 521 lines in 23 s
+/// (~11 attempts a second, two lines per attempt because `retry_src`'s ladder was restarted by the
+/// next flush and its reconnect half slept nothing). The assertion is the name's own connect counter
+/// and the engine's own WARN lines over a window whose length is a bounded condition wait, not a
+/// clock — thirty rows travelling from the writer to the engine's binlog reader, the window #419 and
+/// #405 use for the two spins beside it. Today the storm is gone: the query role's connects belong to
+/// one policy (`Engine::src_heal`, the shared `Policy::CONNECT` ladder), a held connect is neither
+/// dialled nor logged twice, and the loop wakes once a second while a hold runs instead of every turn
+/// of itself. The fault is only the engine's read link — the binlog role, the metadata role and the
+/// target keep answering — and when the name answers again the heal path is proven alive and the view
+/// is compared exact, so nothing was given up on the way to the quiet log.
+#[test]
+fn reg_unreachable_source_lets_the_flush_sleep() {
+    scenario(
+        "reg_unreachable_source_lets_the_flush_sleep",
+        |ctx| async move {
+            let db = ctx
+                .new_db("reg_unreachable_source_lets_the_flush_sleep")
+                .await?;
+            let mut c = db.conn().await?;
+            exec_all(&mut c, DDL).await?;
+            ensure_lazyview_table(&mut c).await?;
+            let specs = vec![ViewSpec::new(
+                "r_spin",
+                Kind::Incremental,
+                "SELECT o.id, o.status, c.name FROM orders o JOIN customers c \
+                 ON c.id = o.customer_id",
+            )];
+            add_views(&mut c, &specs).await?;
+            // The engine's query role behind a name the test owns: every connect of that role is
+            // counted there (the binlog, metadata and target roles stay direct), and pointing the
+            // name at a port nobody listens on is the source dying on this one link — the name
+            // accepts, its own connect is refused, the client's socket closes. That is the report's
+            // `source database still unreachable: connection closed`, and it is what a VIP whose
+            // backend is gone looks like to a client that kept the name.
+            let upstream = endpoint::host_port(&db.dsn)?;
+            let ep = endpoint::Endpoint::bind(&upstream)?;
+            let engine_dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
+                Ok(u) if !u.trim().is_empty() => dsn_with_user(&db.dsn, u.trim()),
+                _ => db.dsn.clone(),
+            };
+            let qdsn = ep.dsn(&engine_dsn)?;
+            let ov = [
+                ("LAZYVIEW_TEST_QUERY_DSN", qdsn.as_str()),
+                // The fence is the flush's own path, with no timing fallback to fall back on, and
+                // no batch window holding a due flush back: the shape of the report's engine.
+                ("LAZYVIEW_VISIBILITY_DELAY_MS", "0"),
+                ("LAZYVIEW_BATCH_WINDOW_MS", "0"),
+            ];
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+            verify(&ctx, &mut eng, &db, &specs, "initial, the source answering").await?;
+            // The two lines of the report, counted as the engine wrote them.
+            let logged = |e: &Engine, needle: &str| -> usize {
+                std::fs::read_to_string(&e.log_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| l.contains(needle))
+                    .count()
+            };
+            const HEALED: &str = "source database still unreachable";
+            const LADDER: &str = "failed (try 1 of 5)";
+
+            // 1. The source dies to the engine's read link, its open session with it.
+            let dead = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let p = l.local_addr()?.port();
+                drop(l);
+                format!("127.0.0.1:{p}")
+            };
+            let cut = ep.switch(&dead);
+            ensure!(
+                cut >= 1,
+                "the switch cut no live connection of the engine: the query role was not behind the \
+                 name, so this is not the report's fault (log {})",
+                eng.log_path.display()
+            );
+            let before = eng.snapshot();
+            let accepted0 = ep.accepted();
+            let healed0 = logged(&eng, HEALED);
+            let ladder0 = logged(&eng, LADDER);
+
+            // 2. The window: thirty rows travel from the writer to the engine's reader, and every
+            //    step ends on that reading. The flush can apply none of them — its fence is the
+            //    first thing it does and the source answers nothing — so this is where the storm of
+            //    #845 runs, while the reader keeps doing its work.
+            let mut seen = 0u64;
+            for i in 0..30u64 {
+                exec(
+                    &mut c,
+                    &format!(
+                        "INSERT INTO orders VALUES ({}, {}, 'paid')",
+                        500 + i,
+                        1 + (i % 3)
+                    ),
+                )
+                .await?;
+                // The bound is generous on purpose (a row reaches the reader in milliseconds): it
+                // is here so a loop that stops reading the binlog at all fails the case loudly
+                // instead of burning thirty 180 s waits.
+                wait_until(
+                    "the binlog reader took the new row",
+                    Duration::from_secs(60),
+                    || {
+                        let n = eng.snapshot().since(&before).rows_seen;
+                        async move { Ok(n > seen) }
+                    },
+                )
+                .await?;
+                seen = eng.snapshot().since(&before).rows_seen;
+            }
+            let d = eng.snapshot().since(&before);
+            let attempts = ep.accepted() - accepted0;
+            let healed = logged(&eng, HEALED) - healed0;
+            let ladder = logged(&eng, LADDER) - ladder0;
+            ctx.log(format!(
+                "{attempts} connects of the query role and {} heals while {seen} rows travelled to \
+                 the reader; {healed} `{HEALED}` and {ladder} `{LADDER}` lines, {} flushes — log {}",
+                d.src_heals,
+                d.flushes,
+                eng.log_path.display()
+            ));
+            // The ladder is the one the engine shares everywhere for a connect (1 s doubling to
+            // 30 s, jittered), so a window of seconds pays a handful of connects however long the
+            // reader takes; the report's engine paid one every 1.7 ms (mysql84) or ~11 a second
+            // (mariadb1011) — hundreds here. Twelve is the ladder's whole reach plus a step's
+            // jitter, and far below what the storm costs in a window this long.
+            ensure!(
+                attempts <= 12,
+                "{attempts} connects of the query role while {seen} rows travelled to the reader \
+                 with the source unreachable: the flush's fence asked for a heal on every turn of \
+                 the loop, and the loop turned as fast as a refused connect answers (#845 measured \
+                 589 a second on mysql84, ~11 on mariadb1011) — log {}",
+                eng.log_path.display()
+            );
+            ensure!(
+                healed + ladder <= 12,
+                "{} WARN lines of one unreachable source while {seen} rows travelled to the reader \
+                 ({healed} `{HEALED}`, {ladder} `{LADDER}`): the same fact said once per attempt is \
+                 what the operator of #845 got 2 949 lines of in 33 s — log {}",
+                healed + ladder,
+                eng.log_path.display()
+            );
+
+            // 3. The source answers again: the hold is not a give-up — the heal path reconnects,
+            //    everything the window owed arrives, and the view is compared exact.
+            ep.answer(&upstream);
+            let healed0 = eng.snapshot().since(&before).src_heals;
+            wait_until("the engine reconnected to the source", t_catchup(), || {
+                let n = eng.snapshot().since(&before).src_heals;
+                async move { Ok(n > healed0) }
+            })
+            .await?;
+            eng.wait_caught_up(&mut c, t_catchup()).await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                &specs,
+                "the source answering again, the window's rows applied",
+            )
+            .await?;
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
+}
