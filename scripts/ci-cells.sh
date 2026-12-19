@@ -668,9 +668,11 @@ src/lib.rs                               base lts
 # require TLS). One more gate sits under the servers themselves: the job's skip guard, red on any SKIP
 # line in any log.
 # tests/xa.rs (the XA rows bound of review R-01, PR #588) is that shape again on the PostgreSQL TARGET
-# side: xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read measures what the bound costs
-# a view whose target is PostgreSQL -- the whole view in ONE read, because the unit cursors refuse that
-# family (src/engine/sweep.rs) -- so it needs a PostgreSQL server next to its MySQL source. A group cell
+# side: xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep measures what the bound costs
+# a view whose target is PostgreSQL, and what the sweep charges it back -- pass T pages that family's
+# units with one keyset statement per chunk (src/target/postgres.rs, TargetUnitsPg), so the whole read
+# this test once priced is the fallback it must no longer take -- and so it needs a PostgreSQL server
+# next to its MySQL source. A group cell
 # has none (LAZYVIEW_TEST_PG_DSNS unset), so there tests/common/pg.rs servers_or_skip can only print a
 # SKIP, and the job-ending skip guard of #285 turns a SKIP in a job that holds the test into a red with no
 # allowlist: run 47557707367 lost "integration (latest-lts group, shard D)" and "integration
@@ -790,10 +792,13 @@ src/lib.rs                               base lts
 # guard of #285 reads a SKIP in a job that holds the test as a red with no allowlist (run
 # 47557707367), so tests/supervisor.rs pg_target_or_note logs a note through Ctx::log -- the shape of
 # tests/indexes.rs pg_target_or_note, whose own rule gained `pg` the same way. The whole-view refresh
-# strategy has no leg here on purpose: src/engine/sweep.rs still answers
-# SweepRound::Whole(NonMysqlTarget) for a target that is not MySQL-family, so the chunked-cursor case
-# of this suite cannot hold on a PostgreSQL target until row 6 lands, and a leg that asserted it would
-# be a green that measured the refusal.
+# strategy has no leg of its own here: its two unit-cursor cases (sup_whole_view_refresh_runs_from_the_
+# unit_cursors and the grouped-window sweep beside it) declare no PostgreSQL target, so the family the
+# leg would add is open work. It is no longer refused by the engine: since 02-mem-chunk-whole-read the
+# sweep walks a PostgreSQL target too (pass T pages that family's units by keyset statement,
+# src/target/postgres.rs TargetUnitsPg), and the chunked form of a PostgreSQL target's whole read is
+# what this job's XA leg asserts by name (tests/xa.rs
+# xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep).
 # The lag trio and the statistics contract (pg-parity inventory row 8, O2/P5, 2026-12-14): the
 # four rows at the bottom of this table hand one PostgreSQL-TARGET family leg of each of four
 # tests to integration-pg — lag_grows_while_the_reader_is_held, lag_reports_the_gap_after_a_restart
@@ -877,7 +882,7 @@ tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
 tls_harness         *                                               -
-xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
+xa                  xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep  pg
 bench_throughput    bench_throughput_pg_target                                          pg
 exclusive             exclusive_tgt_pg_target_server_restart_is_not_fatal                 pgall
 efficiency          efficiency_                                                          cells pg
