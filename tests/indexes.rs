@@ -14440,6 +14440,9 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
         };
         let pgdb = pg::new_pg_db(&server, "idx_pg_ldup").await?;
         pg::leg_ran(&ctx.test, CASE, &server);
+        // The label a failure line carries names the SOURCE server the scenario bound; this case's
+        // verdict is about its PostgreSQL TARGET, so say which server that was on the note line too.
+        pg::note_target(&ctx, &server);
         let spec = ViewSpec::new(V, Kind::Incremental, SEL_TOTALS).with_targets("pg");
         let env = target_env(&[("pg", &pgdb.dsn)]);
         let (src, mut eng, mut sc) = open(&ctx, "idx_pg_ldup", B, &spec, &ov_refs(&env)).await?;
