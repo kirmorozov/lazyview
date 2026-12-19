@@ -14443,13 +14443,25 @@ fn idx_pg_late_dup_killed_build_is_not_a_failure() {
             );
         let cl = pg::connect(&pgdb.dsn).await?;
         let (wit, schema) = (&cl, pgdb.schema.clone());
+        let owed = [IDX.to_string()];
         let parked = move || {
             let schema = schema.clone();
             async move {
-                let on_server = pg::pg_ddl_in_flight(wit, &schema, V).await?;
+                let engine_ddl = pg::pg_index_ddl_any(wit, &schema, V, &owed).await?;
                 let gate_held = pg_gate_parked(wit).await?;
                 let build = pg_build_waiting(wit, KILLED_APP).await?;
-                Ok(build && gate_held && on_server.is_empty())
+                // The live engine's own build has to be IN the server and WAITING before the gate
+                // opens. Released too early, the build the dead session left finishes first, the
+                // pass then reads the table, finds the index present and never sends — and the
+                // duplicate the case exists to judge is never answered. `pg_build_waiting` counts
+                // the plain `CREATE INDEX` of the killed session and `pg_index_ddl_any` only the
+                // `CONCURRENTLY` forms, so these rows are the live engine's and nothing else's;
+                // `pg_build_is_waiting` is the difference between queued behind the parked build
+                // and doing its own work (a build mid-scan must not be released into a race).
+                let engine_waiting = engine_ddl
+                    .iter()
+                    .any(|(_, _, _, wt, we)| pg::pg_build_is_waiting(wt, we));
+                Ok(build && gate_held && engine_waiting)
             }
         };
         // (4) the live engine: its own `CONCURRENTLY` build queued behind the one it cannot see.
