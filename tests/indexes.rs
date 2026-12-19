@@ -14431,8 +14431,8 @@ async fn overflow_leg(ctx: &Arc<Ctx>, db: &Db, eng: &mut Engine, sc: &mut Conn) 
         let mut id: i64 = 1_000_000;
         while !wstop.load(Ordering::Relaxed) {
             let mut sql = String::from("INSERT INTO busy VALUES ");
-            for k in 0..500 {
-                sql.push_str(&format!("({},{},'w{}'),", id + k, (id * 7) % 997, id + k));
+            for _ in 0..500 {
+                sql.push_str(&format!("({},{},'w{id}'),", id, (id * 7) % 997));
                 id += 1;
             }
             sql.pop();
