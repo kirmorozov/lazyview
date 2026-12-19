@@ -912,21 +912,41 @@ pub(super) fn set_write_hold_bound(interval: Duration) -> Duration {
 /// The liveness guard of [`super::build::on_source`] (#531) does not cover this: the link was never
 /// silent, only glacial, and a statement that lands in 126 s answers every probe.
 ///
-/// So the bound's statement gets the patience the loop already schedules for a save: one flush
-/// interval is what it budgets per save, and [`SET_WRITE_BACKLOG_BUDGET_MULTIPLIER`] is how far one
-/// statement may overrun that — 1.6 s at the leg's 200 ms cadence, 8 s at the shipped 1 s. A set
-/// that cannot cross the link inside that is not a set the apply loop may be made to wait for: the
-/// metadata connection is given up (its bytes are wasted, and nothing is published —
-/// [`crate::meta::save_position`] writes the row whole or not at all, which is what makes walking away
-/// safe), the debt stays armed, and the bound's clock runs again from the attempt.
+/// The first attempt gets the patience the loop already schedules for a save: one flush interval is
+/// what it budgets per save, and [`SET_WRITE_BACKLOG_BUDGET_MULTIPLIER`] is how far one statement
+/// may overrun that — 1.6 s at the leg's 200 ms cadence, 8 s at the shipped 1 s. A set that cannot
+/// cross the link inside that is not a set the apply loop may be made to wait for: the metadata
+/// connection is given up (its bytes are wasted, and nothing is published —
+/// [`crate::meta::save_position`] writes the row whole or not at all, which is what makes walking
+/// away safe), the debt stays armed, and the bound's clock runs again from the attempt.
+///
+/// # The patience escalates, because the bound's promise is "delayed, never denied"
+///
+/// A link can be **slow** rather than sliced and the price still refuse the set: the probe is a
+/// 151-byte statement, and a fixed cost the bytes do not share — the commit latency of
+/// `visibility_gtid_fence_covers_xa_commit`'s deliberately slowed-down meta server (#743), a slow
+/// link's round trip — is multiplied by the set's 78,000 bytes when that sample is extrapolated.
+/// Give every such link the first attempt's patience flat and the row's set never lands, which is
+/// #743's self-lock in new clothes. So attempt `n` gets `2^n` times the base, with the ceiling at
+/// **half the bound**: the loop never spends as much time inside one of these statements as it
+/// spends between two of the bound's decisions. At the leg's cadence that is 1.6 s then 3 s; at the
+/// shipped one, 8 s then 15 s. A glacial link is waited on for at most half of each bound, and a
+/// merely slow one still gets its set through on an early attempt.
 ///
 /// Only the bound's own accepts are bounded here. A save the **price** accepted is what a long-lived
 /// cluster's 234 KB set reaches the row through, and the probe measured it inside what the data path
 /// already allows; putting a bound on those would be the "self-lock" of #743 back again.
 pub(super) const SET_WRITE_HOLD_WAIT_MULTIPLIER: u32 = SET_WRITE_BACKLOG_BUDGET_MULTIPLIER;
 
-pub(super) fn set_write_hold_wait(interval: Duration) -> Duration {
-    interval * SET_WRITE_HOLD_WAIT_MULTIPLIER
+/// [`SET_WRITE_HOLD_WAIT_MULTIPLIER`] intervals for the bound's first attempt, doubled per attempt
+/// the loop has already given up on for this set, capped at half of [`set_write_hold_bound`] and
+/// floored at one interval so a tight cadence cannot make the patience smaller than the save's own
+/// budget. `attempt` is the run's own count of the saves it abandoned for this set
+/// (`Engine::set_waits_abandoned`).
+pub(super) fn set_write_hold_wait(interval: Duration, attempt: u32) -> Duration {
+    let base = interval * SET_WRITE_HOLD_WAIT_MULTIPLIER;
+    let want = base.saturating_mul(2u32.saturating_pow(attempt.min(16)));
+    want.min(set_write_hold_bound(interval) / 2).max(interval)
 }
 
 /// The price's own question: may the loop wait on a statement that [`Engine::price_set_write`] priced
@@ -2623,7 +2643,13 @@ pub(super) mod tests {
             interval,
         ));
         // ... and the bound sends it once the loop has nothing waiting.
-        assert!(set_write_due(Some(sliced), idle, false, Some(owed), interval));
+        assert!(set_write_due(
+            Some(sliced),
+            idle,
+            false,
+            Some(owed),
+            interval
+        ));
 
         // The accept the bound forced is the one whose wait is bounded; the price's own accepts are
         // not (that is how a long-lived cluster's 234 KB set reaches the row), and neither is a save
@@ -2635,13 +2661,32 @@ pub(super) mod tests {
         // The patience is the loop's own cadence, not the bound's: it fits a healthy rewrite with room
         // to spare and cuts the sliced link's wait by an order of magnitude, and both bounds stay
         // under the 120 s bar the leg measures its catch-up against.
-        let patience = set_write_hold_wait(interval);
+        let patience = set_write_hold_wait(interval, 0);
         assert!(patience < owed);
         assert!(patience > healthy);
         assert!(patience * 10 < sliced);
         let shipped = Duration::from_secs(1);
-        assert!(set_write_hold_wait(shipped) < set_write_hold_bound(shipped));
+        assert!(set_write_hold_wait(shipped, 0) < set_write_hold_bound(shipped));
         assert!(set_write_hold_bound(shipped) < Duration::from_secs(120));
+
+        // And it escalates for a link that is slow rather than sliced (#743's lesson: a price
+        // inflated by a fixed cost the bytes do not share must not starve the row forever) — doubled
+        // per attempt the loop gave up on, capped at half the bound so the loop never sits inside one
+        // for as long as it waits between two of the bound's decisions, and floored at the save's own
+        // interval so no cadence makes the patience smaller than one save's budget.
+        let half = owed / 2;
+        assert_eq!(set_write_hold_wait(interval, 1), half);
+        assert_eq!(set_write_hold_wait(interval, 9), half);
+        assert_eq!(
+            set_write_hold_wait(Duration::from_millis(50), 0),
+            Duration::from_millis(400)
+        );
+        assert!(set_write_hold_wait(Duration::from_millis(1), 0) >= Duration::from_millis(1));
+        assert!(set_write_hold_wait(shipped, 4) < set_write_hold_bound(shipped));
+        assert_eq!(
+            set_write_hold_wait(shipped, 4),
+            set_write_hold_bound(shipped) / 2
+        );
     }
 
     /// #416, the question the guard asked of the PR in code: a target whose rows a foreign

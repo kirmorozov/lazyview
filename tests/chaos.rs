@@ -6395,10 +6395,7 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             // The lock stays on the server directly, as it does in `chaos_meta_link_gone_...`: what
             // this leg prices is a *save* on a slow meta link, and a leadership beat throttled by the
             // same link would gate the writes for a different reason than the one being measured.
-            (
-                "LAZYVIEW_TEST_LOCK_DSN".to_string(),
-                engine_dsn(&db),
-            ),
+            ("LAZYVIEW_TEST_LOCK_DSN".to_string(), engine_dsn(&db)),
             (
                 "LAZYVIEW_POSITION_PERSIST_MS".to_string(),
                 persist_ms.to_string(),
@@ -6637,13 +6634,15 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
                 },
             )
             .await
-            .with_context(|| format!(
+            .with_context(|| {
+                format!(
                 "chaos_frag_cursor: no whole-cursor save of at least {saved} bytes went on the \
                  sliced link within {:?} ({accepts} went since the run started), so the refusals \
                  never ran out to the hold bound: the leg has no dangerous instant to write into, \
                  and the finding this leg exists for went unmeasured",
                 t_catchup(),
-            ))?;
+            )
+            })?;
             let n_extra = run_soak_batches(&mut c, &mut wl, 1).await?;
             let pos_extra = server_position(&mut c).await?;
             let began_extra = std::time::Instant::now();
@@ -6719,8 +6718,9 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             .unwrap_or_default();
         ctx.log(format!(
             "chaos_frag_cursor: the apply loop's longest wait inside one whole-cursor save was \
-             {hold_ms} ms, against the {} ms hold bound that sends one and the {} ms of patience a \
-             loop is given for it (the {saved}-byte set prices at {} ms on this link)",
+             {hold_ms} ms, against the {} ms hold bound that sends one: the loop's own patience for a \
+             save is {} ms and it doubles per abandoned attempt up to half the bound (the \
+             {saved}-byte set prices at {} ms on this link)",
             persist_ms * 30,
             persist_ms * 8,
             saved as u64 * 2,

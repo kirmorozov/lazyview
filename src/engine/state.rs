@@ -983,8 +983,14 @@ impl Engine {
             // Walking away is safe because the row is written whole or not at all
             // ([`meta::save_position`]): an abandoned save published nothing, so the row still holds
             // the pair the loop said last, and the debt is armed for the next bound.
+            // The patience escalates per attempt the loop has given up on for this set (the rule's
+            // doc says why): the first is the loop's own save budget, and a link that is merely
+            // slow — priced high by a fixed cost its bytes do not share, #743's lesson — gets a
+            // longer one each try, capped at half the bound so the loop is never inside one of these
+            // statements as long as it waits between two of the bound's decisions.
+            let patience =
+                set_write_hold_wait(self.cfg.position_persist_interval, self.set_waits_abandoned);
             let saved = if set_write_wait_is_bounded(cost, budget) {
-                let patience = set_write_hold_wait(self.cfg.position_persist_interval);
                 tokio::time::timeout(patience, save).await.ok()
             } else {
                 Some(save.await)
@@ -1006,8 +1012,8 @@ impl Engine {
                     bytes = text_len,
                     cost_ms = cost.map_or(0, |c| c.as_millis() as u64),
                     budget_ms = budget.as_millis() as u64,
-                    patience_ms = set_write_hold_wait(self.cfg.position_persist_interval)
-                        .as_millis() as u64,
+                    patience_ms = patience.as_millis() as u64,
+                    attempt = self.set_waits_abandoned as u64,
                     waited_ms = began.elapsed().as_millis() as u64,
                     refusals = self.set_refusals as u64,
                     abandoned = self.set_waits_abandoned as u64,
@@ -1028,7 +1034,8 @@ impl Engine {
                 // and the row still does not say what this run would say. The boundary's mark is left
                 // to the next save turn, which the refusal below takes.
                 self.persist_needed = pos < boundary;
-                self.set_pending = pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
+                self.set_pending =
+                    pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
                 return Ok(());
             };
             let saved = saved?;
@@ -1056,12 +1063,11 @@ impl Engine {
                     budget_ms = budget.as_millis() as u64,
                     refusals = self.set_refusals as u64,
                     abandoned = self.set_waits_abandoned as u64,
-                    // What this accept may cost the loop at most (#658): the bound sends a statement
-                    // the price refused, so the wait is bounded by the loop's own patience and the
-                    // save is given up on when it does not cross. A leg reading a stall off its log
-                    // reads this number first.
-                    patience_ms = set_write_hold_wait(self.cfg.position_persist_interval)
-                        .as_millis() as u64,
+                    // What this accept cost the loop at most (#658): the bound sends a statement the
+                    // price refused, so the wait is bounded — by the loop's own save budget, doubled
+                    // per attempt this set has already been given up on. A leg reading a stall off its
+                    // log reads this number first.
+                    patience_ms = patience.as_millis() as u64,
                     held_ms = self
                         .set_held_since
                         .map_or(0, |since| since.elapsed().as_millis() as u64),
@@ -1071,6 +1077,10 @@ impl Engine {
             self.set_held_since = None;
             self.set_refusals = 0;
             self.set_held_logged = false;
+            // The escalation's clock is per owed set, like the refusal streak above: a set that
+            // finally crossed the link starts the next one's first attempt at the loop's own budget
+            // again, not at the ceiling the last one escalated to.
+            self.set_waits_abandoned = 0;
             // What the row holds, which `save_position` has just measured and read back byte for byte:
             // `persisted`'s set is the one later saves carry forward when the position is held below
             // the boundary (ruling 6).
