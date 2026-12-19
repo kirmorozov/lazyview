@@ -1098,6 +1098,32 @@ fn the_full_rate_rule_bounds_rebuilds_by_the_flushes_that_start_them() {
         "the row must name the view and the rate it ran at: {}",
         row.detail
     );
+    assert!(
+        row.detail.contains("per flush"),
+        "and the unit that does not move with the host's speed, the one #357's number has to be \
+         read in: {}",
+        row.detail
+    );
+    // The per-view column of the `## views` table reads the same totals, not the last window's
+    // number: the table describes the run.
+    assert!(
+        l.full_rate_per_1k(VIEW)
+            .is_some_and(|r| (r - 6.0).abs() < 0.01),
+        "24 rebuilds over the judged window's 4,000 transactions is 6.0 per 1k: {:?}",
+        l.full_rate_per_1k(VIEW)
+    );
+    l.judge_full_rate(VIEW, 27, 250, 4900, quiet); // a window with little in it: 2 rebuilds, 400 txns
+    assert!(
+        l.full_rate_per_1k(VIEW)
+            .is_some_and(|r| (r - 5.909).abs() < 0.01),
+        "the run's rate is its judged totals (26 rebuilds over 4,400 txns), not the last window's \
+         5.0 per 1k: {:?}",
+        l.full_rate_per_1k(VIEW)
+    );
+    assert!(
+        l.full_rate_per_1k(SECOND).is_none(),
+        "a view the rule never judged has no rate to report, which the column prints as `-`"
+    );
     let empty = Ledger::default().full_refresh_row();
     assert!(
         empty.detail.contains("judgeable"),

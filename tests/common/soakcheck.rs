@@ -970,6 +970,21 @@ impl Ledger {
         FullRate::Unjudged(why)
     }
 
+    /// The rate of one `mode = full` view over the windows [`Self::judge_full_rate`] judged, or
+    /// `None` when none of them was. The report's per-view column reads this rather than the last
+    /// window's number: a row of the run's `## views` table is a statement about the run.
+    pub fn full_rate_per_1k(&self, key: &str) -> Option<f64> {
+        let t = self.full_rate.get(key)?;
+        if t.windows == 0 {
+            return None; // nothing judged: the rate of the unjudged windows is not a measurement
+        }
+        Some(if t.txns > 0 {
+            t.rebuilds as f64 * 1000.0 / t.txns as f64
+        } else {
+            0.0
+        })
+    }
+
     /// The `## views` companion row of [`Self::judge_full_rate`]: the rate each `mode = full` view
     /// of the current engine actually ran at, over the windows the rule judged. It reports and
     /// never gates — a window over the bound twice in a row is a failed check inside
@@ -982,9 +997,17 @@ impl Ledger {
             .iter()
             .filter(|(_, t)| t.windows > 0)
             .map(|(key, t)| {
+                // Both normalizations #357 was written in: per 1k transactions, the unit the issue
+                // used, and per flush, the one that does not move with the host's speed.
+                let per_flush = if t.flushes > 0 {
+                    t.rebuilds as f64 / t.flushes as f64
+                } else {
+                    0.0
+                };
                 format!(
                     "{key}: {:.1} whole-view rebuilds per 1k txns over {} judged window(s) \
-                     ({} rebuilds in {} flushes, peak {:.2} rebuilds per flush, {} over the bound)",
+                     ({} rebuilds in {} flushes, {:.2} per flush, peak {:.2} per flush, {} over \
+                     the bound)",
                     if t.txns > 0 {
                         t.rebuilds as f64 * 1000.0 / t.txns as f64
                     } else {
@@ -993,6 +1016,7 @@ impl Ledger {
                     t.windows,
                     t.rebuilds,
                     t.flushes,
+                    per_flush,
                     t.peak_per_flush,
                     t.violations,
                 )
@@ -1277,7 +1301,7 @@ async fn check_once(
         let key = format!("{}@{}", v.name, v.target);
         match ledger.judge_full_rate(&key, v.whole_view_refreshes, flushes, txns, quiet) {
             FullRate::Unjudged(why) => rate_notes.push(format!("{key} {why}")),
-            FullRate::Ok { per_1k, .. } => v.whole_view_refreshes_per_1k = Some(per_1k),
+            FullRate::Ok { .. } => {}
             FullRate::Over {
                 rebuilds,
                 flushes: window,
@@ -1286,7 +1310,6 @@ async fn check_once(
                 per_1k,
                 consecutive,
             } => {
-                v.whole_view_refreshes_per_1k = Some(per_1k);
                 let named = format!(
                     "the full-mode view {key} rebuilt {rebuilds} times in the {window} flushes of \
                      this window ({per_1k:.1} per 1k txns), where {window} flushes, {approved} \
@@ -1306,6 +1329,9 @@ async fn check_once(
                 }
             }
         }
+        // The column of the `## views` table is the run's rate over the windows the rule judged, not
+        // this window's — that table describes the run, and the window's own number is in the note.
+        v.whole_view_refreshes_per_1k = ledger.full_rate_per_1k(&key);
     }
     // (6) lag, (7) memory, (8) the log scan (this engine's current log; the soak keeps every
     // start's path in a Vec and scans them all, S3.4).
