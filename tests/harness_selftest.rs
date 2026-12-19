@@ -1023,8 +1023,10 @@ fn selftest_engineproc_kill_points_seeded() {
 /// The sampler against the kernel's own accounting for **one** process: `VmHWM` is what `time -v`
 /// prints as maximum resident set size and `utime+stime` what it prints as user+system (both come
 /// from `getrusage`'s source), so the sampled peak RSS has to land within 5 % of the peak the kernel
-/// recorded. GNU `time` is compared as well when the host has it — it is not installed here, and a
-/// host without it still gets the kernel's numbers, which are the same ones. `sort` on a seeded file:
+/// recorded. GNU `time` is compared as well when the host has it; a host without it still gets the
+/// kernel's numbers (the same ones `time -v` reports), and the missing `time -v` leg is a **loud**
+/// skip — a visible `SKIP` line that `LAZYVIEW_TEST_STRICT` or CI turns red rather than a captured
+/// note that reads green (#407). `sort` on a seeded file:
 /// deterministic, and it holds megabytes in memory, so a 5 % band says something.
 ///
 /// The window is sized by **work**, not by the runner: the sampler takes one sample per interval, so a
@@ -1183,10 +1185,27 @@ fn selftest_engineproc_sampler_vs_time() {
             t.max_rss_kib
         );
     } else {
-        println!(
-            "NOTE: /usr/bin/time (GNU time) is not on this host: the kernel's own VmHWM and \
-                  utime+stime were compared, which is what `time -v` reports"
-        );
+        // The leg that compares against `time -v` ran nowhere: it used to print a captured NOTE
+        // and count as green, which is #407's own class (a self-test that does not self-test)
+        // living on the other side of the band. The skip is now the loud kind, the shape
+        // `skip_multi` and the gate above `selftest_engineproc_finished_time_run` use: visible on
+        // the real stderr where the job's skip guard (#285) reads it, refused by
+        // `LAZYVIEW_TEST_STRICT` covering this test, and refused outright on CI — CI runs
+        // ubuntu-24.04, which has GNU `time`, so a CI runner that cannot find it has broken
+        // under the test, and that is a red rather than a silently missing leg. The kernel's own
+        // numbers above are asserted either way.
+        let why = "/usr/bin/time (GNU time) is not usable here (missing, or `-v /bin/true` does \
+                   not exit 0): the cpu/vmhwm cross-check against `time -v` did not run (CI runs \
+                   ubuntu-24.04, which has it)";
+        if std::env::var("CI")
+            .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false" | "FALSE" | "no"))
+        {
+            panic!(
+                "selftest_engineproc_sampler_vs_time: {why}; on CI this leg must run — a runner \
+                 without GNU time is the runner breaking, not a reason to skip"
+            );
+        }
+        skip_scenario("selftest_engineproc_sampler_vs_time", why);
     }
     engineproc::measured(format!(
         "sampler-test harness peak RSS {} MiB (cap: well under 500)",
