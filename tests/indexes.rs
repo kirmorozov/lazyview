@@ -14238,7 +14238,7 @@ fn idx_late_dup_killed_build_is_not_a_failure() {
         // must SHOW that answer in its log one way (the ERROR of a recorded refusal, red today) or
         // the other (the INFO of the re-read that forgets it, green after the fix) — a run where
         // the duplicate never happened proves nothing and must not pass.
-        let dup_said = {
+        {
             let log = p.log_path.clone();
             wait_until("the server answered the duplicate to the engine", t_ready(), || {
                 let log = log.clone();
@@ -14247,8 +14247,8 @@ fn idx_late_dup_killed_build_is_not_a_failure() {
                     Ok(t.contains("1061") && t.contains("i_total"))
                 }
             })
-            .await;
-        };
+            .await?;
+        }
         // (c) the view ends WITHOUT a verdict on the declaration: the index on the table, nothing
         // failed, nothing owed, no ERROR naming it. Every wait ends on an observable at ≤50 ms polls.
         let judged = async {
@@ -14286,7 +14286,6 @@ fn idx_late_dup_killed_build_is_not_a_failure() {
             Ok::<_, anyhow::Error>(())
         };
         let r = judged.await;
-        dup_said?;
         p.stop()?;
         r
     });
@@ -14424,7 +14423,6 @@ fn idx_late_dup_online_log_overflow_stays_pending() {
 /// no ERROR names it, the episode is said exactly ONCE (a WARN naming the setting), and once the
 /// writes stop the next attempt builds it and the records go clean.
 async fn overflow_leg(ctx: &Arc<Ctx>, db: &Db, eng: &mut Engine, sc: &mut Conn) -> Result<()> {
-    const V: &str = "busy_v";
     use std::sync::atomic::{AtomicBool, Ordering};
     let stop = Arc::new(AtomicBool::new(false));
     let mut writer = db.conn().await?;
@@ -14442,60 +14440,13 @@ async fn overflow_leg(ctx: &Arc<Ctx>, db: &Db, eng: &mut Engine, sc: &mut Conn) 
         }
         Ok::<_, anyhow::Error>(())
     });
-    let judged = async {
-        // The declaration arrives while the table is already being written.
-        append_statement(sc, V, "CREATE INDEX i_g ON busy_v (g)").await?;
-        // The premise: the SERVER answered 1799 (its message names the setting). Today the reason
-        // rides the failed record's ERROR; after the fix it rides the episode's WARN. Either way,
-        // a run where 1799 never happened proves nothing and must not pass.
-        let log = eng.log_path.clone();
-        wait_until("the server answered 1799 while the table was written to", Duration::from_secs(240), || {
-            let log = log.clone();
-            async move {
-                Ok(std::fs::read_to_string(&log)
-                    .unwrap_or_default()
-                    .contains("innodb_online_alter_log_max_size"))
-            }
-        })
-        .await?;
-        // While the table is too hot to build online, the index is OWED, not failed.
-        let mut c = sc;
-        let failed = failed_record(&mut c, V, "source").await?;
-        ensure!(
-            failed.is_empty(),
-            "#809: an online-log overflow (1799) was recorded as a permanent refusal of the \
-             declaration: {failed:?}"
-        );
-        let pending = pending_record(&mut c, V, "source").await?;
-        let owed = match &pending {
-            Some(Some(text)) => text.contains("i_g"),
-            _ => false,
-        };
-        ensure!(
-            owed,
-            "#809: the index whose build overflowed the online ALTER log is not owed as PENDING: \
-             {pending:?}"
-        );
-        let n = failed_error_lines(&log, "i_g")?;
-        ensure!(n == 0, "#809: {n} ERROR line(s) recorded `i_g` as a failed declaration");
-        let w = warn_lines(&log, "innodb_online_alter_log_max_size")?;
-        ensure!(
-            w == 1,
-            "#809: the overflow episode must be said ONCE as a WARN naming the setting to raise, \
-             saw {w}"
-        );
-        // The view keeps serving: ready, with its rows.
-        let rows = view_state(&mut c, V).await?;
-        ensure!(rows.iter().any(|r| r.state == "ready"), "the view left `ready` over a 1799: {rows:?}");
-        // The writes stop: the paused attempt comes back (the pause is the engine's own, bounded by
-        // the case's `lock_wait_s = 2`) and builds it; both records go clean.
-        Ok::<_, anyhow::Error>(())
-    };
-    let r = judged.await;
+    let log = eng.log_path.clone();
+    let r = overflow_judge(ctx, sc, &log).await;
     stop.store(true, Ordering::Relaxed);
     writer_task.await??;
     r?;
-    let log = eng.log_path.clone();
+    // The writes stopped: the paused attempt comes back (the pause is the engine's own, the first
+    // one bounded by the case's `lock_wait_s = 2`) and builds it; both records go clean.
     wait_until("the index is built once the writes stop", Duration::from_secs(300), || {
         let log = log.clone();
         async move {
@@ -14505,12 +14456,66 @@ async fn overflow_leg(ctx: &Arc<Ctx>, db: &Db, eng: &mut Engine, sc: &mut Conn) 
         }
     })
     .await?;
-    let mut c = sc;
-    let there = myf_idx(&mut c, V).await?.iter().any(|i| i.0 == "i_g");
+    let there = myf_idx(sc, "busy_v").await?.iter().any(|i| i.0 == "i_g");
     ensure!(there, "the index never got onto the table after the writes stopped");
-    let failed = failed_record(&mut c, V, "source").await?;
+    let failed = failed_record(sc, "busy_v", "source").await?;
     ensure!(failed.is_empty(), "#809: a 1799 stayed in the failed record: {failed:?}");
-    let pending = pending_record(&mut c, V, "source").await?;
+    let pending = pending_record(sc, "busy_v", "source").await?;
     ensure!(matches!(pending, None | Some(None)), "#809: the built index stayed owed: {pending:?}");
+    Ok(())
+}
+
+/// From the declaration arriving to the one judged while the table is still hot: the server's 1799
+/// seen in the log (premise), and what the engine must meanwhile say about the index — owed, never
+/// failed, said once.
+async fn overflow_judge(ctx: &Arc<Ctx>, sc: &mut Conn, log: &std::path::Path) -> Result<()> {
+    const V: &str = "busy_v";
+    // The declaration arrives while the table is already being written.
+    append_statement(sc, V, "CREATE INDEX i_g ON busy_v (g)").await?;
+    // The premise: the SERVER answered 1799 (its message names the setting). Today the reason
+    // rides the failed record's ERROR; after the fix it rides the episode's WARN. Either way,
+    // a run where 1799 never happened proves nothing and must not pass.
+    wait_until(
+        "the server answered 1799 while the table was written to",
+        Duration::from_secs(240),
+        || {
+            let log = log.to_path_buf();
+            async move {
+                Ok(std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains("innodb_online_alter_log_max_size"))
+            }
+        },
+    )
+    .await?;
+    ctx.log("1799 seen from the server: judging the records while the table is still hot");
+    // While the table is too hot to build online, the index is OWED, not failed.
+    let failed = failed_record(sc, V, "source").await?;
+    ensure!(
+        failed.is_empty(),
+        "#809: an online-log overflow (1799) was recorded as a permanent refusal of the \
+         declaration: {failed:?}"
+    );
+    let pending = pending_record(sc, V, "source").await?;
+    let owed = matches!(&pending, Some(Some(text)) if text.contains("i_g"));
+    ensure!(
+        owed,
+        "#809: the index whose build overflowed the online ALTER log is not owed as PENDING: \
+         {pending:?}"
+    );
+    let n = failed_error_lines(log, "i_g")?;
+    ensure!(n == 0, "#809: {n} ERROR line(s) recorded `i_g` as a failed declaration");
+    let w = warn_lines(log, "innodb_online_alter_log_max_size")?;
+    ensure!(
+        w == 1,
+        "#809: the overflow episode must be said ONCE as a WARN naming the setting to raise, \
+         saw {w}"
+    );
+    // The view keeps serving: ready, with its rows.
+    let rows = view_state(sc, V).await?;
+    ensure!(
+        rows.iter().any(|r| r.state == "ready"),
+        "the view left `ready` over a 1799: {rows:?}"
+    );
     Ok(())
 }
