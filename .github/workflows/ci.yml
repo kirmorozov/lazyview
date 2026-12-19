@@ -5204,6 +5204,30 @@ jobs:
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_source_pause 2>&1 | tee "$LV_TEST_LOGS/soak-pause.log"
           grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
             || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
+      - name: soak XA writer legs (#575)
+        # The four XA writer tests of #575 (the retried collision, the mid-XA crash, the writer-start
+        # sweep, and the privilege contract that provisions it) run NOWHERE else in CI: the two steps
+        # above filter to soak_smoke_30m and soak_source_pause, and no other job runs the soak binary.
+        # That is how the issue came back once already. This step is also where the XA privilege
+        # contract is pinned on the real server: the sweep and the probe both read what `XA RECOVER`
+        # answers (MySQL gates it on the dynamic XA_RECOVER_ADMIN, MariaDB on RELOAD), and
+        # LAZYVIEW_TEST_STRICT=soak_xa_ (#407) refuses a skipped leg outright — so an account that
+        # loses what its grant carried is a red check here, never a green SKIP line.
+        # The four take seconds (no soak window: two crafted branches, one KILL, one sweep).
+        if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_TEST_STRICT: soak_xa_
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_xa_ 2>&1 | tee "$LV_TEST_LOGS/soak-xa.log"
+          grep -q "^test result: ok\. 4 passed" "$LV_TEST_LOGS/soak-xa.log" \
+            || { echo "::error::the #575 XA writer legs did not run and pass (4 tests expected)"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

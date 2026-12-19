@@ -835,6 +835,14 @@ src/lib.rs                               base lts
 # is the index build of a FIRST build on a PostgreSQL TARGET — the statements the new shadow table
 # receives while an unrelated transaction holds an older snapshot — and a MySQL cell has no PostgreSQL
 # server for it at all, so there it could only print a SKIP that STRICT=idx_ turns red.
+# The four XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the mid-XA crash,
+# the writer-start sweep, and the privilege contract that provisions it) are a `soak` leg, not the
+# binary's `* cells` default: no cell runs the soak binary (the two bounded soaks are the soak-pr
+# job's steps by name), and the third step of that job — ci.yml "soak XA writer legs (#575)" — is
+# where the XA privilege contract is pinned on the live server (MySQL gates `XA RECOVER` on the
+# dynamic XA_RECOVER_ADMIN, MariaDB on RELOAD): the sweep test SKIPS and the privilege test FAILS
+# by name when the account lacks it, and the step's LAZYVIEW_TEST_STRICT=soak_xa_ (#407) turns that
+# skip red, so a provisioning change that drops the privilege can never read green.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -854,6 +862,7 @@ chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
 soak                soak_source_pause                               soak
+soak                soak_xa_                                        soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 binlog_stream       *                                               cells cluster
