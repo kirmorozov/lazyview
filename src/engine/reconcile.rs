@@ -936,7 +936,9 @@ impl Engine {
                         }
                     }
                 }
-                Err(e) if target::decls::is_mdl_wait(&e) || target::decls::is_online_log_full(&e) => {
+                Err(e)
+                    if target::decls::is_mdl_wait(&e) || target::decls::is_online_log_full(&e) =>
+                {
                     // A lock wait and a full online ALTER log (#809) are both moments: the index is
                     // owed, paused, and said about once — never an error of the round.
                     debug!(view = %job.name, target = %t, "declared index reconcile waits to be built: {e:#}");

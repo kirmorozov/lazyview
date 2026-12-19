@@ -1736,8 +1736,7 @@ pub(crate) fn is_duplicate_name(e: &anyhow::Error) -> bool {
                 _ => None,
             })
             .is_some_and(|code| code == 1061)
-            || c
-                .downcast_ref::<tokio_postgres::Error>()
+            || c.downcast_ref::<tokio_postgres::Error>()
                 .and_then(|p| p.code())
                 .is_some_and(|code| code == &tokio_postgres::error::SqlState::DUPLICATE_TABLE)
     })
@@ -3812,7 +3811,10 @@ mod tests {
         // calls a verdict, so an ADD that does not ask the table again before that question is
         // asked would bury a declaration the table contradicts. 1799 is not a verdict at all.
         assert!(is_refusal(&dup), "1061 reaches the verdict class by code");
-        assert!(!is_refusal(&full), "1799 is transient by nature, not a verdict");
+        assert!(
+            !is_refusal(&full),
+            "1799 is transient by nature, not a verdict"
+        );
         assert!(is_refusal(&verdict), "and a real refusal stays one");
         // An error that is not the server's answer at all (a lost link) is never either.
         let lost = anyhow::Error::new(mysql_async::Error::Io(std::io::Error::other("gone")));
