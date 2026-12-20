@@ -2,7 +2,7 @@
 use crate::accumulate::{KeySet, UnitSet};
 use crate::analyze::ViewPlan;
 use crate::binlog::Position;
-use crate::engine::connect::{server_gone, SourceConn};
+use crate::engine::connect::{server_gone, RoleConn};
 use crate::engine::fence::{is_leader_hold, XA_PIN_MAX};
 use crate::engine::lag::{
     pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
@@ -11,7 +11,7 @@ use crate::engine::lag::{
 use crate::engine::plan::{mode_name, pending_ids};
 use crate::engine::*;
 use crate::engine::{LiveRefresh, ShownState, Slot, WaitingFor};
-use crate::meta::{self, StateUpdate};
+use crate::meta::{self, MetaStore, StateUpdate};
 use crate::metrics::Metrics;
 use crate::otel;
 use crate::source::Cursor;
@@ -178,7 +178,7 @@ impl Engine {
     /// names once the new one says more than an error. `managed`: our table is in place under the
     /// name (a row that says so already keeps it).
     async fn write_row(
-        meta_conn: &mut SourceConn,
+        meta_conn: &mut RoleConn<MetaStore>,
         slots: &[Slot],
         key: &(String, String),
         row: &ShownState,
