@@ -1503,8 +1503,9 @@ impl BinlogReader {
             Item::Commit { .. }
             | Item::Statement { .. }
             | Item::XaEnd { .. }
-            | Item::XaPrepare { .. } => true,
-            Item::TableMap { .. } | Item::XaStart { .. } | Item::Incident { .. } => false,
+            | Item::XaPrepare { .. }
+            | Item::Incident { .. } => true,
+            Item::TableMap { .. } | Item::XaStart { .. } => false,
             // Returned above: no transaction of theirs is ever open here.
             Item::Heartbeat | Item::Other => false,
         };
@@ -1963,7 +1964,7 @@ impl Tracker {
                 return Err(maria::compressed_event_error(et, &self.pos));
             }
             ty::INCIDENT => Item::Incident {
-                pos: self.pos.clone(),
+                pos: self.boundary_here(),
             },
             // FORMAT_DESCRIPTION, PREVIOUS_GTIDS, ANONYMOUS_GTID, ROWS_QUERY, INTVAR, RAND,
             // USER_VAR, STOP, IGNORABLE, TRANSACTION_CONTEXT, VIEW_CHANGE, MariaDB ANNOTATE_ROWS

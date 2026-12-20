@@ -268,9 +268,11 @@ fn partial_plan() -> ViewPlan {
         units: vec![column("i", "id"), column("o", "id")],
         unit_in_projection: vec![Some(0), Some(1)],
         full_select: None,
-        query: crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
-            .unwrap()
-            .query,
+        query: Box::new(
+            crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
+                .unwrap()
+                .query,
+        ),
         written: vec![],
         semis: vec![],
         sql: Default::default(),
@@ -450,9 +452,11 @@ fn three_alias_plan(
         units: vec![column("i", "id"); unit_refs.len()],
         unit_in_projection: (0..unit_refs.len()).map(Some).collect(),
         full_select: None,
-        query: crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
-            .unwrap()
-            .query,
+        query: Box::new(
+            crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
+                .unwrap()
+                .query,
+        ),
         written: vec![],
         semis: vec![],
         sql: Default::default(),

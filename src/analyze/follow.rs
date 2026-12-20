@@ -132,7 +132,7 @@ pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool
             .map(|(e, name)| named(e.clone(), &name)),
     );
     s.selection = both(s.selection.as_ref(), keyed.then(keys_place));
-    let mut query = v.query.clone();
+    let mut query = Query::clone(&v.query);
     query.body = Box::new(SetExpr::Select(Box::new(s)));
     Statement {
         query,
@@ -271,11 +271,11 @@ pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
         .reduce(|a, b| binary(a, BinaryOperator::And, b));
     let weak = set.iter().any(|&a| v.aliases[a].lookup_where);
     let w = if weak {
-        &v.lookup_where
+        v.lookup_where.as_deref()
     } else {
-        &own.selection
+        own.selection.as_ref()
     };
-    units_of(v, from, both(w.as_ref(), exists))
+    units_of(v, from, both(w, exists))
 }
 
 /// `SELECT DISTINCT <partner>, <units> FROM <tables> WHERE <edges and filters> AND <keys>`: the
@@ -511,7 +511,7 @@ impl Lookup {
             head: format!("{} FROM ", units_of(v, vec![], None).query),
             from,
             own_where: own.selection.as_ref().map(Expr::to_string),
-            weak_where: v.lookup_where.as_ref().map(Expr::to_string),
+            weak_where: v.lookup_where.as_deref().map(Expr::to_string),
             semis: semis.collect(),
         }
     }

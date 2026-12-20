@@ -95,6 +95,17 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
         "# HELP lazyview_inflight_rows Rows read from the sources and not yet written to every target (concurrent refreshes).\n# TYPE lazyview_inflight_rows gauge\nlazyview_inflight_rows {}",
         m.inflight_rows_value()
     );
+    // #593: the build/swap population the write-pool gauge never sees. A build fills its shadow
+    // table and a swap renames a table on connections of their own, so while they run the write
+    // pool can read empty and yet the instance IS writing to a target; this is the number the
+    // at-rest proof of the chaos scenarios (#581) now requires beside the pool gauge, and what an
+    // operator reads to see what the build is writing right now. One hold per build/swap phase,
+    // never per row (`Metrics::hold_build_writes`).
+    let _ = writeln!(
+        out,
+        "# HELP lazyview_build_writes_in_flight Build and swap write phases in flight: 1 per build filling its shadow table or swap renaming a table on a target (their statements run on connections of their own and hold no supervisor write permit, so lazyview_supervisor_inflight does not see them; #593).\n# TYPE lazyview_build_writes_in_flight gauge\nlazyview_build_writes_in_flight {}",
+        m.build_writes_in_flight()
+    );
     let _ = writeln!(
         out,
         "# HELP lazyview_lag_bytes_held Estimated bytes of the keys kept for targets that are behind; compare it with the derived lag budget; the bound that acts is per target (lazyview_lag_keys_dropped counts the behind targets whose kept key sets were shed, so the streamed catch-up build fills the view instead; lazyview_lag_targets_released counts the behind targets released when even that build never landed and the reported position stopped waiting for them. Neither holds the binlog reader: only a building version over its byte budget does, and that wait is the build budget's, not a lagging target's).\n# TYPE lazyview_lag_bytes_held gauge\nlazyview_lag_bytes_held {}",
@@ -351,6 +362,43 @@ mod tests {
             text.contains("lazyview_liveness_limit_seconds 900\n"),
             "{text}"
         );
+    }
+
+    /// #593: the build/swap gauge renders what the guards hold NOW — `0` on an idle instance (an
+    /// absent series would let a scrape read rest for a build that is writing), the live count
+    /// while phases are held, and the count that is left when one releases. The guard, not the
+    /// render, owns the arithmetic: a phase that dies mid-write releases with its holder, which is
+    /// the same single-writer shape #599 established for `lazyview_inflight_rows`.
+    #[test]
+    fn prometheus_build_writes_gauge_follows_the_holds() {
+        let m = std::sync::Arc::new(Metrics::default());
+        let render = || prometheus(&m, &healthy(), &Settings::default());
+        assert!(
+            render().contains("lazyview_build_writes_in_flight 0\n"),
+            "an idle instance must publish the gauge as 0: {}",
+            render()
+        );
+        let _phase = m.hold_build_writes();
+        let also = m.hold_build_writes();
+        assert!(
+            render().contains("lazyview_build_writes_in_flight 2\n"),
+            "two phases in flight must read 2: {}",
+            render()
+        );
+        drop(also);
+        assert!(
+            render().contains("lazyview_build_writes_in_flight 1\n"),
+            "the released phase must leave the other counted: {}",
+            render()
+        );
+        // The guard's own drop is the way out; a phase that ends by leaving scope releases too.
+        {
+            let _scoped = m.hold_build_writes();
+            assert_eq!(m.build_writes_in_flight(), 2);
+        }
+        assert_eq!(m.build_writes_in_flight(), 1);
+        drop(_phase);
+        assert_eq!(m.build_writes_in_flight(), 0);
     }
 
     /// Every kind reaches the text an operator scrapes, and each on its own row (review R-7.2): a
