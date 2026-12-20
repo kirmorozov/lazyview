@@ -573,7 +573,7 @@ impl Engine {
         columns: u64,
     ) -> Result<Option<usize>> {
         if let Some(n) = self.shapes.get(&(key.clone(), columns)) {
-            return Ok(Some(*n));
+            return Ok(*n);
         }
         // One fresh read per (table, shape) until the next DDL clears the cache.
         self.catalog.invalidate(key);
