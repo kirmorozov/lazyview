@@ -3119,7 +3119,8 @@ async fn count_target_rows(db: &Db, view: &str) -> Result<i64> {
 ///    every wait below. Only *then* is the test's own lock on the status row released, so the save's
 ///    answer is produced by the server but never reaches lazyview.
 /// 3. While it is still holed: the loop must give up on the silent metadata round trip (the #549 /
-///    #554 liveness), the leadership beat must have noticed the silent lock and closed the write
+///    #554 liveness rule, or since #852 its statement deadline — see [`save_gave_up`]), the
+///    leadership beat must have noticed the silent lock and closed the write
 ///    gates (`leader_uncertain` climbs), and NOTHING may reach the target — no `mv_*` write, no whole
 ///    rebuild, the target's own table unchanged and the reported applied position kept inside the
 ///    window the silence allows — even as the trigger is driven again and again. A lone instance must
@@ -3130,7 +3131,13 @@ async fn count_target_rows(db: &Db, view: &str) -> Result<i64> {
 /// Fail-before (base `7d33fc0`, before #554 made the metadata role a `SourceConn`): the parked save
 /// is a raw, unbounded round trip on the silent endpoint, so step 3's "gave up on the silent metadata
 /// round trip" line never appears while holed — the RED, captured before healing exactly as #549's own
-/// scenario captures its RED. The no-write, gate-closed, applied-bounded and no-rebuild assertions are
+/// scenario captures its RED. Since #852 the give-up is the statement deadline (a save whose answer the
+/// black-holed link never returns fails at `target_timeout` as `its answer was lost`) rather than the
+/// probe's `stopped answering`: with the whole endpoint under the silence the leadership gate closes,
+/// `persist_position` is held from re-issuing, so the given-up-connection `stopped answering` line the
+/// sibling [`meta_blackhole_mid_position_save`] still sees never appears here, and only the deadline
+/// names the silence. [`save_gave_up`] accepts either wording; the raw round trip of base produced
+/// neither. The no-write, gate-closed, applied-bounded and no-rebuild assertions are
 /// invariants that hold on base and head alike.
 ///
 /// Why the reported position is bounded rather than frozen: the give-up at step 3 is what *ends* the
@@ -3261,30 +3268,36 @@ async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()>
     gate.disconnect().await.ok();
 
     // Two independent witnesses must appear while it is still holed: the loop gave up on the silent
-    // metadata round trip (#549 / #554), and the leadership beat closed the write gates on the silent
-    // lock. Neither is a target write, so they prove the engine noticed without writing anything.
+    // metadata round trip (the #549 / #554 liveness rule, or since #852 its statement deadline — see
+    // [`save_gave_up`]), and the leadership beat closed the write gates on the silent lock. Neither
+    // is a target write, so they prove the engine noticed without writing anything.
     let uncertain_before = ctr(&eng.metrics, "leader_uncertain");
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         eng.check_alive()?;
-        let done = log_lines_about(&log, SAVE, "stopped answering") > 0
-            && ctr(&eng.metrics, "leader_uncertain") > uncertain_before;
+        let done =
+            save_gave_up(&log, SAVE) && ctr(&eng.metrics, "leader_uncertain") > uncertain_before;
         if done || Instant::now() > until {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     ensure!(
-        log_lines_about(&log, SAVE, "stopped answering") > 0,
-        "{TAG}: the loop never gave up on the silent metadata round trip (no '{SAVE} ... stopped \
-         answering') while the whole endpoint was silent — the #554 liveness give-up is what ends the \
-         held refresh, and without it the run wedges on the unacknowledged save (the fail-before)"
+        save_gave_up(&log, SAVE),
+        "{TAG}: the loop never gave up on the silent metadata round trip (no '{SAVE} ...' line naming \
+         the silence: neither the liveness 'stopped answering' nor the #852 deadline 'its answer was \
+         lost') while the whole endpoint was silent — that give-up is what ends the held refresh, and \
+         without it the run wedges on the unacknowledged save (the fail-before)"
     );
     ensure!(
         ctr(&eng.metrics, "leader_uncertain") > uncertain_before,
         "{TAG}: the leadership gate never closed on the silent lock (leader_uncertain stayed at \
          {uncertain_before})"
     );
+    ctx.log(format!(
+        "the loop gave up on its silent metadata round trip: {}",
+        save_giveup_line(&log, SAVE)
+    ));
 
     // With the gates closed, drive the trigger again and again: nothing may reach the target while
     // the source and the lock are both silent. The source being silent means these rows cannot even
@@ -3995,6 +4008,54 @@ fn log_lines_about(log_path: &std::path::Path, target: &str, what: &str) -> usiz
     text.lines()
         .filter(|l| l.contains(target) && l.contains(what))
         .count()
+}
+
+/// Whether the loop gave up on the position save's silent metadata round trip, naming the silence.
+/// There are two honest give-ups to recognise on the metadata role, and this counts either one of
+/// them (each is the line `meta_failed` writes as `"{save}: {cause}"`):
+///
+///  - the #549 / #554 liveness rule — the `SourceConn`'s own probe of the endpoint found it silent,
+///    or a later round trip met the given-up connection (`not sent: ... given up when its endpoint
+///    stopped answering`), so the cause says `stopped answering`;
+///  - since #852 gave the metadata role a client-side **statement deadline** in place of that probe
+///    (`SourceConn::with_statement_deadline`, `src/engine/connect.rs:600`, wired at
+///    `src/engine/startup.rs:389`), a save whose answer the black-holed link never returns is an
+///    error at the deadline, whatever a fresh connection would answer — its cause says `its answer
+///    was lost`.
+///
+/// Both mean the loop ended the held refresh instead of wedging on the unacknowledged save, which is
+/// the property [`whole_endpoint_silent_mid_refresh`] proves. The fail-before (base `7d33fc0`, where
+/// the save was a raw unbounded round trip) produced NEITHER line, so accepting either keeps that RED
+/// honest. Streamed line by line: this is the log of a chaos run on a shared host, polled while the
+/// silence is armed.
+fn save_gave_up(log_path: &std::path::Path, save: &str) -> bool {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(log_path) else {
+        return false;
+    };
+    const GIVE_UP: [&str; 2] = ["stopped answering", "its answer was lost"];
+    std::io::BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| l.contains(save) && GIVE_UP.iter().any(|phrase| l.contains(phrase)))
+}
+
+/// The last line [`save_gave_up`] would have matched (the empty string when there is none): the
+/// witness, shown to the run's log so a reader sees WHICH give-up ended the held refresh, exactly as
+/// [`meta_blackhole_mid_position_save`] quotes its own. Streamed, like [`save_gave_up`].
+fn save_giveup_line(log_path: &std::path::Path, save: &str) -> String {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(log_path) else {
+        return String::new();
+    };
+    const GIVE_UP: [&str; 2] = ["stopped answering", "its answer was lost"];
+    let mut last = String::new();
+    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        if l.contains(save) && GIVE_UP.iter().any(|phrase| l.contains(phrase)) {
+            last = l;
+        }
+    }
+    last
 }
 
 /// The value of one `/metrics` series: `name{key="value"}` for a labelled gauge, `name` for a

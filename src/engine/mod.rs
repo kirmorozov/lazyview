@@ -57,8 +57,8 @@ mod stream;
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
 pub(crate) mod sweep;
 
-use self::connect::SourceConn;
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
+use self::connect::{HealBackoff, SourceConn};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
@@ -500,6 +500,13 @@ struct Slot {
     /// error in the view's state row), while a refused read never began, cost nothing, and says
     /// something an operator reads differently — the bound is acting, the view is not failing.
     whole_refusals: u32,
+    /// Whether this engine has already said [`crate::engine::sweep::note_whole_read_size`]'s line for
+    /// this view: the shape that makes it true is a property of the definition, and a Global view is
+    /// marked whole by any change of its tables, so a line per refresh would put a WARN behind every
+    /// binlog event of a busy view. Per slot, not per process, because a process runs several engines
+    /// (a test, a canary, a restart in place) and each of them owes the line to its own operator
+    /// again; per view, because the frequency is the counters' job and this line is the fact.
+    loud_global_read: bool,
     /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
     replan_after: bool,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
@@ -1298,6 +1305,11 @@ struct Engine {
     /// Source reads: lookups, refresh SELECTs, catalog. Every round trip runs while the source
     /// answers ([`SourceConn`], #542).
     src: SourceConn,
+    /// #845: the query role's connect backoff — who may dial [`Engine::heal_src`], and what it is
+    /// allowed to log while the source is away. `flush_deadline` reads it, so an unreachable source
+    /// costs the loop one wake a second and one connect per step of the ladder instead of one of
+    /// each per turn of the loop (the measured storm: 589 attempts in a second).
+    src_heal: HealBackoff,
     /// The metadata role: the position saves, the state rows, the definitions reads. Every round
     /// trip runs while its endpoint answers ([`SourceConn`], #549).
     meta: SourceConn,
