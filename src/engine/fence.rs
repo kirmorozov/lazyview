@@ -101,9 +101,9 @@ impl supervisor::LeaderGate for LeaderWriteGate {
             LeaderState::Fenced(why) => Err(anyhow!("fenced: {why}")),
             s if s.allows_writes() => Ok(()),
             // `Uncertain`, or an `Active` whose proof ran out before the lock task could say so.
-            _ => Err(anyhow!(
+            _ => Err(anyhow::Error::new(LeaderHold::said(format!(
                 "{endpoint}: {LEADER_HOLD_WORDS}: it has not answered a beat and has to be confirmed again"
-            )),
+            )))),
         }
     }
 }
@@ -143,10 +143,47 @@ pub(crate) fn leader_holds(state: &watch::Receiver<LeaderState>) -> bool {
 /// `Lag::failures` reports a peer that does not answer and takes it down at `LAG_MAX_FAILURES`, and a
 /// gate refusal is this process's own condition — a fenced instance whose builds are refused would
 /// otherwise report every healthy target it has down. Same shape as `target::is_lock_wait_timeout`.
+/// The words ride a typed [`LeaderHold`], and [`is_leader_hold`] matches it by **type**, never by
+/// scanning these words off the rendered chain: a `.context()` added anywhere on a refused path would
+/// otherwise bury the refusal under the outermost context and the hold would be counted as a target
+/// failure (the `pgsrc::stream::is_already_there` class of bug, fixed for that site by S3b).
 pub(crate) const LEADER_HOLD_WORDS: &str = "the leadership lock does not allow new writes";
 
+/// A write the leadership gate refused on this instance, made by the three refusing sites
+/// (the gate's `LeaderWriteGate::check`, the build task's `build::build_hold` and
+/// [`crate::mv::fill_hold`]).
+/// It exists so [`is_leader_hold`] can classify a refusal by downcast instead of by text: an
+/// `anyhow::Error` that only *contains* [`LEADER_HOLD_WORDS`] is a peer condition, not our own gate,
+/// and must not be held from the target-failure count. `Display` is today's exact words (each site
+/// passes the whole line it always said), so logs and state rows read the same as before. Same shape
+/// as [`crate::target::SwapLockWait`], which [`crate::target::is_lock_wait_timeout`] walks the chain
+/// for.
+#[derive(Debug)]
+pub(crate) struct LeaderHold {
+    /// The whole refusal line the site says today; it opens with [`LEADER_HOLD_WORDS`], which the
+    /// engine's test `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds, so the
+    /// sites cannot drift from the operator's wording without failing a unit test.
+    line: String,
+}
+
+impl LeaderHold {
+    /// A refusal whose line the refusing site has already said verbatim, so the one log line still
+    /// names what the gate held (which build, which fill, which target).
+    pub(crate) fn said(line: impl Into<String>) -> Self {
+        Self { line: line.into() }
+    }
+}
+
+impl std::fmt::Display for LeaderHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.line)
+    }
+}
+
+impl std::error::Error for LeaderHold {}
+
 pub(super) fn is_leader_hold(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.to_string().contains(LEADER_HOLD_WORDS))
+    e.chain().any(|c| c.downcast_ref::<LeaderHold>().is_some())
 }
 
 /// Publishes the state unless it already says that, so a beat that changes nothing wakes nobody.
@@ -1699,18 +1736,18 @@ pub(super) mod lock_task_tests {
     /// Our own gate refusing is not a peer that does not answer, and the difference is policy, not
     /// wording: a hold leaves `Lag::failures` alone (which reports a target down at
     /// `LAG_MAX_FAILURES`), so a fenced instance cannot report every healthy target it maintains down.
-    /// The match is by these words, so the messages that stop a build or a fill are built by the one
-    /// function that says them ([`crate::mv::fill_hold`], and the build task's own refusal) and are
-    /// asserted against them HERE: a rewording that drops the words fails a unit test, not the next
-    /// run whose lagging target gets blamed for its own engine's fence.
+    /// The match is by **type** — every refusal is a typed [`LeaderHold`] the one function that says
+    /// them makes ([`crate::mv::fill_hold`] and the build task's `build::build_hold`, and the gate's
+    /// own `LeaderWriteGate::check`) — so the refusal still classifies when `.context()` is stacked
+    /// on its path, which a text matcher on the outermost `Display` missed (the S3b class of bug). It
+    /// is asserted against these words HERE too: a rewording that drops them fails a unit test, not the
+    /// next run whose lagging target gets blamed for its own engine's fence.
     #[test]
     pub(crate) fn our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer() {
         for msg in [
             crate::mv::fill_hold("w_x", "is left to the instance that holds the lock"),
             crate::mv::fill_hold("w_x", "stopped after 4096 row(s)"),
-            anyhow::anyhow!(
-                "{LEADER_HOLD_WORDS}; the build of `w_x` is left to the instance that holds the lock"
-            ),
+            crate::engine::build::build_hold("w_x"),
             // The refresh supervisor's writes ask the same gate, and wrap its answer.
             LeaderWriteGate {
                 state: watch::channel(LeaderState::Uncertain).1,
@@ -1718,12 +1755,41 @@ pub(super) mod lock_task_tests {
             .check("t1")
             .expect_err("nothing is written on an unproven lock")
             .context("writing to target t1"),
+            // Wrapped in the two `.context()` layers a real build stacks on a held fill or a refused
+            // prepare: `to_string()` sees only the outermost context, which is exactly how main's text
+            // matcher lost the refusal and counted a healthy target's own gate as its failure.
+            crate::mv::fill_hold("w_x", "stopped after 4096 row(s)")
+                .context("filling the shadow table on target t1")
+                .context("the build of `w_x`"),
+            crate::engine::build::build_hold("w_x")
+                .context("preparing the build on target t1")
+                .context("building the view"),
         ] {
-            assert!(is_leader_hold(&msg), "a gate refusal must read as a hold: {msg:#}");
+            assert!(
+                is_leader_hold(&msg),
+                "a gate refusal must read as a hold: {msg:#}"
+            );
+        }
+        // The type carries the classification, but the line still says today's words, so a log or a
+        // state row reads the same to the operator as before.
+        for said in [
+            crate::mv::fill_hold("w_x", "stopped after 4096 row(s)"),
+            crate::engine::build::build_hold("w_x"),
+        ] {
+            assert!(
+                said.to_string().contains(LEADER_HOLD_WORDS),
+                "the refusal still says the shared words: {said}"
+            );
         }
         for msg in [
             anyhow::anyhow!("connect to t1 timed out after 2000 ms"),
             anyhow::anyhow!("the lock session is gone; rejoin before beating it"),
+            // A lookalike that only COPIES our words: the classifier is a downcast now, so matching
+            // these words by text is gone — a peer that merely happens to say them is not held, and a
+            // real target failure can no longer hide behind them.
+            anyhow::anyhow!(
+                "{LEADER_HOLD_WORDS}; the build of `w_x` is left to the instance that holds the lock"
+            ),
         ] {
             assert!(!is_leader_hold(&msg), "{msg} is not our gate saying no");
         }

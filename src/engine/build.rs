@@ -7,7 +7,7 @@ use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
-use crate::engine::fence::{is_leader_hold, leader_holds, LEADER_HOLD_WORDS};
+use crate::engine::fence::{is_leader_hold, leader_holds, LeaderHold, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
 use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
@@ -57,6 +57,19 @@ impl BuildDone {
             }
         }
     }
+}
+
+/// The build task's own refusal to start `{name}`: this instance's leadership lock is not
+/// confirmed, so the build is left to the instance that holds it. A typed [`LeaderHold`] so
+/// [`is_leader_hold`] classifies it by **type** (the fill's own refusal is [`crate::mv::fill_hold`],
+/// and the refresh supervisor's write ops ask the same gate through `supervisor::LeaderGate`), and
+/// `Display` is today's exact words so the state row and the log read the same as before. The
+/// engine's test `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds these words
+/// so this site cannot drift from the operator's wording.
+pub(super) fn build_hold(name: &str) -> anyhow::Error {
+    anyhow::Error::new(LeaderHold::said(format!(
+        "{LEADER_HOLD_WORDS}; the build of `{name}` is left to the instance that holds the lock"
+    )))
 }
 
 impl Engine {
@@ -2652,13 +2665,7 @@ pub(super) async fn build_task(
                 debug!(view = %name, target = %spec.target,
                     "build fill held: the leadership lock does not allow new writes; the build is \
                      left to the instance that holds the lock");
-                failed.push((
-                    spec.target.clone(),
-                    anyhow::anyhow!(
-                        "{}; the build of `{name}` is left to the instance that holds the lock",
-                        LEADER_HOLD_WORDS
-                    ),
-                ));
+                failed.push((spec.target.clone(), build_hold(&name)));
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, target_timeout, Some(target_lock_wait), &metrics).await {
