@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use super::oracle::{Kind, ViewSpec};
 use super::workload::{run_txn, sweep_prepared_xa_branches, Gen, Sizes, Txn};
-use super::{exec, q, Db};
+use super::{exec, q, txn, Db};
 
 /// `NULL` with probability `p`, else the (lazily evaluated) value (the `workload.rs:21` shape).
 macro_rules! opt {
@@ -401,6 +401,69 @@ fn all_soak_views() -> Vec<ViewSpec> {
 // Ids and values
 // ---------------------------------------------------------------------------------------------
 
+/// The id range a scenario's **bulk block** writes into (`chaos.rs`'s `items_txn`): above anything
+/// the paced writers reach. Their pickers only ever range over the allocators below (`entity`,
+/// `item`: `1..=SoakIds::max`), which count up from the seed data and stay orders of magnitude
+/// below `i64::from(i32::MAX)` for the whole 72 h the soak may run (§5) — so a bulk id is one no
+/// writer can name. Same convention and same reason as `soakchaos.rs`'s `BLOCK_ID_BASE`: an id a
+/// writer *can* name is an id it can lock a gap around while the transaction that inserts it is
+/// still open, which is the deadlock of issue #640.
+pub const BULK_BASE: i64 = 2_000_000_000;
+
+/// How many `entities` rows a schema gives its bulk blocks ([`bulk_entities`]): a block's items
+/// cycle over these, so it sits on a handful of `items.k_entity` ranges of its own instead of the
+/// seeded entities' the paced writers fight over (issue #640).
+pub const BLOCK_ENTITIES: i64 = 21;
+
+/// The `entities` rows a schema's bulk blocks hang their items on, written **with the schema** and
+/// never again ([`SoakIds::bulk_entity`] is `0` until this runs).
+///
+/// Fixture time is the whole point (issue #640). The block used to insert them itself, in the same
+/// transaction as its `items` rows, and in the scenarios that park one target while watching a
+/// healthy one that is what killed the case: `entities` is what `w_global_entities` aggregates
+/// (`COUNT(*)`, `SUM(amount)`, `MIN(grp)`, `MAX(weight)`, no `GROUP BY`), so a write to it makes the
+/// engine recompute that one row from the source and write it to EVERY target — including the one
+/// parked on a test lock or black-holed — and the flush waits there past
+/// `LAZYVIEW_TARGET_TIMEOUT_MS`, so the healthy target took the change only after the dead one's
+/// fence had run out (`chaos_tgt_lost_write_holds_no_healthy_target`: 8 runs out of 8). Rows that
+/// already exist when the fault is armed cost the engine nothing extra.
+///
+/// [`setup_soak`] is the only caller: every schema has these rows before a scenario starts, and a
+/// fixture built some other way and then run through `chaos.rs`'s `items_txn` panics there rather
+/// than quietly writing items no inner-join view can see.
+async fn bulk_entities(c: &mut Conn, ids: &SoakIds) -> Result<()> {
+    if ids.bulk_entity.load(Ordering::SeqCst) != 0 {
+        return Ok(()); // the schema already has them
+    }
+    // Deterministic values, the way the seed rows are: a literal `created_at`, not `NOW(6)`, so two
+    // schemas from one seed stay identical (`soak_workload_is_deterministic`). `state` is one of the
+    // writers' own values and `weight` non-NULL, because `w_total_amount` takes `MAX(e.weight)` and
+    // the chained `w_chain_a` groups by `e.state`; `grp` is a seeded group, because
+    // `w_item_entity_grp` inner-joins `groups` on it.
+    let rows: Vec<String> = (0..BLOCK_ENTITIES)
+        .map(|k| {
+            format!(
+                "({e}, {grp}, 'blk', {amount:.2}, 'open', {weight:.1}, '2026-01-01 00:00:00.000000')",
+                e = BULK_BASE + 1 + k,
+                grp = (k % ids.groups.max(1)) + 1,
+                amount = (k * 700 % 50_000) as f64 / 100.0,
+                weight = (k % 5) as f64 + 0.5,
+            )
+        })
+        .collect();
+    let mut stmts = Vec::new();
+    chunked_insert(
+        &mut stmts,
+        "INSERT INTO entities (id, grp, kind, amount, state, weight, created_at)",
+        rows,
+    );
+    txn(c, &stmts, false).await?;
+    // Only once the rows are in: a schema that failed here stays at `0`, and `items_txn` refuses it
+    // instead of writing items that join to nothing.
+    ids.bulk_entity.store(BULK_BASE + 1, Ordering::SeqCst);
+    Ok(())
+}
+
 /// Fresh-id allocators shared by concurrent writers (the `workload.rs:422` shape): an id from an
 /// allocator never collides with another writer's, so only *seed* ids are ever re-created by key
 /// (`seed_entities` / `seed_items` / `seed_sets`).
@@ -415,6 +478,13 @@ pub struct SoakIds {
     pub groups: i64,
     pub entity: AtomicI64,
     pub item: AtomicI64,
+    /// `entities` ids of a scenario's bulk block, from [`BULK_BASE`]: the block's items join to
+    /// these, and the writers' `entity` picker never reaches them. `0` until [`bulk_entities`]
+    /// creates the rows with the schema — `chaos.rs`'s `items_txn` asserts on that.
+    pub bulk_entity: AtomicI64,
+    /// `items.id` of the same block, from [`BULK_BASE`]: the rows a writer's `item` picker cannot
+    /// name, which is the half of the island that keeps `items.PRIMARY` out of the crossing.
+    pub bulk_item: AtomicI64,
     pub link_seq: AtomicI64,
     pub tag_seq: AtomicI64,
     pub group: AtomicI64,
@@ -438,6 +508,15 @@ pub struct SoakIds {
 }
 
 impl SoakIds {
+    /// The `entities` base of the schema's bulk block, or `None` until [`bulk_entities`] has run —
+    /// `chaos.rs`'s `items_txn` refuses a schema that has none.
+    pub fn bulk_ent0(&self) -> Option<i64> {
+        match self.bulk_entity.load(Ordering::SeqCst) {
+            0 => None,
+            e => Some(e),
+        }
+    }
+
     /// One fresh id. The counter always holds the **next free value**, and `fetch_add` answers with
     /// the value it *had*, so the value it returns is the one to write: adding a `+ 1` of your own
     /// leaves the block's last id in the range the next caller is still handed (#229 for `items`,
@@ -527,6 +606,11 @@ pub async fn setup_soak(db: &Db, seed: u64, s: Sizes) -> Result<Arc<SoakIds>> {
     for st in &stmts {
         exec(&mut c, st).await?;
     }
+    // The `entities` rows a bulk block hangs its items on, written here rather than by the block
+    // itself (issue #640): `entities` feeds the global aggregate `w_global_entities`, and the engine
+    // recomputes and rewrites that row on EVERY target when it changes — which a scenario that parks
+    // one target mid-window cannot survive. See [`bulk_entities`].
+    bulk_entities(&mut c, &ids).await?;
     c.disconnect().await.ok();
     Ok(Arc::new(ids))
 }
@@ -718,6 +802,8 @@ pub fn soak_seed_statements(seed: u64, s: &Sizes) -> (Vec<String>, SoakIds) {
         groups: n_groups,
         entity: AtomicI64::new(n_entities + 1),
         item: AtomicI64::new(n_items + 1),
+        bulk_entity: AtomicI64::new(0),
+        bulk_item: AtomicI64::new(BULK_BASE + 1),
         link_seq: AtomicI64::new(seq),
         tag_seq: AtomicI64::new(1),
         group: AtomicI64::new(n_groups + 1),

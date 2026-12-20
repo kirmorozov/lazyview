@@ -552,6 +552,15 @@ where
 /// says nothing). What the writer last answered is the failure's evidence, with the dump connections
 /// open at that moment: a file that one of them still reads is kept without an error too, and the
 /// connection of an engine that has just stopped can outlive it. Every new answer is printed.
+///
+/// There is a second silent keeper, measured for #641 (mariadb114 and mariadb1011, a run alone):
+/// while the server has not checkpointed a file's XID events, both purge forms answer success, the
+/// listing does not come down, and `SHOW WARNINGS` says `not purged because it may be needed for
+/// crash recovery (XID)` (Note 1375) — with no dump connection, no prepared XA transaction and no
+/// slave position anywhere. On that run it took ~0.5 s past the last write (~9 refusals at the
+/// 50 ms tick) before the same `PURGE … TO` purged everything it had just refused. This is why the
+/// precondition is a wait and never a single ask: the pre-#848 shape that issued one `PURGE … TO`
+/// and read the listing once failed 10/10 alone, racing exactly that window.
 pub async fn purge_to(db: &Db, newest: &str, bound: Duration) -> Result<()> {
     let last = std::sync::Arc::new(std::sync::Mutex::new(String::from("not asked yet")));
     let seen = std::sync::Arc::clone(&last);
