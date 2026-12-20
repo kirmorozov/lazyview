@@ -738,8 +738,8 @@ fn cadence_words(d: Duration) -> String {
     let ms = d.as_millis();
     match ms {
         0 => "on every flush".to_string(),
-        _ if ms % 60_000 == 0 => format!("every {} min", ms / 60_000),
-        _ if ms % 1_000 == 0 => format!("every {} s", ms / 1_000),
+        _ if ms.is_multiple_of(60_000) => format!("every {} min", ms / 60_000),
+        _ if ms.is_multiple_of(1_000) => format!("every {} s", ms / 1_000),
         _ => format!("every {ms} ms"),
     }
 }
