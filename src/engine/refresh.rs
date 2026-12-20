@@ -3,7 +3,6 @@ use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
-use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
     kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
@@ -193,12 +192,7 @@ impl Engine {
             .map(|l| l.frozen)
             .unwrap_or(false);
         self.rebuild_routes();
-        // A swap that only spent its bounded wait on a table's metadata lock is transient (guard
-        // R1 on #254): the row says `building` with the reason, not `error`. So is a build this
-        // instance was not allowed to run: the leadership gate held it, which says nothing about the
-        // view and nothing about the peer, and the row must not read `error` while another instance
-        // is maintaining the very same view happily.
-        if target::is_lock_wait_timeout(&e) || is_leader_hold(&e) {
+        if self.retry_is_enough(i, &e) {
             // The retry is what this view is still waiting for, so the floor the failed build held
             // at its read stays where it was until a build started at or after it swaps in
             // (`finish_next` releases `stale_since`). Without the pin a failed first build left the
@@ -376,7 +370,7 @@ impl Engine {
                 // `live_end`'s error arm merged the whole buffer back. So the keys no owed set can
                 // carry stay buffered until a round has a target to read them from; the units above
                 // are owed either way, and delivering a unit twice is idempotent (a unit write
-                // deletes then inserts). Cost: these three fields live in the buffer instead of being
+                // deletes then inserts). Cost: these keys live in the buffer instead of being
                 // dropped, which is main's lifetime for them.
                 // What the round leaves in the slot is [`kept_after_no_target_round`]: a rebuild
                 // round keeps its whole buffer (its view's maintenance lives there) and a units round
@@ -391,8 +385,10 @@ impl Engine {
                 ));
             } else {
                 // Nothing owed (the usual round of a quiescing schema): keep it for the round
-                // that has a target to write to.
-                l.dirty = dirty;
+                // that has a target to write to. Merged, never assigned: `take` left the cascade
+                // cache and its budget in the version's own buffer, and a view that lost them finds
+                // none of the children a parent takes with it.
+                l.dirty.merge(dirty);
             }
             // The same rule as at the end of a round ([`since_after_round`]), because this arm
             // emptied the buffer too: its units went into the owed sets above, which carry their
@@ -512,12 +508,7 @@ impl Engine {
         // never per binlog event.
         let mut whole_read = None;
         if owes_all && !matches!(plan.mode, Mode::Global) {
-            let why = sweep::whole_read_reason(
-                &plan,
-                &layout,
-                targets.iter().map(|t| self.targets[t.as_str()].kind),
-            )
-            .or_else(|| {
+            let why = sweep::whole_read_reason(&plan, &layout).or_else(|| {
                 // The supervisor's conjunct of the same guard, asked here too so the answer this
                 // gate refuses on is the answer `Supervisor::run` would have taken: pools too small
                 // to spare a permit for each cursor mean the run reads the view whole even for a
@@ -656,6 +647,7 @@ impl Engine {
                 retry_at: Instant::now() + wait,
                 down: false,
                 held_since: Instant::now(),
+                last_try: false,
                 shed: false,
                 keys_shed: false,
                 posted: UnitSet::default(),
@@ -673,7 +665,7 @@ impl Engine {
         // the flag between this refresh's `live_begin` (which still excluded the target) and
         // this fold, no entry was made and the units this refresh applied to the other targets
         // were lost for it — the target kept rows the engine's own diff then believed current,
-        // and `lag_end` reported "caught up (group empty)" without writing anything
+        // and `lag_end` reported it caught up without writing anything
         // (`chaos_tgt_blackhole_during_flush` on percona84). A target excluded by `live_begin`
         // owes what the refresh carried, whether or not the flag still stands. From here the
         // accounting is the one a down target gets: kept keys over the budget reported, the
@@ -715,6 +707,7 @@ impl Engine {
                     retry_at: Instant::now(),
                     down: false,
                     held_since: Instant::now(),
+                    last_try: false,
                     shed: false,
                     keys_shed: false,
                     posted: UnitSet::default(),
@@ -734,10 +727,7 @@ impl Engine {
                 continue;
             }
             if let Some(g) = l.lag.get_mut(t.as_str()) {
-                g.units = UnitSet::default();
-                g.partial.clear();
-                g.posted = UnitSet::default();
-                g.posted_partial = Vec::new();
+                g.owe_whole_view();
             }
             warn!(view = %name, target = %t,
                 "this target's rows did not answer while the run replays changes the run before \
@@ -928,9 +918,10 @@ impl Engine {
                 // flight, or the routine one just started), with the slot pinned at this position
                 // by `stale_since` until a build started after it swaps in (`hand_rebuild_to_build`,
                 // `stale_from`). Neither the build nor `n.since` holds that position: a routine or
-                // partial build pins nothing (`building_floor`), and `floor_pins_of` never reads
-                // `n.since` (#507). What no arm may leave is a `Some` with an empty buffer behind
-                // it, and this is the only place that can say whether the buffer was applied:
+                // partial build pins nothing (`building_floor`), and `floor_pins_of` reads `n.since`
+                // for the save of a view that remembers images alone ([`Next::images_floor`], #507).
+                // What no arm may leave is a `Some` with an empty buffer behind it, and this is the
+                // only place that can say whether the buffer was applied:
                 // `live_begin` takes the buffer when a round starts and keeps `since` set while it
                 // runs — the in-flight case, where the position MUST hold the floor back, since
                 // those changes are in neither the table nor the slot — and returns `None` for an
@@ -1044,6 +1035,22 @@ impl Engine {
             // record. A run that failed is not an answer — the retry counts it when it lands.
             if out.is_ok() && !p.idle && (p.whole || p.global) {
                 self.slots[i].stats.whole_read();
+                // The supervised whole read, priced by the run's own biggest op: a run that read
+                // the view whole held all of it in one statement, and a swept run's biggest op is a
+                // chunk, which is why `swept` is the guard. A global aggregate is one row and says
+                // nothing; the shape that speaks is the window with no shared PARTITION BY (see
+                // [`crate::engine::sweep::note_whole_read_size`]).
+                if let Ok(o) = &out {
+                    if !o.swept {
+                        let chunk = self.cfg.query_chunk;
+                        sweep::note_whole_read_size(
+                            plan,
+                            o.max_chunk_rows as usize,
+                            chunk,
+                            &mut self.slots[i].loud_global_read,
+                        );
+                    }
+                }
             }
             return finish_refresh(dirty, p, out);
         }
@@ -1071,6 +1078,16 @@ impl Engine {
                 .src
                 .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
                 .await?;
+            // The one whole read not bounded by the shape that asked for it: a global aggregate is
+            // one row and says nothing, a window whose windows share no PARTITION BY is the size of
+            // the view and says this line ([`crate::engine::sweep::note_whole_read_size`]).
+            let chunk = self.cfg.query_chunk;
+            sweep::note_whole_read_size(
+                plan,
+                rows.len(),
+                chunk,
+                &mut self.slots[i].loud_global_read,
+            );
             work.source_queries += 1;
             // Converted once for the chunk and shared by every target of it (`Prepared` is
             // immutable, `diff` only reads it), as the supervisor's chunk op does.
@@ -1115,21 +1132,25 @@ impl Engine {
             // branch, in either maintenance mode.
             //
             // What the sweep covers, and what it does not (R-02, and the correction PR #588's review
-            // R-7 asked for): [`crate::engine::sweep`] walks a plan a cursor CAN walk from two server
-            // cursors, a chunk per statement, across rounds of the flush loop — for those views no path
-            // holds the view and no round starves the binlog reader. The claim does NOT cover the read
-            // below. A view no cursor can walk — no unit list to stream, a window or a top-N, or a
-            // PostgreSQL target whose unit cursor is the sweep's deferred leg (lv-super's ruling 7, so
-            // it is refreshed as it was rather than half swept, which would leave the units that
-            // vanished from the source sitting in the table) — takes ONE `SELECT` over the whole view
-            // and holds every row of it, plus the `Prepared` converted from them, in this process until
-            // the apply returns. Its peak is `O(view size)`, and that is the one exposure chunking has
-            // left open (lv-super's ruling of 2026-12-06, its own task `02-mem-chunk-whole-read`). What
-            // this PR does bound is how many such reads run at once, and it does it before the read
-            // starts: `live_begin` asked the XA pot for this round's share and would not start the round
-            // without it, so `k` views marked `all` by one shed XA table cannot each hold a whole view in
-            // memory at the same moment. `swept` says the sweep answered the debt in this round: then the
-            // single read is skipped and the unit path below finishes the round's work.
+            // R-7 asked for, closed by #588's chunked whole-read task): [`crate::engine::sweep`]
+            // walks every plan a cursor CAN walk from two server cursors, a chunk per statement,
+            // across rounds of the flush loop — for those views no path holds the view and no round
+            // starves the binlog reader. That now includes a PostgreSQL target (its units walk by
+            // keyset pagination, `crate::target::postgres::TargetUnitsPg`) and a grouped window
+            // plan (its unit is the PARTITION BY the windows share, `crate::mv::streamable`). The
+            // claim does NOT cover the read below: a plan conjunct of
+            // `sweep::whole_read_reason` — each one the honest floor for a shape the analyzer
+            // already routes to a rebuild or to `Mode::Global` (exempted above), so seeing one on a
+            // live view means a plan that should have been routed — or pools too small to spare a
+            // permit beside the cursors (`WholeReason::PoolPermits`, the knobs are
+            // `LAZYVIEW_MAX_SOURCE_CONCURRENCY` / `LAZYVIEW_MAX_TARGET_CONCURRENCY`). Such a read
+            // takes ONE `SELECT` over the whole view and holds every row of it, plus the `Prepared`
+            // converted from them, in this process until the apply returns; what bounds how many
+            // run at once is the XA pot, asked before the read starts: `live_begin` took this
+            // round's share and would not start the round without it, so `k` views marked `all` by
+            // one shed XA table cannot each hold a whole view in memory at the same moment.
+            // `swept` says the sweep answered the debt in this round: then the single read is
+            // skipped and the unit path below finishes the round's work.
             let mut whole_reason: Option<sweep::WholeReason> = None;
             match self
                 .sweep_round(
@@ -1566,6 +1587,24 @@ impl Engine {
                     // failed is not an answer: the retry counts it when it lands.
                     if out.is_ok() && p.as_ref().is_ok_and(|p| !p.idle && (p.whole || p.global)) {
                         self.slots[i].stats.whole_read();
+                        // The same pricing as the single-view path of [`Self::refresh`], on the
+                        // dispatch a supervised flush really takes: the run that read the view whole
+                        // held all of it in one statement (its biggest op is that read), and a swept
+                        // run's biggest op is a chunk — which is what `swept` keeps apart. A global
+                        // aggregate is one row and says nothing; the shape that speaks is the window
+                        // with no shared PARTITION BY, whose plan has no unit to page (see
+                        // [`crate::engine::sweep::note_whole_read_size`]).
+                        if let Ok(o) = out.as_ref() {
+                            if !o.swept {
+                                let chunk = self.cfg.query_chunk;
+                                sweep::note_whole_read_size(
+                                    &st.plan,
+                                    o.max_chunk_rows as usize,
+                                    chunk,
+                                    &mut self.slots[i].loud_global_read,
+                                );
+                            }
+                        }
                     }
                 }
                 let r = match (p, out) {

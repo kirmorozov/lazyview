@@ -545,3 +545,68 @@ where
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Asks the writer to give up every file older than `newest` until it lists that one file alone,
+/// within `bound`: `PURGE BINARY LOGS TO`, and while files are left the `… BEFORE NOW()` hammer
+/// `failover_purged_past_stops` uses too (MariaDB keeps files whose GTIDs its state still names and
+/// says nothing). What the writer last answered is the failure's evidence, with the dump connections
+/// open at that moment: a file that one of them still reads is kept without an error too, and the
+/// connection of an engine that has just stopped can outlive it. Every new answer is printed.
+pub async fn purge_to(db: &Db, newest: &str, bound: Duration) -> Result<()> {
+    let last = std::sync::Arc::new(std::sync::Mutex::new(String::from("not asked yet")));
+    let seen = std::sync::Arc::clone(&last);
+    let (d, keep) = (db.clone(), newest.to_string());
+    let r = wait_until(
+        "the writer to serve only the file it is writing to",
+        bound,
+        move || {
+            let (d, keep, last) = (d.clone(), keep.clone(), std::sync::Arc::clone(&last));
+            async move {
+                let mut c = d.conn().await?;
+                let mut answer = Vec::new();
+                let mut names = Vec::new();
+                for sql in [
+                    format!("PURGE BINARY LOGS TO '{keep}'"),
+                    "PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 SECOND".to_string(),
+                ] {
+                    if let Err(e) = exec(&mut c, &sql).await {
+                        answer.push(format!("{sql} said: {e:#}"));
+                    }
+                    names = rows(&mut c, "SHOW BINARY LOGS")
+                        .await?
+                        .into_iter()
+                        .filter_map(|row| row.first().cloned().flatten())
+                        .collect::<Vec<String>>();
+                    if names.len() == 1 && names[0] == keep {
+                        break;
+                    }
+                }
+                let readers = rows(&mut c, "SHOW PROCESSLIST")
+                    .await?
+                    .into_iter()
+                    .map(|row| row.into_iter().flatten().collect::<Vec<_>>().join(" "))
+                    .filter(|row| row.contains("Binlog Dump"))
+                    .collect::<Vec<String>>();
+                c.disconnect().await.ok();
+                let now = format!(
+                    "{answer:?}; the writer lists {names:?}; dump connections {}",
+                    readers.len()
+                );
+                let mut last = last.lock().unwrap();
+                if *last != now {
+                    println!("[purge to {keep}] {now} {readers:?}");
+                    *last = now;
+                }
+                Ok(names.len() == 1 && names[0] == keep)
+            }
+        },
+    )
+    .await;
+    r.with_context(|| {
+        format!(
+            "the writer would not come down to {newest} alone (its last answer: {}; the case's \
+             whole trigger is that exactly one file is left to be right about)",
+            seen.lock().unwrap()
+        )
+    })
+}

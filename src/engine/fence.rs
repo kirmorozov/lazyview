@@ -102,7 +102,7 @@ impl supervisor::LeaderGate for LeaderWriteGate {
             s if s.allows_writes() => Ok(()),
             // `Uncertain`, or an `Active` whose proof ran out before the lock task could say so.
             _ => Err(anyhow!(
-                "{endpoint}: the leadership lock has not answered a beat; no new writes until it is confirmed again"
+                "{endpoint}: {LEADER_HOLD_WORDS}: it has not answered a beat and has to be confirmed again"
             )),
         }
     }
@@ -146,7 +146,7 @@ pub(crate) fn leader_holds(state: &watch::Receiver<LeaderState>) -> bool {
 pub(crate) const LEADER_HOLD_WORDS: &str = "the leadership lock does not allow new writes";
 
 pub(super) fn is_leader_hold(e: &anyhow::Error) -> bool {
-    e.to_string().contains(LEADER_HOLD_WORDS)
+    e.chain().any(|c| c.to_string().contains(LEADER_HOLD_WORDS))
 }
 
 /// Publishes the state unless it already says that, so a beat that changes nothing wakes nobody.
@@ -516,13 +516,20 @@ impl Engine {
         // "the refresh runs from the unit cursors a chunk at a time, so no path holds the view" is
         // true only of a view a cursor can walk (`crate::engine::sweep`). The marking below is the
         // fan-out itself — one transaction, up to `2k` versions of `k` views all owing a whole read at
-        // the same moment — and the views whose plan no cursor can walk (no unit list, a window or a
-        // top-N, a non-MySQL target, or pools too small for the cursors) take one `SELECT` over their
-        // whole source and hold it, with its converted rows, until the apply returns. That peak is
-        // bounded here only in AGGREGATE: `live_begin` admits those reads against the XA pot, so the
-        // `2k` of them cannot all be in memory at once, and a read that does not fit the pot does not
-        // start (its view keeps this `all` flag and asks again on the slot's `retry_at`). The peak of
-        // ONE such read stays `O(view size)` until it is chunked (`02-mem-chunk-whole-read`).
+        // the same moment — and the views a cursor cannot walk take one `SELECT` over their whole
+        // source and hold it, with its converted rows, until the apply returns. Since
+        // `02-mem-chunk-whole-read` that set is narrow: the plan conjuncts of
+        // [`crate::engine::sweep::whole_read_reason`] are the honest floor for shapes the analyzer
+        // already routes elsewhere (a global aggregate and a top-N are `Mode::Global`, a plan with no
+        // unit of its own is `Mode::Full`) or cannot chunk honestly (a window whose partitions are not
+        // the unit), and the other reason is `WholeReason::PoolPermits` — pools too small to hold the
+        // sweep's two cursors, which `LAZYVIEW_MAX_SOURCE_CONCURRENCY` and
+        // `LAZYVIEW_MAX_TARGET_CONCURRENCY` turn back into a sweep. A PostgreSQL target is no longer
+        // one of them: its units walk by keyset pagination
+        // (`crate::target::postgres::TargetUnitsPg`). What those reads leave is bounded here in
+        // AGGREGATE: `live_begin` admits them against the XA pot, so the `2k` of them cannot all be in
+        // memory at once, and a read that does not fit the pot does not start (its view keeps this
+        // `all` flag and asks again on the slot's `retry_at`).
         // The saved position keeps waiting for the transaction (`save_floor_of`), so a crash before
         // the refresh lands replays it and the rows are fed as the transaction's own.
         //
@@ -928,6 +935,9 @@ pub(super) struct ExecutedRenders {
     /// [`Engine::executed_wait_text`]: MariaDB's `MASTER_GTID_WAIT` refuses the interval form).
     wait: Option<String>,
     wait_dirty: bool,
+    /// The set as it was when the stream stood at an earlier boundary, waiting for the saved
+    /// position to get there ([`ExecutedRenders::marked`]).
+    mark: Option<(Position, String)>,
     /// Texts this run rendered.
     renders: u64,
 }
@@ -941,6 +951,7 @@ impl ExecutedRenders {
             set_dirty: true,
             wait: None,
             wait_dirty: true,
+            mark: None,
             renders: 0,
         }
     }
@@ -959,7 +970,39 @@ impl ExecutedRenders {
     pub(super) fn reset(&mut self) {
         self.set = None;
         self.wait = None;
+        self.mark = None;
         self.changed();
+    }
+
+    /// Remembers `set`, the text of the set consumed through the boundary `at`, unless a mark still
+    /// waits. One is enough: it under-claims until the position has passed it, and by then the next
+    /// one can be taken.
+    pub(super) fn mark(&mut self, at: &Position, set: Option<String>) {
+        if self.mark.is_none() {
+            self.mark = set.map(|set| (at.clone(), set));
+        }
+    }
+
+    /// Whether a mark waits.
+    pub(super) fn has_mark(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    /// The marked set, once a save at `pos` covers it: everything consumed up to the mark's boundary
+    /// is then applied or re-read from `pos` on, so a dump anchored on the set skips nothing that is
+    /// still owed. Above `pos` the mark claims too much and stays.
+    pub(super) fn marked(&self, pos: &Position) -> Option<&str> {
+        self.mark
+            .as_ref()
+            .filter(|(at, _)| at <= pos)
+            .map(|(_, set)| set.as_str())
+    }
+
+    /// The row holds a set at least as new as a mark a save at `pos` covers.
+    pub(super) fn saved(&mut self, pos: &Position) {
+        if self.marked(pos).is_some() {
+            self.mark = None;
+        }
     }
 
     /// See [`Engine::executed_gtid_text`].
@@ -1010,6 +1053,44 @@ impl ExecutedRenders {
 mod render_cache_tests {
     use super::*;
     use crate::binlog::Flavor;
+
+    /// The one mark of the consumed set (#844): it counts from the moment the saved position reaches
+    /// its boundary, only one waits at a time, and it goes with the set it was taken from.
+    #[test]
+    fn a_marked_set_counts_once_the_position_has_reached_it() {
+        let at = |file: &str, pos: u64| Position {
+            file: file.into(),
+            pos,
+        };
+        let mut r = ExecutedRenders::new();
+        assert!(r.marked(&at("b.000009", 9)).is_none() && !r.has_mark());
+        r.mark(&at("b.000002", 500), Some("s:1-5".into()));
+        r.mark(&at("b.000002", 900), Some("s:1-9".into()));
+        assert_eq!(
+            r.marked(&at("b.000002", 499)),
+            None,
+            "it would claim too much"
+        );
+        r.saved(&at("b.000002", 499));
+        assert!(r.has_mark(), "a save below it leaves it waiting");
+        assert_eq!(
+            r.marked(&at("b.000002", 500)),
+            Some("s:1-5"),
+            "the first one"
+        );
+        assert_eq!(
+            r.marked(&at("b.000003", 4)),
+            Some("s:1-5"),
+            "by file, then offset"
+        );
+        r.saved(&at("b.000003", 4));
+        assert!(!r.has_mark());
+        r.mark(&at("b.000003", 70), None);
+        assert!(!r.has_mark(), "no set, no mark");
+        r.mark(&at("b.000003", 70), Some("s:1-9".into()));
+        r.reset();
+        assert!(!r.has_mark(), "a replaced set takes its mark with it");
+    }
 
     /// The owner's zero-allocation rule for the default deployment, asserted rather than read off
     /// the call order: a run **without** a read endpoint asks its barrier and renders nothing —
@@ -1637,13 +1718,19 @@ pub(super) mod lock_task_tests {
             anyhow::anyhow!(
                 "{LEADER_HOLD_WORDS}; the build of `w_x` is left to the instance that holds the lock"
             ),
+            // The refresh supervisor's writes ask the same gate, and wrap its answer.
+            LeaderWriteGate {
+                state: watch::channel(LeaderState::Uncertain).1,
+            }
+            .check("t1")
+            .expect_err("nothing is written on an unproven lock")
+            .context("writing to target t1"),
         ] {
-            assert!(is_leader_hold(&msg), "a gate refusal must read as a hold: {msg}");
+            assert!(is_leader_hold(&msg), "a gate refusal must read as a hold: {msg:#}");
         }
         for msg in [
             anyhow::anyhow!("connect to t1 timed out after 2000 ms"),
             anyhow::anyhow!("the lock session is gone; rejoin before beating it"),
-            anyhow::anyhow!("the leadership lock has not answered a beat"),
         ] {
             assert!(!is_leader_hold(&msg), "{msg} is not our gate saying no");
         }

@@ -22,13 +22,14 @@
 //! renamed that column, and FLUSHED is the honest bar anyway: only flushed WAL survives a promote).
 //!
 //! Two facts about PG17 measured on this pair shaped this file, and each has a method for it: a
-//! freshly created idle failover slot is NOT synchronizable until it has been advanced past new xids
+//! freshly created idle failover slot is NOT synchronizable until it has decoded a newer snapshot record
 //! on the primary ([`advance_until_synchronized`](Self::advance_until_synchronized)), and a promoted
 //! node keeps naming the vanished standby in `synchronized_standby_slots`, which makes logical
 //! decoding wait for a confirmation that can never arrive until the entry is cleared
 //! ([`clear_synchronized_standby_slots`](Self::clear_synchronized_standby_slots)).
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio_postgres::Client;
@@ -51,15 +52,15 @@ const NUDGE: &str = "2s";
 /// stalled standby would otherwise stall the test). Generous on a loaded host, finite always.
 const STATEMENT_BUDGET: &str = "90s";
 
-/// How many write-and-consume rounds [`HaPair::advance_until_synchronized`] may spend making a fresh
-/// failover slot synchronizable before it gives up. Measured on this pair the copy becomes usable
-/// within a handful of rounds; the bound exists so a pair that cannot synchronize fails the leg with
-/// the standby's own reason instead of hanging it.
-const ADVANCE_ROUNDS: u32 = 40;
+/// How long after one write-and-consume round of [`HaPair::advance_until_synchronized`] the next one is
+/// due. The hand-over runs on the SERVERS' timers (a snapshot record every ~15 s, a sync worker that
+/// naps up to ~30 s), not on the number of rounds, so between rounds the standby's row is only read.
+const ROUND_EVERY: Duration = Duration::from_secs(1);
 
-/// How many one-row transactions an advance round writes. The horizon the standby compares is per
-/// TRANSACTION, not per row, so a round has to be a burst of small transactions: one 10-row insert per
-/// round needed 24 rounds on this pair (measured), while a burst converges in a couple.
+/// How many one-row transactions an advance round writes while the standby has no copy of the slot yet;
+/// once there is a temporary copy a round writes one. More transactions do not bring the hand-over
+/// closer (measured: 3600 of them in 15 s left the slot's horizon where it was); a round only has to
+/// give the server a reason to log its next snapshot and the slot something to decode.
 const ADVANCE_BURST: i64 = 300;
 
 /// The two sides of one HA pair, each a connectable DSN.
@@ -149,8 +150,9 @@ impl HaPair {
     /// `pg_sync_replication_slots()` is the documented manual trigger; it retries until the slots that
     /// existed on the primary when it was called are sync-ready, so it is bounded here by the server's
     /// own `statement_timeout` and its outcome is deliberately ignored — the caller still waits on the
-    /// standby's own `pg_replication_slots` row. Without this nudge a hand-off can sit idle until the
-    /// worker's next cycle, measured at ~30 s apart.
+    /// standby's own `pg_replication_slots` row. It helps only while no sync worker runs: beside a running
+    /// one it fails at once (`cannot synchronize replication slots concurrently`), and the hand-off
+    /// comes with the worker's next cycle, up to ~30 s later.
     async fn nudge_slot_sync(&self) {
         if let Ok(c) = self.standby().await {
             let _ = c
@@ -176,8 +178,16 @@ impl HaPair {
     /// INHERITS that value, and the copy the standby is about to make is stamped with the standby's own
     /// newest xid — so the remote horizon PRECEDES the local one and copying it would move the local
     /// slot backward. One consume is not enough either (measured: 403 records decoded and the slot was
-    /// still at catalog_xmin 740), because the horizon only lifts when the slot DECODES PAST NEW XIDS.
-    /// Hence: write a few rows, consume everything, ask for a sync cycle, repeat.
+    /// still at catalog_xmin 740), because the horizon only lifts when the slot decodes a SNAPSHOT RECORD
+    /// (`xl_running_xacts`) written after the new xids, and an active primary logs one every ~15 s.
+    /// (Measured on pg17: 300 transactions and a drain left it at 740; one `pg_log_standby_snapshot()`,
+    /// one transaction and a drain moved it to 1053.)
+    /// Hence: write a few rows, consume everything, ask for a sync cycle, repeat until that happened.
+    ///
+    /// The bound is [`WAIT`], a time, and never a number of rounds: what a round costs is the disk's
+    /// business (150 ms on a CI runner, 20 s on a busy host), while the hand-over needs the next snapshot
+    /// record and then a worker that may nap ~30 s and keeps the copy only in a LATER cycle. (40 quick
+    /// rounds were 6 s of patience, and a healthy pair whose copy was still temporary failed the leg.)
     ///
     /// The gate is the STANDBY's own row and it must exclude `temporary`: while the copy cannot build a
     /// consistent snapshot the worker keeps it as a temporary slot that reports `synced` and then drops
@@ -198,48 +208,46 @@ impl HaPair {
             .await
             .context("bound the advance session's reads")?;
         let standby = self.standby().await?;
-        for round in 1..=ADVANCE_ROUNDS {
-            // New committed transactions and the drain are ONE step: writing without consuming leaves
-            // the rows unconsumed (and steals them from the gap the test later reads), and consuming
-            // without writing decodes nothing new, so the horizon never moves. Each statement is its
-            // own transaction because the horizon tracks XIDS — a single multi-row INSERT is one xid.
-            for i in 0..ADVANCE_BURST {
-                let id = i64::from(round) * 1_000_000 + i;
-                primary
-                    .execute(
-                        &format!("INSERT INTO {scratch}(id, v) VALUES ($1, 'x')"),
-                        &[&id],
+        let started = Instant::now();
+        let rounds = Cell::new(0_u32);
+        let next_round = Cell::new(started);
+        let burst = Cell::new(ADVANCE_BURST);
+        let waited = wait_until(
+            &format!("the standby's row to call its copy of '{slot}' usable"),
+            WAIT,
+            || async {
+                if Instant::now() >= next_round.get() {
+                    let round = rounds.get() + 1;
+                    rounds.set(round);
+                    advance_round(&primary, slot, publication, scratch, round, burst.get()).await?;
+                    self.nudge_slot_sync().await;
+                    next_round.set(Instant::now() + ROUND_EVERY);
+                }
+                // No row: no copy yet. `false`: a copy the worker still holds as temporary.
+                let usable: Option<bool> = standby
+                    .query_opt(
+                        "SELECT coalesce(synced AND NOT temporary, false) \
+                         FROM pg_replication_slots WHERE slot_name = $1",
+                        &[&slot],
                     )
                     .await
-                    .with_context(|| format!("write advance round {round} into {scratch}"))?;
-            }
-            primary
-                .query(
-                    "SELECT count(*) FROM pg_logical_slot_get_binary_changes( \
-                       $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
-                    &[&slot, &publication],
-                )
-                .await
-                .with_context(|| format!("advance the failover slot in round {round}"))?;
-            self.nudge_slot_sync().await;
-            let ready: Option<bool> = standby
-                .query_opt(
-                    "SELECT coalesce(synced AND NOT temporary, false) \
-                     FROM pg_replication_slots WHERE slot_name = $1",
-                    &[&slot],
-                )
-                .await
-                .context("read the standby's own verdict on its copy of the failover slot")?
-                .map(|r| r.get(0));
-            if ready == Some(true) {
-                return Ok(round);
-            }
+                    .context("read the standby's own verdict on its copy of the failover slot")?
+                    .map(|r| r.get(0));
+                burst.set(if usable.is_some() { 1 } else { ADVANCE_BURST });
+                Ok(usable == Some(true))
+            },
+        )
+        .await;
+        if let Err(e) = waited {
+            let row = self.standby_copy_state(slot).await;
+            return Err(e.context(format!(
+                "the standby never took a usable copy of the failover slot '{slot}' in {:.1} s and {} \
+                 advance round(s); the standby's row says {row}",
+                started.elapsed().as_secs_f64(),
+                rounds.get()
+            )));
         }
-        bail!(
-            "the standby never took a usable copy of the failover slot '{slot}' in {ADVANCE_ROUNDS} \
-             advance rounds; the standby's row says {}",
-            self.standby_copy_state(slot).await
-        );
+        Ok(rounds.get())
     }
 
     /// The standby's own account of its copy of `slot` — for a failure message that names the reason
@@ -402,4 +410,37 @@ impl HaPair {
         .await?;
         Ok(source)
     }
+}
+
+/// One round of [`HaPair::advance_until_synchronized`]: `transactions` new committed transactions and
+/// the drain are ONE step. Writing without consuming leaves the rows unconsumed (and steals them from
+/// the gap the test later reads), and consuming without writing decodes nothing new, so the horizon
+/// never moves. Each statement is its own transaction.
+async fn advance_round(
+    primary: &Client,
+    slot: &str,
+    publication: &str,
+    scratch: &str,
+    round: u32,
+    transactions: i64,
+) -> Result<()> {
+    for i in 0..transactions {
+        let id = i64::from(round) * 1_000_000 + i;
+        primary
+            .execute(
+                &format!("INSERT INTO {scratch}(id, v) VALUES ($1, 'x')"),
+                &[&id],
+            )
+            .await
+            .with_context(|| format!("write advance round {round} into {scratch}"))?;
+    }
+    primary
+        .query(
+            "SELECT count(*) FROM pg_logical_slot_get_binary_changes( \
+               $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
+            &[&slot, &publication],
+        )
+        .await
+        .with_context(|| format!("advance the failover slot in round {round}"))?;
+    Ok(())
 }

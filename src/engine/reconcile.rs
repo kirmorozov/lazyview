@@ -219,10 +219,14 @@ pub(super) enum IdxResult {
     /// No answer for this view: the connect, the read, or a statement of the same turn before it.
     NoAnswer(String),
     /// The converge ran: whether the table owed its KEY (read before the statement), the indexes it
-    /// owes that the pass left alone ([`IdxJob::held`]), and the verdict.
+    /// owes that the pass left alone ([`IdxJob::held`]), the verdict, and the two halves of what the
+    /// pass itself witnessed — the index set it read (`have`) and the statements it sent (`sent`).
+    /// The fold contradicts a stale failed or pending record with both (#809, [`target::decls::carried`]).
     Converged {
         key_owed: bool,
         waiting: Vec<String>,
+        have: Vec<target::decls::Actual>,
+        sent: Vec<String>,
         r: Result<(Outcome, Vec<Refusal>)>,
     },
 }
@@ -460,6 +464,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
                 continue;
             }
         }
+        let sent: Vec<String> = adds.iter().map(|w| w.name.clone()).collect();
         let converge = target::decls::converge(
             &mut conn,
             &turn.srv,
@@ -486,6 +491,8 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
             IdxResult::Converged {
                 key_owed,
                 waiting,
+                have: have.to_vec(),
+                sent,
                 r,
             },
         ));
@@ -879,11 +886,22 @@ impl Engine {
                 IdxResult::Converged {
                     key_owed,
                     waiting,
+                    have,
+                    sent,
                     r,
                 },
                 Some(job),
             ) => match r {
                 Ok((outcome, refused)) => {
+                    // #809: the pass's own witness — what it read of the table and what the server
+                    // answered to the statements it sent itself — is what both records are judged
+                    // against. An index the table carries is not a declaration that failed, whoever
+                    // wrote the record and whenever it was written, and is not one the view runs
+                    // without either; while a pause holds a name nothing sends it again, so a record
+                    // the moment outgrew would stand until the user edited the definition.
+                    let carried = self.idx_carried(idx, t, &job, &have, &sent, &refused, &waiting);
+                    self.clear_idx_failed_present(idx, t, &job, &carried).await;
+                    self.clear_idx_owed_present(idx, t, &job, &carried).await;
                     self.fold_converged(idx, t, &job, outcome, &refused, &waiting)
                         .await;
                     self.idx_waits_over(idx, t, &refused, &waiting);
@@ -928,8 +946,12 @@ impl Engine {
                         }
                     }
                 }
-                Err(e) if target::decls::is_mdl_wait(&e) => {
-                    debug!(view = %job.name, target = %t, "declared index reconcile waits on a metadata lock: {e:#}");
+                Err(e)
+                    if target::decls::is_mdl_wait(&e) || target::decls::is_online_log_full(&e) =>
+                {
+                    // A lock wait and a full online ALTER log (#809) are both moments: the index is
+                    // owed, paused, and said about once — never an error of the round.
+                    debug!(view = %job.name, target = %t, "declared index reconcile waits to be built: {e:#}");
                     if let Some(w) = e.downcast_ref::<IndexWait>() {
                         self.idx_waited(idx, t, w).await;
                     }
@@ -962,11 +984,25 @@ impl Engine {
                 .waited(t, &w.want, bound.max(MDL_PARK), Instant::now());
         let (view, index, holder) = (&self.slots[idx].name, &w.want.name, &w.holder);
         if began {
-            warn!(view = %view, target = %t, index = %index,
-                  "index `{index}` of view `{view}` is not built on target {t}: its statement gave up \
-                   after waiting {bound:?} for {holder}. The view is maintained without the index. \
-                   lazyview tries again in {pause:?} and doubles the pause after every attempt, up to \
-                   {WAIT_PAUSE_MAX:?}; this is said once, until the index is built");
+            if w.online_log_full {
+                // #809: the server threw the build away because the table changed faster than the
+                // build read it. Nothing is wrong with the declaration, and the remedy is a setting
+                // of the server's: say that ONCE, with the pause the retry runs on.
+                warn!(view = %view, target = %t, index = %index,
+                      "index `{index}` of view `{view}` is not built on target {t}: its online build \
+                       overflowed the server's online ALTER log while the table was written to \
+                       ({holder}). The view is maintained without the index. \
+                       lazyview tries again in {pause:?} and doubles the pause after every attempt, up to \
+                       {WAIT_PAUSE_MAX:?}; raising `innodb_online_alter_log_max_size` on target {t}, \
+                       or building the index off the write peak, is what lets one succeed; \
+                       this is said once, until the index is built");
+            } else {
+                warn!(view = %view, target = %t, index = %index,
+                      "index `{index}` of view `{view}` is not built on target {t}: its statement gave up \
+                       after waiting {bound:?} for {holder}. The view is maintained without the index. \
+                       lazyview tries again in {pause:?} and doubles the pause after every attempt, up to \
+                       {WAIT_PAUSE_MAX:?}; this is said once, until the index is built");
+            }
         } else {
             debug!(view = %view, target = %t, index = %index,
                    "index `{index}` still waits for {holder}; next attempt in {pause:?}");
@@ -1126,7 +1162,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::slots::tests::layout;
-    use crate::target::postgres::{converge_indexes, IndexServer};
+    use crate::target::postgres::{converge_indexes, IndexForm, IndexServer};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
@@ -1164,6 +1200,8 @@ mod tests {
         let converged = |ok: bool| IdxResult::Converged {
             key_owed: false,
             waiting: Vec::new(),
+            have: Vec::new(),
+            sent: Vec::new(),
             r: if ok {
                 Ok((Outcome::Current, Vec::new()))
             } else {
@@ -1276,6 +1314,12 @@ mod tests {
         ) -> Result<Option<(i32, Option<i64>)>> {
             Ok(Some((4711, Some(312))))
         }
+
+        /// The one table's indexes, as the fake's own bookkeeping has them: what an ADD re-reads
+        /// when the server says its name is already taken (#809).
+        async fn current_index_set(&self, _: &str, _: &str) -> Result<Vec<Actual>> {
+            Ok(self.have.lock().unwrap().clone())
+        }
     }
 
     /// The default `lock_wait_s`: what one attempt waits before it gives up.
@@ -1343,7 +1387,15 @@ mod tests {
                 &held,
             );
             assert!(refused.is_empty(), "{refused:?}");
-            let r = converge_indexes(&self.server, "s", "w", &drops, &adds).await;
+            let r = converge_indexes(
+                &self.server,
+                "s",
+                "w",
+                &drops,
+                &adds,
+                IndexForm::Concurrently,
+            )
+            .await;
             let mut over = Vec::new();
             let mut done = false;
             match r {

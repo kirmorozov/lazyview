@@ -362,6 +362,238 @@ fn or_join(parts: Vec<String>) -> String {
     }
 }
 
+/// The conjunction of a keyset term: the one part unwrapped, the parts ANDed in parentheses
+/// (`filter_bind`'s `({})` shape for a key, which every caller here wants).
+fn and_join(parts: Vec<String>) -> String {
+    match parts.len() {
+        0 => "TRUE".to_string(),
+        1 => parts.into_iter().next().unwrap(),
+        _ => format!("({})", parts.join(" AND ")),
+    }
+}
+
+/// The resume predicate of a keyset-paginated units read ([`TargetUnitsPg`]): every row that
+/// sorts **strictly after** `after` under `ORDER BY <cols> NULLS LAST`.
+///
+/// This is the ORDER BY's own lexicographic order written out term by term, because a tuple is
+/// not comparable with a prefix of itself: one OR term per column, the earlier columns equal to
+/// the cursor and this one strictly later. Equal to a NULL cursor value is `IS NULL` — the only
+/// comparison a NULL takes part in — and strictly later means what `NULLS LAST` puts after the
+/// cursor's value: above a real value that is greater-or-NULL (a NULL row does sort last), above
+/// a NULL it is nothing at all, so that term is left out. When the cursor has walked only a
+/// prefix of the columns, the tuple whose whole prefix equals the cursor's closes the walk:
+/// every such row sorts after it, whatever the rest holds.
+///
+/// One parameter per non-NULL cursor value ([`bind_key`]'s text, which is the key the cursor
+/// itself read — the server's own input form for the column, so the comparison lands on the same
+/// value the walk ordered by); the equal and the greater test of a column share its placeholder,
+/// numbered from 1 in statement order. The caller has checked [`crate::mv::streamable`], so
+/// `after` is no longer than `cols`.
+fn keyset_after(
+    cols: &[String],
+    after: &[Datum],
+    types: &[&MvCol],
+) -> (String, Vec<Option<String>>) {
+    // The placeholder of each cursor value: values are introduced by the term that turns on
+    // their column, in ascending column order, so numbering them here is numbering them in
+    // statement order. A NULL value belongs to no placeholder (its tests are `IS NULL`/absent).
+    let texts: Vec<Option<String>> = after
+        .iter()
+        .enumerate()
+        .map(|(i, d)| bind_key(d, types.get(i).copied()))
+        .collect();
+    let mut params: Vec<Option<String>> = Vec::new();
+    let mut slot: Vec<usize> = Vec::with_capacity(after.len());
+    for t in texts.iter() {
+        match t {
+            Some(s) => {
+                params.push(Some(s.clone()));
+                slot.push(params.len());
+            }
+            None => slot.push(0),
+        }
+    }
+    let mut terms: Vec<String> = Vec::new();
+    let mut prefix: Vec<String> = Vec::new();
+    for i in 0..after.len() {
+        let Some(col) = cols.get(i) else { break };
+        let expr = format!("({col})");
+        // The term that turns on this column: everything so far equal, this one strictly later.
+        if texts[i].is_some() {
+            let mut term = prefix.clone();
+            term.push(format!("({expr} > ${} OR {expr} IS NULL)", slot[i]));
+            terms.push(and_join(term));
+        }
+        prefix.push(match texts[i] {
+            None => format!("{expr} IS NULL"),
+            Some(_) => format!("{expr} = ${}", slot[i]),
+        });
+    }
+    if !prefix.is_empty() && prefix.len() < cols.len() {
+        // The cursor is a strict prefix: every row equal on all of it sorts after it.
+        terms.push(and_join(prefix));
+    }
+    (or_join(terms), params)
+}
+
+/// The statement of one chunk of [`TargetUnitsPg`]: the distinct units `schema`.`table` holds,
+/// `limit` of them, ordered by the unit columns and resumed strictly after `after`. The twin of
+/// [`crate::mv::target_units_sql`] for the family whose client buffers a whole result set.
+///
+/// The units are grouped and ordered by the **raw** columns and projected as text: a raw grouping
+/// rides the table's `_lv_unit` index (a text projection would sort the whole table every chunk),
+/// the walk resumes on the raw comparison too, and each projected text is decoded by
+/// [`cell_value`] — the currency [`PgConn::read_old`] reads the target's rows in, so a chunk this
+/// hands out is a chunk the delete path binds and answers for key for key (T2's text currency).
+/// `NULLS LAST` on every column makes the order total over NULLable units,
+/// the one thing a resume needs to neither repeat nor skip a unit. `after` is the last key the
+/// cursor handed out, `None` before the first chunk. The caller has checked
+/// [`crate::mv::streamable`], so there is at least one unit column.
+fn units_chunk_sql(
+    layout: &Layout,
+    schema: &str,
+    table: &str,
+    after: Option<&[Datum]>,
+    limit: usize,
+) -> (String, Vec<Param>) {
+    let (cols, types) = unit_cols(layout, &layout.unit_pos);
+    let proj: Vec<String> = cols.iter().map(|c| format!("({c})::text")).collect();
+    let order: Vec<String> = cols.iter().map(|c| format!("({c}) NULLS LAST")).collect();
+    let (filter, texts) = match after {
+        Some(a) if !a.is_empty() => keyset_after(&cols, a, &types),
+        _ => ("TRUE".to_string(), Vec::new()),
+    };
+    let sql = format!(
+        "SELECT {} FROM {}.{} WHERE {filter} GROUP BY {} ORDER BY {} LIMIT {limit}",
+        proj.join(", "),
+        quote_ident(schema),
+        quote_ident(table),
+        cols.join(", "),
+        order.join(", "),
+    );
+    (sql, texts.into_iter().map(Param).collect())
+}
+
+/// The units a PostgreSQL target holds, chunked: the target's twin of [`crate::mv::UnitStream`]
+/// for the family with no result set that outlives a query. tokio-postgres reads a statement's
+/// whole answer into memory, so the MySQL cursor's open result set has no equivalent, and a
+/// server-side `DECLARE CURSOR` would pin a session and a snapshot for the sweep's whole run to
+/// buy what the sweep does not need; instead each chunk is its own bounded statement — the units
+/// ordered by the unit columns and resumed after the last key handed out ([`units_chunk_sql`],
+/// [`keyset_after`]) — so between chunks the cursor holds **no connection at all** and its
+/// memory is one chunk of keys.
+///
+/// The walk is by unit *values*, not by physical position: rows a concurrent write adds or
+/// removes between chunks only move units across the chunk lines, and a chunk is an idempotent
+/// re-write (lv-super's ruling 5, the same rule that makes a re-started sweep safe). Started
+/// once per whole refresh by the sweep's pass T, never per binlog event; its state is engine
+/// memory only, so a restart re-runs the pass from the start.
+pub(crate) struct TargetUnitsPg<'a> {
+    conn: &'a PgConn,
+    schema: String,
+    table: String,
+    layout: &'a Layout,
+    metrics: &'a Metrics,
+    /// Unit keys per chunk: the caller's `cfg.query_chunk`, clamped to what a chunk filter binds
+    /// (the same bound `mv::vanished` and [`PgConn::read_old`] bind under), as in
+    /// [`crate::mv::target_units`].
+    limit: usize,
+    /// The last key handed out; the next statement resumes after it. `None` before the first.
+    after: Option<Vec<Datum>>,
+    /// The table has no more units for the cursor.
+    done: bool,
+}
+
+impl<'a> TargetUnitsPg<'a> {
+    pub(crate) fn new(
+        conn: &'a PgConn,
+        schema: &str,
+        table: &str,
+        layout: &'a Layout,
+        chunk: usize,
+        metrics: &'a Metrics,
+    ) -> Self {
+        Self {
+            conn,
+            schema: schema.to_string(),
+            table: table.to_string(),
+            layout,
+            metrics,
+            limit: crate::mv::chunk_limit(layout.unit_pos.len(), chunk),
+            after: None,
+            done: false,
+        }
+    }
+
+    /// The next chunk of units, `None` when the table holds no more — the keys
+    /// [`crate::mv::UnitStream::next_keys`] hands the MySQL leg of pass T, for the same callers.
+    pub(crate) async fn next_keys(&mut self) -> Result<Option<Vec<Key>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let (sql, params) = units_chunk_sql(
+            self.layout,
+            &self.schema,
+            &self.table,
+            self.after.as_deref(),
+            self.limit,
+        );
+        let binds = refs(&params);
+        let rows = self
+            .conn
+            .client
+            .query(sql.as_str(), &binds)
+            .await
+            .with_context(|| format!("reading the units of {}.{}", self.schema, self.table))?;
+        Metrics::add(&self.metrics.mv_queries, 1);
+        // A unit column holds a NULL only where the unit index is not the primary key (T3.2 — the
+        // same reading [`PgConn::read_old`] applies to its rows), and every text is decoded by
+        // [`cell_value`]: the currency of the target's own rows. That is what makes a key this
+        // hands out the key the diff compares and the delete path binds, and for the ordinary
+        // column types the key the source itself answers with (`mv::vanished`), which is what
+        // keeps that read on its fast path; where the two spellings cannot agree (a `jsonb` unit
+        // is the case) the read degrades to `Vanished::Ambiguous` and the chunk is refreshed from
+        // the source instead — still one bounded read of one chunk, never the view.
+        let primary = matches!(
+            unit_index(
+                self.layout,
+                &KeyPlan::for_layout(self.layout, Kind::Postgres)
+            ),
+            Some((true, _))
+        );
+        let mut keys: Vec<Key> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut k: Vec<Datum> = Vec::with_capacity(self.layout.unit_pos.len());
+            for (j, &pos) in self.layout.unit_pos.iter().enumerate() {
+                let col = &self.layout.cols[pos];
+                let text = r.try_get::<_, Option<String>>(j).with_context(|| {
+                    format!(
+                        "decoding unit column {} ({}) of {}.{}",
+                        pos, col.name, self.schema, self.table
+                    )
+                })?;
+                k.push(Datum::from_value(cell_value(
+                    text.as_deref(),
+                    col,
+                    !primary,
+                )));
+            }
+            keys.push(k.into_boxed_slice());
+        }
+        if keys.is_empty() {
+            self.done = true;
+            return Ok(None);
+        }
+        if keys.len() < self.limit {
+            // The last chunk: the table cannot fill one, so nothing follows it. (The walk could
+            // ask once more and learn this from an empty answer; it does not have to.)
+            self.done = true;
+        }
+        self.after = keys.last().map(|k| k.to_vec());
+        Ok(Some(keys))
+    }
+}
+
 /// One parameter of a PostgreSQL statement: the text form [`param_text`] renders, sent to the
 /// server in its **text** format whatever type the server infers for the position — the server then
 /// runs that type's own input function on the bytes, which is how a value crosses both engines as
@@ -529,6 +761,14 @@ pub(crate) trait IndexServer: Sync {
         table: &str,
         create: bool,
     ) -> impl Future<Output = Result<Option<(i32, Option<i64>)>>> + Send;
+    /// The indexes the table carries, read again: what an ADD answered "a thing under this name is
+    /// already here" asks for (#809), because only the table says whether the name is OUR finished
+    /// build (no verdict) or somebody else's object (the declaration's verdict).
+    fn current_index_set(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> impl Future<Output = Result<Vec<crate::target::decls::Actual>>> + Send;
 }
 
 impl IndexServer for PgConn {
@@ -585,28 +825,64 @@ impl IndexServer for PgConn {
             .await?;
         row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
     }
+
+    /// The same read the periodic pass makes of this table ([`PgConn::index_set`]), for the one
+    /// question an ADD's duplicate answer raises (#809).
+    async fn current_index_set(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<crate::target::decls::Actual>> {
+        PgConn::index_set(self, schema, table).await
+    }
 }
 
-/// The drops, then the adds, each statement its own `CONCURRENTLY` round trip. Never an `IF NOT
-/// EXISTS`, which would keep an INVALID index forever: what a failed build leaves behind is dropped
-/// before the index is created again.
+/// How [`converge_indexes`] sends its statements, which is the one thing the two callers of the same
+/// convergence differ on (#819):
+///
+/// * [`IndexForm::Concurrently`] — the LIVE table, where readers are on it: `CREATE [UNIQUE] INDEX
+///   CONCURRENTLY` and `DROP INDEX CONCURRENTLY`, each outside a transaction, each paying the wait
+///   for every snapshot older than itself (#807) so no reader is cut off.
+/// * [`IndexForm::Plain`] — the SHADOW table of a build, which nobody has read yet: the plain
+///   statements. `CREATE INDEX CONCURRENTLY` would take the same wait a live table needs for a table
+///   that has no readers, and a stranger's transaction that has nothing to do with the table would
+///   hold the build to its `lock_timeout` (#819); the plain form takes only a `SHARE` lock on that
+///   one table, which the build itself is the only session to hold. A plain build is also atomic: a
+///   refused or failed one leaves no INVALID index behind, so the sweep and the pause that go with
+///   one belong to the concurrent form alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexForm {
+    /// The online statements of a table that is serving reads.
+    Concurrently,
+    /// The plain statements of a table nobody reads yet.
+    Plain,
+}
+
+/// The drops, then the adds, each statement its own round trip. Never an `IF NOT EXISTS`, which would
+/// keep an INVALID index forever: what a failed build leaves behind is dropped before the index is
+/// created again.
 ///
 /// A statement of a wanted index that meets the session's lock bound ends the pass with that error
 /// under an [`crate::target::decls::IndexWait`] (#807). A build that gave up there is lost, and its
 /// INVALID leftover goes at once, because every write to the table pays for it and a UNIQUE one
-/// refuses writes; the engine pauses the index before it is built again.
+/// refuses writes; the engine pauses the index before it is built again. Both of those are the
+/// concurrent form's: [IndexForm::Plain] meets no stranger's snapshot and leaves no leftover, so it
+/// refuses nothing it must sweep and waits for no one it must name.
 pub(crate) async fn converge_indexes<S: IndexServer>(
     server: &S,
     schema: &str,
     table: &str,
     drops: &[String],
     adds: &[crate::target::decls::Wanted],
+    form: IndexForm,
 ) -> Result<Vec<crate::target::decls::Refusal>> {
-    use crate::target::decls::{is_mdl_wait, is_refusal, IndexWait, Refusal};
+    use crate::target::decls::{is_duplicate_name, is_mdl_wait, is_refusal, IndexWait, Refusal};
+    let concurrent = matches!(form, IndexForm::Concurrently);
     let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
+    let online = if concurrent { "CONCURRENTLY " } else { "" };
     let drop_sql = |name: &str| {
         format!(
-            "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+            "DROP INDEX {online}IF EXISTS {}.{}",
             quote_ident(schema),
             quote_ident(name)
         )
@@ -628,10 +904,11 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
             // The first half of a wanted index's attempt. An index nobody declares any more has no
             // build to lose: its drop is retried promptly, as ever.
             let want = adds.iter().find(|w| w.name.eq_ignore_ascii_case(name));
-            return Err(match want {
-                Some(want) if is_mdl_wait(&e) => e.context(IndexWait {
+            return Err(match (concurrent, want) {
+                (true, Some(want)) if is_mdl_wait(&e) => e.context(IndexWait {
                     want: want.clone(),
                     holder: holder(false).await,
+                    online_log_full: false,
                 }),
                 _ => e,
             });
@@ -639,7 +916,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
     }
     for w in adds {
         let sql = format!(
-            "CREATE {}INDEX CONCURRENTLY {} ON {s} ({})",
+            "CREATE {}INDEX {online}{} ON {s} ({})",
             if w.unique { "UNIQUE " } else { "" },
             quote_ident(&w.name),
             w.parts,
@@ -648,7 +925,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
             Ok(()) => continue,
             Err(e) => e.context(format!("creating declared index `{}` of {s}", w.name)),
         };
-        if is_mdl_wait(&e) {
+        if concurrent && is_mdl_wait(&e) {
             let holder = holder(true).await;
             // Best effort: a drop that cannot get through either is the next attempt's first half.
             if let Ok(true) = server.invalid_index_on(schema, table, &w.name).await {
@@ -659,7 +936,35 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
             return Err(e.context(IndexWait {
                 want: w.clone(),
                 holder,
+                online_log_full: false,
             }));
+        }
+        // #809 — the name is already here: read OUR table again and decide once, the same rule the
+        // MySQL family's 1061 answer takes. A build this engine no longer remembers (the statement
+        // of an engine killed mid-build, which `CREATE INDEX CONCURRENTLY` leaves on the server as
+        // its process dies) finishes there and answers this pass's statement 42P07: the table
+        // carrying it, valid, is the whole answer, and the declaration is neither failed nor owed.
+        // A name held by another table's object in this schema-wide namespace is NOT in our read,
+        // and falls through to the verdict below, which is also what keeps #624's valid index of
+        // another table out of the drop.
+        if is_duplicate_name(&e) {
+            let now = server.current_index_set(schema, table).await?;
+            if now.iter().any(|a| a.matches(w)) {
+                tracing::info!(
+                    view = %table, index = %w.name,
+                    "the server already carries this index: {} is the memory of a build this \
+                     engine no longer remembers (its process died before it could say so), not a \
+                     verdict on the declaration",
+                    format!("{e:#}")
+                );
+                continue;
+            }
+            tracing::debug!(
+                view = %table, index = %w.name,
+                "the name is taken and our table does not carry this index: {} is the server's \
+                 verdict on this declaration",
+                format!("{e:#}")
+            );
         }
         if !is_refusal(&e) {
             return Err(e);
@@ -670,8 +975,9 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
         // is taken (42P07), a column that does not exist) created nothing, and the relation the
         // name then points at is somebody else's in this schema-wide namespace: another table's
         // index, or the valid one an earlier statement of this pass just built (#624). A drop by
-        // name alone took it with the refusal.
-        if server.invalid_index_on(schema, table, &w.name).await? {
+        // name alone took it with the refusal. A plain build needs none of this: it is one
+        // transaction, so a refused one leaves no INVALID index under its name at all.
+        if concurrent && server.invalid_index_on(schema, table, &w.name).await? {
             server
                 .index_ddl(&drop_sql(&w.name))
                 .await
@@ -1744,15 +2050,16 @@ impl PgConn {
     }
 
     /// Converges the index set of one of our tables to the declared set (#278): [`converge_indexes`]
-    /// on this session.
+    /// on this session, in the form the caller's table asks for ([`IndexForm`]).
     pub(crate) async fn converge_declarations(
         &self,
         schema: &str,
         table: &str,
         drops: &[String],
         adds: &[crate::target::decls::Wanted],
+        form: IndexForm,
     ) -> Result<Vec<crate::target::decls::Refusal>> {
-        converge_indexes(self, schema, table, drops, adds).await
+        converge_indexes(self, schema, table, drops, adds, form).await
     }
 
     /// The ownership marker (see [`crate::target::marker`]) of an existing table, if its
@@ -3382,6 +3689,115 @@ mod tests {
         }
     }
 
+    /// The units cursor's first statement: the table's distinct units, in the unit columns' own
+    /// order, `LIMIT` a chunk, and NOTHING else — no open result set, no cursor on the server.
+    /// The projection is `::text` and the grouping and the ordering are the RAW columns, which is
+    /// what lets the walk ride the `_lv_unit` index instead of sorting the table as text.
+    #[test]
+    fn units_chunk_sql_first_chunk() {
+        let l = layout(
+            vec![
+                col("note", "varchar", "varchar(20)"),
+                col("_lv_u0", "bigint", "bigint"),
+                col("_lv_u1", "varchar", "varchar(20)"),
+            ],
+            1,
+            vec![1, 2],
+            false,
+        );
+        let (sql, params) = units_chunk_sql(&l, "s", "items", None, 64);
+        assert_eq!(
+            sql,
+            "SELECT (\"_lv_u0\")::text, (\"_lv_u1\")::text FROM \"s\".\"items\" WHERE TRUE \
+             GROUP BY \"_lv_u0\", \"_lv_u1\" ORDER BY (\"_lv_u0\") NULLS LAST, \
+             (\"_lv_u1\") NULLS LAST LIMIT 64"
+        );
+        assert!(
+            params.is_empty(),
+            "the first chunk binds nothing: {params:?}"
+        );
+    }
+
+    /// The resume predicate, in the three shapes the walk takes: a full key (one OR term per
+    /// column, the earlier columns equal), a key with a NULL in it (that column's `IS NULL` closes
+    /// the prefix and opens no term of its own — nothing sorts after a NULL under `NULLS LAST`),
+    /// and a key that is a strict prefix of the columns (every row equal on the whole prefix sorts
+    /// after it, so the prefix itself is a term). Placeholders are numbered by first appearance,
+    /// and a column's equal and greater tests share one parameter.
+    #[test]
+    fn keyset_after_closes_the_walk() {
+        let l = layout(
+            vec![
+                col("note", "varchar", "varchar(20)"),
+                col("_lv_u0", "bigint", "bigint"),
+                col("_lv_u1", "varchar", "varchar(20)"),
+            ],
+            1,
+            vec![1, 2],
+            false,
+        );
+        let (cols, types) = unit_cols(&l, &l.unit_pos);
+        let key = |ds: &[Datum]| ds.iter().cloned().collect::<Key>();
+
+        let (f, p) = keyset_after(
+            &cols,
+            &key(&[Datum::Int(5), Datum::Bytes(b"x".to_vec())]),
+            &types,
+        );
+        assert_eq!(
+            f,
+            "(((\"_lv_u0\") > $1 OR (\"_lv_u0\") IS NULL) \
+             OR ((\"_lv_u0\") = $1 AND ((\"_lv_u1\") > $2 OR (\"_lv_u1\") IS NULL)))"
+        );
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("5"), Some("x")]
+        );
+
+        let (f, p) = keyset_after(
+            &cols,
+            &key(&[Datum::Null, Datum::Bytes(b"x".to_vec())]),
+            &types,
+        );
+        assert_eq!(
+            f,
+            "((\"_lv_u0\") IS NULL AND ((\"_lv_u1\") > $1 OR (\"_lv_u1\") IS NULL))"
+        );
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("x")]
+        );
+
+        let (f, p) = keyset_after(&cols, &key(&[Datum::Int(7)]), &types);
+        assert_eq!(
+            f,
+            "(((\"_lv_u0\") > $1 OR (\"_lv_u0\") IS NULL) OR (\"_lv_u0\") = $1)"
+        );
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("7")]
+        );
+
+        // One unit column, the shape of the common `GROUP BY g`: no prefix term (the key is the
+        // whole unit), and one parameter for the one column.
+        let one = layout(
+            vec![
+                col("note", "varchar", "varchar(20)"),
+                col("_lv_u0", "int", "int"),
+            ],
+            1,
+            vec![1],
+            true,
+        );
+        let (cols, types) = unit_cols(&one, &one.unit_pos);
+        let (f, p) = keyset_after(&cols, &key(&[Datum::Int(-3)]), &types);
+        assert_eq!(f, "((\"_lv_u0\") > $1 OR (\"_lv_u0\") IS NULL)");
+        assert_eq!(
+            p.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+            vec![Some("-3")]
+        );
+    }
+
     /// The PostgreSQL DDL of one build (T3.2): the target's own types, `NOT NULL` exactly where
     /// the MySQL DDL puts it, one statement per index of the layout's set named `<table>_lv_*`,
     /// and the marker as its own `COMMENT ON TABLE` - the whole thing one batch.
@@ -4127,6 +4543,187 @@ mod tests {
                 "{name}: {dt} {ct} indexable whole"
             );
         }
+    }
+
+    /// The two forms of [`converge_indexes`] (#819), pinned with no server: the statements each one
+    /// sends, in what order, and what a statement that met its lock bound costs it. The concurrent
+    /// form is the LIVE table's, where readers are the reason for the wait; the plain form is the
+    /// SHADOW table's, which has no readers and pays for none of it. The statement text is the whole
+    /// fix, so it is pinned here rather than only in an engine suite: a rewrite that quietly puts
+    /// `CONCURRENTLY` back on a first build — or takes it off the live table — dies in this test.
+    #[tokio::test]
+    async fn the_two_index_forms_send_their_own_statements() {
+        use crate::target::decls::IndexWait;
+
+        fn want(name: &str, parts: &str, unique: bool) -> crate::target::decls::Wanted {
+            crate::target::decls::Wanted {
+                name: name.into(),
+                declared: name.into(),
+                stmts: vec![],
+                cols: vec![name.into()],
+                parts: parts.into(),
+                unique,
+                fulltext: false,
+            }
+        }
+
+        /// Every statement the pass sent, and the wait it meets: `parked` makes each `CREATE` die at
+        /// the session's lock bound — the error `is_mdl_wait` reads as the server's 55P03 — which is
+        /// what a stranger's older snapshot does to a `CREATE INDEX CONCURRENTLY`.
+        #[derive(Default)]
+        struct Sent {
+            ddl: std::sync::Mutex<Vec<String>>,
+            parked: bool,
+        }
+
+        impl IndexServer for Sent {
+            async fn index_ddl(&self, sql: &str) -> Result<()> {
+                self.ddl.lock().unwrap().push(sql.to_string());
+                if self.parked && sql.starts_with("CREATE ") {
+                    return Err(crate::target::SwapLockWait {
+                        per_try_s: 1,
+                        tries: 1,
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+
+            /// A `CREATE … CONCURRENTLY` that was sent and gave up left its INVALID index behind; a
+            /// plain build that failed left nothing at all.
+            async fn invalid_index_on(&self, _: &str, _: &str, name: &str) -> Result<bool> {
+                Ok(self
+                    .ddl
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.starts_with("CREATE ") && s.contains(&format!("\"{name}\" ON"))))
+            }
+
+            async fn index_wait_holder(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<Option<(i32, Option<i64>)>> {
+                Ok(Some((4711, Some(120))))
+            }
+
+            /// The table carries what this fake accepted: every `CREATE` it was sent, by name — the
+            /// answer a duplicate ADD re-reads when the server says the name is already here (#809).
+            async fn current_index_set(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Vec<crate::target::decls::Actual>> {
+                Ok(self
+                    .ddl
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|s| {
+                        let start = s.find('"')? + 1;
+                        let end = start + s[start..].find('"')?;
+                        Some(crate::target::decls::Actual {
+                            name: s[start..end].to_string(),
+                            cols: Vec::new(),
+                            unique: s.starts_with("CREATE UNIQUE "),
+                            fulltext: false,
+                            invalid: false,
+                            primary: false,
+                        })
+                    })
+                    .collect())
+            }
+        }
+
+        let adds = vec![
+            want("i_total", "\"total\"", false),
+            want("u_dup", "\"n\"", true),
+        ];
+        let drops = vec!["i_gone".to_string()];
+
+        // (a) the live table: every statement online, and nothing left unswept when one gives up.
+        let s = Sent::default();
+        converge_indexes(
+            &s,
+            "sc",
+            "item_totals",
+            &drops,
+            &adds,
+            IndexForm::Concurrently,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            &*s.ddl.lock().unwrap(),
+            &[
+                "DROP INDEX CONCURRENTLY IF EXISTS \"sc\".\"i_gone\"".to_string(),
+                "CREATE INDEX CONCURRENTLY \"i_total\" ON \"sc\".\"item_totals\" (\"total\")"
+                    .to_string(),
+                "CREATE UNIQUE INDEX CONCURRENTLY \"u_dup\" ON \"sc\".\"item_totals\" (\"n\")"
+                    .to_string(),
+            ],
+            "the live table's statements: drops then adds, each one CONCURRENTLY"
+        );
+
+        let s = Sent {
+            parked: true,
+            ..Default::default()
+        };
+        let e = converge_indexes(&s, "sc", "item_totals", &[], &adds, IndexForm::Concurrently)
+            .await
+            .unwrap_err();
+        assert!(
+            e.downcast_ref::<IndexWait>().is_some(),
+            "a concurrent build that met its lock bound must carry its `IndexWait`, the pass's cue \
+             to pause this index and name what it waited for: {e:#}"
+        );
+        assert!(
+            s.ddl
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d == "DROP INDEX CONCURRENTLY IF EXISTS \"sc\".\"i_total\""),
+            "the INVALID index the abandoned concurrent build left goes at once: {:?}",
+            s.ddl.lock().unwrap()
+        );
+
+        // (b) the shadow table of a build: the same plan in the plain words, and a bound it meets is
+        // the BUILD's failure (the engine retries it), not an index the engine pauses.
+        let s = Sent::default();
+        let refused = converge_indexes(&s, "sc", "item_totals", &drops, &adds, IndexForm::Plain)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "nothing was refused: {refused:?}");
+        assert_eq!(
+            &*s.ddl.lock().unwrap(),
+            &[
+                "DROP INDEX IF EXISTS \"sc\".\"i_gone\"".to_string(),
+                "CREATE INDEX \"i_total\" ON \"sc\".\"item_totals\" (\"total\")".to_string(),
+                "CREATE UNIQUE INDEX \"u_dup\" ON \"sc\".\"item_totals\" (\"n\")".to_string(),
+            ],
+            "the shadow table's statements: the same names, the same order, no CONCURRENTLY \
+             anywhere (#819: a table nobody has read yet waits for no stranger's snapshot)"
+        );
+
+        let s = Sent {
+            parked: true,
+            ..Default::default()
+        };
+        let e = converge_indexes(&s, "sc", "item_totals", &[], &adds, IndexForm::Plain)
+            .await
+            .unwrap_err();
+        assert!(
+            e.downcast_ref::<IndexWait>().is_none(),
+            "the plain form waits for no snapshot and so names no one to wait for: {e:#}"
+        );
+        assert_eq!(
+            &*s.ddl.lock().unwrap(),
+            &["CREATE INDEX \"i_total\" ON \"sc\".\"item_totals\" (\"total\")".to_string()],
+            "a plain build that met its bound is one statement and an error: no `IndexWait` for the \
+             engine to pause on, and no sweep of a leftover a plain build never leaves"
+        );
     }
 }
 
@@ -4945,7 +5542,13 @@ mod live {
                 wanted("cv_bad", "\"v\"", true, &["v"]), // `dup` twice: the build is refused
             ];
             let refused = c
-                .converge_declarations(&s, "cv", &["cv_gone".to_string()], &adds)
+                .converge_declarations(
+                    &s,
+                    "cv",
+                    &["cv_gone".to_string()],
+                    &adds,
+                    IndexForm::Concurrently,
+                )
                 .await
                 .unwrap();
             let bad_left = c.invalid_index_on(&s, "cv", "cv_bad").await.unwrap();
@@ -4966,7 +5569,13 @@ mod live {
                 .is_err();
             let inv_visible = c.invalid_index_on(&s, "cv", "cv_inv").await.unwrap();
             let refused_again = c
-                .converge_declarations(&s, "cv", &[], &[wanted("cv_inv", "\"v\"", true, &["v"])])
+                .converge_declarations(
+                    &s,
+                    "cv",
+                    &[],
+                    &[wanted("cv_inv", "\"v\"", true, &["v"])],
+                    IndexForm::Concurrently,
+                )
                 .await
                 .unwrap();
             let inv_swept = c.invalid_index_on(&s, "cv", "cv_inv").await.unwrap();

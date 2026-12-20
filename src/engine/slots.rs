@@ -206,7 +206,9 @@ impl Engine {
             // replace in place is dropped once the new version is live.
             let mut retired = std::mem::take(&mut self.slots[idx].retired);
             if let Some(l) = &self.slots[idx].live {
-                retired.extend(l.targets.iter().map(|t| (l.name.clone(), t.clone())));
+                // A target that is behind has a table too, and is not among the version's targets.
+                let held = l.targets.iter().chain(l.lag.keys());
+                retired.extend(held.map(|t| (l.name.clone(), t.clone())));
             }
             retired.retain(|(n, t)| !(n == &name && d.targets.contains(t)));
             retired.sort();
@@ -420,6 +422,7 @@ pub(super) mod tests {
             last_plan_head: None,
             refresh_failures: 0,
             whole_refusals: 0,
+            loud_global_read: false,
             replan_after: false,
             rebuild_asked: None,
             rebuild_served: 0,
@@ -481,5 +484,67 @@ pub(super) mod tests {
             mysql_async::DriverError::ConnectionClosed,
         ));
         assert!(binlog::is_transient(&closed));
+    }
+
+    /// Gone or silent, never "there and answering": a server that refuses a statement for its
+    /// length, its read-only mode or a lock is transient for the retry of one statement, but a build
+    /// may meet the same answer every time. A PostgreSQL target that ANSWERS is judged by its own
+    /// code the same way — never by the MySQL list, and never by [`supervisor::is_overload`] (whose
+    /// #772 arm repeats a deadlocked write on a live connection): the three shutdown codes mean the
+    /// server went; every other answer is the server still there, so a rebuild is only waited for.
+    #[tokio::test]
+    async fn a_server_that_answers_is_not_gone() {
+        use crate::engine::connect::{no_answer, server_gone, SourceLost};
+        for code in [1053, 1927, 2006, 2013, 3169, 4031] {
+            assert!(server_gone(&server(code)), "{code}");
+        }
+        for code in [1040, 1203, 1205, 1213, 1290, 1317, 1969, 3024, 1146] {
+            assert!(!server_gone(&server(code)), "{code}");
+        }
+        let closed = mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed);
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        for e in [
+            anyhow::Error::new(closed),
+            anyhow::Error::new(mysql_async::Error::Io(mysql_async::IoError::Io(refused))),
+            anyhow::Error::new(supervisor::Timeout(Duration::from_secs(10))),
+            anyhow::Error::new(SourceLost),
+            no_answer("connecting to target t1: timed out".into()),
+        ] {
+            let e = e.context("the source read stopped after 0 row(s)");
+            assert!(server_gone(&e), "{e:#}");
+        }
+        assert!(!server_gone(&anyhow::anyhow!("no target to build on")));
+        // The PostgreSQL family, on a real answered `tokio_postgres::Error` from the shared fake
+        // server (`crate::testutil::pg_answered`, the same one the supervisor's #772 retry test
+        // dials): gone only for admin_shutdown / crash_shutdown / cannot_connect_now. The two #772
+        // lock races (40P01 / 40001), the #763 lock wait (55P03) and a constraint violation (23505)
+        // are the server answering a connection that is still there.
+        for (code, gone) in [
+            ("57P01", true),
+            ("57P02", true),
+            ("57P03", true),
+            ("40P01", false),
+            ("40001", false),
+            ("55P03", false),
+            ("23505", false),
+        ] {
+            let e = crate::testutil::pg_answered(code, "the fake server answered").await;
+            assert_eq!(server_gone(&e), gone, "SQLSTATE {code}: {e:#}");
+        }
+    }
+
+    /// The connect of a build to a source that accepts and then says nothing: gone for the view, and
+    /// no overload, or the start's connect wait would repeat every one of them five times.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_without_an_answer_is_gone_and_no_overload() {
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dsn = format!("mysql://u:p@{}/db", mute.local_addr().unwrap());
+        let opts = mysql_async::Opts::from_url(&dsn).unwrap();
+        let e = connect::connect_source(&opts, 5, &Metrics::default())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("timed out after"), "{e:#}");
+        assert!(connect::server_gone(&e), "{e:#}");
+        assert!(!supervisor::is_overload(&e), "{e:#}");
     }
 }

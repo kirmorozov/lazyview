@@ -208,6 +208,8 @@ fi
 #   soak_smoke_30m                         -> runs for real: soak-pr (job "soak smoke (5
 #                                            minutes)", step "soak smoke (5 minutes)"), and
 #                                            soak.yml's nightly `soak-smoke` leg (#327)
+#   soak_source_pause                      -> runs for real: soak-pr, step "soak source pause",
+#                                            on the job's own server, which it stops and starts
 #   soak_long                              -> runs for real: not in CI at all by design,
 #                                            it is the local release gate
 #                                            scripts/soak.sh long (GitHub Actions have time
