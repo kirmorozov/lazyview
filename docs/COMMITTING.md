@@ -53,4 +53,10 @@ Documentation changes follow the same flow as code. The doc-keeper owns `README.
 
 ## Releases
 
-There are no release tags for now. The `edge` image is built from `main` by the publish workflow, after the end-to-end tests pass. Users pin `ghcr.io/kirmorozov/lazyview:edge` by digest, not by tag.
+A release is an annotated tag `vX.Y.Z` on a commit of `main`; a pre-release is `vX.Y.Z-rc.N`. The git-keeper makes the tag, on lv-super's word. A release PR bumps `version` in `Cargo.toml` and in `Cargo.lock` to the tag's version before it.
+
+The version in `Cargo.toml` must equal the tag. The `e2e` job runs `--version` in the built image and fails when it does not report `lazyview <tag without v>`, so a tag whose version the binary does not carry never publishes an image.
+
+A pre-release publishes only its own version tag (and `sha-<short>`): it never moves `latest`. A full release publishes its version tags and moves `latest`.
+
+`edge` stays what every push to `main` builds, by the publish workflow after the end-to-end tests pass. Users pin a published version, or a digest; `ghcr.io/kirmorozov/lazyview:edge` by digest, never by tag.

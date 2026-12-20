@@ -183,10 +183,14 @@ impl Cursor {
     /// one here. Ordering and equality ignore it (see [`Cursor`]).
     ///
     /// The PostgreSQL flavor carries the same container with a different payload: not a set but
-    /// the cluster identity (`system_identifier:database`, the failover plan §3) that
-    /// `pgsrc::resume::verdict` compares across a promote — which is why the timeline is never
-    /// in it: a field that changes on switchover would turn every switchover into a false stop.
-    /// Ordered never, carried always, exactly the contract this field already kept for GTIDs.
+    /// the cluster identity — `system_identifier:database:timeline=N`, the failover plan §3 — that
+    /// `pgsrc::resume::verdict` compares before a saved position is trusted. The timeline IS in it
+    /// (PR H3 wired the check, and the check needs the fact): a saved position on an older
+    /// timeline is the one case that separates "this standby inherited that WAL" from "this
+    /// standby never had it", and a newer timeline is no stop by itself — the verdict judges it by
+    /// the branch point in the server's history file, so a promote that inherited the position
+    /// goes on. Ordered never, carried always, exactly the contract this field already kept for
+    /// GTIDs: [`Cursor`]'s `Ord`, `Eq` and `Hash` do not look at this text at all.
     pub fn gtid(&self) -> Option<&str> {
         self.gtid.as_deref()
     }

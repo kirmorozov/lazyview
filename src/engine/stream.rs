@@ -9,7 +9,7 @@ use crate::config::MissingBinlog;
 use crate::datum::{Datum, Key};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
-use crate::engine::lag::lag_retry_due;
+use crate::engine::lag::{lag_retry_due, source_was_away};
 use crate::engine::plan::columns_changed;
 use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
@@ -588,6 +588,8 @@ impl Engine {
         // #684: a binlog connection that reached another server than this run's (`stream_server`)
         // ends the run with this error, after the shutdown path below.
         let mut switched: Option<anyhow::Error> = None;
+        // Since when there is no stream, for the targets that are behind (`lag::source_was_away`).
+        let mut away: Option<Instant> = None;
         'reconnect: loop {
             // The core's boundary is where reading starts: on the first connect the resume
             // position, on a reconnect the last boundary. Buffered ids then pin real positions,
@@ -810,6 +812,9 @@ impl Engine {
                 head_ts,
                 ..Default::default()
             };
+            if let Some(since) = away.take() {
+                source_was_away(&mut self.slots, since.elapsed(), Instant::now());
+            }
             self.refresh_source_clock().await;
             live.proved();
             let mut delivered = false;
@@ -1137,6 +1142,7 @@ impl Engine {
             // the last published value.
             self.clock.reading = false;
             self.clock.at_head = false;
+            away = Some(Instant::now());
             let _ = reader.close().await;
             // Changes of a partially read transaction are kept: re-applying them is harmless.
             // Its TABLE_MAPs and XA rows are read again from the boundary.
@@ -1163,7 +1169,7 @@ impl Engine {
         // lost: what the flush would apply is pinned by the floor, the row keeps the last save, and
         // the next start re-reads from there.
         if !self.in_txn && switched.is_none() {
-            if let Err(e) = self.flush().await {
+            if let Err(e) = on_heap(|| self.flush()).await {
                 debug!("final flush at shutdown: {e:#}");
             }
         }
@@ -2462,8 +2468,7 @@ impl Engine {
                         }
                         reader.forget_image_maps(t);
                     }
-                    self.on_tables_changed(&tables, effects.rows_kept, &before)
-                        .await?;
+                    on_heap(|| self.on_tables_changed(&tables, effects.rows_kept, &before)).await?;
                     if self.caps.truncate_logged
                         && first_keyword(&query).eq_ignore_ascii_case("TRUNCATE")
                     {

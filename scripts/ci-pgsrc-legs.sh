@@ -153,6 +153,7 @@ PGSRC_LEGS_PINNED=(
   ddl-check
   export-snapshot
   failover-promote
+  failover-resume-gate
   fence
   flags
   generic

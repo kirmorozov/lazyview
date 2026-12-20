@@ -270,10 +270,15 @@ collation outside the UCA, a PostgreSQL target's database collation. On a MySQL 
 absorbs it and the write converges, so a line on its own is not a failure; one that comes back on
 every flush, or names a statement you did not expect, is worth an issue. On a PostgreSQL target
 the same crossing is the server's own deadlock (SQLSTATE 40P01) or serialization failure (40001),
-and that transient list holds the MySQL codes only: there the statement is neither repeated nor
-named, the write fails where it stands and the next flush re-runs it (#772), so the sign to watch
-is the refresh's own failure line — `refresh failed: …; retrying in …` — coming back on every
-flush.
+and since #772 those two codes ride that same statement retry: the try is repeated under
+`Policy::STATEMENTS` and counted in `supervisor_retries`, the way 1213 is. Such a PostgreSQL line
+names the target and the server's own words (`deadlock detected`), not the statement —
+`mv::LockConflict` names the statement for the MySQL codes only, because they are the codes it
+looks for. So a PostgreSQL line of that shape coming back on every flush is the sign to open an
+issue, and so is the refresh's own failure line — `refresh failed: …; retrying in …` — which is
+where such a write ends up once the three tries are spent. A `lock_not_available` (55P03) is not in
+that retry: it is a write the server refused at its lock bound rather than a deadlock it chose a
+victim for, and #763 reports it as contention (`Lag::lock_waits`) instead.
 
 ## Metrics
 
@@ -329,24 +334,35 @@ they tell a behind target's whole story: the keys are kept (their estimate is
 deadline the target's keys are shed and it is reported (`lag_keys_dropped` — what it is owed from
 then on is the whole view, which the streamed catch-up build fills), and if even that build never
 lands the behind target is released (`lag_targets_released`): the reported position stops waiting
-for it and its state row tells the operator to bring its rows back with `_lazyview.rebuild = 1`.
-None of these states holds the binlog reader. A target that stops accepting writes reports the
-failure in its `_lazyview_state` row — `state` and `last_error` on that `(name, target)` — while
-the view's other targets stay current; what it is owed is kept and retried, never dropped and
-never answered by a rebuild of the view. A behind target caught up from its kept keys counts
-one `target_catchups`. What a target owes is normally keys, and it becomes the whole view in four
-cases: its kept keys reached the deadline above; the view was rebuilt on the targets that answer
-anyway, because the change could not be traced to keys — a cascading foreign key the cascade cache
-cannot keep ([foreign keys](views.md#foreign-key-cascades)), a lookup that overflowed, or another
-untraced change — and a target behind at that moment is then owed everything, not the keys the
+for it and its state row tells the operator to bring its rows back with
+`UPDATE _lazyview SET rebuild = rebuild + 1`. The deadline starts again with every write or build
+that reaches the target, and once it has passed there is always one more attempt: only if that one
+fails too is the target given up. So it ends the wait for a target that does not take its rows, not
+for one that is slow, and not for a database that was away for longer than the deadline and is
+back. Giving up is logged as an ERROR: from then on the target's rows are out of date, and the
+saved position goes on without it. None of these states holds the binlog reader. A target that
+stops accepting writes reports the failure in its `_lazyview_state` row — `state` and `last_error`
+on that `(name, target)` — while the view's other targets stay current; what it is owed is kept
+and retried, never dropped and never answered by a rebuild of the view. A behind target caught up
+from its kept keys counts
+one `target_catchups`. What a target owes is normally keys, and it becomes the whole view in five
+cases: the view has no keys to list, because it is a single row (an aggregate without `GROUP BY`,
+or a top-N) or a `full`-mode view; its kept keys reached the deadline above; the view was rebuilt
+on the targets that answer anyway, because the change could not be traced to keys — a cascading
+foreign key the cascade cache cannot keep ([foreign keys](views.md#foreign-key-cascades)), a
+lookup that overflowed, or another untraced change — and a target behind at that moment is then
+owed everything, not the keys the
 flushes named; the view was given a new version of its table — a changed definition, or the rows a
 rebuild found without a key — and a target that was behind at that moment had no part in the swap,
 because it was down or the build failed on it, so the units it owed the old table name nothing of
 the new one ([`still_owed`](../src/engine/build.rs)); or a resumed run could not read its rows
 while replaying what the run before it may have written to some targets only
-([restart and resume](#restart-and-resume)). Each of the four is
+([restart and resume](#restart-and-resume)). Each of the five is
 paid by the same streamed catch-up build, and it counts one `target_catchups` and logs `target
-caught up` only once that build has been swapped in. Failed writes to PostgreSQL-family targets are
+caught up` only once that build has been swapped in. One build pays such a debt, however fast the
+source writes meanwhile. What changed during the build is written with the next flush. If a change
+that cannot be traced to keys arrived during the build, a view maintained by key is rebuilt once
+more. Failed writes to PostgreSQL-family targets are
 counted per error class in `target_write_err_reset`, `_closed`, `_terminated`, `_server`, `_connect`
 and `_other` (per failed write attempt, never per row); `lazyview_target_down` below says whether
 the target is down now.

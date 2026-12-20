@@ -1,6 +1,6 @@
 [package]
 name = "lazyview"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 edition = "2021"
 rust-version = "1.99"
 description = "Materialized views for MySQL/MariaDB/Percona maintained from the binlog"
@@ -238,3 +238,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

@@ -1,11 +1,17 @@
 //! lazyview service entrypoint. Configuration comes from `LAZYVIEW_*` environment variables.
 
+#![warn(clippy::large_futures)]
+
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const HELP: &str = "lazyview — materialized views for MySQL / MariaDB / Percona, maintained from the binlog
 

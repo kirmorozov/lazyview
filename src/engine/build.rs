@@ -7,7 +7,7 @@ use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
-use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
+use crate::engine::fence::{is_leader_hold, leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
 use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
@@ -34,6 +34,30 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
+
+impl BuildDone {
+    /// Whether this instance refused the build itself on target `t`, because its leadership lock was not
+    /// confirmed: then it was no attempt to reach the target ([`Lag::not_tried`]).
+    ///
+    /// A failed read of the source is an attempt, although it is not the target's failure. It cannot be
+    /// told from one: the server closes a read that nobody fetches for `net_write_timeout`, and that is
+    /// what a target does that takes its rows too slowly. Without a count such a target would hold the
+    /// saved position for ever. A source that was away is [`lag::source_was_away`]'s to answer for.
+    fn not_tried(&self, t: &str) -> bool {
+        let refused = |failed: &[(String, anyhow::Error)]| {
+            failed.iter().any(|(x, e)| x == t && is_leader_hold(e))
+        };
+        match &self.result {
+            Err(e) => is_leader_hold(e),
+            Ok(b) => {
+                refused(&b.failed)
+                    || b.buffered.as_ref().is_some_and(|b| {
+                        refused(&b.failed) || b.err.as_ref().is_some_and(is_leader_hold)
+                    })
+            }
+        }
+    }
+}
 
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
@@ -562,6 +586,16 @@ impl Engine {
                     for (t, hand) in &b.carry {
                         if !n.carry.iter().any(|(x, _)| x == t) {
                             n.carry.push((t.clone(), hand.clone()));
+                        }
+                    }
+                }
+                if n.catch_up {
+                    let lag = slots[i].live.as_mut().map(|l| &mut l.lag);
+                    for (t, g) in lag.into_iter().flatten() {
+                        if n.targets.contains(t) && done.not_tried(t) {
+                            debug!(view = %view, target = %t, failures = g.failures,
+                                   "this engine refused the catch-up build itself: it is no attempt");
+                            g.not_tried();
                         }
                     }
                 }
@@ -1223,6 +1257,11 @@ impl Engine {
             if !timed_out && self.leader_holds_writes() {
                 debug!(view = %n.name, target = %t,
                     "swap held: the leadership lock does not allow new writes; left to the next rebuild");
+                // The target was ready to take the table, so this is no attempt of its catch-up.
+                let l = self.slots[i].live.as_mut().filter(|_| n.catch_up);
+                if let Some(g) = l.and_then(|l| l.lag.get_mut(&t)) {
+                    g.not_tried();
+                }
             }
             let r = if timed_out || self.leader_holds_writes() {
                 // The swap task already spent the operator's bounded wait on this table's lock
@@ -1447,6 +1486,7 @@ impl Engine {
             .filter(|t| n.swapped.contains(*t))
             .cloned()
             .collect();
+        let mut back = ViewDirty::for_aliases(n.plan.aliases.len());
         for t in &swapped {
             // Its new table is in place, so the target answers: the flush may write to it again.
             if let Some(sup) = &self.sup {
@@ -1470,16 +1510,16 @@ impl Engine {
             // A target the build swapped in holds the WHOLE view as of the build's read position,
             // which is what pays the `all` debt of [`Self::lag_build`]'s entry — the only way that
             // debt is ever paid (guard R1). The accounting is `lag_end`'s, not a delete: what the
-            // flushes fed to the entry while the build ran is still owed, so those units stay for
-            // a later retry, and a whole-view ask that came in meanwhile builds again.
+            // flushes fed to the entry while the build ran is not lost ([`Lag::pay_whole_view`]).
             let (paid, was_down) = self.slots[i]
                 .live
                 .as_mut()
                 .filter(|l| l.name == n.name)
                 .and_then(|l| l.lag.get_mut(t))
-                .map(|g| (g.pay_whole_view(), g.down))
-                .unwrap_or((false, false));
-            if paid {
+                .map(|g| (g.pay_whole_view(&n.plan.mode), g.down))
+                .unwrap_or((None, false));
+            if let Some(handed) = paid {
+                back.merge(handed);
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
                 // The counter before the line (#437's rule): `target caught up` is the witness a
                 // scenario waits for and then reads `target_catchups` beside, and a reader who
@@ -1614,10 +1654,18 @@ impl Engine {
         // Changes not applied to the shadow (a swap that was retried, or ran in the background)
         // apply to the new live version.
         live_dirty.merge(dirty);
-        let since = match (since, n.since) {
+        let mut since = match (since, n.since) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // #855: what a lagging target was fed while its own build ran is the live version's to write
+        // from here on, for all its targets. The build's read shows every change before `started`, so
+        // that is the position to hold until the round that writes these has written them. A build of a
+        // whole new version takes the entries with it ([`still_owed`]).
+        if n.partial && !back.is_empty() {
+            live_dirty.merge(back);
+            lower_since(&mut since, Some(n.started.clone()));
+        }
         let replan_after = std::mem::take(&mut self.slots[i].replan_after);
         let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
@@ -1758,6 +1806,9 @@ impl Engine {
                     nothing counted against the target");
             if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
                 g.retry_at = Instant::now() + connect_retry_delay(g.failures.max(1));
+                // Nothing was counted here. But the lock lives on a server too: while it does not
+                // answer, the attempt before this one may have failed of the same outage.
+                g.last_try = false;
             }
             return;
         }
@@ -1835,7 +1886,7 @@ impl Engine {
                 entry.held_since.elapsed(),
                 crate::exec::LagDebt::WholeView,
             );
-            if matches!(action, crate::exec::LagAction::Release) {
+            if entry.out_of_tries(matches!(action, crate::exec::LagAction::Release)) {
                 self.lag_release(i, &name, t, &plan, &mut entry, held).await;
                 // The fill has nothing left to read for this target and it is no longer one of this
                 // view's: say so on the line that closes the attempt, or the log would show a build
@@ -1950,12 +2001,10 @@ impl Engine {
             // re-fed marks the way a claim does, or the swap would refuse to pay a debt the fill has
             // just covered (that is what the bar's six reds were: generation after generation
             // swapped, `posted_all` set by the flushes, `pay_whole_view` refusing forever).
-            // `pay_whole_view` then folds these marks back as the owed set of a build's result —
-            // `lag_subtract`'s rule for a claim's, which a build entry never reaches because
-            // `lag_due` leaves it in the map. All three marks, not just the whole-view one: a
-            // rebuild recomputes the view from its sources, so the units and partial keys the fill
-            // read are covered by it too (ruling lv-super 2026-11-27). A feed after this point
-            // re-posts, so it stays owed: never a lost row, at the price of one more attempt.
+            // All three marks, not just the whole-view one: a rebuild recomputes the view from its
+            // sources, so the units and partial keys the fill read are covered by it too (ruling
+            // lv-super 2026-11-27). A feed after this point posts again, and the swap hands it on
+            // ([`Lag::pay_whole_view`]): never a lost row, and never a reason to build again (#855).
             if let Some(l) = self.slots[i].live.as_mut() {
                 for t in &targets {
                     if let Some(g) = l.lag.get_mut(t) {
@@ -1996,7 +2045,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|n| n.done.is_some())
                 {
-                    self.finish_next(i).await;
+                    on_heap(|| self.finish_next(i)).await;
                     advanced = true;
                 }
             }
@@ -2413,9 +2462,10 @@ pub(super) async fn seed_cache(
     Ok(cache)
 }
 
-/// One round trip of a build to a source endpoint, `peer` (#531). A source is a MySQL-family server
-/// that [`connect_source`] dials the way [`target::Kind::connect`] dials a MySQL target: the same
-/// handshake bound and the same session setup. So the round trip runs under the rule a build
+/// One round trip of a build to a source endpoint, `peer` (#531), and of every role connection the
+/// engine keeps ([`super::connect::RoleConn::run`]). [`connect_source`] dials a MySQL-family
+/// endpoint the way [`target::Kind::connect`] dials a MySQL target: the same handshake bound and
+/// the same session setup. So the round trip runs under the rule a build
 /// statement on a target runs under ([`target::while_answering`], #379): for as long as `peer`
 /// answers a connect of its own, asked every `every`. A slow source is waited for, because a failed
 /// build starts again from the first row. A silent one fails the build: the task drops its
@@ -2426,7 +2476,7 @@ pub(super) async fn on_source<T>(
     metrics: &Metrics,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    target::while_answering(peer, target::Kind::Mysql, every, metrics, fut).await
+    target::while_answering(peer, peer.kind(), every, metrics, fut).await
 }
 
 /// No statement on a target can hold the task forever (#379). The task's report is what ends the
@@ -3361,6 +3411,91 @@ pub(super) mod tests {
         assert!(
             w[0].contains("no longer has"),
             "the WARN the def_id lookup used to lose: {w:?}"
+        );
+    }
+
+    /// Past the bound a target is given up by ONE failed attempt, so what counts as an attempt decides
+    /// whether a view stands still with old rows. A catch-up build that our own gate refused is none,
+    /// wherever it met the gate. Every other end counts, the source's too ([`BuildDone::not_tried`]).
+    #[test]
+    fn a_build_the_engine_refused_itself_is_no_attempt() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let built = || Built {
+            layout: layout(),
+            failed: Vec::new(),
+            swapped: Vec::new(),
+            lock_wait: Vec::new(),
+            cache: cascade::Cache::default(),
+            seed_gap: Vec::new(),
+            refused: Vec::new(),
+            buffered: None,
+            carry: Vec::new(),
+        };
+        let failed = |e| Built {
+            failed: vec![("t1".to_string(), e)],
+            ..built()
+        };
+        let applied = |failed, err| Built {
+            buffered: Some(Box::new(Buffered {
+                failed,
+                rest: ViewDirty::default(),
+                recent: Lookback::default(),
+                work: Default::default(),
+                err,
+            })),
+            ..built()
+        };
+        let ours = || mv::fill_hold("v", "is left to the instance that holds the lock");
+        let gone = || no_answer("the server went away".to_string());
+        // The failures and the last attempt after one attempt past the bound that ended in `result`.
+        let after = |catch_up: bool, result: Result<Built>| {
+            let mut l = live(&p, false, None);
+            let mut g = lag(("binlog.000003", 100), false);
+            g.all = true;
+            g.failures = 2;
+            assert!(!g.out_of_tries(true), "past the bound there is one more");
+            l.lag.insert("t1".to_string(), g);
+            let mut n = next(&p, pos("binlog.000003", 200), None);
+            n.catch_up = catch_up;
+            let mut slots = [slot(Some(l), Some(n))];
+            let done = BuildDone {
+                def_id: 7,
+                generation: 1,
+                result,
+            };
+            assert!(Engine::apply_build_report(
+                &mut slots,
+                &Metrics::default(),
+                done
+            ));
+            let g = slots[0].live.as_mut().unwrap().lag.get_mut("t1").unwrap();
+            (g.failures, g.out_of_tries(true))
+        };
+        for (what, result) in [
+            ("the fill was refused", Err(ours())),
+            ("its start was refused", Ok(failed(ours()))),
+            ("a buffered write was refused", {
+                Ok(applied(vec![("t1".to_string(), ours())], None))
+            }),
+            ("the whole apply was refused", {
+                Ok(applied(Vec::new(), Some(ours().context("applying"))))
+            }),
+        ] {
+            assert_eq!(after(true, result), (1, false), "{what}: no attempt");
+        }
+        for (what, result) in [
+            ("the target did not answer", Ok(failed(gone()))),
+            ("nor in the apply", {
+                Ok(applied(vec![("t1".to_string(), gone())], None))
+            }),
+            ("the source's read broke off", Err(gone())),
+        ] {
+            assert_eq!(after(true, result), (2, true), "{what}: given up");
+        }
+        assert_eq!(
+            after(false, Err(ours())),
+            (2, true),
+            "another build of the view was nobody's attempt to reach it"
         );
     }
 
