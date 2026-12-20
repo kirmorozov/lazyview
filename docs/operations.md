@@ -464,6 +464,10 @@ re-reads from the saved boundary, so none of these counters means a change was l
 arrives as a statement-format `QUERY` event (a session whose `binlog_format` was moved away from
 `ROW`) never reaches the stream with its rows: `statement_events_ignored` counts those events, and
 the views reading the table stay stale until a rebuild (the WARN line is rate-limited per table).
+An alert on it is worth having: a counted event is a change its views did not receive, and no
+startup check can catch such a session — the check reads the `GLOBAL` value only, and a client
+that set the format for its own session keeps it
+([session `binlog_format`](server-setup.md#a-session-that-sets-its-own-binlog_format)).
 `refresh_errors` counts failed refresh attempts of live views — each is retried with backoff and
 never re-plans or rebuilds, so the per-view streak is `lazyview_view_refresh_failures` below.
 `late_build_reports` counts reports that arrived for a build already abandoned or retired: an
