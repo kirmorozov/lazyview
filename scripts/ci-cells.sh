@@ -469,6 +469,14 @@ src/datum.rs                             base groups pg
 # than the set here and would also hand a PR the heavy set), and rule 8 pins a diff of the old path
 # as the cheap WIP scope (an apostrophe in these blocks would end the single-quoted MAP assignment,
 # so they keep none).
+# #856: the engine half of the PostgreSQL source lives in this one file -- the PgItem arms of
+# on_item, on_postgres_rows, on_postgres_truncate -- and so does the live leg of the record it
+# routes: scripts/pgsrc-legs.d/25-build-truncate-vs-swap.sh, whose map row is
+# `lib engine::stream::live::` with unit pgsrc alone. The line below cannot carry that unit, and
+# the gap is what the bug cost: a change here selected no job with a PostgreSQL source, so no
+# job could see a TRUNCATE during a build. Rule 2 of the self-test asks a file to route the units
+# of the legs its own tests are, and the cells lose the filter to --skips by that row.
+src/engine/stream.rs                     base lts slow chaos2 supoff cluster soak pg pgsrc
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
 src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
@@ -2157,7 +2165,7 @@ src/otel/config.rs                        | base lts                            
 src/dedup/mod.rs src/intset.rs            | base lts slow pg                             | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 src/analyze/build.rs src/dialect/mysql.rs | base groups pg multi                         | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E
 tests/common/mod.rs                       | base groups chaos2 soak pg multi             | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql84 mysql:D mysql:E
-src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E mariadb:CHAOS-mariadb1011 mysql:CHAOS-mysql84 supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D
+src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster pgsrc  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E mariadb:CHAOS-mariadb1011 mysql:CHAOS-mysql84 supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D
 src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E
 tests/soak.rs                             | base lts slow soak soak30                    | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_slot.rs                       | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
