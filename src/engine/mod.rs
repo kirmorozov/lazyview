@@ -60,6 +60,7 @@ pub(crate) mod sweep;
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
 use self::connect::{HealBackoff, SourceConn};
 use self::fence::ExecutedRenders;
+pub(crate) use self::fence::LeaderHold;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
 
