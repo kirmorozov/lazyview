@@ -756,6 +756,16 @@ impl Engine {
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
         let catchup_hooks = crate::engine::catchup::CatchupHooks::from_cfg(&cfg);
+        // The recheck grid's anchor, published with the clock it is anchored on: the two clock
+        // reads below happen one after the other, so `idx_epoch` and the gauge are the same
+        // instant for every purpose the grid has (`idx_next_due` rounds to it, and anyone reading
+        // `index_catalog_reads` per period derives its periods from the gauge). One store per
+        // engine, at the one place an `Engine` is built; the pass itself never touches it.
+        let idx_epoch = Instant::now();
+        Metrics::set(
+            &metrics.gauges.index_recheck_epoch_ms,
+            crate::metrics::unix_millis(),
+        );
         let mut e = Engine {
             cfg,
             metrics,
@@ -790,7 +800,7 @@ impl Engine {
             shapes: HashMap::new(),
             readahead: HashMap::new(),
             idx_read: HashMap::new(),
-            idx_epoch: Instant::now(),
+            idx_epoch,
             idx_tx,
             idx_rx,
             idx_queue: BTreeMap::new(),
