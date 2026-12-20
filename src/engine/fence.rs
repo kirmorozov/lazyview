@@ -516,13 +516,20 @@ impl Engine {
         // "the refresh runs from the unit cursors a chunk at a time, so no path holds the view" is
         // true only of a view a cursor can walk (`crate::engine::sweep`). The marking below is the
         // fan-out itself — one transaction, up to `2k` versions of `k` views all owing a whole read at
-        // the same moment — and the views whose plan no cursor can walk (no unit list, a window or a
-        // top-N, a non-MySQL target, or pools too small for the cursors) take one `SELECT` over their
-        // whole source and hold it, with its converted rows, until the apply returns. That peak is
-        // bounded here only in AGGREGATE: `live_begin` admits those reads against the XA pot, so the
-        // `2k` of them cannot all be in memory at once, and a read that does not fit the pot does not
-        // start (its view keeps this `all` flag and asks again on the slot's `retry_at`). The peak of
-        // ONE such read stays `O(view size)` until it is chunked (`02-mem-chunk-whole-read`).
+        // the same moment — and the views a cursor cannot walk take one `SELECT` over their whole
+        // source and hold it, with its converted rows, until the apply returns. Since
+        // `02-mem-chunk-whole-read` that set is narrow: the plan conjuncts of
+        // [`crate::engine::sweep::whole_read_reason`] are the honest floor for shapes the analyzer
+        // already routes elsewhere (a global aggregate and a top-N are `Mode::Global`, a plan with no
+        // unit of its own is `Mode::Full`) or cannot chunk honestly (a window whose partitions are not
+        // the unit), and the other reason is `WholeReason::PoolPermits` — pools too small to hold the
+        // sweep's two cursors, which `LAZYVIEW_MAX_SOURCE_CONCURRENCY` and
+        // `LAZYVIEW_MAX_TARGET_CONCURRENCY` turn back into a sweep. A PostgreSQL target is no longer
+        // one of them: its units walk by keyset pagination
+        // (`crate::target::postgres::TargetUnitsPg`). What those reads leave is bounded here in
+        // AGGREGATE: `live_begin` admits them against the XA pot, so the `2k` of them cannot all be in
+        // memory at once, and a read that does not fit the pot does not start (its view keeps this
+        // `all` flag and asks again on the slot's `retry_at`).
         // The saved position keeps waiting for the transaction (`save_floor_of`), so a crash before
         // the refresh lands replays it and the rows are fed as the transaction's own.
         //

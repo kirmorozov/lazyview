@@ -14292,3 +14292,489 @@ async fn aic_converged(eng: &mut Engine, c: &mut Conn, case: &Case) -> Result<()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+// =============================================================================================
+// #809 — an index the killed engine's own build finished LATE is not a verdict on the declaration
+//
+// The shape (measured in `tmp/out/lv-worker-mysql-restart-index/finding-1061.md`): an engine is
+// stopped while its `CREATE INDEX` is still on the server (a parked metadata lock keeps it there);
+// the statement FINISHES after the process is gone. The next engine plans from a read that cannot
+// see the finished build in time and its own `CREATE INDEX` meets the server's 1061 (`Duplicate
+// key name` — 42P07 on PostgreSQL) — and #469's seam records that as a PERMANENT refusal while the
+// table carries the index. The duplicate is the server remembering the DEAD engine's statement, not
+// a verdict on this one: the pass must forget its read, read the table again, and decide once.
+// The same rule the periodic pass already answers from (`Actual::matches`: present → owed nothing).
+//
+// Both statements standing on the server at once is a GATE here (the `decl_ddl_count` processlist
+// poll of #480/#484), never a pause: the premise of the bug is reproduced exactly, not raced.
+// =============================================================================================
+
+/// The view of the #809 device: corpus `B`'s totals view, its `i_total` declaration arriving only
+/// after the first engine stopped (the follow-up statement the user appends).
+const LATE_DUP_VIEW: &str = "item_totals";
+const LATE_DUP_DECL: &str = "CREATE INDEX i_total ON item_totals (total)";
+/// The same statement as the engine renders it for the table (`add_sql`): the shape the build a
+/// killed engine left on the server is played by hand.
+const LATE_DUP_BUILD: &str =
+    "CREATE INDEX `i_total` ON `item_totals` (`total`) ALGORITHM=INPLACE LOCK=NONE";
+
+/// Drives the #809 device to the moment both builds have left the server:
+///
+/// 1. the view is ready WITHOUT the declaration, and the engine that served it is stopped;
+/// 2. the user appends `CREATE INDEX i_total …` to the definition (the engine that must build it
+///    has not started yet — the reload and the pass belong to the NEXT engine);
+/// 3. an idle transaction on the view table holds its metadata lock, and the build the killed
+///    engine owed is played by hand on the test's own connection: it goes to the server NOW and
+///    STAYS there parked, outliving any engine;
+/// 4. a fresh engine (`EngineProc`) starts: its own pass reads the table (the parked build is
+///    invisible to it — uncommitted) and sends its own `CREATE INDEX`, which queues behind the
+///    first. The gate is BOTH statements being on the server at once — the bug's premise.
+///
+/// Releases the lock, waits for both statements to leave the server, and returns the running
+/// engine plus the shared management connection. The caller judges what the engine made of the
+/// 1061 its own statement met (the finished build answers it) — nothing here judges it.
+async fn late_dup_device(
+    ctx: &Arc<Ctx>,
+    tag: &str,
+) -> Result<(Db, engineproc::EngineProc, tokio::sync::Mutex<Conn>)> {
+    let spec = ViewSpec::new(LATE_DUP_VIEW, Kind::Incremental, SEL_TOTALS);
+    let (db, mut eng, mut sc) = open(ctx, tag, B, &spec, &[]).await?;
+    settle(
+        &mut eng,
+        &mut sc,
+        "809",
+        LATE_DUP_VIEW,
+        "source",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    eng.stop().await?;
+    // (2) the user's follow-up statement, while no engine is up to obey it.
+    append_statement(&mut sc, LATE_DUP_VIEW, LATE_DUP_DECL).await?;
+    // (3) the reader that parks the killed engine's build, and the build itself: the test's own
+    // connection keeps the statement alive on the server exactly as the killed engine left it.
+    let mut blocker = db.conn().await?;
+    exec(&mut blocker, "START TRANSACTION").await?;
+    exec(&mut blocker, "SELECT COUNT(*) FROM item_totals").await?;
+    let mut old = db.conn().await?;
+    let h = tokio::spawn(async move { exec(&mut old, LATE_DUP_BUILD).await });
+    let sc = tokio::sync::Mutex::new(sc);
+    let on_server = || async {
+        scalar_i64(
+            &mut *sc.lock().await,
+            &format!("SELECT {}", decl_ddl_count(LATE_DUP_VIEW)),
+        )
+        .await
+    };
+    wait_until(
+        "the killed build's statement is on the server",
+        t_ready(),
+        || async { Ok(on_server().await? == 1) },
+    )
+    .await?;
+    // (4) the new engine: its own `CREATE INDEX` queues behind the statement it cannot see.
+    let p = engineproc::EngineProc::start_with(ctx, &db, &[], &[]).await?;
+    wait_until(
+        "the new engine's own build queued behind it",
+        t_ready(),
+        || async { Ok(on_server().await? == 2) },
+    )
+    .await
+    .with_context(|| format!("engine log:\n{}", p.log_tail(40)))?;
+    // Release: the killed build finishes, the new engine's own statement then meets a table that
+    // already carries what it is about to create — the server answers it 1061.
+    exec(&mut blocker, "COMMIT").await?;
+    h.await??;
+    wait_until("both builds left the server", t_ready(), || async {
+        Ok(on_server().await? == 0)
+    })
+    .await?;
+    p.wait_ready(Duration::from_secs(120)).await?;
+    Ok((db, p, sc))
+}
+
+/// #809 (1) — the late duplicate is not a verdict: after the device above the table CARRIES
+/// `i_total`, so the view runs with nothing failed and nothing owed: no `failed_indexes` entry, no
+/// `pending_indexes` entry, and no ERROR line naming the index. Today it is red: the pass plans
+/// from the read taken while the killed build was invisible, its own statement answers 1061, and
+/// #469's seam records the declaration as failed FOR GOOD while the index sits on the table.
+///
+/// `edge · MYF` — the device is the MySQL family's metadata lock (an idle transaction parked
+/// until `lock_wait_timeout`), the same one #480's pending-record case and probe806_orphan used.
+#[test]
+fn idx_late_dup_killed_build_is_not_a_failure() {
+    scenario(
+        "idx_late_dup_killed_build_is_not_a_failure",
+        |ctx| async move {
+            let (_db, mut p, sc) = late_dup_device(&ctx, "idx_late_dup").await?;
+            let sc = sc;
+            // The premise, from the engine's own answer: its statement met the duplicate. The engine
+            // must SHOW that answer in its log one way (the ERROR of a recorded refusal, red today) or
+            // the other (the INFO of the re-read that forgets it, green after the fix) — a run where
+            // the duplicate never happened proves nothing and must not pass.
+            {
+                let log = p.log_path.clone();
+                wait_until(
+                    "the server answered the duplicate to the engine",
+                    t_ready(),
+                    || {
+                        let log = log.clone();
+                        async move {
+                            let t = std::fs::read_to_string(&log).unwrap_or_default();
+                            Ok(t.contains("1061") && t.contains("i_total"))
+                        }
+                    },
+                )
+                .await?;
+            }
+            // (c) the view ends WITHOUT a verdict on the declaration: the index on the table, nothing
+            // failed, nothing owed, no ERROR naming it. Every wait ends on an observable at ≤50 ms polls.
+            let judged = async {
+                // The wait stops at the round trip that PUBLISHES the answer — either verdict ends it —
+                // and the `ensure!`s below say which side did the work. A wait whose condition only the
+                // fixed product can satisfy makes the red a timeout and the green a pass: two different
+                // observations, and a pair that proves nothing (lv-super, on proof5).
+                wait_until(
+                    "the engine has written its answer to the duplicate",
+                    t_ready(),
+                    || async {
+                        let mut c = sc.lock().await;
+                        let there = myf_idx(&mut c, LATE_DUP_VIEW)
+                            .await?
+                            .iter()
+                            .any(|i| i.0 == "i_total");
+                        let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        Ok(!failed.is_empty() || (there && matches!(pending, None | Some(None))))
+                    },
+                )
+                .await?;
+                let mut c = sc.lock().await;
+                let there = myf_idx(&mut c, LATE_DUP_VIEW)
+                    .await?
+                    .iter()
+                    .any(|i| i.0 == "i_total");
+                ensure!(
+                    there,
+                    "the index the killed build finished never got onto the table"
+                );
+                let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                failed.is_empty(),
+                "#809: the late duplicate was recorded as a failed declaration while the table \
+                 carries the index: {failed:?}"
+            );
+                let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                    matches!(pending, None | Some(None)),
+                    "#809: an index the table carries stayed owed: {pending:?}"
+                );
+                let n = failed_error_lines(&p.log_path, "i_total")?;
+                ensure!(
+                    n == 0,
+                    "#809: {n} ERROR line(s) named `i_total` failed on a table that carries it"
+                );
+                let rows = view_state(&mut c, LATE_DUP_VIEW).await?;
+                ensure!(
+                    rows.iter().any(|r| r.state == "ready"),
+                    "#809: the view is not `ready`: {rows:?}"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let r = judged.await;
+            p.stop()?;
+            r
+        },
+    );
+}
+
+/// #809 (2) — a START forgets a failed record the table contradicts. The upgrade shape: the record
+/// was written by the pre-fix engine (the device of case (1) produces exactly that record, with the
+/// declaration's real fingerprint), the table carries the index, and the record must not survive a
+/// start that reads the table and sees it. Today it does survive: the load re-announces
+/// "not tried again until its declaration changes — said again at this start" for an index that is
+/// there, and no rule ever re-checks a failed entry against the table.
+///
+/// `edge · MYF` (the same device as case (1)).
+#[test]
+fn idx_late_dup_start_clears_record_the_table_carries() {
+    scenario(
+        "idx_late_dup_start_clears_record_the_table_carries",
+        |ctx| async move {
+            let (db, mut p, sc) = late_dup_device(&ctx, "idx_late_dup_restart").await?;
+            let sc = sc;
+            // The premise again: the engine's own statement was answered 1061. Whatever that engine
+            // decided about it (today: a permanent failure record), the next start has to answer the
+            // same question from the table it reads.
+            {
+                let log = p.log_path.clone();
+                wait_until(
+                    "the server answered the duplicate to the engine",
+                    t_ready(),
+                    || {
+                        let log = log.clone();
+                        async move {
+                            let t = std::fs::read_to_string(&log).unwrap_or_default();
+                            Ok(t.contains("1061") && t.contains("i_total"))
+                        }
+                    },
+                )
+                .await?;
+            }
+            // A SECOND start of the same view (the state row, and with it any record the pre-fix
+            // engine wrote, carries over): the start reads the table — and the table contradicts the
+            // record. A start that reads the table must forget a failed entry it can see is there.
+            p.stop()?;
+            let mut p = engineproc::EngineProc::start_with(&ctx, &db, &[], &[]).await?;
+            p.wait_ready(Duration::from_secs(120)).await?;
+            let r = async {
+                // Either verdict ends this wait — the record gone (what a start that reads the table
+                // does), or this start having said the record again in its own ERROR line (what a
+                // start that does not does). The `ensure!` below is the judge, so the red over main
+                // fails on a named assertion instead of on a timeout, and both sides of the pair are
+                // measured at the same moment.
+                let log = p.log_path.clone();
+                wait_until(
+                    "the start has said what it makes of the record",
+                    t_ready(),
+                    || async {
+                        let mut c = sc.lock().await;
+                        let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let said = std::fs::read_to_string(&log)
+                            .unwrap_or_default()
+                            .contains("said again at this start");
+                        Ok((failed.is_empty() && matches!(pending, None | Some(None))) || said)
+                    },
+                )
+                .await?;
+                let mut c = sc.lock().await;
+                let there = myf_idx(&mut c, LATE_DUP_VIEW)
+                    .await?
+                    .iter()
+                    .any(|i| i.0 == "i_total");
+                ensure!(
+                    there,
+                    "the index is not on the table: the case lost its premise"
+                );
+                let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                    failed.is_empty(),
+                    "#809: a start kept a failed record for an index the table carries: {failed:?}"
+                );
+                let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                    matches!(pending, None | Some(None)),
+                    "#809: a start left an index the table carries owed: {pending:?}"
+                );
+                let rows = view_state(&mut c, LATE_DUP_VIEW).await?;
+                ensure!(
+                    rows.iter().any(|r| r.state == "ready"),
+                    "#809: the restarted view is not `ready`: {rows:?}"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            p.stop()?;
+            r
+        },
+    );
+}
+
+#[test]
+fn idx_pg_late_dup_killed_build_is_not_a_failure() {
+    const FN: &str = "idx_pg_late_dup_killed_build_is_not_a_failure";
+    const CASE: &str = "PG-late-dup";
+    const V: &str = "item_totals";
+    const IDX: &str = "i_total";
+    const KILLED_APP: &str = "lv_killed_build";
+    scenario(FN, |ctx| async move {
+        let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+            skip_scenario(
+                FN,
+                "no PostgreSQL target (LAZYVIEW_TEST_PG_DSNS unset; LAZYVIEW_TEST_REQUIRE_PG=1 fails instead)",
+            );
+            return Ok(());
+        };
+        let pgdb = pg::new_pg_db(&server, "idx_pg_ldup").await?;
+        pg::leg_ran(&ctx.test, CASE, &server);
+        // The label a failure line carries names the SOURCE server the scenario bound; this case's
+        // verdict is about its PostgreSQL TARGET, so say which server that was on the note line too.
+        pg::note_target(&ctx, &server);
+        let spec = ViewSpec::new(V, Kind::Incremental, SEL_TOTALS).with_targets("pg");
+        let env = target_env(&[("pg", &pgdb.dsn)]);
+        let (src, mut eng, mut sc) = open(&ctx, "idx_pg_ldup", B, &spec, &ov_refs(&env)).await?;
+        settle(&mut eng, &mut sc, CASE, V, "pg", "ready", t_ready()).await?;
+        // (2) the user's follow-up statement, while no engine is up to obey it: the declaration the
+        // engine that comes next must serve, and serve without a verdict on its name.
+        eng.stop().await?;
+        append_statement(&mut sc, V, &format!("CREATE INDEX {IDX} ON {V} (total)")).await?;
+        // (3) the gate, then the build the killed engine left on the server: a session of its own,
+        // with no timeout that could end it before the case releases it.
+        let gate = pg::connect(&pgdb.dsn).await?;
+        pg_park_gate_held(&gate, &pgdb.schema, V).await?;
+        let old = pg::connect(&pgdb.dsn).await?;
+        old.batch_execute(&format!(
+            "SET application_name = '{KILLED_APP}'; SET statement_timeout = 0; \
+             SET idle_in_transaction_session_timeout = 0; SET lock_timeout = 0"
+        ))
+        .await
+        .context("PG-late-dup: the killed build's own session settings")?;
+        let stale = format!(
+            "CREATE INDEX \"{IDX}\" ON \"{}\".\"{V}\" (\"total\")",
+            pgdb.schema
+        );
+        let h =
+            tokio::spawn(
+                async move { old.batch_execute(&stale).await.map_err(anyhow::Error::from) },
+            );
+        let cl = pg::connect(&pgdb.dsn).await?;
+        let (wit, schema) = (&cl, pgdb.schema.clone());
+        // Borrowed, not moved: `wait_until` needs an `FnMut`, and a closure that moves its own
+        // `Vec` out of the environment is `FnOnce`. The array outlives the wait either way.
+        let owed = &[IDX.to_string()];
+        let parked = move || {
+            let schema = schema.clone();
+            async move {
+                let engine_ddl = pg::pg_index_ddl_any(wit, &schema, V, owed).await?;
+                let gate_held = pg_gate_parked(wit).await?;
+                let build = pg_build_waiting(wit, KILLED_APP).await?;
+                // The live engine's own build has to be IN the server and WAITING before the gate
+                // opens. Released too early, the build the dead session left finishes first, the
+                // pass then reads the table, finds the index present and never sends — and the
+                // duplicate the case exists to judge is never answered. `pg_build_waiting` counts
+                // the plain `CREATE INDEX` of the killed session and `pg_index_ddl_any` only the
+                // `CONCURRENTLY` forms, so these rows are the live engine's and nothing else's;
+                // `pg_build_is_waiting` is the difference between queued behind the parked build
+                // and doing its own work (a build mid-scan must not be released into a race).
+                let engine_waiting = engine_ddl
+                    .iter()
+                    .any(|(_, _, _, wt, we)| pg::pg_build_is_waiting(wt, we));
+                Ok(build && gate_held && engine_waiting)
+            }
+        };
+        // (4) the live engine: its own `CONCURRENTLY` build queued behind the one it cannot see.
+        let mut p = engineproc::EngineProc::start_with(&ctx, &src, &ov_refs(&env), &[]).await?;
+        wait_until(
+            "PG-late-dup: both builds are on the server, the gate still holding them",
+            t_ready(),
+            parked,
+        )
+        .await
+        .with_context(|| format!("engine log:\n{}", p.log_tail(40)))?;
+        // Release: the build the dead session left finishes, and the live engine's own statement
+        // then meets a table that carries what it is about to create.
+        gate.batch_execute("COMMIT")
+            .await
+            .context("PG-late-dup: releasing the gate")?;
+        h.await
+            .context("PG-late-dup: the killed build's session")?
+            .with_context(|| {
+                "PG-late-dup: the build the killed engine left did not finish; the order the two \
+                 statements took on the server is this case's premise"
+            })?;
+        p.wait_ready(Duration::from_secs(180)).await?;
+        // The premise, read from the engine's own answer: red today it rides the ERROR of the
+        // recorded refusal, green the INFO of the re-read that forgets it. A run in which the server
+        // never said the duplicate proved nothing and must not pass.
+        {
+            let log = p.log_path.clone();
+            wait_until(
+                "PG-late-dup: the server answered the duplicate to the engine",
+                t_ready(),
+                || {
+                    let log = log.clone();
+                    async move {
+                        let t = std::fs::read_to_string(&log).unwrap_or_default();
+                        Ok(t.contains("already exists") && t.contains(IDX))
+                    }
+                },
+            )
+            .await
+            .with_context(|| format!("engine log:\n{}", p.log_tail(60)))?;
+        }
+        // (5) and the end of it. The premise above proves the engine was ANSWERED the duplicate, so
+        // what is judged here is what it wrote down: the wait stops at the round trip that publishes
+        // the answer — EITHER verdict ends it — and the `ensure!`s below are what says which side did
+        // the work. A wait of the full budget whose condition only the fixed product can satisfy
+        // makes the red a timeout and the green a pass: two different observations, and a pair that
+        // proves nothing (lv-super, on proof5).
+        let sc = tokio::sync::Mutex::new(sc);
+        wait_until(
+            "PG-late-dup: the engine has written its answer to the duplicate",
+            Duration::from_secs(20),
+            || async {
+                let got = pg_idx(&cl, &pgdb.schema, V).await?;
+                let mut c = sc.lock().await;
+                let failed = failed_record(&mut c, V, "pg").await?;
+                let pending = pending_record(&mut c, V, "pg").await?;
+                Ok(!failed.is_empty()
+                    || (matches!(pending, None | Some(None))
+                        && got.iter().any(|(n, _, _, _)| n == IDX)))
+            },
+        )
+        .await?;
+        let got = pg_idx(&cl, &pgdb.schema, V).await?;
+        ensure!(
+            got.iter().any(|(n, cols, uniq, kind)| n == IDX
+                && kind == "BTREE"
+                && !uniq
+                && eq_strs(cols, &["total"])),
+            "PG-late-dup: the index the killed build finished never became the declared one: {got:?}"
+        );
+        let invalid = pg_invalid(&cl, &pgdb.schema, V).await?;
+        ensure!(
+            invalid.is_empty(),
+            "PG-late-dup: an INVALID index was left behind: {invalid:?}"
+        );
+        let mut c = sc.lock().await;
+        let failed = failed_record(&mut c, V, "pg").await?;
+        ensure!(
+            failed.is_empty(),
+            "#809: the late duplicate was recorded as a failed declaration while the table carries \
+             the index: {failed:?}"
+        );
+        let pending = pending_record(&mut c, V, "pg").await?;
+        ensure!(
+            matches!(pending, None | Some(None)),
+            "#809: an index the table carries stayed owed: {pending:?}"
+        );
+        let n = failed_error_lines(&p.log_path, IDX)?;
+        ensure!(
+            n == 0,
+            "#809: {n} ERROR line(s) named `{IDX}` failed on a table that carries it"
+        );
+        let rows = view_state(&mut c, V).await?;
+        ensure!(
+            rows.iter()
+                .any(|r| r.state == "ready" && r.target.as_deref() == Some("pg")),
+            "#809: the view is not `ready` on the PostgreSQL target: {rows:?}"
+        );
+        p.stop()?;
+        drop(cl);
+        drop(gate);
+        pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
+        Ok(())
+    });
+}
+
+/// Whether the session `app` is a build the server is holding rather than one it is working on: its
+/// own `pg_stat_activity` row, judged by the shared [`pg::pg_build_is_waiting`] rule (a `Lock` wait
+/// of any kind, or the virtual/real transaction id of a locker). The witness of the build a killed
+/// engine left on the server — presence and state, never a counter and never a pause.
+async fn pg_build_waiting(client: &Client, app: &str) -> Result<bool> {
+    let rows = client
+        .query(
+            "SELECT coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
+             FROM pg_stat_activity WHERE datname = current_database() \
+               AND pid <> pg_backend_pid() AND application_name = $1 AND state = 'active' \
+               AND query ~* 'CREATE[[:space:]]+INDEX'",
+            &[&app.to_string()],
+        )
+        .await
+        .context("PG-late-dup: the process list for the build a killed engine left")?;
+    Ok(rows
+        .iter()
+        .any(|r| pg::pg_build_is_waiting(r.get(0), r.get(1))))
+}

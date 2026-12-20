@@ -287,11 +287,51 @@ jobs:
             --rounds 3 \
             --json "${{ env.LV_BENCH_JSON }}" \
             --title "Nightly throughput, ${{ matrix.name }} (${{ matrix.leg == 'pg' && 'PostgreSQL target' || 'views on the source' }} leg)" \
+            --cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv" \
             "$LV_TEST_LOGS/throughput-${{ matrix.name }}.log"
-      - name: upload the run (the JSON windows, the log, the engine logs)
-        # Always: the numbers ARE the artifact of an advisory job, a red one included (its JSON holds
-        # the rounds that did measure). tmp/out/test-logs/ is where the harness keeps the engine logs of
-        # a failed run (tests/common/mod.rs logs_root).
+      - name: "guard the table against the measured band (a red is two independent draws, never one)"
+        # The missing half of the step above (the owner's ask of 2026-12-13: "make sure mysql-like does
+        # not get any degradation" while the PostgreSQL source work lands). `throughput-check.sh` publishes
+        # a table and holds no rate, so it cannot see a regression; this is the check that can, and what it
+        # compares against is what the last green nightlies MEASURED for that cell on this runner type
+        # (scripts/throughput-baseline.tsv, generated and reviewed in the diff) - never a percentage
+        # someone picked. The header of scripts/throughput-guard.sh is the rule and its measured basis.
+        #
+        # One step, not a job tree: it reads the cells the step above wrote (parsed and trusted once, there,
+        # which is also why it is `!cancelled()` - a run check.sh refused wrote no cells and the guard says
+        # so with exit 4 rather than calling an unmeasured night fast), and when a cell lands below the
+        # floor it re-measures exactly those shapes itself, on the servers this job already has up, before
+        # believing it. A first draw is a candidate; two independent draws below the same floor are a red.
+        #
+        # Advisory like every other step here (`continue-on-error` on the job): the red is an owner issue,
+        # which `throughput-guard-report` below opens, not a gate that closes anyone's merge. A guard with
+        # a week of measured nights does not yet get to do that. The re-measure command is single-quoted on
+        # purpose: `$LV_GUARD_REMEASURE_LOG` is the guard's variable, set when it runs the command, and a
+        # shell that expanded it here would expand it to nothing (the guard's --self-test pins that contract).
+        if: ${{ !cancelled() }}
+        timeout-minutes: 35
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_TEST_PG_DSNS: ${{ matrix.pg_dsn }}
+          LAZYVIEW_TEST_REQUIRE_PG: ${{ matrix.leg == 'pg' && '1' || '0' }}
+          LAZYVIEW_TEST_STRICT: bench_throughput
+        run: |
+          scripts/throughput-guard.sh \
+            --cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv" \
+            --baseline scripts/throughput-baseline.tsv \
+            --legs "${{ matrix.leg }}" \
+            --flavor "${{ matrix.flavor }}" \
+            --verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --issue-body "$LV_TEST_LOGS/guard-${{ matrix.name }}-issue.md" \
+            --remeasure-cmd 'set -o pipefail; cargo test --locked --release --test bench_throughput -- --exact --nocapture --test-threads=1 "${{ matrix.test }}" 2>&1 | tee "$LV_GUARD_REMEASURE_LOG"'
+      - name: upload the run (the numbers, the guard's verdict, the second draw)
+        # Always: the numbers ARE the artifact of an advisory job, a red one included (its JSON holds the
+        # rounds that did measure). Everything the guard needs and produced travels in it - the cells the
+        # check step wrote, the verdict, the issue section, and the log and JSON of the re-measure a red
+        # required - so one artifact per leg is what `throughput-guard-report` downloads and what a later
+        # `--make-baseline` rebuilds the band from. tmp/out/test-logs/ is where the harness keeps the
+        # engine logs of a failed run (tests/common/mod.rs logs_root).
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -345,3 +385,82 @@ jobs:
       # scopes now live only in ci.yml's `image`/`release` (which call publish-image.yml), which no
       # schedule reaches.
       issues: write
+
+  throughput-guard-report:
+    # The guard's voice outside the run. A red that only darkens a step of an advisory job is a red
+    # nobody owns (the brief's rule for a green main: a confirmed regression needs an owner, so it
+    # arrives as an issue), and a red that opens a new issue every night for weeks is noise, so this is
+    # the shape soak.yml's `report` already uses: one label, the one open issue with that label,
+    # commented on rather than recreated.
+    #
+    # `needs: throughput` + `always()`: the legs are `continue-on-error`, so the run's result says
+    # nothing about what the guard thought — the truth is in the verdict files they uploaded. Not on a
+    # pull request: this workflow has no pull_request trigger at all, and a branch's numbers are not a
+    # baseline of anything (the band is built from green nightlies of main).
+    name: nightly throughput guard report
+    needs: [throughput]
+    if: ${{ always() && github.event_name != 'pull_request' && needs.throughput.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # the second and last job that writes outside the run (the first is soak.yml's `report`), and the
+      # reason this workflow's ceiling carries `issues: write` — granted per job, never workflow-wide.
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # one directory, all three legs: the guard's verdict per leg, the issue section it wrote for a
+          # confirmed red, and the cells (first draw and second) a red has to be auditable from.
+          # `continue-on-error` because the absence of the artifacts IS the finding - a nightly whose legs
+          # never got as far as a verdict has no throughput verdict, and `--report` is the step that says
+          # that out loud instead of printing a green nothing.
+          pattern: throughput-*
+          path: guard-out
+          merge-multiple: true
+        continue-on-error: true
+      - name: what the guard found
+        # The decision is the script's (--report), not this step's: what counts as reportable is the
+        # same kind of judgement as the band, and only the script has a self-test that pins it.
+        id: found
+        run: |
+          set -o pipefail
+          scripts/throughput-guard.sh --report guard-out \
+            --issue-body guard-out/issue-body.md \
+            --summary "$GITHUB_STEP_SUMMARY" | tee plan.txt
+          # the compare needs the baseline build's sha; --report prints it (the newest green night of
+          # the committed baseline), and the commits since it are what the owner reads first.
+          sha=$(sed -n 's/^baseline_sha=//p' plan.txt | head -1)
+          if [ -n "$sha" ] && [ "$sha" != unknown ] && grep -qx 'report_needed=1' plan.txt; then
+            {
+              printf '\n### Commits since the baseline build `%s`\n\n' "$sha"
+              gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" \
+                --jq '.commits[] | "- `" + (.sha[0:7]) + "` " + (.commit.message | split("\n")[0])' \
+                || printf '(the compare call failed: read the diff between `%s` and `%s` by hand)\n' "$sha" "$GITHUB_SHA"
+            } >> guard-out/issue-body.md
+          fi
+      - name: open or update the regression issue
+        run: |
+          set -euo pipefail
+          grep -qx 'report_needed=1' plan.txt || { echo "nothing confirmed: no issue, no comment"; exit 0; }
+          title=$(sed -n 's/^issue_title=//p'  plan.txt | head -1)
+          label=$(sed -n 's/^issue_label=//p'  plan.txt | head -1)
+          body=$(cat guard-out/issue-body.md)
+          body="$body
+
+          Full run: $RUN_URL"
+          gh label create "$label" --repo "$GITHUB_REPOSITORY" --color B60205 \
+            --description "Nightly throughput below the measured band, confirmed by a re-measure" --force
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$label" --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$label" --title "$title" --body "$body"
+          fi
