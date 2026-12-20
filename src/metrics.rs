@@ -293,16 +293,18 @@ pub struct Gauges {
     /// whole WAL end as "lag" would have every fresh instance alarm at startup on any real server.
     pub pg_slot_lag_bytes: AtomicU64,
     /// Unix **milliseconds** of the instant this instance anchored its declared-index recheck grid
-    /// (the engine's `idx_epoch`, whose step is `crate::engine::RECHECK`), published once at startup
-    /// beside the counter it is read with. The two together are the engine's own answer to "how
-    /// often is a target being asked?": `index_catalog_reads` counts one read per answered round
-    /// trip of the reconcile, and dividing the elapsed time by the period gives the number of
-    /// periods that passed — so a target that is asked twice a period is visible without reading a
-    /// log, which is the owner's bound of 2026-12-04 (one catalog read per target per period,
-    /// whatever number of views the target carries). Milliseconds, not the seconds the other
-    /// `*_unix` gauges use: the bound is judged period by period, and a grid anchor rounded to a
-    /// second would move every period's boundary by up to a second — as much as a read's worth of
-    /// slack. `0` before the engine constructed itself.
+    /// (the engine's `idx_epoch`, whose step is [`crate::engine::RECHECK`]), written once where the
+    /// engine is built. It is the witness of a RATE that the counter alone cannot give:
+    /// `index_catalog_reads` counts one read per answered round trip of the reconcile, and the
+    /// owner's bound of 2026-12-04 — one catalog read per target per period, whatever number of
+    /// views the target carries — is a number of reads per PERIOD, which needs the boundaries the
+    /// engine rounds a round's due time onto. Milliseconds, not the seconds the other `*_unix`
+    /// gauges use: an anchor rounded to a second would move every period's boundary by up to a
+    /// second, which is as much slack as a read's worth. `0` before the engine constructed itself.
+    ///
+    /// It is not on `/metrics`, deliberately rather than by omission: two scrapes of the counter
+    /// already answer an operator's question, while the boundaries are of use to no one but the leg
+    /// that bounds the pass — the company of [`Self::leader_last_beat_ok`].
     pub index_recheck_epoch_ms: AtomicU64,
 }
 

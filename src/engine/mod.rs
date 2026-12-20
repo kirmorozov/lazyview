@@ -63,9 +63,9 @@ pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
 // `tests/indexes.rs` that proves a target is asked once per period reads its periods and its
 // shortest-legal spacing from here, so the numbers it bounds the pass against are the numbers the
 // pass runs on (`crate::engine::indexes` keeps the why of both).
-pub use self::indexes::{IDX_READ_TTL, RECHECK};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
+pub use self::indexes::{IDX_READ_TTL, RECHECK};
 pub use self::startup::run;
 
 /// The future `make` builds, on the heap, for work the binlog loop awaits in line but reaches at most

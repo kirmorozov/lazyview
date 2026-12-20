@@ -13435,7 +13435,13 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 ///
 /// Returns nothing but a verdict: the window, the bound it held and the spacing it saw are measured
 /// into the run's log, so a red says what the pass did rather than only that the leg disagreed.
-async fn idx_bound_reads_per_period(eng: &mut Engine, what: &str, targets: u64, views: u64, periods: u64) {
+async fn idx_bound_reads_per_period(
+    eng: &mut Engine,
+    what: &str,
+    targets: u64,
+    views: u64,
+    periods: u64,
+) {
     use std::sync::atomic::Ordering::Relaxed;
     let period = lazyview::engine::RECHECK;
     let ttl = lazyview::engine::IDX_READ_TTL;
