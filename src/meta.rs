@@ -87,7 +87,6 @@ impl MetaStore {
     pub(crate) fn is_postgres(&self) -> bool {
         matches!(self, MetaStore::Postgres { .. })
     }
-
 }
 
 /// The answer of an accessor that has no PostgreSQL statement yet.
