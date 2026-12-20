@@ -1739,7 +1739,7 @@ fn selftest_engineproc_applies_changes() {
 /// minutes; no `LAZYVIEW_FULL_REFRESH_MS` override is supplied to the child.
 #[test]
 fn full_refresh_default_process_converges() {
-    scenario("full_refresh_default_process", |ctx| async move {
+    scenario("full_refresh_default_process_converges", |ctx| async move {
         let db = ctx.new_db("frd").await?;
         let spec = ViewSpec::new(
             "frd_union",
