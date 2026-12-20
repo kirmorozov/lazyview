@@ -123,7 +123,7 @@ async fn build_target(
     exec(&mut c, &layout.create_sql(Kind::Mysql, &db.name, table)).await?;
     let rows = mv::read_source(&mut c, plan, layout, None, m, false).await?;
     let new = mv::prepare(layout, rows);
-    mv::apply_prepared(&mut c, &db.name, table, layout, None, &new, &w, m).await?;
+    mv::apply_prepared(&mut c, &db.name, table, layout, None, &new, &w, m, mv::Gate::OPEN).await?;
     Ok(w)
 }
 
@@ -366,7 +366,7 @@ fn vanished_deletes_only_the_units_the_source_has_lost() {
             Some(&del),
             &empty,
             &w,
-            &m,
+            &m, mv::Gate::OPEN,
         )
         .await?;
         assert_eq!(a.deleted, 1, "the Delta row goes");
@@ -394,7 +394,7 @@ fn vanished_deletes_only_the_units_the_source_has_lost() {
         let rows = mv::read_source(&mut src, &plan, &layout, Some(&ch), &m, false).await?;
         let new = mv::prepare(&layout, rows);
         let a =
-            mv::apply_prepared(&mut tgt, &db.name, table, &layout, Some(&ch), &new, &w, &m).await?;
+            mv::apply_prepared(&mut tgt, &db.name, table, &layout, Some(&ch), &new, &w, &m, mv::Gate::OPEN).await?;
         assert!(
             a.deleted > 0 && a.inserted > 0,
             "rewritten, not deleted: {a:?}"
@@ -465,7 +465,7 @@ fn parallel_chunk_writes_to_the_same_rows_never_deadlock() {
                         })
                         .collect();
                     let new = mv::prepare(&layout, rows);
-                    mv::apply_prepared(&mut conn, &db_name, table, &layout, None, &new, &w, &m)
+                    mv::apply_prepared(&mut conn, &db_name, table, &layout, None, &new, &w, &m, mv::Gate::OPEN)
                         .await
                         .map_err(|e| anyhow::anyhow!("writer {t} round {r}: {e:#}"))?;
                 }
@@ -478,9 +478,9 @@ fn parallel_chunk_writes_to_the_same_rows_never_deadlock() {
         // Converged: the writers are done, one more pass with the source's own rows brings the
         // view to the source exactly, and a second pass finds nothing left to write.
         let new = mv::prepare(&layout, base_final);
-        mv::apply_prepared(&mut c, &db.name, table, &layout, None, &new, &w, &m).await?;
+        mv::apply_prepared(&mut c, &db.name, table, &layout, None, &new, &w, &m, mv::Gate::OPEN).await?;
         let again =
-            mv::apply_prepared(&mut c, &db.name, table, &layout, None, &new, &w, &m).await?;
+            mv::apply_prepared(&mut c, &db.name, table, &layout, None, &new, &w, &m, mv::Gate::OPEN).await?;
         assert_eq!(
             again.units_changed, 0,
             "the view equals the source: {again:?}"
@@ -522,7 +522,7 @@ fn a_chunk_cut_between_its_statements_converges_on_replay() {
             let rows = mv::read_source(&mut c, &plan, &layout, None, &m, false).await?;
             let new = mv::prepare(&layout, rows);
             let a =
-                mv::apply_prepared(&mut c, &db.name, table, &layout, None, &new, &w, &m).await?;
+                mv::apply_prepared(&mut c, &db.name, table, &layout, None, &new, &w, &m, mv::Gate::OPEN).await?;
             if pass == 1 {
                 assert_eq!(a.units_changed, 0, "converged after one replay: {a:?}");
             }
@@ -877,7 +877,7 @@ async fn race(db: &Db, x: &Writers) -> Result<Option<String>> {
     let done = [AtomicBool::new(false), AtomicBool::new(false)];
     let upsert = async {
         let r = mv::write_diff(
-            &mut cu, &db.name, table, &x.layout, &x.du, &x.w, &m, &began[0],
+            &mut cu, &db.name, table, &x.layout, &x.du, &x.w, &m, &began[0], mv::Gate::OPEN,
         )
         .await;
         done[0].store(true, Ordering::SeqCst);
@@ -897,7 +897,7 @@ async fn race(db: &Db, x: &Writers) -> Result<Option<String>> {
                 return None;
             }
             let r = mv::write_diff(
-                &mut cd, &db.name, table, &x.layout, &x.dd, &x.w, &m, &began[1],
+                &mut cd, &db.name, table, &x.layout, &x.dd, &x.w, &m, &began[1], mv::Gate::OPEN,
             )
             .await;
             done[1].store(true, Ordering::SeqCst);
@@ -1109,7 +1109,7 @@ fn two_writers_of_a_table_without_a_primary_key() {
         exec(&mut c, &format!("INSERT INTO {src} VALUES (2, 'a', 1)")).await?;
         let d = diff_now(&mut c, &db, &plan, &layout, table, &m).await?;
         let began = AtomicBool::new(false);
-        mv::write_diff(&mut c, &db.name, table, &layout, &d, &w, &m, &began).await?;
+        mv::write_diff(&mut c, &db.name, table, &layout, &d, &w, &m, &began, mv::Gate::OPEN).await?;
         let pk = scalar_i64(
             &mut c,
             &format!(

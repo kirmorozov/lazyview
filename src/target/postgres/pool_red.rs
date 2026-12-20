@@ -94,7 +94,7 @@ async fn fifty_writes_run_on_the_backends_the_pool_holds() {
                 &[vec![Value::Int(i), Value::Bytes(b"v".to_vec())]],
                 &w,
                 false,
-                &m,
+                &m, crate::mv::Gate::OPEN,
             )
             .await
             .unwrap();
@@ -172,7 +172,7 @@ async fn two_writes_never_stand_on_the_same_backend() {
             &[vec![Value::Int(1), Value::Bytes(b"a".to_vec())]],
             &w,
             false,
-            &m,
+            &m, crate::mv::Gate::OPEN,
         )
         .await
         .unwrap();
@@ -183,7 +183,7 @@ async fn two_writes_never_stand_on_the_same_backend() {
             &[vec![Value::Int(2), Value::Bytes(b"b".to_vec())]],
             &w,
             false,
-            &m,
+            &m, crate::mv::Gate::OPEN,
         )
         .await
         .unwrap();

@@ -2116,7 +2116,7 @@ impl PgConn {
         rows: &[Vec<Value>],
         w: &WriteOpts,
         upsert: bool,
-        metrics: &Metrics,
+        metrics: &Metrics, gate: crate::mv::Gate<'_>,
     ) -> Result<()> {
         insert_rows_on(
             &self.client,
@@ -2126,7 +2126,7 @@ impl PgConn {
             rows,
             w,
             upsert,
-            metrics,
+            metrics, gate,
         )
         .await
     }
@@ -2213,7 +2213,7 @@ impl PgConn {
         d: &Diff,
         w: &WriteOpts,
         metrics: &Metrics,
-        began: &AtomicBool,
+        began: &AtomicBool, gate: crate::mv::Gate<'_>,
     ) -> Result<Applied> {
         let out = Applied {
             units_changed: d.changed.len() as u64,
@@ -2239,7 +2239,7 @@ impl PgConn {
             // value is moved in place between the two, and a value one unit gives up is taken in
             // a later group; without one there is one group and no moves.
             for g in d.groups() {
-                write_rows(c, schema, table, layout, d, &g, w, metrics, &mut park)
+                write_rows(c, schema, table, layout, d, &g, w, metrics, &mut park, gate)
                     .await
                     .map_err(|e| d.explain(e))?;
             }
@@ -2248,7 +2248,7 @@ impl PgConn {
             // One group after the other (a table without a declared UNIQUE has one group and no
             // moves; #650, see `crate::mv::order`), each in the order of `crate::mv::write_tx_mysql`.
             for g in d.groups() {
-                write_group(c, schema, table, layout, &g, w, metrics, &mut park)
+                write_group(c, schema, table, layout, &g, w, metrics, &mut park, gate)
                     .await
                     .map_err(|e| d.explain(e))?;
             }
@@ -2261,7 +2261,7 @@ impl PgConn {
             let key = (!d.by_unit)
                 .then(|| layout.row_key_for(Kind::Postgres))
                 .flatten();
-            flush_parked(c, schema, table, layout, key, w, metrics, &mut park)
+            flush_parked(c, schema, table, layout, key, w, metrics, &mut park, gate)
                 .await
                 .map_err(|e| d.explain(e))?;
         }
@@ -2380,11 +2380,23 @@ impl PgConn {
     }
 }
 
-/// One statement with [`Param`]eters (the unit DELETE of a flush: run inside the transaction).
-async fn exec<C: GenericClient>(c: &C, sql: &str, bound: Vec<Option<String>>) -> Result<()> {
+/// One write statement with [`Param`]eters, the PostgreSQL twin of `crate::mv`'s `exec_write`:
+/// every statement of [`PgConn::write_tx`] and of the fill's [`PgConn::insert_rows`] goes through it.
+/// The leadership gate is asked between the prepare and the execute (#580, see [`crate::mv::Gate`]):
+/// `execute` on a text prepares it first, a round trip of its own, and a freeze in it would send the
+/// execute out on the wake unasked. The two steps are the ones `execute` took on a text. Cost: the
+/// gate's `watch` borrow and clock read per statement, no round trip and nothing per row.
+async fn exec<C: GenericClient>(
+    c: &C,
+    sql: &str,
+    bound: Vec<Option<String>>,
+    gate: crate::mv::Gate<'_>,
+) -> Result<()> {
     let params: Vec<Param> = bound.into_iter().map(Param).collect();
     let binds = refs(&params);
-    c.execute(sql, &binds).await?;
+    let stmt = c.prepare(sql).await?;
+    gate.check()?;
+    c.execute(&stmt, &binds).await?;
     Ok(())
 }
 
@@ -2400,7 +2412,7 @@ async fn write_rows<C: GenericClient>(
     g: &crate::mv::Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut crate::mv::defer::Parked<'_>,
+    park: &mut crate::mv::defer::Parked<'_>, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
     insert_rows_each_on(
         c,
@@ -2411,10 +2423,10 @@ async fn write_rows<C: GenericClient>(
         w,
         false,
         metrics,
-        Some(park),
+        Some(park), gate,
     )
     .await?;
-    move_rows_exact_on(c, schema, table, layout, g.moves, metrics, park).await?;
+    move_rows_exact_on(c, schema, table, layout, g.moves, metrics, park, gate).await?;
     if !g.delete_rows.is_empty() {
         let plan = crate::mv::row_deletes(layout, w, g.delete_rows);
         // The cost line per chunk: the row-value deletes are the price of the order.
@@ -2426,7 +2438,7 @@ async fn write_rows<C: GenericClient>(
             rows = d.deleted_rows,
             "keyless chunk: row-value deletes after the inserts"
         );
-        delete_rows_exact(c, schema, table, layout, &plan, metrics).await?;
+        delete_rows_exact(c, schema, table, layout, &plan, metrics, gate).await?;
     }
     Ok(())
 }
@@ -2449,7 +2461,7 @@ async fn move_rows_exact_on<C: GenericClient>(
     layout: &Layout,
     moves: &[crate::mv::Move],
     metrics: &Metrics,
-    park: &mut crate::mv::defer::Parked<'_>,
+    park: &mut crate::mv::defer::Parked<'_>, gate: crate::mv::Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -2510,7 +2522,7 @@ async fn move_rows_exact_on<C: GenericClient>(
             quote_ident(schema),
             quote_ident(table),
         );
-        let r = exec(c, &sql, bound).await;
+        let r = exec(c, &sql, bound, gate).await;
         if let Err(e) = r {
             // #661: the target refused the value, not the row — it goes back to the flush unless
             // it is a write that may not wait. `mv_queries` counts the statements the target
@@ -2536,7 +2548,7 @@ async fn write_group<C: GenericClient>(
     g: &crate::mv::Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut crate::mv::defer::Parked<'_>,
+    park: &mut crate::mv::defer::Parked<'_>, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
     // Sorted by row key; the order is only for lock consistency across chunks.
     let sorted_rows;
@@ -2567,12 +2579,12 @@ async fn write_group<C: GenericClient>(
     // resolve the chunk's units through. Sorted once, the one key order of #331.
     let mut replaced = g.delete_keys.to_vec();
     replaced.sort_unstable();
-    delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
+    delete_keys_on(c, schema, table, layout, &replaced, w, metrics, gate).await?;
     // #661: a statement the target refuses for a value another row holds goes one row at a time
     // and each row it refuses again waits for the rest of the chunk (`crate::mv::defer`). The
     // statements are the same ones while the target accepts them, so an accepted chunk pays
     // nothing for the possibility of a refusal.
-    insert_rows_each_on(c, schema, table, layout, rows, w, true, metrics, Some(park)).await?;
+    insert_rows_each_on(c, schema, table, layout, rows, w, true, metrics, Some(park), gate).await?;
     // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): the rows whose key is
     // new to the table, which the MySQL family writes as plain INSERTs
     // ([`crate::mv::Diff::inserts_new`], already in row-key order). The upsert serves here: its
@@ -2587,14 +2599,14 @@ async fn write_group<C: GenericClient>(
         w,
         true,
         metrics,
-        Some(park),
+        Some(park), gate,
     )
     .await?;
     // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
-    move_rows_on(c, schema, table, layout, g.moves, metrics, park).await?;
+    move_rows_on(c, schema, table, layout, g.moves, metrics, park, gate).await?;
     let mut gone = g.delete_vanished.to_vec();
     gone.sort_unstable();
-    delete_keys_on(c, schema, table, layout, &gone, w, metrics).await
+    delete_keys_on(c, schema, table, layout, &gone, w, metrics, gate).await
 }
 
 /// The moves of a keyed group (#650, `crate::mv::Move`): per row one `UPDATE` that sets every
@@ -2612,7 +2624,7 @@ async fn move_rows_on<C: GenericClient>(
     layout: &Layout,
     moves: &[crate::mv::Move],
     metrics: &Metrics,
-    park: &mut crate::mv::defer::Parked<'_>,
+    park: &mut crate::mv::defer::Parked<'_>, gate: crate::mv::Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -2648,7 +2660,7 @@ async fn move_rows_on<C: GenericClient>(
             quote_ident(schema),
             quote_ident(table)
         );
-        let r = exec(c, &sql, bound).await;
+        let r = exec(c, &sql, bound, gate).await;
         if let Err(e) = r {
             // #661: the target refused the value, not the row — it goes back to the flush unless
             // it is a write that may not wait. `mv_queries` counts the statements the target
@@ -2679,7 +2691,7 @@ async fn flush_parked<C: GenericClient>(
     key: Option<&[usize]>,
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut crate::mv::defer::Parked<'_>,
+    park: &mut crate::mv::defer::Parked<'_>, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
     while !park.empty() {
         let mut wrote = 0usize;
@@ -2695,7 +2707,7 @@ async fn flush_parked<C: GenericClient>(
                     std::slice::from_ref(r),
                     w,
                     true,
-                    metrics,
+                    metrics, gate,
                 )
                 .await
                 .map(|()| true),
@@ -2707,7 +2719,7 @@ async fn flush_parked<C: GenericClient>(
                     std::slice::from_ref(r),
                     w,
                     false,
-                    metrics,
+                    metrics, gate,
                 )
                 .await
                 .map(|()| true),
@@ -2721,7 +2733,7 @@ async fn flush_parked<C: GenericClient>(
                         layout,
                         std::slice::from_ref(m),
                         metrics,
-                        park,
+                        park, gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -2732,7 +2744,7 @@ async fn flush_parked<C: GenericClient>(
                         layout,
                         std::slice::from_ref(m),
                         metrics,
-                        park,
+                        park, gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -2768,9 +2780,9 @@ async fn insert_rows_on<C: GenericClient>(
     rows: &[Vec<Value>],
     w: &WriteOpts,
     upsert: bool,
-    metrics: &Metrics,
+    metrics: &Metrics, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
-    insert_rows_each_on(c, schema, table, layout, rows, w, upsert, metrics, None).await
+    insert_rows_each_on(c, schema, table, layout, rows, w, upsert, metrics, None, gate).await
 }
 
 /// [`insert_rows_on`], with the writes a refused statement answers to (#661, see
@@ -2791,14 +2803,14 @@ async fn insert_rows_each_on<C: GenericClient>(
     w: &WriteOpts,
     upsert: bool,
     metrics: &Metrics,
-    mut park: Option<&mut crate::mv::defer::Parked<'_>>,
+    mut park: Option<&mut crate::mv::defer::Parked<'_>>, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
     let per = crate::mv::rows_per_insert(layout, w.batch_rows);
     let text = 3 + 2 * layout.cols.len();
     let row_bytes = |r: &Vec<Value>| text + r.iter().map(crate::mv::value_bytes).sum::<usize>();
     let key = upsert.then(|| layout.row_key_for(Kind::Postgres)).flatten();
     for chunk in crate::mv::batches(rows, per, w.batch_bytes, row_bytes) {
-        let Err(e) = insert_batch_on(c, schema, table, layout, chunk, key, upsert, metrics).await
+        let Err(e) = insert_batch_on(c, schema, table, layout, chunk, key, upsert, metrics, gate).await
         else {
             continue;
         };
@@ -2817,7 +2829,7 @@ async fn insert_rows_each_on<C: GenericClient>(
                 std::slice::from_ref(r),
                 key,
                 upsert,
-                metrics,
+                metrics, gate,
             )
             .await
             {
@@ -2847,7 +2859,7 @@ async fn insert_batch_on<C: GenericClient>(
     chunk: &[Vec<Value>],
     key: Option<&[usize]>,
     upsert: bool,
-    metrics: &Metrics,
+    metrics: &Metrics, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
     let sql = insert_sql(schema, table, layout, chunk.len(), key);
     let mut bound: Vec<Option<String>> = Vec::with_capacity(chunk.len() * layout.cols.len());
@@ -2861,7 +2873,7 @@ async fn insert_batch_on<C: GenericClient>(
             );
         }
     }
-    exec(c, &sql, bound).await?;
+    exec(c, &sql, bound, gate).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
     if upsert {
@@ -2878,7 +2890,7 @@ async fn delete_keys_on<C: GenericClient>(
     layout: &Layout,
     keys: &[Key],
     w: &WriteOpts,
-    metrics: &Metrics,
+    metrics: &Metrics, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
     let Some(key) = layout.row_key_for(Kind::Postgres) else {
         bail!("internal: rows of `{table}` have no row key");
@@ -2894,7 +2906,7 @@ async fn delete_keys_on<C: GenericClient>(
             quote_ident(schema),
             quote_ident(table)
         );
-        exec(c, &sql, bound).await?;
+        exec(c, &sql, bound, gate).await?;
         Metrics::add(&metrics.mv_queries, 1);
     }
     Ok(())
@@ -2917,7 +2929,7 @@ async fn delete_rows_exact<C: GenericClient>(
     table: &str,
     layout: &Layout,
     plan: &[crate::mv::RowDelete<'_>],
-    metrics: &Metrics,
+    metrics: &Metrics, gate: crate::mv::Gate<'_>,
 ) -> Result<()> {
     let mut all_cols: Vec<String> = Vec::with_capacity(layout.cols.len());
     let mut all_types: Vec<&MvCol> = Vec::with_capacity(layout.cols.len());
@@ -2964,7 +2976,7 @@ async fn delete_rows_exact<C: GenericClient>(
             quote_ident(table),
             exact.join(" OR ")
         );
-        exec(c, &sql, bound).await?;
+        exec(c, &sql, bound, gate).await?;
         Metrics::add(&metrics.mv_queries, 1);
     }
     Ok(())
@@ -5298,7 +5310,7 @@ mod live {
             let began = AtomicBool::new(false);
             let d0 = m.snapshot();
             let applied = c
-                .write_tx(&s, "wd", &keyed, &hand_over(), &w, &m, &began)
+                .write_tx(&s, "wd", &keyed, &hand_over(), &w, &m, &began, crate::mv::Gate::OPEN)
                 .await
                 .unwrap();
             assert_eq!(
@@ -5329,7 +5341,7 @@ mod live {
             // and the deferral is not in the bill at all (owner rule: nothing per row).
             let m = Metrics::default();
             let d0 = m.snapshot();
-            c.write_tx(&s, "we", &keyed, &hand_over(), &w, &m, &began)
+            c.write_tx(&s, "we", &keyed, &hand_over(), &w, &m, &began, crate::mv::Gate::OPEN)
                 .await
                 .unwrap();
             let d = m.snapshot().since(&d0);
@@ -5368,7 +5380,7 @@ mod live {
                 ..Default::default()
             };
             let e = c
-                .write_tx(&s, "wd", &keyed, &takes_only, &w, &m, &began)
+                .write_tx(&s, "wd", &keyed, &takes_only, &w, &m, &began, crate::mv::Gate::OPEN)
                 .await
                 .expect_err("the server must keep refusing a value no write frees");
             let e = format!("{e:#}");
@@ -5661,7 +5673,7 @@ mod live {
                 ],
                 &w,
                 false,
-                &m,
+                &m, crate::mv::Gate::OPEN,
             )
             .await
             .unwrap();
@@ -5673,7 +5685,7 @@ mod live {
                 &[vec![Value::Int(5), Value::Bytes(b"fixed".to_vec())]],
                 &w,
                 true,
-                &m,
+                &m, crate::mv::Gate::OPEN,
             )
             .await
             .unwrap();
@@ -5699,7 +5711,7 @@ mod live {
             };
             let began = AtomicBool::new(false);
             let applied = c
-                .write_tx(&s, "wk", &keyed, &d, &w, &m, &began)
+                .write_tx(&s, "wk", &keyed, &d, &w, &m, &began, crate::mv::Gate::OPEN)
                 .await
                 .unwrap();
             let all = c.read_old(&s, "wk", &keyed, None, &m).await.unwrap();
@@ -5735,7 +5747,7 @@ mod live {
                 ],
                 &w,
                 false,
-                &m,
+                &m, crate::mv::Gate::OPEN,
             )
             .await
             .unwrap();
@@ -5778,7 +5790,7 @@ mod live {
             };
             let began = AtomicBool::new(false);
             let applied_keyless = c
-                .write_tx(&s, "wn", &keyless, &d, &w, &m, &began)
+                .write_tx(&s, "wn", &keyless, &d, &w, &m, &began, crate::mv::Gate::OPEN)
                 .await
                 .unwrap();
             let keyless_rows = c.read_old(&s, "wn", &keyless, None, &m).await.unwrap();

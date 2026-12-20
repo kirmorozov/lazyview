@@ -61,7 +61,7 @@ async fn a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write() 
             &[vec![Value::Int(1), Value::Bytes(b"one".to_vec())]],
             &w,
             false,
-            &m,
+            &m, crate::mv::Gate::OPEN,
         )
         .await
         .unwrap();
@@ -106,7 +106,7 @@ async fn a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write() 
                 &[vec![Value::Int(2), Value::Bytes(b"two".to_vec())]],
                 &w,
                 false,
-                &m,
+                &m, crate::mv::Gate::OPEN,
             )
             .await;
         match wrote {
@@ -143,7 +143,7 @@ async fn a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write() 
                     &[vec![Value::Int(2), Value::Bytes(b"two".to_vec())]],
                     &w,
                     false,
-                    &m,
+                    &m, crate::mv::Gate::OPEN,
                 )
                 .await
                 .expect("the retry of a write that lost its backend lands");
@@ -221,7 +221,7 @@ async fn a_backend_that_is_not_known_good_is_never_handed_out_again() {
             "{}: the parked backend came back",
             server.flavor
         );
-        good.insert_rows(&s, "t", &layout, &[row(1)], &w, false, &m)
+        good.insert_rows(&s, "t", &layout, &[row(1)], &w, false, &m, crate::mv::Gate::OPEN)
             .await
             .unwrap();
         pool.recycle(good, true);
@@ -529,7 +529,7 @@ async fn the_pool_bounds_its_backends_publishes_them_and_ages_them_out() {
             &[vec![Value::Int(1), Value::Bytes(b"aged".to_vec())]],
             &w,
             false,
-            &m,
+            &m, crate::mv::Gate::OPEN,
         )
         .await
         .unwrap();
@@ -632,7 +632,7 @@ async fn the_counters_say_what_the_pool_did() {
                 &[vec![Value::Int(i), Value::Bytes(b"c".to_vec())]],
                 &w,
                 false,
-                &m,
+                &m, crate::mv::Gate::OPEN,
             )
             .await
             .unwrap();

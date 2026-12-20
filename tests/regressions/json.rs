@@ -65,7 +65,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             None,
             &r,
             &w,
-            &metrics,
+            &metrics, mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_j", orc_j, on_j, "initial fill").await?;
@@ -89,7 +89,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             Some(&chunk),
             &r,
             &w,
-            &metrics,
+            &metrics, mv::Gate::OPEN,
         )
         .await?;
         check(
@@ -125,7 +125,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             Some(&chunk),
             &r,
             &w,
-            &metrics,
+            &metrics, mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_j", orc_j, on_j, "delete of a JSON group").await?;
@@ -139,7 +139,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             None,
             &r,
             &w,
-            &metrics,
+            &metrics, mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_gj", orc_gj, on_gj, "initial fill (composite)").await?;
@@ -172,7 +172,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             Some(&chunk),
             &r,
             &w,
-            &metrics,
+            &metrics, mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_gj", orc_gj, on_gj, "composite units with NULLs").await?;
@@ -281,7 +281,7 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
             None,
             &r,
             &w,
-            &metrics,
+            &metrics, mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_jt", orc, on, "initial fill").await?;
@@ -322,7 +322,7 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
                 Some(&chunk),
                 &r,
                 &w,
-                &metrics,
+                &metrics, mv::Gate::OPEN,
             )
             .await?;
             check(&mut c, "mv_jt", orc, on, what).await?;
