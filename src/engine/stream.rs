@@ -5447,6 +5447,27 @@ mod live {
             .collect();
         drop(reader);
 
+        // (5) what the owed whole read restores: the plan's own rendered read, run now at the
+        // current state — the statement the flush's sweep runs for a whole-view ask — is the
+        // source's content. The build's rows came from the snapshot; this is what the mark buys.
+        // Read here, before the teardown drops the leg's schema out from under it.
+        let sweep_sql = layout
+            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
+            .expect("the plan's PostgreSQL read");
+        let sweep_client = session(server, &s).await;
+        let swept: Vec<String> = sweep_client
+            .query(&sweep_sql, &[])
+            .await
+            .expect("the whole-view read the owed sweep runs")
+            .iter()
+            .map(|r| {
+                r.try_get::<_, Option<String>>(0)
+                    .unwrap()
+                    .unwrap_or_default()
+            })
+            .collect();
+        drop(sweep_client);
+
         // Teardown, before the asserts: the export session, then the slot (WAL) and the
         // publication, each on its own session. (The read closed above, where its end is part of
         // the sequence this leg walks.)
@@ -5479,25 +5500,6 @@ mod live {
             server.flavor
         );
 
-        // (5) what the owed whole read restores: the plan's own rendered read, run now at the
-        // current state — the statement the flush's sweep runs for a whole-view ask — is the
-        // source's content. The build's rows came from the snapshot; this is what the mark buys.
-        let sweep_sql = layout
-            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
-            .expect("the plan's PostgreSQL read");
-        let sweep_client = session(server, &s).await;
-        let swept: Vec<String> = sweep_client
-            .query(&sweep_sql, &[])
-            .await
-            .expect("the whole-view read the owed sweep runs")
-            .iter()
-            .map(|r| {
-                r.try_get::<_, Option<String>>(0)
-                    .unwrap()
-                    .unwrap_or_default()
-            })
-            .collect();
-        drop(sweep_client);
         assert_eq!(
             swept,
             vec!["7".to_string()],
