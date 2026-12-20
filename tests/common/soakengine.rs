@@ -349,11 +349,11 @@ impl SoakEngine for Shipped {
     const TEST_HOOKS: bool = false;
 
     async fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> Result<Shipped> {
-        // As for an engine inside the process: a check finds a view in `full` mode up to date.
-        let every = test_full_refresh_ms().to_string();
-        let mut all = vec![("LAZYVIEW_FULL_REFRESH_MS", every.as_str())];
-        all.extend_from_slice(ov);
-        let mut proc = EngineProc::start(ctx, db, &all).await?;
+        // The binary runs with its production defaults: no LAZYVIEW_* override the service would
+        // not have. A full-mode view may be up to one full-refresh interval behind its source
+        // after writes stop, and the convergence wait is bounded by that interval (read from the
+        // engine's own config) plus a margin.
+        let mut proc = EngineProc::start(ctx, db, ov).await?;
         let rss = proc.start_sampler(RSS_EVERY);
         Ok(Shipped { proc, rss })
     }
