@@ -412,6 +412,26 @@ impl Catalog {
         self.tables.insert(key, t.clone());
         Ok(Some(t))
     }
+
+    /// The PostgreSQL source loader, with the same missing-table answer as the MySQL loader.
+    pub(crate) async fn get_postgres(
+        &mut self,
+        conn: &crate::target::postgres::PgConn,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<Arc<TableInfo>>> {
+        let key = (schema.to_string(), name.to_string());
+        if let Some(t) = self.tables.get(&key) {
+            return Ok(Some(t.clone()));
+        }
+        if conn.table_kind(schema, name).await?.is_none() {
+            return Ok(None);
+        }
+        let loaded = crate::pgsrc::catalog::load_table_pg(&conn.client, schema, name).await?;
+        let t = Arc::new(loaded);
+        self.tables.insert(key, t.clone());
+        Ok(Some(t))
+    }
 }
 
 pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {

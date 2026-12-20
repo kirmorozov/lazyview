@@ -7,8 +7,9 @@ use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::build::seed_cache;
 use crate::engine::connect::{
-    connect_meta, connect_source, connect_wait, retry_src, role_opts, same_endpoint,
-    server_identity, session_sql_mode, with_access_hint, HealBackoff, RoleConn, SourceConn,
+    connect_meta, connect_source, connect_source_role, connect_wait, retry_src, role_opts,
+    same_endpoint, server_identity, with_access_hint, HealBackoff, RoleConn, SourceConn,
+    SourceConnection,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;

@@ -84,6 +84,10 @@ impl<'a> From<&'a mut MetaStore> for MetaConn<'a> {
 }
 
 impl MetaStore {
+    pub(crate) fn is_postgres(&self) -> bool {
+        matches!(self, MetaStore::Postgres { .. })
+    }
+
     /// The MySQL-family connection, for a question about the source's own tables that is asked on
     /// this role. A PostgreSQL store cannot answer it, and the refusal names `what`.
     pub(crate) fn mysql(&mut self, what: &str) -> Result<&mut mysql_async::Conn> {

@@ -467,6 +467,18 @@ pub(super) async fn connect_source(
     }
 }
 
+/// A source role's connection, with its family attached. Production currently opens the MySQL
+/// arm; the stream wiring will open the other one at this same seam.
+pub(super) async fn connect_source_role(
+    opts: &Opts,
+    lock_wait_s: u64,
+    metrics: &Metrics,
+) -> Result<SourceConnection> {
+    connect_source(opts, lock_wait_s, metrics)
+        .await
+        .map(SourceConnection::Mysql)
+}
+
 /// Opens the metadata role's connection, in the family of its endpoint.
 pub(super) async fn connect_meta(
     opts: &target::Opts,
@@ -694,8 +706,18 @@ pub(super) struct RoleConn<C> {
     statement_deadline: Option<Duration>,
 }
 
+/// The driver of one source role. The family is chosen when the role connects; statements below
+/// this type never choose it again.
+pub(super) enum SourceConnection {
+    Mysql(Conn),
+    #[allow(dead_code)] // the stream wiring constructs this arm
+    Postgres(PgSource),
+}
+
+pub(super) type PgSource = target::postgres::PgConn;
+
 /// The connection of a source role: the query role, and the read split's writer session.
-pub(super) type SourceConn = RoleConn<Conn>;
+pub(super) type SourceConn = RoleConn<SourceConnection>;
 
 /// The answer of a [`RoleConn`] that was given up after a silence, before it is replaced.
 #[derive(Debug)]
@@ -847,7 +869,7 @@ impl<C> RoleConn<C> {
     /// Whether `e`, the answer of the last round trip, asks for a new connection before the next
     /// one: the connection was given up after a silence, or the error is connection-class.
     pub(super) fn gone(&self, e: &anyhow::Error) -> bool {
-        self.lost || binlog::is_transient(e) || supervisor::pg_backend_lost(e)
+        self.lost || server_gone(e)
     }
 
     /// Whether the housekeeping ping is due: [`SRC_PING`] after the last one, or at once once the
@@ -857,12 +879,24 @@ impl<C> RoleConn<C> {
     }
 }
 
-impl SourceConn {
-    /// The housekeeping ping (`DO 1`). An `Err` (a given-up connection included) asks the caller
-    /// to reconnect.
-    pub(super) async fn ping(&mut self) -> Result<()> {
-        self.ping_at = Instant::now() + SRC_PING;
-        self.run(async |c| Ok(c.query_drop("DO 1").await?)).await
+impl RoleConn<SourceConnection> {
+    pub(super) fn from_mysql(
+        conn: Conn,
+        peer: target::Opts,
+        every: Duration,
+        metrics: &Arc<Metrics>,
+    ) -> Self {
+        Self::new(SourceConnection::Mysql(conn), peer, every, metrics)
+    }
+
+    pub(super) fn is_postgres(&self) -> bool {
+        matches!(self.conn, SourceConnection::Postgres(_))
+    }
+}
+
+impl RoleConn<MetaStore> {
+    pub(super) fn is_postgres(&self) -> bool {
+        self.conn.is_postgres()
     }
 }
 
