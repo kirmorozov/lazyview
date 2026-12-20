@@ -25,7 +25,7 @@ use tracing::{debug, error, info, warn};
 /// The once-a-minute clocks of the `Engine::core_events` warnings (guard R1 c; one per warning).
 pub(super) static LAST_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
-/// The clock behind the owed-row refusal WARN in [`write_owed_pass`]: one line a minute for the
+/// The clock behind the owed-row refusal ERROR in [`write_owed_pass`]: one line a minute for the
 /// row the position save is waiting on, not one per flush while the server keeps refusing it.
 static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -75,7 +75,7 @@ enum OwedWrite {
 /// outcome. A connection failure aborts the pass with `Err` (the caller heals the link). A refusal
 /// keeps the front key in `owed` and returns `Ok` here — the caller's `!owed.is_empty()` check then
 /// holds the save back, the same way a connection failure does, so the position never gets past a
-/// row the server refused. `warn_throttled` keeps the refusal line to one a minute.
+/// row the server refused. `warn_throttled` keeps the refusal ERROR line to one a minute.
 async fn write_owed_pass<A>(
     owed: &mut BTreeSet<(String, String)>,
     slots: &[Slot],
@@ -102,9 +102,11 @@ where
                 }
                 OwedWrite::Refused(e) => {
                     crate::accumulate::warn_throttled(&LAST_REFUSED, || {
-                        warn!(view = %key.0, target = %key.1,
-                            "the owed _lazyview_state row of {}@{} is refused by the server: {e:#}; \
-                             the position save waits for it and the next save tries again",
+                        error!(view = %key.0, target = %key.1,
+                            "the _lazyview_state row of {}@{} is refused by the server: {e:#}; \
+                             the binlog position is not saved until it is written \
+                             (check the engine user's write right on _lazyview_state); \
+                             the next save tries again",
                             key.0, key.1)
                     });
                     // Keep the debt: do NOT remove the key, and stop the pass here. The save that
