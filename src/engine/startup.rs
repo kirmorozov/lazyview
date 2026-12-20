@@ -832,6 +832,7 @@ impl Engine {
             set_held_logged: false,
             set_held_since: None,
             set_refusals: 0,
+            set_waits_abandoned: 0,
             in_txn: false,
             txn_foreign: false,
             persist_needed: false,

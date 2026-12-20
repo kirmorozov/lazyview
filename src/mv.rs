@@ -1145,14 +1145,16 @@ pub struct BuildTarget<'a> {
 /// Why a build's fill stopped on the leadership gate, in the one wording every refusal of this gate
 /// shares: the words are the engine's [`crate::engine::LEADER_HOLD_WORDS`], so the sites cannot drift
 /// from what `is_leader_hold` matches (the engine's unit test
-/// `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds them). That match is what
-/// keeps a refusal out of `Lag::failures`, which reports a peer that does not answer and takes a
-/// healthy target down at `LAG_MAX_FAILURES`.
+/// `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds them). That match is by
+/// **type** — the error is a [`crate::engine::LeaderHold`], and `is_leader_hold` downcasts for it — so
+/// a `.context()` on the path never hides a refusal. The match is what keeps a refusal out of
+/// `Lag::failures`, which reports a peer that does not answer and takes a healthy target down at
+/// `LAG_MAX_FAILURES`.
 pub(crate) fn fill_hold(name: &str, at: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    anyhow::Error::new(crate::engine::LeaderHold::said(format!(
         "{}; the fill of `{name}` {at}",
         crate::engine::LEADER_HOLD_WORDS
-    )
+    )))
 }
 
 /// What [`fill`] did: the rows it read, and the targets whose OWN writes failed on the way —
