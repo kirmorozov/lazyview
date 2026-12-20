@@ -689,8 +689,9 @@ fn counter(eng: &Engine, name: &str) -> u64 {
 /// Two restarts follow. The one from the row the run left owes nothing, with GTIDs or without. The
 /// one from the row as it stood before the event reads it again, and there the two modes differ. A
 /// GTID set can lag behind the position saved with it, and the position still says that the views
-/// are newer. Without GTIDs the position is all there is, so a row from before the event is a run
-/// that stopped before its rebuilds were saved, and they are repeated.
+/// are newer. Without GTIDs a resume always starts at the saved position, so the event is only read
+/// again while that position is still before it: the accepted limit of #898, a restart before the
+/// last swap, which rebuilds each view exactly once more.
 #[test]
 fn exclusive_incident_rebuilds_the_views() {
     scenario("x_incident", |ctx| async move {
