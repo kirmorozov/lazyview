@@ -13404,14 +13404,213 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
     );
 }
 
+/// The recheck pass judged in the engine's OWN unit: watch a whole number of the periods the pass
+/// itself runs on, and bound what it read period by period.
+///
+/// A rate has no witness until the window is measured in the unit the measured thing runs on. This
+/// leg used to count wall-clock seconds, allow `rounds + 1` reads over `rounds` *estimated* periods
+/// (`secs / RECHECK + 1`), and leave the loop at the first poll that saw two reads answer. A pass that
+/// asked per view — three reads of one target in a period, the thing the owner forbade on 2026-12-04
+/// — passed that shape whenever its burst happened to land after the eighth second of the window, and
+/// both servers were green on it. Here the window is whole periods of the engine's own grid, aligned
+/// to the anchor the engine published as `index_recheck_epoch_ms` so a boundary is never guessed at,
+/// and it ends when the grid says so rather than when a counter says so — an early break is what hid
+/// the defect. What it bounds:
+///
+/// * **Every period holds at most `targets` reads** — one per target, the owner's bound — plus the one
+///   a round whose due time fell just before the boundary answers just after it: the engine's loop
+///   polls at `IDX_POLL` and `Engine::idx_next_due` rounds to the NEAREST tick, so a read can land a
+///   quarter of a period away from the tick that armed it. Three views of one target are `targets = 1`
+///   against a per-view pass's `3`, in EVERY period and at any phase of the grid.
+/// * **The window as a whole holds at most `periods × targets + views`**: the cadence, plus the read
+///   each of the rounds the setup still owed may answer (a round that has something to do — the
+///   confirm of an index the setup's `CREATE INDEX` just made, a refusal just recorded, a parked
+///   metadata lock — "is never held to the grid", [`idx_next_due`]'s own words, so a tail of those
+///   can reach into the window; there is at most one of them per view the setup converged). A burst
+///   escapes the per-period bound only by failing this one, and a per-view pass fails both.
+/// * **No fewer than `periods × targets`, less one**: a pass that stopped asking is not the same
+///   achievement as a pass that asks once, and a round re-arms from its own finish, so it can slip a
+///   boundary and leave one period empty while the next carries two.
+/// * **And no two reads of ONE target nearer together than the pass's read window**
+///   ([`lazyview::engine::IDX_READ_TTL`], half a period), timed on the monotonic clock of the poll
+///   loop: a round re-arms only after it has ended, so nothing the engine does legitimately puts two
+///   reads of a target nearer than half a period, while reads that arrive within one round trip's
+///   width — what asking per view looks like — cannot be anything else. That is the witness no total
+///   gives, and it is free here: the loop that waits for the grid to advance watches the counter
+///   anyway.
+///
+/// The window starts one period after the call, so what it measures is the pass AT REST: the caller
+/// has just watched every view converge, and one period is the engine's own time for the rounds that
+/// convergence left armed to come round and be done with. A leg that bounded the seconds right after
+/// `CREATE INDEX` would be measuring the build, not the cadence.
+///
+/// It returns nothing but a verdict, and measures what it saw into the run's log — the reads per
+/// period, the closest spacing, the polls — so a red says what the pass did rather than only that the
+/// leg disagreed with it.
+async fn idx_bound_reads_per_period(
+    eng: &mut Engine,
+    what: &str,
+    targets: u64,
+    views: u64,
+    periods: u64,
+) {
+    // Two bounded periods at the least: one number is not a cadence, and a pass that read once and
+    // then went silent would look exactly like one that keeps its period.
+    assert!(
+        periods >= 2,
+        "{what}: this leg bounds a CADENCE, so the window needs at least two periods (asked for \
+         {periods})"
+    );
+    use std::sync::atomic::Ordering::Relaxed;
+    let period = lazyview::engine::RECHECK;
+    let ttl = lazyview::engine::IDX_READ_TTL;
+    let period_ms = period.as_millis() as u64;
+    // The engine's metrics, out of the handle: the loop below asks the handle whether the engine is
+    // alive, and that needs it mutable.
+    let m = eng.metrics.clone();
+    let epoch = m.gauges.index_recheck_epoch_ms.load(Relaxed);
+    assert!(
+        epoch > 0,
+        "{what}: the engine never published the anchor of its recheck grid \
+         (`index_recheck_epoch_ms` is 0), so its periods cannot be placed in time and its cadence \
+         cannot be bounded at all"
+    );
+    // Period i is (epoch + (i-1)·P, epoch + i·P]: these boundaries are where the engine rounds a
+    // round's due time, so counting periods this way counts the grid the pass actually ran on.
+    let period_of = |at: u64| at.saturating_sub(epoch).div_ceil(period_ms);
+    let reads_of = || m.index_catalog_reads.load(Relaxed);
+    // Lead in by a whole period — driven by the grid, not by a pause — and take the baseline AT its
+    // first boundary, so the count is the pass at rest and not the tail of the setup's rounds.
+    let first = period_of(lazyview::metrics::unix_millis()) + 2;
+    let began = std::time::Instant::now();
+    // The lead-in plus the window, with three periods and a few seconds of slack: long enough that no
+    // server's round trip and no slow tick is the reason for it, short enough that a pass that stopped
+    // coming round is a verdict rather than a hang on a shared host.
+    let ceiling = Duration::from_secs((periods + 4) * period.as_secs() + 15);
+    let mut polls = 0u32;
+    let mut base = reads_of();
+    let mut started = false;
+    let mut prev = base;
+    // What each period of the window held, and the spacings between consecutive reads, both from the
+    // poll loop itself. The spacings are timed on the monotonic clock (`Instant`: a backwards NTP step
+    // must not invent a violation and a forward one must not hide one); the poll's own width is the
+    // only slop in them, which is why they are held to the pass's read window rather than the period.
+    let mut buckets = vec![0u64; periods as usize];
+    let mut gaps: Vec<Duration> = Vec::new();
+    let mut last_read: Option<Duration> = None;
+    let mut period_at = period_of(lazyview::metrics::unix_millis());
+    while period_at.saturating_sub(first) < periods {
+        eng.check_alive().unwrap();
+        let advanced = period_at.saturating_sub(first);
+        let took = began.elapsed();
+        assert!(
+            took < ceiling,
+            "{what}: the engine's recheck grid advanced only {advanced} of {periods} periods (after \
+             its lead-in) in {took:?} ({polls} polls): the pass must keep coming round on its period"
+        );
+        tokio::time::sleep(HARNESS_POLL).await;
+        polls += 1;
+        period_at = period_of(lazyview::metrics::unix_millis());
+        if !started {
+            if period_at < first {
+                continue;
+            }
+            // The window's own baseline, taken on its first boundary: everything the setup armed is
+            // behind it.
+            base = reads_of();
+            prev = base;
+            started = true;
+        }
+        let since = began.elapsed();
+        let seen = reads_of();
+        if seen > prev {
+            // More than one read can answer between two polls, and that itself places them within one
+            // poll's width of each other: count them one at a time at this instant, and into the
+            // period this poll falls in (the poll that crosses a boundary charges its reads to the
+            // period it left, which is the one case the per-period `+1` exists for).
+            let b = period_at.saturating_sub(first).min(periods - 1) as usize;
+            for _ in prev..seen {
+                buckets[b] += 1;
+                if let Some(at) = last_read {
+                    gaps.push(since - at);
+                }
+                last_read = Some(since);
+            }
+            prev = seen;
+        }
+    }
+    let reads = reads_of() - base;
+    let cadence = periods * targets;
+    let closest = gaps.iter().min().copied();
+    // The bound the owner named, period by period.
+    for (i, held) in buckets.iter().enumerate() {
+        let n = i + 1;
+        assert!(
+            *held <= targets + 1,
+            "{what}: period {n} of {periods} of the engine's OWN recheck grid held {held} catalog \
+             reads of {targets} target(s) carrying {views} view(s) ({period:#?} each, {polls} polls, \
+             the window held {buckets:?}): one read per target per period is the owner's bound of \
+             2026-12-04, plus the one a round whose due time fell just before the boundary answers \
+             just after it. The pass reads a target's index set once and the second and Nth view \
+             routed at that target are answered from that read, so {views} reads in a period is a \
+             pass that asks per view.",
+        );
+    }
+    // The same bound over the window, where the rounds the setup still owed have their allowance: a
+    // burst that slipped the period above by landing on a boundary is caught here.
+    assert!(
+        reads <= cadence + views,
+        "{what}: {reads} catalog reads of {targets} target(s) carrying {views} view(s) over \
+         {periods} whole periods of the engine's grid ({buckets:?}, {polls} polls): {:.2} reads per \
+         target per period, where the owner's bound (2026-12-04) is one. The pass reads a target's \
+         index set once per period and the second and Nth view routed at that target are answered \
+         from that read; the allowance over the cadence is the {} rounds the setup still owed, which \
+         `idx_next_due` keeps off the grid.",
+        reads as f64 / cadence.max(1) as f64,
+        views,
+    );
+    // ...and the bound from the other side: silence is not convergence.
+    assert!(
+        reads + 1 >= cadence,
+        "{what}: only {reads} catalog reads of {targets} target(s) over {periods} whole periods of \
+         the grid ({buckets:?}, {polls} polls): the periodic pass must ASK again on each period — its \
+         read window is half of it ({ttl:?}), so an answer that is young is not an answer that was \
+         never needed — and a target that goes unasked is how a hand-dropped index waits for the next \
+         thing the engine itself changed",
+    );
+    // And the shape no total can show: reads that arrive inside one round trip's width.
+    for (i, gap) in gaps.iter().enumerate() {
+        let (a, b) = (i + 1, i + 2);
+        assert!(
+            *gap >= ttl - 2 * HARNESS_POLL,
+            "{what}: reads {a} and {b} of the window were {gap:?} apart, nearer than the pass's own \
+             read window ({ttl:?}): a round re-arms only after it ends, on the grid, so that window \
+             is the tightest spacing the engine can produce — reads nearer than it arrived inside one \
+             round trip, which is what a pass that asks per view looks like",
+        );
+    }
+    engineproc::measured(format!(
+        "{what}: {reads} catalog reads of {targets} target(s) / {views} view(s) over {periods} whole \
+         periods of the engine's grid ({period:#?}, {polls} polls) = {buckets:?}, bounded at {} per \
+         period and {cadence}+{views} in the window; closest two reads {} apart against the {ttl:?} \
+         the pass re-arms on",
+        targets + 1,
+        closest
+            .map(|d| format!("{d:?}"))
+            .unwrap_or_else(|| "n/a (fewer than two reads)".to_string()),
+    ));
+}
+
 /// The bound the owner put on the periodic pass (2026-12-04): ONE catalog read per TARGET per
 /// recheck period, covering every view routed at it — "once per index set per table per cycle" is
 /// the promise, and a view added to a target adds work to that one read and no read of its own. The
 /// counter is the engine's own (`index_catalog_reads`), counted per round trip: `performance_schema`
 /// is off on these servers, so the engine is the only witness. `edge · MYF`
 /// (a) three views, each with one declaration, all on the same target; (b) corpus `B`; (c) once the
-/// three are converged, the reads of that target over the periods that pass are the number of
-/// periods — not three times it. `edge · MYF · PG`
+/// three are converged, four whole periods of the engine's own grid, bounded period by period by
+/// [`idx_bound_reads_per_period`] — which is the whole point of (c): a window counted in seconds
+/// cannot say what a rate is, and this leg passed while a per-view pass answered three reads a
+/// period. `edge · MYF · PG`
 #[test]
 fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
     scenario(
@@ -13457,35 +13656,13 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 .await?;
                 myf_wait_idx(&mut eng, &mut c, "IM-reads", name, &[idx], t_ready()).await?;
             }
-            // Steady state: all three are converged, so the only thing left for the pass to do is
-            // the periodic read of the target they share. Wait for two periods' worth of reads and
-            // compare them with the periods that really passed — three views would pay three reads
-            // each if the pass asked per view.
-            const RECHECK: Duration = Duration::from_secs(8);
-            let t0 = std::time::Instant::now();
-            let base = eng.snapshot().index_catalog_reads;
-            loop {
-                eng.check_alive()?;
-                let delta = eng.snapshot().index_catalog_reads - base;
-                let secs = t0.elapsed().as_secs();
-                ensure!(
-                    secs <= (RECHECK.as_secs() * 6 + 60),
-                    "IM-reads (c): the periodic pass asked this target {delta} times and stopped: \
-                     no read in the last {secs}s — the recheck must keep running on its period"
-                );
-                if delta >= 2 {
-                    let rounds = secs / RECHECK.as_secs() + 1;
-                    ensure!(
-                        delta <= rounds + 1,
-                        "IM-reads (c): {delta} catalog reads of ONE target while {rounds} recheck \
-                         periods passed: the periodic pass asks a target, whatever number of views \
-                         it carries (three views would pay about {} reads)",
-                        rounds * 3,
-                    );
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            // Steady state: all three are converged, so the only thing left for the pass to do is the
+            // periodic read of the target they share. Four whole periods of the engine's OWN grid,
+            // bounded period by period and watched to the end of the window (lead in by one more, so
+            // what is measured is the pass at rest): one target carrying three views, so a pass that
+            // asked per view would read three times a period here — the shape this leg exists to
+            // catch, and the shape a window counted in seconds let through.
+            idx_bound_reads_per_period(&mut eng, "IM-reads (c)", 1, 3, 4).await;
             eng.stop().await?;
             // (c) the same bound on a PostgreSQL target, where it is the more expensive promise to
             // keep: the read that judges the pass is the target's own catalog — `pg_index` joined to
@@ -13533,29 +13710,11 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 })
                 .await?;
             }
-            // Steady state: all three converged, so the only work left is the periodic read of the one
-            // target they share. Two periods' worth of reads, compared with the periods that passed.
-            let t0 = std::time::Instant::now();
-            let base = eng.snapshot().index_catalog_reads;
-            loop {
-                eng.check_alive()?;
-                let delta = eng.snapshot().index_catalog_reads - base;
-                let secs = t0.elapsed().as_secs();
-                ensure!(
-                    secs <= (RECHECK.as_secs() * 6 + 60),
-                    "IM-reads (c) PG: the periodic pass asked this target {delta} times and stopped:                      no read in the last {secs}s — the recheck must keep running on its period"
-                );
-                if delta >= 2 {
-                    let rounds = secs / RECHECK.as_secs() + 1;
-                    ensure!(
-                        delta <= rounds + 1,
-                        "IM-reads (c) PG: {delta} catalog reads of ONE PostgreSQL target while                          {rounds} recheck periods passed: the pass asks a target, whatever number of                          views it carries (three views would pay about {} reads)",
-                        rounds * 3,
-                    );
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            // Steady state: all three converged, so the only work left is the periodic read of the
+            // one target they share. Same proof as the MySQL leg, on the engine's own grid: four
+            // whole periods bounded one by one, and the same witness that a PostgreSQL target's
+            // catalog is asked once a period and not once a view.
+            idx_bound_reads_per_period(&mut eng, "IM-reads (c) PG", 1, 3, 4).await;
             // and the three keys the definitions declare are all still on their tables: the bound is
             // a bound on how often the pass asks, not on what it keeps.
             for (i, &(name, _, _, _)) in views.iter().enumerate() {
@@ -14132,4 +14291,490 @@ async fn aic_converged(eng: &mut Engine, c: &mut Conn, case: &Case) -> Result<()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+// =============================================================================================
+// #809 — an index the killed engine's own build finished LATE is not a verdict on the declaration
+//
+// The shape (measured in `tmp/out/lv-worker-mysql-restart-index/finding-1061.md`): an engine is
+// stopped while its `CREATE INDEX` is still on the server (a parked metadata lock keeps it there);
+// the statement FINISHES after the process is gone. The next engine plans from a read that cannot
+// see the finished build in time and its own `CREATE INDEX` meets the server's 1061 (`Duplicate
+// key name` — 42P07 on PostgreSQL) — and #469's seam records that as a PERMANENT refusal while the
+// table carries the index. The duplicate is the server remembering the DEAD engine's statement, not
+// a verdict on this one: the pass must forget its read, read the table again, and decide once.
+// The same rule the periodic pass already answers from (`Actual::matches`: present → owed nothing).
+//
+// Both statements standing on the server at once is a GATE here (the `decl_ddl_count` processlist
+// poll of #480/#484), never a pause: the premise of the bug is reproduced exactly, not raced.
+// =============================================================================================
+
+/// The view of the #809 device: corpus `B`'s totals view, its `i_total` declaration arriving only
+/// after the first engine stopped (the follow-up statement the user appends).
+const LATE_DUP_VIEW: &str = "item_totals";
+const LATE_DUP_DECL: &str = "CREATE INDEX i_total ON item_totals (total)";
+/// The same statement as the engine renders it for the table (`add_sql`): the shape the build a
+/// killed engine left on the server is played by hand.
+const LATE_DUP_BUILD: &str =
+    "CREATE INDEX `i_total` ON `item_totals` (`total`) ALGORITHM=INPLACE LOCK=NONE";
+
+/// Drives the #809 device to the moment both builds have left the server:
+///
+/// 1. the view is ready WITHOUT the declaration, and the engine that served it is stopped;
+/// 2. the user appends `CREATE INDEX i_total …` to the definition (the engine that must build it
+///    has not started yet — the reload and the pass belong to the NEXT engine);
+/// 3. an idle transaction on the view table holds its metadata lock, and the build the killed
+///    engine owed is played by hand on the test's own connection: it goes to the server NOW and
+///    STAYS there parked, outliving any engine;
+/// 4. a fresh engine (`EngineProc`) starts: its own pass reads the table (the parked build is
+///    invisible to it — uncommitted) and sends its own `CREATE INDEX`, which queues behind the
+///    first. The gate is BOTH statements being on the server at once — the bug's premise.
+///
+/// Releases the lock, waits for both statements to leave the server, and returns the running
+/// engine plus the shared management connection. The caller judges what the engine made of the
+/// 1061 its own statement met (the finished build answers it) — nothing here judges it.
+async fn late_dup_device(
+    ctx: &Arc<Ctx>,
+    tag: &str,
+) -> Result<(Db, engineproc::EngineProc, tokio::sync::Mutex<Conn>)> {
+    let spec = ViewSpec::new(LATE_DUP_VIEW, Kind::Incremental, SEL_TOTALS);
+    let (db, mut eng, mut sc) = open(ctx, tag, B, &spec, &[]).await?;
+    settle(
+        &mut eng,
+        &mut sc,
+        "809",
+        LATE_DUP_VIEW,
+        "source",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    eng.stop().await?;
+    // (2) the user's follow-up statement, while no engine is up to obey it.
+    append_statement(&mut sc, LATE_DUP_VIEW, LATE_DUP_DECL).await?;
+    // (3) the reader that parks the killed engine's build, and the build itself: the test's own
+    // connection keeps the statement alive on the server exactly as the killed engine left it.
+    let mut blocker = db.conn().await?;
+    exec(&mut blocker, "START TRANSACTION").await?;
+    exec(&mut blocker, "SELECT COUNT(*) FROM item_totals").await?;
+    let mut old = db.conn().await?;
+    let h = tokio::spawn(async move { exec(&mut old, LATE_DUP_BUILD).await });
+    let sc = tokio::sync::Mutex::new(sc);
+    let on_server = || async {
+        scalar_i64(
+            &mut *sc.lock().await,
+            &format!("SELECT {}", decl_ddl_count(LATE_DUP_VIEW)),
+        )
+        .await
+    };
+    wait_until(
+        "the killed build's statement is on the server",
+        t_ready(),
+        || async { Ok(on_server().await? == 1) },
+    )
+    .await?;
+    // (4) the new engine: its own `CREATE INDEX` queues behind the statement it cannot see.
+    let p = engineproc::EngineProc::start_with(ctx, &db, &[], &[]).await?;
+    wait_until(
+        "the new engine's own build queued behind it",
+        t_ready(),
+        || async { Ok(on_server().await? == 2) },
+    )
+    .await
+    .with_context(|| format!("engine log:\n{}", p.log_tail(40)))?;
+    // Release: the killed build finishes, the new engine's own statement then meets a table that
+    // already carries what it is about to create — the server answers it 1061.
+    exec(&mut blocker, "COMMIT").await?;
+    h.await??;
+    wait_until("both builds left the server", t_ready(), || async {
+        Ok(on_server().await? == 0)
+    })
+    .await?;
+    p.wait_ready(Duration::from_secs(120)).await?;
+    Ok((db, p, sc))
+}
+
+/// #809 (1) — the late duplicate is not a verdict: after the device above the table CARRIES
+/// `i_total`, so the view runs with nothing failed and nothing owed: no `failed_indexes` entry, no
+/// `pending_indexes` entry, and no ERROR line naming the index. Today it is red: the pass plans
+/// from the read taken while the killed build was invisible, its own statement answers 1061, and
+/// #469's seam records the declaration as failed FOR GOOD while the index sits on the table.
+///
+/// `edge · MYF` — the device is the MySQL family's metadata lock (an idle transaction parked
+/// until `lock_wait_timeout`), the same one #480's pending-record case and probe806_orphan used.
+#[test]
+fn idx_late_dup_killed_build_is_not_a_failure() {
+    scenario(
+        "idx_late_dup_killed_build_is_not_a_failure",
+        |ctx| async move {
+            let (_db, mut p, sc) = late_dup_device(&ctx, "idx_late_dup").await?;
+            let sc = sc;
+            // The premise, from the engine's own answer: its statement met the duplicate. The engine
+            // must SHOW that answer in its log one way (the ERROR of a recorded refusal, red today) or
+            // the other (the INFO of the re-read that forgets it, green after the fix) — a run where
+            // the duplicate never happened proves nothing and must not pass.
+            {
+                let log = p.log_path.clone();
+                wait_until(
+                    "the server answered the duplicate to the engine",
+                    t_ready(),
+                    || {
+                        let log = log.clone();
+                        async move {
+                            let t = std::fs::read_to_string(&log).unwrap_or_default();
+                            Ok(t.contains("1061") && t.contains("i_total"))
+                        }
+                    },
+                )
+                .await?;
+            }
+            // (c) the view ends WITHOUT a verdict on the declaration: the index on the table, nothing
+            // failed, nothing owed, no ERROR naming it. Every wait ends on an observable at ≤50 ms polls.
+            let judged = async {
+                // The wait stops at the round trip that PUBLISHES the answer — either verdict ends it —
+                // and the `ensure!`s below say which side did the work. A wait whose condition only the
+                // fixed product can satisfy makes the red a timeout and the green a pass: two different
+                // observations, and a pair that proves nothing (lv-super, on proof5).
+                wait_until(
+                    "the engine has written its answer to the duplicate",
+                    t_ready(),
+                    || async {
+                        let mut c = sc.lock().await;
+                        let there = myf_idx(&mut c, LATE_DUP_VIEW)
+                            .await?
+                            .iter()
+                            .any(|i| i.0 == "i_total");
+                        let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        Ok(!failed.is_empty() || (there && matches!(pending, None | Some(None))))
+                    },
+                )
+                .await?;
+                let mut c = sc.lock().await;
+                let there = myf_idx(&mut c, LATE_DUP_VIEW)
+                    .await?
+                    .iter()
+                    .any(|i| i.0 == "i_total");
+                ensure!(
+                    there,
+                    "the index the killed build finished never got onto the table"
+                );
+                let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                failed.is_empty(),
+                "#809: the late duplicate was recorded as a failed declaration while the table \
+                 carries the index: {failed:?}"
+            );
+                let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                    matches!(pending, None | Some(None)),
+                    "#809: an index the table carries stayed owed: {pending:?}"
+                );
+                let n = failed_error_lines(&p.log_path, "i_total")?;
+                ensure!(
+                    n == 0,
+                    "#809: {n} ERROR line(s) named `i_total` failed on a table that carries it"
+                );
+                let rows = view_state(&mut c, LATE_DUP_VIEW).await?;
+                ensure!(
+                    rows.iter().any(|r| r.state == "ready"),
+                    "#809: the view is not `ready`: {rows:?}"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let r = judged.await;
+            p.stop()?;
+            r
+        },
+    );
+}
+
+/// #809 (2) — a START forgets a failed record the table contradicts. The upgrade shape: the record
+/// was written by the pre-fix engine (the device of case (1) produces exactly that record, with the
+/// declaration's real fingerprint), the table carries the index, and the record must not survive a
+/// start that reads the table and sees it. Today it does survive: the load re-announces
+/// "not tried again until its declaration changes — said again at this start" for an index that is
+/// there, and no rule ever re-checks a failed entry against the table.
+///
+/// `edge · MYF` (the same device as case (1)).
+#[test]
+fn idx_late_dup_start_clears_record_the_table_carries() {
+    scenario(
+        "idx_late_dup_start_clears_record_the_table_carries",
+        |ctx| async move {
+            let (db, mut p, sc) = late_dup_device(&ctx, "idx_late_dup_restart").await?;
+            let sc = sc;
+            // The premise again: the engine's own statement was answered 1061. Whatever that engine
+            // decided about it (today: a permanent failure record), the next start has to answer the
+            // same question from the table it reads.
+            {
+                let log = p.log_path.clone();
+                wait_until(
+                    "the server answered the duplicate to the engine",
+                    t_ready(),
+                    || {
+                        let log = log.clone();
+                        async move {
+                            let t = std::fs::read_to_string(&log).unwrap_or_default();
+                            Ok(t.contains("1061") && t.contains("i_total"))
+                        }
+                    },
+                )
+                .await?;
+            }
+            // A SECOND start of the same view (the state row, and with it any record the pre-fix
+            // engine wrote, carries over): the start reads the table — and the table contradicts the
+            // record. A start that reads the table must forget a failed entry it can see is there.
+            p.stop()?;
+            let mut p = engineproc::EngineProc::start_with(&ctx, &db, &[], &[]).await?;
+            p.wait_ready(Duration::from_secs(120)).await?;
+            let r = async {
+                // Either verdict ends this wait — the record gone (what a start that reads the table
+                // does), or this start having said the record again in its own ERROR line (what a
+                // start that does not does). The `ensure!` below is the judge, so the red over main
+                // fails on a named assertion instead of on a timeout, and both sides of the pair are
+                // measured at the same moment.
+                let log = p.log_path.clone();
+                wait_until(
+                    "the start has said what it makes of the record",
+                    t_ready(),
+                    || async {
+                        let mut c = sc.lock().await;
+                        let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                        let said = std::fs::read_to_string(&log)
+                            .unwrap_or_default()
+                            .contains("said again at this start");
+                        Ok((failed.is_empty() && matches!(pending, None | Some(None))) || said)
+                    },
+                )
+                .await?;
+                let mut c = sc.lock().await;
+                let there = myf_idx(&mut c, LATE_DUP_VIEW)
+                    .await?
+                    .iter()
+                    .any(|i| i.0 == "i_total");
+                ensure!(
+                    there,
+                    "the index is not on the table: the case lost its premise"
+                );
+                let failed = failed_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                    failed.is_empty(),
+                    "#809: a start kept a failed record for an index the table carries: {failed:?}"
+                );
+                let pending = pending_record(&mut c, LATE_DUP_VIEW, "source").await?;
+                ensure!(
+                    matches!(pending, None | Some(None)),
+                    "#809: a start left an index the table carries owed: {pending:?}"
+                );
+                let rows = view_state(&mut c, LATE_DUP_VIEW).await?;
+                ensure!(
+                    rows.iter().any(|r| r.state == "ready"),
+                    "#809: the restarted view is not `ready`: {rows:?}"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            p.stop()?;
+            r
+        },
+    );
+}
+
+#[test]
+fn idx_pg_late_dup_killed_build_is_not_a_failure() {
+    const FN: &str = "idx_pg_late_dup_killed_build_is_not_a_failure";
+    const CASE: &str = "PG-late-dup";
+    const V: &str = "item_totals";
+    const IDX: &str = "i_total";
+    const KILLED_APP: &str = "lv_killed_build";
+    scenario(FN, |ctx| async move {
+        let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+            skip_scenario(
+                FN,
+                "no PostgreSQL target (LAZYVIEW_TEST_PG_DSNS unset; LAZYVIEW_TEST_REQUIRE_PG=1 fails instead)",
+            );
+            return Ok(());
+        };
+        let pgdb = pg::new_pg_db(&server, "idx_pg_ldup").await?;
+        pg::leg_ran(&ctx.test, CASE, &server);
+        // The label a failure line carries names the SOURCE server the scenario bound; this case's
+        // verdict is about its PostgreSQL TARGET, so say which server that was on the note line too.
+        pg::note_target(&ctx, &server);
+        let spec = ViewSpec::new(V, Kind::Incremental, SEL_TOTALS).with_targets("pg");
+        let env = target_env(&[("pg", &pgdb.dsn)]);
+        let (src, mut eng, mut sc) = open(&ctx, "idx_pg_ldup", B, &spec, &ov_refs(&env)).await?;
+        settle(&mut eng, &mut sc, CASE, V, "pg", "ready", t_ready()).await?;
+        // (2) the user's follow-up statement, while no engine is up to obey it: the declaration the
+        // engine that comes next must serve, and serve without a verdict on its name.
+        eng.stop().await?;
+        append_statement(&mut sc, V, &format!("CREATE INDEX {IDX} ON {V} (total)")).await?;
+        // (3) the gate, then the build the killed engine left on the server: a session of its own,
+        // with no timeout that could end it before the case releases it.
+        let gate = pg::connect(&pgdb.dsn).await?;
+        pg_park_gate_held(&gate, &pgdb.schema, V).await?;
+        let old = pg::connect(&pgdb.dsn).await?;
+        old.batch_execute(&format!(
+            "SET application_name = '{KILLED_APP}'; SET statement_timeout = 0; \
+             SET idle_in_transaction_session_timeout = 0; SET lock_timeout = 0"
+        ))
+        .await
+        .context("PG-late-dup: the killed build's own session settings")?;
+        let stale = format!(
+            "CREATE INDEX \"{IDX}\" ON \"{}\".\"{V}\" (\"total\")",
+            pgdb.schema
+        );
+        let h =
+            tokio::spawn(
+                async move { old.batch_execute(&stale).await.map_err(anyhow::Error::from) },
+            );
+        let cl = pg::connect(&pgdb.dsn).await?;
+        let (wit, schema) = (&cl, pgdb.schema.clone());
+        // Borrowed, not moved: `wait_until` needs an `FnMut`, and a closure that moves its own
+        // `Vec` out of the environment is `FnOnce`. The array outlives the wait either way.
+        let owed = &[IDX.to_string()];
+        let parked = move || {
+            let schema = schema.clone();
+            async move {
+                let engine_ddl = pg::pg_index_ddl_any(wit, &schema, V, owed).await?;
+                let gate_held = pg_gate_parked(wit).await?;
+                let build = pg_build_waiting(wit, KILLED_APP).await?;
+                // The live engine's own build has to be IN the server and WAITING before the gate
+                // opens. Released too early, the build the dead session left finishes first, the
+                // pass then reads the table, finds the index present and never sends — and the
+                // duplicate the case exists to judge is never answered. `pg_build_waiting` counts
+                // the plain `CREATE INDEX` of the killed session and `pg_index_ddl_any` only the
+                // `CONCURRENTLY` forms, so these rows are the live engine's and nothing else's;
+                // `pg_build_is_waiting` is the difference between queued behind the parked build
+                // and doing its own work (a build mid-scan must not be released into a race).
+                let engine_waiting = engine_ddl
+                    .iter()
+                    .any(|(_, _, _, wt, we)| pg::pg_build_is_waiting(wt, we));
+                Ok(build && gate_held && engine_waiting)
+            }
+        };
+        // (4) the live engine: its own `CONCURRENTLY` build queued behind the one it cannot see.
+        let mut p = engineproc::EngineProc::start_with(&ctx, &src, &ov_refs(&env), &[]).await?;
+        wait_until(
+            "PG-late-dup: both builds are on the server, the gate still holding them",
+            t_ready(),
+            parked,
+        )
+        .await
+        .with_context(|| format!("engine log:\n{}", p.log_tail(40)))?;
+        // Release: the build the dead session left finishes, and the live engine's own statement
+        // then meets a table that carries what it is about to create.
+        gate.batch_execute("COMMIT")
+            .await
+            .context("PG-late-dup: releasing the gate")?;
+        h.await
+            .context("PG-late-dup: the killed build's session")?
+            .with_context(|| {
+                "PG-late-dup: the build the killed engine left did not finish; the order the two \
+                 statements took on the server is this case's premise"
+            })?;
+        p.wait_ready(Duration::from_secs(180)).await?;
+        // The premise, read from the engine's own answer: red today it rides the ERROR of the
+        // recorded refusal, green the INFO of the re-read that forgets it. A run in which the server
+        // never said the duplicate proved nothing and must not pass.
+        {
+            let log = p.log_path.clone();
+            wait_until(
+                "PG-late-dup: the server answered the duplicate to the engine",
+                t_ready(),
+                || {
+                    let log = log.clone();
+                    async move {
+                        let t = std::fs::read_to_string(&log).unwrap_or_default();
+                        Ok(t.contains("already exists") && t.contains(IDX))
+                    }
+                },
+            )
+            .await
+            .with_context(|| format!("engine log:\n{}", p.log_tail(60)))?;
+        }
+        // (5) and the end of it. The premise above proves the engine was ANSWERED the duplicate, so
+        // what is judged here is what it wrote down: the wait stops at the round trip that publishes
+        // the answer — EITHER verdict ends it — and the `ensure!`s below are what says which side did
+        // the work. A wait of the full budget whose condition only the fixed product can satisfy
+        // makes the red a timeout and the green a pass: two different observations, and a pair that
+        // proves nothing (lv-super, on proof5).
+        let sc = tokio::sync::Mutex::new(sc);
+        wait_until(
+            "PG-late-dup: the engine has written its answer to the duplicate",
+            Duration::from_secs(20),
+            || async {
+                let got = pg_idx(&cl, &pgdb.schema, V).await?;
+                let mut c = sc.lock().await;
+                let failed = failed_record(&mut c, V, "pg").await?;
+                let pending = pending_record(&mut c, V, "pg").await?;
+                Ok(!failed.is_empty()
+                    || (matches!(pending, None | Some(None))
+                        && got.iter().any(|(n, _, _, _)| n == IDX)))
+            },
+        )
+        .await?;
+        let got = pg_idx(&cl, &pgdb.schema, V).await?;
+        ensure!(
+            got.iter().any(|(n, cols, uniq, kind)| n == IDX
+                && kind == "BTREE"
+                && !uniq
+                && eq_strs(cols, &["total"])),
+            "PG-late-dup: the index the killed build finished never became the declared one: {got:?}"
+        );
+        let invalid = pg_invalid(&cl, &pgdb.schema, V).await?;
+        ensure!(
+            invalid.is_empty(),
+            "PG-late-dup: an INVALID index was left behind: {invalid:?}"
+        );
+        let mut c = sc.lock().await;
+        let failed = failed_record(&mut c, V, "pg").await?;
+        ensure!(
+            failed.is_empty(),
+            "#809: the late duplicate was recorded as a failed declaration while the table carries \
+             the index: {failed:?}"
+        );
+        let pending = pending_record(&mut c, V, "pg").await?;
+        ensure!(
+            matches!(pending, None | Some(None)),
+            "#809: an index the table carries stayed owed: {pending:?}"
+        );
+        let n = failed_error_lines(&p.log_path, IDX)?;
+        ensure!(
+            n == 0,
+            "#809: {n} ERROR line(s) named `{IDX}` failed on a table that carries it"
+        );
+        let rows = view_state(&mut c, V).await?;
+        ensure!(
+            rows.iter()
+                .any(|r| r.state == "ready" && r.target.as_deref() == Some("pg")),
+            "#809: the view is not `ready` on the PostgreSQL target: {rows:?}"
+        );
+        p.stop()?;
+        drop(cl);
+        drop(gate);
+        pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
+        Ok(())
+    });
+}
+
+/// Whether the session `app` is a build the server is holding rather than one it is working on: its
+/// own `pg_stat_activity` row, judged by the shared [`pg::pg_build_is_waiting`] rule (a `Lock` wait
+/// of any kind, or the virtual/real transaction id of a locker). The witness of the build a killed
+/// engine left on the server — presence and state, never a counter and never a pause.
+async fn pg_build_waiting(client: &Client, app: &str) -> Result<bool> {
+    let rows = client
+        .query(
+            "SELECT coalesce(wait_event_type, '-'), coalesce(wait_event, '-') \
+             FROM pg_stat_activity WHERE datname = current_database() \
+               AND pid <> pg_backend_pid() AND application_name = $1 AND state = 'active' \
+               AND query ~* 'CREATE[[:space:]]+INDEX'",
+            &[&app.to_string()],
+        )
+        .await
+        .context("PG-late-dup: the process list for the build a killed engine left")?;
+    Ok(rows
+        .iter()
+        .any(|r| pg::pg_build_is_waiting(r.get(0), r.get(1))))
 }

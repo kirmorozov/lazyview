@@ -9,7 +9,7 @@
 //! The shapes it mirrors are named in the comment above each item.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use super::oracle::{Kind, ViewSpec};
 use super::workload::{run_txn, Gen, Sizes, Txn};
-use super::{exec, q, Db};
+use super::{exec, q, txn, Db};
 
 /// `NULL` with probability `p`, else the (lazily evaluated) value (the `workload.rs:21` shape).
 macro_rules! opt {
@@ -401,6 +401,69 @@ fn all_soak_views() -> Vec<ViewSpec> {
 // Ids and values
 // ---------------------------------------------------------------------------------------------
 
+/// The id range a scenario's **bulk block** writes into (`chaos.rs`'s `items_txn`): above anything
+/// the paced writers reach. Their pickers only ever range over the allocators below (`entity`,
+/// `item`: `1..=SoakIds::max`), which count up from the seed data and stay orders of magnitude
+/// below `i64::from(i32::MAX)` for the whole 72 h the soak may run (§5) — so a bulk id is one no
+/// writer can name. Same convention and same reason as `soakchaos.rs`'s `BLOCK_ID_BASE`: an id a
+/// writer *can* name is an id it can lock a gap around while the transaction that inserts it is
+/// still open, which is the deadlock of issue #640.
+pub const BULK_BASE: i64 = 2_000_000_000;
+
+/// How many `entities` rows a schema gives its bulk blocks ([`bulk_entities`]): a block's items
+/// cycle over these, so it sits on a handful of `items.k_entity` ranges of its own instead of the
+/// seeded entities' the paced writers fight over (issue #640).
+pub const BLOCK_ENTITIES: i64 = 21;
+
+/// The `entities` rows a schema's bulk blocks hang their items on, written **with the schema** and
+/// never again ([`SoakIds::bulk_entity`] is `0` until this runs).
+///
+/// Fixture time is the whole point (issue #640). The block used to insert them itself, in the same
+/// transaction as its `items` rows, and in the scenarios that park one target while watching a
+/// healthy one that is what killed the case: `entities` is what `w_global_entities` aggregates
+/// (`COUNT(*)`, `SUM(amount)`, `MIN(grp)`, `MAX(weight)`, no `GROUP BY`), so a write to it makes the
+/// engine recompute that one row from the source and write it to EVERY target — including the one
+/// parked on a test lock or black-holed — and the flush waits there past
+/// `LAZYVIEW_TARGET_TIMEOUT_MS`, so the healthy target took the change only after the dead one's
+/// fence had run out (`chaos_tgt_lost_write_holds_no_healthy_target`: 8 runs out of 8). Rows that
+/// already exist when the fault is armed cost the engine nothing extra.
+///
+/// [`setup_soak`] is the only caller: every schema has these rows before a scenario starts, and a
+/// fixture built some other way and then run through `chaos.rs`'s `items_txn` panics there rather
+/// than quietly writing items no inner-join view can see.
+async fn bulk_entities(c: &mut Conn, ids: &SoakIds) -> Result<()> {
+    if ids.bulk_entity.load(Ordering::SeqCst) != 0 {
+        return Ok(()); // the schema already has them
+    }
+    // Deterministic values, the way the seed rows are: a literal `created_at`, not `NOW(6)`, so two
+    // schemas from one seed stay identical (`soak_workload_is_deterministic`). `state` is one of the
+    // writers' own values and `weight` non-NULL, because `w_total_amount` takes `MAX(e.weight)` and
+    // the chained `w_chain_a` groups by `e.state`; `grp` is a seeded group, because
+    // `w_item_entity_grp` inner-joins `groups` on it.
+    let rows: Vec<String> = (0..BLOCK_ENTITIES)
+        .map(|k| {
+            format!(
+                "({e}, {grp}, 'blk', {amount:.2}, 'open', {weight:.1}, '2026-01-01 00:00:00.000000')",
+                e = BULK_BASE + 1 + k,
+                grp = (k % ids.groups.max(1)) + 1,
+                amount = (k * 700 % 50_000) as f64 / 100.0,
+                weight = (k % 5) as f64 + 0.5,
+            )
+        })
+        .collect();
+    let mut stmts = Vec::new();
+    chunked_insert(
+        &mut stmts,
+        "INSERT INTO entities (id, grp, kind, amount, state, weight, created_at)",
+        rows,
+    );
+    txn(c, &stmts, false).await?;
+    // Only once the rows are in: a schema that failed here stays at `0`, and `items_txn` refuses it
+    // instead of writing items that join to nothing.
+    ids.bulk_entity.store(BULK_BASE + 1, Ordering::SeqCst);
+    Ok(())
+}
+
 /// Fresh-id allocators shared by concurrent writers (the `workload.rs:422` shape): an id from an
 /// allocator never collides with another writer's, so only *seed* ids are ever re-created by key
 /// (`seed_entities` / `seed_items` / `seed_sets`).
@@ -415,6 +478,13 @@ pub struct SoakIds {
     pub groups: i64,
     pub entity: AtomicI64,
     pub item: AtomicI64,
+    /// `entities` ids of a scenario's bulk block, from [`BULK_BASE`]: the block's items join to
+    /// these, and the writers' `entity` picker never reaches them. `0` until [`bulk_entities`]
+    /// creates the rows with the schema — `chaos.rs`'s `items_txn` asserts on that.
+    pub bulk_entity: AtomicI64,
+    /// `items.id` of the same block, from [`BULK_BASE`]: the rows a writer's `item` picker cannot
+    /// name, which is the half of the island that keeps `items.PRIMARY` out of the crossing.
+    pub bulk_item: AtomicI64,
     pub link_seq: AtomicI64,
     pub tag_seq: AtomicI64,
     pub group: AtomicI64,
@@ -425,9 +495,31 @@ pub struct SoakIds {
     pub ref_seq: AtomicI64,
     /// XA branch ids (`soak-<n>`), so a branch id is unique per run.
     pub xid: AtomicI64,
+    /// Whether the tables have a steady size ([`SoakIds::keep_the_newest`]).
+    pub steady: AtomicBool,
 }
 
+/// How many of the newest ids of each table a steady workload keeps. The mix inserts more than it
+/// deletes: at 40 transactions a second the source grows by 78 000 rows an hour and the views by twice
+/// that, and a check reads every view whole. Two days of it are gigabytes in the harness and checks
+/// longer than the time between them, which is no statement about the engine. These are the sizes the
+/// tables have after some ten minutes.
+const KEEP_ENTITIES: i64 = 5_000;
+const KEEP_ITEMS: i64 = 5_000;
+const KEEP_SETS: i64 = 500;
+const KEEP_SET_ITEMS: i64 = 1_000;
+const KEEP_SET_NOTES: i64 = 500;
+
 impl SoakIds {
+    /// The `entities` base of the schema's bulk block, or `None` until [`bulk_entities`] has run —
+    /// `chaos.rs`'s `items_txn` refuses a schema that has none.
+    pub fn bulk_ent0(&self) -> Option<i64> {
+        match self.bulk_entity.load(Ordering::SeqCst) {
+            0 => None,
+            e => Some(e),
+        }
+    }
+
     /// One fresh id. The counter always holds the **next free value**, and `fetch_add` answers with
     /// the value it *had*, so the value it returns is the one to write: adding a `+ 1` of your own
     /// leaves the block's last id in the range the next caller is still handed (#229 for `items`,
@@ -446,6 +538,22 @@ impl SoakIds {
     /// Highest id handed out so far.
     fn max(c: &AtomicI64) -> i64 {
         (c.load(Ordering::SeqCst) - 1).max(1)
+    }
+
+    /// From here on the tables have a steady size: the writers work on the newest ids of each table and
+    /// delete the rows behind them ([`SoakWorkload::retire`]). For a run of hours; a scenario that
+    /// reserves blocks of ids would lose its own rows to it.
+    pub fn keep_the_newest(&self) {
+        self.steady.store(true, Ordering::SeqCst);
+    }
+
+    /// The highest id behind the `keep` newest of `c`, 0 when every id is kept.
+    fn retired(&self, c: &AtomicI64, keep: i64) -> i64 {
+        if self.steady.load(Ordering::SeqCst) {
+            (SoakIds::max(c) - keep).max(0)
+        } else {
+            0
+        }
     }
 }
 
@@ -501,6 +609,11 @@ pub async fn setup_soak(db: &Db, seed: u64, s: Sizes) -> Result<Arc<SoakIds>> {
     for st in &stmts {
         exec(&mut c, st).await?;
     }
+    // The `entities` rows a bulk block hangs its items on, written here rather than by the block
+    // itself (issue #640): `entities` feeds the global aggregate `w_global_entities`, and the engine
+    // recomputes and rewrites that row on EVERY target when it changes — which a scenario that parks
+    // one target mid-window cannot survive. See [`bulk_entities`].
+    bulk_entities(&mut c, &ids).await?;
     c.disconnect().await.ok();
     Ok(Arc::new(ids))
 }
@@ -692,6 +805,8 @@ pub fn soak_seed_statements(seed: u64, s: &Sizes) -> (Vec<String>, SoakIds) {
         groups: n_groups,
         entity: AtomicI64::new(n_entities + 1),
         item: AtomicI64::new(n_items + 1),
+        bulk_entity: AtomicI64::new(0),
+        bulk_item: AtomicI64::new(BULK_BASE + 1),
         link_seq: AtomicI64::new(seq),
         tag_seq: AtomicI64::new(1),
         group: AtomicI64::new(n_groups + 1),
@@ -701,6 +816,7 @@ pub fn soak_seed_statements(seed: u64, s: &Sizes) -> (Vec<String>, SoakIds) {
         set_note: AtomicI64::new(n_notes + 1),
         ref_seq: AtomicI64::new(ref_seq),
         xid: AtomicI64::new(1),
+        steady: AtomicBool::new(false),
     };
     (out, ids)
 }
@@ -735,10 +851,15 @@ impl SoakWorkload {
     }
 
     fn entity(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.entity, KEEP_ENTITIES);
         let hi = SoakIds::max(&self.ids.entity);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
     }
+    /// A seeded entity, and any kept one once the seeded ones have been retired.
     fn seed_entity(&mut self) -> i64 {
+        if self.ids.retired(&self.ids.entity, KEEP_ENTITIES) >= self.ids.seed_entities {
+            return self.entity();
+        }
         self.g.range(1, self.ids.seed_entities.max(1))
     }
     fn entity_opt(&mut self) -> String {
@@ -746,19 +867,66 @@ impl SoakWorkload {
         opt!(self.g, 0.05, e.to_string())
     }
     fn item(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.item, KEEP_ITEMS);
         let hi = SoakIds::max(&self.ids.item);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
     }
     fn grp(&mut self) -> i64 {
         self.g.range(1, SoakIds::max(&self.ids.group) + 1)
     }
     fn set(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.set, KEEP_SETS);
         let hi = SoakIds::max(&self.ids.set);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
     }
     fn set_item(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.set_item, KEEP_SET_ITEMS);
         let hi = SoakIds::max(&self.ids.set_item);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
+    }
+
+    /// Deletes up to 100 rows of one table that lie behind the ids it keeps; the FK children go with
+    /// their parents. Transactions like the others, so the views follow them. The order makes `LIMIT`
+    /// pick the same rows on every run, as elsewhere in the mix.
+    fn retire(&mut self) -> Vec<Txn> {
+        let entity = self.ids.retired(&self.ids.entity, KEEP_ENTITIES);
+        let item = self.ids.retired(&self.ids.item, KEEP_ITEMS);
+        let set = self.ids.retired(&self.ids.set, KEEP_SETS);
+        let set_item = self.ids.retired(&self.ids.set_item, KEEP_SET_ITEMS);
+        let note = self.ids.retired(&self.ids.set_note, KEEP_SET_NOTES);
+        let (table, behind, order) = match self.g.range(0, 8) {
+            0 => ("entities", format!("id <= {entity}"), "id"),
+            1 => ("items", format!("id <= {item}"), "id"),
+            2 => (
+                "links",
+                format!("src_id <= {entity}"),
+                "src_id, dst_id, seq",
+            ),
+            3 => ("tags", format!("item_id <= {item}"), "item_id, tag"),
+            4 => (
+                "events",
+                format!("entity_id <= {entity}"),
+                "entity_id, kind, amount, happened_at",
+            ),
+            // No other statement finds these again: the mix moves 1 event in 20 to no entity.
+            5 => (
+                "events",
+                "entity_id IS NULL".to_string(),
+                "kind, amount, happened_at",
+            ),
+            6 => ("sets", format!("id <= {set}"), "id"),
+            7 => ("sets_items", format!("id <= {set_item}"), "id"),
+            _ => ("sets_notes", format!("id <= {note}"), "id"),
+        };
+        *self.stats.entry("retire").or_default() += 1;
+        vec![Txn {
+            label: format!("retire {table}"),
+            stmts: vec![format!(
+                "DELETE FROM {table} WHERE {behind} ORDER BY {order} LIMIT 100"
+            )],
+            rollback: false,
+            retry_duplicate: false,
+        }]
     }
 
     /// One fresh `items` row (its `entity_id` may point at a missing entity: no FK on purpose).
@@ -774,6 +942,9 @@ impl SoakWorkload {
     /// Next unit of work: usually one transaction, several for the hammer and the XA ops (the
     /// `workload.rs:936 next_batch` shape).
     pub fn next_batch(&mut self) -> Vec<Txn> {
+        if self.ids.steady.load(Ordering::SeqCst) && self.g.chance(0.05) {
+            return self.retire();
+        }
         if self.g.chance(self.p_xa) {
             return self.xa_batch();
         }
@@ -1805,5 +1976,141 @@ mod tests {
         // The counter holds the next free value, so the hand that follows continues the run.
         assert_eq!(SoakIds::fresh(&c), 9);
         assert_eq!(SoakIds::max(&c), 9);
+    }
+
+    /// The steady tables of a long run, far into it: the writers work on the kept ids only, a batch of
+    /// them deletes behind those and never one of them, and the same seed writes the same statements.
+    /// Without the switch no batch retires anything, so every other user of the mix is as it was.
+    #[test]
+    fn steady_tables_lose_only_what_the_writers_have_left() {
+        let late = |steady: bool| {
+            let (_, ids) = soak_seed_statements(7, &Sizes::tiny());
+            for c in [
+                &ids.entity,
+                &ids.item,
+                &ids.set,
+                &ids.set_item,
+                &ids.set_note,
+            ] {
+                c.store(50_001, Ordering::SeqCst);
+            }
+            if steady {
+                ids.keep_the_newest();
+            }
+            SoakWorkload::new(7, Arc::new(ids))
+        };
+        let mut w = late(true);
+        for _ in 0..1_000 {
+            assert!(
+                w.entity() > 50_000 - KEEP_ENTITIES && w.seed_entity() > 50_000 - KEEP_ENTITIES
+            );
+            assert!(w.item() > 50_000 - KEEP_ITEMS);
+            assert!(w.set() > 50_000 - KEEP_SETS && w.set_item() > 50_000 - KEEP_SET_ITEMS);
+        }
+        // Each statement that retires rows, with the newest ids at the time it was written.
+        let retired = |w: &mut SoakWorkload| -> Vec<(String, [i64; 4])> {
+            let mut out = Vec::new();
+            for _ in 0..2_000 {
+                for t in w.next_batch() {
+                    if t.label.starts_with("retire ") {
+                        let newest = [&w.ids.entity, &w.ids.item, &w.ids.set, &w.ids.set_item];
+                        out.extend(t.stmts.into_iter().map(|s| (s, newest.map(SoakIds::max))));
+                    }
+                }
+            }
+            out
+        };
+        let (one, two) = (retired(&mut late(true)), retired(&mut late(true)));
+        assert!(one.len() > 50 && one == two, "{} statements", one.len());
+        for (s, [entity, item, set, set_item]) in &one {
+            assert!(s.ends_with(" LIMIT 100"), "{s}");
+            // Exactly up to the oldest kept id, so no row that a writer may still pick.
+            let behind = match s.split_whitespace().nth(2).unwrap_or_default() {
+                "entities" => format!(" WHERE id <= {} ", entity - KEEP_ENTITIES),
+                "links" => format!(" WHERE src_id <= {} ", entity - KEEP_ENTITIES),
+                "events" if s.contains("IS NULL") => " WHERE entity_id IS NULL ".to_string(),
+                "events" => format!(" WHERE entity_id <= {} ", entity - KEEP_ENTITIES),
+                "items" => format!(" WHERE id <= {} ", item - KEEP_ITEMS),
+                "tags" => format!(" WHERE item_id <= {} ", item - KEEP_ITEMS),
+                "sets" => format!(" WHERE id <= {} ", set - KEEP_SETS),
+                "sets_items" => format!(" WHERE id <= {} ", set_item - KEEP_SET_ITEMS),
+                // The mix never picks a note by its id.
+                "sets_notes" => " WHERE id <= ".to_string(),
+                other => panic!("{other} is retired by no rule: {s}"),
+            };
+            assert!(s.contains(&behind), "expected `{behind}` in `{s}`");
+        }
+        assert!(retired(&mut late(false)).is_empty());
+    }
+
+    /// #247's own line: `items_txn` got the block form right for #229, but the `links` fan-outs
+    /// kept the `fetch_add(n) + 1` shape until #493's red (`chaos_refresh_failing_while_ready_is_visible`,
+    /// run 46947233396: `hammer(1)` died on `ERROR 1062 Duplicate entry '1-36-8140' for key
+    /// 'links.PRIMARY'`). This reproduces that duplicate key from the allocator outwards, at the
+    /// sizes of the scenario that hit it (`FANOUT` 8 000, the top-up `FANOUT / 4`) and with the one
+    /// detail that turns a reissued `seq` into a KEY violation rather than a repeated number: both
+    /// sides write `src_id 1` — the fan rows are `(1, dst, seq, 'fan')`, `hammer(1)`'s link arm is
+    /// `(1, dst, seq, …)` — so the writer collides whenever its `dst` is the dst of the row the
+    /// reissued seq belongs to. In CI that draw (1 in `seed_entities`) was what made the flake
+    /// rare; here the writer's first `dst` is fixed to exactly that row, so the boundary is crossed
+    /// every run and the red never depends on a draw. Run this test on a tree whose
+    /// `SoakIds::reserve` adds the `+ 1` back and its first assert fails (the red is quoted in the
+    /// PR that carries it); on the verbatim `fetch_add` the hands are disjoint and the boundary
+    /// hand is the block's last seq + 1, which is what the second assert pins.
+    ///
+    /// Audit (the second ask of #247): no block reservation outside `reserve` is left. Every
+    /// `fetch_add` in `tests/` (`git grep -n 'fetch_add' tests/`) is `reserve` itself, a single-step
+    /// id counter (`SoakIds::fresh`, `workload.rs`'s `Ids::fresh`, `mod.rs`'s `engine_seq`,
+    /// `toxi.rs`'s port and toxic counters, `engineproc.rs`'s proc counter), or a counter that is
+    /// not an id at all (`chaos.rs`'s `polls`, `workload.rs`'s XA-retry tally, `recovery.rs`,
+    /// `regressions.rs`, `generated_facts.rs`, `binlog_stream.rs`, `public_surface.rs`,
+    /// `supervisor.rs`). The one other block of ids is `chaos_recovery.rs`'s `burst`, which reserves
+    /// `BURST_SEQ.fetch_add(n)` VERBATIM on a counter of its own and writes the rows `base..base + n`.
+    #[test]
+    fn link_seq_fan_block_and_hammer_never_share_a_primary_key() {
+        // The sizes of `refresh_failing_while_ready` (tests/chaos.rs). `ENTITIES` is chosen so the
+        // fan's LAST row is `(1, 36, …)` — the primary key of the CI red, `1-36-8140` — which is
+        // the row the boundary hand must not be handed back: (8_000 - 1) % (ENTITIES - 1) + 2 = 36.
+        const FANOUT: i64 = 8_000;
+        const TOP_UP: i64 = FANOUT / 4;
+        const ENTITIES: i64 = 46;
+        // A `link_seq` past the seed's rows: the seed leaves the counter on the next free seq.
+        let seq = AtomicI64::new(1_000_001);
+        // Every `links` primary key the scenario writes, as the two sides write it.
+        let mut keys: Vec<(i64, i64, i64)> = Vec::new();
+
+        // 1. The fan-out: ONE reserved block of `FANOUT` rows, all with `src_id 1` and the dst
+        //    the scenario gives them, `(k % (entities - 1)) + 2`.
+        let from = SoakIds::reserve(&seq, FANOUT);
+        let fan = |k: i64| (1i64, (k % (ENTITIES - 1)) + 2, from + k);
+        keys.extend((0..FANOUT).map(fan));
+        let last = fan(FANOUT - 1); // the seq the `+ 1` shape left the counter holding
+
+        // 2. The paced writer, `hammer(1)`'s link arm. Its first hand is the boundary hand: the
+        //    `+ 1` shape handed it `last`'s seq, and its dst is fixed to `last`'s dst, so that
+        //    hand would repeat `last`'s primary key exactly as the CI red did.
+        let mut hands = vec![(1i64, last.1, SoakIds::fresh(&seq))];
+        hands.extend((0..TOP_UP).map(|k| (1, (k % (ENTITIES - 1)) + 2, SoakIds::fresh(&seq))));
+        keys.extend(hands.iter().copied());
+
+        // 3. The top-up block the scenario inserts while it waits for the failure streak.
+        let top_up = SoakIds::reserve(&seq, TOP_UP);
+        keys.extend((0..TOP_UP).map(|k| (1, (k % (ENTITIES - 1)) + 2, top_up + k)));
+
+        let uniq: std::collections::HashSet<(i64, i64, i64)> = keys.iter().copied().collect();
+        assert_eq!(
+            uniq.len(),
+            keys.len(),
+            "a paced writer was handed a `links` primary key a fan-out row already used — \
+             ERROR 1062 on links.PRIMARY (#247's shape: the block reserved `fetch_add(n) + 1`)"
+        );
+        // The same rule seen from the block's side: the hand that follows a reserved block starts
+        // one past its last seq, so nothing between them can ever meet on a row.
+        assert_eq!(
+            hands[0].2,
+            from + FANOUT,
+            "the first paced hand is not the seq after the reserved block: the block's last seq \
+             is back in the range `fresh` hands out (#247)"
+        );
     }
 }

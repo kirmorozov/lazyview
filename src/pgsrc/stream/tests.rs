@@ -36,6 +36,19 @@ fn row_event(tag: u8, rel_id: u32, at: u64) -> Event {
     }
 }
 
+/// The cluster the scripted stream is reading — what its session's `IDENTIFY_SYSTEM` answered, and
+/// so what every position this stream persists is rendered with. The digits are
+/// `crate::source::postgres::cursor`'s own sample identity, and the timeline is the one CI's three
+/// majors are all on, so the asserted text is byte-for-byte the text a live engine stores in
+/// `binlog_cursor` and [`crate::pgsrc::resume::saved`] reads back at the next start.
+fn streamed_from() -> crate::pgsrc::resume::ClusterIdentity {
+    crate::pgsrc::resume::ClusterIdentity {
+        system_identifier: "7001234567890123456".to_string(),
+        database: "lvtest".to_string(),
+        timeline: 1,
+    }
+}
+
 /// Takes one event and says what item came out, with the reader's open-transaction state beside it
 /// (a test that ignores that state cannot tell a stream that forgot a transaction from one that
 /// closed it).
@@ -130,14 +143,38 @@ fn a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_ord
         })
         .expect("the Commit");
     assert_eq!(end, 0x2_132f_e128, "the position to ack");
+    // The item's text is the COORDINATE and nothing else: the flavor's canonical LSN, byte for byte
+    // what [`crate::pgsrc::slot::cursor_text`] renders. The `[g=…]` carried field is deliberately NOT
+    // here — `Position::file` is a coordinate, and
+    // [`crate::source::postgres::cursor::normalize`] answers **no position at all** for a `file` that
+    // is not a bare LSN, while the core builds exactly that pair from this item
+    // (`crate::engine::stream`'s `Commit` arm). A carrying text slipped in here is therefore not a
+    // cosmetic difference: it is a run that applied everything and persisted nothing.
     assert_eq!(
         cursor,
         crate::pgsrc::slot::cursor_text(end),
         "the cursor is the one definition's text for that position, not a rendering of this file's"
     );
+    assert_eq!(cursor, "2/132FE128", "in the form `binlog_file` holds");
+    // The other half of the same position: the text [`PgReader::cursor_at`] renders for it — this
+    // session's identity beside the coordinate — is what `binlog_cursor` holds and what
+    // [`crate::pgsrc::resume::saved`] reads the next start's claim out of. Pinned as an extension of
+    // the line above, so the coordinate the core holds and the persisted text can never drift.
+    let persisted = streamed_from().cursor_text(end);
     assert_eq!(
-        cursor, "2/132FE128",
-        "in the form the metadata table stores"
+        persisted,
+        format!("{cursor}[g=7001234567890123456:lvtest:timeline=1]"),
+        "the saved cursor is this item's coordinate plus the identity this session answered with"
+    );
+    assert_eq!(
+        crate::pgsrc::resume::saved(
+            &Flavor::Postgres
+                .parse_cursor(&persisted)
+                .expect("a stream's own cursor text parses")
+        )
+        .expect("a position to check"),
+        streamed_from().saved_at(end),
+        "what the save side writes, the resume guard reads back as the same claim"
     );
     assert_eq!(
         open, None,
@@ -587,6 +624,36 @@ fn a_commit_copies_its_position_into_the_buffer_the_reader_has() {
             file: "2/132FF000".to_string(),
             pos: 0x2_132f_f000
         }
+    );
+    // The same through the mapping that really makes the item, so the invariant is pinned where the
+    // text is produced and not only where it is copied: what a commit leaves in the reader's
+    // position is the COORDINATE, never the persisted cursor text. The `[g=…]` field belongs to the
+    // saved `Cursor` (`PgReader::cursor_at`); in a `Position::file` it would make
+    // `postgres::cursor::normalize` answer no position at all.
+    let mut open = None;
+    item_of(
+        Event::Begin {
+            xid: 9,
+            final_lsn: 0x2_132f_eef8,
+        },
+        &mut open,
+    );
+    let made = item_of(Event::Commit { end: 0x2_132f_f000 }, &mut open);
+    let mut walked = position_at(0x2_132f_e128);
+    follow(
+        &mut walked,
+        made.as_ref().expect("the Commit"),
+        false,
+        SEGMENT,
+    );
+    assert_eq!(
+        walked, pos,
+        "the item the reader itself makes moves the position the same way"
+    );
+    assert!(
+        !walked.file.contains("[g="),
+        "the reader's position is a coordinate: {}",
+        walked.file
     );
 }
 
