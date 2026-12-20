@@ -292,6 +292,18 @@ pub struct Gauges {
     /// with nothing acknowledged there is no resume point to be behind, and publishing the server's
     /// whole WAL end as "lag" would have every fresh instance alarm at startup on any real server.
     pub pg_slot_lag_bytes: AtomicU64,
+    /// Unix **milliseconds** of the instant this instance anchored its declared-index recheck grid
+    /// (the engine's `idx_epoch`, whose step is `crate::engine::RECHECK`), published once at startup
+    /// beside the counter it is read with. The two together are the engine's own answer to "how
+    /// often is a target being asked?": `index_catalog_reads` counts one read per answered round
+    /// trip of the reconcile, and dividing the elapsed time by the period gives the number of
+    /// periods that passed — so a target that is asked twice a period is visible without reading a
+    /// log, which is the owner's bound of 2026-12-04 (one catalog read per target per period,
+    /// whatever number of views the target carries). Milliseconds, not the seconds the other
+    /// `*_unix` gauges use: the bound is judged period by period, and a grid anchor rounded to a
+    /// second would move every period's boundary by up to a second — as much as a read's worth of
+    /// slack. `0` before the engine constructed itself.
+    pub index_recheck_epoch_ms: AtomicU64,
 }
 
 /// The ONE shape of "a buffer the engine bounds by bytes, and what its byte budget decided"
@@ -753,6 +765,17 @@ pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// [`unix_now`] in milliseconds, for the few places that measure a span of the engine's own
+/// schedule rather than an age an operator reads: the declared-index recheck publishes its grid
+/// anchor with this precision ([`Gauges::index_recheck_epoch_ms`]), because its period is seconds
+/// and an anchor rounded to a second would move every period's boundary by up to a second.
+pub fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 

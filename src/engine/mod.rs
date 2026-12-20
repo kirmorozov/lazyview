@@ -59,6 +59,11 @@ pub(crate) mod sweep;
 
 use self::connect::SourceConn;
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
+// The recheck cadence, for the one thing that judges it from outside the engine: the leg of
+// `tests/indexes.rs` that proves a target is asked once per period reads its periods and its
+// shortest-legal spacing from here, so the numbers it bounds the pass against are the numbers the
+// pass runs on (`crate::engine::indexes` keeps the why of both).
+pub use self::indexes::{IDX_READ_TTL, RECHECK};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;

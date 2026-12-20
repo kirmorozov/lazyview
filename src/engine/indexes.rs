@@ -16,10 +16,37 @@ use tracing::{error, info, warn};
 /// The period of the declared-index recheck (E4): how soon an index the operator dropped by hand, or
 /// one the definition stopped declaring, is noticed while the engine runs. Every live view is asked
 /// again on this period — an empty declared set is not a reason to skip one (owner, 2026-12-04) — and
-/// it is the clock [`Engine::IDX_READ_TTL`] measures a target's catalog read against: the window is
-/// half of this, deliberately, so that a pass is never answered out of a read that only looks young
-/// (see that constant for what equal spans measured).
-pub(super) const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
+/// it is the clock the pass's `Engine::IDX_READ_TTL` window measures a target's catalog read
+/// against: the window is half of this, deliberately, so that a pass is never answered out of a read
+/// that only looks young (see [`IDX_READ_TTL`] for what equal spans measured).
+///
+/// `pub` because the bound it carries is proved against the engine's OWN cadence: a test that
+/// rewrites `8` here and the test keeps passing while watching the wrong window
+/// (`tests/indexes.rs`, `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`, reads
+/// this and [`IDX_READ_TTL`] from here rather than naming the numbers again).
+pub const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
+
+/// The window one read of a table's index set answers for: **half** [`RECHECK`], the same value the
+/// pass reads as its own `Engine::IDX_READ_TTL`. This is
+/// what makes the owner's bound — **one catalog read per target per period** — a property of the
+/// engine rather than an accident of when each view happened to be armed: the second and Nth view of
+/// a target to come round in the same period are answered from the read the first one took.
+///
+/// It has to be STRICTLY shorter than the cadence it serves, and half of it is the plain choice.
+/// With the window equal to the period, an entry read a hair before a tick is still young when the
+/// tick comes round, and the same thing happens on the next tick and the one after: every pass is
+/// answered from the cache and the target is never asked again. Measured on
+/// `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`: three views of one target,
+/// one read at the start and then no read for the 109 s the test watched. "Silent because converged"
+/// and "silent because not looking" must not be the same line, and equal windows make them so — a
+/// hand-dropped index would wait for the next thing the engine itself changed.
+///
+/// It is also the SHORTEST spacing two reads of ONE target can have: a round re-arms only after it
+/// ends, on the grid, and the nearest tick to `finish + RECHECK` is half a period away. That is why
+/// the leg that proves the bound reads this number instead of guessing one: three reads of one
+/// target inside one round trip's width (a pass that asked per view) cannot be anything but a
+/// broken cadence, while two reads half a period apart are what the grid itself allows.
+pub const IDX_READ_TTL: Duration = Duration::from_secs(RECHECK_SECS / 2);
 
 /// [`RECHECK`] in whole seconds, so [`Engine::IDX_READ_TTL`] can be a constant fraction of it
 /// (`Duration` divides only at runtime). Half is the read window: keep the two in step here.
@@ -256,20 +283,9 @@ impl Engine {
     }
 
     /// The window one read of a table's index set answers for: **half** the periodic pass's period
-    /// ([`RECHECK`]). This is what makes the owner's bound — **one catalog read per target per
-    /// period** — a property of the engine rather than an accident of when each view happened to be
-    /// armed: the second and Nth view of a target to come round in the same period are answered from
-    /// the read the first one took.
-    ///
-    /// It has to be STRICTLY shorter than the cadence it serves, and half of it is the plain choice.
-    /// With the window equal to the period, an entry read a hair before a tick is still young when
-    /// the tick comes round, and the same thing happens on the next tick and the one after: every
-    /// pass is answered from the cache and the target is never asked again. Measured on
-    /// `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`: three views of one target,
-    /// one read at the start and then no read for the 109 s the test watched. "Silent because
-    /// converged" and "silent because not looking" must not be the same line, and equal windows make
-    /// them so — a hand-dropped index would wait for the next thing the engine itself changed.
-    pub(super) const IDX_READ_TTL: Duration = Duration::from_secs(RECHECK_SECS / 2);
+    /// ([`RECHECK`]) — [`IDX_READ_TTL`], the pass's own spelling of it, so the reconcile reads the
+    /// window as part of the engine rather than as a constant of another module.
+    pub(super) const IDX_READ_TTL: Duration = IDX_READ_TTL;
 
     /// The re-arm of a pass that found nothing to do, put on the engine's recheck grid rather than
     /// at `now + RECHECK`: every view comes round on the same tick, so one target is asked once per
