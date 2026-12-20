@@ -3294,6 +3294,10 @@ async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()>
         "{TAG}: the leadership gate never closed on the silent lock (leader_uncertain stayed at \
          {uncertain_before})"
     );
+    ctx.log(format!(
+        "the loop gave up on its silent metadata round trip: {}",
+        save_giveup_line(&log, SAVE)
+    ));
 
     // With the gates closed, drive the trigger again and again: nothing may reach the target while
     // the source and the lock are both silent. The source being silent means these rows cannot even
@@ -4034,6 +4038,24 @@ fn save_gave_up(log_path: &std::path::Path, save: &str) -> bool {
         .lines()
         .map_while(Result::ok)
         .any(|l| l.contains(save) && GIVE_UP.iter().any(|phrase| l.contains(phrase)))
+}
+
+/// The last line [`save_gave_up`] would have matched (the empty string when there is none): the
+/// witness, shown to the run's log so a reader sees WHICH give-up ended the held refresh, exactly as
+/// [`meta_blackhole_mid_position_save`] quotes its own. Streamed, like [`save_gave_up`].
+fn save_giveup_line(log_path: &std::path::Path, save: &str) -> String {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(log_path) else {
+        return String::new();
+    };
+    const GIVE_UP: [&str; 2] = ["stopped answering", "its answer was lost"];
+    let mut last = String::new();
+    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        if l.contains(save) && GIVE_UP.iter().any(|phrase| l.contains(phrase)) {
+            last = l;
+        }
+    }
+    last
 }
 
 /// The value of one `/metrics` series: `name{key="value"}` for a labelled gauge, `name` for a
