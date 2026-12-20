@@ -1,7 +1,8 @@
 //! The engine of a soak run: inside the test process ([`Engine`]), as every suite runs it, or the
 //! `lazyview` binary as a process of its own ([`Shipped`]). Only the second one is what a user gets:
 //! the image carries a static musl build in the release profile, with another allocator than a test
-//! binary and without the `LAZYVIEW_TEST_*` settings.
+//! binary and without the `LAZYVIEW_TEST_*` settings. Both run with what a deployment has
+//! ([`Defaults::Service`]): every setting the soak does not name is the engine's own default.
 
 use std::future::Future;
 use std::path::Path;
@@ -193,7 +194,7 @@ impl SoakEngine for Engine {
     const TEST_HOOKS: bool = true;
 
     async fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> Result<Engine> {
-        ctx.start_engine(db, ov)
+        ctx.start_engine_as_service(db, ov)
     }
 
     fn log_path(&self) -> &Path {
@@ -270,6 +271,8 @@ impl SoakEngine for Engine {
 /// The binary of a soak with `LAZYVIEW_TEST_SOAK_ENGINE=process`.
 pub struct Shipped {
     proc: EngineProc,
+    /// What the process runs with, read by the engine's own parser from what it was given.
+    cfg: Config,
     rss: RssSeries,
 }
 
@@ -358,22 +361,18 @@ impl SoakEngine for Shipped {
     const TEST_HOOKS: bool = false;
 
     async fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> Result<Shipped> {
-        // As for an engine inside the process: a check finds a view in `full` mode up to date.
-        let every = test_full_refresh_ms().to_string();
-        let mut all = vec![("LAZYVIEW_FULL_REFRESH_MS", every.as_str())];
-        all.extend_from_slice(ov);
-        let mut proc = EngineProc::start(ctx, db, &all).await?;
+        let mut proc = EngineProc::start_service(ctx, db, ov).await?;
+        let cfg = proc.config()?;
         let rss = proc.start_sampler(RSS_EVERY);
-        Ok(Shipped { proc, rss })
+        Ok(Shipped { proc, cfg, rss })
     }
 
     fn log_path(&self) -> &Path {
         &self.proc.log_path
     }
 
-    /// Nothing in a soak sets another one.
     fn target_timeout(&self) -> Duration {
-        engine_bounds::default_target_timeout()
+        self.cfg.target_timeout
     }
 
     fn check_alive(&mut self) -> Result<()> {

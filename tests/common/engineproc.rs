@@ -987,6 +987,9 @@ pub struct EngineProc {
     /// `:0`, so it cannot know the number before the child does).
     served_health: std::sync::Mutex<Option<String>>,
     pub token: String,
+    /// Every variable the process was given beyond `PATH`, `HOME` and `LANG`: its configuration,
+    /// which the harness reads back with the engine's own parser ([`Self::config`]).
+    pub env: BTreeMap<String, String>,
     pub log_path: PathBuf,
     /// When the process was created. Every duration a recovery table prints is measured from here
     /// (owner's ruling: "process start" is the health port answering, and spawn→answer is the other
@@ -1000,6 +1003,14 @@ pub struct EngineProc {
 impl EngineProc {
     pub async fn start(ctx: &Ctx, db: &Db, overrides: &[(&str, &str)]) -> Result<Self> {
         Self::start_with(ctx, db, overrides, &[]).await
+    }
+
+    /// [`Self::start`] with what a deployment has instead of the suites' short timings
+    /// ([`super::Defaults::Service`]): no `LAZYVIEW_*` beyond [`super::SERVICE_KEYS`], no metrics
+    /// token (unset in a stock deployment: `/metrics` and `/stats` answer on loopback), and the log in
+    /// the engine's own default format, which is text.
+    pub async fn start_service(ctx: &Ctx, db: &Db, overrides: &[(&str, &str)]) -> Result<Self> {
+        Self::start_as(ctx, db, overrides, &[], super::Defaults::Service).await
     }
 
     /// Spawns the binary against `db` with the harness's test defaults — the same ones
@@ -1016,17 +1027,17 @@ impl EngineProc {
         overrides: &[(&str, &str)],
         args: &[&str],
     ) -> Result<Self> {
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        let dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
-            Ok(u) if !u.is_empty() => dsn_with_user(&db.dsn, &u),
-            _ => db.dsn.clone(),
-        };
-        let token = health_token(ctx.sub_seed(&format!("token-{}", db.name)));
-        env.insert("LAZYVIEW_DSN".into(), dsn);
-        env.insert("LAZYVIEW_SERVER_ID".into(), unique_server_id().to_string());
-        env.insert("LAZYVIEW_INSTANCE_ID".into(), "test".into());
-        env.insert("LAZYVIEW_BATCH_WINDOW_MS".into(), "50".into());
-        env.insert("LAZYVIEW_HEARTBEAT_MS".into(), "1000".into());
+        Self::start_as(ctx, db, overrides, args, super::Defaults::Test).await
+    }
+
+    async fn start_as(
+        ctx: &Ctx,
+        db: &Db,
+        overrides: &[(&str, &str)],
+        args: &[&str],
+        defaults: super::Defaults,
+    ) -> Result<Self> {
+        let mut env = super::engine_env(&db.dsn, defaults);
         // Port `0`, so the kernel picks it when the child binds: the harness used to hand over a
         // port it had released, and anything binding `:0` in that window could take it (issue #431).
         // [`EngineProc::health_addr`] reads back what the endpoint got from its own log.
@@ -1034,8 +1045,15 @@ impl EngineProc {
             "LAZYVIEW_HEALTH_ADDR".into(),
             super::engine::HEALTH_ADDR_ANY.into(),
         );
-        env.insert("LAZYVIEW_HEALTH_TOKEN".into(), token.clone());
-        env.insert("LAZYVIEW_LOG_FORMAT".into(), "text".into());
+        let token = match defaults {
+            super::Defaults::Test => {
+                let token = health_token(ctx.sub_seed(&format!("token-{}", db.name)));
+                env.insert("LAZYVIEW_HEALTH_TOKEN".into(), token.clone());
+                env.insert("LAZYVIEW_LOG_FORMAT".into(), "text".into());
+                token
+            }
+            super::Defaults::Service => String::new(),
+        };
         env.insert(
             "RUST_LOG".into(),
             // `lazyview::health=info` is the line the address is read from, so the leg's filter can
@@ -1045,10 +1063,6 @@ impl EngineProc {
                 std::env::var("LAZYVIEW_TEST_LOG").unwrap_or_else(|_| "lazyview=info,warn".into())
             ),
         );
-        // The CI leg's supervisor mode reaches every engine unless a test sets its own.
-        if let Ok(v) = std::env::var("LAZYVIEW_SUPERVISOR") {
-            env.insert("LAZYVIEW_SUPERVISOR".into(), v);
-        }
         for (k, v) in overrides {
             env.insert((*k).to_string(), (*v).to_string());
         }
@@ -1088,7 +1102,7 @@ impl EngineProc {
             )
             .env("HOME", "/")
             .env("LANG", "C.UTF-8")
-            .envs(env)
+            .envs(&env)
             .stdin(Stdio::null())
             .stdout(Stdio::from(
                 file.try_clone()
@@ -1102,12 +1116,26 @@ impl EngineProc {
             label: format!("{}#{}", db.flavor, seq),
             served_health: std::sync::Mutex::new(None),
             token,
+            env,
             log_path,
             spawned_at: Instant::now(),
             child,
             exit: None,
             sampler: None,
         })
+    }
+
+    /// The configuration the process runs with, read from the variables it was given by the
+    /// engine's own parser: every setting it was not given is the engine's default, as in a
+    /// deployment.
+    pub fn config(&self) -> Result<Config> {
+        Config::from_lookup(|k| self.env.get(k).cloned()).context("the engine's configuration")
+    }
+
+    /// The bearer token for `/metrics` and `/stats`, `None` when the process has none (an engine
+    /// started as a deployment runs: the endpoint is open on loopback).
+    fn bearer(&self) -> Option<&str> {
+        Some(self.token.as_str()).filter(|t| !t.is_empty())
     }
 
     pub fn pid(&self) -> u32 {
@@ -1191,7 +1219,7 @@ impl EngineProc {
         http_get(
             &addr,
             path,
-            if authorized { Some(&self.token) } else { None },
+            if authorized { self.bearer() } else { None },
         )
         .await
     }
@@ -1261,7 +1289,7 @@ impl EngineProc {
             // listening — and the ordinary scrape loop is the one that has to say so.
             let armed = tokio::time::timeout(
                 Duration::from_millis(250),
-                send_get(&addr, "/metrics", Some(&self.token), &what),
+                send_get(&addr, "/metrics", self.bearer(), &what),
             )
             .await;
             if let Ok(Ok(sock)) = armed {

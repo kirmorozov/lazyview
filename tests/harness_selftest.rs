@@ -662,6 +662,44 @@ fn selftest_a_missing_metric_is_an_error() {
     assert!(ViewsNow::of(&serde_json::json!({"views": {}})).is_err());
 }
 
+/// The soak's engines run what a deployment runs: the harness gives them no `LAZYVIEW_*` beyond
+/// [`SERVICE_KEYS`], and every setting the short suites change is the engine's own default there, so
+/// the soak's one full-mode view is rebuilt on the production cadence and not on every flush. The
+/// test defaults are read through the same parser and must differ, or the comparison proves nothing.
+#[test]
+fn selftest_soak_engines_run_production_defaults() {
+    let dsn = "mysql://lv:lv@127.0.0.1:3306/lvtest";
+    let parse = |env: &std::collections::BTreeMap<String, String>| {
+        lazyview::Config::from_lookup(|k| env.get(k).cloned()).expect("a configuration")
+    };
+    let stock = parse(&[("LAZYVIEW_DSN".to_string(), dsn.to_string())].into());
+    for env in [
+        engine_env(dsn, Defaults::Service),
+        in_process_env(dsn, Defaults::Service),
+    ] {
+        let stray: Vec<&String> = env
+            .keys()
+            .filter(|k| k.starts_with("LAZYVIEW_") && !SERVICE_KEYS.contains(&k.as_str()))
+            .collect();
+        assert!(stray.is_empty(), "set beyond SERVICE_KEYS: {stray:?}");
+        let c = parse(&env);
+        assert_eq!(c.full_refresh_interval, stock.full_refresh_interval);
+        assert_eq!(c.batch_window, stock.batch_window);
+        assert_eq!(c.heartbeat, stock.heartbeat);
+        assert_eq!(c.instance_id, stock.instance_id);
+        assert!(!c.server_id_fixed, "the engine draws its own server id");
+        assert!(c.health_addr.is_some(), "the soak reads /metrics and /stats");
+        assert!(c.health_token.is_none(), "a stock endpoint has no token");
+    }
+    let short = parse(&in_process_env(dsn, Defaults::Test));
+    assert_ne!(short.batch_window, stock.batch_window);
+    assert_ne!(short.heartbeat, stock.heartbeat);
+    assert_eq!(
+        short.full_refresh_interval,
+        Duration::from_millis(test_full_refresh_ms())
+    );
+}
+
 /// A soak's engine as a process of its own, against a real server: what is read of it, its memory, a
 /// crash, a stop, and one that ends by itself, which has to be told with how it ended.
 #[test]

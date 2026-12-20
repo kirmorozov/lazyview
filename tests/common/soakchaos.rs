@@ -8,10 +8,10 @@
 //!
 //! * **F5/D5 is the binding rule.** An incremental view that does a whole-view refresh is a
 //!   failure, and the `XA … prepared before this run` line is one too. The engine's
-//!   `full_rebuilds` counts the *documented* cases — with the harness default
-//!   `LAZYVIEW_TEST_FULL_REFRESH_MS=0` every flush rebuilds the `Full`/`Chained` views — so on a
-//!   view set that contains them it is reported per event and never asserted to be 0; the
-//!   per-view rule (F5) is what an event fails on.
+//!   `full_rebuilds` counts the *documented* cases — a view in `full` mode is rebuilt once per
+//!   `LAZYVIEW_FULL_REFRESH_MS` while its tables change (the soak's engines run the production
+//!   cadence, [`Defaults::Service`]) — so on a view set that contains one it is reported per event
+//!   and never asserted to be 0; the per-view rule (F5) is what an event fails on.
 //! * **Counters are per engine start** (`Engine::spawn` makes a fresh `Metrics`, `engine.rs:24`).
 //!   An event that stops or crashes the engine does its work on the engine that saw it, reads
 //!   its numbers there, and hands the run a fresh engine; every start's log file is recorded in
