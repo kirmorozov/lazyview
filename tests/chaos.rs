@@ -10098,21 +10098,86 @@ fn chaos_build_write_phase_blocks_rest() {
         );
         // Enough fill rows to catch mid-statement: `LAZYVIEW_WRITE_BATCH_ROWS=1` makes every
         // chunk one statement of its own, so the shadow grows row by row for a second or two
-        // after the delay releases, and the shadow poll below cannot miss it. (The soak
-        // schema's `entities` is the parent of items/links/entity_refs; fresh ids above the
-        // seed's copy children to nothing, and 8 × 2⁹ stays inside INT.)
+        // after the delay releases, and the shadow poll below cannot miss it. Nine rounds, each
+        // one copying every row the table holds: 2⁹ × the seeded rows, 4 096 with `Sizes::tiny()`
+        // alone and 14 848 once the bulk fixture's rows are seeded with the schema.
+        //
+        // The new ids CONTINUE ABOVE `MAX(id)`. They are deliberately NOT `id + MAX(id)`, which is
+        // what the soak's own ids make fatal: the seed does not start at 1, `entities` also carries
+        // the bulk-block fixture's rows at `soakwork::BULK_BASE` (2 000 000 000, #640), so offsetting
+        // by MAX(id) took a seeded 2 000 000 021 past `INT` on the FIRST round — ERROR 1264 out of
+        // range inside this very setup (CI chaos-mariadb118, base seed 5223915375, train 2026-12-20).
+        // Continuing densely, the fill costs (2⁹ − 1) × the seeded ROW COUNT of headroom above
+        // MAX(id) — 14 819 here, whatever the seeded ids are — and that bound is checked here rather
+        // than left to the server, so a fixture that one day eats the room fails as a stated
+        // precondition instead of as a red the seed decides.
+        //
+        // Fresh ids own no children: the soak schema's `entities` is the parent of
+        // items/links/entity_refs, and a child names a parent, never the reverse.
         let mut c = db.conn().await?;
-        for _ in 0..9 {
-            let max: Option<i64> = c.query_first("SELECT MAX(id) FROM entities").await?;
-            let max = max.context("the soak seeded no entities to grow from")?;
-            exec(
-                &mut c,
-                &format!(
-                    "INSERT INTO entities (id, grp, created_at)
-                     SELECT id + {max}, grp, created_at FROM entities"
-                ),
+        // The seeded shapes the fill copies: `grp` and `created_at`, the two NOT NULL columns the
+        // statement names, read back as text so the copy needs no client-side date type.
+        let shapes: Vec<(String, String)> = rows(
+            &mut c,
+            "SELECT grp, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f')
+             FROM entities ORDER BY id",
+        )
+        .await?
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].clone().unwrap_or_default(),
+                r[1].clone().unwrap_or_default(),
             )
-            .await?;
+        })
+        .collect();
+        ensure!(
+            !shapes.is_empty(),
+            "the soak seeded no entities to grow the fill from"
+        );
+        let max: i64 = c
+            .query_first("SELECT COALESCE(MAX(id), 0) FROM entities")
+            .await?
+            .unwrap_or(0);
+        let highest = max + 511 * shapes.len() as i64;
+        ensure!(
+            highest <= i64::from(i32::MAX),
+            "{} fill rows above id {max} would put `entities.id` at {highest}, past INT \
+             (2 147 483 647): the nine rounds need (2⁹ − 1) × the seeded row count of room \
+             above the soak's own ids, and the bulk fixture puts some at 2 000 000 000",
+            shapes.len(),
+        );
+        let mut next = max + 1; // the id the fill starts at: dense above the seed
+        let mut live = shapes.len() as i64; // rows the table holds as this round starts
+        for _ in 0..9 {
+            let mut vals = String::new();
+            let mut held = 0i64; // rows in the statement being built
+            // The seeded shapes, cycled: the fill copies rows, it does not invent values.
+            for (id, (grp, at)) in (next..).zip(shapes.iter().cycle()).take(live as usize) {
+                if held > 0 {
+                    vals.push_str(", ");
+                }
+                vals.push_str(&format!("({id}, {grp}, '{at}')"));
+                held += 1;
+                if held == 500 {
+                    exec(
+                        &mut c,
+                        &format!("INSERT INTO entities (id, grp, created_at) VALUES {vals}"),
+                    )
+                    .await?;
+                    vals.clear();
+                    held = 0;
+                }
+            }
+            if held > 0 {
+                exec(
+                    &mut c,
+                    &format!("INSERT INTO entities (id, grp, created_at) VALUES {vals}"),
+                )
+                .await?;
+            }
+            next += live;
+            live *= 2;
         }
         ensure_lazyview_table(&mut c).await?;
         add_views(&mut c, &[spec.clone(), inc.clone()]).await?;
