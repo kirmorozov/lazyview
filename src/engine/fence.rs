@@ -1990,9 +1990,9 @@ pub(super) mod lock_task_tests {
             .check()
             .expect("inside the proof window the statement goes out");
         tokio::time::advance(proof_window(beat)).await;
-        let e = statement
-            .check()
-            .expect_err("past the proof window, with the watch untouched, the statement is refused");
+        let e = statement.check().expect_err(
+            "past the proof window, with the watch untouched, the statement is refused",
+        );
         assert!(is_leader_hold(&e), "our own gate's refusal, by type: {e:#}");
     }
 }

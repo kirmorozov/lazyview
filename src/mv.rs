@@ -812,9 +812,13 @@ pub async fn insert_rows<C: Queryable>(
     rows: &[Vec<Value>],
     w: &WriteOpts,
     upsert: bool,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
-    insert_rows_each(conn, schema, table, layout, rows, w, upsert, metrics, None, gate).await
+    insert_rows_each(
+        conn, schema, table, layout, rows, w, upsert, metrics, None, gate,
+    )
+    .await
 }
 
 /// [`insert_rows`], with the writes a refused statement answers to (#661, see [`defer`]). The
@@ -834,10 +838,12 @@ async fn insert_rows_each<C: Queryable>(
     w: &WriteOpts,
     upsert: bool,
     metrics: &Metrics,
-    mut park: Option<&mut defer::Parked<'_>>, gate: Gate<'_>,
+    mut park: Option<&mut defer::Parked<'_>>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
-        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics, gate).await
+        let Err(e) =
+            insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics, gate).await
         else {
             continue;
         };
@@ -856,7 +862,8 @@ async fn insert_rows_each<C: Queryable>(
                 std::slice::from_ref(r),
                 w,
                 upsert,
-                metrics, gate,
+                metrics,
+                gate,
             )
             .await
             {
@@ -896,7 +903,8 @@ async fn insert_batch<C: Queryable>(
     chunk: &[Vec<Value>],
     w: &WriteOpts,
     upsert: bool,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let sql = crate::target::insert_sql(
         w.kind,
@@ -942,10 +950,12 @@ async fn insert_new_rows<C: Queryable>(
     rows: &[Vec<Value>],
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut defer::Parked<'_>, gate: Gate<'_>,
+    park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
-        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, false, metrics, gate).await
+        let Err(e) =
+            insert_batch(conn, schema, table, layout, chunk, w, false, metrics, gate).await
         else {
             continue;
         };
@@ -964,7 +974,8 @@ async fn insert_new_rows<C: Queryable>(
                 std::slice::from_ref(r),
                 w,
                 false,
-                metrics, gate,
+                metrics,
+                gate,
             )
             .await
             {
@@ -994,7 +1005,8 @@ async fn insert_new_rows<C: Queryable>(
             w,
             true,
             metrics,
-            Some(park), gate,
+            Some(park),
+            gate,
         )
         .await?;
     }
@@ -1012,7 +1024,8 @@ async fn delete_keys<C: Queryable>(
     keys: &[Key],
     kind: Kind,
     w: &WriteOpts,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let cols: Vec<String> = key.iter().map(|&p| q(&layout.cols[p].name)).collect();
     let kinds = layout.write_kinds(key);
@@ -1024,7 +1037,8 @@ async fn delete_keys<C: Queryable>(
         exec_write(
             conn,
             format!("DELETE FROM {}.{} WHERE {f}", q(schema), q(table)),
-            p, gate,
+            p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1106,7 +1120,8 @@ async fn delete_vanished_keys<C: Queryable>(
     keys: &[Key],
     kind: Kind,
     w: &WriteOpts,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -1134,7 +1149,8 @@ async fn delete_vanished_keys<C: Queryable>(
                 q(table),
                 exact.join(" OR ")
             ),
-            p, gate,
+            p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1154,7 +1170,8 @@ async fn delete_rows_exact<C: Queryable>(
     table: &str,
     layout: &Layout,
     plan: &[RowDelete<'_>],
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let all: Vec<usize> = (0..layout.cols.len()).collect();
     for step in plan {
@@ -1182,7 +1199,8 @@ async fn delete_rows_exact<C: Queryable>(
                 q(table),
                 exact.join(" OR ")
             ),
-            p, gate,
+            p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1293,7 +1311,10 @@ pub async fn fill(
     // the fill for every target.
     let refused = || {
         if hold() {
-            Err(fill_hold(name, "stopped before a statement it may no longer issue"))
+            Err(fill_hold(
+                name,
+                "stopped before a statement it may no longer issue",
+            ))
         } else {
             Ok(())
         }
@@ -2693,7 +2714,8 @@ pub async fn write_diff(
     d: &Diff,
     w: &WriteOpts,
     metrics: &Metrics,
-    began: &AtomicBool, gate: Gate<'_>,
+    began: &AtomicBool,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     if d.changed.is_empty() {
         return Ok(Applied {
@@ -2737,7 +2759,8 @@ async fn write_tx_mysql(
     layout: &Layout,
     d: &Diff,
     w: &WriteOpts,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let out = Applied {
         units_changed: d.changed.len() as u64,
@@ -2770,9 +2793,11 @@ async fn write_tx_mysql(
         // that keeps a unique value is moved in place between the two, and a value one unit gives
         // up is taken in a later group; without one there is one group and no moves.
         for g in d.groups() {
-            write_rows_mysql(tx, schema, table, layout, d, &g, w, metrics, &mut park, gate)
-                .await
-                .map_err(|e| d.explain(e))?;
+            write_rows_mysql(
+                tx, schema, table, layout, d, &g, w, metrics, &mut park, gate,
+            )
+            .await
+            .map_err(|e| d.explain(e))?;
         }
     } else {
         // Keyed, one group after the other (a table without a declared UNIQUE has one group and
@@ -2789,9 +2814,11 @@ async fn write_tx_mysql(
             .row_key_for(w.kind)
             .expect("internal: rows of a by-row diff have no row key");
         for g in d.groups() {
-            write_group_mysql(tx, schema, table, layout, key, &g, w, metrics, &mut park, gate)
-                .await
-                .map_err(|e| d.explain(e))?;
+            write_group_mysql(
+                tx, schema, table, layout, key, &g, w, metrics, &mut park, gate,
+            )
+            .await
+            .map_err(|e| d.explain(e))?;
         }
     }
     // #661 (see [`defer`]): the writes the target refused for a value another row of this chunk
@@ -2821,7 +2848,8 @@ async fn write_rows_mysql(
     g: &Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut defer::Parked<'_>, gate: Gate<'_>,
+    park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     insert_rows_each(
         tx,
@@ -2832,7 +2860,8 @@ async fn write_rows_mysql(
         w,
         false,
         metrics,
-        Some(park), gate,
+        Some(park),
+        gate,
     )
     .await?;
     move_rows_exact(tx, schema, table, layout, g.moves, metrics, park, gate).await?;
@@ -2869,7 +2898,8 @@ async fn move_rows_exact(
     layout: &Layout,
     moves: &[Move],
     metrics: &Metrics,
-    park: &mut defer::Parked<'_>, gate: Gate<'_>,
+    park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -2902,7 +2932,8 @@ async fn move_rows_exact(
                 q(schema),
                 q(table)
             ),
-            params, gate,
+            params,
+            gate,
         )
         .await;
         Metrics::add(&metrics.mv_queries, 1);
@@ -2929,7 +2960,8 @@ async fn write_group_mysql(
     g: &Group<'_>,
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut defer::Parked<'_>, gate: Gate<'_>,
+    park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     delete_keys(
         tx,
@@ -2940,7 +2972,8 @@ async fn write_group_mysql(
         g.delete_keys,
         w.kind,
         w,
-        metrics, gate,
+        metrics,
+        gate,
     )
     .await?;
     insert_rows_each(
@@ -2952,7 +2985,8 @@ async fn write_group_mysql(
         w,
         true,
         metrics,
-        Some(park), gate,
+        Some(park),
+        gate,
     )
     .await?;
     // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): a row whose key the
@@ -2966,9 +3000,23 @@ async fn write_group_mysql(
     // was freed by an earlier group ([`order`], #650). A key new only by its bytes, which the
     // table holds under a collation-equal spelling, is refused on the row's own key and goes back
     // to the upsert ([`insert_new_rows`], #469).
-    insert_new_rows(tx, schema, table, layout, g.inserts_new, w, metrics, park, gate).await?;
+    insert_new_rows(
+        tx,
+        schema,
+        table,
+        layout,
+        g.inserts_new,
+        w,
+        metrics,
+        park,
+        gate,
+    )
+    .await?;
     // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
-    move_rows(tx, schema, table, layout, key, g.moves, w, metrics, park, gate).await?;
+    move_rows(
+        tx, schema, table, layout, key, g.moves, w, metrics, park, gate,
+    )
+    .await?;
     delete_vanished_keys(
         tx,
         schema,
@@ -2978,7 +3026,8 @@ async fn write_group_mysql(
         g.delete_vanished,
         w.kind,
         w,
-        metrics, gate,
+        metrics,
+        gate,
     )
     .await
 }
@@ -3006,7 +3055,8 @@ async fn move_rows(
     moves: &[Move],
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut defer::Parked<'_>, gate: Gate<'_>,
+    park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -3038,7 +3088,8 @@ async fn move_rows(
                 q(schema),
                 q(table)
             ),
-            params, gate,
+            params,
+            gate,
         )
         .await;
         Metrics::add(&metrics.mv_queries, 1);
@@ -3058,7 +3109,8 @@ async fn move_rows(
                     w,
                     true,
                     metrics,
-                    Some(park), gate,
+                    Some(park),
+                    gate,
                 )
                 .await?;
                 delete_vanished_keys(
@@ -3070,7 +3122,8 @@ async fn move_rows(
                     std::slice::from_ref(&m.from),
                     w.kind,
                     w,
-                    metrics, gate,
+                    metrics,
+                    gate,
                 )
                 .await?;
                 wrote += 1;
@@ -3099,7 +3152,8 @@ async fn flush_parked_mysql(
     key: Option<&[usize]>,
     w: &WriteOpts,
     metrics: &Metrics,
-    park: &mut defer::Parked<'_>, gate: Gate<'_>,
+    park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     while !park.empty() {
         let mut wrote = 0usize;
@@ -3115,7 +3169,8 @@ async fn flush_parked_mysql(
                     std::slice::from_ref(r),
                     w,
                     true,
-                    metrics, gate,
+                    metrics,
+                    gate,
                 )
                 .await
                 .map(|()| true),
@@ -3128,7 +3183,8 @@ async fn flush_parked_mysql(
                         std::slice::from_ref(r),
                         w,
                         false,
-                        metrics, gate,
+                        metrics,
+                        gate,
                     )
                     .await
                     {
@@ -3145,7 +3201,8 @@ async fn flush_parked_mysql(
                                 w,
                                 true,
                                 metrics,
-                                Some(park), gate,
+                                Some(park),
+                                gate,
                             )
                             .await
                             .map(|()| true)
@@ -3163,7 +3220,8 @@ async fn flush_parked_mysql(
                         std::slice::from_ref(m),
                         w,
                         metrics,
-                        park, gate,
+                        park,
+                        gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -3174,7 +3232,8 @@ async fn flush_parked_mysql(
                         layout,
                         std::slice::from_ref(m),
                         metrics,
-                        park, gate,
+                        park,
+                        gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -3210,7 +3269,8 @@ pub async fn apply_prepared(
     chunk: Option<&UnitChunk>,
     new: &Prepared,
     w: &WriteOpts,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let old = read_old(conn, schema, table, layout, w.kind, chunk, metrics).await?;
     let d = diff(layout, old, new);
@@ -3222,7 +3282,8 @@ pub async fn apply_prepared(
         &d,
         w,
         metrics,
-        &AtomicBool::new(false), gate,
+        &AtomicBool::new(false),
+        gate,
     )
     .await
 }
@@ -3238,7 +3299,8 @@ pub async fn apply(
     chunk: Option<&UnitChunk>,
     new_rows: &[Vec<Value>],
     w: &WriteOpts,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let new = prepare(layout, new_rows.to_vec());
     apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics, gate).await
@@ -3258,7 +3320,8 @@ pub async fn apply_prepared_on(
     chunk: Option<&UnitChunk>,
     new: &Prepared,
     w: &WriteOpts,
-    metrics: &Metrics, gate: Gate<'_>,
+    metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     match conn {
         crate::target::Conn::Mysql(c) => {

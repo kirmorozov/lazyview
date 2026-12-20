@@ -829,7 +829,11 @@ fn m2_sigstop_inside_an_admitted_write_op() {
 
         // The op, admitted and held inside its read of the view.
         let held = recovery::hold_writer_lock(&db, "v_items").await?;
-        exec(&mut c, &format!("UPDATE items SET qty = 21 WHERE id = {id}")).await?;
+        exec(
+            &mut c,
+            &format!("UPDATE items SET qty = 21 WHERE id = {id}"),
+        )
+        .await?;
         let reading = format!(
             "INFO LIKE 'SELECT %' AND INFO LIKE '%`{}`.`v_items`%' AND STATE LIKE '%metadata lock%'",
             db.name
@@ -859,7 +863,11 @@ fn m2_sigstop_inside_an_admitted_write_op() {
         // The read is answered now, into a process that cannot read it.
         recovery::release(held).await;
         // The newest value of the row: the replacement's to apply once it holds the lease.
-        exec(&mut c, &format!("UPDATE items SET qty = 22 WHERE id = {id}")).await?;
+        exec(
+            &mut c,
+            &format!("UPDATE items SET qty = 22 WHERE id = {id}"),
+        )
+        .await?;
         let mut next = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
         next.wait_scrape(T_BOOT, "the replacement to stand by", |s| {
             s.gauge("standby") == 1.0
