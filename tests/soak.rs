@@ -173,6 +173,14 @@ async fn count_where(conn: &mut mysql_async::Conn, table: &str, cond: &str) -> R
 /// and the paced writer died with the seed. Now the collision is resolved (the kill of the
 /// retry drops the leftover) and the re-run draws a fresh id, so the writer survives and the
 /// branch is applied exactly once — neither the crash's row nor a second copy may be left.
+///
+/// **There is no XA sweep in the product**, and this PR does not add one: nothing in `src/` lists
+/// or resolves recovered branches, and this leg does not wait for anything that does. What carries
+/// the run is the redraw (a fresh id per retry attempt, `1440` among the retryable codes under the
+/// unchanged 30-attempt bound). [`super::workload::sweep_prepared_xa_branches`] is *harness*
+/// hygiene, clearing the branches this harness's own runs left, and
+/// [`soak_xa_writer_start_sweeps_prepared_remnants`] pins that cleanup as such — nobody should
+/// later write a sweep into this leg believing the server asks for one.
 #[test]
 fn soak_xa_retry_survives_a_branch_left_prepared() {
     scenario(
@@ -606,6 +614,15 @@ fn soak_xa_recover_privilege_is_provisioned() {
 /// server refuses reads the sweep as a visible skip: there the writers still run (a remnant cannot
 /// hurt them — ids are never re-drawn) and this leg skips honestly, while
 /// `soak_xa_recover_privilege_is_provisioned` fails by name in the same run.
+///
+/// Whose cleanup this is, plainly, because the distinction has already cost this PR a wrong
+/// acceptance bar: the sweep is [`super::workload::sweep_prepared_xa_branches`], called by
+/// [`super::soakwork::PacedWriters::start`] — **test harness**, `tests/common/`. The product has
+/// no XA sweep and needs none: no lazyview code ever reads `XA RECOVER`, and an id the server still
+/// holds is not the writer's problem any more once every attempt draws a fresh one. The `listed`
+/// and `cleared` counters this leg asserts on are therefore this harness reporting on itself
+/// ([`super::soakwork::PacedWriters::swept_at_start`]), which is the only honest thing for them to
+/// be: a leg cannot audit a product behavior that does not exist.
 #[test]
 fn soak_xa_writer_start_sweeps_prepared_remnants() {
     scenario(
