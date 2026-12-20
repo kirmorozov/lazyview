@@ -932,6 +932,10 @@ impl Engine {
     /// Executor (a): the dedup core's due jobs until none is due (a failed job's lane holds it
     /// back, so the loop ends). One job at a time; each job's refresh runs its chunks
     /// concurrently when supervised.
+    ///
+    /// The caller has fenced ([`Self::fence`] answered `true`) since the last row was fed: these are
+    /// the jobs of every view on the core, each reads its sources once and its marks are gone after
+    /// it, so a read that comes before its transaction is visible is never repeated.
     pub(super) async fn flush_dedup(&mut self) {
         loop {
             let jobs = self.dedup.core.due(Instant::now());
@@ -994,7 +998,7 @@ impl Engine {
         Ok((by_hop.into_iter().collect(), stmts))
     }
 
-    /// One job: its hop items answered on the source (the flush's fence covers `Chunk::high`),
+    /// One job: its hop items answered on the source (the caller's fence covers `Chunk::high`),
     /// then its ids refreshed on every target database of the version through `refresh`, as
     /// executor (b) refreshes units.
     pub(super) async fn run_dedup_job(

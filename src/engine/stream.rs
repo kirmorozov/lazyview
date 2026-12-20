@@ -1955,6 +1955,11 @@ impl Engine {
                                     }
                                 }
                             } else {
+                                // Never taken today: this arm sets `in_txn` first, and only
+                                // `end_txn` and a reconnect clear it, neither of which runs inside
+                                // it. Whoever makes it reachable must fence before the drain
+                                // (`flush_dedup`'s contract, as `swap_in_place` does).
+                                //
                                 // The registered reads would index moved columns: this map's
                                 // rows must not go to the core until the replace is delivered.
                                 // The queue holds only rows fed before the DDL - applicable
