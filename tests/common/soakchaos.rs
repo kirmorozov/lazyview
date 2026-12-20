@@ -27,9 +27,10 @@ use lazyview::Snapshot;
 use mysql_async::prelude::Queryable;
 
 use super::soakcheck::{
-    counter, counters, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow, Lag,
-    Ledger, MemRow, SourceLoss,
+    counter, counters_since, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow,
+    Lag, Ledger, MemRow, SourceLoss, ONE_LIFE_FROM_MIN,
 };
+use super::soakengine::{Life, SoakEngine};
 use super::soakwork::PacedWriters;
 use super::workload::names;
 use super::*;
@@ -78,6 +79,11 @@ impl Chaos {
             Chaos::NetworkFault => "network_fault",
         }
     }
+
+    /// Whether the event ends the engine it begins with.
+    fn restarts(self) -> bool {
+        !matches!(self, Chaos::SourcePause | Chaos::SourceDdl)
+    }
 }
 
 /// `LAZYVIEW_TEST_SOAK_CHAOS_PER_H` (D8: 4 events per hour in the long run), in the style of
@@ -94,6 +100,10 @@ pub fn soak_chaos_per_h() -> u32 {
 /// one of every kind when the window allows it (with fewer events than kinds they are still all
 /// different). Times and kinds come from [`derive_seed`] (`mod.rs:142`), so the same seed replays
 /// the same chaos — the like-for-like diff of §6 needs the schedule to be part of the seed.
+///
+/// A run of a day or more ([`ONE_LIFE_FROM_MIN`]) has the events that restart the engine in its first
+/// half only: the second half is the life of one engine, through outages and schema changes, and what
+/// its memory does in that time is what the run is for.
 pub fn plan(seed: u64, minutes: u32, per_hour: u32, network: bool) -> Vec<(Duration, Chaos)> {
     // D6: the smoke has no proxy and no container control, so it draws only the five kinds of
     // §3; the network kind joins the draw in the long mode when the run opted in (T7). It is
@@ -125,6 +135,9 @@ pub fn plan(seed: u64, minutes: u32, per_hour: u32, network: bool) -> Vec<(Durat
         }
         taken.push(at);
         out.push((Duration::from_secs(at), kind));
+    }
+    if minutes >= u64::from(ONE_LIFE_FROM_MIN) {
+        out.retain(|(at, kind)| at.as_secs() < window / 2 || !kind.restarts());
     }
     out.sort_by_key(|(at, _)| *at);
     out
@@ -368,6 +381,8 @@ pub struct ChaosRun<'a> {
     pub writers: &'a mut PacedWriters,
     pub ov: &'a [(&'a str, &'a str)],
     pub logs: &'a mut Vec<PathBuf>,
+    /// Every engine of the run, for its memory.
+    pub lives: &'a mut Vec<Life>,
     pub approved: &'a mut Ledger,
     /// What the stop/crash events of the run have accounted for in the counter budget
     /// (`soakcheck::Attribution`, #266): the window each one owns, so a check can tell the fence
@@ -403,20 +418,21 @@ impl ChaosRun<'_> {
     /// The endpoint gets port `0` (`super::engine::HEALTH_ADDR_ANY`), one per start, and the harness
     /// reads the address it bound from the engine's log (issue #431: the old fresh-port allocator
     /// released the number before the engine bound it, which is how another component came to own it).
-    pub fn start_engine(&mut self) -> Result<Engine> {
-        self.start_engine_with(&[])
+    pub async fn start_engine<E: SoakEngine>(&mut self) -> Result<E> {
+        self.start_engine_with(&[]).await
     }
 
     /// [`Self::start_engine`] with extra overrides — the target-down event needs the budget of
     /// `reg_down_target_keeps_its_keys` (`LAZYVIEW_TEST_LAG_HOLD_BYTES=1`, no supervisor), which
     /// the run itself keeps off (the notes for lv-super: the default budget is the more
     /// realistic rehearsal).
-    pub fn start_engine_with(&mut self, extra: &[(&str, &str)]) -> Result<Engine> {
+    pub async fn start_engine_with<E: SoakEngine>(&mut self, extra: &[(&str, &str)]) -> Result<E> {
         let mut ov: Vec<(&str, &str)> = self.ov.to_vec();
         ov.extend_from_slice(extra);
         ov.push(("LAZYVIEW_HEALTH_ADDR", super::engine::HEALTH_ADDR_ANY));
-        let eng = self.ctx.start_engine(self.src, &ov)?;
-        self.logs.push(eng.log_path.clone());
+        let eng = E::start(self.ctx, self.src, &ov).await?;
+        self.logs.push(eng.log_path().to_path_buf());
+        self.lives.push(eng.life());
         // Per-view `/stats` counters are per engine start (`engine.rs:24` a fresh `Metrics`):
         // approvals were earned against the old engine's cumulative numbers, which the new
         // engine's zeros make meaningless — the ledger empties with the engine. The budget
@@ -439,12 +455,12 @@ impl ChaosRun<'_> {
 /// schema refused, an engine that died while it should have been alive, a paced writer that
 /// failed); a view that disagrees with its oracle is evidence, recorded in the row, and the run
 /// goes on.
-pub async fn run_event(
+pub async fn run_event<E: SoakEngine>(
     run: &mut ChaosRun<'_>,
-    eng: Engine,
+    eng: E,
     kind: Chaos,
     at: Duration,
-) -> Result<(CheckRow, Engine)> {
+) -> Result<(CheckRow, E)> {
     let what = format!("{}@+{}s", kind.name(), at.as_secs());
     let ctx = run.ctx;
     ctx.log(format!("chaos {what}"));
@@ -493,7 +509,7 @@ pub async fn run_event(
                     .await
                     .with_context(|| format!("{what}: pausing the writers for the anchor"))?;
                 let mut c = run.src.conn().await?;
-                eng.wait_caught_up_rounds(&mut c, t_catchup(), 3)
+                eng.catch_up(&mut c, t_catchup(), 3)
                     .await
                     .with_context(|| {
                         format!("{what}: the engine never reached a caught-up point to crash at")
@@ -523,7 +539,7 @@ pub async fn run_event(
                 }
                 c.disconnect().await.ok();
             }
-            eng = run.start_engine()?;
+            eng = run.start_engine().await?;
             wait_streaming(&mut eng).await?;
             // The writers come back only once the engine reports itself streaming. Releasing them at
             // the restart instead lets their catch-up burst — `run_paced` chases its own schedule, so a
@@ -541,14 +557,16 @@ pub async fn run_event(
             c.disconnect().await.ok();
             // Resumed, not restarted from scratch: the applied position passes what was saved
             // before the crash, and the engine is streaming again.
-            let applied = eng.applied();
-            let passed = wait_until(
-                "applied() to pass the position saved before the crash",
-                t_catchup(),
-                || async { Ok(eng.applied().is_some_and(|p| p >= before)) },
-            )
-            .await
-            .is_ok();
+            let applied = eng
+                .wait_for(
+                    "applied() to pass the position saved before the crash",
+                    t_catchup(),
+                    |r| r.applied.as_ref().is_some_and(|p| *p >= before),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.applied);
+            let passed = applied.is_some();
             if !passed {
                 problems.push(format!(
                     "the engine did not resume past the saved position {before}"
@@ -560,7 +578,7 @@ pub async fn run_event(
                 applied.map_or_else(|| "-".to_string(), |p| p.to_string())
             ));
             // D5: a prepared XA surviving the crash is a failure, never an allowlisted line.
-            if let Some(line) = grep_log(&eng.log_path, "prepared before this run")? {
+            if let Some(line) = grep_log(eng.log_path(), "prepared before this run")? {
                 problems.push(format!("the restarted engine found a prepared XA: {line}"));
             }
         }
@@ -588,15 +606,15 @@ pub async fn run_event(
                     .with_context(|| format!("stop event: the window cascade: {stmt}"))?;
             }
             c.disconnect().await.ok();
-            eng = run.start_engine()?;
+            eng = run.start_engine().await?;
             let mut c = run.src.conn().await?;
             wait_ready(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
             // Three rounds: one per chained level plus margin (`engine.rs:205`). The writers go on
             // meanwhile, so an engine on a loaded host is let run on while it gains (#248).
-            eng.wait_caught_up_rounds_progressive(&mut c, t_catchup(), 3)
+            eng.catch_up(&mut c, t_catchup(), 3)
                 .await
                 .with_context(|| format!("{what}: the catch-up after the restart"))?;
-            let d = counters(&eng, &Snapshot::default());
+            let d = counters_since(&eng.reading().await?.counters, &Snapshot::default());
             extra.push(format!(
                 "2 statements while down, caught up in 3 rounds, full_rebuilds {} \
                  (the Full/Chained views rebuild by design, F5)",
@@ -637,13 +655,23 @@ pub async fn run_event(
                 .map(|s| s.name.clone())
                 .context("the neutral set has no incremental view to block")?;
             eng.stop().await?;
-            let mut ev = run.start_engine_with(&[
-                ("LAZYVIEW_SUPERVISOR", "off"),
-                ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "1"),
-            ])?;
+            // A release build does not know the budget of one byte, so there the kept changes stay
+            // within the real one.
+            let (ov, crossings) = if E::TEST_HOOKS {
+                (
+                    &[
+                        ("LAZYVIEW_SUPERVISOR", "off"),
+                        ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "1"),
+                    ][..],
+                    1,
+                )
+            } else {
+                (&[("LAZYVIEW_SUPERVISOR", "off")][..], 0)
+            };
+            let mut ev: E = run.start_engine_with(ov).await?;
             let mut c = run.src.conn().await?;
             wait_ready(&mut c, &mut ev, &names(run.specs), t_ready()).await?;
-            let before = ev.snapshot();
+            let before = ev.reading().await?.counters;
             let mut block = run.src.conn().await?;
             let down = async {
                 install_block(&mut block, &blocked).await?;
@@ -673,7 +701,7 @@ pub async fn run_event(
                 problems.push(p);
             }
             // The F4 assertion set, on the engine that saw the outage.
-            let d = counters(&ev, &before);
+            let d = counters_since(&ev.reading().await?.counters, &before);
             let (catchups, over, rebuilds) = (
                 counter(&d, "target_catchups"),
                 counter(&d, "lag_over_budget"),
@@ -685,9 +713,10 @@ pub async fn run_event(
                      {catchups})"
                 ));
             }
-            if over != 1 {
+            if over != crossings {
                 problems.push(format!(
-                    "the kept changes did not pass the budget exactly once (lag_over_budget {over})"
+                    "the kept changes passed the budget {over} times and not {crossings} \
+                     (lag_over_budget)"
                 ));
             }
             // F5 on that engine: the blocked view is incremental, so a rebuild there is the
@@ -695,7 +724,7 @@ pub async fn run_event(
             // this engine lived for one outage, so the event reads its own view rather than the
             // whole table: the strict "flushed but not listed in /stats" rule of §4 stays with the
             // checks, which run on the run's engine after real traffic.
-            let refreshers: Vec<String> = match ev.view_stats(run.src, &blocked) {
+            let refreshers: Vec<String> = match ev.views().await?.view(run.src, &blocked) {
                 None => {
                     problems.push(format!(
                         "{blocked} was never flushed on the engine that saw the outage"
@@ -718,7 +747,7 @@ pub async fn run_event(
                  full_rebuilds {rebuilds} (F5: reported)"
             ));
             ev.stop().await?;
-            eng = run.start_engine()?;
+            eng = run.start_engine().await?;
             let mut c = run.src.conn().await?;
             wait_ready(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
             c.disconnect().await.ok();
@@ -738,8 +767,11 @@ pub async fn run_event(
             }
             Some((source, _)) => {
                 let gate = hold_a_write(run.src, ONE_ROW_VIEW).await?;
-                write_lost = Some((eng.snapshot(), Builds::from_here(&eng.log_path)));
-                let loss = SourceLoss::before(&eng);
+                write_lost = Some((
+                    eng.reading().await?.counters,
+                    Builds::from_here(eng.log_path()),
+                ));
+                let loss = SourceLoss::before(&mut eng).await?;
                 run.attribution.source_outage_began(unix_now());
                 docker_blocking(vec![
                     "stop".to_string(),
@@ -770,7 +802,7 @@ pub async fn run_event(
         // inside it is approved and reported, a rebuild of any *other* incremental view is named
         // and fails, and whether the plan-`kind`-reading views rebuilt is reported, not assumed.
         Chaos::SourceDdl => {
-            let before = eng.snapshot();
+            let before = eng.reading().await?.counters;
             // The expectation and the rebuild baseline, both before any DDL of this event.
             let stale = plan_stale_of(run, &["items", "entities"]).await?;
             let kind_reading = kind_readers_of(run).await?;
@@ -788,7 +820,7 @@ pub async fn run_event(
             exec(&mut c, "ALTER TABLE items ADD COLUMN spare INT NULL").await?;
             exec(&mut c, "ALTER TABLE items DROP COLUMN spare").await?;
             exec(&mut c, "ANALYZE TABLE items").await?;
-            let after_quiet = counters(&eng, &before);
+            let after_quiet = counters_since(&eng.reading().await?.counters, &before);
             exec(
                 &mut c,
                 "ALTER TABLE entities MODIFY COLUMN kind VARCHAR(32) NULL",
@@ -805,12 +837,12 @@ pub async fn run_event(
             // swap on, one round later per level; the fourth round is margin. Until 2026-12-16 this
             // was a clock (20 s, then five equal reads), and a loaded host had not swapped the first
             // rebuild when it ran out, so every rebuild of the wave failed the checks after it.
-            eng.wait_caught_up_rounds_progressive(&mut c, t_catchup(), 4)
+            eng.catch_up(&mut c, t_catchup(), 4)
                 .await
                 .with_context(|| format!("{what}: the rebuilds after the source DDL"))?;
             c.disconnect().await.ok();
-            let all = counters(&eng, &before);
-            let d = eng.snapshot().since(&before);
+            let now = eng.reading().await?.counters;
+            let (all, d) = (counters_since(&now, &before), now.since(&before));
             if counter(&all, "plans_timed_out") != 0 {
                 problems.push(format!(
                     "a definition took longer than LAZYVIEW_PLAN_TIMEOUT_MS to plan \
@@ -883,6 +915,10 @@ pub async fn run_event(
         // The smoke never draws this kind (D6) and the long run draws it only with the
         // `LAZYVIEW_TEST_SOAK_TOXI` flag (`tests/soak.rs`).
         Chaos::NetworkFault => {
+            ensure!(
+                E::TEST_HOOKS,
+                "{what}: only an engine with test hooks can be sent through the proxies"
+            );
             if toxi::endpoint().is_none() {
                 extra.push(
                     "no LAZYVIEW_TEST_TOXI: the links stay whole (the daemon is not on this \
@@ -914,11 +950,13 @@ pub async fn run_event(
                         .iter()
                         .map(|p| toxi::dsn_via_proxy(&base, p.listen))
                         .collect::<Result<Vec<_>>>()?;
-                    let mut ev = run.start_engine_with(&[
-                        ("LAZYVIEW_TEST_BINLOG_DSN", dsns[0].as_str()),
-                        ("LAZYVIEW_TEST_QUERY_DSN", dsns[1].as_str()),
-                        ("LAZYVIEW_TEST_META_DSN", dsns[2].as_str()),
-                    ])?;
+                    let mut ev: E = run
+                        .start_engine_with(&[
+                            ("LAZYVIEW_TEST_BINLOG_DSN", dsns[0].as_str()),
+                            ("LAZYVIEW_TEST_QUERY_DSN", dsns[1].as_str()),
+                            ("LAZYVIEW_TEST_META_DSN", dsns[2].as_str()),
+                        ])
+                        .await?;
                     let mut c = run.src.conn().await?;
                     wait_ready(&mut c, &mut ev, &names(run.specs), t_ready()).await?;
                     c.disconnect().await.ok();
@@ -939,14 +977,19 @@ pub async fn run_event(
                     // counters (at most 10 s for any counter to move, no sleep). A severing toxic
                     // legitimately freezes them, so this is the report's line, not an assertion —
                     // the exactness check below is the assertion.
-                    let since = ev.snapshot();
-                    let moved = wait_until(
-                        "a counter to move on the event's engine under the fault",
-                        Duration::from_secs(10),
-                        || async { Ok(counters(&ev, &since).iter().any(|(_, v)| *v > 0)) },
-                    )
-                    .await
-                    .is_ok();
+                    let since = ev.reading().await?.counters;
+                    let moved = ev
+                        .wait_for(
+                            "a counter to move on the event's engine under the fault",
+                            Duration::from_secs(10),
+                            |r| {
+                                counters_since(&r.counters, &since)
+                                    .iter()
+                                    .any(|(_, v)| *v > 0)
+                            },
+                        )
+                        .await
+                        .is_ok();
                     extra.push(format!(
                         "{drawn} on the {} link: {}",
                         ROLES[role],
@@ -961,7 +1004,7 @@ pub async fn run_event(
                     // engine's direct connections never race the cleanup.
                     tx.remove_all_for(&run.src.name).await?;
                     ev.stop().await?;
-                    eng = run.start_engine()?;
+                    eng = run.start_engine().await?;
                     let mut c = run.src.conn().await?;
                     wait_ready(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
                     c.disconnect().await.ok();
@@ -975,7 +1018,7 @@ pub async fn run_event(
     // engine hands back one that has seen almost nothing. The writers keep going through an event
     // (§3), so this is a few seconds of traffic; a view that never appears is named here and the
     // check's own rule (`soakcheck.rs:585`) fails it.
-    if let Err(e) = wait_flushed(&eng, run.src, run.specs).await {
+    if let Err(e) = wait_flushed(&mut eng, run.src, run.specs).await {
         problems.push(format!("{e:#}"));
     }
 
@@ -995,8 +1038,9 @@ pub async fn run_event(
                 "more than {BUILDS_PER_OUTAGE} build of {again:?} since the outage began: {builds}"
             ));
         }
-        let paid = counter(&counters(&eng, before), "target_catchups");
-        let held = Metrics::get(&eng.metrics.gauges.lag_bytes_held);
+        let now = eng.reading().await?;
+        let paid = counter(&counters_since(&now.counters, before), "target_catchups");
+        let held = now.lag_bytes_held;
         let note = format!(
             "a write to {ONE_ROW_VIEW} was lost with the server: {paid} debts to a target paid since \
              (target_catchups), {held} bytes still held"
@@ -1018,7 +1062,7 @@ pub async fn run_event(
     // engine's start, so the window is recorded here and `soakcheck::budget_problems` allows the
     // rise only inside it; outside it, or for any other counter, a rise stays a hard failure.
     if matches!(kind, Chaos::EngineStop | Chaos::EngineCrash) {
-        let tail_s = t_catchup().as_secs() + eng.cfg.target_timeout.as_secs();
+        let tail_s = t_catchup().as_secs() + eng.target_timeout().as_secs();
         run.attribution
             .record_fence_window(&what, began_unix, unix_now(), tail_s);
     }
@@ -1049,7 +1093,10 @@ pub async fn run_event(
             check: Check::failed("check", format!("{what}: {e:#}")),
             views_checked: 0,
             oracle_rechecks: 0,
-            counters: counters(&eng, &Snapshot::default()),
+            counters: match eng.reading().await {
+                Ok(r) => counters_since(&r.counters, &Snapshot::default()),
+                Err(_) => Vec::new(),
+            },
             whole_view_refreshes: 0,
             refreshers: Vec::new(),
             lag: Lag::default(),
@@ -1281,7 +1328,7 @@ async fn install_block(block: &mut Conn, view: &str) -> Result<()> {
 /// Waits until the engine reports `view` down: the failed-retry loop of
 /// `regressions/availability.rs:290`, the same 150 s window (five retries at the doubling backoff
 /// of `engine.rs:359`, capped at 30 s).
-async fn wait_down(block: &mut Conn, view: &str, eng: &mut Engine) -> Result<()> {
+async fn wait_down<E: SoakEngine>(block: &mut Conn, view: &str, eng: &mut E) -> Result<()> {
     let t = Instant::now();
     loop {
         eng.check_alive()?;
@@ -1355,7 +1402,7 @@ pub async fn saved_position(db: &Db) -> Result<Position> {
 }
 
 /// The first log line containing `needle` (`None` when the log has none): the XA check of D5.
-pub fn grep_log(path: &PathBuf, needle: &str) -> Result<Option<String>> {
+pub fn grep_log(path: &Path, needle: &str) -> Result<Option<String>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1384,26 +1431,194 @@ pub fn log_lines(path: &PathBuf) -> Result<Option<Vec<String>>> {
 /// row for each (`Engine::view_stats`, `engine.rs:230`: a view is listed only after a flush listed
 /// it). The writers keep going through an event (§3), which is what makes them flush; the names
 /// that stay missing are the message, and the check's own rule (`soakcheck.rs:585`) fails them.
-async fn wait_flushed(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> {
-    let missing = || -> Vec<String> {
+async fn wait_flushed<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) -> Result<()> {
+    let began = Instant::now();
+    loop {
+        eng.check_alive()?;
+        let now = eng.views().await?;
+        let missing: Vec<&str> = specs
+            .iter()
+            .map(|s| s.name.as_str())
+            .filter(|v| now.view(src, v).is_none())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            began.elapsed() < t_catchup(),
+            "never flushed on this engine: {}",
+            missing.join(", ")
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A view of one row, so that every change of its tables is a change of the whole view.
+const ONE_ROW_VIEW: &str = "w_total_amount";
+
+/// Makes sure that the outage costs the engine a write: locks the table of `view` and returns once a
+/// write of the engine waits for the lock, which then ends with the server. Left to chance, an outage
+/// meets a write to this view about every other time, and only an outage that does leaves the engine
+/// with a target that is behind (2026-12-17: two pauses in a row without, after an hour lost to one
+/// with). The writers have to be running.
+async fn hold_a_write(src: &Db, view: &str) -> Result<Conn> {
+    let gate = recovery::hold_writer_lock(src, view).await?;
+    let waits = format!("STATE LIKE 'Waiting for table%lock' AND INFO LIKE '%{view}%'");
+    wait_until(
+        "the engine to write to the locked view",
+        t_catchup(),
+        || async {
+            let mut c = src.conn().await?;
+            let waiting = !session_ids(&mut c, &waits).await?.is_empty();
+            c.disconnect().await.ok();
+            Ok(waiting)
+        },
+    )
+    .await
+    .with_context(|| format!("the table of {view} is locked"))?;
+    Ok(gate)
+}
+
+/// Waits until every view has been `ready` once. Not all of them at one moment: a view in `full` mode
+/// is rebuilt all the time under load, and on 2026-12-17 the wait for that moment had no end. It goes
+/// on while views are still being seen ready for the first time, and names the ones that never were.
+async fn wait_each_ready<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) -> Result<()> {
+    let stall = engine_bounds::stall(eng.target_timeout());
+    let mut left: HashSet<&str> = names(specs).into_iter().collect();
+    let (mut c, mut moved) = (src.conn().await?, Instant::now());
+    while !left.is_empty() {
+        eng.check_alive()?;
+        let states = view_states(&mut c).await?;
+        let before = left.len();
+        left.retain(|v| {
+            let mut of = states.iter().filter(|r| r.name == *v).peekable();
+            of.peek().is_none() || of.any(|r| r.state != "ready")
+        });
+        if left.len() < before {
+            moved = Instant::now();
+        }
+        ensure!(
+            moved.elapsed() < stall,
+            "not ready once within {stall:?}: {left:?}; their rows: {:?}",
+            states
+                .iter()
+                .filter(|r| left.contains(r.name.as_str()))
+                .map(|r| format!("{} {} {:?}", r.name, r.state, r.last_error))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    c.disconnect().await.ok();
+    Ok(())
+}
+
+/// How often an engine may build a view anew in the time it takes to settle after an event. An event
+/// may start builds of its own (a schema change rebuilds a view and what reads it), so this is only the
+/// line past which it is a loop.
+const BUILDS_TO_SETTLE: u64 = 5;
+
+/// How often an outage may cost an incremental view a build, counted from its beginning: once. A view
+/// of one row whose write was lost owes its target the whole view, and the build that reaches the
+/// target pays that, whatever was written meanwhile (#855). The soak has one target per view.
+const BUILDS_PER_OUTAGE: u64 = 1;
+
+/// An event is over for a user when a restart would no longer replay it: the saved position has to
+/// pass the place where the server stands now, while the writers go on. On 2026-12-17 an engine kept
+/// two views in an endless rebuild after a lost connection: every row was right, no line of the log
+/// warned, and the saved position stood still from then on. No check saw it, because a check pauses
+/// the writers, and the first quiet moment ends such a loop.
+///
+/// It goes on while the saved position moves, and fails when that stands for longer than a living
+/// engine can account for, or when a view is built again and again meanwhile. A view in `full` mode is
+/// built all the time by design and only counted.
+async fn wait_settled<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) -> Result<String> {
+    let stall = engine_bounds::stall(eng.target_timeout());
+    let mut c = src.conn().await?;
+    let over = server_position(&mut c).await?;
+    c.disconnect().await.ok();
+    let began = Instant::now();
+    let mut builds = Builds::from_here(eng.log_path());
+    let (mut saved, mut moved) = (None, began);
+    loop {
+        eng.check_alive()?;
+        let now = recovery::saved_position(src).await?;
+        builds.read()?;
+        if now != saved {
+            (saved, moved) = (now, Instant::now());
+        }
+        let again = builds.over(BUILDS_TO_SETTLE, specs);
+        ensure!(
+            again.is_empty() && moved.elapsed() < stall,
+            "not settled {:?} after the event, with the writers running: the saved position is {} and \
+             the event ended at {over}; it has not moved for {:?}; built since: {builds}",
+            began.elapsed(),
+            saved.as_ref().map_or("none".to_string(), |p| p.to_string()),
+            moved.elapsed(),
+        );
+        if saved.as_ref().is_some_and(|p| *p >= over) {
+            return Ok(format!(
+                "settled after {:.1} s under load (the saved position passed {over}), built \
+                 meanwhile: {builds}",
+                began.elapsed().as_secs_f64()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// How often a build of each view has gone live, counted in the engine's log from one moment on. Not how
+/// often one has begun: a build that meets the outage fails and begins again.
+struct Builds {
+    log: PathBuf,
+    at: u64,
+    of: BTreeMap<String, u64>,
+}
+
+impl Builds {
+    fn from_here(log: &Path) -> Builds {
+        Builds {
+            log: log.to_path_buf(),
+            at: std::fs::metadata(log).map_or(0, |m| m.len()),
+            of: BTreeMap::new(),
+        }
+    }
+
+    /// Counts the lines written since the last call.
+    fn read(&mut self) -> Result<()> {
+        while let Some(line) =
+            engineproc::first_line_with(&self.log, "engine::build: live view=", &mut self.at)
+        {
+            if let Some(v) = built_view(&line) {
+                *self.of.entry(v.to_string()).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The views of `specs` that are maintained incrementally and were built more often than `most`.
+    fn over<'a>(&self, most: u64, specs: &'a [ViewSpec]) -> Vec<&'a str> {
         specs
             .iter()
-            .filter(|s| eng.view_stats(src, &s.name).is_none())
-            .map(|s| s.name.clone())
+            .filter(|s| s.kind == Kind::Incremental)
+            .filter(|s| self.of.get(&s.name).is_some_and(|n| *n > most))
+            .map(|s| s.name.as_str())
             .collect()
-    };
-    let out: Vec<String> = wait_until("every view flushed on this engine", t_catchup(), || async {
-        Ok(missing().is_empty())
-    })
-    .await
-    .map(|_| Vec::new())
-    .unwrap_or_else(|_| missing());
-    ensure!(
-        out.is_empty(),
-        "never flushed on this engine: {}",
-        out.join(", ")
-    );
-    Ok(())
+    }
+}
+
+impl std::fmt::Display for Builds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.of.is_empty() {
+            return f.write_str("none");
+        }
+        let each: Vec<String> = self.of.iter().map(|(v, n)| format!("{v} {n}x")).collect();
+        f.write_str(&each.join(", "))
+    }
+}
+
+/// The view of a `live view=w_total_amount targets=source` line.
+fn built_view(line: &str) -> Option<&str> {
+    line.split_once("live view=")?.1.split_whitespace().next()
 }
 
 /// A view of one row, so that every change of its tables is a change of the whole view.
@@ -1588,8 +1803,8 @@ fn built_view(line: &str) -> Option<&str> {
 /// here and only the engine's own numbers take it longer — and a loop that goes silent on every
 /// witness it has for longer than [`engine_bounds::stall`] still fails, with that bound in its
 /// message.
-pub async fn wait_streaming(eng: &mut Engine) -> Result<()> {
-    eng.wait_streaming_progressive(t_catchup())
+pub async fn wait_streaming<E: SoakEngine>(eng: &mut E) -> Result<()> {
+    eng.wait_for("the engine streaming again", t_catchup(), |r| r.streaming)
         .await
         .map(|_| ())
 }
@@ -1616,12 +1831,41 @@ async fn wait_server_up(db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reads_column, Builds, BUILDS_TO_SETTLE};
+    use super::{plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE};
     use crate::common::{Kind, ViewSpec};
 
     /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only
     /// builds that went live, a line still without its end not yet, and only incremental views can be
     /// built too often.
+    /// The second half of a run of a day or more belongs to one engine, and still has its outages. A
+    /// shorter run has every kind at any time.
+    #[test]
+    fn a_long_run_keeps_one_engine_alive_for_its_second_half() {
+        for seed in 1..=50 {
+            let late = |minutes: u32| -> Vec<Chaos> {
+                plan(seed, minutes, 4, false)
+                    .into_iter()
+                    .filter(|(at, _)| at.as_secs() >= u64::from(minutes) * 30)
+                    .map(|(_, kind)| kind)
+                    .collect()
+            };
+            let (day2, evening) = (late(48 * 60), late(23 * 60));
+            assert!(day2.iter().all(|k| !k.restarts()), "seed {seed}: {day2:?}");
+            assert!(day2.contains(&Chaos::SourcePause), "seed {seed}: {day2:?}");
+            assert!(day2.contains(&Chaos::SourceDdl), "seed {seed}: {day2:?}");
+            assert!(evening.iter().any(|k| k.restarts()), "seed {seed}");
+        }
+        let first: Vec<_> = plan(1, 48 * 60, 4, false)
+            .into_iter()
+            .filter(|(at, k)| at.as_secs() < 24 * 3600 && k.restarts())
+            .collect();
+        assert!(
+            first.len() > 30,
+            "{} restarts in the first day",
+            first.len()
+        );
+    }
+
     #[test]
     fn builds_of_a_view_are_counted_from_one_moment_on() {
         use std::io::Write as _;
