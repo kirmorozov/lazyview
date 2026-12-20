@@ -2473,7 +2473,6 @@ impl Engine {
                 let before = self.end_txn(pos).to_position();
                 self.txn_foreign = false;
                 self.txn_view_seen = false;
-                self.persist_needed = true;
                 let effects = crate::ddl::statement_effects(&query, &schema);
                 let tables = effects.tables;
                 // Two of the six flags decide what a statement means here. A source that logs no
@@ -2513,6 +2512,15 @@ impl Engine {
                         self.on_view_table_lost(&effects.dropped, &before, "dropped");
                     }
                 }
+                // #853: the save is armed only when this statement's DDL reaches a table a view
+                // reads — `on_tables_changed` raises `txn_view_seen` on exactly the views it
+                // re-plans (a live, building or wanted one matched), so the save's arm and the
+                // rebuild's trigger are the same decision. The arm used to be an unconditional
+                // `persist_needed = true`: on a shared server every other deployment's CREATE
+                // TABLE then forced a save at the persist cadence — the #853 loop seen through
+                // DDL instead of rows. A statement that reaches nothing a view reads moves the
+                // position and is saved by the idle backstop, like any foreign transaction.
+                self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
             Item::Heartbeat => {
