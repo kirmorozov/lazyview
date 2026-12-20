@@ -1,8 +1,8 @@
 use crate::accumulate::UnitChunk;
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Position, ServerInfo};
-use crate::catalog::{Catalog, TableInfo};
 use crate::cascade;
+use crate::catalog::{Catalog, TableInfo};
 use crate::engine::connect::{server_identity, session_sql_mode, RoleConn, SourceConnection};
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout, Vanished};
@@ -172,15 +172,9 @@ impl SourceConnection {
     ) -> Result<mysql::CommitStep> {
         match self {
             SourceConnection::Mysql(c) => {
-                mysql::commit_order(
-                    c,
-                    at,
-                    instance_id,
-                    fallback,
-                    state,
-                    report,
-                    &mut || metrics.beat(),
-                )
+                mysql::commit_order(c, at, instance_id, fallback, state, report, &mut || {
+                    metrics.beat()
+                })
                 .await
             }
             SourceConnection::Postgres(_) => {
@@ -200,7 +194,11 @@ impl SourceConnection {
         .await
     }
 
-    pub(super) async fn table_marker(&mut self, schema: &str, name: &str) -> Result<Option<String>> {
+    pub(super) async fn table_marker(
+        &mut self,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
         match self {
             SourceConnection::Mysql(c) => target::mysql::table_marker(c, schema, name).await,
             SourceConnection::Postgres(c) => c.table_marker(schema, name).await,
@@ -314,7 +312,11 @@ impl SourceConnection {
         .await
     }
 
-    pub(super) async fn leftover_tables(&mut self, schema: &str, prefix: &str) -> Result<Vec<String>> {
+    pub(super) async fn leftover_tables(
+        &mut self,
+        schema: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>> {
         match self {
             SourceConnection::Mysql(c) => {
                 let rows: Vec<String> = c
@@ -349,27 +351,76 @@ impl RoleConn<SourceConnection> {
     }
 
     role_operation!(server_info() -> Result<ServerInfo>);
-    role_operation!(server_identity(flavor: Flavor, fail_first: Option<usize>, try_no: usize) -> Result<String>);
+    role_operation!(
+        server_identity(flavor: Flavor, fail_first: Option<usize>, try_no: usize) -> Result<String>
+    );
     role_operation!(session_sql_mode() -> Result<String>);
-    role_operation!(startup_checks(schema: &str, defs_schema: &str, source_schema: Option<&str>) -> Result<()>);
-    role_operation!(read_session(flavor: Flavor, ceil_s: u64, setting: &str) -> Result<(bool, u32)>);
+    role_operation!(
+        startup_checks(schema: &str, defs_schema: &str, source_schema: Option<&str>) -> Result<()>
+    );
+    role_operation!(
+        read_session(flavor: Flavor, ceil_s: u64, setting: &str) -> Result<(bool, u32)>
+    );
     role_operation!(init_read_session(flavor: Flavor, ceil_s: u64) -> Result<(bool, u32)>);
-    role_operation!(wait_for_read_position(flavor: Flavor, wsrep: bool, target: &str, ceil_s: u64, endpoint: &str, bound_ms: u64) -> Result<u32>);
+    role_operation!(
+        wait_for_read_position(
+            flavor: Flavor,
+            wsrep: bool,
+            target: &str,
+            ceil_s: u64,
+            endpoint: &str,
+            bound_ms: u64,
+        ) -> Result<u32>
+    );
     role_operation!(gtid_state() -> Result<GtidState>);
     role_operation!(current_position() -> Result<Position>);
     role_operation!(can_resume(cursor: &Cursor) -> Result<bool>);
     role_operation!(gtid_wait(gtid: &str) -> Result<Option<Option<i64>>>);
     role_operation!(read_node() -> Result<bool>);
-    role_operation!(commit_order(at: &Position, instance_id: &str, fallback: &str, state: &mut FenceState, report: &mut FenceReport, metrics: &Metrics) -> Result<mysql::CommitStep>);
-    role_operation!(snapshot_position(fail_first: Option<usize>, try_no: usize) -> Result<Option<Position>>);
+    role_operation!(
+        commit_order(
+            at: &Position,
+            instance_id: &str,
+            fallback: &str,
+            state: &mut FenceState,
+            report: &mut FenceReport,
+            metrics: &Metrics,
+        ) -> Result<mysql::CommitStep>
+    );
+    role_operation!(
+        snapshot_position(fail_first: Option<usize>, try_no: usize) -> Result<Option<Position>>
+    );
     role_operation!(table_marker(schema: &str, name: &str) -> Result<Option<String>>);
     role_operation!(table_kind(schema: &str, name: &str) -> Result<Option<String>>);
-    role_operation!(catalog_get(catalog: &mut Catalog, schema: &str, name: &str, caps: SourceCaps) -> Result<Option<Arc<TableInfo>>>);
+    role_operation!(
+        catalog_get(
+            catalog: &mut Catalog,
+            schema: &str,
+            name: &str,
+            caps: SourceCaps,
+        ) -> Result<Option<Arc<TableInfo>>>
+    );
     role_operation!(routines() -> Result<Vec<(String, String)>>);
     role_operation!(udfs() -> Result<Vec<String>>);
-    role_operation!(read_source(plan: &ViewPlan, layout: &Layout, chunk: Option<&UnitChunk>, metrics: &Metrics, fresh: bool) -> Result<Vec<Vec<Value>>>);
+    role_operation!(
+        read_source(
+            plan: &ViewPlan,
+            layout: &Layout,
+            chunk: Option<&UnitChunk>,
+            metrics: &Metrics,
+            fresh: bool,
+        ) -> Result<Vec<Vec<Value>>>
+    );
     role_operation!(exec_source(sql: String, params: Vec<Value>, fresh: bool) -> Result<Vec<Row>>);
-    role_operation!(vanished(plan: &ViewPlan, layout: &Layout, chunk: &UnitChunk, metrics: &Metrics, fresh: bool) -> Result<Vanished>);
+    role_operation!(
+        vanished(
+            plan: &ViewPlan,
+            layout: &Layout,
+            chunk: &UnitChunk,
+            metrics: &Metrics,
+            fresh: bool,
+        ) -> Result<Vanished>
+    );
     role_operation!(probe(schema: &str, plan: &ViewPlan) -> Result<Layout>);
     role_operation!(seed_cache(plan: &ViewPlan, skipped: &mut Vec<bool>) -> Result<cascade::Cache>);
     role_operation!(source_clock() -> Result<Option<i64>>);

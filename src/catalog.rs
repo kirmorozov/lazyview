@@ -413,7 +413,8 @@ impl Catalog {
         Ok(Some(t))
     }
 
-    /// The PostgreSQL source loader, with the same missing-table answer as the MySQL loader.
+    /// The PostgreSQL source loader. A missing or unsupported shape is a named error, never an
+    /// empty catalog entry.
     pub(crate) async fn get_postgres(
         &mut self,
         conn: &crate::target::postgres::PgConn,
@@ -423,9 +424,6 @@ impl Catalog {
         let key = (schema.to_string(), name.to_string());
         if let Some(t) = self.tables.get(&key) {
             return Ok(Some(t.clone()));
-        }
-        if conn.table_kind(schema, name).await?.is_none() {
-            return Ok(None);
         }
         let loaded = crate::pgsrc::catalog::load_table_pg(&conn.client, schema, name).await?;
         let t = Arc::new(loaded);

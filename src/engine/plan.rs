@@ -105,17 +105,9 @@ impl Engine {
                     .owned
                     .contains_key(&(parsed.name.clone(), SOURCE_TARGET.to_string()))
                     || (marker.is_some()
-                        && self
-                            .src
-                            .table_marker(&self.schema, &parsed.name)
-                            .await?
-                            == marker);
+                        && self.src.table_marker(&self.schema, &parsed.name).await? == marker);
                 if !ours {
-                    if let Some(kind) = self
-                        .src
-                        .table_kind(&self.schema, &parsed.name)
-                        .await?
-                    {
+                    if let Some(kind) = self.src.table_kind(&self.schema, &parsed.name).await? {
                         if targets.iter().any(|t| t == SOURCE_TARGET) {
                             bail!(
                                 "refusing to replace existing {} `{}`.`{}` on target {SOURCE_TARGET} that lazyview does not manage (the view reads it: give the view another name)",
@@ -415,9 +407,7 @@ impl Engine {
         // coordinates describe its own relaying log. The catalog read itself stays on the reader:
         // every DDL it saw came out of the writer's stream, so the writer's position now is still
         // an upper bound for what that read could have seen.
-        self.stream_role().current_position()
-            .await
-            .ok()
+        self.stream_role().current_position().await.ok()
     }
 
     /// [`Version::catalog_head`] of `plan` in slot `idx`: that of the slot's latest plan or of

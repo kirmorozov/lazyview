@@ -817,10 +817,7 @@ impl Engine {
                 // Asked of the stream server: the reader is read-only by definition, and a
                 // read-only answer from it would rule this fence out for the whole connection
                 // ([`Engine::on_stream`]).
-                self.read_node = self
-                    .stream_role().read_node()
-                    .await
-                    .ok();
+                self.read_node = self.stream_role().read_node().await.ok();
             }
             if self.read_node != Some(true) {
                 let mut state = FenceState {

@@ -695,13 +695,7 @@ impl Engine {
                             work.source_queries += 1;
                             let rows = self
                                 .src
-                                .read_source(
-                                    plan,
-                                    layout,
-                                    Some(&chunk),
-                                    &self.metrics,
-                                    fresh,
-                                )
+                                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                                 .await?;
                             sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
                             let new = mv::prepare(layout, rows);

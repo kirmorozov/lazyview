@@ -429,9 +429,7 @@ impl Engine {
                 Some(
                     meta_conn
                         .run(async |c| match c {
-                            MetaStore::Mysql(c) => {
-                                server_identity(c, info.flavor, None, 1).await
-                            }
+                            MetaStore::Mysql(c) => server_identity(c, info.flavor, None, 1).await,
                             MetaStore::Postgres { .. } => bail!(
                                 "server identity on a PostgreSQL metadata connection is not written"
                             ),
@@ -976,11 +974,7 @@ impl Engine {
             // The stream's own start position, from the server the stream is read on
             // ([`Engine::on_stream`]): the reader's `SHOW MASTER STATUS` names its own copy of the
             // writer's transactions, and a dump opened at those coordinates is a 1236.
-            _ => Cursor::from_position(
-                e.flavor,
-                &e.stream_role().current_position()
-                    .await?,
-            ),
+            _ => Cursor::from_position(e.flavor, &e.stream_role().current_position().await?),
         };
         // A position saved on another server (failover, restore, RESET MASTER) may name a file
         // that exists here too, with other contents.
@@ -1037,10 +1031,7 @@ impl Engine {
                     false,
                 )),
             }
-        } else if !e
-            .stream_role().can_resume(&start)
-            .await?
-        {
+        } else if !e.stream_role().can_resume(&start).await? {
             Some((
                 format!("saved binlog position {start} is no longer available on the server"),
                 true,
@@ -1064,11 +1055,8 @@ impl Engine {
                 MissingBinlog::Rebuild => {
                     warn!("{why}; rebuilding all views");
                     rebuild_all = true;
-                    start = Cursor::from_position(
-                        e.flavor,
-                        &e.stream_role().current_position()
-                            .await?,
-                    );
+                    start =
+                        Cursor::from_position(e.flavor, &e.stream_role().current_position().await?);
                 }
             }
         }
@@ -1101,9 +1089,7 @@ impl Engine {
         if !rebuild_all {
             // #577: this asks the *stream's* server — with a read endpoint the source's own
             // position, never the reader's copy of it — and #601's log names the window it opens.
-            let until = e
-                .stream_role().current_position()
-                .await?;
+            let until = e.stream_role().current_position().await?;
             // Named in the log, once per start: a reader of an engine's log (and the test that
             // proves a catch-up ran inside the window) must be able to tell where #393's window
             // opened, the same way the save that passes its mark says where it closed.
@@ -1148,9 +1134,7 @@ impl Engine {
                         let seed = source::parse_set(e.flavor, g);
                         // The high-water read comes last: every transaction the seed claims
                         // was committed by now, hence is logged at or before this position.
-                        let hiw = e
-                            .stream_role().current_position()
-                            .await?;
+                        let hiw = e.stream_role().current_position().await?;
                         e.executed = seed;
                         // A start ahead of that mark is a position this server never wrote (a
                         // hand-edited or salvaged status row, a source rolled back behind its
@@ -1427,8 +1411,12 @@ impl Engine {
                     // A probe of the writer connection (rare path: heals only): a dead one is
                     // replaced, the probe DDL needs it alive.
                     if rr.ctrl.ping().await.is_err() {
-                        match connect_source_role(&rr.ctrl_opts, self.cfg.lock_wait_s, &self.metrics)
-                            .await
+                        match connect_source_role(
+                            &rr.ctrl_opts,
+                            self.cfg.lock_wait_s,
+                            &self.metrics,
+                        )
+                        .await
                         {
                             Ok(c) => rr.ctrl.replace(c),
                             Err(e) => warn!(

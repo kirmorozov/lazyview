@@ -401,7 +401,12 @@ impl BufferedCtx {
         let (opts, wait) = (self.src_opts.clone(), self.lock_wait_s);
         let conn = connect_source(&opts, wait, &metrics).await?;
         let peer = target::Opts::Mysql(opts);
-        self.src = Some(SourceConn::from_mysql(conn, peer, self.target_timeout, &metrics));
+        self.src = Some(SourceConn::from_mysql(
+            conn,
+            peer,
+            self.target_timeout,
+            &metrics,
+        ));
         if self.transient {
             // The injected connection-class fault: a source session that goes away mid-run, the
             // one shape of `Buffered::err` a healthy run reaches only through a real outage. A

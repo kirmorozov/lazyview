@@ -1236,11 +1236,7 @@ impl Engine {
         else {
             return false;
         };
-        matches!(
-            self.stream_role().can_resume(&saved)
-                .await,
-            Ok(false)
-        )
+        matches!(self.stream_role().can_resume(&saved).await, Ok(false))
     }
 
     /// The set a re-anchor at the snapshot seeds the consumed state from: this server's **consumed**
@@ -1266,15 +1262,10 @@ impl Engine {
     /// high-water mark until the stream has caught up with it. Read first, replaced after: a server
     /// that does not answer leaves the run as it was.
     async fn reseed_executed(&mut self) -> Result<()> {
-        let st = self
-            .stream_role().gtid_state()
-            .await?;
+        let st = self.stream_role().gtid_state().await?;
         let seed = Self::rebuild_seed(self.flavor, &st);
         let hiw = match seed {
-            Some(_) => Some(
-                self.stream_role().current_position()
-                    .await?,
-            ),
+            Some(_) => Some(self.stream_role().current_position().await?),
             None => None,
         };
         self.executed = seed.unwrap_or_else(source::mysql::GtidSet::new);
@@ -1350,9 +1341,7 @@ impl Engine {
                 // survive, through the rebuild instead of through the start.
                 self.boundary = Cursor::from_position(
                     self.flavor,
-                    &self
-                        .stream_role().current_position()
-                        .await?,
+                    &self.stream_role().current_position().await?,
                 );
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
