@@ -975,12 +975,14 @@ fn m2_touch_refreshed_matches_no_row() {
             "the touch reached the server after the takeover: {:?}",
             f[0]
         ));
+        // The one number both families' answers carry: MySQL sends the info string, MariaDB the bare
+        // OK body, and `matched_rows` reads the affected rows out of either. Zero is the whole point
+        // of the leg — the epoch in the `WHERE` is what makes a statement that used to write three
+        // rows of the new leader's control store write none.
         ensure!(
-            f[0].answer
-                .as_deref()
-                .is_some_and(|a| a.starts_with("Rows matched: 0 ")),
+            f[0].matched_rows() == Some(0),
             "the replaced instance's touch advanced rows of the control store after the takeover \
-             (#854): {:?}",
+             (#854), or the server's answer is not one this test can read: {:?}",
             f[0]
         );
         let pid = old.pid();
