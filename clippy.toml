@@ -1,0 +1,7 @@
+# The largest future, in bytes, that may be awaited in line (`clippy::large_futures`, on for the
+# library and the binary). The engine is one chain of async fns on one thread, and in a debug build the
+# frame of each holds a copy or two of every future it awaits: at 36 KB in line the chain took 2031 of
+# the 2048 KiB stack of the test engine's thread, at 13 KB (the largest now) it takes 852.
+# Over the limit: lend a wrapper the pinned future (`RoleConn::run`), or put work reached at most once
+# per flush, build or state write on the heap (`engine::on_heap`); never a path taken per event.
+future-size-threshold = 14336

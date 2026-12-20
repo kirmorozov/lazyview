@@ -2045,7 +2045,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|n| n.done.is_some())
                 {
-                    self.finish_next(i).await;
+                    on_heap(|| self.finish_next(i)).await;
                     advanced = true;
                 }
             }
@@ -2462,9 +2462,10 @@ pub(super) async fn seed_cache(
     Ok(cache)
 }
 
-/// One round trip of a build to a source endpoint, `peer` (#531). A source is a MySQL-family server
-/// that [`connect_source`] dials the way [`target::Kind::connect`] dials a MySQL target: the same
-/// handshake bound and the same session setup. So the round trip runs under the rule a build
+/// One round trip of a build to a source endpoint, `peer` (#531), and of every role connection the
+/// engine keeps ([`super::connect::RoleConn::run`]). [`connect_source`] dials a MySQL-family
+/// endpoint the way [`target::Kind::connect`] dials a MySQL target: the same handshake bound and
+/// the same session setup. So the round trip runs under the rule a build
 /// statement on a target runs under ([`target::while_answering`], #379): for as long as `peer`
 /// answers a connect of its own, asked every `every`. A slow source is waited for, because a failed
 /// build starts again from the first row. A silent one fails the build: the task drops its
@@ -2475,7 +2476,7 @@ pub(super) async fn on_source<T>(
     metrics: &Metrics,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    target::while_answering(peer, target::Kind::Mysql, every, metrics, fut).await
+    target::while_answering(peer, peer.kind(), every, metrics, fut).await
 }
 
 /// No statement on a target can hold the task forever (#379). The task's report is what ends the

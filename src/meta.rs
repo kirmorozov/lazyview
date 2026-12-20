@@ -52,8 +52,6 @@ pub enum MetaConn<'a> {
     /// The MySQL-family arm, unchanged from before #57 S4a.
     Mysql(&'a mut mysql_async::Conn),
     /// The PostgreSQL arm: the driver client and the schema of lazyview's own tables.
-    /// Reached only once a PostgreSQL meta connection is wired (the control-store and
-    /// source-lift PRs); until then every start is `Mysql`.
     Postgres {
         client: &'a tokio_postgres::Client,
         schema: &'a str,
@@ -64,6 +62,43 @@ impl<'a> From<&'a mut mysql_async::Conn> for MetaConn<'a> {
     fn from(c: &'a mut mysql_async::Conn) -> Self {
         MetaConn::Mysql(c)
     }
+}
+
+/// The connection the engine's metadata role owns, in the family of its endpoint. Every accessor
+/// borrows it as a [`MetaConn`]. Nothing opens the PostgreSQL one yet.
+pub enum MetaStore {
+    Mysql(mysql_async::Conn),
+    Postgres {
+        client: tokio_postgres::Client,
+        schema: String,
+    },
+}
+
+impl<'a> From<&'a mut MetaStore> for MetaConn<'a> {
+    fn from(s: &'a mut MetaStore) -> Self {
+        match s {
+            MetaStore::Mysql(c) => MetaConn::Mysql(c),
+            MetaStore::Postgres { client, schema } => MetaConn::Postgres { client, schema },
+        }
+    }
+}
+
+impl MetaStore {
+    /// The MySQL-family connection, for a question about the source's own tables that is asked on
+    /// this role. A PostgreSQL store cannot answer it, and the refusal names `what`.
+    pub(crate) fn mysql(&mut self, what: &str) -> Result<&mut mysql_async::Conn> {
+        match self {
+            MetaStore::Mysql(c) => Ok(c),
+            MetaStore::Postgres { .. } => {
+                anyhow::bail!("{what} is not asked on a PostgreSQL metadata connection")
+            }
+        }
+    }
+}
+
+/// The answer of an accessor that has no PostgreSQL statement yet.
+fn no_twin<T>(accessor: &str) -> Result<T> {
+    anyhow::bail!("{accessor} is not written for a PostgreSQL metadata connection yet")
 }
 
 pub mod postgres;
@@ -931,13 +966,17 @@ impl DefRow {
 ///
 /// Cost: one UPDATE per view per served request, on the build-completion path — never per binlog
 /// event. The `<> ?` guard keeps it from rewriting a row that already carries the value.
-pub async fn serve_rebuild(
-    conn: &mut Conn,
+pub async fn serve_rebuild<'a>(
+    conn: impl Into<MetaConn<'a>>,
     definition_id: u64,
     name: &str,
     targets: &[String],
     served: u64,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("serve_rebuild"),
+    };
     if targets.is_empty() {
         return Ok(());
     }
@@ -1196,12 +1235,16 @@ pub fn parse_failed_indexes(target: &str, text: Option<&str>) -> Vec<FailedIndex
 /// persisted record a restart reads back, so nothing it names is tried again, and the view's
 /// degraded mark next to its `ready` state. Only this column is written; a row that does not
 /// exist yet is not created here (the engine writes the record after the row's own write).
-pub async fn set_failed_indexes(
-    conn: &mut Conn,
+pub async fn set_failed_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[FailedIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_failed_indexes"),
+    };
     let rendered = render_failed_indexes(list);
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `failed_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1236,7 +1279,11 @@ pub struct StateUpdate<'a> {
     pub rebuild_served: u64,
 }
 
-pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
+pub async fn set_state<'a>(conn: impl Into<MetaConn<'a>>, u: StateUpdate<'_>) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_state"),
+    };
     let refreshed = u.state == "ready";
     conn.exec_drop(
         "INSERT INTO `_lazyview_state` (`name`, `target`, `definition_id`, `definition_hash`, `mode`, `detail`, `route`, `access`, `state`, `managed`, `last_error`, `refreshed_at`, `rebuild_served`) \
@@ -1273,7 +1320,11 @@ pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
 
 /// Puts every state row into `error` with `reason` (lazyview stops because the views can no longer
 /// be kept up to date, see `Engine::mark_unusable`).
-pub async fn mark_all_error(conn: &mut Conn, reason: &str) -> Result<()> {
+pub async fn mark_all_error<'a>(conn: impl Into<MetaConn<'a>>, reason: &str) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("mark_all_error"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `state` = 'error', `last_error` = ?",
         (state_text("last_error", MAX_ERROR_BYTES, Some(reason)),),
@@ -1288,12 +1339,16 @@ pub async fn mark_all_error(conn: &mut Conn, reason: &str) -> Result<()> {
 /// A message the column cannot hold whole is refused, never cut: [`state_text`] drops it, logs the
 /// ERROR, and writes the marker that says how many bytes were dropped, so the row tells the operator
 /// that what is missing was dropped on purpose (#600).
-pub async fn set_last_error(
-    conn: &mut Conn,
+pub async fn set_last_error<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     error: Option<&str>,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_last_error"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `last_error` = ? WHERE `name` = ? AND `target` = ? AND `state` = 'ready'",
         (state_text("last_error", MAX_ERROR_BYTES, error), name, target),
@@ -1348,12 +1403,16 @@ pub fn parse_pending_indexes(target: &str, text: Option<&str>) -> Vec<PendingInd
 /// end of does not resume as if the table were converged. Only this column is written, never
 /// `state`, `managed` or `refreshed_at`; a row that does not exist yet is not created here (the
 /// engine writes the record after the row's own write).
-pub async fn set_pending_indexes(
-    conn: &mut Conn,
+pub async fn set_pending_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[PendingIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_pending_indexes"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (
@@ -1408,12 +1467,16 @@ pub fn parse_built_indexes(target: &str, text: Option<&str>) -> Vec<BuiltIndex> 
 /// Writes the indexes lazyview built on one view and target (the index model of 2026-12-04). Only
 /// this column is written, never `state`, `managed` or `refreshed_at`; a row that does not exist yet
 /// is not created here, as for the other two index records.
-pub async fn set_built_indexes(
-    conn: &mut Conn,
+pub async fn set_built_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[BuiltIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_built_indexes"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (
@@ -1498,12 +1561,16 @@ pub fn parse_carry_indexes(target: &str, text: Option<&str>) -> Vec<CarryIndex> 
 /// rebuild's carry (see [`set_built_indexes`] for the sibling records). Only this column is written;
 /// the pass that creates them writes it back empty, which is what makes an index the operator then
 /// drops by hand stay dropped across a restart.
-pub async fn set_carry_indexes(
-    conn: &mut Conn,
+pub async fn set_carry_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[CarryIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_carry_indexes"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `carry_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (
@@ -1521,11 +1588,15 @@ pub async fn set_carry_indexes(
 }
 
 /// Removes leftover error rows of a definition under other names (e.g. `#7` before it parsed).
-pub async fn delete_stale_state(
-    conn: &mut Conn,
+pub async fn delete_stale_state<'a>(
+    conn: impl Into<MetaConn<'a>>,
     definition_id: u64,
     keep_name: &str,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("delete_stale_state"),
+    };
     conn.exec_drop(
         "DELETE FROM `_lazyview_state` WHERE `definition_id` = ? AND `name` <> ? AND `managed` = 0",
         (definition_id, keep_name),
@@ -1536,7 +1607,11 @@ pub async fn delete_stale_state(
 
 /// Bumps `refreshed_at` of views that were refreshed incrementally. `names` is never empty:
 /// the only caller (the engine's flush loop) skips the batch when nothing was refreshed.
-pub async fn touch_refreshed(conn: &mut Conn, names: &[String]) -> Result<()> {
+pub async fn touch_refreshed<'a>(conn: impl Into<MetaConn<'a>>, names: &[String]) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("touch_refreshed"),
+    };
     let marks = vec!["?"; names.len()].join(",");
     conn.exec_drop(
         format!("UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) WHERE `state` = 'ready' AND `name` IN ({marks})"),
@@ -1581,12 +1656,25 @@ pub async fn delete_state<'a>(
 /// has its position there, and the flavor parses it back). Cursor text that does not parse is an
 /// error, never a fresh start: `LAZYVIEW_ON_MISSING_BINLOG=fail` is what keeps a wrong one from
 /// being quietly rebuilt over.
-pub async fn load_position(
-    conn: &mut Conn,
+pub async fn load_position<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     flavor: Flavor,
 ) -> Result<Option<Cursor>> {
-    Ok(load_position_row(conn, instance, flavor).await?.0)
+    match conn.into() {
+        MetaConn::Mysql(c) => Ok(load_position_row(c, instance, flavor).await?.0),
+        MetaConn::Postgres { client, schema } => postgres::load_position(client, schema, instance)
+            .await?
+            .map(|text| saved_cursor(flavor, &text))
+            .transpose(),
+    }
+}
+
+/// The cursor a saved text names, in the source's own spelling.
+fn saved_cursor(flavor: Flavor, text: &str) -> Result<Cursor> {
+    flavor
+        .parse_cursor(text)
+        .with_context(|| format!("the saved position {text:?} is no cursor this source speaks"))
 }
 
 /// Both halves of the resume point as the row actually holds them: the cursor [`load_position`]
@@ -1602,11 +1690,15 @@ pub async fn load_position(
 /// _lazyview_status`) silent about where its run began, and leaves a row with no cursor text with no
 /// position at all for the fallback above to read. Red on CI run 45670984231 as
 /// `lifecycle_bootstrap_and_live_definitions` waiting 60 s for a `binlog_file <> ''` row.
-pub async fn load_position_row(
-    conn: &mut Conn,
+pub async fn load_position_row<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     flavor: Flavor,
 ) -> Result<(Option<Cursor>, crate::binlog::Position)> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("load_position_row"),
+    };
     let row: Option<(String, u64, Option<String>)> = conn
         .exec_first(
             "SELECT `binlog_file`, `binlog_pos`, `binlog_cursor` FROM `_lazyview_status` WHERE `instance_id` = ?",
@@ -1625,9 +1717,7 @@ pub async fn load_position_row(
     // below carry it.
     let text = text.unwrap_or_default();
     if !text.is_empty() {
-        let cursor = flavor.parse_cursor(&text).with_context(|| {
-            format!("the saved position {text:?} is no cursor this source speaks")
-        })?;
+        let cursor = saved_cursor(flavor, &text)?;
         return Ok((Some(cursor), crate::binlog::Position { file, pos }));
     }
     if file.is_empty() {
@@ -1731,12 +1821,21 @@ fn cursor_too_long(text_len: usize, gtid: Option<&str>) -> anyhow::Error {
 /// the same statement wrote instead of the truncated text it cannot parse. A refused or mismatched
 /// save is an error, never a warning: the caller must stop, because a position the row does not
 /// actually hold is worse than no save at all.
-pub async fn save_position(
-    conn: &mut Conn,
+pub async fn save_position<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     c: &Cursor,
     epoch: u64,
 ) -> Result<Cursor> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { client, schema } => {
+            let epoch = i64::try_from(epoch).context("the leadership epoch is past a BIGINT")?;
+            let kept =
+                postgres::save_position(client, schema, instance, &c.to_string(), epoch).await?;
+            return saved_cursor(c.flavor(), &kept);
+        }
+    };
     // `binlog_cursor` is the value a start reads; the two pre-cursor columns stay filled through
     // the bump, so an older build (and the harness) still finds the position there.
     let at = c.to_position();
@@ -1834,12 +1933,16 @@ pub fn cheap_save_bytes(at: &crate::binlog::Position, instance: &str, epoch: u64
 /// cursor never leaves a position *ahead* of a set (the direction that would let a resume skip
 /// transactions), only a set behind a position, which is the safe direction. Fails when another
 /// instance took the row over.
-pub async fn save_position_pair(
-    conn: &mut Conn,
+pub async fn save_position_pair<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     at: &crate::binlog::Position,
     epoch: u64,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("save_position_pair"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_status` SET `binlog_file` = ?, `binlog_pos` = ? WHERE `instance_id` = ? AND `epoch` = ?",
         (&at.file, at.pos, instance, epoch),
@@ -2454,6 +2557,45 @@ mod tests {
         assert_eq!(
             state_text("last_error", MAX_ERROR_BYTES, Some(&quoted)).unwrap(),
             quoted
+        );
+    }
+
+    /// A PostgreSQL store refuses what it has no statement for by name, and sends nothing.
+    #[tokio::test]
+    async fn a_postgresql_store_refuses_by_name_what_it_cannot_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, mut server) = tokio::io::duplex(4096);
+        // AuthenticationOk and ReadyForQuery: the whole of a server's side of this session.
+        server
+            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        let (client, session) = tokio_postgres::Config::new()
+            .user("lv")
+            .connect_raw(ours, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        let session = tokio::spawn(session);
+        let mut store = MetaStore::Postgres {
+            client,
+            schema: "lv".into(),
+        };
+        let e = store.mysql("the leftover tables").err().unwrap();
+        assert!(e.to_string().contains("the leftover tables"), "{e}");
+        let e = set_last_error(&mut store, "v", "source", None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("set_last_error"), "{e}");
+
+        drop(store);
+        session.await.unwrap().unwrap();
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await.unwrap();
+        let startup = u32::from_be_bytes(sent[..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            &sent[startup..],
+            b"X\0\0\0\x04",
+            "only the goodbye follows the startup message"
         );
     }
 }
