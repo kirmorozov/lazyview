@@ -1547,6 +1547,29 @@ jobs:
         # half of the contract, that the nightly job still runs THIS script with these legs and rounds, is
         # scripts/ci-cells.sh --self-test rule 11.
         run: scripts/throughput-check.sh --self-test
+      - name: throughput-guard.sh self-test
+        # scripts/throughput-guard.sh is the half that can see a REGRESSION (nightly.yml's `throughput`
+        # legs run it, `throughput-guard-report` turns its verdict into an owner issue). It gates on a
+        # band it derives from measured nights, so the things that would silently un-guard it are the
+        # things this pins: a drop below the band reds only after an independent re-measure confirms it,
+        # a drop inside the band stays green with a watch warning, another runner type or another set of
+        # controls is never compared at all, a stalled runner is never judged, no artifact and no
+        # baseline are exit 4 rather than a green, the generator measures a baseline out of artifacts,
+        # and --report is what decides whether the owner gets an issue. Fixtures only: no cargo, no
+        # servers, no network. The other half of the contract, that the nightly still runs THIS script
+        # with these legs and this re-measure, is scripts/ci-cells.sh --self-test rule 11.
+        run: scripts/throughput-guard.sh --self-test
+      - name: committed throughput baseline is self-consistent
+        # The band the guard gates on is a committed file, so the file that would silently stop gating
+        # anything is checked here: every number a positive min<=med<=max with rounds, every cell with the
+        # history --min-nights asks for and at least two green nights to measure a band from, and every K
+        # mark still exactly what reject() decides - a band whose marks are stale keeps gating on the
+        # dragged floor the OLD reject() measured, so a reject() change committed without --make-baseline
+        # reds THIS step, which names the cell and the night to regenerate. What is NOT an error is a
+        # night the file excludes the way reject() excludes it: the contended 2026-12-12 nightly is
+        # exactly that, --make-baseline already keeps such a night out of the band it gates against, and
+        # this step names every one of them (a reference band nobody can audit is a ratchet with a filename).
+        run: scripts/throughput-guard.sh --validate-baseline scripts/throughput-baseline.tsv
 
   helm:
     name: helm chart (lint + render)
