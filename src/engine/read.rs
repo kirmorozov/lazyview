@@ -11,7 +11,7 @@ use crate::engine::*;
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
-use crate::mv::{self, Layout};
+use crate::mv::Layout;
 use crate::source;
 use crate::target;
 use anyhow::{anyhow, bail, Result};

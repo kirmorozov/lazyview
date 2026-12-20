@@ -872,6 +872,10 @@ impl<C> RoleConn<C> {
         self.lost || server_gone(e)
     }
 
+    pub(super) fn note_ping(&mut self) {
+        self.ping_at = Instant::now() + SRC_PING;
+    }
+
     /// Whether the housekeeping ping is due: [`SRC_PING`] after the last one, or at once once the
     /// connection was given up. One clock read, as the `elapsed()` it replaces.
     pub(super) fn ping_due(&self) -> bool {

@@ -1,7 +1,7 @@
 //! lag and floors: what each target still owes, what the saved position may not pass, and what a set write costs.
 use crate::accumulate::{extend_partial, KeySet, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::config::LagOverBudget;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::flush::{buffer_bytes, units_bytes};

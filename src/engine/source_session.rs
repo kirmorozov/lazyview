@@ -3,7 +3,7 @@ use crate::analyze::ViewPlan;
 use crate::binlog::{self, Position, ServerInfo};
 use crate::catalog::{Catalog, TableInfo};
 use crate::cascade;
-use crate::engine::connect::{server_identity, session_sql_mode, RoleConn, SourceConnection, SRC_PING};
+use crate::engine::connect::{server_identity, session_sql_mode, RoleConn, SourceConnection};
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout, Vanished};
 use crate::source::{self, mysql, Cursor, FenceReport, FenceState, Flavor, GtidState, SourceCaps};
@@ -12,7 +12,6 @@ use anyhow::{bail, Result};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Row, Value};
 use std::sync::Arc;
-use std::time::Instant;
 
 impl SourceConnection {
     async fn mysql<T>(
@@ -345,7 +344,7 @@ macro_rules! role_operation {
 
 impl RoleConn<SourceConnection> {
     pub(super) async fn ping(&mut self) -> Result<()> {
-        self.ping_at = Instant::now() + SRC_PING;
+        self.note_ping();
         self.run(async |c| c.ping().await).await
     }
 

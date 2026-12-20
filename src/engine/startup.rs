@@ -5,7 +5,6 @@ use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
-use crate::engine::build::seed_cache;
 use crate::engine::connect::{
     connect_meta, connect_source, connect_source_role, connect_wait, retry_src, role_opts,
     same_endpoint, server_identity, with_access_hint, HealBackoff, RoleConn, SourceConn,
@@ -20,7 +19,6 @@ use crate::engine::{
 use crate::lookback::Lookback;
 use crate::meta::{self, MetaStore, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::mv;
 use crate::otel;
 use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};

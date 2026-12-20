@@ -1,7 +1,7 @@
 //! the plan: parse, validate, replan, and the shape checks a version must pass before it serves.
 use crate::accumulate::{self, UnitSet, ViewDirty};
 use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, ImageMap, Position};
+use crate::binlog::{ImageMap, Position};
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::*;
 use crate::engine::{BuildKind, CaseClash, PlanTimedOut, RouteKind, RouteT, Version, WaitingFor};
