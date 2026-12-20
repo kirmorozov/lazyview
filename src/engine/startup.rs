@@ -7,8 +7,8 @@ use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::build::seed_cache;
 use crate::engine::connect::{
-    connect_source, connect_wait, retry_src, role_opts, same_endpoint, server_identity,
-    session_sql_mode, with_access_hint, SourceConn,
+    connect_meta, connect_source, connect_wait, retry_src, role_opts, same_endpoint,
+    server_identity, session_sql_mode, with_access_hint, HealBackoff, RoleConn, SourceConn,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
@@ -18,7 +18,7 @@ use crate::engine::{
     LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, Target, Version, Writes,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, SOURCE_TARGET};
+use crate::meta::{self, MetaStore, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::mv;
 use crate::otel;
@@ -70,14 +70,15 @@ pub(super) async fn run_engine(
         .and_then(|o| o.db_name().map(str::to_string))
         .unwrap_or_default();
     let r = async {
-        let Some((mut engine, start)) = Engine::start(cfg, metrics, shutdown, replica).await?
+        let Some((mut engine, start)) =
+            on_heap(|| Engine::start(cfg, metrics, shutdown, replica)).await?
         else {
             return Ok(());
         };
         let Some(start) = start else {
             return Ok(());
         };
-        engine.stream(start, shutdown).await
+        on_heap(|| engine.stream(start, shutdown)).await
     }
     .await;
     // The last spans go out on the exit path, bounded by a timeout so a collector that has gone
@@ -361,7 +362,8 @@ impl Engine {
             return Ok(None);
         };
         // From here on, every round trip on the query role runs while the source answers (#542).
-        let mut src = SourceConn::new(src, &query_opts, cfg.target_timeout, &metrics);
+        let peer = target::Opts::Mysql(query_opts.clone());
+        let mut src = SourceConn::new(src, peer, cfg.target_timeout, &metrics);
         let info = src.run(async |c| binlog::server_info(c).await).await?;
         info!(
             "connected to {} at {}:{}, schema `{schema}`",
@@ -380,8 +382,20 @@ impl Engine {
         else {
             return Ok(None);
         };
-        // From here on, every round trip on the metadata role runs while its endpoint answers (#549).
-        let mut meta_conn = SourceConn::new(meta_conn, &meta_opts, cfg.target_timeout, &metrics);
+        // From here on, every round trip on the metadata role runs while its endpoint answers (#549),
+        // and under the client-side answer deadline of #852: these are the control store's small
+        // bookkeeping statements (the position saves, the state rows, the definitions reads), and
+        // one whose answer does not come back within the engine's statement bound has lost that
+        // answer — the server answering fresh connections says nothing about it, and waiting on it
+        // is what held the engine loop for the kernel's retransmission limit (#852).
+        let meta_opts = target::Opts::Mysql(meta_opts);
+        let mut meta_conn = RoleConn::new(
+            MetaStore::Mysql(meta_conn),
+            meta_opts.clone(),
+            cfg.target_timeout,
+            &metrics,
+        )
+        .with_statement_deadline(cfg.target_timeout);
         // The read endpoint in effect (PR G): the server's own answers decide (§6), on the read
         // connection itself — grants, the wait function and the GTID state all answer through
         // it, in the server's own words; identity decides too (a reader that is the writer or
@@ -399,7 +413,8 @@ impl Engine {
                          DDL and the writes stay on the writer"
                         .to_string()
                 })?;
-            let mut ctrl = SourceConn::new(ctrl, &ctrl_opts, cfg.target_timeout, &metrics);
+            let peer = target::Opts::Mysql(ctrl_opts.clone());
+            let mut ctrl = SourceConn::new(ctrl, peer, cfg.target_timeout, &metrics);
             let winfo = ctrl.run(async |c| binlog::server_info(c).await).await?;
             if winfo.flavor != info.flavor {
                 bail!(
@@ -419,7 +434,10 @@ impl Engine {
                 .run(async |c| server_identity(c, info.flavor, None, 1).await)
                 .await?;
             let meta_id = meta_conn
-                .run(async |c| server_identity(c, info.flavor, None, 1).await)
+                .run(async |c| {
+                    let c = c.mysql("the source server's identity")?;
+                    server_identity(c, info.flavor, None, 1).await
+                })
                 .await?;
             if reader_id == meta_id {
                 bail!(
@@ -754,6 +772,9 @@ impl Engine {
             image_layouts,
             refused_layout,
             src,
+            // #845: the role starts free to connect; every failed connect from here arms the ladder
+            // and every one that goes through clears it.
+            src_heal: HealBackoff::default(),
             meta: meta_conn,
             targets,
             catalog: Catalog::default(),
@@ -811,6 +832,7 @@ impl Engine {
             set_held_logged: false,
             set_held_since: None,
             set_refusals: 0,
+            set_waits_abandoned: 0,
             in_txn: false,
             txn_foreign: false,
             persist_needed: false,
@@ -1340,17 +1362,44 @@ impl Engine {
         let (metrics, lock_wait_s, query_opts) =
             (&self.metrics, self.cfg.lock_wait_s, &self.query_opts);
         match &mut self.read_role {
-            Some(rr) => retry_src(metrics, what, &mut rr.ctrl, &rr.ctrl_opts, lock_wait_s, f).await,
-            None => retry_src(metrics, what, &mut self.src, query_opts, lock_wait_s, f).await,
+            // The read split's writer connection is its own endpoint: the query role's hold says
+            // nothing about it, so it keeps the ladder of `retry_src` itself.
+            Some(rr) => {
+                let dial = || connect_source(&rr.ctrl_opts, lock_wait_s, metrics);
+                retry_src(metrics, what, &mut rr.ctrl, dial, None, f).await
+            }
+            None => {
+                let dial = || connect_source(query_opts, lock_wait_s, metrics);
+                let heal = Some(&mut self.src_heal);
+                retry_src(metrics, what, &mut self.src, dial, heal, f).await
+            }
         }
     }
 
     /// Re-establishes the source-read connection after a connection-class error, or after a round
     /// trip gave it up because the source stopped answering ([`SourceConn`], #542): the one
     /// reconnect path of the query role, which also drops the verdicts made on the old connection.
+    ///
+    /// #845: it answers "not yet" while [`crate::engine::connect::HealBackoff`] holds the role. A
+    /// flush asks its fence before anything else, so with the source unreachable every turn of the
+    /// loop ended here, and a due full-mode view kept the flush deadline at `now`: one connect and
+    /// one WARN every 1.7 ms. The hold is the [`supervisor::Policy::CONNECT`] ladder, so an
+    /// unreachable source costs one connect and one first line, then a line per
+    /// [`crate::engine::connect::SRC_HEAL_LOG`] while the loop sleeps to the next attempt; a source
+    /// that answers again is never held.
     pub(super) async fn heal_src(&mut self) {
+        let now = Instant::now();
+        if self.src_heal.held(now) {
+            // Not a connect and not a line: the loop is awake at most once a second while the
+            // source is away (`flush_deadline`), and the attempts it does make are the ladder's.
+            // The beat stays, as it is at the end of every other path of this function: a caller
+            // that asks for a heal is telling the loop it is alive.
+            self.metrics.beat();
+            return;
+        }
         match connect_source(&self.query_opts, self.cfg.lock_wait_s, &self.metrics).await {
             Ok(c) => {
+                self.src_heal.healed();
                 Metrics::add(&self.metrics.src_heals, 1);
                 self.src.replace(c);
                 // The new connection probes the commit order again (and re-creates a dropped
@@ -1411,13 +1460,36 @@ impl Engine {
                 }
                 info!("reconnected to source database");
             }
-            Err(e) => warn!("source database still unreachable: {}", e.root_cause()),
+            Err(e) => {
+                // #845: the first failed connect of an outage is the WARN the operator needs; the
+                // ones under it are the same fact, so they ride the line above and the summary of
+                // the bound instead of burying it (2 949 identical lines in 33 s was the report).
+                // The ladder is armed from the moment the connect ANSWERED (refused), not from the
+                // moment it was dialled: an endpoint that hangs for the whole `CONNECT_TIMEOUT`
+                // would else arm a hold that had already expired on its way back, and the storm
+                // would return at one connect per timeout instead of one per step.
+                let r = self.src_heal.failed(Instant::now());
+                let root = e.root_cause();
+                if r.warn {
+                    warn!(
+                        "source database still unreachable: {root} (attempt {}, away {:?}, the \
+                         next connect is held {:?})",
+                        r.attempt, r.away, r.delay
+                    );
+                } else {
+                    debug!(
+                        "source database still unreachable: {root} (attempt {}, away {:?}, held \
+                         {:?}: the line above is this outage's record)",
+                        r.attempt, r.away, r.delay
+                    );
+                }
+            }
         }
         self.metrics.beat();
     }
 
     /// Re-opens the metadata connection after a connection-class error, or after a round trip gave
-    /// it up because its endpoint stopped answering ([`SourceConn`], #549): the one reconnect path
+    /// it up because its endpoint stopped answering ([`RoleConn`], #549): the one reconnect path
     /// of the metadata role, run by [`Self::meta_failed`]. Nothing leadership-related
     /// is settled here any more (review A-06): the lock died with this connection only while it
     /// rode it, and it does not any more. The lock's own task holds and re-confirms it on its own
@@ -1425,7 +1497,7 @@ impl Engine {
     /// refuses the position write of an instance whose epoch moved. `Ok(false)`: still
     /// unreachable, try again later.
     pub(super) async fn heal_meta(&mut self) -> Result<bool> {
-        let conn = connect_source(&self.meta_opts, self.cfg.lock_wait_s, &self.metrics).await;
+        let conn = connect_meta(&self.meta_opts, self.cfg.lock_wait_s, &self.metrics).await;
         self.metrics.beat();
         match conn {
             Ok(c) => {
@@ -1457,12 +1529,15 @@ impl Engine {
         // A start that cannot read its state fails; whoever supervises the process retries the
         // whole start.
         let fail_state = self.cfg.test_fail_state_read;
+        let (opts, wait, metrics) = (&self.meta_opts, self.cfg.lock_wait_s, &self.metrics);
         let states = retry_src(
-            &self.metrics,
+            metrics,
             "reading _lazyview_state (the served rebuild counters)",
             &mut self.meta,
-            &self.meta_opts,
-            self.cfg.lock_wait_s,
+            || connect_meta(opts, wait, metrics),
+            // The metadata role reconnects through `heal_meta`, which is not the policy of #845:
+            // this read is a start, where giving up early would turn a slow server into an exit.
+            None,
             |try_no, conn| {
                 Box::pin(async move {
                     if fail_state.is_some_and(|n| try_no <= n) {
@@ -1593,6 +1668,7 @@ impl Engine {
             let marked: Vec<String> = self
                 .meta
                 .run(async |c| {
+                    let c = c.mysql("the source's leftover view tables")?;
                     Ok(c.exec(
                         "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES \
                          WHERE TABLE_SCHEMA = ? AND TABLE_COMMENT LIKE ?",
@@ -1621,7 +1697,10 @@ impl Engine {
                 let (schema, metrics) = (&self.schema, &self.metrics);
                 let dropped = self
                     .meta
-                    .run(async |c| target::mysql::drop_table(c, schema, &table, metrics).await)
+                    .run(async |c| {
+                        let c = c.mysql("dropping a leftover view table")?;
+                        target::mysql::drop_table(c, schema, &table, metrics).await
+                    })
                     .await;
                 if let Err(e) = dropped {
                     warn!("dropping {table}: {e:#}");
@@ -1731,6 +1810,7 @@ impl Engine {
             // has failed yet, and a run without the hook never reads them.
             test_panics: Default::default(),
             whole_refusals: 0,
+            loud_global_read: false,
             replan_after: false,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,

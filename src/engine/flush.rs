@@ -191,8 +191,7 @@ impl Engine {
         };
         self.otel_batch = otel_flush.as_ref().and_then(otel::Span::trace_parent);
         let r = {
-            let flush = self.flush();
-            tokio::pin!(flush);
+            let mut flush = on_heap(|| self.flush());
             loop {
                 if !full && drained.full() {
                     full = true;
@@ -446,7 +445,7 @@ impl Engine {
                     // where it was, which is what lets the view whose reads did not change swap in
                     // place instead of rebuilding. The re-plan is the same call the binlog `QUERY`
                     // event reaches, so it is fallible the same way and its error aborts the flush.
-                    self.on_tables_changed(&tables, true, since).await?;
+                    on_heap(|| self.on_tables_changed(&tables, true, since)).await?;
                 }
                 Recheck::Lost { tables, why } => {
                     for t in &tables {
@@ -673,8 +672,19 @@ impl Engine {
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
+        //
+        // #845: a source whose connect is in the heal backoff holds it the same way, and for the
+        // same reason. The flush's first act is its visibility fence, so a flush woken while the
+        // source is unreachable applies nothing — it ends where it began, with the same trigger
+        // due — which is the loop that made 2 949 connects and WARN lines in 33 s. The hold is the
+        // ladder's deadline capped at `SRC_HEAL_WAKE` (`HealBackoff::wake`): the loop keeps its
+        // once-a-second beat, and the attempts it makes are the ladder's, not the loop's.
+        let hold = [self.leader_hold, self.src_heal.wake(now)]
+            .into_iter()
+            .flatten()
+            .max();
         let next = [urgent, batch, persist].into_iter().flatten().min();
-        match (next, self.leader_hold) {
+        match (next, hold) {
             (Some(d), Some(hold)) => Some(d.max(hold)),
             (None, hold) => hold,
             (d, None) => d,
@@ -745,7 +755,7 @@ impl Engine {
                             + self.cfg.visibility_delay.max(Duration::from_millis(50)) * 10,
                     )
                 };
-                if let Err(e) = self.reload_definitions().await {
+                if let Err(e) = on_heap(|| self.reload_definitions()).await {
                     // Read again once the metadata connection is back.
                     self.defs_dirty = true;
                     self.meta_failed(e, "reading _lazyview").await?;

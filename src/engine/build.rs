@@ -7,7 +7,7 @@ use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
-use crate::engine::fence::{is_leader_hold, leader_holds, LEADER_HOLD_WORDS};
+use crate::engine::fence::{is_leader_hold, leader_holds, LeaderHold, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
 use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
@@ -58,6 +58,19 @@ impl BuildDone {
             }
         }
     }
+}
+
+/// The build task's own refusal to start `{name}`: this instance's leadership lock is not
+/// confirmed, so the build is left to the instance that holds it. A typed [`LeaderHold`] so
+/// [`is_leader_hold`] classifies it by **type** (the fill's own refusal is [`crate::mv::fill_hold`],
+/// and the refresh supervisor's write ops ask the same gate through `supervisor::LeaderGate`), and
+/// `Display` is today's exact words so the state row and the log read the same as before. The
+/// engine's test `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds these words
+/// so this site cannot drift from the operator's wording.
+pub(super) fn build_hold(name: &str) -> anyhow::Error {
+    anyhow::Error::new(LeaderHold::said(format!(
+        "{LEADER_HOLD_WORDS}; the build of `{name}` is left to the instance that holds the lock"
+    )))
 }
 
 impl Engine {
@@ -1254,6 +1267,12 @@ impl Engine {
                 return;
             }
         }
+        // #593: the swaps the loop itself performs (the tail of one the build task or the swap
+        // task left, N-01/N-02) are the same swap population as theirs: their rename rides the
+        // loop's own target connection (`on_target`), not a supervisor write permit, so the pool
+        // gauge is as blind to them as it is to the tasks'. One hold for this loop's swap
+        // statements, released when no rename of this version can be issued any more.
+        let build_writes = self.metrics.hold_build_writes();
         for t in n.targets.clone() {
             if n.swapped.contains(&t) {
                 continue;
@@ -1430,6 +1449,9 @@ impl Engine {
                 }
             }
         }
+        // #593: no rename of this version is issued below this line, so the loop-side swap phase
+        // this loop charged ends here.
+        drop(build_writes);
         if n.swapped.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
             self.next_failed(i, n, e).await;
@@ -2059,7 +2081,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|n| n.done.is_some())
                 {
-                    self.finish_next(i).await;
+                    on_heap(|| self.finish_next(i)).await;
                     advanced = true;
                 }
             }
@@ -2245,6 +2267,11 @@ pub(super) async fn swap_task(
     // Targets that did not answer within their bound (#379): this report's failures, as in the
     // build task, rather than swaps handed to the binlog loop to wait on again.
     let mut failed = Vec::new();
+    // #593: a rename is a write to a target on a connection of this task's own, invisible to the
+    // write-pool gauge like the build's fill is. One hold for the task's swap phases — from here
+    // (the connects included, the way the write op holds its permit from admission) through the
+    // last rename — released when the task reports, never per target and never per statement.
+    let _build_writes = metrics.hold_build_writes();
     for (t, opts, schema, kind, check) in targets {
         // One panic boundary per target's rename: a `panic!` in the swap of one target is that
         // target's failure — the same arm a target that gave no answer lands in, "left to the
@@ -2487,9 +2514,10 @@ pub(super) async fn seed_cache(
     Ok(cache)
 }
 
-/// One round trip of a build to a source endpoint, `peer` (#531). A source is a MySQL-family server
-/// that [`connect_source`] dials the way [`target::Kind::connect`] dials a MySQL target: the same
-/// handshake bound and the same session setup. So the round trip runs under the rule a build
+/// One round trip of a build to a source endpoint, `peer` (#531), and of every role connection the
+/// engine keeps ([`super::connect::RoleConn::run`]). [`connect_source`] dials a MySQL-family
+/// endpoint the way [`target::Kind::connect`] dials a MySQL target: the same handshake bound and
+/// the same session setup. So the round trip runs under the rule a build
 /// statement on a target runs under ([`target::while_answering`], #379): for as long as `peer`
 /// answers a connect of its own, asked every `every`. A slow source is waited for, because a failed
 /// build starts again from the first row. A silent one fails the build: the task drops its
@@ -2500,7 +2528,7 @@ pub(super) async fn on_source<T>(
     metrics: &Metrics,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    target::while_answering(peer, target::Kind::Mysql, every, metrics, fut).await
+    target::while_answering(peer, peer.kind(), every, metrics, fut).await
 }
 
 /// No statement on a target can hold the task forever (#379). The task's report is what ends the
@@ -2582,6 +2610,19 @@ pub(super) async fn build_task(
         // named, compiled in every profile, unreachable while config refuses `postgres://`).
         refuse_postgres_at_build(source_family)?;
         let _permit = slots.acquire_owned().await?;
+        // #593: this build's target writes ARE writes of the instance even though they take no
+        // supervisor write permit — the shadow DDLs, every chunk of `mv::fill` and the swaps below
+        // ride connections of the task's own, so the write-pool gauge the at-rest predicate
+        // (#581) trusts never counts them and rest could be declared over a build mid-write in
+        // either supervisor mode. The hold runs from admission (here: the build is admitted, its
+        // next statements are its own, the same moment a flush op's permit begins for the flush)
+        // to the end of the swap loop below, where this task's last statement can still be
+        // outstanding — one hold per phase, never per chunk, statement or row; the release is the
+        // guard's drop, so a task that fails or is dropped mid-fill cannot leave a phantom count.
+        // It is deliberately held across the task's reads (probe, seed, the fill's streaming
+        // SELECT between chunks): what the rest proof must never miss is a phase that will issue
+        // another statement, exactly as the flush's op is counted while it reads the target.
+        let build_writes = metrics.hold_build_writes();
         if let Some(d) = test_delay {
             tokio::time::sleep(d).await;
         }
@@ -2697,13 +2738,7 @@ pub(super) async fn build_task(
                 debug!(view = %name, target = %spec.target,
                     "build fill held: the leadership lock does not allow new writes; the build is \
                      left to the instance that holds the lock");
-                failed.push((
-                    spec.target.clone(),
-                    anyhow::anyhow!(
-                        "{}; the build of `{name}` is left to the instance that holds the lock",
-                        LEADER_HOLD_WORDS
-                    ),
-                ));
+                failed.push((spec.target.clone(), build_hold(&name)));
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, target_timeout, Some(target_lock_wait), &metrics).await {
@@ -2916,6 +2951,11 @@ pub(super) async fn build_task(
                 }
             }
         }
+        // #593: this task's last statement is the rename of the swap loop above; from here it only
+        // closes connections, so the phase it charged to the build-writes gauge ends here (the
+        // report that ends the version follows, and any swap this build left to the engine charges
+        // its own hold in `swap_task` or the loop's tail).
+        drop(build_writes);
         // A connection whose statement got no answer is dropped, never asked to say goodbye: its
         // QUIT would wait behind that statement. The others close politely, within the target's
         // bound.

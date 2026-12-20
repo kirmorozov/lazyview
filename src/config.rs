@@ -428,7 +428,12 @@ pub struct Config {
     /// once per interval at most. 0 = as soon as possible.
     pub full_refresh_interval: Duration,
     /// Upper bound for one write round-trip to a target (an unresponsive target must not stall
-    /// the binlog loop).
+    /// the binlog loop). Since #852 it is also the client-side **answer deadline** of one
+    /// metadata-role (control store) statement: a position save, state row, definitions read or
+    /// start check whose answer does not come back on its own connection within this bound is a
+    /// lost answer — an error to retry on a new connection, never a wait (the liveness probe of
+    /// the old rule asks the server whether **it** answers, which a dead statement's connection
+    /// cannot influence; see `engine::connect::SourceConn::with_statement_deadline`).
     pub target_timeout: Duration,
     /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (default [`DEFAULT_TARGET_LOCK_WAIT_MS`], floor 1000): the
     /// bound on one **row-lock wait** of a target write session (#416). A target whose rows another

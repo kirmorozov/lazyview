@@ -161,6 +161,12 @@ pub struct ViewRow {
     /// `_lazyview_state.route`: `dedup | viewplan | recompute | full`.
     pub route: String,
     pub whole_view_refreshes: u64,
+    /// The same counter per 1,000 committed transactions of the current engine's life (#357).
+    /// `None` when the check had too few transactions to judge a rate at all
+    /// ([`FULL_REFRESH_MIN_TXNS`]): the report says so rather than showing a `0.0` that never
+    /// measured anything. Only a `mode = full` view carries a rate; an incremental view's whole
+    /// refreshes are the F5 rule's, not a rate question.
+    pub whole_view_refreshes_per_1k: Option<f64>,
     /// `last_whole_view_refresh` of `/stats` (`src/stats.rs:337`): the reason and unix time of the
     /// last whole-view refresh. The F5 rule reads it (a refresh the engine explains with a
     /// documented reason no chaos event owns is not a failure), and the report keeps it: it is
@@ -487,18 +493,20 @@ impl Report {
             );
         }
         s.push_str(
-            "\n## views\n\n| view | target | mode | route | whole_view_refreshes | ids_pending \
-             | cascade_cached_rows |\n|---|---|---|---|---|---|---|\n",
+            "\n## views\n\n| view | target | mode | route | whole_view_refreshes | rebuilds/1k \
+             txns | ids_pending | cascade_cached_rows |\n|---|---|---|---|---|---|---|---|\n",
         );
         for v in &self.views {
             let _ = writeln!(
                 s,
-                "| {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} |",
                 v.name,
                 v.target,
                 v.mode,
                 v.route,
                 v.whole_view_refreshes,
+                v.whole_view_refreshes_per_1k
+                    .map_or("-".to_string(), |r| format!("{r:.1}")),
                 v.ids_pending,
                 v.cascade_cached_rows
             );
@@ -549,6 +557,7 @@ impl Report {
             "views": self.views.iter().map(|v| serde_json::json!({
                 "name": v.name, "target": v.target, "mode": v.mode, "route": v.route,
                 "whole_view_refreshes": v.whole_view_refreshes,
+                "whole_view_refreshes_per_1k": v.whole_view_refreshes_per_1k,
                 "last_whole_view_refresh": v.last_whole_view_refresh,
                 "ids_pending": v.ids_pending,
                 "cascade_cached_rows": v.cascade_cached_rows,
@@ -595,7 +604,7 @@ pub fn set_writers(writers: &[watch::Sender<bool>], stop: bool) {
 ///   section of `docs/views.md`). The paced writers delete parent rows at any time, so no event
 ///   owns these.
 /// * `build on a target that was down` — a target that came back is rebuilt as a whole
-///   (`docs/operations.md:248`, "a target rebuilt after it was down"); the `TargetDown` event has
+///   (`docs/operations.md:667`, "a target rebuilt after it was down"); the `TargetDown` event has
 ///   restarted the engine by then, and a restart resets the per-view counters and empties the
 ///   ledger, so that event cannot have approved it.
 ///
@@ -631,6 +640,92 @@ pub const UNOWNED_REASONS: [&str; 2] = [
 /// named (`w_chain_a@source = 1`, last reason `new version: …`), and it stays a failure.
 pub const WAVE_REASONS: [&str; 1] =
     ["new version: definition, targets or source schema changed, or rebuild requested"];
+
+/// #357: the flushes a check window must contain before [`Ledger::judge_full_rate`] compares a
+/// `mode = full` view's rebuilds with them. A window of one or two flushes proves nothing about a
+/// rate — the harness's own closing checks and the tail of a run are like that — so they are
+/// reported as unjudged instead of judged against a bound with no denominator.
+pub const FULL_REFRESH_MIN_FLUSHES: u64 = 10;
+
+/// #357: the committed transactions the same window must contain to be judged. The bound is a
+/// rate, and a rate over 3 transactions is the noise of one statement; the number of transactions
+/// is also what makes the window's rebuilds comparable between runs of different write rates,
+/// which is how #357's `168.8 per 1k txns` was compared at all.
+pub const FULL_REFRESH_MIN_TXNS: u64 = 200;
+
+/// #357: the rebuilds a judged window may show above what it accounts for. Three, for the three
+/// ways a rebuild legitimately crosses a window's edge: the first build of a view whose engine
+/// started inside the window, the rebuild already running when the window closed, and the one the
+/// writers' pause at the head of the check let finish. None of them is a rate, and a bound that
+/// counted them as one would fail a healthy run.
+pub const FULL_REFRESH_SLACK: u64 = 3;
+
+/// The window [`Ledger::judge_full_rate`] opened at the previous check, for one `mode = full`
+/// view: the three counters it compares, plus the bar the ledger held then, so the second reading
+/// is a difference and not a cumulative number.
+#[derive(Debug, Clone, Copy)]
+struct FullWindow {
+    /// `whole_view_refreshes` of `/stats` (cumulative since the engine started).
+    refreshes: u64,
+    /// The engine's `flushes` counter.
+    flushes: u64,
+    /// `PacedWriters::txns` when the check read the counters.
+    txns: u64,
+    /// [`Ledger::bar`] of the same view: what the events had approved at that moment.
+    bar: u64,
+}
+
+/// What the judged windows of one `mode = full` view add up to over the run, for the report's rate
+/// row and for the two-in-a-row rule of [`Ledger::judge_full_rate`]. The run's engine starts are all
+/// in it: each window is a difference inside one start (see [`Ledger::clear`]).
+#[derive(Debug, Default, Clone)]
+struct FullRateTotals {
+    /// Rebuilds of judged windows.
+    rebuilds: u64,
+    /// Flushes of judged windows.
+    flushes: u64,
+    /// Committed transactions of judged windows.
+    txns: u64,
+    /// Windows judged at all.
+    windows: u64,
+    /// Judged windows that were over the bound, and the length of the current run of them: only
+    /// the second one in a row fails (see [`Ledger::judge_full_rate`]).
+    violations: u64,
+    streak: u64,
+    /// The highest rebuilds-per-flush any judged window of this view showed.
+    peak_per_flush: f64,
+    /// What the last reading of this view said, judged or not: the report row carries it, so a run
+    /// whose windows were all unjudgeable says why instead of looking like a rate of zero.
+    last: String,
+}
+
+/// What [`Ledger::judge_full_rate`] made of one `mode = full` view in one check window (#357).
+#[derive(Debug, Clone)]
+pub enum FullRate {
+    /// The window says nothing about the view's rate; `why` is the reason (the first check of an
+    /// engine, a restarted engine, a window a chaos event or a source outage is in, or a window
+    /// too quiet for a rate to mean anything). The report keeps the reason where a number would
+    /// otherwise pretend it had measured something.
+    Unjudged(String),
+    /// Judged, and every rebuild is accounted for.
+    Ok {
+        rebuilds: u64,
+        flushes: u64,
+        approved: u64,
+        per_1k: f64,
+    },
+    /// Judged, and the view rebuilt more times than the window can account for. `consecutive` is
+    /// how many judged windows in a row have been over the bound: the second is the failure, the
+    /// first is the report (a single one is a lag catch-up landing late, a storm is every window).
+    Over {
+        rebuilds: u64,
+        flushes: u64,
+        approved: u64,
+        allowed: u64,
+        per_1k: f64,
+        consecutive: u64,
+    },
+}
 
 /// `20261116`-style seconds since the epoch, the clock `last_whole_view_refresh.at` is written in
 /// (`src/stats.rs:337`, `src/engine/build.rs:214`), so a wave window and a refresh time are
@@ -681,6 +776,17 @@ pub struct Ledger {
     /// `view@target` → the beyond-bar refreshes whose witness record a [`Self::judge`] actually
     /// read moving. The pass line is `count <= bar + witnessed[key]`.
     witnessed: HashMap<String, u64>,
+    /// #357: `view@target` → the counters the previous [`Self::judge_full_rate`] read, so the next
+    /// reading is a difference. Only `mode = full` views are in it.
+    full_seen: HashMap<String, FullWindow>,
+    /// #357: `view@target` → what the run's judged windows add up to, for the report's rate row and
+    /// the two-in-a-row rule. Unlike the rest of the ledger this **survives [`Self::clear`]** on
+    /// purpose: every number in it is a difference the rule took between two checks of one engine
+    /// start (the window that crosses a restart is never judged), so the starts of a run add up into
+    /// a measurement of the run. Clearing it with the engine would report the last start of a long
+    /// run as if it were the run: an hour with five starts and sixteen checks came out of that as
+    /// "2 judged window(s)".
+    full_rate: BTreeMap<String, FullRateTotals>,
 }
 
 impl Ledger {
@@ -696,12 +802,16 @@ impl Ledger {
     }
 
     /// A fresh engine: its counters start at zero, so every approval earned against the old ones
-    /// is meaningless, and so is any wave the old engine was still landing.
+    /// is meaningless, and so is any wave the old engine was still landing. The difference base of
+    /// #357's rate rule goes with them, for the same reason — the new engine's zeros would be read as
+    /// a counter that went down. Its **totals do not**: they are sums of differences taken inside
+    /// one start, and the report row that reads them describes the run, not the last engine of it.
     pub fn clear(&mut self) {
         self.bars.clear();
         self.wave = None;
         self.seen.clear();
         self.witnessed.clear();
+        self.full_seen.clear();
     }
 
     /// The `SourceDdl` event's burst has fired at `since`: from now, a documented whole-view
@@ -734,6 +844,217 @@ impl Ledger {
             Some(w) => w.owned.contains(key) && at >= w.since && now <= w.until && now >= w.since,
             None => false,
         }
+    }
+
+    /// Is a `SourceDdl` event's rebuild wave open right now? The rate rule of
+    /// [`Self::judge_full_rate`] declines to judge while one is: the wave is exactly the window in
+    /// which rebuilds land that no flush of this window started.
+    pub fn wave_open(&self) -> bool {
+        self.wave.is_some()
+    }
+
+    /// #357: the whole-view rebuild RATE of one `mode = full` view, over the check window that
+    /// closed at this call.
+    ///
+    /// The rule is the one `docs/views.md:355-361` states as behaviour: a rebuild starts **at most
+    /// once per `LAZYVIEW_FULL_REFRESH_MS`**, "measured from the start of the previous one", and
+    /// only a round of the flush loop starts it (`src/engine/refresh.rs:407-472`: `live_begin` is
+    /// reached from the flush path alone, and the `Mode::Full` arm starts a build only when no
+    /// build is in flight and [`full_due`](../../src/engine/slots.rs) says so). The test harness
+    /// runs the soak with `LAZYVIEW_FULL_REFRESH_MS=0` — `tests/common/mod.rs:1061-1066`, "many
+    /// engines run in one process: the default cadence would leave them stale at check time" — so
+    /// the cadence is open and the *only* thing left pacing the rebuilds is the flush loop itself.
+    /// Hence the invariant this asserts, in the units the flush loop is measured in:
+    ///
+    /// ```text
+    /// rebuilds(window) <= flushes(window) + what the run's events approved + SLACK
+    /// ```
+    ///
+    /// which is what "no rebuild without a flush to start it" says in counters. It is deliberately
+    /// NOT a bound per transaction or per second: the rate at which a healthy engine rebuilds a
+    /// full-mode view at cadence `0` is the rate at which it flushes, and that is a function of the
+    /// host (the 168.8/1k of the red run of #357 is 0.72 rebuilds per flush, the same shape as the
+    /// 0.17–0.28 the Nov-21 baselines show, only with a faster build behind it), so any absolute
+    /// rate bound is a host-speed bound wearing a correctness assertion — the kind that gets
+    /// loosened the first time the CI box is busy. Rebuilds that outrun flushes are not host speed:
+    /// they are a `full_again`-style re-post that never settles, a build that re-arms itself with
+    /// no source change behind it, or the per-event rebuild the gate is there to prevent.
+    ///
+    /// A window is judged only when it can carry a rate at all ([`FULL_REFRESH_MIN_FLUSHES`],
+    /// [`FULL_REFRESH_MIN_TXNS`], no event in flight, `quiet` from the caller, and no engine
+    /// restart inside it — `/stats` counters are per engine start, so a restart makes a difference
+    /// of two readings meaningless rather than a false red). Each reading closes the previous
+    /// window whether it was judged or not, so an unjudged window is dropped and never waits to be
+    /// explained by the next one.
+    ///
+    /// One window over the bound is reported; the **second consecutive one fails** the run. A
+    /// single over-bound window has a benign reading the rule must not chase — the catch-up of a
+    /// target that came back (`lag_build`, `docs/operations.md:667` "a target rebuilt after it was
+    /// down"), whose streamed builds land in the window *after* the event that caused them, past
+    /// the moment the event read its own numbers and raised its bars. A storm is not like that: it
+    /// is over the bound in every window the run has.
+    pub fn judge_full_rate(
+        &mut self,
+        key: &str,
+        refreshes: u64,
+        flushes: u64,
+        txns: u64,
+        quiet: bool,
+    ) -> FullRate {
+        let bar = self.bar(key);
+        let prev = self.full_seen.insert(
+            key.to_string(),
+            FullWindow {
+                refreshes,
+                flushes,
+                txns,
+                bar,
+            },
+        );
+        let Some(p) = prev else {
+            return self.full_unjudged(key, "first check of this engine");
+        };
+        if refreshes < p.refreshes || flushes < p.flushes || txns < p.txns {
+            return self.full_unjudged(
+                key,
+                "the engine restarted inside the window, and /stats counters are per start",
+            );
+        }
+        if !quiet || self.wave_open() {
+            return self.full_unjudged(key, "a chaos event or a source outage is in this window");
+        }
+        let rebuilds = refreshes - p.refreshes;
+        let window_flushes = flushes - p.flushes;
+        let window_txns = txns - p.txns;
+        let approved = bar - p.bar;
+        if window_flushes < FULL_REFRESH_MIN_FLUSHES || window_txns < FULL_REFRESH_MIN_TXNS {
+            return self.full_unjudged(
+                key,
+                format!("only {window_flushes} flushes and {window_txns} committed transactions"),
+            );
+        }
+        let per_1k = rebuilds as f64 * 1000.0 / window_txns as f64;
+        let allowed = window_flushes + approved + FULL_REFRESH_SLACK;
+        let t = self.full_rate.entry(key.to_string()).or_default();
+        t.rebuilds += rebuilds;
+        t.flushes += window_flushes;
+        t.txns += window_txns;
+        t.windows += 1;
+        t.peak_per_flush = t
+            .peak_per_flush
+            .max(rebuilds as f64 / window_flushes as f64);
+        if rebuilds > allowed {
+            t.violations += 1;
+            t.streak += 1;
+            t.last = format!(
+                "over the bound: {rebuilds} rebuilds in {window_flushes} flushes, {allowed} allowed"
+            );
+            FullRate::Over {
+                rebuilds,
+                flushes: window_flushes,
+                approved,
+                allowed,
+                per_1k,
+                consecutive: t.streak,
+            }
+        } else {
+            t.streak = 0;
+            t.last = format!("{rebuilds} rebuilds in {window_flushes} flushes");
+            FullRate::Ok {
+                rebuilds,
+                flushes: window_flushes,
+                approved,
+                per_1k,
+            }
+        }
+    }
+
+    /// Records why a window of `key` could not be judged, and returns that verdict. The reason ends
+    /// up in the report row of [`Self::full_refresh_row`]: a run whose windows were all unjudgeable
+    /// must say why, not look like a view that rebuilt nothing.
+    fn full_unjudged(&mut self, key: &str, why: impl Into<String>) -> FullRate {
+        let why: String = why.into();
+        self.full_rate.entry(key.to_string()).or_default().last = why.clone();
+        FullRate::Unjudged(why)
+    }
+
+    /// The rate of one `mode = full` view over the windows [`Self::judge_full_rate`] judged, or
+    /// `None` when none of them was. The report's per-view column reads this rather than the last
+    /// window's number: a row of the run's `## views` table is a statement about the run.
+    pub fn full_rate_per_1k(&self, key: &str) -> Option<f64> {
+        let t = self.full_rate.get(key)?;
+        if t.windows == 0 {
+            return None; // nothing judged: the rate of the unjudged windows is not a measurement
+        }
+        Some(if t.txns > 0 {
+            t.rebuilds as f64 * 1000.0 / t.txns as f64
+        } else {
+            0.0
+        })
+    }
+
+    /// The `## views` companion row of [`Self::judge_full_rate`]: the rate each `mode = full` view
+    /// of the run actually ran at, over every window the rule judged, across the run's engine starts.
+    /// It reports and
+    /// never gates — a window over the bound twice in a row is a failed check inside
+    /// [`check_once`], and a run that only ever met unjudged windows says so here rather than
+    /// showing a rate of nothing.
+    pub fn full_refresh_row(&self) -> Check {
+        // `full_rate` is a BTreeMap, so the rows come out in view order and the report is stable.
+        let judged: Vec<String> = self
+            .full_rate
+            .iter()
+            .filter(|(_, t)| t.windows > 0)
+            .map(|(key, t)| {
+                // Both normalizations #357 was written in: per 1k transactions, the unit the issue
+                // used, and per flush, the one that does not move with the host's speed.
+                let per_flush = if t.flushes > 0 {
+                    t.rebuilds as f64 / t.flushes as f64
+                } else {
+                    0.0
+                };
+                format!(
+                    "{key}: {:.1} whole-view rebuilds per 1k txns over {} judged window(s) \
+                     ({} rebuilds in {} flushes, {:.2} per flush, peak {:.2} per flush, {} over \
+                     the bound)",
+                    if t.txns > 0 {
+                        t.rebuilds as f64 * 1000.0 / t.txns as f64
+                    } else {
+                        0.0
+                    },
+                    t.windows,
+                    t.rebuilds,
+                    t.flushes,
+                    per_flush,
+                    t.peak_per_flush,
+                    t.violations,
+                )
+            })
+            .collect();
+        if !judged.is_empty() {
+            return Check::reported("full_refresh_rate", judged.join(" · "));
+        }
+        // Nothing was ever judged: say what the last reading of each view could not get past, so a
+        // reader can tell "every window had an event in it" from "this run barely flushed".
+        let mut why: Vec<&str> = Vec::new();
+        for t in self.full_rate.values() {
+            if !t.last.is_empty() && !why.contains(&t.last.as_str()) {
+                why.push(t.last.as_str());
+            }
+        }
+        let why = if why.is_empty() {
+            String::new()
+        } else {
+            format!("{}; ", why.join("; "))
+        };
+        Check::reported(
+            "full_refresh_rate",
+            format!(
+                "no check window of this engine was judgeable ({why}a window needs \
+                 {FULL_REFRESH_MIN_FLUSHES} flushes and {FULL_REFRESH_MIN_TXNS} committed \
+                 transactions, and none of a chaos event, a source outage or an engine restart)"
+            ),
+        )
     }
 
     /// The F5 verdict for one incremental view: does its counter pass? `Ok` says why (an empty
@@ -858,7 +1179,22 @@ pub async fn quiesce_and_check(
         .pause()
         .await
         .with_context(|| format!("'{what}': pausing the writers for the check"))?;
-    let out = check_once(ctx, eng, src, targets, specs, ledger, attribution, what).await;
+    // #357: the run's committed transactions, read once the writers have joined, so the number the
+    // rate rule divides by is the number of transactions of the window it describes.
+    let txns = writers.txns();
+    let out = check_once(
+        ctx,
+        eng,
+        src,
+        targets,
+        specs,
+        ledger,
+        attribution,
+        txns,
+        running,
+        what,
+    )
+    .await;
     if running {
         writers.resume();
     }
@@ -874,6 +1210,8 @@ async fn check_once(
     specs: &[ViewSpec],
     ledger: &mut Ledger,
     attribution: &mut Attribution,
+    txns: u64,
+    writers_running: bool,
     what: &str,
 ) -> Result<CheckRow> {
     let t = Instant::now();
@@ -920,7 +1258,7 @@ async fn check_once(
     // reason no event of this run can own ([`UNOWNED_REASONS`]), or a reason the `SourceDdl` event
     // in flight owns for this view while its wave is open ([`WAVE_REASONS`]). A `new version: …`
     // no event owns, or a moved counter with no refresh behind it to read, is named and fails.
-    let views = view_rows(eng, src, specs).await?;
+    let mut views = view_rows(eng, src, specs).await?;
     let now = unix_now();
     let mut refreshers: Vec<String> = Vec::new();
     let mut explained: Vec<String> = Vec::new();
@@ -948,6 +1286,62 @@ async fn check_once(
     // run may own a `supervisor_zombie_kills` rise, and the row says which one.
     let counters = counters(eng, &Snapshot::default());
     let budget = budget_problems(&counters, attribution, unix_now());
+    // (5b) #357: the whole-view rebuild RATE of every `mode = full` view, over the window this
+    // check closes. F5 asks whether an incremental view ever rebuilt; this asks the other question,
+    // how often the views that rebuild by design did it — the number #357 was opened for (168.8
+    // rebuilds per 1k txns of one mysql84 run, against 0.6–2.5 of the reference runs). What it
+    // asserts is not that number but the invariant underneath it: every rebuild of a full-mode
+    // view is started by a round of the flush loop, so the window's rebuilds cannot outrun the
+    // window's flushes ([`Ledger::judge_full_rate`] for the rule, its reasons and its tolerances).
+    // A window with an event, an outage or a restart in it is not judged, and neither is one too
+    // quiet to carry a rate.
+    //
+    // The flush count comes from the engine's own `Snapshot`, not from [`counters`]: that table is
+    // the seven budget counters the check gates on, and reading a name it does not carry through
+    // [`counter`] answers `0` — which here would have quietly unjudged every window of every run.
+    let flushes = eng.snapshot().flushes;
+    let quiet = writers_running && attribution.outages.iter().all(|o| o.ended.is_some());
+    let mut rate_notes: Vec<String> = Vec::new();
+    let mut rate_problems: Vec<String> = Vec::new();
+    for v in views.iter_mut() {
+        if !v.mode.eq_ignore_ascii_case("full") {
+            continue; // an incremental view's whole refreshes are F5's, not a rate question
+        }
+        let key = format!("{}@{}", v.name, v.target);
+        match ledger.judge_full_rate(&key, v.whole_view_refreshes, flushes, txns, quiet) {
+            FullRate::Unjudged(why) => rate_notes.push(format!("{key} {why}")),
+            FullRate::Ok { .. } => {}
+            FullRate::Over {
+                rebuilds,
+                flushes: window,
+                approved,
+                allowed,
+                per_1k,
+                consecutive,
+            } => {
+                let named = format!(
+                    "the full-mode view {key} rebuilt {rebuilds} times in the {window} flushes of \
+                     this window ({per_1k:.1} per 1k txns), where {window} flushes, {approved} \
+                     refreshes the events approved and {FULL_REFRESH_SLACK} slack account for at \
+                     most {allowed}"
+                );
+                // One window over the bound is the report, the second in a row the failure: the
+                // streamed builds a target does on its way back up (`lag_build`) land one window
+                // after the event that caused them, when its bars are already read. A rate that is
+                // not that is over the bound in every window of the run.
+                if consecutive >= 2 {
+                    rate_problems.push(format!(
+                        "{named}, {consecutive} judged windows over it in a row"
+                    ));
+                } else {
+                    rate_notes.push(format!("{named}, first window over the bound"));
+                }
+            }
+        }
+        // The column of the `## views` table is the run's rate over the windows the rule judged, not
+        // this window's — that table describes the run, and the window's own number is in the note.
+        v.whole_view_refreshes_per_1k = ledger.full_rate_per_1k(&key);
+    }
     // (6) lag, (7) memory, (8) the log scan (this engine's current log; the soak keeps every
     // start's path in a Vec and scans them all, S3.4).
     let lag = lag_sample(&mut sc, eng).await?;
@@ -971,11 +1365,17 @@ async fn check_once(
             .map(|v| format!("incremental view did a whole-view refresh: {v}")),
     );
     problems.extend(budget.problems);
+    problems.extend(rate_problems);
     problems.extend(
         unexpected_warns
             .iter()
             .map(|w| format!("unexpected WARN: {w}")),
     );
+    let rate_note = if rate_notes.is_empty() {
+        String::new()
+    } else {
+        format!("; full-mode rates: {}", rate_notes.join(", "))
+    };
     let explained_note = if explained.is_empty() {
         String::new()
     } else {
@@ -1004,7 +1404,7 @@ async fn check_once(
     }
     let detail = format!(
         "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {}{}, \
-         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}, {} ms",
+         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}, {} ms",
         views.len(),
         rechecks,
         counter(&counters, "full_rebuilds"),
@@ -1089,6 +1489,9 @@ pub async fn view_rows(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<Vec
             mode: r[2].clone().unwrap_or_default(),
             route: r[3].clone().unwrap_or_default(),
             whole_view_refreshes: vs.whole_view_refreshes,
+            // The rate is the check's, not the row's: it needs the run's transaction count, which
+            // only [`check_once`] has. It fills this for every `mode = full` view.
+            whole_view_refreshes_per_1k: None,
             last_whole_view_refresh: vs.last_whole_view_refresh.clone(),
             ids_pending: vs.ids_pending,
             cascade_cached_rows: vs.cascade_cached_rows,

@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::coord;
 use crate::engine::indexes::decl_fingerprint;
 use crate::lookback::Lookback;
+use crate::meta::MetaStore;
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout};
 use crate::otel;
@@ -57,9 +58,10 @@ mod stream;
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
 pub(crate) mod sweep;
 
-use self::connect::SourceConn;
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
+use self::connect::{HealBackoff, RoleConn, SourceConn};
 use self::fence::ExecutedRenders;
+pub(crate) use self::fence::LeaderHold;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
 
@@ -552,6 +554,13 @@ struct Slot {
     /// error in the view's state row), while a refused read never began, cost nothing, and says
     /// something an operator reads differently — the bound is acting, the view is not failing.
     whole_refusals: u32,
+    /// Whether this engine has already said [`crate::engine::sweep::note_whole_read_size`]'s line for
+    /// this view: the shape that makes it true is a property of the definition, and a Global view is
+    /// marked whole by any change of its tables, so a line per refresh would put a WARN behind every
+    /// binlog event of a busy view. Per slot, not per process, because a process runs several engines
+    /// (a test, a canary, a restart in place) and each of them owes the line to its own operator
+    /// again; per view, because the frequency is the counters' job and this line is the fact.
+    loud_global_read: bool,
     /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
     replan_after: bool,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
@@ -1321,7 +1330,7 @@ struct Engine {
     /// The read endpoint in effect; `None` = today (see [`ReadRole`]).
     read_role: Option<ReadRole>,
     /// The metadata role: the catalog writes, the fencing epoch, the leadership lock.
-    meta_opts: Opts,
+    meta_opts: target::Opts,
     /// The binlog dump role: the one connection that reads the stream.
     binlog_opts: Opts,
     schema: String,
@@ -1350,9 +1359,14 @@ struct Engine {
     /// Source reads: lookups, refresh SELECTs, catalog. Every round trip runs while the source
     /// answers ([`SourceConn`], #542).
     src: SourceConn,
+    /// #845: the query role's connect backoff — who may dial [`Engine::heal_src`], and what it is
+    /// allowed to log while the source is away. `flush_deadline` reads it, so an unreachable source
+    /// costs the loop one wake a second and one connect per step of the ladder instead of one of
+    /// each per turn of the loop (the measured storm: 589 attempts in a second).
+    src_heal: HealBackoff,
     /// The metadata role: the position saves, the state rows, the definitions reads. Every round
-    /// trip runs while its endpoint answers ([`SourceConn`], #549).
-    meta: SourceConn,
+    /// trip runs while its endpoint answers ([`RoleConn`], #549).
+    meta: RoleConn<MetaStore>,
     targets: BTreeMap<String, Target>,
     catalog: Catalog,
     slots: Vec<Slot>,
@@ -1497,6 +1511,14 @@ struct Engine {
     /// Consecutive refused rewrites since the row last moved — kept for the log line, so a leg read
     /// off its own log can say how many intervals the price held and which decision broke the hold.
     set_refusals: u32,
+    /// Whole-row saves the loop gave up on because the link did not carry them inside
+    /// [`crate::engine::lag::set_write_hold_wait`] (#658): the bound sent a statement the price had
+    /// refused, and the loop waited for it only as long as one save may overrun its cadence — doubled
+    /// per attempt, which is what this count counts. Cleared when a save lands, like
+    /// [`Self::set_refusals`], because the escalation is per owed set. Kept for the same reason as
+    /// [`Self::set_refusals`] — the difference between a row that lags and a run that froze is in
+    /// these numbers, and a stall read off a leg's log should name the rule that bounded it.
+    set_waits_abandoned: u32,
     in_txn: bool,
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,

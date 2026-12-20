@@ -680,6 +680,14 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   peer stopped answering while a long statement ran …` at WARN and retried with backoff, and the
   loop replaces its source connection on its next turn (`reconnected to source database` at INFO,
   or `source database still unreachable` at WARN, then again every 30 s while the silence lasts).
+  An endpoint that refuses connects outright is held by the same rule and the same ladder: the
+  query role's connects belong to one policy — `Engine::src_heal` holds them to `Policy::CONNECT`
+  ([`src/supervisor.rs`](../src/supervisor.rs)), 1 s doubling to 30 s and jittered, priced at
+  [health endpoints](operations.md#health-endpoints) — so an outage costs one WARN and then one
+  line per 30 s rather than one line per turn of the flush loop, and the loop waits out the hold
+  without losing its beat (#845: 2 949 connects and 2 949 WARN lines in 33 s was what no policy
+  meant; the case that pins it is `reg_unreachable_source_lets_the_flush_sleep` in
+  [`tests/regressions/availability.rs`](../tests/regressions/availability.rs)).
   What the view owes stays buffered meanwhile and the loop keeps running — it still answers
   [`/livez`](operations.md#health-endpoints), stops when asked, and picks up where it was once the
   source answers again, with no restart.

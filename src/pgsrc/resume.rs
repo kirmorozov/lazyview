@@ -24,14 +24,22 @@
 //!   history and gets no query.
 //!
 //! The saved side is the `[g=…]` carried field of the cursor text (PR H1's grammar,
-//! [`crate::source::postgres::cursor`]): `system_identifier:database`, with the optional trailing
-//! `timeline=<N>` a promoted writer appends. **What the saved cursor holds today:** the cluster
-//! identity and the database — the timeline is NOT saved yet (no PG cursor row has been written by
-//! a live engine at all; the config still refuses PostgreSQL sources until S5d-2, and the row that
-//! has to save it is `_lazyview_status.binlog_cursor`, the `TEXT` column
-//! [`crate::meta::postgres::save_position_sql`] writes). Nothing here adds the timeline to the
-//! saved side: the [verdict] simply cannot fire its branch rule for a saved cursor that carries no
-//! timeline, and says so rather than guessing one.
+//! [`crate::source::postgres::cursor`]): `system_identifier:database:timeline=<N>`. A stream writes
+//! all three: [`crate::pgsrc::stream::PgReader::connect`] reads them once per stream start on the
+//! session that will stream ([`facts_of`], so one `IDENTIFY_SYSTEM` round trip and no more), and
+//! [`ClusterIdentity::cursor_text`] renders every position that stream confirms into the text the meta
+//! store holds (`_lazyview_status.binlog_cursor`, the `TEXT` column
+//! [`crate::meta::postgres::save_position_sql`] writes). The first build's cursor is spelled the
+//! same way, from the facts of the session that exported its snapshot
+//! ([`crate::pgsrc::build::ExportedSnapshot::cursor`]).
+//!
+//! Carrying the timeline is what makes the branch rule fire at all, and it is safe to carry: the
+//! field is never ordered and never hashed (`Cursor`'s `Ord`, `Eq` and `Hash` ignore the carried
+//! text, pinned by `identity_survives_a_timeline_change`), and a newer timeline is not a stop by
+//! itself — the [verdict] judges it by its branch point, so the promote that inherited the saved
+//! position's WAL goes ON. A cursor that carries no identity at all is the other case: nothing can
+//! be judged from it, so it stops ([`ServerIdentity::Unproven`]) rather than resuming on the
+//! operator's trust.
 //!
 //! The decision (each line has its own lib test):
 //!
@@ -65,6 +73,10 @@ use crate::source::Cursor;
 /// the [verdict] must be able to tell "the cursor says it" from "the cursor never said it" —
 /// H1's grammar stores what the writer had and refuses to invent the rest
 /// ([`crate::source::postgres::cursor::parse`]).
+///
+/// This is also what [`crate::pgsrc::stream::ResumeFrom::Saved`] carries: a resume asks the guard
+/// with the whole claim, not with the LSN alone, so the two checks at
+/// [`crate::pgsrc::stream::PgReader::connect`] see the same text the meta store holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
     /// The saved LSN — the position the stream had confirmed before it stopped.
@@ -76,9 +88,12 @@ pub struct Saved {
     /// slot is per-database, so a wrong database shows up as a missing slot — a question of
     /// [`super::slot`], not of this module.
     pub database: Option<String>,
-    /// The `timeline=` part of the carried field, if a writer ever put one there. Nothing does
-    /// today (module doc), which is why the branch rule has an arm for it and no live cursor
-    /// reaches it yet.
+    /// The `timeline=` part of the carried field: the branch this position was written on, as the
+    /// streaming session's `IDENTIFY_SYSTEM` answered it. A stream writes it (every persisted
+    /// position of a stream comes from [`ClusterIdentity::cursor_text`]); `None` is a cursor written
+    /// before the field existed, or one edited by hand — and the branch rule then has no timeline to
+    /// judge, which [verdict] answers by going on (the identity has been
+    /// compared) rather than by inventing one.
     pub timeline: Option<u32>,
 }
 
@@ -93,7 +108,10 @@ pub struct Saved {
 /// typo in some other field), and the trailing `timeline=<digits>` part counts as a timeline only
 /// spelled exactly that way — a `timeline=three` stays part of the database name, because
 /// inventing a timeline is exactly the guessing this module exists to refuse.
-#[allow(dead_code)] // the wiring follows; the lib truth table and the live leg are its callers now
+#[allow(dead_code)] // the caller that turns a stored `Cursor` into `ResumeFrom::Saved` is the
+                    // engine's stream wiring (the same place that calls `verdict`); until it lands,
+                    // the lib test `what_a_stream_saves_its_own_check_reads` and the live legs are
+                    // its callers, and they read the cursor the reader writes.
 pub fn saved(cursor: &Cursor) -> Option<Saved> {
     if !cursor.is_some() {
         return None;
@@ -165,10 +183,9 @@ pub struct HistoryLine {
 /// guard that guesses is the thing the whole failover plan is written against. The LSN half goes
 /// through the crate's one LSN codec ([`super::slot::parse_cursor`]), the same refusal
 /// `pg_lsn` itself makes.
-#[allow(dead_code)] // the wiring follows. Called today by the lib test on the recorded two-entry
-                    // file, and by the live leg on any server whose timeline is above 1 — CI's
-                    // three majors are all on timeline 1, so the multi-entry path is pinned by
-                    // the recorded bytes until a pg-ha flavor can promote.
+#[allow(dead_code)] // the live leg reaches it only on a server above timeline 1, and CI's three
+                    // majors are all on timeline 1: the multi-entry path is pinned by the recorded
+                    // bytes and by the fixtures until a pg-ha flavor promotes a pair in CI.
 pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
     let mut lines = Vec::new();
     for (no, raw) in text.lines().enumerate() {
@@ -209,8 +226,15 @@ pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
 }
 
 /// The facts the identity verdict needs, as the server itself answered them on the replication
-/// connection. Built by [`server_facts`]; an async read of this data is the only way into a
-/// verdict, so the pure [`verdict`] can be — and in the lib tests, is — driven from fixtures.
+/// connection. Built by [`server_facts`] and by [`facts_of`] on a session the caller already holds;
+/// an async read of this data is the only way into a verdict, so the pure [`verdict`] can be — and
+/// in the lib tests, is — driven from fixtures.
+///
+/// The same facts are the SAVE side: a stream reads them once at connect ([`facts_of`], called by
+/// [`transport::ReplicationStream::open_at`] on the session it will stream on) and renders every
+/// position it confirms through [`ClusterIdentity::cursor_text`], so the cursor the meta store
+/// holds says which cluster, which database and which timeline wrote it. One read per stream start,
+/// never per transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerFacts {
     /// `IDENTIFY_SYSTEM`'s `systemid`: the cluster's own name, the same digits
@@ -218,6 +242,11 @@ pub struct ServerFacts {
     /// the live leg pins that against H2's catalog reading, because a guard cannot work off a
     /// fact no second source confirms).
     pub system_identifier: String,
+    /// `IDENTIFY_SYSTEM`'s `database`: the database this replication session reads, which for
+    /// `replication=database` is the database the session connected to. Saved beside the id (the
+    /// slot is per-database), and read back by the [verdict] only to be printed: a wrong database
+    /// shows up as a missing slot, which is [`super::slot`]'s question.
+    pub database: String,
     /// `IDENTIFY_SYSTEM`'s `timeline`: which branch of history the server is writing now.
     pub timeline: u32,
     /// `IDENTIFY_SYSTEM`'s `xlogpos`: the server's current WAL end. Not a gate — the slot's own
@@ -232,6 +261,80 @@ pub struct ServerFacts {
     pub history: Vec<HistoryLine>,
 }
 
+impl ServerFacts {
+    /// The carried half of these facts — the three the `[g=…]` field holds and the stream keeps
+    /// for the rest of its life to render its cursors with ([`ClusterIdentity::cursor_text`]).
+    /// The WAL end and the history file answer the connect-time question and are not saved: the
+    /// guard re-reads them at every start, which is the only way a promote can be noticed.
+    pub fn identity(&self) -> ClusterIdentity {
+        ClusterIdentity {
+            system_identifier: self.system_identifier.clone(),
+            database: self.database.clone(),
+            timeline: self.timeline,
+        }
+    }
+}
+
+/// The three facts a saved PostgreSQL cursor carries: what [`ServerFacts::identity`] selects out
+/// of the server's answer, and the whole of what a stream writes beside each position it confirms.
+/// Kept apart from [`ServerFacts`] because that is what the save side needs — a stream holds this
+/// from `START_REPLICATION` to its last commit, while the history file and WAL end behind it are
+/// read once, to answer the gates, and then belong to no one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterIdentity {
+    /// `IDENTIFY_SYSTEM`'s `systemid` — the cluster that wrote the position.
+    pub system_identifier: String,
+    /// `IDENTIFY_SYSTEM`'s `database` — the database the session read (see
+    /// [`ServerFacts::database`]: saved, never compared).
+    pub database: String,
+    /// `IDENTIFY_SYSTEM`'s `timeline` — the branch the position was written on.
+    pub timeline: u32,
+}
+
+impl ClusterIdentity {
+    /// The `[g=…]` text this identity is saved as: the cluster id, the database the session reads,
+    /// and the timeline it was read on — exactly the three facts H1's grammar has room for
+    /// (`sysid:db:timeline=N`) and the three [`verdict`] judges. Written by the server's own words:
+    /// every part of it came from one `IDENTIFY_SYSTEM` answer, and no part is filled in here.
+    pub fn carried(&self) -> String {
+        format!(
+            "{}:{}:timeline={}",
+            self.system_identifier, self.database, self.timeline
+        )
+    }
+
+    /// The cursor text a stream of this cluster saves for the position `at`: [`super::slot::cursor_text`]'s
+    /// LSN (the one rendering of a position, shared with the server's own `pg_lsn` output) with the
+    /// [`carried`](Self::carried) field in the container the flavor owns. Rendered through
+    /// [`Cursor`]'s `Display` rather than formatted here, so the text this returns is by
+    /// construction the text [`crate::source::postgres::cursor::parse`] reads back and [`saved`]
+    /// reads out — the round trip is a lib test, not a hope.
+    pub fn cursor_text(&self, at: u64) -> String {
+        crate::source::Cursor::from_position(
+            crate::source::Flavor::Postgres,
+            &crate::source::Position {
+                file: super::slot::cursor_text(at),
+                pos: at,
+            },
+        )
+        .with_gtid(Some(self.carried()))
+        .to_string()
+    }
+
+    /// The claim a stream of this cluster has made about the position `at`: what [`saved`] reads
+    /// back out of [`cursor_text`](Self::cursor_text)(at), built directly. The two are pinned equal
+    /// by a lib test, because a save the check cannot read back is a resume that stops on its own
+    /// cursor.
+    pub fn saved_at(&self, at: u64) -> Saved {
+        Saved {
+            at,
+            system_identifier: Some(self.system_identifier.clone()),
+            database: Some(self.database.clone()),
+            timeline: Some(self.timeline),
+        }
+    }
+}
+
 /// Read the facts on a fresh `replication=database` session: the transport's own DSN reading and
 /// walsender client ([`transport::replication_config`], [`walsender::Walsender::connect`], the
 /// same code path a stream takes, including the server-floor refusal and TLS), then
@@ -240,11 +343,13 @@ pub struct ServerFacts {
 /// neither is touched — the session only ever issues reads, and it ends when this call returns
 /// ([`walsender::Walsender`]'s `Drop` closes the session it owns).
 ///
-/// The follow-up that wires the guard (module doc) already holds its resume session and may read
-/// the same facts on it through [`facts_of`] instead of opening a second one.
-#[allow(dead_code)] // no production caller yet: the wiring follows — see the module doc. Today
-                    // its caller is the live leg (tests/pgsrc_resume.rs), which reads the facts
-                    // off a real server and checks them against the catalog's own answers.
+/// A stream that already holds its session does NOT call this: [`transport::ReplicationStream`]
+/// read the same facts on the session it opened ([`facts_of`]), and a second session would be a
+/// second answer of the same question.
+#[allow(dead_code)] // its caller is the live leg (tests/pgsrc_resume.rs), which dials its OWN
+                    // session to read the facts and check them against the catalog's answers —
+                    // that second, independent reading is the leg's point. A stream that already
+                    // holds a session reads the same facts on it with [`facts_of`].
 pub async fn server_facts(
     dsn: &str,
     slot: &str,
@@ -255,24 +360,40 @@ pub async fn server_facts(
     let mut ws = walsender::Walsender::connect(cfg, tls)
         .await
         .context("opening the walsender session for the identity read")?;
+    // The floor, on this session and before any fact is read from it: `TIMELINE_HISTORY`'s answer
+    // and the failover slots this plan rides are 17+ facts, so a server below the floor is refused
+    // rather than answered with a verdict built from what it cannot say. The same two calls a
+    // stream's own connect makes (`transport::ReplicationStream::open_at`), so the leg that checks
+    // these facts against the catalog checks a server the stream would have accepted.
+    let version = transport::read_server_version(&mut ws).await?;
+    transport::check_server_version(version)?;
     facts_of(&mut ws).await
 }
 
 /// [`server_facts`] on a session the caller already holds, so the resume path can ask the
-/// identity question on the very connection it will stream on. The source floor is checked here
-/// too, the way [`transport::ReplicationStream::open`] checks it: `TIMELINE_HISTORY`'s answer and
-/// the failover slots this whole plan rides are 17+ facts, and a server below the floor is
-/// refused before any verdict is read from it.
+/// identity question on the very connection it will stream on.
+///
+/// The source floor is NOT asked here: it is the connect proof of whoever opens the session
+/// ([`transport::ReplicationStream::open_at`] asks it on the session before calling this, and so
+/// does [`server_facts`] after dialing), because `TIMELINE_HISTORY`'s answer and the failover slots
+/// this whole plan rides are 17+ facts and a server below the floor must be refused before any
+/// verdict is read from it.
+///
+/// This is the ONE identity read of a stream start: [`transport::ReplicationStream::open_at`] calls
+/// it on the session it opens, the caller takes the answer with
+/// [`transport::ReplicationStream::take_facts`], asks both resume gates with it
+/// ([`crate::pgsrc::stream::PgReader::connect`]), and keeps its
+/// [`ClusterIdentity`] for the rest of the stream's life to render its cursors with
+/// ([`ClusterIdentity::cursor_text`]) — so the guard and the saved text can never disagree about
+/// which server they came from, and the cost is one round trip per stream start, never per
+/// transaction.
 pub(crate) async fn facts_of(ws: &mut walsender::Walsender) -> Result<ServerFacts> {
-    let version = transport::read_server_version(ws)
-        .await
-        .context("reading the source version for the identity read")?;
-    transport::check_server_version(version)?;
     let identify = ws
         .simple_query("IDENTIFY_SYSTEM")
         .await
         .context("IDENTIFY_SYSTEM on the identity session")?;
-    let (system_identifier, timeline, xlogpos) = identify_system(&identify)?;
+    let (identity, xlogpos) = identify_system(&identify)?;
+    let timeline = identity.timeline;
     // Timeline 1 has no history file; asking for it would be a command the server answers with
     // nothing, and "nothing" belongs written here, not read off a round trip.
     let history = if timeline == 1 {
@@ -285,7 +406,8 @@ pub(crate) async fn facts_of(ws: &mut walsender::Walsender) -> Result<ServerFact
         parse_history(&history_text(&rows)?)?
     };
     Ok(ServerFacts {
-        system_identifier,
+        system_identifier: identity.system_identifier,
+        database: identity.database,
         timeline,
         xlogpos,
         history,
@@ -297,7 +419,10 @@ pub(crate) async fn facts_of(ws: &mut walsender::Walsender) -> Result<ServerFact
 /// [`transport`]'s version check does): each cell present, UTF-8, and the two that must be
 /// numbers actually are. A row that answers less than that is an error naming the command, never
 /// a fact filled in by hand.
-fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(String, u32, u64)> {
+///
+/// The three carried facts come back as a [`ClusterIdentity`] — the same type a stream saves with —
+/// because the read that answers the guard is the read the save side is built from.
+fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(ClusterIdentity, u64)> {
     // `QueryRow` is pgwire-replication's alias for `Vec<Option<Bytes>>`, so the reads below are
     // `Vec::get` — an `Option` for a column out of range, and an inner `None` for a NULL cell. That
     // is why they are written on `cells`: the same expression on a `tokio_postgres::Row` would be the
@@ -330,7 +455,21 @@ fn identify_system(rows: &[pgwire_replication::QueryRow]) -> Result<(String, u32
         .context("IDENTIFY_SYSTEM's timeline is not a number")?;
     let xlogpos = super::slot::parse_cursor(&cell(2, "xlogpos")?)
         .context("IDENTIFY_SYSTEM's xlogpos is not an LSN")?;
-    Ok((system_identifier, timeline, xlogpos))
+    // The fourth column is the database this replication session reads. It answers NULL on a
+    // `replication=true` (physical) session, which this crate never opens: on the
+    // `replication=database` session the transport dials (`transport::replication_config` sends that
+    // parameter) it is the session's own database, and the cursor the stream saves carries it whole
+    // — a NULL here is a session that is not the one the guard speaks to, so it is the error the
+    // `cell` helper makes, never an empty name written into a saved cursor.
+    let database = cell(3, "database")?;
+    Ok((
+        ClusterIdentity {
+            system_identifier,
+            database,
+            timeline,
+        },
+        xlogpos,
+    ))
 }
 
 /// The one row `TIMELINE_HISTORY <t>` answers with: `<filename> <content>` — the file's text as
@@ -410,7 +549,6 @@ pub enum ServerIdentity {
 impl ServerIdentity {
     /// The one question the wiring asks: may the stream go on to the slot check. Anything else
     /// is a clean stop, and every stop's whole recovery path is in [`Self::message`].
-    #[allow(dead_code)] // the wiring's one question, until the guard is wired in
     pub fn is_go_on(&self) -> bool {
         matches!(self, ServerIdentity::GoOn)
     }
@@ -420,8 +558,6 @@ impl ServerIdentity {
     /// `LAZYVIEW_START_MODE=rebuild`. Each of the three once, so the line stays readable in a
     /// log. Nothing in these lines touches the views or the saved cursor, and nothing here can:
     /// this module's only statements are `IDENTIFY_SYSTEM` and `TIMELINE_HISTORY`.
-    #[allow(dead_code)] // the wiring that prints it on a stop follows; the lib truth table pins
-                        // these lines meanwhile
     pub fn message(&self) -> String {
         match self {
             ServerIdentity::GoOn => "the server is the one the saved position names".to_string(),
@@ -479,13 +615,15 @@ impl ServerIdentity {
             ServerIdentity::Unproven { why } => format!(
                 "the saved cursor carries no {why}, so the guard cannot prove the position's \
                  cluster matches the server that answered, and guessing would be resuming from \
-                 an unverifiable position. The row that has to save it is \
+                 an unverifiable position. The row that saves it is \
                  _lazyview_status.binlog_cursor, the cursor text \
                  crate::meta::postgres::save_position_sql writes (its [g=…] carried field is \
-                 where the identity lives; the timeline rides beside it as :timeline=N). \
-                 lazyview stops here and touches nothing. The operator's play: if the source is \
-                 known-good (a fresh cluster this instance built once upon), start ONCE with \
-                 LAZYVIEW_START_MODE=rebuild; lazyview never does that by itself"
+                 where the identity lives; the timeline rides beside it as :timeline=N), so what \
+                 reaches this arm is a cursor written before a stream ever wrote that field, or \
+                 one edited by hand. lazyview stops here and touches nothing. The operator's \
+                 play: if the source is known-good (a fresh cluster this instance built once \
+                 upon), start ONCE with LAZYVIEW_START_MODE=rebuild; lazyview never does that by \
+                 itself"
             ),
         }
     }
@@ -496,10 +634,10 @@ impl ServerIdentity {
 ///
 /// * a saved identity that differs from the answer is [`ServerIdentity::AnotherCluster`], on any
 ///   timeline;
-/// * a saved identity equal to the answer, and no saved timeline (everything saved today), is
-///   [`ServerIdentity::GoOn`] — the branch rule needs the timeline the saved side does not
-///   carry yet (module doc), and inventing one would fail every promoted server on a same-server
-///   restart;
+/// * a saved identity equal to the answer, and no saved timeline, is [`ServerIdentity::GoOn`]:
+///   the identity has been compared and the branch rule has no timeline to judge, and inventing
+///   one would fail every promoted server on a same-server restart (a stream always writes the
+///   timeline, so this arm is the pre-field cursor or the hand-edited row);
 /// * same cluster, saved timeline equal to the answer's: [`ServerIdentity::GoOn`];
 /// * different timeline: the file of the answer's timeline T names exactly T's ancestors, each
 ///   once, so the branch point of the saved timeline S is **the line whose `from` is S** — the
@@ -509,8 +647,11 @@ impl ServerIdentity {
 ///   mattered, or one *ahead* of the server's own timeline): no line, no ancestor, no branch
 ///   point to name — [`ServerIdentity::BranchBeyond`]; the WAL is not here, and the history file
 ///   is the server's proof of that.
-#[allow(dead_code)] // no production caller yet: the wiring will call this in front of S3c's slot
-                    // check at the one place S3c creates it
+///
+/// Its one call site is [`crate::pgsrc::stream::PgReader::connect`], IN FRONT of
+/// [`super::slot::admission`], and it is asked only of
+/// [`crate::pgsrc::stream::ResumeFrom::Saved`]: a first stream claims no position, so there is
+/// nothing to attribute to a cluster.
 pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
     let Some(saved_id) = saved.system_identifier.as_deref() else {
         return ServerIdentity::Unproven {
@@ -602,6 +743,10 @@ mod tests {
     fn recorded_facts() -> ServerFacts {
         ServerFacts {
             system_identifier: "7719574348750512156".to_string(),
+            // The database of the cluster that wrote RECORDED_HISTORY: the same name `saved_on`
+            // puts in the carried field, so a fixture saved by one stream passes the check of the
+            // next one — and it is a name the verdict never compares.
+            database: "lvsrc".to_string(),
             timeline: 3,
             xlogpos: 0x0300_0500,
             history: parse_history(RECORDED_HISTORY).expect("the recorded file parses"),
@@ -875,15 +1020,43 @@ mod tests {
         ));
     }
 
-    /// The branch rule needs the timeline the saved side does not carry today: a cursor with the
-    /// identity but no `timeline=` goes on (a same-server restart of a promoted server must not
-    /// stop), whatever position it holds — and the module doc, the PR body and `message` all name
-    /// `binlog_cursor` as the row that has to start saving it.
+    /// A cursor that carries the identity but no `timeline=` goes on whatever position it holds:
+    /// the identity check has been made, and the branch rule has no timeline to judge, so there is
+    /// nothing left to compare and a restart of a promoted server must not stop for the absence of
+    /// a fact the guard never needed. Streams write the timeline today
+    /// ([`ClusterIdentity::cursor_text`]); what this pins is the arm for a cursor written before any
+    /// did, or edited by hand.
     #[test]
-    fn no_saved_timeline_goes_on_because_nothing_writes_one_yet() {
+    fn no_saved_timeline_goes_on_because_the_identity_was_checked() {
         let s = saved_on(0x0F00_0000, None); // far past both recorded forks
         assert_eq!(s.timeline, None);
         assert_eq!(verdict(&s, &recorded_facts()), ServerIdentity::GoOn);
+    }
+
+    /// The save side and the check side are the one text: the cursor a stream of the recorded
+    /// server saves for a position is the cursor `saved` reads back as exactly the claim
+    /// [`ClusterIdentity::saved_at`] builds, and the verdict on it is `GoOn` on that same server. If
+    /// this ever breaks, a stream stops on its OWN last saved cursor at the next restart — the
+    /// reason the render goes through [`Cursor`]'s `Display` and not through a format string here.
+    #[test]
+    fn what_a_stream_saves_its_own_check_reads() {
+        let facts = recorded_facts();
+        let save = facts.identity();
+        let at = 0x0300_0400;
+        let text = save.cursor_text(at);
+        assert_eq!(
+            text, "0/3000400[g=7719574348750512156:lvsrc:timeline=3]",
+            "the saved text is the position plus the three facts, in the flavor's grammar"
+        );
+        let cursor = Flavor::Postgres
+            .parse_cursor(&text)
+            .expect("a stream's own cursor text parses");
+        assert_eq!(
+            saved(&cursor).expect("it carries a position"),
+            save.saved_at(at),
+            "the claim read back is the claim the stream made"
+        );
+        assert_eq!(verdict(&save.saved_at(at), &facts), ServerIdentity::GoOn);
     }
 
     /// H1's grammar, read: the identity, the database (colons intact) and the promoted

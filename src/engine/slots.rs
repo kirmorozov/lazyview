@@ -424,6 +424,7 @@ pub(super) mod tests {
             // `LAZYVIEW_TEST_PANIC_VIEW`, and `Engine::test_panic_take` is the only reader.
             test_panics: [(0, 0); 5],
             whole_refusals: 0,
+            loud_global_read: false,
             replan_after: false,
             rebuild_asked: None,
             rebuild_served: 0,
