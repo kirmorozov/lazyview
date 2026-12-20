@@ -5167,10 +5167,14 @@ pub(super) mod tests {
 //   1. `ExportSession` exports the snapshot with the slot (the build's moment), and the build's
 //      `BuildRead` fetches its rows — three, the state at `consistent_point`;
 //   2. while that read's cursor is still open — the build is in flight — another session commits
-//      an INSERT (so pgoutput has described the relation to the stream), then `TRUNCATE`, then a
-//      post-`TRUNCATE` INSERT. The read's snapshot cannot see any of them, and PostgreSQL does not
-//      even block: a read holds ACCESS SHARE, `TRUNCATE` takes ACCESS EXCLUSIVE, so the statement
-//      lands mid-build as surely as it does in the field;
+//      a row (an INSERT: row locks only, so it does not wait behind the read's ACCESS SHARE, and
+//      the read's snapshot cannot see it; committing it before the `TRUNCATE` is what makes
+//      pgoutput describe the relation to the stream, which a `Truncate` record never does). The
+//      read then ends, CLOSE and COMMIT, which is where #856 lives: `TRUNCATE` needs ACCESS
+//      EXCLUSIVE, so the statement asked *during* the read waits for it (measured while writing
+//      this leg — holding the cursor open across it just stalls the writer until `lock_timeout`),
+//      and the record lands in the window every build of any length occupies: after its read,
+//      before its swap;
 //   3. the build's own content is still the three rows the snapshot had, while the source now has
 //      one row — what the swap would have installed is wrong against the source, which is the
 //      issue's symptom, shown here rather than argued;
@@ -5335,20 +5339,31 @@ mod live {
             server.flavor
         );
 
-        // (3) the mid-build statements, on their own session: a row change (so pgoutput has
-        // described the relation to the stream — a `Truncate` record never describes one), the
-        // `TRUNCATE` itself, and a row after it. The open read holds ACCESS SHARE and `TRUNCATE`
-        // takes ACCESS EXCLUSIVE: nothing waits, which is exactly how the record lands in the
-        // middle of a build.
+        // (3) the mid-build row, on its own session while the read's cursor is still open: an
+        // INSERT takes row locks only, so it neither waits behind the read's ACCESS SHARE nor is
+        // seen by the read's snapshot, and it is the change that makes pgoutput describe the
+        // relation to the stream.
         let writer = session(server, &s).await;
         writer
             .batch_execute(&format!(
-                "INSERT INTO {s}.{tbl}(id, v) VALUES (4, 'during'); \
-                 TRUNCATE TABLE {s}.{tbl}; \
+                "INSERT INTO {s}.{tbl}(id, v) VALUES (4, 'during')"
+            ))
+            .await
+            .expect("the mid-build row, committed while the build read was open");
+        // The read ends here — CLOSE and COMMIT — and the `TRUNCATE` follows at once: the window
+        // a build actually races in, after its read and before its swap. (Asked *during* the read
+        // it would wait: ACCESS SHARE against ACCESS EXCLUSIVE. That is why this leg does not hold
+        // the cursor across the statement, and it is the same ordering a running engine meets,
+        // where the read is what the swap waits for.)
+        read.finish().await.expect("the build read's cursor closes");
+        drop(read_client);
+        writer
+            .batch_execute(&format!(
+                "TRUNCATE TABLE {s}.{tbl}; \
                  INSERT INTO {s}.{tbl}(id, v) VALUES (7, 'after')"
             ))
             .await
-            .expect("the mid-build row, the TRUNCATE and the post-TRUNCATE row");
+            .expect("the TRUNCATE and the post-TRUNCATE row, after the read ended");
         let current: Vec<String> = writer
             .query(&format!("SELECT id::text FROM {s}.{tbl} ORDER BY id"), &[])
             .await
@@ -5432,10 +5447,9 @@ mod live {
             .collect();
         drop(reader);
 
-        // Teardown, before the asserts: the read's cursor and transaction, the export session,
-        // then the slot (WAL) and the publication, each on its own session.
-        read.finish().await.expect("the build read's cursor closes");
-        drop(read_client);
+        // Teardown, before the asserts: the export session, then the slot (WAL) and the
+        // publication, each on its own session. (The read closed above, where its end is part of
+        // the sequence this leg walks.)
         drop(export);
         let admin = session(server, "public").await;
         let handle =
@@ -5495,7 +5509,15 @@ mod live {
         // nothing, which is #856 — pgoutput printed no per-row deletes for the rows feed to
         // buffer, and the mark that would have asked for a whole read never reached `next`.
         let at = pos(&cursor, 0);
-        let mut slots = vec![slot(None, Some(next(&plan, at.clone(), None)))];
+        // The slot state comes from a blocking thread: the engine's test helpers hand a `Next` a
+        // task handle built on its own current-thread runtime (`slots::tests::idle_task`), which
+        // the sync lib tests build on a plain thread — the same environment here.
+        let (plan_a, at_a) = (plan.clone(), at.clone());
+        let mut slots = tokio::task::spawn_blocking(move || {
+            vec![slot(None, Some(next(&plan_a, at_a.clone(), None)))]
+        })
+        .await
+        .expect("the blocking thread built the slot");
         let n = slots[0].next.as_ref().expect("the test's build");
         assert!(
             !n.dirty.all && !n.dirty.rebuild && n.since.is_none(),
@@ -5539,7 +5561,12 @@ mod live {
         // And the same record against a view that reads none of it costs that build nothing: the
         // leg's routing is the named one, not the safe side.
         let other = Arc::new(plan_of(server, "v_trunc_other", "lv_trunc_kinds").await);
-        let mut slots = vec![slot(None, Some(next(&other, at.clone(), None)))];
+        let (other_a, at_a) = (other.clone(), at.clone());
+        let mut slots = tokio::task::spawn_blocking(move || {
+            vec![slot(None, Some(next(&other_a, at_a.clone(), None)))]
+        })
+        .await
+        .expect("the blocking thread built the second slot");
         let marked = Engine::postgres_truncate_mark(
             &mut slots,
             &Truncated {
