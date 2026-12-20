@@ -4937,6 +4937,7 @@ pub(super) mod tests {
                 relations: vec![("db".to_string(), "items".to_string())],
                 unnamed: 1,
             },
+            &at,
         );
         assert_eq!(
             marked.len(),
@@ -5200,6 +5201,7 @@ pub(super) mod tests {
 mod live {
     use super::*;
     use crate::analyze::parse_definition;
+    use crate::catalog::TableInfo;
     use crate::engine::slots::tests::{next, pos, slot};
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
@@ -5248,7 +5250,7 @@ mod live {
             std::thread::current().name().map(|n| n.len()).unwrap_or(0)
         );
         let instance = "lv856";
-        let slot = slot_name(instance);
+        let wal_slot = slot_name(instance);
         db.exec(&[
             format!("CREATE TABLE {s}.{tbl}(id bigint PRIMARY KEY, v text)"),
             format!("INSERT INTO {s}.{tbl}(id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')"),
@@ -5300,9 +5302,9 @@ mod live {
         let layout = layout_from(&plan, cols).expect("the leg's layout");
 
         // (1) the build's moment: the slot and the snapshot it exported.
-        let session = ExportSession::open(
+        let export = ExportSession::open(
             &server.dsn,
-            &slot,
+            &wal_slot,
             &publication,
             &Options {
                 connect_timeout: Duration::from_secs(10),
@@ -5311,7 +5313,7 @@ mod live {
         )
         .await
         .expect("the export session");
-        let exported = session.export().await.expect("the export");
+        let exported = export.export().await.expect("the export");
         assert!(
             exported.consistent_point > 0,
             "{}: the slot answered its position",
@@ -5434,9 +5436,10 @@ mod live {
         // then the slot (WAL) and the publication, each on its own session.
         read.finish().await.expect("the build read's cursor closes");
         drop(read_client);
-        drop(session);
+        drop(export);
         let admin = session(server, "public").await;
-        let handle = Slot::named(admin, &slot).expect("the slot the build exported, to drop it");
+        let handle =
+            Slot::named(admin, &wal_slot).expect("the slot the build exported, to drop it");
         let _ = handle.drop().await;
         let admin = handle.into_client();
         let _ = admin
