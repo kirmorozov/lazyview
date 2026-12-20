@@ -154,9 +154,9 @@ impl SourceConnection {
         .await
     }
 
-    pub(super) async fn read_node(&mut self) -> Result<bool> {
+    pub(super) async fn read_node(&mut self) -> Result<Option<bool>> {
         self.mysql("read-only node probe", async move |c| {
-            mysql::read_node(c).await
+            Ok(mysql::read_node(c).await.ok())
         })
         .await
     }
@@ -376,7 +376,7 @@ impl RoleConn<SourceConnection> {
     role_operation!(current_position() -> Result<Position>);
     role_operation!(can_resume(cursor: &Cursor) -> Result<bool>);
     role_operation!(gtid_wait(gtid: &str) -> Result<Option<Option<i64>>>);
-    role_operation!(read_node() -> Result<bool>);
+    role_operation!(read_node() -> Result<Option<bool>>);
     role_operation!(
         commit_order(
             at: &Position,

@@ -810,7 +810,7 @@ impl Engine {
             for (id, freeze) in ready {
                 self.replan.remove(&id);
                 if let Some(i) = self.idx_of(id) {
-                    self.replan_slot(i, freeze).await;
+                    self.replan_slot(i, freeze).await?;
                 }
             }
             self.retry_down();

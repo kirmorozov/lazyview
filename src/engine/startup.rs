@@ -896,11 +896,15 @@ impl Engine {
             // Validate definitions only (usable in CI: non-zero exit on any problem).
             let mut bad = 0;
             let mut names: HashMap<String, u64> = HashMap::new();
-            let stored = e
+            let stored = match e
                 .meta
                 .run(async |c| meta::load_state(c).await)
                 .await
-                .unwrap_or_default();
+            {
+                Ok(rows) => rows,
+                Err(err) if e.meta.is_postgres() => return Err(err),
+                Err(_) => Default::default(),
+            };
             for d in defs.iter().filter(|d| d.enabled) {
                 match e
                     .parse_and_plan(&d.effective_definition(), &d.targets, None, &HashMap::new())
@@ -989,7 +993,7 @@ impl Engine {
             .await
         {
             Ok(id) => id,
-            Err(_) if stored.is_none() => String::new(), // nothing to check against: fresh start
+            Err(_) if stored.is_none() && !e.stream_is_postgres() => String::new(),
             Err(e) => return Err(e).context("cannot read the source server identity"),
         };
         // #684: every binlog connection of this run must reach this server (`stream_server`).
@@ -1239,6 +1243,7 @@ impl Engine {
                 Ok(st) => self
                     .flavor
                     .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), &set),
+                Err(e) if self.src.is_postgres() => return Err(e),
                 Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
             };
             if unnamed.is_some() {
@@ -1317,6 +1322,14 @@ impl Engine {
             Some(rr) => &mut rr.ctrl,
             None => &mut self.src,
         }
+    }
+
+    pub(super) fn stream_is_postgres(&self) -> bool {
+        self.src.is_postgres()
+            || self
+                .read_role
+                .as_ref()
+                .is_some_and(|rr| rr.ctrl.is_postgres())
     }
 
     /// [`retry_src`] for the stream server ([`Engine::on_stream`]): the same policy and the same
@@ -1533,7 +1546,7 @@ impl Engine {
             let idx = self.new_slot(d);
             // #278: what the last run recorded as failed is known before anything is tried again.
             self.load_idx_records(idx, &states);
-            let Some(plan) = self.plan_slot(idx, d).await else {
+            let Some(plan) = self.plan_slot(idx, d).await? else {
                 continue;
             };
             self.slots[idx].name = plan.name.clone();
@@ -1617,7 +1630,12 @@ impl Engine {
         }
         // State rows without a table of definitions deleted or disabled while lazyview was
         // stopped (views in error, waiting or never built): nothing else removes them.
-        if let Ok(rows) = self.meta.run(async |c| meta::load_state(c).await).await {
+        let rows = match self.meta.run(async |c| meta::load_state(c).await).await {
+            Ok(rows) => Some(rows),
+            Err(err) if self.meta.is_postgres() => return Err(err),
+            Err(_) => None,
+        };
+        if let Some(rows) = rows {
             for ((name, t), r) in rows {
                 if !r.managed && !used.contains(&(name.clone(), t.clone())) {
                     let gone = self

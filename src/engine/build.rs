@@ -135,10 +135,14 @@ impl Engine {
         let state = if routine {
             HashMap::new()
         } else {
-            self.meta
-                .run(async |c| meta::load_state(c).await)
-                .await
-                .unwrap_or_default()
+            match self.meta.run(async |c| meta::load_state(c).await).await {
+                Ok(rows) => rows,
+                Err(e) if self.meta.is_postgres() => {
+                    self.slot_error(idx, &e).await;
+                    return;
+                }
+                Err(_) => HashMap::new(),
+            }
         };
         let specs: Vec<BuildSpec> = targets
             .iter()
@@ -422,7 +426,7 @@ impl Engine {
                 return Ok(false);
             }
         };
-        let Some(head) = self.catalog_head().await else {
+        let Some(head) = self.catalog_head().await? else {
             return Ok(false);
         };
         let Some(l) = self.slots[i].live.as_mut() else {
