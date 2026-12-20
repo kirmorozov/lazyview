@@ -92,6 +92,8 @@ pub struct Life {
     pub began: Instant,
     /// `None` for an engine inside the test process, which has no memory of its own.
     pub rss: Option<RssSeries>,
+    /// Its `LAZYVIEW_FULL_REFRESH_MS`: the report names the cadence its full-mode views rebuilt on.
+    pub full_refresh: Duration,
 }
 
 /// What a soak needs of its engine, wherever that runs.
@@ -259,6 +261,7 @@ impl SoakEngine for Engine {
         Life {
             began: Instant::now(),
             rss: None,
+            full_refresh: self.cfg.full_refresh_interval,
         }
     }
 
@@ -424,6 +427,7 @@ impl SoakEngine for Shipped {
         Life {
             began: self.proc.spawned_at,
             rss: Some(self.rss.clone()),
+            full_refresh: self.cfg.full_refresh_interval,
         }
     }
 

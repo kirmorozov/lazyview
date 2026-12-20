@@ -592,6 +592,7 @@ fn fold(report: &mut Report, row: &CheckRow, began: Instant) {
         }
     }
     report.views = row.views.clone();
+    report.observe_rebuilds(&row.views);
 }
 
 /// Writes `report.md` / `report.json` and copies the engine logs next to them: `finish_run`

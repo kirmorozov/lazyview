@@ -15,10 +15,11 @@ use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, S
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
     converge_within, counters_since, full_mode_views, judge_engines, percentiles, scan_warn_text,
-    scan_warns, slope_kib_per_hour, unexpected_warns, unix_now, wait_full_mode_converged,
-    Attribution, Check, EngineMem, Heap, Report, RssTrend, SourceLoss,
+    scan_warns, slope_kib_per_hour, split_words, unexpected_warns, unix_now,
+    wait_full_mode_converged, Attribution, Check, EngineMem, Heap, Report, RssTrend, SourceLoss,
+    ViewRow,
 };
-use common::soakengine::{reading_of, Shipped, SoakEngine, ViewsNow};
+use common::soakengine::{reading_of, Life, Shipped, SoakEngine, ViewsNow};
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
     Txn, Workload,
@@ -661,6 +662,50 @@ fn selftest_a_missing_metric_is_an_error() {
         assert!(read(&text.replace(gone, "")).is_err(), "without {gone}");
     }
     assert!(ViewsNow::of(&serde_json::json!({"views": {}})).is_err());
+}
+
+/// The report keeps the rebuilds of full-mode views apart from those of incremental views, in the
+/// words `incremental: N; full-mode, by design every <interval>: M`: a later check of the same engine
+/// replaces what an earlier one read (the `/stats` counts are cumulative per engine start), and a new
+/// engine adds its own.
+#[test]
+fn selftest_soak_report_shows_full_mode_rebuilds_apart() {
+    let view = |name: &str, mode: &str, n: u64| ViewRow {
+        name: name.into(),
+        target: "source".into(),
+        mode: mode.into(),
+        whole_view_refreshes: n,
+        ..Default::default()
+    };
+    let minute = Duration::from_secs(60);
+    let mut r = Report::new("smoke", 1, "mysql://u:p@127.0.0.1:1/d", "mysql84");
+    r.lives.push(Life {
+        began: Instant::now(),
+        rss: None,
+        full_refresh: minute,
+    });
+    r.observe_rebuilds(&[view("w_i", "incremental", 2), view("w_f", "full", 30)]);
+    r.observe_rebuilds(&[view("w_i", "incremental", 3), view("w_f", "full", 31)]);
+    r.lives.push(Life {
+        began: Instant::now(),
+        rss: None,
+        full_refresh: minute,
+    });
+    r.observe_rebuilds(&[view("w_i", "incremental", 0), view("w_f", "full", 4)]);
+    let line = r.rebuilds_line();
+    assert!(
+        line.contains("incremental: 3; full-mode, by design every 1 min: 35"),
+        "{line}"
+    );
+    assert!(line.contains("2 engine start(s)"), "{line}");
+    assert_eq!(
+        split_words(0, 7, &[Duration::ZERO]),
+        "incremental: 0; full-mode, by design on every flush: 7"
+    );
+    assert_eq!(
+        split_words(1, 2, &[Duration::from_millis(600_000)]),
+        "incremental: 1; full-mode, by design every 10 min: 2"
+    );
 }
 
 /// The soak's engines run what a deployment runs: the harness gives them no `LAZYVIEW_*` beyond

@@ -321,6 +321,9 @@ pub struct Report {
     pub xa_rolled_back_retries: u64,
     /// The source outages the run caused, each with what the checks put down to it.
     pub outages: Vec<Outage>,
+    /// Per engine start (its index in `lives`), the whole-view rebuilds of its views as the last
+    /// check on it read them: `(incremental, full mode)` ([`Report::observe_rebuilds`]).
+    pub rebuilds: BTreeMap<usize, (u64, u64)>,
 }
 
 impl Report {
@@ -454,6 +457,50 @@ impl Report {
         }
     }
 
+    /// Takes the whole-view rebuilds of a check's views for the engine the run has now (the last of
+    /// `lives`). The `/stats` counts are per engine start and only grow, so a later check of the
+    /// same engine replaces what an earlier one read, and a new engine adds its own.
+    pub fn observe_rebuilds(&mut self, views: &[ViewRow]) {
+        let life = self.lives.len().saturating_sub(1);
+        self.rebuilds.insert(life, rebuilds_split(views));
+    }
+
+    /// The run's whole-view rebuilds, the ones of incremental views apart from the ones of the views
+    /// in `full` mode, which rebuild by design once per interval while their tables change: in
+    /// one sum they read as a storm (3 359 in one engine's life, with the test cadence of 0).
+    pub fn rebuilds_line(&self) -> String {
+        let (incremental, full) = self
+            .rebuilds
+            .values()
+            .fold((0, 0), |(i, f), (a, b)| (i + a, f + b));
+        let mut every: Vec<Duration> = self.lives.iter().map(|l| l.full_refresh).collect();
+        every.dedup();
+        let full_views = self
+            .views
+            .iter()
+            .filter(|v| v.mode.eq_ignore_ascii_case("full"))
+            .count();
+        let ran_min = self.lives.first().map(|l| {
+            self.ended
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(l.began)
+                .as_secs_f64()
+                / 60.0
+        });
+        let rate = match ran_min {
+            Some(m) if m > 0.0 && full_views > 0 => format!(
+                " ({:.2} a minute for each of the {full_views} full-mode view(s), over {m:.0} min)",
+                full as f64 / full_views as f64 / m
+            ),
+            _ => String::new(),
+        };
+        format!(
+            "whole-view rebuilds, as `/stats` counted them at the checks of {} engine start(s): {}{rate}",
+            self.rebuilds.len(),
+            split_words(incremental, full, &every)
+        )
+    }
+
     /// A report header for one run: the DSN goes in redacted, the version is the crate's.
     pub fn new(mode: &str, seed: u64, dsn: &str, flavor: &str) -> Report {
         Report {
@@ -532,6 +579,7 @@ impl Report {
             "- counters: {}",
             fmt_counts(self.counters.iter().copied())
         );
+        let _ = writeln!(s, "- {}", self.rebuilds_line());
         let _ = writeln!(
             s,
             "- xa branch retries: {} · cascade-gap WARN lines: {} (issue #167; an oracle \
@@ -609,6 +657,13 @@ impl Report {
             "txns": self.txns,
             "ops": self.ops,
             "counters": self.counters.iter().cloned().collect::<BTreeMap<_, _>>(),
+            "whole_view_rebuilds": {
+                "incremental": self.rebuilds.values().map(|r| r.0).sum::<u64>(),
+                "full_mode": self.rebuilds.values().map(|r| r.1).sum::<u64>(),
+                "full_refresh_ms": self.lives.iter()
+                    .map(|l| l.full_refresh.as_millis() as u64).collect::<Vec<_>>(),
+                "line": self.rebuilds_line(),
+            },
             "lag": { "n": self.lag_secs.len(), "p50": p50, "p95": p95, "max": max },
             "schedule": self.lives_line(),
             "engines": self.engines().iter().map(|e| serde_json::json!({
@@ -651,6 +706,41 @@ impl Report {
                 "cascade_cached_rows": v.cascade_cached_rows,
             })).collect::<Vec<_>>(),
         })
+    }
+}
+
+/// The whole-view rebuilds of `views` (cumulative `/stats` counts), `(incremental, full mode)` by
+/// the engine's own `_lazyview_state.mode`.
+pub fn rebuilds_split(views: &[ViewRow]) -> (u64, u64) {
+    views.iter().fold((0, 0), |(i, f), v| {
+        if v.mode.eq_ignore_ascii_case("full") {
+            (i, f + v.whole_view_refreshes)
+        } else {
+            (i + v.whole_view_refreshes, f)
+        }
+    })
+}
+
+/// `incremental: N; full-mode, by design every <interval>: M`, the words of the report and of each
+/// check row.
+pub fn split_words(incremental: u64, full: u64, every: &[Duration]) -> String {
+    let cadence = if every.is_empty() {
+        "by design once per interval".to_string()
+    } else {
+        let each: Vec<String> = every.iter().map(|d| cadence_words(*d)).collect();
+        format!("by design {}", each.join(" / "))
+    };
+    format!("incremental: {incremental}; full-mode, {cadence}: {full}")
+}
+
+/// `every 1 min`, `every 90 s`, `on every flush` for a `LAZYVIEW_FULL_REFRESH_MS`.
+fn cadence_words(d: Duration) -> String {
+    let ms = d.as_millis();
+    match ms {
+        0 => "on every flush".to_string(),
+        _ if ms % 60_000 == 0 => format!("every {} min", ms / 60_000),
+        _ if ms % 1_000 == 0 => format!("every {} s", ms / 1_000),
+        _ => format!("every {ms} ms"),
     }
 }
 
@@ -1385,6 +1475,12 @@ async fn check_once<E: SoakEngine>(
         }
     }
     let whole_view_refreshes: u64 = views.iter().map(|v| v.whole_view_refreshes).sum();
+    let (incremental_refreshes, full_mode_refreshes) = rebuilds_split(&views);
+    let split = split_words(
+        incremental_refreshes,
+        full_mode_refreshes,
+        &[eng.full_refresh_interval()],
+    );
     // (5) the counter budget (§4), with the chaos attribution of #266: a stop/crash event of this
     // run may own a `supervisor_zombie_kills` rise, and the row says which one.
     let reading = eng.reading().await?;
@@ -1502,7 +1598,7 @@ async fn check_once<E: SoakEngine>(
         heap_note += &format!(", rows {source} source {views} views");
     }
     let detail = format!(
-        "{what}: {} view rows, {} recheck(s), {converged}, full_rebuilds {}, whole_view_refreshes {}{}, \
+        "{what}: {} view rows, {} recheck(s), {converged}, full_rebuilds {}, whole_view_refreshes {} ({split}){}, \
          lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}, {} ms",
         views.len(),
         rechecks,
