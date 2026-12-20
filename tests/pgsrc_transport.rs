@@ -487,7 +487,11 @@ impl Throttle {
                     self.total.store(total as u64, Ordering::Relaxed);
                     self.inner.store(message[5], Ordering::Relaxed);
                     while !*release.borrow_and_update() {
-                        release.changed().await?;
+                        if release.changed().await.is_err() {
+                            // The control went away with the test: forward rather than hold a
+                            // session nobody is driving any more.
+                            break;
+                        }
                     }
                     write.write_all(&message[give..]).await?;
                     write.flush().await?;
@@ -685,10 +689,8 @@ async fn pgsrc_transport_moves_the_byte_counter_inside_one_large_record() {
     // is held. (The session's `next()` is cancel-safe, so looking is free.)
     let window = Instant::now();
     while window.elapsed() < HOLD_QUIET {
-        if let Some(Ok(Some(Event::Data { payload, .. }))) =
-            tokio::time::timeout(Duration::from_millis(50), stream.next())
-                .await
-                .ok()
+        if let Ok(Ok(Some(Event::Data { payload, .. }))) =
+            tokio::time::timeout(Duration::from_millis(50), stream.next()).await
         {
             assert!(
                 !contains(&payload, value.as_bytes()),
