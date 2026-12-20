@@ -18,6 +18,12 @@
 #     --psi-warn PCT     the PSI `some avg10` of cpu or io that earns a `::warning::` (default 25)
 #     --json FILE        also check the run's LAZYVIEW_TEST_BENCH_JSON artifact (present, non-empty,
 #                        a window for every shape, and it names the build sha)
+#     --cells FILE       also write the run's numbers as flat machine-readable lines, for the regression
+#                        guard scripts/throughput-guard.sh (the layout is in the block that writes it).
+#                        Written only when this script found the run publishable, so the trust gate stays
+#                        here alone: the guard does not re-read the log, and a run that cannot be
+#                        published is a run it cannot judge either.
+#     --night NAME       the id those cells are filed under (a nightly run id; default: the build sha)
 #     --title TEXT       the heading of the summary section
 #     --self-test        run the fixtures of this script's own line shapes (no cargo, no servers) and
 #                        pin --shapes and the four log names against tests/ (see the two blocks below)
@@ -67,11 +73,13 @@ SPREAD_WARN=25
 PSI_WARN=25
 SUMMARY=""
 JSON=""
+CELLS=""
+NIGHT=""
 TITLE="Nightly throughput per view shape (advisory)"
 logs=()
 
 usage() {
-  echo "usage: scripts/throughput-check.sh [--summary FILE] [--shapes LIST] [--leg source|pg] [--flavor NAME] [--rounds N] [--spread-warn PCT] [--psi-warn PCT] [--json FILE] [--title TEXT] LOG..." >&2
+  echo "usage: scripts/throughput-check.sh [--summary FILE] [--shapes LIST] [--leg source|pg] [--flavor NAME] [--rounds N] [--spread-warn PCT] [--psi-warn PCT] [--json FILE] [--cells FILE] [--night NAME] [--title TEXT] LOG..." >&2
   echo "       scripts/throughput-check.sh --self-test" >&2
   echo "       (the header of this script documents the rules and the exit codes)" >&2
 }
@@ -87,6 +95,8 @@ while [ $# -gt 0 ]; do
     --spread-warn) SPREAD_WARN=${2:-}; shift 2;;
     --psi-warn) PSI_WARN=${2:-}; shift 2;;
     --json) JSON=${2:-}; shift 2;;
+    --cells) CELLS=${2:-}; shift 2;;
+    --night) NIGHT=${2:-}; shift 2;;
     --title) TITLE=${2:-}; shift 2;;
     --self-test) selftest=1; shift;;
     -h|--help) sed -n '2,55p' "$0"; exit 0;;
@@ -170,7 +180,8 @@ report() {
   ctx_line=$(runner_context)
   awk -v required="$SHAPES" -v leg_label="$LEG_LABEL" -v flavor="$FLAVOR" \
       -v test_name="$TEST" -v hdr_test="$HDR_TEST" -v rounds="$ROUNDS" -v spread_warn="$SPREAD_WARN" -v psi_warn="$PSI_WARN" \
-      -v title="$TITLE" -v ctx="$ctx_line" -v logs="$(printf '%s ' "${logs[@]}")" '
+      -v title="$TITLE" -v ctx="$ctx_line" -v logs="$(printf '%s ' "${logs[@]}")" \
+      -v cells_out="$CELLS" -v night_opt="$NIGHT" '
   # One key=value token lookup in a slice of the line, the way scripts/scale-check.sh reads its report.
   # A bracketed value (loadavg=[a b c]) is taken from inside the brackets, not up to the space.
   function kv(s, k,   p, rest, sp) {
@@ -204,6 +215,13 @@ report() {
     d = (hi - lo) / med * 100
     return d < 0 ? -d : d
   }
+  # The first word of a key=value token of the runner line, lower-cased: `image=ubuntu24.04 20260101.1`
+  # is the machine class `ubuntu24.04`, because the dated build of that image moves on a quarterly
+  # refresh without moving the hardware, and the machine class is the one thing two nights must agree
+  # on before their rates may be compared at all (the rule scripts/throughput-guard.sh gates on).
+  function field(s, k,   v) { v = kv(s, k); sub(/ .*/, "", v); return tolower(v) }
+  # One meta line of the --cells file (see the block that writes them).
+  function m(k, v) { printf "M\t%s\t%s\t%s\n", night, k, v > cells_out }
   {
     line = $0
 
@@ -388,6 +406,45 @@ report() {
       v = substr(ctx, RSTART, RLENGTH); sub(/.*=/, "", v)
       if (isnum(v) && v + 0 > psi_warn * 1.0)
         printf "::warning title=Nightly throughput::the runner stalled on CPU for %s%% of the last 10 s (PSI some avg10, /proc/pressure/cpu): these rates are CPU-starved by the runner, not by the engine\n", v
+    }
+
+    # The machine-readable twin of the table, for the regression guard (see --cells in the header). It is
+    # written only after every trust check above and only when all of them passed, so the one gate over
+    # "may these numbers be believed" stays in this file: the guard re-reads no log and re-judges no
+    # trust, it reads these lines, and when they are absent it says it cannot judge rather than saying
+    # green. One flat layout, shared with the committed baseline scripts/throughput-baseline.tsv, because
+    # a baseline is nights of these files with their provenance kept:
+    #   M <night> <key> <value>          the machine and the recipe these rates were taken with
+    #   C <night> <leg> <flavor> <shape> <metric> <median> <min> <max> <rounds>
+    # Only the two rates the guard gates are emitted — a baseline of columns nobody compares is a
+    # baseline nobody reads.
+    if (cells_out != "" && !bad) {
+      night = (night_opt != "" ? night_opt : h_sha)
+      nl = split(ctx, CX, "\n")
+      runl = ""; loadl = ""
+      for (i = 1; i <= nl; i++) {
+        if (CX[i] ~ /^runner=/) runl = CX[i]
+        else if (CX[i] ~ /^loadavg=/) loadl = CX[i]
+      }
+      p = index(loadl, "psi=")
+      m("type", field(runl, "runner") "/" field(runl, "arch") "/" field(runl, "image") "/" field(runl, "cores"))
+      m("runner", runl)
+      m("psi", p ? substr(loadl, p + 4) : "unavailable")
+      one = h_load; sub(/ .*/, "", one)
+      m("loadavg", one); m("ncpu", h_ncpu); m("sha", h_sha)
+      m("controls", "rows=" h_rows " writers=" h_writers " reps=" h_reps " full_ms=" h_fullms \
+                    " pin=" h_pin " governor=" h_gov)
+      m("leg", leg_label); m("flavor", flavor)
+      for (i = 1; i <= shapes; i++) {
+        sh = order[i]
+        for (j = 1; j <= 2; j++) {
+          mt = (j == 1 ? "events_s" : "rows_s")
+          printf "C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", night, leg_label, flavor, sh, mt, \
+                 med[sh, mt], lo[sh, mt], hi[sh, mt], t_n[sh] >> cells_out
+        }
+      }
+      close(cells_out)
+      printf "throughput cells: %d shape(s) x 2 rate(s) written for the regression guard (%s)\n", shapes, cells_out
     }
 
     if (bad) {

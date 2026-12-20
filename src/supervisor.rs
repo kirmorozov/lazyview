@@ -195,7 +195,7 @@ pub(crate) fn timed_out(e: &anyhow::Error) -> bool {
 /// this arm a lost PostgreSQL write is never retried while the MySQL one is. Scoped to chains
 /// that actually carry a `tokio_postgres::Error` so it never widens the MySQL retry (a local io
 /// failure of a kind `is_transient` does not list stays non-retried there, §4.2).
-fn pg_backend_lost(e: &anyhow::Error) -> bool {
+pub(crate) fn pg_backend_lost(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<tokio_postgres::Error>().is_some_and(|e| {
             e.is_closed()
@@ -1271,22 +1271,19 @@ impl Supervisor {
     }
 
     /// Whether a whole-view sweep can run on `job`'s pools: each cursor of [`Self::run_sweep`]
-    /// holds one endpoint permit and its connection for the run's whole duration (the cursor
-    /// *is* the connection's open result set — see [`mv::UnitStream`]), and the chunk ops of the
-    /// same run must still be able to read and write, so both pools need one permit to spare.
-    /// A PostgreSQL target has no unit cursor yet (lv-super's ruling 7: the PostgreSQL leg
-    /// comes with its own client's stream, not as code nothing calls), so such a job keeps the
-    /// single whole read. Cost note (owner rule): the two cursors are opened once per whole
-    /// refresh, never per binlog event; each is one statement on a connection of its own, and
-    /// the vanished-unit pass is one bounded key-only read per chunk of a target's units.
+    /// holds one endpoint permit and its connection for the run's whole duration (the MySQL
+    /// cursor *is* the connection's open result set — see [`mv::UnitStream`]; the PostgreSQL
+    /// leg holds its pooled backend for the pass though its keyset statement holds nothing
+    /// between chunks), and the chunk ops of the same run must still be able to read and write,
+    /// so both pools need one permit to spare. Cost note (owner rule): the two cursors are
+    /// opened once per whole refresh, never per binlog event; each is one statement on a
+    /// connection of its own, and the vanished-unit pass is one bounded key-only read per chunk
+    /// of a target's units.
     fn sweep_permits(&self, job: &Job) -> bool {
         crate::engine::sweep::pool_permits(
             self.read.max,
             job.targets.iter().map(|t| t.endpoint.max),
-        ) && job
-            .targets
-            .iter()
-            .all(|t| matches!(t.kind, crate::target::Kind::Mysql))
+        )
     }
 
     /// The whole-view refresh of a unit-based view (R-02: no path may hold a whole view in
@@ -1390,28 +1387,42 @@ impl Supervisor {
                 continue;
             }
             let mut t_conn = match target.endpoint.conn().await {
-                Ok(WriteConn::Mysql(c)) => c,
-                Ok(_) => unreachable!("internal: sweep_permits admits MySQL targets only"),
+                Ok(c) => c,
                 Err(e) => {
                     drop(t_permit);
                     metrics::lock(&run.failed).entry(name).or_insert(e);
                     continue;
                 }
             };
-            let mut t_cur = match mv::target_units(
-                &mut t_conn,
-                &target.schema,
-                &job.table,
-                &job.plan,
-                &job.layout,
-                chunk,
-                &self.metrics,
-            )
-            .await
-            {
+            // The cursor of this target's family, borrowed from the backend the pass holds: the
+            // MySQL one *is* that connection's open result set; the PostgreSQL one runs one
+            // bounded keyset statement per chunk on it (#588's chunked whole-read task).
+            let opened: Result<TargetCursor<'_>> = match &mut t_conn {
+                WriteConn::Mysql(mc) => mv::target_units(
+                    mc,
+                    &target.schema,
+                    &job.table,
+                    &job.plan,
+                    &job.layout,
+                    chunk,
+                    &self.metrics,
+                )
+                .await
+                .map(TargetCursor::Mysql),
+                WriteConn::Postgres(pc) => Ok(TargetCursor::Postgres(
+                    crate::target::postgres::TargetUnitsPg::new(
+                        pc,
+                        &target.schema,
+                        &job.table,
+                        &job.layout,
+                        chunk,
+                        &self.metrics,
+                    ),
+                )),
+            };
+            let mut t_cur = match opened {
                 Ok(s) => s,
                 Err(e) => {
-                    drop(t_conn);
                     drop(t_permit);
                     metrics::lock(&run.failed).entry(name).or_insert(e);
                     continue;
@@ -1481,6 +1492,37 @@ impl Supervisor {
         let endpoints: Vec<Arc<Endpoint>> = metrics::lock(&self.write).values().cloned().collect();
         for e in endpoints {
             e.disconnect().await;
+        }
+    }
+}
+
+/// The target-side cursor of [`Supervisor::run_sweep`]'s pass T, one per family: the two walks of
+/// the units a materialized view holds, seen as the same iterator of unit chunks. The MySQL arm is
+/// [`mv::UnitStream`] — the connection's open result set, which is why the pass holds a backend for
+/// its whole run. The PostgreSQL arm is [`crate::target::postgres::TargetUnitsPg`], which has no
+/// result set that outlives a statement (#588's chunked whole-read task) and instead runs one
+/// keyset-paginated read per chunk on the backend the pass holds: the same chunk of unit keys,
+/// ordered by the unit columns, resumed after the last key the pass handed out. Both hand the
+/// chunks to [`vanished_op`], whose existence read and deletes are the family's own below.
+enum TargetCursor<'a> {
+    Mysql(mv::UnitStream<'a>),
+    Postgres(crate::target::postgres::TargetUnitsPg<'a>),
+}
+
+impl<'a> TargetCursor<'a> {
+    /// The next chunk of the target's units, `None` when the table holds no more.
+    async fn next_chunk(&mut self) -> Result<Option<UnitChunk>> {
+        match self {
+            TargetCursor::Mysql(s) => s.next_chunk().await,
+            TargetCursor::Postgres(c) => Ok(c.next_keys().await?.map(|k| mv::keys_chunk(&k))),
+        }
+    }
+
+    /// Ends the walk: the MySQL arm closes its result set so the backend is clean for the next
+    /// query; the PostgreSQL arm has nothing open between chunks.
+    async fn finish(self) {
+        if let TargetCursor::Mysql(s) = self {
+            let _ = s.finish().await;
         }
     }
 }
@@ -1840,6 +1882,10 @@ async fn read_chunk(
 /// reaches the target through [`write_op`] directly.
 async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Value>>) -> Result<()> {
     let job = &run.job;
+    // The size of the biggest read of this run, which for a run that read the view whole IS the
+    // whole read: `Outcome::max_chunk_rows` is what `Engine::refresh` prices the loud whole-read
+    // line with (`crate::engine::sweep::note_whole_read_size`), the one place the schema of the
+    // engine — the key the line is said once per — is in hand.
     run.note_chunk_rows(rows.len());
     let _held = run.budget.hold(rows.len());
     let prepared = if rows.len() >= OFFLOAD_ROWS {

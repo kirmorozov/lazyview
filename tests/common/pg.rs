@@ -119,6 +119,19 @@ pub fn leg_ran(test: &str, leg: &str, server: &Server) {
     );
 }
 
+/// Says on the run's note line which PostgreSQL server a case spoke to. `Ctx::label` — the `[case on
+/// <flavor>]` prefix every failure line carries — names the servers the SCENARIO bound, which for a
+/// MySQL-source view with a PostgreSQL target is the MySQL one alone; the target arrives from
+/// [`pg_servers`]'s separate variable and never joins that label. A pair run (`mysql84+pg17` in
+/// `tmp/lvs-suite.sh`) therefore failed as `[case on mysql84]` and read like a MySQL-only case,
+/// which is how a case that had in fact been talking to PostgreSQL for its whole life was concluded
+/// never to have met it (lv-super, on proof5: "a label is a claim, a log line is an observation").
+/// [`leg_ran`] is the witness that a PostgreSQL leg EXECUTED, for the grid to count; this is the same
+/// fact placed where a red can be read.
+pub fn note_target(ctx: &super::Ctx, server: &Server) {
+    ctx.note(format!("PostgreSQL target: {}", server.flavor));
+}
+
 /// A PostgreSQL identifier, quoted: the one spelling every harness module that sends a name the
 /// test invented uses (the source side re-exports it, `tests/common/pgsrc.rs`).
 pub fn qid(id: &str) -> String {

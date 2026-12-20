@@ -1145,14 +1145,16 @@ pub struct BuildTarget<'a> {
 /// Why a build's fill stopped on the leadership gate, in the one wording every refusal of this gate
 /// shares: the words are the engine's [`crate::engine::LEADER_HOLD_WORDS`], so the sites cannot drift
 /// from what `is_leader_hold` matches (the engine's unit test
-/// `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds them). That match is what
-/// keeps a refusal out of `Lag::failures`, which reports a peer that does not answer and takes a
-/// healthy target down at `LAG_MAX_FAILURES`.
+/// `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds them). That match is by
+/// **type** — the error is a [`crate::engine::LeaderHold`], and `is_leader_hold` downcasts for it — so
+/// a `.context()` on the path never hides a refusal. The match is what keeps a refusal out of
+/// `Lag::failures`, which reports a peer that does not answer and takes a healthy target down at
+/// `LAG_MAX_FAILURES`.
 pub(crate) fn fill_hold(name: &str, at: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    anyhow::Error::new(crate::engine::LeaderHold::said(format!(
         "{}; the fill of `{name}` {at}",
         crate::engine::LEADER_HOLD_WORDS
-    )
+    )))
 }
 
 /// What [`fill`] did: the rows it read, and the targets whose OWN writes failed on the way —
@@ -1414,12 +1416,23 @@ pub(crate) enum UnitRead {
 }
 
 /// Whether a view's rows are the set of units a cursor can walk, and its chunks can be written
-/// unit by unit: the guard of both unit cursors ([`units_sql`] and [`target_units`]) and of the
-/// existence read ([`vanished`]). `Err` for the views that have no such unit list: a
-/// non-incremental plan (its SELECT is the user's text: there is no FROM clause of our own to
-/// project, and its `dirty.all` is a rebuild), a plan without units, or a view whose rows are not
-/// a set of units — a window function or a top-N. There the unit list is wider than the view, and
-/// a chunk of it would delete rows the view keeps, so the caller keeps the read it has today.
+/// unit by unit: the guard of both unit cursors ([`units_sql`] and [`target_units`], and their
+/// PostgreSQL twin [`crate::target::postgres::TargetUnitsPg`]) and of the existence read
+/// ([`vanished`]). `Err` for the views that have no such unit list: a non-incremental plan (its
+/// SELECT is the user's text: there is no FROM clause of our own to project, and its `dirty.all`
+/// is a rebuild), a plan without units, or a view whose rows are not a set of units — a top-N,
+/// or a window with no unit that keeps its partitions whole. There the unit list is wider than
+/// the view, and a chunk of it would delete rows the view keeps, so the caller keeps the read it
+/// has today.
+///
+/// A window whose plan is `Mode::Grouped` IS streamable: the analyzer makes the PARTITION BY the
+/// windows share the unit (`analyze/build.rs`, "filtering on them keeps whole partitions"), so a
+/// chunk filter selects whole partitions and each chunk read computes the window values over
+/// exactly the rows the whole view computes them over — the same read the incremental unit path
+/// already performs for these views. A `HAVING` on such a plan takes it back out (a row of a
+/// partition, not the partition, is what it drops). A window with no shared partition is
+/// `Mode::Global` (one unit, its read the whole statement) and a top-N is one too: neither
+/// reaches this guard as a sweep candidate.
 pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     if !plan.is_incremental() {
         bail!(
@@ -1430,11 +1443,31 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     if plan.unit_exprs.is_empty() {
         bail!("view `{}`: the unit cursor needs a unit", plan.name);
     }
-    if plan.window_sql.is_some() || plan.order_limit_sql.is_some() {
+    if plan.order_limit_sql.is_some() {
         bail!(
-            "view `{}`: a window or a top-N view has no unit list to stream",
+            "view `{}`: a top-N view has no unit list to stream",
             plan.name
         );
+    }
+    if plan.window_sql.is_some() {
+        if !matches!(plan.mode, Mode::Grouped) {
+            bail!(
+                "view `{}`: its window partitions are not a unit a chunk keeps whole",
+                plan.name
+            );
+        }
+        // The unit IS the partition the windows share, so a chunk filter selects whole partitions
+        // and each chunk read computes the window over exactly the rows the whole view computes it
+        // over. A `HAVING` is the one thing that breaks that: it can drop rows INSIDE a partition
+        // (the incremental unit path has the same dependence today, the cursors must not add a
+        // worse one — and a units statement projects the unit expressions only, so a HAVING
+        // written against a window alias would name a column the server never heard of).
+        if plan.having_sql.is_some() {
+            bail!(
+                "view `{}`: its HAVING filters rows of a window partition",
+                plan.name
+            );
+        }
     }
     if layout.unit_pos.len() != plan.unit_exprs.len() {
         bail!(
@@ -1731,8 +1764,9 @@ impl<'a> UnitStream<'a> {
 
 /// Unit keys a chunk of a cursor may hold: the caller's `cfg.query_chunk`, at least one and at
 /// most what a chunk filter can bind (one parameter per key column of every key in it, the bound
-/// [`read_source`] binds under).
-fn chunk_limit(n_units: usize, chunk: usize) -> usize {
+/// [`read_source`] binds under). Also clamps the PostgreSQL leg's chunks
+/// ([`crate::target::postgres::TargetUnitsPg`]), which hand the same chunks on.
+pub(crate) fn chunk_limit(n_units: usize, chunk: usize) -> usize {
     chunk.max(1).min(MAX_PARAMS / n_units.max(1))
 }
 
@@ -1799,9 +1833,10 @@ fn target_units_sql(layout: &Layout, schema: &str, table: &str) -> (String, Vec<
 /// a chunk this cursor hands out is a chunk both can use. `Err` for a view whose rows are not a set
 /// of units, which keeps the whole read it has today (see [`streamable`]).
 ///
-/// MySQL family targets, as `Conn` is: a PostgreSQL target is read by its own client
-/// ([`crate::target::postgres::PgConn::read_old`]), and its cursor comes with the sweep's PostgreSQL
-/// leg rather than as code nothing calls yet (lv-super's ruling 7).
+/// MySQL family targets, as `Conn` is: a PostgreSQL target is read by its own client and walks
+/// its units by keyset pagination instead of an open result set
+/// ([`crate::target::postgres::TargetUnitsPg`], #588's chunked whole-read task), the same chunks
+/// and the same keys.
 pub async fn target_units<'a>(
     conn: &'a mut Conn,
     schema: &str,
@@ -5653,6 +5688,101 @@ mod tests {
     /// The vanished-unit read is the units cursor with the chunk's filter AND-ed onto the plan's
     /// own `WHERE`: the plan's FROM clause and nothing else, its `GROUP BY` and `HAVING` kept (a
     /// unit the grouped result drops has no rows in the view), the keys only.
+    /// The `HAVING` bail in [`streamable`] is the only thing keeping a HAVING-ed window plan off the
+    /// unit cursors, so it is tested rather than promised — and tested on BOTH sides, because a refusal
+    /// that also refuses everything else would "protect" the sweep by quietly disabling it.
+    ///
+    /// What the bail prevents is not a wrong number, it is the target losing rows: pass T deletes the
+    /// units a chunk did not contain, and the units statement projects the plan's unit expressions only.
+    /// A `HAVING` that can drop rows INSIDE a partition therefore makes the units list narrower than the
+    /// view, and the rows of the partitions it dropped are deleted from the target while the view keeps
+    /// them. One `Option` check stands between that and a green test suite.
+    #[test]
+    fn having_takes_a_grouped_window_plan_off_the_unit_cursors() {
+        // The two plans differ in the HAVING and nothing else, so the pair says the bail is specific:
+        // `rn` is the window's own alias, the shape where a HAVING selects rows of a partition rather
+        // than whole partitions (and, in a units statement that projects only the unit expressions,
+        // names a column the server never heard of).
+        //
+        // The window is the NAMED form (`WINDOW w AS (…)`) because that is the shape the sweep's window
+        // class is: `ViewPlan::window_sql` is filled from `select.named_window` alone
+        // (`analyze/build.rs`), and `window_sql.is_some()` is what the sweep's window rules read
+        // (`engine::sweep.rs`). An inline `OVER (…)` plan is `Mode::Grouped` as well but carries
+        // `window_sql = None`, so twins written that way would exercise a plan the sweep never
+        // classifies as windowed — the first draft of this test did exactly that. And `HAVING` is
+        // spelled BEFORE the `WINDOW` clause, which is SQL's clause order and sqlparser's: spelling it
+        // `… WINDOW w AS (…) HAVING …` dies in the parser ("unexpected `HAVING` after the end of the
+        // SELECT statement"), which would have tested the tokenizer instead of the bail.
+        let without = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER w AS rn FROM ev \
+             WINDOW w AS (PARTITION BY g ORDER BY id)",
+        );
+        let with = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER w AS rn FROM ev HAVING rn > 2 \
+             WINDOW w AS (PARTITION BY g ORDER BY id)",
+        );
+        let cols = || {
+            vec![
+                col("g", "int", "int", None),
+                col("id", "int", "int", None),
+                col("rn", "bigint", "bigint", None),
+            ]
+        };
+        let lay = |p: &ViewPlan| {
+            let pos: Vec<usize> = (0..p.unit_exprs.len()).collect();
+            layout(cols(), 3, pos, true)
+        };
+        // Both must be the plan class this PR made sweepable — a window whose partitions ARE the unit —
+        // or the test below would be asserting something about a different shape than the bail guards.
+        for (name, p) in [("the accepted twin", &without), ("the refused twin", &with)] {
+            assert!(
+                matches!(p.mode, Mode::Grouped),
+                "{name}: not the grouped-window class the bail guards: mode={:?} having={:?} window={:?}, unit_exprs={}",
+                p.mode,
+                p.having_sql,
+                p.window_sql,
+                p.unit_exprs.len()
+            );
+            assert!(
+                p.window_sql.is_some() && !p.unit_exprs.is_empty(),
+                "{name}: a window plan with a unit was expected: window={:?} unit_exprs={}",
+                p.window_sql,
+                p.unit_exprs.len()
+            );
+        }
+        assert!(
+            without.having_sql.is_none(),
+            "the accepted twin must carry no HAVING: {:?}",
+            without.having_sql
+        );
+        let ok = streamable(&without, &lay(&without));
+        assert!(
+            ok.is_ok(),
+            "a grouped-window plan WITHOUT a HAVING must stay streamable, or the sweeping this PR \
+             added is off rather than bounded: {:?}",
+            ok.err().map(|e| e.to_string())
+        );
+        let refused = streamable(&with, &lay(&with));
+        let why = refused
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "<the plan was ACCEPTED>".to_string());
+        assert!(
+            refused.is_err(),
+            "a HAVING that can drop rows inside a partition must be refused: pass T deletes the units \
+             a chunk does not contain, so a units statement its own HAVING narrows makes the target \
+             LOSE the rows of the partitions it dropped. mode={:?} having={:?} window={:?}",
+            with.mode,
+            with.having_sql,
+            with.window_sql
+        );
+        assert!(
+            why.contains("HAVING"),
+            "it must be the HAVING that refused the plan, not some other conjunct of the guard: {why}"
+        );
+    }
+
     #[test]
     fn the_vanished_read_is_the_units_cursor_plus_the_chunk_filter() {
         let p = ev_plan(

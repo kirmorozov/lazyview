@@ -55,25 +55,25 @@ impl PgConn {
             _ => rootcert.as_deref(),
         };
         let tls = MakeRustlsConnect::new(crate::tls::client_config(rootcert)?);
-        let (client, connection) =
-            tokio::time::timeout(connect_timeout, tokio_postgres::connect(&dsn, tls))
-                .await
-                .map_err(|_| {
-                    // The typed Timeout the liveness rule walks (the MySQL arm of
-                    // `crate::target::Kind::connect` answers the same): `supervisor::while_answering`
-                    // gives up on a statement only when its probe's failure IS a Timeout, so a plain
-                    // error here reads as "the peer answered" and a black-holed target would own the
-                    // swap/build forever — the parity defect the chaos twin
-                    // `chaos_tgt_pg_blackhole_mid_swap_full` is the live proof of (lv-super's ruling
-                    // 2026-12-14: PostgreSQL gets the same hardening as MySQL). Pinned by
-                    // `connect_timeout_is_a_classified_timeout` below.
-                    anyhow::Error::new(crate::supervisor::Timeout(connect_timeout)).context(
-                        format!(
-                        "connecting to the PostgreSQL target: timed out after {connect_timeout:?}"
-                    ),
-                    )
-                })?
-                .context("connecting to the PostgreSQL target")?;
+        // Boxed, as mysql_async boxes its own: inline, the driver's connect (4.4 KB) is the largest
+        // part of every future that may have to dial, on every path to a target, whatever its family.
+        let dial = Box::pin(tokio_postgres::connect(&dsn, tls));
+        let (client, connection) = tokio::time::timeout(connect_timeout, dial)
+            .await
+            .map_err(|_| {
+                // The typed Timeout the liveness rule walks (the MySQL arm of
+                // `crate::target::Kind::connect` answers the same): `supervisor::while_answering`
+                // gives up on a statement only when its probe's failure IS a Timeout, so a plain
+                // error here reads as "the peer answered" and a black-holed target would own the
+                // swap/build forever — the parity defect the chaos twin
+                // `chaos_tgt_pg_blackhole_mid_swap_full` is the live proof of (lv-super's ruling
+                // 2026-12-14: PostgreSQL gets the same hardening as MySQL). Pinned by
+                // `connect_timeout_is_a_classified_timeout` below.
+                anyhow::Error::new(crate::supervisor::Timeout(connect_timeout)).context(format!(
+                    "connecting to the PostgreSQL target: timed out after {connect_timeout:?}"
+                ))
+            })?
+            .context("connecting to the PostgreSQL target")?;
         // The driver task ends when the Client is dropped (its send side closes).
         tokio::spawn(async move {
             let _ = connection.await;

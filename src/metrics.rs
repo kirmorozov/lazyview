@@ -18,6 +18,11 @@ macro_rules! counters {
             /// budget's own counter: [`crate::supervisor::Budget`] counts rows in THIS atomic
             /// (#599, see [`Metrics::inflight_rows`] for why it is not a mirror of one).
             pub inflight_rows: Arc<AtomicU64>,
+            /// The count `lazyview_build_writes_in_flight` publishes: the build and swap write
+            /// phases this instance holds in flight (#593). Private on purpose — the only way in
+            /// is [`Metrics::hold_build_writes`] and the only way out is [`BuildWriteHold::drop`],
+            /// the same single-owner rule that keeps `inflight_rows` honest (#599).
+            build_writes: AtomicU64,
             /// Per-target down state, by target name (Part B, pg target down-observability):
             /// the `lazyview_target_down` gauge. Entries are kept after a target answers again
             /// (then 0), so the endpoint distinguishes "never down" from "was down".
@@ -132,6 +137,10 @@ counters!(
     // until a rebuild (review C-03). Counted per event; the WARN line itself is rate-limited to
     // one per table per interval by `Engine::note_statement_dml`. For the alert work (03-obs-plan).
     statement_events_ignored,
+    // INCIDENT events: the source lost changes and does not say of which table, so every view was
+    // rebuilt online (`Engine::on_incident`, one ERROR line each). One that a reconnect or a restart
+    // re-reads after the views were built again is not counted a second time.
+    binlog_incidents,
     // Row events that left out a real column a view reading the table needs (a session set
     // `binlog_row_image` away from FULL, or the global value moved after startup — review
     // C-02): the misread values are never applied; the affected views are refreshed from the
@@ -358,10 +367,12 @@ pub struct Gauges {
 /// transactions and whole-refresh views at once.
 ///
 /// The `whole_*` kinds hold no bytes: their `decisions` is the tally of *why* a view's whole refresh
-/// could not be a chunked sweep at all (a non-MySQL target, or which
-/// conjunct of [`crate::engine::sweep::whole_read_reason`] failed —
+/// could not be a chunked sweep at all (which conjunct of
+/// [`crate::engine::sweep::whole_read_reason`] failed —
 /// see [`crate::engine::sweep::WholeReason`]), one per whole-view ask, whether the read was then
-/// admitted or refused. Read `whole_non_mysql` or `whole_not_incremental` rising together with
+/// admitted or refused. Read `whole_pool_permits` (the pools could not spare a permit beside the
+/// cursors — the one reason that reads a sweepable view whole on purpose, and the one
+/// `LAZYVIEW_MAX_SOURCE_CONCURRENCY` can change) or `whole_not_incremental` rising together with
 /// `kind="xa"` decisions and the answer to "why is this view reading its source whole, and why is
 /// that read waiting" is in two numbers instead of a log search.
 ///
@@ -632,6 +643,25 @@ pub fn unfit_whole_reads() -> &'static AtomicU64 {
     &N
 }
 
+/// One build or swap write phase held in flight, the guard form of
+/// [`Metrics::hold_build_writes`] (#593): its drop is the ONLY way the #593 gauge gives a hold
+/// back, the way [`crate::supervisor::Held`] is the only way the rows budget releases (#599's
+/// single-writer rule). Held by the build task from admission to the end of its swap loop, by the
+/// swap task for its renames, and by the binlog loop for the tail swaps `finish_next` performs;
+/// a task that dies mid-phase (an error return, a panic unwind) releases with it, which is why
+/// this is a guard and not a pair of calls.
+pub struct BuildWriteHold {
+    gauge: Arc<Metrics>,
+}
+
+impl Drop for BuildWriteHold {
+    fn drop(&mut self) {
+        // A delta and nothing else: the published gauge reads this same atomic, so there is no
+        // mirror to fall out of step with (#599), and no ordering an early release could win.
+        self.gauge.build_writes.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Gauges of one supervisor connection pool (`pool` = `read` | `write`, `endpoint` = `source` or
 /// a target name). Floats are stored as `f64` bits.
 #[derive(Debug, Default)]
@@ -845,6 +875,46 @@ impl Metrics {
     /// this instant. Zero whenever no `Held` is alive, whatever order the releases happened in.
     pub fn inflight_rows_value(&self) -> u64 {
         self.inflight_rows.load(Ordering::Relaxed)
+    }
+
+    /// `lazyview_build_writes_in_flight` right now: how many build/swap write phases this
+    /// instance holds, as the gauge's own atomic says at this instant (#593). Zero exactly when
+    /// no [`BuildWriteHold`] is alive.
+    pub fn build_writes_in_flight(&self) -> u64 {
+        self.build_writes.load(Ordering::Relaxed)
+    }
+
+    /// Charges one build/swap write phase to the #593 gauge for as long as the returned
+    /// [`BuildWriteHold`] lives.
+    ///
+    /// The population this counts is the one the write-pool gauge has never seen: a build fills
+    /// its shadow table and a swap renames a table on connections of their own, never through
+    /// [`crate::supervisor::Endpoint::admit_write`], so `lazyview_supervisor_inflight{pool="write"}`
+    /// — the gauge the at-rest predicate of the chaos scenarios trusts (#581) — reads zero while
+    /// the shadow is being dropped, created, filled and swapped, and a rest proof could declare
+    /// "no write op of the instance is running" over a build mid-write in both supervisor modes
+    /// (#593). The engine's one leadership gate covers the FENCE half of that (a replaced instance
+    /// starts no fill and no rename, `src/engine/fence.rs`); what was missing was the witness the
+    /// rest proof reads, and this gauge is it.
+    ///
+    /// The granularity is the rule that keeps the hot path clean: one hold per build or swap
+    /// phase — taken when the build is admitted to its slot and held through its last statement
+    /// like the flush's write permit, which the op holds from admission through its read and diff
+    /// (`Supervisor::write_diff`) — never per chunk, per statement, per row and never per binlog
+    /// event. The cost of a build is two atomics.
+    ///
+    /// Like `inflight_rows` this is never a stored copy (#599): the field is private, there is no
+    /// set, and the only writers are this function's `fetch_add` and [`BuildWriteHold::drop`]'s
+    /// `fetch_sub`, so `/metrics` publishes what the counter itself says at the moment of the
+    /// read. It is deliberately NOT the write-pool gauge widened: that gauge keeps its exact
+    /// "population the leadership fence walks" meaning (the issue's honesty note), and the rest
+    /// predicate now asks both numbers.
+    #[must_use = "a build or swap that may still issue a statement must stay counted until its last one returns"]
+    pub fn hold_build_writes(self: &Arc<Self>) -> BuildWriteHold {
+        self.build_writes.fetch_add(1, Ordering::Relaxed);
+        BuildWriteHold {
+            gauge: self.clone(),
+        }
     }
 
     pub fn set_f64(g: &AtomicU64, v: f64) {

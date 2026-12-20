@@ -216,6 +216,14 @@ pub struct ReplicationStream {
     /// Whether `START_REPLICATION` was accepted, which decides how [`ReplicationStream::close`]
     /// ends the session (see there).
     started: bool,
+    /// What this session's server answered about itself at connect — `IDENTIFY_SYSTEM`, and
+    /// `TIMELINE_HISTORY` when its timeline is above 1 — read by [`super::resume::facts_of`] inside
+    /// the same connect timeout as the dial, and the one identity reading this stream ever does:
+    /// it is both the input of the resume gates (the caller takes it with
+    /// [`ReplicationStream::take_facts`]) and the save side every position this stream confirms is
+    /// rendered with ([`super::resume::ClusterIdentity::cursor_text`]). `None` only after that take:
+    /// a stream start asks once, on the session it streams on.
+    facts: Option<super::resume::ServerFacts>,
 }
 
 impl ReplicationStream {
@@ -269,7 +277,7 @@ impl ReplicationStream {
             cfg = cfg.with_start_lsn(Lsn::from_u64(at));
         }
         let timeout = options.connect_timeout;
-        let ws = tokio::time::timeout(timeout, async move {
+        let (ws, facts) = tokio::time::timeout(timeout, async move {
             // Everything the session needs to be usable — dial, TLS handshake, startup,
             // authentication — happens inside this call, so an unreachable host, a refused
             // handshake and a bad password all fail here, next to the connect that caused them
@@ -277,24 +285,19 @@ impl ReplicationStream {
             let mut ws = Walsender::connect(cfg, tls)
                 .await
                 .context("opening the walsender session")?;
-            // One round trip on the session proves it: an unauthenticated or half-open session
-            // would surface at the caller's first `next()`, far from the connect that failed.
-            let rows = ws
-                .simple_query("IDENTIFY_SYSTEM")
-                .await
-                .context("IDENTIFY_SYSTEM on the walsender session")?;
-            if rows.is_empty() {
-                bail!(
-                    "IDENTIFY_SYSTEM: the server answered with no row, which is not a \
-                      replication session"
-                );
-            }
             // The floor is read here, on this session, before anything the server has to keep:
             // a source below it is refused with nothing left behind (no slot, no publication,
             // and an unstarted session is what `Drop` aborts).
             let version = read_server_version(&mut ws).await?;
             check_server_version(version)?;
-            Ok::<_, anyhow::Error>(ws)
+            // And the identity, on the same session, in the same timeout: what `IDENTIFY_SYSTEM`
+            // (plus `TIMELINE_HISTORY` above timeline 1) says about the server that is answering.
+            // This replaces the bare `IDENTIFY_SYSTEM` this connect used to fire as its proof — the
+            // read still proves the session (a half-open one fails it), and it is the only identity
+            // reading of a stream start: the caller gates the resume with these facts and the
+            // stream then saves every position with them ([`super::resume::ClusterIdentity`]).
+            let facts = super::resume::facts_of(&mut ws).await?;
+            Ok::<_, anyhow::Error>((ws, facts))
         })
         .await
         .map_err(|_| anyhow!("opening the walsender session: timed out after {timeout:?}"))??;
@@ -302,6 +305,31 @@ impl ReplicationStream {
             ws,
             slot: slot.to_string(),
             started: false,
+            facts: Some(facts),
+        })
+    }
+
+    /// The identity facts of the server this session is connected to, read by the connect that
+    /// opened it ([`ReplicationStream::open_at`], on this same session): the resume gates' input
+    /// and the save side of every position this stream confirms.
+    ///
+    /// Taken rather than borrowed, because there is exactly one taker per stream — the connect that
+    /// asks the two gates and keeps the [`super::resume::ClusterIdentity`] beside it — and taking
+    /// it is what makes "one identity read per stream start, never per transaction" a fact of the
+    /// type rather than a habit: after the take there is nothing here left to read, and no second
+    /// round trip to make.
+    ///
+    /// An error, not a re-read: a caller that asks twice has lost the facts the first reading
+    /// answered, and a session that silently re-`IDENTIFY_SYSTEM`s is a session whose two answers
+    /// can disagree — which is the whole thing the guard exists to prevent.
+    pub(crate) fn take_facts(&mut self) -> Result<super::resume::ServerFacts> {
+        self.facts.take().ok_or_else(|| {
+            anyhow!(
+                "the identity facts of slot `{}` were already read and taken from this session: a \
+                 stream reads `IDENTIFY_SYSTEM` once per start (the resume gates and the saved \
+                 cursors use that one answer), so a second asking is a bug, not a round trip",
+                self.slot
+            )
         })
     }
 

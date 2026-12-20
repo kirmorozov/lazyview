@@ -1169,7 +1169,7 @@ impl Engine {
         // lost: what the flush would apply is pinned by the floor, the row keeps the last save, and
         // the next start re-reads from there.
         if !self.in_txn && switched.is_none() {
-            if let Err(e) = self.flush().await {
+            if let Err(e) = on_heap(|| self.flush()).await {
                 debug!("final flush at shutdown: {e:#}");
             }
         }
@@ -2468,8 +2468,7 @@ impl Engine {
                         }
                         reader.forget_image_maps(t);
                     }
-                    self.on_tables_changed(&tables, effects.rows_kept, &before)
-                        .await?;
+                    on_heap(|| self.on_tables_changed(&tables, effects.rows_kept, &before)).await?;
                     if self.caps.truncate_logged
                         && first_keyword(&query).eq_ignore_ascii_case("TRUNCATE")
                     {
@@ -2485,7 +2484,14 @@ impl Engine {
                 self.on_heartbeat(reader);
             }
             Item::Incident { pos } => {
-                warn!(at = %pos, "INCIDENT event in the binlog: the source reports possibly lost changes");
+                // The event is a group of its own and no commit event follows it (`Item::Incident`),
+                // so it ends the transaction its GTID opened. Left open, no flush would run until
+                // another transaction arrives, and the rebuilds scheduled here would wait with it.
+                let before = self.end_txn(pos.clone()).to_position();
+                self.txn_foreign = false;
+                self.persist_needed = true;
+                self.on_incident(&before, &pos);
+                self.after_boundary();
             }
             Item::Other => {}
         }
