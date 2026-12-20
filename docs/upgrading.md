@@ -117,3 +117,58 @@ planned names.
   [#823](https://github.com/kirmorozov/lazyview/issues/823)). Nothing to do; the startup log names the
   total, where it came from and the budgets it gave, and `LAZYVIEW_MEMORY_BUDGET_BYTES` pins it when
   you know the box ([configuration.md](configuration.md)).
+* A rebuild that a server going away interrupts is no longer something you have to act on: the
+  view's live table keeps serving, its row reads `building` with the reason in `last_error`, and the
+  engine logs one WARN — the retry is lazyview's own business
+  ([#840](https://github.com/kirmorozov/lazyview/issues/840), `retry_is_enough`,
+  [`src/engine/state.rs`](../src/engine/state.rs)). The build is retried with a backoff of 1 s,
+  doubling to at most 64 s between two tries, and the ninth such failure in a row — three to four
+  minutes of retries — puts the row in `error`, where the retries still go on. Any other reason
+  (nothing was wrong with the server) reads `error` at once, as does a view whose first build fails:
+  it serves nothing, so there is nothing to keep warm. Two causes keep the row at `building` for as
+  long as they last instead: a write or a swap of the build met a lock wait that expired (MySQL 1205,
+  PostgreSQL 55P03, the swap losing the table's metadata lock), or the leadership gate holds this
+  instance's writes while another instance leads — `last_error` names which. Nothing to do while the
+  row says `building`; keep alerting on `error`, which is still the state that means an operator
+  ([rebuilding a view](views.md#rebuilding-a-view)).
+* A restart on a busy source replays seconds, not everything since the source last went quiet: the
+  saved GTID set now follows the saved position instead of waiting for a moment when nothing was
+  pending ([#844](https://github.com/kirmorozov/lazyview/issues/844),
+  [`src/engine/state.rs`](../src/engine/state.rs)). Edge builds since 2026-11-21 had the old
+  behaviour; v0.1.0 is not affected, because it resumes at the saved file position. And when the
+  server has already removed the binlogs the saved set needs, the run no longer stops there: the
+  saved file position is a complete resume point on its own, so the stream goes on from it and the
+  set is read from the server again, with one WARN saying
+  `the server no longer has the binlogs the saved GTID set needs (…)`. Nothing to do
+  ([restart and resume](operations.md#restart-and-resume)).
+* A target write the PostgreSQL server deadlocked (SQLSTATE 40P01) or answered with a serialization
+  failure (40001) rides the same statement retry as a MySQL 1213: the try is repeated inside the same
+  flush under `Policy::STATEMENTS`, its `WARN` names the target and the server's own
+  `deadlock detected`, and `supervisor_retries` moves. Edge builds before 2026-12-17 failed such a
+  write where it stood and left the next flush to re-run it, so the sign there was the refresh's own
+  `refresh failed: …; retrying in …` line coming back on every flush; v0.1.0 is not affected, because
+  it had no PostgreSQL target at all
+  ([#772](https://github.com/kirmorozov/lazyview/issues/772), `pg_transient`,
+  [`src/supervisor.rs`](../src/supervisor.rs)). Nothing for you to do; a `lock_not_available` (55P03)
+  stays outside that retry on purpose, being contention the lag reports (`Lag::lock_waits`, #763), and
+  what the retry costs is in [concurrent refreshes](configuration.md#concurrent-refreshes).
+* A behind target that never takes its rows is now given up, and the give-up is an ERROR:
+  `LAZYVIEW_LAG_HOLD_MAX_MS` (new in v0.2, default 1 h) bounds how long the keys kept for ONE
+  target that is behind are held; at the deadline they are shed and reported, the target is owed
+  the whole view, and when even the streamed catch-up build never reaches it, one ERROR line names
+  it, its `_lazyview_state` row goes to `error` with a `last_error` naming the seconds it was
+  behind and saying its rows are out of date and stay so until it is rebuilt with
+  `UPDATE _lazyview SET rebuild = rebuild + 1`, and the saved position goes on without the target
+  (`lazyview_lag_targets_released`, `lag_release`, [`src/engine/lag.rs`](../src/engine/lag.rs);
+  [metrics](operations.md#metrics)). The deadline is the time after which **one more** failed
+  attempt gives the target up, not the moment of the give-up itself: the clock starts again with
+  every write or build that reaches the target, so a merely slow target is never given up, and one
+  whose database was away for longer than the deadline and is back takes its rows. v0.1.0 had no
+  give-up at all: it kept a behind target's keys and let the saved position wait for them forever.
+  Edge builds since 2026-11-29 had a defect here: after a lost write, a view without `GROUP BY`
+  was rebuilt again and again for as long as the source kept writing, the saved position stood
+  still, and after an hour the view was given up and kept wrong rows until it was rebuilt by hand
+  ([#855](https://github.com/kirmorozov/lazyview/issues/855)); a payment that reached the target
+  now ends its debt, so one build pays such a debt however fast the source writes. Nothing to
+  configure; keep alerting on `error`, and ask the rebuild only once the target is back
+  ([rebuilding a view](views.md#rebuilding-a-view)).

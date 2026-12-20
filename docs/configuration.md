@@ -71,7 +71,12 @@ default target for views. Set either the separate variables or a DSN.
   `no database configured`.
 * The DSN may carry extra driver parameters after `?`. For example, `?prefer_socket=false` keeps
   a connection to `localhost` / `127.0.0.1` on TCP. By default the driver switches such
-  connections to the server's unix socket.
+  connections to the server's unix socket. Do not put `stmt_cache_size=0` there: it turns the
+  driver's prepared-statement cache off, and the driver then closes no statement it prepared —
+  lazyview prepares its reads and writes and closes none of them itself — so the run leaves
+  thousands open on the server (15,518 after two minutes, measured 2026-12-17) and stops when that
+  server reaches `max_prepared_stmt_count`, `ERROR 1461`, a limit every client of the server
+  shares. Leave the parameter out: the driver's default is 32 statements per connection.
 * A read endpoint has to be a real second server: lazyview compares server identities and refuses
   startup when `LAZYVIEW_READ_DSN` turns out to be the source itself (under another name) or the
   metadata server. A replica that cannot be fenced exactly to the stream position (with the read
@@ -204,8 +209,13 @@ exact values (see
 `LAZYVIEW_WRITE_BATCH_BYTES` bytes. Tables without an index on the unit get one write at a time
 per target. Errors of an overloaded or unreachable server (too many connections, lock wait
 timeout, deadlock, lost connection, `LAZYVIEW_TARGET_TIMEOUT_MS`) are retried up to 3 times with
-backoff and never lead to a rebuild; that code list is the MySQL family's, so on a PostgreSQL
-target the statement retry sees only a lost backend or a timeout today (#772). A write that
+backoff and never lead to a rebuild. The server-code list behind that is the MySQL family's
+(`is_transient`, [`src/source/mod.rs`](../src/source/mod.rs) — the deadlock 1213 and the lock-wait
+timeout 1205 among its fourteen codes), and the PostgreSQL family's two write-conflict codes are
+added beside that list at the retry's own predicate (`is_overload`,
+[`src/supervisor.rs`](../src/supervisor.rs)), so a target write the PostgreSQL server deadlocked
+(40P01) or answered with a serialization failure (40001) is repeated there too; what the statement
+retry sees on a PostgreSQL target is those two codes, a lost backend and a timeout (#772). A write that
 times out after its first statement began is killed (`KILL CONNECTION`, `pg_terminate_backend`
 on a PostgreSQL target) and the target takes no further writes until the server no longer
 lists it. See [design: refresh supervisor](design-supervisor.md).
@@ -219,7 +229,7 @@ lists it. See [design: refresh supervisor](design-supervisor.md).
 | `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` | rows read but not yet written to every target; no further chunk is read while more are in flight |
 | `LAZYVIEW_CPU_WORKERS` | `min(4, max(1, cores/4))` | large diffs (4096 rows or 64k values) running off the async threads at once |
 | `LAZYVIEW_MEMORY_BUDGET_BYTES` | the container's cgroup limit, else 1152 MiB or 3/8 of the host's RAM, whichever is less | the **total memory budget** every engine byte budget is derived from once at startup. A byte count (`96Mi`, `1G` too). Unset, the cgroup v2 limit (`memory.max`), else the v1 limit, else the historical constants **capped by the host's own memory** (`MemTotal × 3/8`, so a 1 GiB host budgets 384 MiB and a host of 3 GiB and above gets the full 1152 MiB). The value is **never capped when you set it**: a setting larger than the host's `MemTotal` is kept as set and costs one `WARN` at startup naming both numbers, because the operator knows the box. The startup log names the total, where it came from and the budgets it gave. What each budget is, what it bounds and how the total is split: [performance](performance.md#memory-what-is-bounded-and-by-what) |
-| `LAZYVIEW_LAG_HOLD_MAX_MS` | `3600000` | how long the keys kept for ONE target that is behind are held before the bound sheds them and reports that target (`lazyview_lag_keys_dropped`; what that target is owed from then on is the whole view, which the streamed catch-up build fills — an operator's `_lazyview.rebuild = 1` belongs to the next step, the target even that build never brought back is released and says so in its state row, see [metrics](operations.md#metrics)). The saved position waits for a behind target's kept keys, so keep this below the source's binlog retention |
+| `LAZYVIEW_LAG_HOLD_MAX_MS` | `3600000` | how long the keys kept for ONE target that is behind are held before the bound sheds them and reports that target (`lazyview_lag_keys_dropped`; what that target is owed from then on is the whole view, which the streamed catch-up build fills — an operator's `UPDATE _lazyview SET rebuild = rebuild + 1` belongs to the next step, the target even that build never brought back is released and says so in its state row, see [metrics](operations.md#metrics)). The time counts from the moment the target fell behind, or from the last write or build that reached it. Once it has passed, one more attempt is made, and only if that fails too is the target given up. The saved position waits for a behind target's kept keys, so keep this below the source's binlog retention |
 | `LAZYVIEW_LAG_OVER_BUDGET` | `pause` | what the lag bound does when a behind target passes its share of the lag budget: `pause` keeps the keys to the `LAZYVIEW_LAG_HOLD_MAX_MS` deadline and then sheds and reports, as above. `drop_refresh` (shed at once, answered by a bounded whole-view catch-up refresh) is refused at startup until that bounded catch-up exists; `pause` is the setting meanwhile, and it never holds the binlog reader |
 | `LAZYVIEW_XA_HOLD_WAIT_MS` | `60000` | how long the rows a **prepared** XA transaction keeps may sit in memory while the [XA hold](performance.md#memory-what-is-bounded-and-by-what) is full, before the bound gives them up (`lazyview_xa_txn_shed_total`, `lazyview_xa_rows_dropped_total`). Nothing is kept once that budget is full, so this deadline does not protect memory: it decides how long a transaction that may still resolve is given before the views that read its tables pay one whole-view refresh each. `0` gives them up as soon as the pot is full. The binlog reader never waits for a prepared transaction, so the setting costs no lag for the rest of the instance; the saved position does wait for one, until it is an hour old ([XA transactions](views.md#xa-transactions)) |
 
@@ -252,10 +262,11 @@ The endpoints are described in [operations](operations.md#health-endpoints).
   and its body does not repeat the token. Set it when `/metrics` is reachable from outside the host:
   the metrics name your views, tables and error counts.
 
-Before 0.1.0 the default was `0.0.0.0:8080`. An endpoint that describes the workload should not be
-published by default, so it now binds loopback. Anything that scraped it from outside the container
-or the pod must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
-`config.LAZYVIEW_HEALTH_ADDR`).
+Before 0.2.0 the default was `0.0.0.0:8080` — v0.1.0 itself bound that address. An endpoint that
+describes the workload should not be published by default, so from 0.2.0 it binds loopback.
+Anything that scraped it from outside the container or the pod must set
+`LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
+`config.LAZYVIEW_HEALTH_ADDR`, and so does `deploy/k8s/base/config.env`).
 
 ## OpenTelemetry
 

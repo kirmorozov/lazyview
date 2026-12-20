@@ -34,6 +34,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use common::*;
+use lazyview::binlog::Position;
+use lazyview::coord::lock_name;
 use mysql_async::prelude::Queryable;
 
 /// Rows with a sequence number that only ever grows (`seq`): 1..=HOT.
@@ -1449,6 +1451,753 @@ fn sup_a_version_that_misses_a_target_owes_it_the_view() {
         late_row_legs(legs.into_iter().flatten().map(|(family, missed)| {
             let ctx = ctx.clone();
             async move { missed_version_case(&ctx, "sup_missed", family, missed).await }
+        }))
+        .await
+    });
+}
+
+/// The views of the #855 cases: a single row over `ow` and a keyed view, both on `target` alone, and the
+/// witness that says how far the flush has come, on the source.
+fn owed_specs(target: &str) -> [ViewSpec; 3] {
+    let total = "SELECT COUNT(*) AS n, SUM(v) AS s FROM ow /*owed*/";
+    [
+        ViewSpec::new("o_total", Kind::Incremental, total).with_targets(target),
+        ViewSpec::new("o_hot", Kind::Incremental, "SELECT id, n FROM hot").with_targets(target),
+        ViewSpec::new("o_tick", Kind::Incremental, "SELECT id, n FROM tick").with_targets("source"),
+    ]
+}
+
+/// What happens to the held build of [`owed_row_case`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Build {
+    /// It lands.
+    Lands,
+    /// It lands after `LAZYVIEW_LAG_HOLD_MAX_MS` has passed.
+    Late,
+    /// It lands, and the engine dies before the changes that came meanwhile are written.
+    Crash,
+}
+
+/// One leg of the #855 cases.
+struct Owed {
+    leg: &'static str,
+    ctx: Arc<Ctx>,
+    env: Vec<(String, String)>,
+    src: Db,
+    /// The case's own connection to the source, never through a name.
+    c: mysql_async::Conn,
+    /// The name the engine knows the views' target by.
+    far: endpoint::Endpoint,
+    upstream: String,
+    specs: [ViewSpec; 3],
+    tmap: HashMap<String, Db>,
+    pgmap: HashMap<String, pg::PgDb>,
+    eng: Engine,
+    /// The id of the next row of `ow` this case writes; its writer takes ids of its own.
+    next: i64,
+}
+
+impl Owed {
+    /// The views on a target of `family`; `None` keeps them on the source, and the name then stands for
+    /// the one server that every connection of the engine goes to.
+    async fn start(
+        ctx: &Arc<Ctx>,
+        tag: &str,
+        family: Option<Family>,
+        ov: &[(&str, &str)],
+    ) -> Result<Option<Owed>> {
+        let leg = family.map_or("source", Family::label);
+        let src = ctx.new_db(&format!("{tag}_{leg}")).await?;
+        let (far_db, pgdb, base) = match family {
+            None => (None, None, src.dsn.clone()),
+            Some(family) => match far_target(ctx, tag, family).await? {
+                Some(far) => far,
+                None => return Ok(None),
+            },
+        };
+        let upstream = endpoint::host_port(&base)?;
+        let far = endpoint::Endpoint::bind(&upstream)?;
+        let mut c = src.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE ow (id BIGINT PRIMARY KEY, v INT NOT NULL)",
+                "CREATE TABLE hot (id INT PRIMARY KEY, n BIGINT NOT NULL)",
+                "CREATE TABLE tick (id INT PRIMARY KEY, n INT NOT NULL)",
+                "INSERT INTO ow VALUES (1, 5), (2, 7)",
+                "INSERT INTO hot VALUES (1, 0)",
+                "INSERT INTO tick VALUES (1, 0)",
+            ],
+        )
+        .await?;
+        let named = far.dsn(&base)?;
+        let (target, mut env) = match family {
+            Some(_) => ("far", target_env(&[("far", &named)])),
+            None => {
+                let user = std::env::var("LAZYVIEW_TEST_ENGINE_USER").unwrap_or_default();
+                let dsn = match user.as_str() {
+                    "" => named,
+                    user => dsn_with_user(&named, user),
+                };
+                ("source", vec![("LAZYVIEW_DSN".into(), dsn)])
+            }
+        };
+        env.push(("LAZYVIEW_SUPERVISOR".into(), "fixed".into()));
+        // A held statement waits for the case, not for a bound.
+        env.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "120000".into()));
+        env.extend(ov.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let specs = owed_specs(target);
+        let tmap = far_db.map(|db| ("far".into(), db)).into_iter().collect();
+        let pgmap = pgdb.map(|db| ("far".into(), db)).into_iter().collect();
+        let (eng, _) = start_with_views(ctx, &src, &specs, &ov_refs(&env)).await?;
+        let mut o = Owed {
+            leg,
+            ctx: ctx.clone(),
+            env,
+            src,
+            c,
+            far,
+            upstream,
+            specs,
+            tmap,
+            pgmap,
+            eng,
+            next: 10,
+        };
+        o.verify("initial").await?;
+        Ok(Some(o))
+    }
+
+    async fn verify(&mut self, what: &str) -> Result<()> {
+        let what = format!("{} {what}", self.leg);
+        let (ctx, eng, src) = (&self.ctx, &mut self.eng, &self.src);
+        verify_targets(ctx, eng, src, &self.tmap, &self.pgmap, &self.specs, &what).await
+    }
+
+    /// One more row of `ow`, and the source's position after it.
+    async fn write(&mut self) -> Result<Position> {
+        let sql = format!("INSERT INTO ow VALUES ({}, 3)", self.next);
+        self.next += 1;
+        exec(&mut self.c, &sql).await?;
+        server_position(&mut self.c).await
+    }
+
+    /// Drives a whole flush that begins after everything written so far: the second tick is read after
+    /// the first one shows, so its flush began after that of the first had ended.
+    async fn flush(&mut self) -> Result<()> {
+        let on = tokio::sync::Mutex::new(self.src.conn().await?);
+        for _ in 0..2 {
+            exec(&mut self.c, "UPDATE tick SET n = n + 1 WHERE id = 1").await?;
+            wait_until("the witness to show the tick", t_catchup(), || {
+                let on = &on;
+                async move {
+                    let sql =
+                        "SELECT COUNT(*) FROM o_tick o JOIN tick t ON t.id = o.id AND t.n = o.n";
+                    Ok(scalar_i64(&mut *on.lock().await, sql).await? == 1)
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Holds the next statement that contains `needle`, in the place of what was held before, and waits
+    /// until one stands there.
+    async fn held_at(&self, needle: &str, what: &str) -> Result<()> {
+        let before = self.far.parked().len();
+        self.far.hold(needle);
+        wait_until(what, t_ready(), || {
+            let is = self.far.parked().len() > before;
+            async move { Ok(is) }
+        })
+        .await
+    }
+
+    /// Cuts the connections to `far` until `view` has lost a write. A cut between two writes can be
+    /// healed before the next one.
+    async fn lose_a_write(&self, view: &str) -> Result<()> {
+        let (log, view) = (&self.eng.log_path, format!("view={view} "));
+        wait_until("the target to lose a write", t_ready(), || {
+            let is = lines_with(log, &["write failed", &view]) > 0;
+            if !is {
+                self.far.switch(&self.upstream);
+            }
+            async move { Ok(is) }
+        })
+        .await
+    }
+
+    /// The one server behind the name goes away while a write of `o_total` stands at it, and that view
+    /// has lost the write. It is away until the next [`endpoint::Endpoint::switch`].
+    async fn goes_at_a_write(&mut self) -> Result<()> {
+        self.far.hold("`o_total` (");
+        self.write().await?;
+        wait_until("the write to reach the server", t_ready(), || {
+            let is = !self.far.parked().is_empty();
+            async move { Ok(is) }
+        })
+        .await?;
+        self.far.switch(REFUSES);
+        wait_until("the write to be lost", t_ready(), || {
+            let is = self.lines("write failed") > 0;
+            async move { Ok(is) }
+        })
+        .await
+    }
+
+    /// The builds of `o_total` that were held on their way to the server ([`shadow_ddl`]).
+    fn builds_at_far(&self) -> Vec<String> {
+        let ddl = shadow_ddl(&self.src);
+        let mut parked = self.far.parked();
+        parked.retain(|s| s.starts_with(&ddl));
+        parked
+    }
+
+    /// `o_total` gets its rows although `what` happened, and the engine ends.
+    async fn not_given_up(mut self, what: &str) -> Result<()> {
+        wait_until("the server to be caught up", t_catchup(), || {
+            let of = |what: &str| self.lines(what);
+            let is = of("target caught up") + of("catch-up gave up on this target") > 0;
+            async move { Ok(is) }
+        })
+        .await?;
+        let n = self.lines("catch-up gave up on this target");
+        ensure!(
+            n == 0,
+            "{what}, and the view was given up: {}",
+            self.account()
+        );
+        wait_ready(&mut self.c, &mut self.eng, &["o_total", "o_hot"], t_ready()).await?;
+        self.verify(what).await?;
+        self.ctx.log(self.account());
+        self.c.disconnect().await.ok();
+        self.eng.stop().await
+    }
+
+    fn lines(&self, what: &str) -> usize {
+        log_lines(&self.eng, &[what, "view=o_total "])
+    }
+
+    /// How often the view was built after its first build.
+    fn builds(&self) -> usize {
+        self.lines(" building ") - 1
+    }
+
+    /// What the engine made of the debt, for a red.
+    fn account(&self) -> String {
+        format!(
+            "{}: {} build(s) after the lost write, reported caught up {} time(s), given up {} time(s)",
+            self.leg,
+            self.builds(),
+            self.lines("target caught up"),
+            self.lines("catch-up gave up on this target")
+        )
+    }
+
+    /// The one build the debt costs has paid it, and nothing else came of it.
+    async fn paid_once(&mut self, when: &str) -> Result<()> {
+        let said = (
+            self.builds(),
+            self.lines("target caught up"),
+            self.lines("catch-up gave up on this target"),
+        );
+        ensure!(said == (1, 1, 0), "{when}: {}", self.account());
+        let state = view_state(&mut self.c, "o_total").await?;
+        ensure!(
+            state.len() == 1 && state[0].state == "ready",
+            "{when}: {}: the state row is {:?}",
+            self.leg,
+            state.iter().map(|s| &s.state).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+}
+
+/// #855: a target that is owed a single-row view gets ONE build for it, however fast the source writes.
+///
+/// `far` loses a write, and the build it is owed is held on its way to `far`. Under the hold the source
+/// writes on, and a whole flush follows each write, so each of them is fed to a target that is behind
+/// after the read that pays it had begun. Then the build may land ([`Build`]). It has to end the debt:
+/// no second build, not given up, and the changes that came meanwhile are written with the next flush
+/// like any other change. Until that flush has written them the saved position waits for them, so a
+/// crash in between loses none.
+async fn owed_row_case(ctx: &Arc<Ctx>, tag: &str, family: Family, build: Build) -> Result<()> {
+    // Long enough for the first attempt on a loaded host, which has to come before it.
+    const LIMIT: Duration = Duration::from_secs(10);
+    let max = LIMIT.as_millis().to_string();
+    let ov: &[(&str, &str)] = match build {
+        Build::Lands => &[],
+        Build::Late => &[("LAZYVIEW_LAG_HOLD_MAX_MS", &max)],
+        Build::Crash => &[("LAZYVIEW_POSITION_PERSIST_MS", "1")],
+    };
+    let Some(mut o) = Owed::start(ctx, tag, Some(family), ov).await? else {
+        return Ok(());
+    };
+    o.far.hold("o_total__lv_new");
+    o.far.switch(REFUSES);
+    o.write().await?;
+    let log = o.eng.log_path.clone();
+    wait_until("the flush to lose its write to far", t_ready(), || {
+        let is = lines_with(&log, &["write failed", "view=o_total "]) > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let lost = std::time::Instant::now();
+    o.far.switch(&o.upstream);
+    wait_until("the build far is owed to reach it", t_ready(), || {
+        let is = !o.far.parked().is_empty();
+        async move { Ok(is) }
+    })
+    .await?;
+    for _ in 0..3 {
+        o.write().await?;
+        o.flush().await?;
+    }
+    let held = server_position(&mut o.c).await?;
+    if build == Build::Late {
+        wait_until("the hold limit to pass", LIMIT * 2, || {
+            let is = lost.elapsed() > LIMIT;
+            async move { Ok(is) }
+        })
+        .await?;
+    }
+    if build == Build::Crash {
+        let (rename, quote) = match o.pgmap.is_empty() {
+            true => ("RENAME TABLE ", '`'),
+            false => (" RENAME TO ", '"'),
+        };
+        // The build goes on and takes in what came under the hold. It stands again at its rename, and
+        // what comes now is in neither table.
+        o.held_at(rename, "the build to reach its rename").await?;
+        let late = o.write().await?;
+        o.flush().await?;
+        // The next statement that writes to the live table itself is of the first flush after the swap.
+        let live = format!("{quote}o_total{quote} (");
+        o.held_at(&live, "the flush after the swap to reach far")
+            .await?;
+        ensure!(
+            o.lines("target caught up") == 1,
+            "{}: far was written before its build had landed: {:?}",
+            o.leg,
+            o.far.parked()
+        );
+        o.eng.crash().await?;
+        o.far.switch(&o.upstream);
+        o.far.release();
+        let saved = soakchaos::saved_position(&o.src).await?;
+        ensure!(
+            saved < late,
+            "{}: the saved position {saved} passed {late}, and far never got what came before it",
+            o.leg
+        );
+        o.eng = ctx.start_engine(&o.src, &ov_refs(&o.env))?;
+        o.verify("after the crash").await?;
+        o.c.disconnect().await.ok();
+        return o.eng.stop().await;
+    }
+    o.far.release();
+    wait_until("what follows the build that landed", t_catchup(), || {
+        let of = |what: &str| lines_with(&log, &[what, "view=o_total "]);
+        let is = of("target caught up") + of("catch-up gave up on this target") > 0
+            || of(" building ") > 2;
+        async move { Ok(is) }
+    })
+    .await?;
+    o.paid_once("the held build landed").await?;
+    // The writer goes on: every change is the next flush's, and none of them builds anything.
+    o.eng.wait_applied(&held, t_catchup()).await?;
+    for _ in 0..20 {
+        let at = o.write().await?;
+        o.eng.wait_applied(&at, t_catchup()).await?;
+    }
+    o.paid_once("20 changes later").await?;
+    let src = o.src.clone();
+    wait_until("the saved position to pass the hold", t_catchup(), || {
+        let (src, held) = (&src, &held);
+        async move { Ok(soakchaos::saved_position(src).await? >= *held) }
+    })
+    .await?;
+    o.verify("after the one build").await?;
+    ctx.log(o.account());
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// #855, the database is away for longer than `LAZYVIEW_LAG_HOLD_MAX_MS`: source and target are one
+/// server, as in most installations, and every connection of the engine goes to it. It goes while a
+/// write of `view`, made by `change`, stands at it. When it is back it takes what it is owed, so the
+/// view must not be given up for the time it was away.
+async fn owed_through_an_outage(ctx: &Arc<Ctx>, tag: &str, view: &str, change: &str) -> Result<()> {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let max = LIMIT.as_millis().to_string();
+    let ov = [("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str())];
+    let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
+        bail!("the source is always there");
+    };
+    let log = o.eng.log_path.clone();
+    let of = |what: &str| lines_with(&log, &[what, &format!("view={view} ")]);
+    o.far.hold(&format!("`{view}` ("));
+    exec(&mut o.c, change).await?;
+    wait_until("the write to reach the server", t_ready(), || {
+        let is = !o.far.parked().is_empty();
+        async move { Ok(is) }
+    })
+    .await?;
+    o.far.switch(REFUSES);
+    wait_until("the write to be lost", t_ready(), || {
+        let is = of("write failed") > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let lost = std::time::Instant::now();
+    o.far.release();
+    o.write().await?;
+    // Far past it, so attempts that the outage itself fails would show: two of them give a target up.
+    wait_until("the hold limit to pass three times", LIMIT * 4, || {
+        let is = lost.elapsed() > LIMIT * 3;
+        async move { Ok(is) }
+    })
+    .await?;
+    let tries = of("its catch-up is the streamed build");
+    o.far.switch(&o.upstream);
+    let given_up = || of("its catch-up build never landed");
+    wait_until("the server to be caught up", t_catchup(), || {
+        let is = of("target caught up") + given_up() > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    ctx.log(format!(
+        "{view}: {tries} tries to build it while the server was away, {} build(s) in all for the lost write",
+        of(" building ") - 1
+    ));
+    ensure!(
+        given_up() == 0,
+        "the server was away for longer than the limit and is back, and {view} was given up"
+    );
+    wait_ready(&mut o.c, &mut o.eng, &["o_total", "o_hot"], t_ready()).await?;
+    o.verify("after the outage").await?;
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// The catch-up build of `o_total` on its way to the one server, in the two cases below: the statement
+/// that creates its shadow table.
+fn shadow_ddl(src: &Db) -> String {
+    format!("CREATE TABLE `{}`.`o_total__lv_new` (", src.name)
+}
+
+/// The limit is for the time in which the target does not take its rows, so a maintenance of the server
+/// that is source and target does not use it up. After one that is longer than the limit the first build
+/// is cut off as well, and the view must not be given up for that.
+async fn owed_after_a_maintenance(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
+    // Long enough for the first attempt after it on a loaded host, which has to begin within it.
+    const LIMIT: Duration = Duration::from_secs(10);
+    let max = LIMIT.as_millis().to_string();
+    // The lock is back soon after the server.
+    let ov = [
+        ("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str()),
+        ("LAZYVIEW_LOCK_HEARTBEAT_MS", "1000"),
+        ("LAZYVIEW_LOCK_LEASE_MS", "4000"),
+    ];
+    let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
+        bail!("the source is always there");
+    };
+    o.goes_at_a_write().await?;
+    let gone = std::time::Instant::now();
+    wait_until("the maintenance to pass the limit", LIMIT * 2, || {
+        let is = gone.elapsed() > LIMIT;
+        async move { Ok(is) }
+    })
+    .await?;
+    o.far.hold(&shadow_ddl(&o.src));
+    o.far.switch(&o.upstream);
+    wait_until("the first build after it", t_ready(), || {
+        let is = !o.builds_at_far().is_empty();
+        async move { Ok(is) }
+    })
+    .await?;
+    o.far.switch(&o.upstream);
+    o.far.release();
+    o.not_given_up("the first build after a maintenance was cut off")
+        .await
+}
+
+/// An attempt that this engine refused itself is none. The server was away, and each time the build the
+/// view is owed stands at it the leadership lock is not confirmed until the engine has refused that
+/// build. The second one began past the limit, so a failure of it would be the last.
+async fn owed_under_a_late_lock(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let max = LIMIT.as_millis().to_string();
+    let ov = [
+        ("LAZYVIEW_LAG_HOLD_MAX_MS", max.as_str()),
+        ("LAZYVIEW_LOCK_HEARTBEAT_MS", "1000"),
+        ("LAZYVIEW_LOCK_LEASE_MS", "4000"),
+    ];
+    let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
+        bail!("the source is always there");
+    };
+    o.goes_at_a_write().await?;
+    let log = o.eng.log_path.clone();
+    let (build, lock) = (shadow_ddl(&o.src), lock_name(&o.src.name, "test"));
+    // Every check of the lock names it: the beat, and the way back to it on a new session.
+    let checks = || o.far.parked().iter().filter(|s| s.contains(&lock)).count();
+    let refused = || {
+        lines_with(
+            &log,
+            &["build failed: the leadership lock", "fill of `o_total`"],
+        )
+    };
+    o.far.hold(&build);
+    o.far.switch(&o.upstream);
+    let given_up = || o.lines("catch-up gave up on this target") > 0;
+    let mut stood = 0;
+    for n in 1..=2 {
+        wait_until("the build to reach the server", t_ready(), || {
+            let is = o.builds_at_far().len() > stood || given_up();
+            async move { Ok(is) }
+        })
+        .await?;
+        if given_up() {
+            break;
+        }
+        stood = o.builds_at_far().len();
+        let there = std::time::Instant::now();
+        wait_until("the hold limit to pass", LIMIT * 4, || {
+            let is = there.elapsed() > LIMIT;
+            async move { Ok(is) }
+        })
+        .await?;
+        let (checked, before) = (checks(), refused());
+        o.far.hold_also(&lock);
+        // Once a check stands at the server none before it is open, so the engine's last word holds.
+        wait_until("the lock to be in doubt", t_ready(), || {
+            let is = checks() > checked && lock_in_doubt(&log);
+            async move { Ok(is) }
+        })
+        .await?;
+        o.far.let_go(&build);
+        wait_until("the engine to refuse its own build", t_ready(), || {
+            let is = refused() > before;
+            async move { Ok(is) }
+        })
+        .await?;
+        if n == 1 {
+            o.far.hold_also(&build);
+        }
+        o.far.let_go(&lock);
+    }
+    o.not_given_up("the engine refused the build itself").await
+}
+
+/// Whether the last word of the engine on its leadership lock is that it waits for it.
+fn lock_in_doubt(log: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let doubt = |l: &str| l.contains("holding every write gate");
+    let mut words = text.lines().rev();
+    let last = words.find(|l| doubt(l) || l.contains("the lock and epoch confirmed"));
+    last.is_some_and(doubt)
+}
+
+/// #855 as a user meets it: a `COUNT`/`SUM` view without `GROUP BY`, a writer that never pauses, and the
+/// target's connections cut once. While the writer goes on, the saved position has to pass the loss and
+/// the view has to be built at most once.
+///
+/// The writer must not pause: a pause longer than a build ends the debt of an engine that has the
+/// defect. The build is made longer than a flush window, as it is on a busy server.
+async fn owed_row_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
+    let ov = [("LAZYVIEW_TEST_BUILD_DELAY", "/*owed*/:500")];
+    let Some(mut o) = Owed::start(ctx, tag, Some(family), &ov).await? else {
+        return Ok(());
+    };
+    let writer = Writer::start(&o.src).await?;
+    o.lose_a_write("o_total").await?;
+    // Taken after the loss: the position may still reach the lost write itself.
+    let lost = server_position(&mut o.c).await?;
+    // A defect ends the wait too: the count is the message.
+    let (src, log) = (o.src.clone(), o.eng.log_path.clone());
+    wait_until("the saved position to pass the loss", t_catchup(), || {
+        let many = lines_with(&log, &[" building ", "view=o_total "]) > 4;
+        let (src, lost) = (&src, &lost);
+        async move { Ok(many || soakchaos::saved_position(src).await? > *lost) }
+    })
+    .await?;
+    let saved = soakchaos::saved_position(&o.src).await?;
+    ensure!(
+        o.builds() <= 1 && saved > lost,
+        "the writer goes on, and the saved position is at {saved} for a loss before {lost}: {}",
+        o.account()
+    );
+    for _ in 0..5 {
+        let now = server_position(&mut o.c).await?;
+        o.eng.wait_applied(&now, t_catchup()).await?;
+    }
+    o.paid_once("while the writer goes on").await?;
+    let wrote = writer.stop().await?;
+    o.verify("after the writer stopped").await?;
+    ctx.log(format!("{}; the writer wrote {wrote} rows", o.account()));
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// #855 for a target that owes keys: one key that changes in every flush. The first retry that reaches
+/// the target has to end the debt, whatever was fed to it meanwhile.
+async fn owed_key_under_a_writer(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
+    // A flush follows a flush, so one falls into nearly every retry.
+    let ov = [("LAZYVIEW_BATCH_WINDOW_MS", "0")];
+    let Some(mut o) = Owed::start(ctx, tag, Some(family), &ov).await? else {
+        return Ok(());
+    };
+    let writer = Writer::start(&o.src).await?;
+    o.lose_a_write("o_hot").await?;
+    let log = o.eng.log_path.clone();
+    let hot = |what: &str| lines_with(&log, &[what, "view=o_hot "]);
+    wait_until("the hot key to be caught up", t_catchup(), || {
+        let is = hot("target caught up") > 0;
+        async move { Ok(is) }
+    })
+    .await?;
+    let again = hot("lag retry wrote its claim");
+    ensure!(
+        again == 0,
+        "{}: {again} retries of one hot key reached the target and left it behind",
+        o.leg
+    );
+    writer.stop().await?;
+    o.verify("after the writer stopped").await?;
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
+/// Writes to `ow` and to the one row of `hot` without a pause, until it is stopped.
+struct Writer {
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<Result<i64>>,
+}
+
+impl Writer {
+    async fn start(src: &Db) -> Result<Writer> {
+        const FIRST: i64 = 1_000_000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ends, mut c) = (stop.clone(), src.conn().await?);
+        let task = tokio::spawn(async move {
+            let mut id = FIRST;
+            while !ends.load(Ordering::Relaxed) {
+                exec(&mut c, &format!("INSERT INTO ow VALUES ({id}, 1)")).await?;
+                exec(&mut c, "UPDATE hot SET n = n + 1 WHERE id = 1").await?;
+                id += 1;
+            }
+            c.disconnect().await.ok();
+            Ok(id - FIRST)
+        });
+        Ok(Writer { stop, task })
+    }
+
+    /// How many rows of `ow` it wrote. A writer that ended before this has failed, and says why.
+    async fn stop(self) -> Result<i64> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.await?
+    }
+}
+
+/// #855, the build held while the source writes ([`owed_row_case`]), over both target families.
+#[test]
+fn sup_a_landed_build_ends_the_debt_of_a_single_row_view() {
+    let name = "sup_a_landed_build_ends_the_debt_of_a_single_row_view";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_case(&ctx, "sup_owed", family, Build::Lands).await }
+        }))
+        .await
+    });
+}
+
+/// #855, the hold limit passes while the target answers and is being built ([`owed_row_case`]): the view
+/// must not be given up.
+#[test]
+fn sup_the_hold_limit_spares_a_target_whose_build_landed() {
+    let name = "sup_the_hold_limit_spares_a_target_whose_build_landed";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_case(&ctx, "sup_owed_max", family, Build::Late).await }
+        }))
+        .await
+    });
+}
+
+/// #855, the server of the source and the target is away for longer than the hold limit
+/// ([`owed_through_an_outage`]), for a view that owes its one row and for one that owes a key.
+#[test]
+fn sup_an_outage_longer_than_the_hold_limit_gives_no_view_up() {
+    let name = "sup_an_outage_longer_than_the_hold_limit_gives_no_view_up";
+    scenario(name, |ctx| async move {
+        let legs = [
+            ("o_total", "INSERT INTO ow VALUES (3, 11)"),
+            ("o_hot", "UPDATE hot SET n = n + 1 WHERE id = 1"),
+        ];
+        late_row_legs(legs.map(|(view, change)| {
+            let ctx = ctx.clone();
+            async move { owed_through_an_outage(&ctx, "sup_owed_out", view, change).await }
+        }))
+        .await
+    });
+}
+
+/// A maintenance longer than the hold limit, and the first build after it fails
+/// ([`owed_after_a_maintenance`]).
+#[test]
+fn sup_a_maintenance_does_not_use_up_the_hold_limit() {
+    let name = "sup_a_maintenance_does_not_use_up_the_hold_limit";
+    scenario(name, |ctx| async move {
+        owed_after_a_maintenance(&ctx, "sup_owed_mnt").await
+    });
+}
+
+/// The last attempt past the hold limit is one the engine refused itself ([`owed_under_a_late_lock`]).
+#[test]
+fn sup_an_attempt_the_engine_refused_gives_no_view_up() {
+    let name = "sup_an_attempt_the_engine_refused_gives_no_view_up";
+    scenario(name, |ctx| async move {
+        owed_under_a_late_lock(&ctx, "sup_owed_lock").await
+    });
+}
+
+/// #855, the engine dies between the swap and the flush that writes what came during the build
+/// ([`owed_row_case`]): the saved position has waited for it.
+#[test]
+fn sup_a_crash_after_the_landed_build_loses_no_change() {
+    let name = "sup_a_crash_after_the_landed_build_loses_no_change";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_case(&ctx, "sup_owed_die", family, Build::Crash).await }
+        }))
+        .await
+    });
+}
+
+/// #855, one hot key under a writer that never pauses ([`owed_key_under_a_writer`]).
+#[test]
+fn sup_a_hot_key_is_caught_up_by_the_first_retry_that_lands() {
+    let name = "sup_a_hot_key_is_caught_up_by_the_first_retry_that_lands";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_key_under_a_writer(&ctx, "sup_owed_k", family).await }
+        }))
+        .await
+    });
+}
+
+/// #855 under a writer that never pauses ([`owed_row_under_a_writer`]), over both target families.
+#[test]
+fn sup_a_lost_write_under_a_writer_that_never_pauses_costs_one_build() {
+    let name = "sup_a_lost_write_under_a_writer_that_never_pauses_costs_one_build";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { owed_row_under_a_writer(&ctx, "sup_owed_w", family).await }
         }))
         .await
     });
@@ -3017,4 +3766,525 @@ fn sup_whole_view_refresh_runs_from_the_unit_cursors() {
         );
         eng.stop().await
     });
+}
+
+/// The window half of the same proof, and the half #588's chunked whole-read task opened: a view
+/// whose unit IS the PARTITION BY its windows share (`WINDOW w AS (PARTITION BY …)`, `Mode::Grouped`)
+/// is walked by the two unit cursors too, instead of reading its whole view in one statement.
+/// [`crate::mv::streamable`] lets such a plan through because a chunk filter selects WHOLE
+/// partitions: the chunk read computes every window value over exactly the rows the whole view
+/// computes it over — the same read the incremental unit path already performs for these views —
+/// and it refuses the plan again the moment a `HAVING` could drop rows INSIDE a partition (where a
+/// units statement cannot even name the window its HAVING was written against).
+///
+/// The shape is [`sup_whole_view_refresh_runs_from_the_unit_cursors`]'s, with TWO rows per group so
+/// the window values are real ones (`rn` is 1 and 2, `s` the partition's running sum): a replayed
+/// cascade parent delete makes the view whole-dirty, `LAZYVIEW_QUERY_CHUNK=2` puts the run at many
+/// chunks, and the engine still accounts for exactly ONE whole refresh — no rebuild, no chunk ever
+/// holding more than its `2 units × 2 rows` of view rows, the sweep's own counters equal to the
+/// chunks the two cursors owed, and the view exact against the oracle. That last one is what says
+/// no partition was cut in half on the way: a chunk that saw only part of a partition would number
+/// its rows differently from the source's own answer, and `verify` compares the two row for row.
+#[test]
+fn sup_grouped_window_whole_view_refresh_runs_from_the_unit_cursors() {
+    scenario(
+        "sup_grouped_window_whole_view_refresh_runs_from_the_unit_cursors",
+        |ctx| async move {
+            let db = ctx.new_db("sup_win").await?;
+            let units: i64 = 120;
+            let mut ddl: Vec<String> = vec![
+                "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+             pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), \
+             FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+             FOREIGN KEY (gid) REFERENCES items (gid))"
+                    .into(),
+            ];
+            let items: Vec<String> = (1..=units).map(|g| format!("({g}, 'i{g}')")).collect();
+            ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+            ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".into());
+            // TWO links rows in every group, so every partition has two rows to number and to sum. The
+            // groups under entity 6 (both of their rows) are the ones the parent delete vanishes.
+            let mut links: Vec<String> = Vec::new();
+            for g in 1..=units {
+                let eid = if g % 10 == 3 { 6 } else { 5 };
+                links.push(format!("({g}, {eid}, {})", g * 10));
+                links.push(format!("({g}, {eid}, {})", g * 10 + 1));
+            }
+            ddl.push(format!(
+                "INSERT INTO links (gid, eid, pos) VALUES {}",
+                links.join(", ")
+            ));
+            let mut c = db.conn().await?;
+            exec_all(&mut c, &ddl).await?;
+            drop(c);
+            // One named window, used by both window functions: the analyzer makes its PARTITION BY the
+            // view's unit (an inline `OVER (PARTITION BY …)` would leave `window_sql` empty and take
+            // the same route; the named form is the shape that used to be refused).
+            let specs = vec![ViewSpec::new(
+                "s_win",
+                Kind::Incremental,
+                "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER w AS rn, SUM(l.pos) OVER w AS s \
+             FROM links l WINDOW w AS (PARTITION BY l.gid ORDER BY l.pos)",
+            )];
+            let (mut eng, _) = start_with_views(
+                &ctx,
+                &db,
+                &specs,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+                ],
+            )
+            .await?;
+            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+            let mut sc = db.conn().await?;
+            eng.stop().await?;
+            // The replayed parent delete: a counted gap window, and the whole refresh of a view of
+            // `units` units against a batch of 2.
+            exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+            let mut eng = ctx.start_engine(
+                &db,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_QUERY_CHUNK", "2"),
+                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+                ],
+            )?;
+            wait_ready(
+                &mut sc,
+                &mut eng,
+                &common::workload::names(&specs),
+                t_ready(),
+            )
+            .await?;
+            eng.wait_caught_up(&mut sc, t_catchup()).await?;
+            verify(&ctx, &mut eng, &db, &specs, "after the sweep").await?;
+            // One sweep, counted: pass S over the source's units, pass T over the target's, and the
+            // cursor reads far above the single whole read the same refresh would have cost.
+            const CHUNK: u64 = 2; // LAZYVIEW_QUERY_CHUNK, the restart's override above
+            const ROWS_PER_UNIT: u64 = 2; // the two links rows of every partition
+            const CHUNK_ROWS: u64 = CHUNK * ROWS_PER_UNIT;
+            const VANISHED: u64 = 12; // the groups under entity 6, both of their rows
+            let all_units = units as u64;
+            let source_units = all_units - VANISHED;
+            let chunks_at_batch = source_units / CHUNK + all_units / CHUNK;
+            let floor = (units / 2 + units / 10) as u64;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let stats = loop {
+                let got = eng.view_stats(&db, "s_win");
+                if got.as_ref().is_some_and(|s| {
+                    s.cascade_gaps >= 1 && s.source_queries >= floor && s.whole_view_sweeps >= 1
+                }) {
+                    break got.unwrap();
+                }
+                ensure!(
+                std::time::Instant::now() < deadline,
+                "the replayed parent delete never produced a counted gap-window sweep fed by the \
+                 unit cursors (a whole refresh of a windowed view must be swept in chunks, not \
+                 read in one statement): last {got:?}"
+            );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            let d = eng.snapshot();
+            ensure!(
+                stats.flushes == 1 && d.full_rebuilds == 0,
+                "s_win: the gap window was not exactly one refresh without a rebuild: {stats:?} {}",
+                fmt_snapshot(&d)
+            );
+            ensure!(
+                stats.source_queries >= floor,
+                "s_win: the whole-view refresh was not fed by the unit cursors: {stats:?}"
+            );
+            // The 12 vanished partitions lost their rows and only theirs; the 108 the source still
+            // answers for were re-read chunk by chunk and found equal.
+            ensure!(
+                stats.rows_deleted == VANISHED * ROWS_PER_UNIT
+                    && stats.rows_unchanged == source_units * ROWS_PER_UNIT,
+                "s_win: the swept whole refresh did not leave exactly the vanished partitions \
+             deleted and the rest untouched: {stats:?}"
+            );
+            // The engine's own account of the run, checked against the completion line it printed (the
+            // pair `view=s_win chunks=` is this view's run: the same shape as the GROUP BY case).
+            let needle = "view=s_win chunks=".to_string();
+            let line = match eng.wait_log_line(&needle, t_catchup()).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let s = eng.stats_of(&db, "s_win")?;
+                    let (sweeps, chunks, max_rows, refreshes) = (
+                        s.whole_view_sweeps,
+                        s.sweep_chunks,
+                        s.sweep_max_chunk_rows,
+                        s.whole_view_refreshes,
+                    );
+                    bail!(
+                        "s_win: no whole-view sweep completion line matching `{needle}` within \
+                     t_catchup; `/stats` says whole_view_sweeps={sweeps} sweep_chunks={chunks} \
+                     sweep_max_chunk_rows={max_rows} whole_view_refreshes={refreshes}; expected \
+                     chunks={chunks_at_batch} max_chunk_rows={CHUNK_ROWS}; wait error {e:#}"
+                    );
+                }
+            };
+            ctx.log(line.clone());
+            let s = eng.stats_of(&db, "s_win")?;
+            let (logged_chunks, logged_rows) = (
+                log_field(&line, "chunks"),
+                log_field(&line, "max_chunk_rows"),
+            );
+            ensure!(
+            s.whole_view_sweeps == 1
+                && s.sweep_chunks == chunks_at_batch
+                && s.sweep_max_chunk_rows == CHUNK_ROWS
+                && s.whole_view_refreshes == 0
+                && logged_chunks == Some(chunks_at_batch)
+                && logged_rows == Some(CHUNK_ROWS),
+            "s_win: the swept window refresh did not account for itself as it reported itself — \
+             whole_view_sweeps: expected 1, got {} | sweep_chunks: expected {chunks_at_batch}, \
+             /stats says {}, the line says {logged_chunks:?} | sweep_max_chunk_rows: expected \
+             {CHUNK_ROWS} ({CHUNK} units of {ROWS_PER_UNIT} rows), /stats says {}, the line says \
+             {logged_rows:?} | whole_view_refreshes: expected 0, got {} | one completed sweep is \
+             one refresh, and the whole view was never read in one statement | why that count: \
+             pass S over the source's {source_units} units and pass T over the target's \
+             {all_units}, at a {CHUNK}-unit batch | the window is the point: a chunk that cut a \
+             partition would number its rows wrongly and fail `verify` above \
+             | completion line: {line} | full snapshot: {s:?}",
+            s.whole_view_sweeps,
+            s.sweep_chunks,
+            s.sweep_max_chunk_rows,
+            s.whole_view_refreshes,
+        );
+            let peak = peak_writes(&eng);
+            ctx.log(format!(
+                "sweep-fed whole refresh of a grouped window view: {s:?} peak writes {peak} {}",
+                fmt_snapshot(&d)
+            ));
+            ensure!(
+                peak <= 2,
+                "writes in flight {peak} passed the pool bound of 2"
+            );
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
+}
+
+/// The other half of the pair lv-super-deputy asked for on the `PoolPermits` ruling
+/// (msg_5a6329480583): the whole read this site still takes, on the same view shape as
+/// [`sup_grouped_window_whole_view_refresh_runs_from_the_unit_cursors`], with the reason it was
+/// taken read out of the process's own counter rather than asserted by the test. The pools are
+/// pinned to ONE source permit (`LAZYVIEW_MAX_SOURCE_CONCURRENCY=1`), which is exactly the
+/// condition `Supervisor::sweep_permits` asks about: a sweep holds one permit of the read pool for
+/// the whole of pass S (`s_conn` and `s_permit` in `run_sweep`, because the MySQL unit cursor *is*
+/// that connection's open result set) while every chunk op of the same run acquires another one,
+/// so a pool of one cannot host a sweep at all — the guard is structural, not a preference.
+///
+/// What the case therefore pins, in the order the run does it:
+/// * the sweep is refused at this site (`whole_view_sweeps` and `sweep_chunks` stay 0) and the whole
+///   read answers the debt instead (`whole_view_reads` at least 1, and `whole_view_refreshes` — the
+///   rebuild storm alarm — stays 0, because an in-place read is a refresh and not a rebuild) — with
+///   the fallback present the read IS taken, which is the fail-before half of the ruling;
+/// * the reason is the starved pool and not a plan class: the process's
+///   `lazyview_budget_decisions_total{kind="whole_pool_permits"}` row moves for this view (the
+///   number `admit_whole_read` records under the `WholeReason` that made the read whole,
+///   `src/engine/sweep.rs`), so the fail-before says which conjunct it saw;
+/// * the view is still EXACTLY its oracle: the read is expensive at a pool of one, never wrong.
+///
+/// Its twin, at the default pools, is the fail-after half: same view, same chunk, swept in 114
+/// chunks with no whole read at all. Together they are the pair — one view, two pool sizes, and the
+/// sweep or the read following from the number the operator set.
+#[test]
+fn sup_a_grouped_window_whole_view_read_is_taken_when_the_pools_hold_one_permit() {
+    scenario(
+        "sup_a_grouped_window_whole_view_read_is_taken_when_the_pools_hold_one_permit",
+        |ctx| async move {
+            let db = ctx.new_db("sup_win_pool").await?;
+            let units: i64 = 60;
+            let mut ddl: Vec<String> = vec![
+                "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+                 pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), \
+                 FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+                 FOREIGN KEY (gid) REFERENCES items (gid))"
+                    .into(),
+            ];
+            let items: Vec<String> = (1..=units).map(|g| format!("({g}, 'i{g}')")).collect();
+            ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+            ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".into());
+            let mut links: Vec<String> = Vec::new();
+            for g in 1..=units {
+                let eid = if g % 10 == 3 { 6 } else { 5 };
+                links.push(format!("({g}, {eid}, {})", g * 10));
+                links.push(format!("({g}, {eid}, {})", g * 10 + 1));
+            }
+            ddl.push(format!(
+                "INSERT INTO links (gid, eid, pos) VALUES {}",
+                links.join(", ")
+            ));
+            let mut c = db.conn().await?;
+            exec_all(&mut c, &ddl).await?;
+            drop(c);
+            let specs = vec![ViewSpec::new(
+                "s_win_pool",
+                Kind::Incremental,
+                "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER w AS rn, SUM(l.pos) OVER w AS s \
+                 FROM links l WINDOW w AS (PARTITION BY l.gid ORDER BY l.pos)",
+            )];
+            let (mut eng, _) =
+                start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", "fixed")]).await?;
+            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+            let mut sc = db.conn().await?;
+            eng.stop().await?;
+            // The same debt as the twin: a replayed parent delete makes the view whole-dirty.
+            exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+            // The reason counter, before the run that must move it: the process is the shared one,
+            // so the case compares the row's own delta and not its absolute value.
+            let pool = lazyview::metrics::held_gauge("whole_pool_permits");
+            let asked0 = pool.decisions();
+            let mut eng = ctx.start_engine(
+                &db,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_QUERY_CHUNK", "2"),
+                    // The one conjunct: one source permit cannot hold pass S's cursor beside the
+                    // chunk ops' own reads. Targets keep two, so the starved pool is the source's.
+                    ("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "1"),
+                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+                ],
+            )?;
+            wait_ready(
+                &mut sc,
+                &mut eng,
+                &common::workload::names(&specs),
+                t_ready(),
+            )
+            .await?;
+            eng.wait_caught_up(&mut sc, t_catchup()).await?;
+            // Expensive at a pool of one, and still exactly right.
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                &specs,
+                "after the starved-pool whole read",
+            )
+            .await?;
+            let s = eng.stats_of(&db, "s_win_pool")?;
+            // The read answered the whole-view ask in place (`whole_view_reads`, `src/stats.rs`),
+            // the sweep never claimed the view (`whole_view_sweeps`, `sweep_chunks`, and no chunk
+            // ever held rows), and it was a REFRESH and not a rebuild: `whole_view_refreshes` counts
+            // rebuilds that replaced a live version, and its non-zero value on an incremental view is
+            // `stats-check.sh`'s storm alarm — which is why the read of a whole view is priced in
+            // `whole_view_reads` and never here.
+            ensure!(
+                s.whole_view_sweeps == 0
+                    && s.sweep_chunks == 0
+                    && s.sweep_max_chunk_rows == 0
+                    && s.whole_view_reads >= 1
+                    && s.whole_view_refreshes == 0,
+                "s_win_pool at one source permit: the whole refresh was not served by the whole \
+                 read (whole_view_sweeps={}, sweep_chunks={}, sweep_max_chunk_rows={}, \
+                 whole_view_reads={}, whole_view_refreshes={}) — a sweep holds a read permit for all \
+                 of pass S while its chunk ops ask another, so a pool of one must be refused the \
+                 sweep and answered by the in-place whole read, and that read is a refresh, not a \
+                 rebuild: {s:?}",
+                s.whole_view_sweeps,
+                s.sweep_chunks,
+                s.sweep_max_chunk_rows,
+                s.whole_view_reads,
+                s.whole_view_refreshes,
+            );
+            let asked = pool.decisions();
+            ensure!(
+                asked > asked0,
+                "s_win_pool at one source permit: the whole read was taken without saying why — \
+                 lazyview_budget_decisions_total{{kind=\"whole_pool_permits\"}} did not move ({} \
+                 before the run, {} after) while whole_view_reads={}: the read the guard leaves \
+                 must be counted under the WholeReason that made it whole, or the fail-before of \
+                 this case says nothing about which conjunct it saw | {s:?}",
+                asked0,
+                asked,
+                s.whole_view_reads,
+            );
+            ctx.log(format!(
+                "starved-pool whole read of a grouped window view: {s:?} asks under \
+                 whole_pool_permits {asked0} -> {asked}"
+            ));
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
+}
+
+/// The body of the two global-window cases: one view whose windows share no PARTITION BY, one
+/// refresh route (`supervisor` is `"fixed"` or `"off"`), one row count the whole read must carry.
+///
+/// The shape is deliberate: two named windows over two different columns
+/// (`w1 PARTITION BY l.gid`, `w2 PARTITION BY l.eid`), so the analyzer's own mode rule
+/// (`analyze/build.rs`: `windowed && (partition.is_empty() || has_agg || …)`) finds no PARTITION BY
+/// the windows share and plans `Mode::Global` — the build says so out loud
+/// (`building view=… (single-row aggregate)`), and a Global plan has no unit, so neither cursor has
+/// anything to page and the refresh is one `mv::read_source` over every row the view holds. That is
+/// the one whole read left whose peak is the size of the view rather than the size of a chunk, and
+/// the same branch holds a global aggregate's ONE row and a top-N's `LIMIT`: the row count, not the
+/// mode, is the fact worth printing, which is what
+/// [`crate::engine::sweep::note_whole_read_size`] does with it.
+///
+/// The order of the work is what makes the assertion mean something. The view is built by an engine
+/// that is then stopped (a build is not a whole read: it logs `building view=…`, never
+/// `whole-view refresh`, and does not touch the once-per-`schema`-and-`view` set the line is gated
+/// by). The change is written while NO engine runs. So the first whole read of this `(schema, view)`
+/// in this process is the one this case asserts on — the engine's catch-up of that change, carrying
+/// `rows` of 83 (the 80 seeded rows and the 3 the change adds) against the `chunk` of 2 the sweep
+/// would have used. Everything the case then says is about that one read:
+/// * the line, with the numbers the read really held (`log_field` ties the line to `/stats`, so the
+///   test compares the engine's report with its own counters and never with a second estimate);
+/// * `whole_view_reads` 1, `whole_view_sweeps` / `sweep_chunks` / `sweep_max_chunk_rows` 0 — the
+///   sweep never claimed a plan with no unit, which is the honest limit of the chunking and why the
+///   chunked global read is a filed follow-up rather than a claim of this patch;
+/// * `whole_view_refreshes` 0: the read is a refresh, not a rebuild, and its non-zero value on an
+///   incremental view is `stats-check.sh`'s storm alarm;
+/// * and the view EXACTLY its oracle: a whole read is allowed to be expensive, never wrong.
+///
+/// Why one route per case: the line is said once per `(schema, view)` per process, and an engine
+/// serves every view of its schema. Two routes in one case would mean two engines over one schema,
+/// and the first of them would answer the whole read of BOTH views — the second route's view would
+/// have had its line already spent, and the case would fail on the harness's de-duplication rather
+/// than on the engine.
+async fn global_window_route(
+    ctx: &Arc<Ctx>,
+    db_tag: &str,
+    view: &str,
+    supervisor: &str,
+) -> Result<()> {
+    let db = ctx.new_db(db_tag).await?;
+    let groups: i64 = 40;
+    let mut ddl: Vec<String> = vec![
+        "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+         pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), \
+         FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+         FOREIGN KEY (gid) REFERENCES items (gid))"
+            .into(),
+    ];
+    let items: Vec<String> = (1..=groups).map(|g| format!("({g}, 'i{g}')")).collect();
+    ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+    ddl.push("INSERT INTO entities VALUES (5, 'e5')".into());
+    let mut links: Vec<String> = Vec::new();
+    for g in 1..=groups {
+        for k in 0..2 {
+            links.push(format!("({g}, 5, {})", g * 10 + k));
+        }
+    }
+    ddl.push(format!(
+        "INSERT INTO links (gid, eid, pos) VALUES {}",
+        links.join(", ")
+    ));
+    let mut c = db.conn().await?;
+    exec_all(&mut c, &ddl).await?;
+    // TWO windows whose PARTITION BYs share nothing, so the analyzer keeps no unit for the plan.
+    const SQL: &str = "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER w1 AS rn, \
+                       SUM(l.pos) OVER w2 AS s FROM links l \
+                       WINDOW w1 AS (PARTITION BY l.gid ORDER BY l.pos), \
+                       w2 AS (PARTITION BY l.eid ORDER BY l.pos)";
+    let specs = vec![ViewSpec::new(view, Kind::Incremental, SQL)];
+    // The build, by an engine that is then stopped: it reads the view whole, but as a BUILD, which
+    // is not the whole read this case is about and leaves the line's gate untouched.
+    let (mut eng, _) =
+        start_with_views(ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", supervisor)]).await?;
+    verify(ctx, &mut eng, &db, &specs, "initial").await?;
+    eng.stop().await?;
+    // The change, with no engine running: the asserting engine's first whole read of this view is
+    // its catch-up of these rows, so `rows` below is the row count it must carry and not a race.
+    exec(&mut c, "INSERT INTO items VALUES (41, 'i41')").await?;
+    exec(
+        &mut c,
+        "INSERT INTO links (gid, eid, pos) VALUES (41, 5, 1000), (41, 5, 1001), (41, 5, 1002)",
+    )
+    .await?;
+    let rows_now = (groups * 2 + 3) as u64;
+    const CHUNK: u64 = 2; // LAZYVIEW_QUERY_CHUNK, the override below
+    let mut eng = ctx.start_engine(
+        &db,
+        &[
+            ("LAZYVIEW_SUPERVISOR", supervisor),
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+        ],
+    )?;
+    let needle = format!("view={view} rows={rows_now} chunk={CHUNK}");
+    // The absence of the line is reported with what it was supposed to say (lv-super-deputy's
+    // requirement of a red that names the side that disagreed, #596).
+    let line = match eng.wait_log_line(&needle, t_catchup()).await {
+        Ok(l) => l,
+        Err(e) => bail!(
+            "{view} on the {supervisor} route: the whole read of a window with no shared PARTITION \
+             BY said nothing about its size (expected a line matching '{needle}' — one statement \
+             over every row of the view, which is the one peak the sweep does not bound; `rows` is \
+             the view's rows and `chunk` the batch the sweep would have used); last /stats {}; \
+             wait error {e:#}",
+            eng.stats_of(&db, view)
+                .map_or_else(|e| format!("{e:#}"), |s| format!("{s:?}")),
+        ),
+    };
+    ctx.log(line.clone());
+    let (rows, chunk) = (log_field(&line, "rows"), log_field(&line, "chunk"));
+    ensure!(
+        rows == Some(rows_now) && chunk == Some(CHUNK) && rows > chunk,
+        "{view} on the {supervisor} route: the loud line did not price the read it describes — \
+         rows: expected {rows_now} (every links row of the view), got {rows:?} | chunk: expected \
+         {CHUNK} (LAZYVIEW_QUERY_CHUNK, the batch the sweep would have used), got {chunk:?} | the \
+         point of the line is that one read carried the view while the batch stayed a chunk | \
+         line: {line}",
+    );
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    verify(ctx, &mut eng, &db, &specs, "after the whole read").await?;
+    let s = eng.stats_of(&db, view)?;
+    ensure!(
+        s.whole_view_sweeps == 0
+            && s.sweep_chunks == 0
+            && s.sweep_max_chunk_rows == 0
+            && s.whole_view_reads >= 1
+            && s.whole_view_refreshes == 0,
+        "{view} on the {supervisor} route: the global window view was not served by the in-place \
+         whole read alone (whole_view_sweeps={}, sweep_chunks={}, sweep_max_chunk_rows={}, \
+         whole_view_reads={}, whole_view_refreshes={}) — a plan with no unit has no cursor to \
+         walk, so the sweep must never claim it and the whole read must be what served it, as a \
+         refresh and not a rebuild: {s:?}",
+        s.whole_view_sweeps,
+        s.sweep_chunks,
+        s.sweep_max_chunk_rows,
+        s.whole_view_reads,
+        s.whole_view_refreshes,
+    );
+    ctx.log(format!("{view} on the {supervisor} route: {s:?}"));
+    eng.check_alive()?;
+    eng.stop().await
+}
+
+/// The whole read the sweep does not take, on the **supervised** route: see
+/// [`global_window_route`] for the shape and for why one route is one case.
+#[test]
+fn sup_a_global_window_view_says_the_size_of_the_read_the_sweep_cannot_take() {
+    scenario(
+        "sup_a_global_window_view_says_the_size_of_the_read_the_sweep_cannot_take",
+        |ctx| async move { global_window_route(&ctx, "sup_global_win", "g_win_sup", "fixed").await },
+    );
+}
+
+/// The same read, on the **sequential** route (`LAZYVIEW_SUPERVISOR=off`): the two routes read whole
+/// in two different places (the supervised run's single read, priced from the run's biggest op, and
+/// the engine's own `Mode::Global` branch, priced from the rows it read), so each needs its own
+/// proof that the line is said and the view still converges exact.
+#[test]
+fn sup_a_global_window_view_says_the_same_line_on_the_sequential_route() {
+    scenario(
+        "sup_a_global_window_view_says_the_same_line_on_the_sequential_route",
+        |ctx| async move { global_window_route(&ctx, "sup_global_win_seq", "g_win_seq", "off").await },
+    );
 }

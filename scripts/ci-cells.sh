@@ -123,6 +123,14 @@ Cargo.lock                               full
 .github/workflows/nightly.yml            base
 scripts/scale-check.sh                   base
 scripts/throughput-check.sh              base
+# The regression half of the same report (nightly.yml guards with scripts/throughput-guard.sh and its
+# throughput-guard-report job opens the owner issue). Same scope for the same reason: no pull request
+# reaches the nightly, so `base` is the whole cost, and `lint` is where both self-tests run — the one of
+# the script (--self-test) and the one of the committed band (--validate-baseline). The baseline is
+# numbers a script generates and a human reviews in the diff: one line of it can stop gating anything
+# without failing any test, and those two lint steps are the only thing that says whether it gates.
+scripts/throughput-guard.sh              base
+scripts/throughput-baseline.tsv           base
 .github/*                                base
 .claude/*                                base
 # prose
@@ -409,6 +417,12 @@ src/tls.rs                               base groups pg multi pgsrc
 # the lib tests (the cells run them with no server, where they skip). A change here that broke
 # the harness would otherwise ship while both live steps stayed green on the old binary shape.
 src/livetest.rs                          base pg pgsrc
+# the shared cfg(test) wire fake of the answered-ErrorResponse PostgreSQL server (the same fake both
+# supervisor::is_overload and engine::connect::server_gone are judged against): cfg(test)-only, never
+# compiled into the library or the binary. Its consuming tests are the lib unit tests of the supervisor
+# and of the engine slots module: no server needed, they run in the lib binary of the base job, so a
+# change that broke the canned wire could not hide behind those two classifiers staying green.
+src/testutil.rs                          base
 src/pgsrc/*                              base pgsrc
 src/pgoutput*                            base pgsrc
 # replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
@@ -663,9 +677,11 @@ src/lib.rs                               base lts
 # require TLS). One more gate sits under the servers themselves: the job's skip guard, red on any SKIP
 # line in any log.
 # tests/xa.rs (the XA rows bound of review R-01, PR #588) is that shape again on the PostgreSQL TARGET
-# side: xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read measures what the bound costs
-# a view whose target is PostgreSQL -- the whole view in ONE read, because the unit cursors refuse that
-# family (src/engine/sweep.rs) -- so it needs a PostgreSQL server next to its MySQL source. A group cell
+# side: xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep measures what the bound costs
+# a view whose target is PostgreSQL, and what the sweep charges it back -- pass T pages that family's
+# units with one keyset statement per chunk (src/target/postgres.rs, TargetUnitsPg), so the whole read
+# this test once priced is the fallback it must no longer take -- and so it needs a PostgreSQL server
+# next to its MySQL source. A group cell
 # has none (LAZYVIEW_TEST_PG_DSNS unset), so there tests/common/pg.rs servers_or_skip can only print a
 # SKIP, and the job-ending skip guard of #285 turns a SKIP in a job that holds the test into a red with no
 # allowlist: run 47557707367 lost "integration (latest-lts group, shard D)" and "integration
@@ -785,10 +801,13 @@ src/lib.rs                               base lts
 # guard of #285 reads a SKIP in a job that holds the test as a red with no allowlist (run
 # 47557707367), so tests/supervisor.rs pg_target_or_note logs a note through Ctx::log -- the shape of
 # tests/indexes.rs pg_target_or_note, whose own rule gained `pg` the same way. The whole-view refresh
-# strategy has no leg here on purpose: src/engine/sweep.rs still answers
-# SweepRound::Whole(NonMysqlTarget) for a target that is not MySQL-family, so the chunked-cursor case
-# of this suite cannot hold on a PostgreSQL target until row 6 lands, and a leg that asserted it would
-# be a green that measured the refusal.
+# strategy has no leg of its own here: its two unit-cursor cases (sup_whole_view_refresh_runs_from_the_
+# unit_cursors and the grouped-window sweep beside it) declare no PostgreSQL target, so the family the
+# leg would add is open work. It is no longer refused by the engine: since 02-mem-chunk-whole-read the
+# sweep walks a PostgreSQL target too (pass T pages that family's units by keyset statement,
+# src/target/postgres.rs TargetUnitsPg), and the chunked form of a PostgreSQL target's whole read is
+# what this job's XA leg asserts by name (tests/xa.rs
+# xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep).
 # The lag trio and the statistics contract (pg-parity inventory row 8, O2/P5, 2026-12-14): the
 # four rows at the bottom of this table hand one PostgreSQL-TARGET family leg of each of four
 # tests to integration-pg — lag_grows_while_the_reader_is_held, lag_reports_the_gap_after_a_restart
@@ -826,7 +845,27 @@ src/lib.rs                               base lts
 # idx_pg_restart_serves_while_owed_builds_wait (#782) is routed the same way for the same reason: its
 # subject is the index DDL a restarted engine owes a PostgreSQL TARGET. So is
 # idx_pg_open_snapshot_doubles_the_pause (#807): its subject is a CREATE INDEX CONCURRENTLY on one that
-# waits for an older snapshot.
+# waits for an older snapshot. And so is idx_pg_first_build_waits_for_no_stranger (#819): its subject
+# is the index build of a FIRST build on a PostgreSQL TARGET — the statements the new shadow table
+# receives while an unrelated transaction holds an older snapshot — and a MySQL cell has no PostgreSQL
+# server for it at all, so there it could only print a SKIP that STRICT=idx_ turns red. And so is
+# idx_pg_late_dup_killed_build_is_not_a_failure (#809): its subject is the `42P07` a
+# `CREATE INDEX CONCURRENTLY` meets when the build an engine that died left finished the index first
+# on the TARGET, which needs a PostgreSQL server to be answered at all.
+#
+# The row of #845 below (2026-12-19) is the regression of a production incident, named for that
+# reason. With the source unreachable the flush's first act is its visibility fence, so every turn of
+# the loop ended in one refused connect and one `source database still unreachable` WARN: the report
+# measured 2 949 of them in 33 s on mysql84 (589 in one second) and 521 in 23 s on mariadb1011, two
+# lines per attempt there because `retry_src`'s ladder was restarted by the next flush. The case
+# reproduces it on those two flavors and costs seconds — its window is thirty rows reaching the
+# binlog reader, never a clock. Shard B runs the whole `regressions` binary on every cell flavor, and
+# the case has no skip path (its fault is a port of its own: no external service, no opt-in), so it
+# runs in every cell already; what the name buys is that the catch-all is no longer its only claim.
+# `skips()` drops a leg from the cells only when another job's units cover it, so a row that names
+# `cells` is one a shard rebalance or a filter has to move deliberately rather than drop by accident —
+# the difference between a regression that outlives its author's shard table and one that quietly
+# stops running.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -835,6 +874,7 @@ lib                 target::postgres::live::                        pg
 lib                 scale_check::                               none the nightly report of the dedup core: the scale job of .github/workflows/nightly.yml measures it in release, advisory and never on a pull request, and the debug lib steps of ci.yml filter it out
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
+regressions         reg_unreachable_source_lets_the_flush_sleep     cells
 targets             targets_                                        cells multi
 targets             targets_pg_                                     pg pgall
 chaos               *                                               -
@@ -845,6 +885,7 @@ chaos               common::                                        none tests/c
 chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
+soak                soak_source_pause                               soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 binlog_stream       *                                               cells cluster
@@ -863,11 +904,13 @@ indexes             idx_pg_interrupted_index_build_converges_after_restart  pg p
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 indexes             idx_pg_open_snapshot_doubles_the_pause          pg pgall
 indexes             idx_pg_index_ddl_lock_wait_does_not_stall_writes  pg pgall
+indexes             idx_pg_first_build_waits_for_no_stranger        pg pgall
+indexes             idx_pg_late_dup_killed_build_is_not_a_failure   pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
 tls_harness         *                                               -
-xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
+xa                  xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep  pg
 bench_throughput    bench_throughput_pg_target                                          pg
 exclusive             exclusive_tgt_pg_target_server_restart_is_not_fatal                 pgall
 efficiency          efficiency_                                                          cells pg
@@ -1308,7 +1351,7 @@ explain() {
   echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
   echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
-  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
+  echo "- soak: soak (soak_smoke_30m bounded to 5 min, then soak_source_pause, 2 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eight both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
@@ -2246,10 +2289,59 @@ src/totally_new_module.rs                 | full                                
     grep -qF -- "$want" <<<"$tp" \
       || err "the nightly throughput job lost '$want': the table, the trust gate, the release build, the engine it spawns, the rounds it promises, the three legs or the artifact -- the report a doc cites is exactly this list"
   done
+  # The REGRESSION half of the nightly (the owner's brief of 2026-12-13: "make sure mysql-like does not
+  # get any degradation" while the PostgreSQL source work lands). `throughput-check.sh` holds no rate at
+  # all, so a table that quietly halved would stay green forever; scripts/throughput-guard.sh is the
+  # check that can see it, and each of these pins is one way that check could stop guarding without a
+  # single test failing: no baseline path (nothing to compare), no `--legs` (gates nothing and prints
+  # green), no `--cells` (it would judge a run that was never trusted), no re-measure (a red on one draw
+  # — the noise rule is the whole reason 30 cells a night are usable), or no verdict in the artifact the
+  # report job downloads (the owner would be told nothing). ONE step, by lv-super's ruling of 2026-12-13:
+  # the guard drives its own second draw, so a workflow that grew a second measure-and-guard pass here
+  # would be the design being wrong twice.
+  for want in 'scripts/throughput-guard.sh' '--baseline scripts/throughput-baseline.tsv' \
+              '--cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv"' \
+              '--legs "${{ matrix.leg }}"' '--verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict"' \
+              '--issue-body' 'if: ${{ !cancelled() }}' \
+              '--remeasure-cmd' 'tee "$LV_GUARD_REMEASURE_LOG"' \
+              'tmp/out/ci-test-logs/'; do
+    grep -qF -- "$want" <<<"$tp" \
+      || err "the nightly throughput job lost '$want': the guard, the committed band it gates on, the cells of the run it may judge, the leg it gates, the verdict the report job reads, or the second independent draw a red needs -- a guard that lost one of these still prints green"
+  done
+  # The report job: the red's only route to an owner. Advisory jobs that darken no gate are invisible
+  # unless their finding arrives as an issue, so this pins the issue side of the contract (one label,
+  # the one open issue, `issues: write` on this job alone) and the two lint steps that keep the guard
+  # and the committed baseline honest.
+  local tgr tgr_if
+  tgr=$(awk '/^  throughput-guard-report:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl" 2>/dev/null)
+  [ -n "$tgr" ] || err "$nl has no throughput-guard-report job: a confirmed regression would darken a step of a continue-on-error job and reach no owner (the brief: a red needs an owner)"
+  grep -qF -- 'scripts/throughput-guard.sh --report guard-out' <<<"$tgr" \
+    || err "the throughput-guard-report job does not ask the script what it found (--report): the decision of what counts as reportable has a self-test, and it is not in the workflow's bash"
+  grep -qF -- 'pattern: throughput-*' <<<"$tgr" \
+    || err "the throughput-guard-report job downloads no throughput-* artifacts: it would report on the verdicts of runs that never uploaded them"
+  grep -qF -- 'gh issue create' <<<"$tgr" \
+    || err "the throughput-guard-report job opens no issue: a confirmed regression that nobody is told about is a guard that stopped guarding"
+  grep -qF -- 'gh issue comment' <<<"$tgr" \
+    || err "the throughput-guard-report job never comments on an open issue: a weeks-long regression would open one issue a night"
+  grep -qF -- '      issues: write' <<<"$tgr" \
+    || err "the throughput-guard-report job has no issues: write: it cannot open the issue it exists for"
+  grep -qF -- '    needs: [throughput]' <<<"$tgr" \
+    || err "the throughput-guard-report job does not need throughput: it would read artifacts of a run that measured nothing"
+  # positive pin, not a substring ban: this job's `if` EXCLUDES pull requests in so many words, so the
+  # string pull_request has to appear — what must not drift is the exclusion itself (and `on:` of this
+  # workflow has no pull_request trigger at all, which the rule above already pins).
+  tgr_if=$(awk '/^  throughput-guard-report:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
+  grep -qF -- "github.event_name != 'pull_request'" <<<"$tgr_if" \
+    || err "the throughput-guard-report job no longer excludes pull requests (its if is [$tgr_if]): no pull request runs the nightly, and a branch's numbers are not a baseline of anything"
+  for want in 'scripts/throughput-guard.sh --self-test' 'scripts/throughput-guard.sh --validate-baseline scripts/throughput-baseline.tsv'; do
+    grep -qF -- "$want" "$CI_YML" \
+      || err "ci.yml's lint job lost '$want': the band's rules and the committed baseline's self-consistency are proven nowhere else, and both fail silently (a guard that gates nothing prints green)"
+  done
   # the two files of the report cost a pull request the base jobs (they run no pull request job at all),
   # and the suite keeps its real correctness gate in the cells (a nightly that goes quiet must not be
   # able to hide a broken throughput suite).
-  for want in "$nl" scripts/throughput-check.sh scripts/scale-check.sh; do
+  for want in "$nl" scripts/throughput-check.sh scripts/scale-check.sh scripts/throughput-guard.sh \
+              scripts/throughput-baseline.tsv; do
     pin_u=$(select_units "$want")
     [ "$pin_u" = base ] \
       || err "$want selects [$pin_u]: the nightly reports run no pull request job, so the base jobs are the whole cost a change to them may cause -- widened, a typo in a report costs the comprehensive matrix; narrowed to none, scripts/throughput-check.sh --self-test stops running (lint is where it runs)"

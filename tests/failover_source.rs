@@ -1420,8 +1420,13 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
         return Err(canary_missed(reader_dsn, writer_dsn, maria, &canary, "go away", e).await);
     }
 
-    // The channel carried both canaries, so on the MySQL family the reader now covers the writer's
-    // state — the question the lane's wiring step asks its own pair. MariaDB cannot be asked it in
+    // The channel carried both canaries, so on the MySQL family the reader comes to cover the writer's
+    // state — the question the lane's wiring step asks its own pair, and asked the way that step asks
+    // it: with the server's own bounded wait. One look is one moment too early, because a replica
+    // shows a transaction's effect before its GTID: the commit makes the change visible in InnoDB,
+    // flushes the redo log (a DDL always does), and only then adds the GTID to `gtid_executed` (run
+    // 50038258820 looked in between). A reader without GTID continuity never reaches the set, so the
+    // bound is what it costs to say so, not what decides it. MariaDB cannot be asked it in
     // those terms: the flavor has no MySQL-style uuid set to compare with. Its applier positions from
     // `@@gtid_slave_pos`, a `domain-server_id-seq` series of the reader's own (the lane read
     // `0-33414-12` there), which is neither a superset of the writer's state nor comparable to it.
@@ -1431,17 +1436,21 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
     if !maria {
         let now = executed_state(writer_dsn, maria).await?;
         let mut cr = connect(reader_dsn).await?;
-        let covers = scalar(
+        let waited = scalar(
             &mut cr,
-            &format!("SELECT GTID_SUBSET('{now}', @@GLOBAL.gtid_executed)"),
+            &format!("SELECT WAIT_FOR_EXECUTED_GTID_SET('{now}', 60)"),
         )
         .await?;
         cr.disconnect().await.ok();
-        ensure!(
-            covers.as_deref() == Some("1"),
-            "the re-paired reader does not cover the writer's state {now}: it applied the canaries \
-             without GTID continuity"
-        );
+        if waited.as_deref() != Some("0") {
+            let has = executed_state(reader_dsn, maria)
+                .await
+                .unwrap_or_else(|e| format!("<{e:#}>"));
+            anyhow::bail!(
+                "the re-paired reader does not cover the writer's state {now}: it applied the \
+                 canaries without GTID continuity (after 60 s its own executed set is {has})"
+            );
+        }
     }
     ctx.log(format!(
         "pair restored: the reader is at {} with the applier running and read_only=1 (canary {canary})",

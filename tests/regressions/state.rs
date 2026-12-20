@@ -162,6 +162,18 @@ fn reg_swap_bg_abandoned_swap_rearms_the_next_rebuild() {
                 ("LAZYVIEW_FULL_REFRESH_MS", "300"),
             ],
         )?;
+        // The engine's own word that THIS process is up and reading the binlog, asked before
+        // anything is timed. `wait_ready` below reads the `_lazyview_state` rows the engine this
+        // scenario stopped two lines above left behind: they said `ready` when it stopped, so on
+        // its own it answers while the new process is still booting — and the 3 s of the first
+        // insert was then paying the boot, which on a loaded host is what turned this red with no
+        // defect (mariadb1011, 2026-12-17: the snapshot the failure printed was
+        // `{index_catalog_reads: 1}`, a loop that had read almost nothing yet). `streaming` is the
+        // engine's own gauge for its dump link and `applied` its own read position, so the wait
+        // ends at the signal itself, bounded by the suite's floor for a healthy engine — never by
+        // a guess in seconds.
+        soakchaos::wait_streaming(&mut eng).await?;
+        eng.wait_caught_up_progressive(&mut c, t_catchup()).await?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         request_rebuild(&mut c, "r_locked").await?;
         let r = async {

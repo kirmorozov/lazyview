@@ -148,3 +148,9 @@ mod scale_check;
 // whose private statements those legs prove. See src/livetest.rs.
 #[cfg(all(test, feature = "service"))]
 mod livetest;
+// The shared `cfg(test)` wire fakes (the answered-`ErrorResponse` PostgreSQL server) the retry and
+// rebuild classifiers are judged against: `cfg(test)` only, on the `service` gate like the modules
+// whose classifiers they feed (`supervisor::is_overload`, `engine::connect::server_gone`). See
+// src/testutil.rs.
+#[cfg(all(test, feature = "service"))]
+mod testutil;

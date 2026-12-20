@@ -59,7 +59,7 @@ mod stream;
 pub(crate) mod sweep;
 
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
-use self::connect::{RoleConn, SourceConn};
+use self::connect::{HealBackoff, RoleConn, SourceConn};
 use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
@@ -202,11 +202,17 @@ struct Lag {
     /// [`lag::met_row_lock_bound`]), so a hold of minutes costs a few attempts, not a hot loop.
     lock_waits: u32,
     retry_at: Instant,
-    /// When this target started being behind: the keys kept for it are held no longer than
+    /// When this target started being behind, or last took a payment of what it owes
+    /// ([`Lag::answered`], #855): the keys kept for it are held no longer than
     /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
     /// bound that acts on them; review R-01). A `Lag` entry outlives its retries, so this is the
-    /// one place that says how long the engine has been waiting for this target.
+    /// one place that says how long the engine has been waiting for this target. The time in which
+    /// the source itself was away is taken out of it ([`lag::source_was_away`]).
     held_since: Instant,
+    /// The bound had passed already when the last attempt to build for this target began. Only the
+    /// failure of such an attempt gives the target up ([`Lag::out_of_tries`]), and only if it was an
+    /// attempt at all ([`Lag::not_tried`]).
+    last_try: bool,
     /// Reported down (`Down`): excluded from the refresh's targets and retried here, with its
     /// keys kept. Its kept keys live only in memory, so the saved position waits for its
     /// `since` (`pending_floor`) and a restart replays the outage rather than losing them.
@@ -495,6 +501,13 @@ struct Slot {
     /// error in the view's state row), while a refused read never began, cost nothing, and says
     /// something an operator reads differently — the bound is acting, the view is not failing.
     whole_refusals: u32,
+    /// Whether this engine has already said [`crate::engine::sweep::note_whole_read_size`]'s line for
+    /// this view: the shape that makes it true is a property of the definition, and a Global view is
+    /// marked whole by any change of its tables, so a line per refresh would put a WARN behind every
+    /// binlog event of a busy view. Per slot, not per process, because a process runs several engines
+    /// (a test, a canary, a restart in place) and each of them owes the line to its own operator
+    /// again; per view, because the frequency is the counters' job and this line is the fact.
+    loud_global_read: bool,
     /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
     replan_after: bool,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
@@ -1293,6 +1306,11 @@ struct Engine {
     /// Source reads: lookups, refresh SELECTs, catalog. Every round trip runs while the source
     /// answers ([`SourceConn`], #542).
     src: SourceConn,
+    /// #845: the query role's connect backoff — who may dial [`Engine::heal_src`], and what it is
+    /// allowed to log while the source is away. `flush_deadline` reads it, so an unreachable source
+    /// costs the loop one wake a second and one connect per step of the ladder instead of one of
+    /// each per turn of the loop (the measured storm: 589 attempts in a second).
+    src_heal: HealBackoff,
     /// The metadata role: the position saves, the state rows, the definitions reads. Every round
     /// trip runs while its endpoint answers ([`RoleConn`], #549).
     meta: RoleConn<MetaStore>,

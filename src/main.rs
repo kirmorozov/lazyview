@@ -9,6 +9,10 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const HELP: &str = "lazyview — materialized views for MySQL / MariaDB / Percona, maintained from the binlog
 
 USAGE:

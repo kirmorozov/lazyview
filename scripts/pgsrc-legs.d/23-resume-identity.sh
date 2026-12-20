@@ -12,8 +12,14 @@
 # (the number H2's readiness reads and the number H1 writes into the cursor's carried field must be
 # one number, or the guard compares a fact no second source confirms), `timeline` against the
 # timeline prefix of `pg_walfile_name(pg_current_wal_lsn())`, and `xlogpos` bracketed by two
-# `pg_current_wal_lsn()` readings around the session (WAL only moves forward, so an answer outside
-# that bracket is not this server's position). The second leg drives the verdict on those live
+# `pg_current_wal_flush_lsn()` readings around the session: the flush end is the end `IDENTIFY_SYSTEM`
+# answers with (`GetFlushRecPtr()`, PostgreSQL's `IdentifySystem`) and it only moves forward, so an
+# answer outside that bracket is not this server's position. The write end `pg_current_wal_lsn()`
+# prints is no bound for it — WAL waits written-but-unflushed until `wal_writer_flush_after` bytes
+# accumulate or `wal_writer_delay` passes — and the leg drives such a tail (one uncommitted writer
+# transaction, the server's own two ends as the loop's condition) before it opens the session, so the
+# bracket is checked with the two ends apart instead of only where they happen to agree (#867). The
+# second leg drives the verdict on those live
 # facts: the identity the server just printed goes on, one digit changed in it stops naming both
 # clusters and the rebuild-once way out, a saved timeline above the server's stops with no branch
 # point to name, and a cursor carrying no identity stops naming the row that has to save one

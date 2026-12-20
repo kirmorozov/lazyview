@@ -2,11 +2,51 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/kirmorozov/lazyview)
 
-Materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 17–19 as a target. You
-store a view definition (a `SELECT`) in a table. lazyview, a small Rust service that reads the
-binlog as a replica, materializes it as a real table — an InnoDB table on the source server or on
-another MySQL-family one, a plain table in a PostgreSQL target's schema — and keeps it up to date
-incrementally. Reading a view is a plain table read, and the source tables are never locked.
+lazyview is materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 17–19 as a
+target. You store a view definition (a `SELECT`) in a table, and lazyview keeps a real table
+current from it. It is a small Rust service that reads the binlog as a replica, and the table it
+maintains is an InnoDB table on the source or another MySQL-family server, or a plain table in a
+PostgreSQL schema. Reading a view is a plain table read, and the source tables are never locked.
+
+A real session (MySQL 8.4): one row into a metadata table turns a `SELECT` into a table that
+keeps itself current.
+
+```text
+mysql> SELECT * FROM app.orders;
++----+----------+-------+
+| id | customer | total |
++----+----------+-------+
+|  1 | ann      | 10.00 |
+|  2 | bob      |  5.00 |
+|  3 | ann      |  7.00 |
++----+----------+-------+
+mysql> INSERT INTO lazyview._lazyview (definition) VALUES
+    ->  ('CREATE VIEW customer_totals AS
+    ->     SELECT customer, SUM(total) AS total, COUNT(*) AS n FROM app.orders GROUP BY customer');
+mysql> SELECT * FROM lazyview.customer_totals;        -- lazyview built this table
++----------+-------+---+
+| customer | total | n |
++----------+-------+---+
+| ann      | 17.00 | 2 |
+| bob      |  5.00 | 1 |
++----------+-------+---+
+mysql> UPDATE app.orders SET total = 12 WHERE id = 1;  -- one row of the source changes
+mysql> SELECT * FROM lazyview.customer_totals;          -- the view followed it, unprompted
++----------+-------+---+
+| customer | total | n |
++----------+-------+---+
+| ann      | 19.00 | 2 |
+| bob      |  5.00 | 1 |
++----------+-------+---+
+```
+
+* **For whom:** you run MySQL-family as your system of record and want aggregates, roll-ups and
+  pre-joined reads served from plain tables — without a second database to feed.
+* **What it is not:** not a caching proxy (you query the view tables explicitly), not
+  transaction-consistent (a view lags by the batch window plus the refresh) — [when not to use
+  lazyview](docs/comparison.md#when-not-to-use-lazyview) lists that and more.
+* **State of the project:** version 0.1.0 is published and 0.2.0 is close. Test it beside your
+  existing queries first: lazyview only ever reads your tables.
 
 ## Quickstart
 
@@ -18,8 +58,8 @@ lazyview runs in two runs, and each one needs only the rights of its own run:
 | operations | `lazyview` (or `lazyview run`) | the service: streams the binlog and maintains the views. It never creates or alters lazyview's own tables — a missing table or column stops it at startup (exit `2`) with the setup run named as the fix |
 
 **1. Prepare the database** (once, as an admin). lazyview keeps its own tables, and the tables it
-builds for your views, in a schema of its own (`lazyview` below). `app` is the schema that holds
-your tables: lazyview only reads it.
+builds for your views, in a schema of its own (`lazyview`); `app` holds your tables, which lazyview
+only reads.
 
 ```sql
 CREATE DATABASE IF NOT EXISTS lazyview;
@@ -33,21 +73,19 @@ GRANT SELECT ON app.* TO 'lazyview'@'%';
 GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'lazyview'@'%';
 ```
 
-This is the simple setup: one account plays both runs, and it can create and drop tables only in
+This is the simple setup: one account plays both runs, and it creates and drops tables only in
 lazyview's own schema. [Server setup](docs/server-setup.md#advanced-setup-recommended-for-production)
 is the production layout: three accounts — **setup**, **control** (it alone writes the definitions)
-and **consumption** (the service) — with one `GRANT` script per account.
+and **consumption** (the service). The binlog must be on, in ROW format with full row images: MySQL
+and Percona 8.x by default; MariaDB, RDS and Aurora need configuration
+([server setup](docs/server-setup.md)).
 
-The binlog must be on, in ROW format with full row images. MySQL and Percona 8.x do that by
-default. MariaDB, RDS and Aurora need some configuration, see [server setup](docs/server-setup.md).
-
-**2. The setup run** (once at install, once per upgrade — the binary, or the same image as a
-one-shot):
+**2. The setup run** (once at install, once per upgrade — the static Linux binary (x86_64, aarch64); on macOS or Windows use Docker — or the image as a one-shot):
 
 ```sh
 export LAZYVIEW_DSN=mysql://lazyview:change-me@db.example.com:3306/lazyview
 lazyview setup        # creates and migrates the tables, validates the definitions, exits 0
-docker run --rm -e LAZYVIEW_DSN="$LAZYVIEW_DSN" ghcr.io/kirmorozov/lazyview:0.1.0 setup   # the image
+docker run --rm -e LAZYVIEW_DSN="$LAZYVIEW_DSN" ghcr.io/kirmorozov/lazyview:edge setup   # the image
 ```
 
 **3. The service** (database on the Docker host, health port: see [operations](docs/operations.md#running-with-docker)).
@@ -58,30 +96,32 @@ docker run -d --name lazyview --restart unless-stopped \
   -e LAZYVIEW_USER=lazyview \
   -e LAZYVIEW_PASSWORD='change-me' \
   -e LAZYVIEW_DATABASE=lazyview \
-  ghcr.io/kirmorozov/lazyview:0.1.0
+  ghcr.io/kirmorozov/lazyview:edge
 ```
 
-On Kubernetes the two runs are still one copy-paste step: the
-[Helm chart](deploy/helm/lazyview) runs `lazyview setup` in a `setup` initContainer
-(`setup.enabled`) before the service container, on every pod start — that is also the upgrade step
-([Kubernetes](docs/kubernetes.md#deploy)).
+**Until 0.2.0 is published, the image commands use `edge`** (the latest build of `main`, may be
+unstable): the published 0.1.0 image has no `setup` command — it fails with ``unknown argument
+`setup` `` — and the chart's `setup` initContainer uses the same image; the tags move to `0.2.0`
+with the release.
+
+On Kubernetes the two runs are one copy-paste step: the [Helm chart](deploy/helm/lazyview) runs
+`lazyview setup` in a `setup` initContainer before the service container, on every pod start —
+also the upgrade step ([Kubernetes](docs/kubernetes.md#deploy)).
 
 ```sh
-helm install lazyview deploy/helm/lazyview -n lazyview   # create the Secret first;
-                                                         # the setup initContainer runs step 2 first
+helm install lazyview deploy/helm/lazyview -n lazyview --set image.tag=edge  # create the Secret
+                                                         # first; the setup initContainer runs step 2
 ```
 
-Releases are tagged `X.Y.Z`, `X.Y` and `latest`; `edge` is built from every push to `main` and may
-be unstable — for trying what is coming, not for production. To try both runs at once with a
-bundled MySQL 8.4, run `docker compose -f docker-compose.example.yml up -d --build --wait` from a
-checkout (its `lazyview-setup` one-shot is the setup run, and the service starts once it exits `0`),
-or set `LAZYVIEW_IMAGE=ghcr.io/kirmorozov/lazyview:0.1.0` to use the published image (see the header
-of [docker-compose.example.yml](docker-compose.example.yml)). Kubernetes:
-[docs/kubernetes.md](docs/kubernetes.md).
+**Try both runs at once** with a bundled MySQL 8.4: `docker compose -f docker-compose.example.yml
+up -d --build --wait` from a checkout (its `lazyview-setup` one-shot is the setup run);
+`export LAZYVIEW_IMAGE=ghcr.io/kirmorozov/lazyview:edge` first runs the published build instead
+(tags and Kubernetes: [operations](docs/operations.md#running-with-docker),
+[docs/kubernetes.md](docs/kubernetes.md)).
 
-**4. Define a view** (any client, once the setup run has created `_lazyview`). Each row is one view, here
-a `CREATE VIEW` statement (or `name` plus a plain `SELECT`). An unqualified table name means
-lazyview's own schema, so the sources it reads from your schema are qualified (`app.orders`).
+**4. Define a view** (any client, once the setup run has created `_lazyview`). Each row is one
+view, here a `CREATE VIEW` statement; an unqualified name means lazyview's own schema, so sources
+from your schema are qualified (`app.orders`).
 
 ```sql
 CREATE TABLE app.orders (id INT PRIMARY KEY, customer VARCHAR(50), total DECIMAL(10,2));
@@ -95,26 +135,11 @@ SELECT * FROM lazyview._lazyview_overview;   -- what each view is doing
 SELECT * FROM lazyview.customer_totals;      -- a plain table, once built
 ```
 
-`state` is `building`, `ready` or `error` (see `last_error`). `mode` is `incremental` or `full`,
-and `detail` says how (`spj`, `grouped`, `global`) or why (for example `non-deterministic function
-NOW`). The mode is known as soon as the definition is parsed, before the table is built. A view in
-`error` keeps the mode of its plan; it shows `unknown` only when the definition could not be planned. Once every view has a table, the log says `ready: N view(s) live`
-(`docker logs -f lazyview`).
-
-Later, change the view (the old version stays readable until the new one is ready) or remove it
-(drops the table):
-
-```sql
-UPDATE lazyview._lazyview SET definition = 'SELECT customer, COUNT(*) AS n FROM app.orders GROUP BY customer'
- WHERE name = 'customer_totals';
-DELETE FROM lazyview._lazyview WHERE name = 'customer_totals';
-```
-
-Platforms:
-
-* Linux: the static binary (x86_64, aarch64) or the Docker image (linux/amd64, linux/arm64).
-* macOS: use Docker; the image runs natively on Apple Silicon as linux/arm64.
-* Windows: use WSL 2 and follow the Linux steps, or Docker.
+`_lazyview_overview` shows each view's `state` (`building`/`ready`/`error` — `last_error` says why),
+`mode` (`incremental`/`full`) and `detail` ([writing views](docs/views.md#incremental-or-full));
+when every view has a table the log says `ready: N view(s) live` (`docker logs -f lazyview`).
+Change a definition and the old table stays readable until the new one is ready; delete the row
+and the table is dropped ([changes while running](docs/views.md#changes-while-running)).
 
 ## How it works
 
@@ -129,14 +154,22 @@ Platforms:
   plus one build.
 * Changed definitions and `ALTER`, `TRUNCATE` or `RENAME` of a source table are handled online: a
   new table is built next to the live one and swapped in with an atomic `RENAME TABLE`.
-* After a crash or restart, lazyview resumes from the binlog position saved in `_lazyview_status`.
+* After a crash or restart, lazyview resumes from the binlog position saved in `_lazyview_status`
+  (details: [internals](docs/internals.md)).
 
-Details: [internals](docs/internals.md).
+**Speed** (measured, not a budget; nightly run
+[49808858785](https://github.com/kirmorozov/lazyview/actions/runs/49808858785) of 2026-12-16 on a
+shared GitHub runner, MySQL 9.7 source leg): a view over one table 13,252 events/s and 48,895
+rows/s, a join of three tables 12,111 and 23,451, a view chained on another view and kept current
+through cascading foreign-key deletes 13,696 and 42,434 — `events/s` is binlog events the engine
+applied per second, `rows/s` the materialized rows it wrote over the same window (medians of three
+rounds, spreads ≤ 13 %). Shapes, table, method: [performance](docs/performance.md).
 
 ## Configuration
 
-All settings are environment variables. The most used ones are listed here. See
-[docs/configuration.md](docs/configuration.md) for all of them and for TLS.
+All settings are environment variables; every one of them, with defaults and TLS, is in
+[docs/configuration.md](docs/configuration.md) (also keeping a password out of the environment:
+`LAZYVIEW_PASSWORD_FILE`, [Secrets](docs/configuration.md#secrets)). A first run sets:
 
 | variable | default | meaning |
 |---|---|---|
@@ -144,34 +177,18 @@ All settings are environment variables. The most used ones are listed here. See
 | `LAZYVIEW_USER`, `LAZYVIEW_PASSWORD` | `root`, — | credentials, used verbatim (no URL encoding); every password also has a `…_FILE` form |
 | `LAZYVIEW_DATABASE` | required with `LAZYVIEW_HOST` | schema holding `_lazyview` and the views |
 | `LAZYVIEW_DSN` | — | instead of the five above: `mysql://user:pass@host:3306/app` |
-| `LAZYVIEW_TLS`, `LAZYVIEW_TLS_CA` | `disabled`, — | `required`, `verify-ca` or `verify-full`; CA bundle for private or managed CAs |
-| `LAZYVIEW_START_MODE` | `resume` | `resume`, `rebuild` (rebuild everything, then stream) or `once` (rebuild every view, exit non-zero if any fails) |
-| `LAZYVIEW_FULL_REFRESH_MS` | `60000` | full-mode views are rebuilt at most once per interval |
-| `LAZYVIEW_HEALTH_ADDR` | `127.0.0.1:8080` | `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`; `off` disables |
-| `LAZYVIEW_HEALTH_TOKEN` | — | with `…_TOKEN_FILE` as alternatives: `/metrics` and `/stats` then need `Authorization: Bearer <token>`; the probes stay open |
-| `RUST_LOG`, `LAZYVIEW_LOG_FORMAT` | `info`, `text` | log level; `json` for log shippers |
-| `OTEL_CONFIG_FILE` | — (off) | opt-in OpenTelemetry traces: the path of the standard declarative-config file is the switch *and* the whole config (resource, sampler, exporter); unset is off and costs nothing. See [OpenTelemetry](docs/configuration.md#opentelemetry) |
+| `LAZYVIEW_HEALTH_ADDR` | `127.0.0.1:8080` | `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`; `off` disables. Loopback inside a container is not the host: one that has to be scraped from outside sets `0.0.0.0:8080` |
 
-**Secrets.** A password (source, target or the health token) is read from one of two variables and
-never needs to be an environment value: `LAZYVIEW_PASSWORD` holds the value or a reference,
-`LAZYVIEW_PASSWORD_FILE` names a file to read (Kubernetes secrets, Vault agent, `docker --secret`).
-A reference is `file:///abs/path`, or `aws-secret://<secret-id>[#<json-field>]` in a build made with
-`--features aws-secrets` (the default credential chain decides what it can read). Other targets take
-the same two variables, `LAZYVIEW_TARGET_<NAME>_PASSWORD[_FILE]`, and a DSN carries a reference in
-its password field, percent-encoded like any other character there:
-`mysql://lv:file%3A%2F%2F%2Frun%2Fsecrets%2Fpw@db:3306/app`. Setting both variables, an unreadable
-file or an unknown scheme stops startup with the variable named; a resolved value is never logged.
-
-**Health endpoint.** It binds to loopback by default, because it describes the workload
-(`/metrics`, `/stats`). **Upgrading from any earlier release: containers must now set
-`LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` explicitly** to keep serving it to the host or the pod network
-(the published image and the chart already do). A connection to any server without TLS logs one
-warning naming the variable that turns it on (`LAZYVIEW_TLS`, or the target's own `…_TLS`).
+**Upgrading from 0.1.0 to 0.2.0:** the endpoint moves from `0.0.0.0:8080` to loopback, so a
+container scraped from outside must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` to keep serving the
+endpoints (`deploy/k8s/base/config.env` and the Helm chart's `config` already do; the image itself
+sets nothing, so a bare `docker run` needs the line); per-release changes:
+[upgrading](docs/upgrading.md), endpoints: [operations](docs/operations.md#health-endpoints).
 
 ## Supported servers
 
 The **source** — the server whose binlog lazyview reads — is MySQL, Percona Server or MariaDB. A
-view's table lives on the source, on other servers of those families, or in PostgreSQL, and one
+view's table lives on the source, on other servers of those families or in PostgreSQL, and one
 view can be materialized on several targets at once
 ([targets](docs/views.md#targets-one-source-many-servers)):
 
@@ -180,15 +197,12 @@ view can be materialized on several targets at once
 | source | MySQL 8.0, 8.4, 9.7, 26.10; Percona Server 8.4, 9.7; MariaDB 10.6, 10.11, 11.4, 11.8, 12.3, 13.0 and 13.1 |
 | target | the same families and versions, plus PostgreSQL 17–19 |
 
-Every major line a vendor supports is in the source list (the oldest included) plus the latest GA;
-MySQL 8.0 and MariaDB 10.6 are community-EOL and kept because AWS still runs them. The MySQL-family
-lines are tested on Amazon RDS and Aurora MySQL as well. The published pre-release (MariaDB 13.2
-RC) is tested as advisory: tested, not supported. PostgreSQL is a target only: the source stays
-MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is refused at startup.
-PostgreSQL as a *source* is in development
-([issue #57](https://github.com/kirmorozov/lazyview/issues/57)), so nothing of it runs for an operator
-yet. Details and dates: [Server setup](docs/server-setup.md#supported-servers); for
-a view whose tables live in PostgreSQL, the target's user and grants:
+Every major line a vendor supports is in the list plus the latest GA; the lines kept past community
+EOL, the advisory pre-releases and the RDS/Aurora coverage are in
+[Server setup](docs/server-setup.md#supported-servers). PostgreSQL is a target only: a
+`postgres://` source DSN is refused at startup; PostgreSQL as a *source* is in development
+([issue #57](https://github.com/kirmorozov/lazyview/issues/57)), not yet runnable. For views whose
+tables live in PostgreSQL, the target's user and grants:
 [Server setup](docs/server-setup.md#postgresql-as-a-target).
 
 ## Known limitations
@@ -198,22 +212,17 @@ https://github.com/kirmorozov/lazyview/issues?q=is:issue%20is:open%20label:%22kn
 
 ## Documentation
 
-* Test coverage: 82.9 % of production lines (2026-12-16, commit 4e3bd703, run 49823743897: 43449 of
-  52424 lines; the same run reads 66.5 % integration-only and 55.7 % unit-only), re-measured nightly by
-  the advisory `.github/workflows/coverage.yml` — its `coverage-report` artifact carries the three
-  numbers of each run: integration-only, unit-only, combined (how it is measured:
-  docs/development.md "Coverage").
-* [Server setup](docs/server-setup.md): binlog settings per server, RDS and Aurora, user and grants,
-  the PostgreSQL target.
+* Test coverage: 82.9 % of production lines (2026-12-16), re-measured nightly; how it is
+  measured: docs/development.md "Coverage".
+* [Server setup](docs/server-setup.md): binlog settings per server, RDS and Aurora, user and grants, the PostgreSQL target.
 * [Configuration](docs/configuration.md): every environment variable, TLS.
 * [Writing views](docs/views.md): definitions, incremental and full mode, joins, targets, metadata.
 * [Operations](docs/operations.md): Docker, health, metrics, logs, restarts, troubleshooting.
-* [Performance](docs/performance.md): what each operation costs, the measured scaling, which
-  memory is bounded by which setting, and how to measure a rate on your own workload.
+* [Performance](docs/performance.md): what each operation costs, the measured scaling, which memory is bounded by which setting, how to measure a rate yourself.
 * [Upgrading](docs/upgrading.md): what each release changes for an operator, and what to do about it.
 * [Kubernetes](docs/kubernetes.md): the Helm chart, probes, rollouts.
 * [Internals](docs/internals.md): units, de-duplication, diff writes, resume.
 * [Comparison](docs/comparison.md): similar projects and when not to use lazyview.
 * [Development](docs/development.md): building, tests, the container image, CI.
 
-License: [MIT](LICENSE).
+License: [MIT](LICENSE). Security: [SECURITY.md](SECURITY.md).

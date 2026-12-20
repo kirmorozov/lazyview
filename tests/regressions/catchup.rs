@@ -1020,14 +1020,15 @@ fn reg_one_lag_retry_per_target_at_a_time() {
             }
         };
 
-        // 1. Both gates refuse: one change per view, and each target lags.
+        // 1. Both gates refuse, and each target lags. `t1` owes two units, so that its retry leaves
+        // less than it carried when step 3 adds one: only then is there another retry (#855).
         let hold_touched = state_at("r_lag_hold").await?;
         exec_all(
             &mut c,
             &[
                 "START TRANSACTION",
-                "INSERT INTO orders VALUES (20, 2, 'new')",
-                "INSERT INTO payments VALUES (200, 20, 3.00)",
+                "INSERT INTO orders VALUES (20, 2, 'new'), (24, 2, 'new')",
+                "INSERT INTO payments VALUES (200, 20, 3.00), (240, 24, 2.00)",
                 "UPDATE customers SET name = 'ann2' WHERE id = 1",
                 "COMMIT",
             ],
@@ -1174,7 +1175,7 @@ fn reg_one_lag_retry_per_target_at_a_time() {
             Ok(at_gate(t1r, "r_lag_units").await? >= 1 && at_gate(t2r, "r_lag_hold").await? >= 1)
         })
         .await?;
-        // 3. While `t1`'s retry is held, a second unit is owed to it (the source's table has it).
+        // 3. While `t1`'s retry is held, one more unit is owed to it (the source's table has it).
         exec_all(
             &mut c,
             &[
@@ -1186,7 +1187,7 @@ fn reg_one_lag_retry_per_target_at_a_time() {
         )
         .await?;
         let dbr = &db;
-        wait_until("the second unit on the source", t_ready(), || async move {
+        wait_until("that unit on the source", t_ready(), || async move {
             let mut p = dbr.conn().await?;
             let n = scalar_i64(&mut p, "SELECT COUNT(*) FROM r_lag_units WHERE id = 21").await?;
             p.disconnect().await.ok();
@@ -1232,7 +1233,7 @@ fn reg_one_lag_retry_per_target_at_a_time() {
         .await?;
         let mark = std::fs::metadata(&log)?.len();
         exec(&mut ls, "COMMIT").await?;
-        // The held retry's result folds (the group still owes the second unit), and a retry
+        // The held retry's result folds (the group still owes that unit), and a retry
         // claimed after it is held; every claim since the mark is held at the gate.
         wait_until("each claim of t1 held at its gate", t_ready(), || {
             let text = std::fs::read(&log).unwrap_or_default();

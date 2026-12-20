@@ -437,7 +437,22 @@ PostgreSQL-as-source logical-replication smoke), `pgsrc_resume` (the resume guar
 walsender client and the source-floor refusal included — and check each answer against a second,
 ordinary SQL reading of the same fact from the same server: `systemid` against `pg_control_system()`,
 `timeline` against the timeline prefix of `pg_walfile_name(pg_current_wal_lsn())`, and `xlogpos`
-bracketed by two `pg_current_wal_lsn()` readings around the session. The second leg then drives
+bracketed by two `pg_current_wal_flush_lsn()` readings around the session — the flush end is the end
+`IDENTIFY_SYSTEM` answers with (PostgreSQL's `IdentifySystem()` prints `GetFlushRecPtr()`) and the
+end that only moves forward, while the write end `pg_current_wal_lsn()` prints is no bound for it:
+WAL reaches the operating system before it reaches the platter, and PostgreSQL leaves such a written
+tail unflushed until `wal_writer_flush_after` bytes accumulate or `wal_writer_delay` passes. So the
+leg drives that tail on purpose before it opens the session — a second session inserts inside one
+transaction that is never committed and is rolled back at the end, and the driving loop's condition
+is the server's own pair of ends, read in one statement, with a round bound that FAILS the leg when
+the ends never separate. The bracket this leg replaced read the WRITE end, and #867 went red on it
+88 bytes under a write end that had not moved: a server in order, not a server disagreeing with
+itself. So the bracket is now checked with the two ends apart — the leg asserts `flush <= write` at
+both readings, so a helper that read one end twice cannot pass, and `flush < write` at the first, so
+a leg that quietly stopped driving says so here instead of going green having measured nothing.
+Reading a replication position from the flush end is the suite's convention: `pgsrc_cursor`,
+`pgsrc_metrics` and `pgsrc_slot` read theirs from `pg_current_wal_flush_lsn()` too. The second leg
+then drives
 `verdict` on those live facts: the identity the server just printed goes on, one digit changed in it
 stops naming both clusters, a saved timeline above the server's stops with no branch point to name,
 and a cursor carrying no identity stops naming the row that has to save one
@@ -673,14 +688,22 @@ the daemon-free kills in the plain shards — under
 
 ### Running the soak (the release gate)
 
-`scripts/soak.sh` runs, locally, the two opt-in modes of `tests/soak.rs`: `soak_smoke_30m` and
-`soak_long`. The long run is the release gate: it runs before a `vX.Y.Z` tag
-([CI and publishing](#ci-and-publishing)) and before any pilot. GitHub Actions have time limits, so
-the multi-hour soak is not a CI job; CI keeps the two bounded ones (`soak-pr`, the 5-minute smoke
-on `mysql84` and `mariadb1011`, which runs wherever the map's `soak` unit leads and in every
-comprehensive run, and `soak-smoke`, the 30-minute smoke on the same two flavors, the job of
-`soak.yml` that no pull request runs: it is the nightly's and a manual run's), and the long mode here
-runs the very same `soak_long` test.
+`scripts/soak.sh` runs, locally, two of the three opt-in modes of `tests/soak.rs`: `soak_smoke_30m`
+and `soak_long`; the third, `soak_source_pause`, the runner never runs — CI's `soak-pr` does. The long
+run is the release gate: it runs before a `vX.Y.Z` tag ([CI and publishing](#ci-and-publishing)) and
+before any pilot. GitHub Actions have time limits, so the multi-hour soak is not a CI job; CI keeps the
+bounded ones (`soak-pr`, the 5-minute smoke on `mysql84` and `mariadb1011`, which runs wherever the
+map's `soak` unit leads and in every comprehensive run, and `soak-smoke`, the 30-minute smoke on the
+same two flavors, the job of `soak.yml` that no pull request runs: it is the nightly's and a manual
+run's), and the long mode here runs the very same `soak_long` test.
+
+`soak-pr` runs `soak_source_pause` after its 5-minute smoke, on the same two flavors: two minutes in
+which the source's own container is stopped and started while the writers keep writing, the one event
+of the long run the smoke cannot perform, because it needs a server it may stop. The job's compose
+project is named `lvtmp-soak-ci` for that reason: the soak stops and starts only `lvtmp-soak-*`
+containers, so a soak never reaches another test's server. The mode names its server in
+`LAZYVIEW_TEST_SOAK_CONTAINERS=source=<c>,target=<c>`; without it the test skips, and the
+`LAZYVIEW_TEST_STRICT=soak_` the soak jobs set refuses a skipped soak as a failure.
 
 ```sh
 scripts/soak.sh smoke [flavor]   # the 30-minute smoke (default mysql84), the whole run under the
@@ -708,10 +731,36 @@ The run's shape comes from the environment too, each with the default the soak p
 `LAZYVIEW_TEST_SOAK_TPS` (40) and `LAZYVIEW_TEST_SOAK_WRITERS` (4) for the load,
 `LAZYVIEW_TEST_SOAK_SEED` (decimal or `0x` hex) to replay the seed a failing run printed,
 `LAZYVIEW_TEST_SOAK_CHECK_S` (300; the smoke uses 60) for the interval of the correctness checks,
-`LAZYVIEW_TEST_SOAK_RSS_SLOPE_MIB_H` (64) for the leak bound over the run's second half,
+`LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB` (64) for the leak check of the long run,
 `LAZYVIEW_TEST_SOAK_CHAOS_PER_H` (4) for the rate of chaos events, and
 `LAZYVIEW_TEST_SOAK_TOXI=1` to draw the network-fault kind into the long mode's schedule (it needs
 the toxiproxy daemon as well).
+
+What a run is judged on. A check pauses the writers, waits (bounded) for the engine to apply the
+source's position, and only then compares every view with its oracle, both reads in one consistent
+snapshot: a view that still disagrees on its re-check ends the run there and then, because a schema
+that disagrees with its oracle is not worth 40 more hours, and an `ERROR` or `panicked at` line in the
+engine log that check scans ends it the same way. The rest are rows of the report, read once the run
+is over: a `WARN` bucket outside the expected list, a rise of one of the four hard-budget counters
+(`refresh_errors`, `plans_timed_out`, `binlog_backpressure`, `supervisor_zombie_kills`) that no chaos
+event of the run owns, an incremental view rebuilt past the bar its events and the engine's own
+documented reasons earned, and the own check of a chaos event — that last row was read by nothing until
+#843, so a run whose `stop` event failed still printed `ALL_OK`. The long run adds the leak check: it
+fails when the process grew over the second half of the run by more than
+`LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB`, which is that half's least-squares slope times the length of that
+half, and it fails when the second half holds fewer than four samples. The first half is warm-up: its
+slope is printed, never judged. The figure is the `VmRSS` of the test process, which holds the engine
+inside it.
+
+A source outage the run causes itself explains two things while it lasts, and nothing else: the
+`WARN` lines that name the lost server, and rises of `refresh_errors` and `supervisor_zombie_kills` —
+the refreshes due while the server is away fail and are retried, and the write that was in flight is
+fenced. The reported-position stall watchdog rides with them, being a clock rather than a verdict, and
+the check that ends the outage waits for that same position to catch up, so one that is really stuck
+still fails. Every other `WARN`, every other counter and every `ERROR` fail the run as they always
+did. `report.md` has a "source outages" table — each outage with the number of those `WARN` lines and
+the rises put down to it — and the totals of all of them on one line at the top, so what a run was
+allowed because it caused the event itself is the first thing a reader sees.
 
 Every run writes its log, `summary.txt` and `DONE` (`ALL_OK`, or `FAILED <check>`) into its own
 directory under `tmp/out/lvs-soak/runs/` (`<utc>-smoke-<flavor>`, `<utc>-long-<hours>h`), and prints
@@ -1017,8 +1066,10 @@ step `src/main.rs` reads 0 %.
 * `ghcr.io/kirmorozov/lazyview` is based on `gcr.io/distroless/static-debian12:nonroot`, pinned by
   digest in the `Dockerfile`. It has no shell and no package manager. It includes tzdata
   (`/usr/share/zoneinfo`) and the Debian CA bundle; lazyview does not use the bundle (see
-  [TLS](configuration.md#tls)). `/lazyview` is a static musl binary. One multi-arch image covers
-  `linux/amd64` and `linux/arm64`.
+  [TLS](configuration.md#tls)). `/lazyview` is a static musl binary. The release musl binary uses
+  mimalloc as its global allocator (musl-only dependency, `src/main.rs`) so freed memory is
+  returned to the OS: musl's own allocator keeps freed pages (#868). glibc builds and the library
+  use the system allocator. One multi-arch image covers `linux/amd64` and `linux/arm64`.
 * It runs as `65532:65532` (`nonroot`) with `ENTRYPOINT ["/lazyview"]`, exposes port 8080 and has
   `HEALTHCHECK ["/lazyview", "healthcheck"]` (every 30 s). It writes no files.
 * Tags:
@@ -1223,9 +1274,12 @@ Workflows in `.github/workflows/`:
     ([the nightly throughput report](#the-nightly-throughput-report)).
   * **the soaks**: the 5-minute `soak-pr` on `mysql84` and `mariadb1011` is the pull request's
     soak; it runs wherever the map's `soak` unit leads (`tests/soak.rs`, `tests/common/soak*`,
-    the orchestration and the replication core) and in every comprehensive run. The 30-minute
-    `soak-smoke` of `soak.yml` is NEVER a pull request's check, not `ci:full` and not a diff of the
-    soak's own files, and that is held in three places, none of them the wording of a job's `if:`:
+    the orchestration and the replication core) and in every comprehensive run, and the job ends with
+    `soak_source_pause` on the same flavor — the two-minute source outage of
+    [running the soak](#running-the-soak-the-release-gate), on the job's own `lvtmp-soak-ci-*` server.
+    The 30-minute `soak-smoke` of `soak.yml` is NEVER a pull request's check, not `ci:full` and not a
+    diff of the soak's own files, and that is held in three places, none of them the wording of a
+    job's `if:`:
     `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails the map if
     it ever stops doing that; `soak.yml` has no `pull_request` trigger at all — grep `^on:` of
     `.github/workflows/soak.yml` for it (`workflow_call` and `workflow_dispatch` only, main

@@ -1,7 +1,10 @@
 //! Per-thread allocation counting, for the tests of the dedup core's hot path (`src/dedup/`,
 //! `src/intset.rs`). Declared `#[cfg(test)] mod alloc_measure;` from `lib.rs`, so the
-//! `#[global_allocator]` below is compiled only into the lib's own test binary: the library and
-//! the shipping binary keep the system allocator, and no non-test build sees this file.
+//! `#[global_allocator]` below is compiled only into the lib's own test binary: no non-test build
+//! sees this file, and the only `#[global_allocator]` that ships in a binary is the musl-only
+//! mimalloc of `src/main.rs`, the memory-return allocator of the shipped image (a glibc build
+//! keeps the system one, as does the library; besides the test ones, like the counting allocator
+//! here and the one of `tests/otel_off_free.rs`).
 //!
 //! `count` runs a closure and reports how many allocations the *calling* thread made while it
 //! ran, so `#[test]`s running in parallel on other threads cannot perturb the number. Build the

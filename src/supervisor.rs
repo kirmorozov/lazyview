@@ -206,18 +206,43 @@ pub(crate) fn pg_backend_lost(e: &anyhow::Error) -> bool {
     })
 }
 
+/// The PostgreSQL family's retried write-conflict codes (#772, the parity of the MySQL
+/// family's 1213/1205 in [`crate::binlog::is_transient`] — added at the caller site, never
+/// in that list, which is MySQL-only and copyable): a deadlock (SQLSTATE 40P01) or a
+/// serialization failure (40001) the server answered on a target statement. The chunk's
+/// writes are autocommit upserts and delete-by-key (T4, [`crate::mv`]), so repeating the
+/// op is safe (owner rule 2026-12-08: the same hardening as MySQL; #331/#751 name the
+/// limit cases where two lazyview writers still cross on a target's collation). 55P03
+/// (`lock_not_available`) is deliberately absent: #763 classifies it as contention
+/// (`Lag::lock_waits`) and it must stay there. These are answers, not lost wires: the arm
+/// rides the statement retry of [`is_overload`] only, never the connection side
+/// ([`is_conn_lost`]), and it is scoped to chains that carry a `tokio_postgres::Error`, so
+/// it cannot widen the MySQL retry. The source side already classifies these two codes
+/// transient where a read transaction can lose them (`pgsrc::fence`'s classify, T3.4).
+fn pg_transient(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<tokio_postgres::Error>()
+            .and_then(|e| e.code())
+            .is_some_and(|code| {
+                code == &tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
+                    || code == &tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+            })
+    })
+}
+
 /// Errors that mean the server is overloaded or unreachable rather than that the statement is
 /// wrong (§4.2): retried with backoff, and never a reason to rebuild a view. The one list is
 /// [`crate::binlog::is_transient`] (the MySQL server codes and five `io::ErrorKind`s — an IO
 /// error of another kind is a local failure, not a busy server, so it is not retried); this
 /// module's own [`Timeout`] (an op that exceeded `LAZYVIEW_TARGET_TIMEOUT_MS`) is the
-/// caller-side arm. The PostgreSQL family adds no server-code list here (T5.3): tokio-postgres
+/// caller-side arm. The PostgreSQL family adds no overload-code list here (T5.3): tokio-postgres
 /// reports no overload codes and the write pool bounds its own backends (D10). Its connection-
-/// lost arms — [`pg_backend_lost`] — are added at this caller site, so one network-edge policy
-/// retries a lost write of either family the same way (owner: one retry policy); the same lost
+/// lost arms — [`pg_backend_lost`] — and its two retried write-conflict codes — [`pg_transient`],
+/// #772 — are added at this caller site, so one statement-edge policy retries a lost or
+/// deadlocked write of either family the same way (owner: one retry policy); the same lost
 /// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]).
 pub fn is_overload(e: &anyhow::Error) -> bool {
-    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e)
+    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e) || pg_transient(e)
 }
 
 /// A connection-class failure: the connection is unusable (and a transaction it began may or
@@ -1246,22 +1271,19 @@ impl Supervisor {
     }
 
     /// Whether a whole-view sweep can run on `job`'s pools: each cursor of [`Self::run_sweep`]
-    /// holds one endpoint permit and its connection for the run's whole duration (the cursor
-    /// *is* the connection's open result set — see [`mv::UnitStream`]), and the chunk ops of the
-    /// same run must still be able to read and write, so both pools need one permit to spare.
-    /// A PostgreSQL target has no unit cursor yet (lv-super's ruling 7: the PostgreSQL leg
-    /// comes with its own client's stream, not as code nothing calls), so such a job keeps the
-    /// single whole read. Cost note (owner rule): the two cursors are opened once per whole
-    /// refresh, never per binlog event; each is one statement on a connection of its own, and
-    /// the vanished-unit pass is one bounded key-only read per chunk of a target's units.
+    /// holds one endpoint permit and its connection for the run's whole duration (the MySQL
+    /// cursor *is* the connection's open result set — see [`mv::UnitStream`]; the PostgreSQL
+    /// leg holds its pooled backend for the pass though its keyset statement holds nothing
+    /// between chunks), and the chunk ops of the same run must still be able to read and write,
+    /// so both pools need one permit to spare. Cost note (owner rule): the two cursors are
+    /// opened once per whole refresh, never per binlog event; each is one statement on a
+    /// connection of its own, and the vanished-unit pass is one bounded key-only read per chunk
+    /// of a target's units.
     fn sweep_permits(&self, job: &Job) -> bool {
         crate::engine::sweep::pool_permits(
             self.read.max,
             job.targets.iter().map(|t| t.endpoint.max),
-        ) && job
-            .targets
-            .iter()
-            .all(|t| matches!(t.kind, crate::target::Kind::Mysql))
+        )
     }
 
     /// The whole-view refresh of a unit-based view (R-02: no path may hold a whole view in
@@ -1365,28 +1387,42 @@ impl Supervisor {
                 continue;
             }
             let mut t_conn = match target.endpoint.conn().await {
-                Ok(WriteConn::Mysql(c)) => c,
-                Ok(_) => unreachable!("internal: sweep_permits admits MySQL targets only"),
+                Ok(c) => c,
                 Err(e) => {
                     drop(t_permit);
                     metrics::lock(&run.failed).entry(name).or_insert(e);
                     continue;
                 }
             };
-            let mut t_cur = match mv::target_units(
-                &mut t_conn,
-                &target.schema,
-                &job.table,
-                &job.plan,
-                &job.layout,
-                chunk,
-                &self.metrics,
-            )
-            .await
-            {
+            // The cursor of this target's family, borrowed from the backend the pass holds: the
+            // MySQL one *is* that connection's open result set; the PostgreSQL one runs one
+            // bounded keyset statement per chunk on it (#588's chunked whole-read task).
+            let opened: Result<TargetCursor<'_>> = match &mut t_conn {
+                WriteConn::Mysql(mc) => mv::target_units(
+                    mc,
+                    &target.schema,
+                    &job.table,
+                    &job.plan,
+                    &job.layout,
+                    chunk,
+                    &self.metrics,
+                )
+                .await
+                .map(TargetCursor::Mysql),
+                WriteConn::Postgres(pc) => Ok(TargetCursor::Postgres(
+                    crate::target::postgres::TargetUnitsPg::new(
+                        pc,
+                        &target.schema,
+                        &job.table,
+                        &job.layout,
+                        chunk,
+                        &self.metrics,
+                    ),
+                )),
+            };
+            let mut t_cur = match opened {
                 Ok(s) => s,
                 Err(e) => {
-                    drop(t_conn);
                     drop(t_permit);
                     metrics::lock(&run.failed).entry(name).or_insert(e);
                     continue;
@@ -1456,6 +1492,37 @@ impl Supervisor {
         let endpoints: Vec<Arc<Endpoint>> = metrics::lock(&self.write).values().cloned().collect();
         for e in endpoints {
             e.disconnect().await;
+        }
+    }
+}
+
+/// The target-side cursor of [`Supervisor::run_sweep`]'s pass T, one per family: the two walks of
+/// the units a materialized view holds, seen as the same iterator of unit chunks. The MySQL arm is
+/// [`mv::UnitStream`] — the connection's open result set, which is why the pass holds a backend for
+/// its whole run. The PostgreSQL arm is [`crate::target::postgres::TargetUnitsPg`], which has no
+/// result set that outlives a statement (#588's chunked whole-read task) and instead runs one
+/// keyset-paginated read per chunk on the backend the pass holds: the same chunk of unit keys,
+/// ordered by the unit columns, resumed after the last key the pass handed out. Both hand the
+/// chunks to [`vanished_op`], whose existence read and deletes are the family's own below.
+enum TargetCursor<'a> {
+    Mysql(mv::UnitStream<'a>),
+    Postgres(crate::target::postgres::TargetUnitsPg<'a>),
+}
+
+impl<'a> TargetCursor<'a> {
+    /// The next chunk of the target's units, `None` when the table holds no more.
+    async fn next_chunk(&mut self) -> Result<Option<UnitChunk>> {
+        match self {
+            TargetCursor::Mysql(s) => s.next_chunk().await,
+            TargetCursor::Postgres(c) => Ok(c.next_keys().await?.map(|k| mv::keys_chunk(&k))),
+        }
+    }
+
+    /// Ends the walk: the MySQL arm closes its result set so the backend is clean for the next
+    /// query; the PostgreSQL arm has nothing open between chunks.
+    async fn finish(self) {
+        if let TargetCursor::Mysql(s) = self {
+            let _ = s.finish().await;
         }
     }
 }
@@ -1815,6 +1882,10 @@ async fn read_chunk(
 /// reaches the target through [`write_op`] directly.
 async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Value>>) -> Result<()> {
     let job = &run.job;
+    // The size of the biggest read of this run, which for a run that read the view whole IS the
+    // whole read: `Outcome::max_chunk_rows` is what `Engine::refresh` prices the loud whole-read
+    // line with (`crate::engine::sweep::note_whole_read_size`), the one place the schema of the
+    // engine — the key the line is said once per — is in hand.
     run.note_chunk_rows(rows.len());
     let _held = run.budget.hold(rows.len());
     let prepared = if rows.len() >= OFFLOAD_ROWS {
@@ -2488,6 +2559,68 @@ mod tests {
             !lost_backend(&server_error(1045)),
             "access denied is not lost"
         );
+    }
+
+    /// #772: a target write the PostgreSQL server *answered* with a deadlock (40P01) or a
+    /// serialization failure (40001) is the same class of failure as the MySQL family's 1213/1205 —
+    /// the statement lost a lock race and repeating it is the answer — so [`is_overload`] says yes
+    /// and [`next_try`] spends one of `Policy::STATEMENTS`' retries on it, exactly as it does for
+    /// `server_error(1213)`. Codes that say the statement itself is wrong (23505, 42P01) or that
+    /// belong to another classifier (55P03, contention under #763; 57014, a canceled query) stay
+    /// terminal, and an answered statement is never the connection class: no fence, no reconnect
+    /// rides on it. Without the arm, every retried code below reads `false` — the bug.
+    #[tokio::test]
+    async fn a_pg_write_answered_40p01_or_40001_is_retried_like_mysql_1213() {
+        let metrics = Metrics::default();
+        for (code, retried) in [
+            ("40P01", true),
+            ("40001", true),
+            ("23505", false),
+            ("42P01", false),
+            ("55P03", false),
+            ("57014", false),
+        ] {
+            let e = crate::testutil::pg_answered(code, "the fake server answered").await;
+            let db_code = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+                .and_then(|e| e.code())
+                .map(|c| c.code().to_string());
+            assert_eq!(db_code.as_deref(), Some(code), "the fake answered {code}");
+            assert_eq!(is_overload(&e), retried, "SQLSTATE {code}: {e:#}");
+            let mut attempt = 0;
+            assert_eq!(
+                next_try(&metrics, "write op", &Policy::STATEMENTS, &mut attempt, &e).is_some(),
+                retried,
+                "SQLSTATE {code}: the statement policy must repeat it iff it is a lock race"
+            );
+            assert_eq!(
+                attempt,
+                u32::from(retried),
+                "SQLSTATE {code}: one try spent"
+            );
+            if !retried {
+                continue;
+            }
+            // The retry-class invariants: it is not a lost wire, so neither the fence nor the
+            // connect rule fires, and MySQL's own list still decides MySQL's codes beside it.
+            assert!(
+                !is_conn_lost(&e) && !is_write_connect(&e) && !is_unfenced(&e) && !timed_out(&e),
+                "an answered statement is not a connection event: {code}: {e:#}"
+            );
+        }
+        assert_eq!(
+            Metrics::get(&metrics.supervisor_overload_errors),
+            2,
+            "the two lock races counted, nothing else"
+        );
+        assert_eq!(
+            Metrics::get(&metrics.supervisor_retries),
+            2,
+            "the two lock races were handed a retry, nothing else"
+        );
+        // MySQL's parity partner, on the same call: the arm did not replace the old list.
+        assert!(is_overload(&server_error(1213)) && is_overload(&server_error(1205)));
     }
 
     // #599-red-proof-begin — the four helpers below are the ONLY difference, in this whole test

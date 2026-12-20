@@ -8,7 +8,7 @@ use crate::coord;
 use crate::engine::build::seed_cache;
 use crate::engine::connect::{
     connect_meta, connect_source, connect_wait, retry_src, role_opts, same_endpoint,
-    server_identity, session_sql_mode, with_access_hint, RoleConn, SourceConn,
+    server_identity, session_sql_mode, with_access_hint, HealBackoff, RoleConn, SourceConn,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
@@ -766,6 +766,9 @@ impl Engine {
             image_layouts,
             refused_layout,
             src,
+            // #845: the role starts free to connect; every failed connect from here arms the ladder
+            // and every one that goes through clears it.
+            src_heal: HealBackoff::default(),
             meta: meta_conn,
             targets,
             catalog: Catalog::default(),
@@ -1352,13 +1355,16 @@ impl Engine {
         let (metrics, lock_wait_s, query_opts) =
             (&self.metrics, self.cfg.lock_wait_s, &self.query_opts);
         match &mut self.read_role {
+            // The read split's writer connection is its own endpoint: the query role's hold says
+            // nothing about it, so it keeps the ladder of `retry_src` itself.
             Some(rr) => {
                 let dial = || connect_source(&rr.ctrl_opts, lock_wait_s, metrics);
-                retry_src(metrics, what, &mut rr.ctrl, dial, f).await
+                retry_src(metrics, what, &mut rr.ctrl, dial, None, f).await
             }
             None => {
                 let dial = || connect_source(query_opts, lock_wait_s, metrics);
-                retry_src(metrics, what, &mut self.src, dial, f).await
+                let heal = Some(&mut self.src_heal);
+                retry_src(metrics, what, &mut self.src, dial, heal, f).await
             }
         }
     }
@@ -1366,9 +1372,27 @@ impl Engine {
     /// Re-establishes the source-read connection after a connection-class error, or after a round
     /// trip gave it up because the source stopped answering ([`SourceConn`], #542): the one
     /// reconnect path of the query role, which also drops the verdicts made on the old connection.
+    ///
+    /// #845: it answers "not yet" while [`crate::engine::connect::HealBackoff`] holds the role. A
+    /// flush asks its fence before anything else, so with the source unreachable every turn of the
+    /// loop ended here, and a due full-mode view kept the flush deadline at `now`: one connect and
+    /// one WARN every 1.7 ms. The hold is the [`supervisor::Policy::CONNECT`] ladder, so an
+    /// unreachable source costs one connect and one first line, then a line per
+    /// [`crate::engine::connect::SRC_HEAL_LOG`] while the loop sleeps to the next attempt; a source
+    /// that answers again is never held.
     pub(super) async fn heal_src(&mut self) {
+        let now = Instant::now();
+        if self.src_heal.held(now) {
+            // Not a connect and not a line: the loop is awake at most once a second while the
+            // source is away (`flush_deadline`), and the attempts it does make are the ladder's.
+            // The beat stays, as it is at the end of every other path of this function: a caller
+            // that asks for a heal is telling the loop it is alive.
+            self.metrics.beat();
+            return;
+        }
         match connect_source(&self.query_opts, self.cfg.lock_wait_s, &self.metrics).await {
             Ok(c) => {
+                self.src_heal.healed();
                 Metrics::add(&self.metrics.src_heals, 1);
                 self.src.replace(c);
                 // The new connection probes the commit order again (and re-creates a dropped
@@ -1429,7 +1453,30 @@ impl Engine {
                 }
                 info!("reconnected to source database");
             }
-            Err(e) => warn!("source database still unreachable: {}", e.root_cause()),
+            Err(e) => {
+                // #845: the first failed connect of an outage is the WARN the operator needs; the
+                // ones under it are the same fact, so they ride the line above and the summary of
+                // the bound instead of burying it (2 949 identical lines in 33 s was the report).
+                // The ladder is armed from the moment the connect ANSWERED (refused), not from the
+                // moment it was dialled: an endpoint that hangs for the whole `CONNECT_TIMEOUT`
+                // would else arm a hold that had already expired on its way back, and the storm
+                // would return at one connect per timeout instead of one per step.
+                let r = self.src_heal.failed(Instant::now());
+                let root = e.root_cause();
+                if r.warn {
+                    warn!(
+                        "source database still unreachable: {root} (attempt {}, away {:?}, the \
+                         next connect is held {:?})",
+                        r.attempt, r.away, r.delay
+                    );
+                } else {
+                    debug!(
+                        "source database still unreachable: {root} (attempt {}, away {:?}, held \
+                         {:?}: the line above is this outage's record)",
+                        r.attempt, r.away, r.delay
+                    );
+                }
+            }
         }
         self.metrics.beat();
     }
@@ -1481,6 +1528,9 @@ impl Engine {
             "reading _lazyview_state (the served rebuild counters)",
             &mut self.meta,
             || connect_meta(opts, wait, metrics),
+            // The metadata role reconnects through `heal_meta`, which is not the policy of #845:
+            // this read is a start, where giving up early would turn a slow server into an exit.
+            None,
             |try_no, conn| {
                 Box::pin(async move {
                     if fail_state.is_some_and(|n| try_no <= n) {
@@ -1750,6 +1800,7 @@ impl Engine {
             last_plan_head: None,
             refresh_failures: 0,
             whole_refusals: 0,
+            loud_global_read: false,
             replan_after: false,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,
