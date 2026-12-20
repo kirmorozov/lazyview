@@ -179,6 +179,7 @@ PGSRC_LEGS_PINNED=(
   slot-reopen
   smoke
   stream-admission
+  throttled-bytes
   transport
   transport-tls-pg17-tls
   truncation

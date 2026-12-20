@@ -18,11 +18,18 @@
 
 mod common;
 
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use common::{pg, wait_until};
 use lazyview::pgsrc::transport::{is_transient, Event, Options, ReplicationStream};
+use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_postgres::Client;
 
 /// The crate's 10 s default suits a stream that acks coarsely; the ack has to reach the server
@@ -265,16 +272,17 @@ async fn pgsrc_transport_reopens_a_slot_the_server_still_holds_active() {
         .create_slot()
         .await
         .expect("the slot the re-open will ask for");
-    holder
-        .start()
-        .await
-        .expect("the holding session streams");
+    holder.start().await.expect("the holding session streams");
 
     // --- the refusal, forced: the slot is the server's to hold, and it still holds it ---
     let held = slot_active(&admin, &slot)
         .await
         .expect("the server answers whether the slot is active");
-    assert_eq!(held, Some(true), "the started session holds `{slot}` active");
+    assert_eq!(
+        held,
+        Some(true),
+        "the started session holds `{slot}` active"
+    );
     let refused = match open_started(&dsn, &slot, &publication, &opts).await {
         Ok(_) => panic!(
             "the server accepted a second stream for `{slot}` while the first session still held \
@@ -294,7 +302,8 @@ async fn pgsrc_transport_reopens_a_slot_the_server_still_holds_active() {
 
     // --- the retry: close the holder and re-open at once ---
     let closed = holder.close().await;
-    let (mut stream, attempts) = reopen_started(&dsn, &slot, &publication, &opts, "slot-is-active").await;
+    let (mut stream, attempts) =
+        reopen_started(&dsn, &slot, &publication, &opts, "slot-is-active").await;
 
     // The re-opened stream is a real one: it carries what was committed after it opened.
     admin
@@ -325,7 +334,10 @@ async fn pgsrc_transport_reopens_a_slot_the_server_still_holds_active() {
         described,
         "pgoutput described {tbl} on the re-opened session (a Relation message)"
     );
-    assert!(start > 0, "the re-opened stream carried the record's position");
+    assert!(
+        start > 0,
+        "the re-opened stream carried the record's position"
+    );
     reopened_closed.expect("the re-opened session closed cleanly");
     dropped.expect("the slot is dropped");
     cleaned.expect("the publication and the table are dropped");
@@ -340,6 +352,391 @@ async fn pgsrc_transport_reopens_a_slot_the_server_still_holds_active() {
         .map(|r| r.get(0))
         .unwrap_or(-1);
     assert_eq!(left, 0, "no slot of this test is left on the server");
+}
+
+/// How much of a data record the throttle hands over before it holds the rest: the message's header
+/// plus this many payload bytes. Small enough that the record stays incomplete by a wide margin,
+/// large enough that a counter which counted only whole messages could not reach it.
+const PAUSE_GIVE: u64 = 512;
+/// The smallest `CopyData` message the throttle pauses inside. A pgoutput `Insert` for the row
+/// below is about 1.5 KiB; a `Begin`, a `Commit`, a `Relation` description or a keepalive is tens of
+/// bytes. Pausing inside one of those would say nothing about a record whose bytes take time to
+/// arrive, which is the state the counter exists to survive.
+const PAUSE_MIN: u64 = 1024;
+/// How long the held record is watched for at the message level. The hold itself is the throttle's
+/// doing, not a clock; this window only bounds how long the test looks, and it is long enough that
+/// the bytes the throttle released (hundreds) could not have become a delivered record by accident.
+const HOLD_QUIET: Duration = Duration::from_millis(250);
+
+/// A TCP middleman that can be told to stop in the middle of one server→client message.
+///
+/// It is here because no server setting produces that state on demand: the transport's consumer
+/// needs to be parked inside a large record, with some of its bytes already counted and its last
+/// byte not yet sent, and the only place that can arrange it is the wire between the two. Everything
+/// else about the session is the real thing — the real server, the real slot, the real pgoutput
+/// bytes, one `INSERT` of a 1.5 KiB row.
+///
+/// The copy stream is parsed at its own level (`d`/`c`/`X` + length) so the hold lands on a message
+/// boundary and inside exactly one message; the client→server direction is a plain pipe, which keeps
+/// the session's own traffic (and after a release, everything) flowing.
+#[derive(Clone)]
+struct Throttle {
+    /// Set by the test once the session is streaming: before it, everything is forwarded.
+    armed: Arc<AtomicBool>,
+    /// Set by the test to let the held bytes go.
+    gate: Arc<watch::Sender<bool>>,
+    /// Bytes of the paused message that were forwarded, and that message's length; both `0` until
+    /// the throttle actually holds something, which is what the test waits on.
+    gave: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    /// The pgoutput record tag inside the paused `CopyData`: `w` for `XLogData`, the one that
+    /// carries WAL data.
+    inner: Arc<AtomicU8>,
+}
+
+impl Default for Throttle {
+    fn default() -> Self {
+        let (gate, _) = watch::channel(false);
+        Self {
+            armed: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(gate),
+            gave: Arc::new(AtomicU64::new(0)),
+            total: Arc::new(AtomicU64::new(0)),
+            inner: Arc::new(AtomicU8::new(0)),
+        }
+    }
+}
+
+impl Throttle {
+    /// Lets the held message finish (and everything behind it) through.
+    fn release(&self) {
+        self.gate
+            .send(true)
+            .expect("the throttle's pump holds the other end");
+    }
+
+    /// Whether this whole `CopyData` message is the one to hold: armed, not yet held, carrying WAL
+    /// data, and big enough to be a record rather than a boundary or a beat.
+    fn holds(&self, message: &[u8]) -> bool {
+        self.armed.load(Ordering::Relaxed)
+            && message[0] == b'd'
+            && message.len() as u64 - 5 >= PAUSE_MIN
+            && message[5] == b'w'
+    }
+
+    /// Runs one session through the throttle: accept, dial the real server, and pump both ways.
+    async fn run(&self, listener: TcpListener, upstream: SocketAddr) {
+        let Ok((client, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(server) = TcpStream::connect(upstream).await else {
+            return;
+        };
+        let (mut from_server, mut to_server) = split(server);
+        let (mut from_client, mut to_client) = split(client);
+        let mut holding = self.clone();
+        let mut gate = self.gate.subscribe();
+        let _ = tokio::join!(
+            pump(&mut from_client, &mut to_server),
+            holding.pump_holding(&mut from_server, &mut to_client, &mut gate)
+        );
+    }
+
+    /// Server→client, message by message, holding the chosen one mid-flight.
+    async fn pump_holding<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &mut self,
+        read: &mut R,
+        write: &mut W,
+        release: &mut watch::Receiver<bool>,
+    ) -> std::io::Result<()> {
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut scan = 0usize;
+        let mut chunk = vec![0u8; 16 * 1024];
+        let mut held = false;
+        loop {
+            // Emit the whole messages at the front of the buffer; stop at the first incomplete one
+            // (or the first worth holding, which is complete by the time it is held).
+            while buf.len() - scan >= 5 {
+                let len = i32::from_be_bytes([
+                    buf[scan + 1],
+                    buf[scan + 2],
+                    buf[scan + 3],
+                    buf[scan + 4],
+                ]);
+                if len < 4 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("the server sent a message of length {len}"),
+                    ));
+                }
+                let total = len as usize + 1; // the tag byte, then `len` bytes
+                if buf.len() - scan < total {
+                    break;
+                }
+                let message = &buf[scan..scan + total];
+                let give = if !held && self.holds(message) {
+                    held = true;
+                    PAUSE_GIVE.min(total as u64 - 1) as usize
+                } else {
+                    total
+                };
+                write.write_all(&message[..give]).await?;
+                write.flush().await?;
+                if give < total {
+                    self.gave.store(give as u64, Ordering::Relaxed);
+                    self.total.store(total as u64, Ordering::Relaxed);
+                    self.inner.store(message[5], Ordering::Relaxed);
+                    while !*release.borrow_and_update() {
+                        release.changed().await?;
+                    }
+                    write.write_all(&message[give..]).await?;
+                    write.flush().await?;
+                }
+                scan += total;
+            }
+            if scan > 0 {
+                buf.drain(..scan);
+                scan = 0;
+            }
+            let n = read.read(&mut chunk).await?;
+            if n == 0 {
+                if scan < buf.len() {
+                    write.write_all(&buf[scan..]).await?;
+                    write.flush().await?;
+                }
+                return Ok(());
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+/// An uninterpreted pipe, for the direction that carries no fault.
+async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    read: &mut R,
+    write: &mut W,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = read.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        write.write_all(&buf[..n]).await?;
+        write.flush().await?;
+    }
+}
+
+/// Listens on a port of its own and answers with `Throttle`: returns the address to connect to and
+/// the control the test arms and releases.
+async fn throttled_link(upstream: SocketAddr) -> Result<(SocketAddr, Throttle)> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("binding the throttle's listener")?;
+    let addr = listener
+        .local_addr()
+        .context("the throttle's own address")?;
+    let throttle = Throttle::default();
+    let runner = throttle.clone();
+    tokio::spawn(async move { runner.run(listener, upstream).await });
+    Ok((addr, throttle))
+}
+
+/// The DSN as the harness gave it, with its authority pointed at `via`: same credentials, database
+/// and parameters, so the session opened through the throttle is the session the transport would
+/// have opened directly, and only the bytes' road is different.
+fn routed_dsn(dsn: &str, via: SocketAddr) -> String {
+    let (scheme, rest) = dsn.split_once("://").expect("a `postgres://` DSN");
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let credentials = match authority.rfind('@') {
+        Some(at) => format!("{}@", &authority[..at]),
+        None => String::new(),
+    };
+    format!("{scheme}://{credentials}{via}{tail}")
+}
+
+/// Where the harness's source really listens, so the throttle can dial it.
+fn upstream_addr(dsn: &str) -> SocketAddr {
+    let config = tokio_postgres::Config::from_str(dsn).expect("the harness source DSN parses");
+    let [host] = config.get_hosts() else {
+        panic!("the harness source DSN names exactly one host");
+    };
+    let [port] = config.get_ports() else {
+        panic!("the harness source DSN names exactly one port");
+    };
+    let tokio_postgres::config::Host::Tcp(host) = host else {
+        panic!("the harness source is a TCP server");
+    };
+    format!("{host}:{port}")
+        .parse()
+        .unwrap_or_else(|e| panic!("`{host}:{port}` is not a socket address: {e}"))
+}
+
+/// M-06, live: the session's byte counter moves while a record is still arriving, and the message
+/// layer sees nothing until its last byte does.
+///
+/// The state is arranged, not waited for: a [`Throttle`] sits between this process and the real
+/// server, and once the session is streaming it forwards everything except one data record — of
+/// that record it sends the header plus [`PAUSE_GIVE`] bytes and holds the rest. So the transport's
+/// task is parked inside a real `XLogData` from a real `INSERT`, with real bytes counted. Two things
+/// follow, and the leg asserts both: the counter [`ReplicationStream::bytes_progress`] hands out
+/// moved by the bytes that crossed (`next()` having returned no record of ours — that silence is
+/// exactly what the engine's watchdog sees, and a counter taken above the framing reader would show
+/// the same silence), and releasing the held bytes completes the message, so the pause was a pause
+/// and not a lost frame. pg17, pg18, pg19.
+#[tokio::test]
+async fn pgsrc_transport_moves_the_byte_counter_inside_one_large_record() {
+    const TEST: &str = "pgsrc_transport_moves_the_byte_counter_inside_one_large_record";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = servers[0].base_dsn.clone();
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let tbl = format!("lvsrc_transport_throttle_{sfx}");
+    let publication = format!("lvsrc_transport_throttle_pub_{sfx}");
+    let slot = format!("lvsrc_transport_throttle_slot_{sfx}");
+    // Past the toast threshold's neighbourhood, so the row's own record is the largest message of
+    // the transaction by an order of magnitude, and the value is what the test looks for.
+    let value = format!("row-{sfx}-{}", "x".repeat(1500));
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl}(id int primary key, v text); \
+             CREATE PUBLICATION {publication} FOR TABLE {tbl} WITH (publish = 'insert');"
+        ))
+        .await
+        .expect("create the source table and its publication");
+
+    let (via, throttle) = throttled_link(upstream_addr(&dsn))
+        .await
+        .expect("the throttle is listening");
+    let opts = Options {
+        connect_timeout: Duration::from_secs(10),
+        // The session must not be answering keepalives during the hold: a beat would be a second
+        // message arriving while the record is held, and the point of the window below is that the
+        // record is the only thing in flight.
+        status_interval: Duration::from_secs(60),
+    };
+    let mut stream = ReplicationStream::open(&routed_dsn(&dsn, via), &slot, &publication, &opts)
+        .await
+        .expect("a walsender session through the throttle");
+    stream
+        .create_slot()
+        .await
+        .expect("the slot the record will be read from");
+    stream
+        .start()
+        .await
+        .expect("START_REPLICATION through the throttle");
+
+    let progress = stream.bytes_progress();
+    let before = progress.received();
+
+    // Arm first, then commit: the next record the server sends is the one that gets held.
+    throttle.armed.store(true, Ordering::Relaxed);
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"),
+            &[&value],
+        )
+        .await
+        .expect("the INSERT whose record the throttle holds");
+
+    wait_until(
+        "the throttle to hold the record mid-message",
+        SERVER_DEADLINE,
+        || {
+            let throttle = &throttle;
+            async move { Ok(throttle.gave.load(Ordering::Relaxed) > 0) }
+        },
+    )
+    .await
+    .expect("the throttle never held a data record: the fault is not on the wire");
+    let gave = throttle.gave.load(Ordering::Relaxed);
+    let total = throttle.total.load(Ordering::Relaxed);
+    assert!(
+        gave < total,
+        "the throttle forwarded all {total} bytes: nothing is held, so the leg judges nothing"
+    );
+    assert_eq!(
+        throttle.inner.load(Ordering::Relaxed),
+        b'w',
+        "the held message is an XLogData, the one that carries WAL data"
+    );
+
+    // The counter, which is what the engine has to go on: it moved, by the bytes that crossed.
+    wait_until(
+        "the session's byte counter to move while the record was held",
+        RECV_WAIT,
+        || {
+            let progress = progress.clone();
+            async move { Ok(progress.received() - before >= gave) }
+        },
+    )
+    .await
+    .expect("the byte counter stayed behind the bytes that reached the session");
+
+    // …and the message layer is blind to all of it: no record of ours arrives while its last byte
+    // is held. (The session's `next()` is cancel-safe, so looking is free.)
+    let window = Instant::now();
+    while window.elapsed() < HOLD_QUIET {
+        if let Some(Ok(Some(Event::Data { payload, .. }))) =
+            tokio::time::timeout(Duration::from_millis(50), stream.next())
+                .await
+                .ok()
+        {
+            assert!(
+                !contains(&payload, value.as_bytes()),
+                "the record arrived with its last {} bytes still held: the counter and the message \
+                 layer would be the same signal, and there would be nothing to tell a slow link \
+                 from a dead one",
+                total - gave
+            );
+        }
+    }
+
+    // The held bytes go: the same message completes and the consumer reads it.
+    throttle.release();
+    let marker = value.clone();
+    let deadline = Instant::now() + STREAM_DEADLINE;
+    let mut arrived = false;
+    while !arrived && Instant::now() < deadline {
+        let event = tokio::time::timeout(RECV_WAIT, stream.next())
+            .await
+            .expect("the held record arrives once its bytes are released")
+            .expect("the throttled session stays readable")
+            .expect("the server does not end the stream");
+        if let Event::Data { payload, .. } = &event {
+            arrived = contains(payload, marker.as_bytes());
+        }
+    }
+    assert!(
+        arrived,
+        "the record the throttle held never arrived after the release: {total} bytes went past the \
+         counter and none of them reached the consumer"
+    );
+    assert!(
+        progress.received() - before >= total,
+        "every byte of the record is counted once it is through"
+    );
+
+    // --- teardown, then assert ---
+    let closed = stream.close().await;
+    let dropped = drop_slot(&admin, &slot).await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
+        ))
+        .await;
+
+    closed.expect("the throttled session closed cleanly");
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and the table are dropped");
 }
 
 /// The `%XX` spelling `src/config.rs`'s `encode` writes for a `<NAME>_TLS_CA` value, so the live

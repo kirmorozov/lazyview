@@ -80,6 +80,8 @@
 //!   2026-12-06, "we dont need to support <17 target").
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -206,6 +208,36 @@ pub struct Pending {
     /// The bound `bytes` is held to ([`crate::pgsrc::walsender::QueueBudget::max_queued_bytes`]):
     /// this layer's own number, never the DSN's.
     pub bound: u64,
+}
+
+/// What the walsender session's socket has received, as a handle the consumer can keep.
+///
+/// The reader's own API answers in whole messages, and a message is visible only when its last byte
+/// has arrived: a server sends no heartbeat while it is sending one, so the message layer cannot
+/// tell "one large message is arriving slowly" from "the wire is dead" — both look like silence.
+/// This counter answers the question one level below: every read the session's task makes from the
+/// socket adds what the socket handed it, so bytes move while a message is still mid-flight. That is
+/// the same signal [`crate::source::liveness::Liveness`] counts for a MySQL source from the driver's
+/// read wakes; here the socket lives in another task, so the task forwards its own progress instead.
+///
+/// Handed out as a handle rather than as a number because the point of it is to be read while a read
+/// is in flight: a caller that watches one message arrive holds the stream, and the watching is the
+/// whole test of a slow large event.
+#[derive(Debug, Clone)]
+pub struct ByteProgress {
+    received: Arc<AtomicU64>,
+}
+
+impl ByteProgress {
+    pub(crate) fn new(received: Arc<AtomicU64>) -> Self {
+        Self { received }
+    }
+
+    /// Bytes the session's socket has received since it opened. One relaxed load; nothing here
+    /// waits, and nothing here decides for the caller.
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
 }
 
 /// A live walsender session that streams one logical slot.
@@ -464,6 +496,14 @@ impl ReplicationStream {
     /// the bound they are held to. Two relaxed loads, and nothing here decides for the caller.
     pub fn pending(&self) -> Pending {
         self.ws.pending()
+    }
+
+    /// The session's own byte progress: a handle on the counter its socket bumps on every read
+    /// ([`ByteProgress`]). [`Self::next`] answers in whole messages, so this is the only way to see
+    /// a large message arriving — the number the engine's silence arm needs before it calls a
+    /// stream dead in the middle of one.
+    pub fn bytes_progress(&self) -> ByteProgress {
+        self.ws.bytes_progress()
     }
 
     /// Ends the session: `CopyDone`, then the session's task finishes and the socket closes.
