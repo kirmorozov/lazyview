@@ -2510,6 +2510,9 @@ impl LateRow {
 /// The views of [`LateRow`] whose row only `far` ever holds.
 const LATE: [&str; 2] = ["l_row", "l_none"];
 
+/// The line of a behind target whose kept keys passed its own share of the lag budget.
+const OVER_SHARE: &str = "the keys kept for this behind target passed its own budget";
+
 /// The lines of the engine's log that contain every word of `what`.
 fn log_lines(eng: &Engine, what: &[&str]) -> usize {
     lines_with(&eng.log_path, what)
@@ -2568,6 +2571,7 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
         );
         let far = "target=far ";
         let (runs, claims) = (of_both(&eng, ran, ""), of_both(&eng, claimed, far));
+        let sheds = of_both(&eng, OVER_SHARE, far);
         // 1.
         run.far.switch(REFUSES);
         if let Some((also, ..)) = &run.also {
@@ -2609,6 +2613,18 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
             }
             // The loop stands again, so nothing follows the retry's write before it is seen.
             hold_after = run.stand().await?;
+            if late == Late::Bound {
+                // No retry has ended, so only the flush that adds the keys can bound them.
+                wait_until(
+                    "the keys kept for far to be dropped while it is silent",
+                    t_ready(),
+                    || {
+                        let shed = of_both(&eng, OVER_SHARE, far) > sheds;
+                        async move { Ok(shed) }
+                    },
+                )
+                .await?;
+            }
         }
         let fails = log_lines(&eng, &[failed, far]);
         let held = pending.iter().all(|n| run.far.waits(*n));
@@ -2656,15 +2672,8 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
     match late {
         // A run of its own counts from 0.
         Late::Crash => {}
-        Late::Bound => {
-            let what = "the keys kept for this behind target passed its own budget";
-            let shed = of_both(&eng, what, "target=far ");
-            ensure!(
-                shed >= 1,
-                "{}: the keys kept for far passed their budget and were not dropped",
-                run.leg
-            );
-        }
+        // Its keys passed their budget, so the whole view is built; seen above.
+        Late::Bound => {}
         _ => {
             let d = eng.snapshot().since(&before);
             ensure!(
