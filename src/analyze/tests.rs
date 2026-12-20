@@ -3438,7 +3438,7 @@ fn g8_unknown_function_names_refuse() {
     // …while aggregates (the grouping planner's own, e.g. a top-5-by-SUM view) and window
     // calls ride their existing paths and stay incremental.
     let top_by_sum = p(
-        "CREATE VIEW v AS SELECT customer_id FROM orders GROUP BY customer_id ORDER BY SUM(total) DESC LIMIT 2",
+        "CREATE VIEW v AS SELECT status FROM orders GROUP BY status ORDER BY SUM(total) DESC LIMIT 2",
     );
     assert!(
         !matches!(top_by_sum.mode, Mode::Full(_)),
@@ -3447,7 +3447,7 @@ fn g8_unknown_function_names_refuse() {
         top_by_sum.mode
     );
     let windowed = p(
-        "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
+        "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY status ORDER BY id) AS rn FROM orders",
     );
     assert!(
         !matches!(windowed.mode, Mode::Full(_)),
