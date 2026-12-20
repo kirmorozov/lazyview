@@ -3,8 +3,9 @@
 
 PR0 of the plan-equivalence work (design §11.1, plan §6): the golden lib test
 (`src/analyzer/tests/golden_plans.rs`) recompiles the corpus for both dialect
-profiles and diffs its dumps against `tests/golden/plans-{mysql,postgres}.txt`.
-This script is the ONLY writer of the corpus inputs:
+profiles; the plans are generated, never stored, and the CI job `golden plans`
+diffs the dump of the merge base with the dump of the PR head. This script is
+the ONLY writer of the corpus inputs:
 
     tests/golden/corpus.tsv    one definition per line (id + the statement text,
                                tabs and newlines escaped); the lib test reads this

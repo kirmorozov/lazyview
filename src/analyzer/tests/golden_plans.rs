@@ -1,16 +1,27 @@
 //! Golden plan-equivalence check (PR0 of the determinism/plan-ivm work): every
 //! view definition the test suites use is compiled here for BOTH dialect
-//! profiles, and its `ViewPlan` (Debug), its `AccessPlan` (the `Display` EXPLAIN
-//! text) and the Full reason are diffed against the committed files under
-//! `tests/golden/`. A planner change that was not meant to change plans fails
-//! here naming the definition; a planned change shows up as a reviewable diff.
+//! profiles. NOTHING is stored: the plans are regenerated whenever they are
+//! compared (owner 2026-12-20: "if generated, can we commit generator instead?").
+//! The CI job `golden plans` (`.github/workflows/ci.yml`) generates them at the
+//! merge base with `origin/main` and at the PR head and diffs the two — same
+//! plans green, different plans red naming the definitions that moved, unless
+//! the PR carries the `plans-change` label (then the diff is a reviewed part of
+//! the PR). A planner change that was not meant to change plans fails there.
+//! Locally, `scripts/golden-plans-local-diff.sh` does the same against
+//! `origin/main` before pushing (its generated files live under `tmp/out/`,
+//! never in git).
 //!
-//! The corpus and its catalog are generated, not hand-written: run
+//! The ONE command is this binary in dump mode: run the lib test binary with
+//! `LAZYVIEW_GOLDEN_DUMP=mysql|postgres` and `LAZYVIEW_GOLDEN_OUT=<file>` set
+//! and the `golden_plan_corpus_dump` test selected — it renders that family's
+//! whole dump (every corpus definition, in extraction order) and writes it to
+//! that file. `scripts/golden-plans.sh dump` is the wrapper CI and the local
+//! script call; without `LAZYVIEW_GOLDEN_DUMP` the same test is a no-op and
+//! `golden_plan_corpus_replans` is the leg `unit tests` runs.
+//!
+//! The corpus and its catalog are generated too, not hand-written: run
 //! `python3 scripts/extract-golden-corpus.py` (CI diffs a fresh extraction with
-//! `--check`) after adding or editing a suite definition, then regenerate the
-//! dumps with `UPDATE_GOLDEN=1 cargo test --lib golden_plans` and review the
-//! file diff. The dumps are read and written relative to `tests/golden/`;
-//! nothing else writes them.
+//! `--check`) after adding or editing a suite definition.
 //!
 //! The definitions plan against the analyzer's `wide_catalog()` merged with the
 //! tables parsed from the suites' static `CREATE TABLE` literals
@@ -58,7 +69,8 @@ fn escape(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
-/// `(id, definition)` from `corpus.tsv`, in extraction order.
+/// `(id, definition)` from `corpus.tsv`, in extraction order — the stable
+/// order every dump and every diff is written and read in.
 fn corpus() -> Vec<(String, String)> {
     let text = fs::read_to_string(golden_dir().join("corpus.tsv"))
         .expect("tests/golden/corpus.tsv: run python3 scripts/extract-golden-corpus.py");
@@ -300,53 +312,57 @@ fn render(
     }
 }
 
-fn check(name: &str, got: &str) {
-    let path = golden_dir().join(name);
-    if std::env::var_os("UPDATE_GOLDEN").is_some_and(|v| v == "1") {
-        fs::write(&path, got).expect("write the golden file");
-        return;
-    }
-    let want = fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("tests/golden/{name}: {e}; generate it with UPDATE_GOLDEN=1"));
-    if want == got {
-        return;
-    }
-    // Name the definitions that moved, not just the first byte.
-    let g: Vec<&str> = got.lines().collect();
-    let w: Vec<&str> = want.lines().collect();
-    let mut ids: Vec<&str> = Vec::new();
-    let mut last_id = "";
-    let mut first_diff = None;
-    for i in 0..g.len().max(w.len()) {
-        if let Some(l) = g.get(i).or(w.get(i)) {
-            if let Some(id) = l.strip_prefix("### ") {
-                last_id = id;
-            }
-        }
-        if g.get(i) != w.get(i) {
-            if first_diff.is_none() {
-                first_diff = Some(i);
-            }
-            if ids.len() < 10 && !ids.contains(&last_id) {
-                ids.push(last_id);
-            }
-        }
-    }
-    panic!(
-        "tests/golden/{name} is not current (first diff at line {}, {} lines vs {}):\n  {}\n\
-         planned changes: UPDATE_GOLDEN=1 cargo test --lib golden_plans, then review the diff",
-        first_diff.unwrap_or(0) + 1,
-        g.len(),
-        w.len(),
-        ids.join("\n  ")
+/// One `### ` block per corpus definition — the contract of a dump file,
+/// checked by both tests below so a truncated write never reads as a plan set.
+fn assert_complete(text: &str, defs: &[(String, String)], family: &str) {
+    let blocks = text.lines().filter(|l| l.starts_with("### ")).count();
+    assert_eq!(
+        blocks,
+        defs.len(),
+        "{family}: the dump holds {blocks} blocks, not one per corpus definition ({} of them)",
+        defs.len()
     );
 }
 
-/// Every corpus definition, both families, byte-identical to the committed
-/// dumps. This is the check every later plan-equivalence PR must pass with an
-/// empty diff (or a diff it lists).
+/// The dump command's request, or None when this is an ordinary test run.
+/// A set-but-bogus value is a hard failure: a mistyped family or a missing
+/// out-path must never read as plans that rendered.
+fn dump_request() -> Option<(Family, PathBuf)> {
+    let f = std::env::var("LAZYVIEW_GOLDEN_DUMP").ok()?;
+    let family = match f.as_str() {
+        "mysql" => Family::Mysql,
+        "postgres" => Family::Postgres,
+        other => panic!("LAZYVIEW_GOLDEN_DUMP={other}: expected mysql or postgres"),
+    };
+    let out = std::env::var_os("LAZYVIEW_GOLDEN_OUT").unwrap_or_else(|| {
+        panic!("LAZYVIEW_GOLDEN_OUT: the file to write the dump to (the dump mode writes a file, it never prints plans into the test log)")
+    });
+    Some((family, PathBuf::from(out)))
+}
+
+/// THE COMMAND (header): render one family's whole dump to
+/// `LAZYVIEW_GOLDEN_OUT`. Selected by name with `--exact` by
+/// `scripts/golden-plans.sh dump`; a no-op in the ordinary `unit tests` run.
 #[test]
-fn golden_plan_corpus_is_byte_identical() {
+fn golden_plan_corpus_dump() {
+    let Some((family, path)) = dump_request() else {
+        return;
+    };
+    let defs = corpus();
+    assert!(defs.len() > 300, "the corpus holds only {}", defs.len());
+    let text = render(&defs, &golden_catalog(), family);
+    assert_complete(&text, &defs, "dump");
+    fs::write(&path, &text).expect("write the golden dump file");
+}
+
+/// The leg `unit tests` runs: every definition plans (or fails with its pinned
+/// error text) without panicking, for BOTH families, and each family's dump is
+/// complete. The plans are no longer compared with anything committed — the CI
+/// job `golden plans` regenerates them at the merge base and at the head and
+/// diffs the two, which is where a not-meant-to-move plan turns red (with the
+/// `plans-change` label as the author's way of saying the move is planned).
+#[test]
+fn golden_plan_corpus_replans() {
     let defs = corpus();
     assert!(defs.len() > 300, "the corpus holds only {}", defs.len());
     let mut ids: HashSet<&str> = HashSet::new();
@@ -354,9 +370,10 @@ fn golden_plan_corpus_is_byte_identical() {
         assert!(ids.insert(id), "corpus id {id} is not unique");
     }
     let base = golden_catalog();
-    check("plans-mysql.txt", &render(&defs, &base, Family::Mysql));
-    check(
-        "plans-postgres.txt",
+    assert_complete(&render(&defs, &base, Family::Mysql), &defs, "mysql");
+    assert_complete(
         &render(&defs, &base, Family::Postgres),
+        &defs,
+        "postgres",
     );
 }
