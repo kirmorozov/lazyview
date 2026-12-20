@@ -468,6 +468,13 @@ An alert on it is worth having: a counted event is a change its views did not re
 startup check can catch such a session — the check reads the `GLOBAL` value only, and a client
 that set the format for its own session keeps it
 ([session `binlog_format`](server-setup.md#a-session-that-sets-its-own-binlog_format)).
+`binlog_incidents` counts `INCIDENT` events, by which a MySQL-family source says that it lost
+changes without saying of which table. lazyview then rebuilds every view online (the old rows
+serve until the swap, the saved position waits for it) and logs one ERROR line with the event's
+position and the number of views; nothing has to be done by hand. An incident that a reconnect or
+a restart re-reads after every view was built again is not counted a second time (`an INCIDENT
+event was re-read; every view was built after it`, at INFO). An alert on this counter is worth
+having: the rebuild repairs the views, but a replica of the same source has lost the same changes.
 `refresh_errors` counts failed refresh attempts of live views — each is retried with backoff and
 never re-plans or rebuilds, so the per-view streak is `lazyview_view_refresh_failures` below.
 `late_build_reports` counts reports that arrived for a build already abandoned or retired: an
