@@ -346,8 +346,11 @@ same section), `cte`, `ddl`, `efficiency`, `exclusive`, `generated_facts`
 (row-image facts of VIRTUAL/STORED generated columns), `harness_selftest`, `health`, `indexes`
 (user-declared secondary indexes and generated columns on view tables), `lifecycle`, `migration`,
 `otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_failover` (PostgreSQL as
-a source across a REAL promotion, and the only test that needs a pair — the `pg-ha` trio of
-[Local test servers](#local-test-servers), which `scripts/pg-ha-pair.sh` brings up. A
+a source across a REAL promotion, and the only SUITE that needs a pair — the `pg-ha` trio of
+[Local test servers](#local-test-servers), which `scripts/pg-ha-pair.sh` brings up. It holds two tests
+now, and each promotes for real on a trio of its own: a standby is promotable once per reset, so both of
+its CI legs start with `scripts/pg-ha-pair.sh reset` rather than share a bring-up, and neither can pass
+on a topology the other already promoted. A
 `pg_create_logical_replication_slot(…, failover => true)` slot is created on the primary and read back
 from `pg_replication_slots`, so the leg cannot pass on a mistyped fifth argument, and the standby is then
 promoted FOR REAL with `pg_promote`. The claim is the gap: rows written in two batches, one consumed on
@@ -381,11 +384,32 @@ beats the file, and only a file value is what `ALTER SYSTEM ''` + `pg_reload_con
 context is `sighup`). Objects are named per run and dropped best-effort afterwards. Needs
 `LAZYVIEW_TEST_PG_HA_PRIMARY_DSN` + `LAZYVIEW_TEST_PG_HA_STANDBY_DSN` — the harness skips when either is
 missing, capability-gated and never by flavor name — and `LAZYVIEW_TEST_REQUIRE_PG_HA=1` turns a missing
-pair into a failure. CI runs the test by name per major `pg17`–`pg19` in `integration-pgsrc`'s leg "failover
+pair into a failure. CI runs that test — `pgsrc_failover_failover_slot_resumes_after_promotion` — by name
+per major `pg17`–`pg19` in `integration-pgsrc`'s leg "failover
 promotion (pg17 + pg18 + pg19, blocking)" (`scripts/pgsrc-legs.d/23-failover-promote.sh`), which owns its
 servers: the trio is in no job's `SERVICES`, so the leg brings the pair up through
 `scripts/pg-ha-pair.sh reset` and exports the DSNs that come back — which is also what keeps six containers
-off every pull request that does not touch the PostgreSQL source. It starts no engine.), `pgsrc_ha` (the H2
+off every pull request that does not touch the PostgreSQL source. It starts no engine.
+The suite's second test, `pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork`, is the
+reader's two connect-time gates judged across ONE real fork, and it reads **data back, not only a
+verdict** — which is the gap the `pgsrc_resume` verdict leg could not close, since that truth table was
+recorded off a promoted server and never met `PgReader::connect`. Three things it pins: a position a
+stream saved on the primary before the promote resumes on the promoted node and the stream then hands
+over the rows behind it, so a real branch got through the guard and the reader delivered what it owes; a
+position PAST the switch point STOPS, and the row behind it is read back ABSENT from the promoted node in
+SQL — really gone, not merely unconsumed, which is what makes the stop the right answer rather than a
+precaution, and that half is written on the OLD primary of a switchover because that is the only way "a
+saved position past the fork" is a position that exists rather than a number the test made up; and the
+ORDER of the gates, since the slot the promoted node still carries says nothing about a position on the
+dead side of the fork (it is ours, reservable, and its flush position sits behind the saved one, the shape
+a resume wants), so `slot::admission` alone answers `Usable` — the leg pins that `Usable` beside the branch
+line the run actually got, which is the proof the identity gate is asked BEFORE the slot is. Needs the
+same pair; `integration-pgsrc` runs it by name per major in a leg of its own, "failover resume gate
+(pg17 + pg18 + pg19, blocking)" (`scripts/pgsrc-legs.d/23d-failover-resume-gate.sh`, its own
+`PGSRC_LEG=failover-resume-gate`, no new compose service — the `pg-ha` profile above), with
+`LAZYVIEW_TEST_REQUIRE_PG_HA=1` and `LAZYVIEW_TEST_STRICT=pgsrc_` so a missing pair is red and a skip is
+red. Nothing in a running engine calls the guard yet (#57 still owes the wiring), so what these legs
+prove is the gate, not a recovery an operator sees.), `pgsrc_ha` (the H2
 failover-readiness verdict of #57: `pgsrc::ha::readiness` against a live primary; its live leg is
 one test, because the fixture writes the cluster-wide `synchronized_standby_slots` and a sibling
 test on the shared server would be racing it for that GUC. The case plays the operator: a slot
@@ -934,6 +958,98 @@ are listed above with the suite. A `workflow_dispatch` of the nightly takes `thr
 of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) — how a branch proves a change to a report before merge,
 which is what the workflow's manual trigger is for.
 
+### The throughput guard
+
+`scripts/throughput-check.sh` publishes the table and refuses to publish a run it cannot trust, but it
+holds **no rate** — a slower number is never red there. `scripts/throughput-guard.sh` is the half that
+can see a regression (PR
+[#761](https://github.com/kirmorozov/lazyview/pull/761), the owner's ask of 2026-12-13 to make sure the
+MySQL-family rates do not drift while the PostgreSQL-source work lands), and it runs in the same
+advisory `throughput` job, as the step right after the check step, on the servers that job already has
+up. Like every step of that job it is `continue-on-error`: a confirmed red opens an owner issue, it
+never closes anyone's merge.
+
+A **cell** is one `(leg, flavor, shape) × one rate` (`events_s` or `rows_s`), and its input is
+`throughput-check.sh --cells` — the machine-readable twin of the published table, written only for a run
+that script already found publishable, so the trust gate lives once. What a run is judged against is
+never a percentage somebody picked: it is the **floor `F`**, the lowest median that cell's *green
+reference nights* published. Those nights are the cell's `K` lines in
+[`scripts/throughput-baseline.tsv`](../scripts/throughput-baseline.tsv) and they are the only nights the
+band is measured over at all — the centre `C` (median of the nightly medians), `F`, the spread `T` (the
+widest relative disagreement between the cell's own nights) and the watch line `W` (the median of the
+per-night minima) all come from that kept set in `band()`. `T >= 1` makes the cell **blind** rather than
+red: a drop there would be indistinguishable from the noise the cell itself measures. The floor is a
+minimum rather than centre-minus-spread because the measured night-to-night spread of ONE build of ONE
+commit on this shared four-core host is 25–67 %: a band wide enough to hold that is a band a halved
+engine walks through.
+
+A night the cell has a reading for but does not keep is a night that measured while its runner was
+**contended**: `reject()` leaves it out when its median sits below the floor its own cell-mates derive
+for it, by more than that cell's spread — judged against its cell-mates and a measured margin, never a
+constant — and its numbers stay in the file as `C` lines, because what a contended host measures is
+evidence, just not a reference. The rule that comes out of it, and the measurement behind it
+(`scripts/throughput-guard.sh`'s own header, on `a55ae2b4`):
+
+> **A night the cell excludes moves no part of that cell's band.** Before this, `F` was the minimum over
+> *every* `C` line of the cell, so one night at 420 in a cell whose green nights published 1000, 1100
+> and 900 made the floor 420 — and a run at 500, half the centre, exited 0 with "no confirmed
+> regression". A contended night was deciding for itself what "slower than anything this cell has
+> published" means. The self-test cases *"the rate of an excluded night is no longer the floor"* and *"a
+> night the cell excludes moves no part of its band"* pin both halves, and a cell is never silently
+> un-gated by an exclusion either: where excluding strangers would leave fewer than two green nights,
+> they are all kept and the band stays as wide as its data, said out loud by `--make-baseline`.
+
+Two consequences a reader of a nightly run should expect:
+
+* **An excluded rate shows up as a candidate, never as the bound.** In the twelve nights the committed
+  band was measured from that is two of them — `48846317597-mariadb123` (2 readings) and
+  `48599266607-mysql97-pg19` (9 readings) — and a run judged against one of those exits 3 with
+  `Throughput guard candidate`, because one draw is not a regression: the guard re-measures exactly those
+  shapes once, independently, on the servers the job already has up, and only two draws below the same
+  floor are a red (`--remeasure-cmd` is how the nightly hands it the command; without a re-measure a
+  candidate stays a warning).
+* **A cell's floor is always some green night's own rate**, so the lowest `K` line of a cell *is* what
+  that cell gates on until greener nights arrive. `--validate-baseline` stopped printing "run
+  `--make-baseline`" for that: regenerating changes nothing, and the number is the floor precisely
+  because a green night published it — the `K` line is where that fact lives.
+
+`--validate-baseline` reads a band file and refuses one that would gate nothing or gate the wrong thing,
+with `::error::` and exit 4: a median that is not a positive number, `min..max` that does not contain the
+median, a round count below 1, a cell no band can be measured from, a cell with fewer nights than
+`--min-nights` (3), a cell with fewer than two green references, a cell with **no `K` line at all** (its
+band would be every night it holds, strangers included), and — the one that keeps the file honest — any
+`K` mark that disagrees with what `reject()` decides for those very `C` lines when it is asked with no
+`K` line in scope, so a file can never vouch for its own exclusions. A stale mark is an error rather than
+a warning precisely because the nightly gates on the committed file and not on the script: `reject()`
+changed without `--make-baseline` would otherwise keep gating on the dragged floor the old marks wrote.
+What stays a named warning is an excluded night (it says so with the floor its cell-mates derive) and a
+blind cell. So: **`K` lines are generated, never hand-edited** — a baseline is regenerated with
+
+```sh
+scripts/throughput-guard.sh --make-baseline tmp/out/cells/*.tsv \
+  --out scripts/throughput-baseline.tsv
+```
+
+and the diff is reviewed like any other code, because every number in it is a number a green nightly
+measured and its provenance is in the line itself (`M` the machine and recipe of a night, `C` a reading,
+`K` a green reference). The committed file holds 120 cell readings over 12 group-nights, of which 109 are
+green references: 30 cell-metrics, 29 able to go red and 1 reported blind, and
+`--validate-baseline` names each of the 11 excluded readings with the floor its cell-mates derive.
+
+`lint` runs both halves of that (`scripts/throughput-guard.sh --self-test`, thirteen cases over fixtures
+of the real line shapes — the four decisions, like-with-like, the noise rule with its independent
+re-measure, the report, and the committed band — and "committed throughput baseline is self-consistent",
+which validates the committed file), and the nightly's own invocation is pinned: `scripts/ci-cells.sh`
+**rule 11** fails when the job stops running the guard with these args, and the path map routes both
+`scripts/throughput-guard.sh` and `scripts/throughput-baseline.tsv` to `base`, so a change to the guard
+costs a pull request the six cheap base jobs and nothing heavier. Exit codes: `0` nothing confirmed, `1`
+at least one cell red, `2` usage, `3` a candidate needs the second draw, `4` it could not judge at all
+(no cells file, no baseline) or `--validate-baseline` refused the committed band — never a silent green,
+because a guard that cannot judge must not look like a guard that found nothing. A confirmed red leaves
+the run through the nightly's `throughput-guard-report` job: `--report` turns the verdict files of the
+three legs into one issue labelled `throughput-regression`, commented on rather than recreated each
+night, with the numbers, the band and the commits since the baseline build's sha.
+
 ## Coverage
 
 `make coverage` (which runs `scripts/coverage.sh $(ARGS)`) measures the production-line
@@ -1303,8 +1419,12 @@ Workflows in `.github/workflows/`:
     `SKIP` can leave the step green. `build-tests` runs `scripts/ci-cells.sh --self-test` on the
     built manifest, so a leg whose filter matches no test, or a test no job selects, breaks the
     build instead of shipping uncovered. Concretely:
-    `tests/xa.rs::xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read` runs in
-    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)", on pg17 (the
+    `tests/xa.rs::xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep` runs in
+    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)" — the step's name
+    predates PR [#889](https://github.com/kirmorozov/lazyview/pull/889), which inverted the premise it
+    was named for: the whole-view debt a shed leaves on a PostgreSQL target is now repaid by the unit
+    sweep (`whole_view_sweeps` +1, `whole_view_refreshes` unmoved, no chunk above
+    `LAZYVIEW_QUERY_CHUNK`), while the XA bound still refuses the whole branch around it — on pg17 (the
     comprehensive tier) or pg19 (the fast one) next to the `mysql84` source, and the cells never
     get it.
 * **What a pull request lands on** (lv-super, 2026-12-03): every check
@@ -1420,7 +1540,14 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   tables idle on a busy server: the keepalive advances the slot, and the ack never runs ahead of the
   save, #801), the `pgsrc_failover` promotion leg (a real `pg_promote` of a streaming standby, on a pair
   of its own that the leg starts itself through `scripts/pg-ha-pair.sh` — the `pgsrc_failover` entry
-  above) and the two `pgsrc_resume` resume-guard legs (its identity read back from a live
+  above) and its sibling, the `pgsrc_failover` **resume-gate** leg
+  (`scripts/pgsrc-legs.d/23d-failover-resume-gate.sh`, `PGSRC_LEG=failover-resume-gate`, pg17 + pg18 +
+  pg19, blocking), which runs that suite's second test by name on a pair the leg starts and RESETS itself
+  through the same script, with `LAZYVIEW_TEST_REQUIRE_PG_HA=1` and `LAZYVIEW_TEST_STRICT=pgsrc_` so a
+  missing pair is red and a skip is red; `scripts/named-flakes-check.sh` and `scripts/ci-cells.sh` read
+  that file's `PGSRC_CMD` / `PGSRC_LEGS` / `PGSRC_PATHS` lines and the name is in
+  `scripts/ci-pgsrc-legs.sh`'s `PGSRC_LEGS_PINNED`, so nothing else in the CI tables carries it — and the
+  two `pgsrc_resume` resume-guard legs (its identity read back from a live
   server, its truth table offline) as leg files — one per row of its matrix, in
   `scripts/pgsrc-legs.d/` — so the job has ONE test step, `run: scripts/ci-pgsrc-legs.sh`, the
   generic runner (the bullet below); each per-major leg run

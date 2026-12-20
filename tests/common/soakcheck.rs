@@ -299,8 +299,10 @@ pub struct Report {
     pub views: Vec<ViewRow>,
     /// Settle seconds of every check → p50/p95/max.
     pub lag_secs: Vec<f64>,
-    /// `(seconds since the run started, VmRSS KiB)`, for [`Report::rss_check`].
+    /// `(seconds since the run started, VmRSS KiB)`, for [`Report::mem_check`].
     pub rss: Vec<(f64, u64)>,
+    /// The heap in use at the same moments, in KiB; empty where the C library is not glibc.
+    pub heap: Vec<(f64, u64)>,
     pub warns: BTreeMap<String, u64>,
     pub counters: Vec<(&'static str, u64)>,
     pub txns: u64,
@@ -338,26 +340,46 @@ impl Report {
         sum
     }
 
-    fn rss_line(&self) -> String {
-        let t = RssTrend::of(&self.rss);
+    /// What the leak check of a run judges, with its name. The engine runs inside the test process, and
+    /// the heap in use is the one number of that process that a leak has to raise: its RSS also holds
+    /// what glibc keeps for each thread after the largest check that ran on it, and the pages of the
+    /// test binary (2026-12-17: RSS +37 MiB/h, in use flat at 5 MiB). The binary we ship has another
+    /// allocator, so that part would be no statement about it either.
+    fn judged(&self) -> (&'static str, &[(f64, u64)]) {
+        if self.heap.len() == self.rss.len() {
+            ("heap in use", &self.heap)
+        } else {
+            ("RSS", &self.rss)
+        }
+    }
+
+    fn mem_line(&self) -> String {
+        let (what, points) = self.judged();
+        let of = |p: &[(f64, u64)]| {
+            let t = RssTrend::of(p);
+            format!(
+                "{:.1} MiB over the second half of the run, slope {:.1} MiB/h in the first half and \
+                 {:.1} in the second, over {} samples ({} in the second half), from {} KiB to {} KiB",
+                t.growth_mib,
+                t.first_mib_h,
+                t.second_mib_h,
+                p.len(),
+                t.samples,
+                p.first().map_or(0, |x| x.1),
+                p.last().map_or(0, |x| x.1),
+            )
+        };
         format!(
-            "RSS: {:.1} MiB over the second half of the run (a long run may grow {} MiB there); \
-             slope {:.1} MiB/h in the first half, {:.1} in the second, over {} samples ({} in the \
-             second half); start {} KiB, end {} KiB",
-            t.growth_mib,
+            "{what}: {} (a long run may grow {} MiB there); RSS, reported only: {}",
+            of(points),
             soak_rss_growth_mib(),
-            t.first_mib_h,
-            t.second_mib_h,
-            self.rss.len(),
-            t.samples,
-            self.rss.first().map_or(0, |x| x.1),
-            self.rss.last().map_or(0, |x| x.1),
+            of(&self.rss),
         )
     }
 
     /// The leak check of a long run. The buffers the engine counts itself are in the row, so a reader
     /// sees at once whether one of them grew.
-    pub fn rss_check(&self) -> Check {
+    pub fn mem_check(&self) -> Check {
         let held: Vec<String> = self
             .views
             .iter()
@@ -371,13 +393,13 @@ impl Report {
             .collect();
         let detail = format!(
             "{}; ids_pending/cascade_cached_rows at the last check: {} (every other view 0/0)",
-            self.rss_line(),
+            self.mem_line(),
             held.join(", ")
         );
-        if RssTrend::of(&self.rss).steady(soak_rss_growth_mib()) {
-            Check::ok("rss", detail)
+        if RssTrend::of(self.judged().1).steady(soak_rss_growth_mib()) {
+            Check::ok("memory", detail)
         } else {
-            Check::failed("rss", detail)
+            Check::failed("memory", detail)
         }
     }
 
@@ -449,7 +471,7 @@ impl Report {
             "- lag s over {} checks: p50={p50:.2} p95={p95:.2} max={max:.2}",
             self.lag_secs.len()
         );
-        let _ = writeln!(s, "- {}", self.rss_line());
+        let _ = writeln!(s, "- {}", self.mem_line());
         let _ = writeln!(
             s,
             "- counters: {}",
@@ -520,7 +542,8 @@ impl Report {
 
     fn value(&self) -> serde_json::Value {
         let (p50, p95, max) = percentiles(&self.lag_secs);
-        let rss = RssTrend::of(&self.rss);
+        let (judged, points) = self.judged();
+        let mem = RssTrend::of(points);
         serde_json::json!({
             "mode": self.mode,
             "flavor": self.flavor,
@@ -532,14 +555,16 @@ impl Report {
             "ops": self.ops,
             "counters": self.counters.iter().cloned().collect::<BTreeMap<_, _>>(),
             "lag": { "n": self.lag_secs.len(), "p50": p50, "p95": p95, "max": max },
-            "rss": {
-                "start_kib": self.rss.first().map_or(0, |x| x.1),
-                "end_kib": self.rss.last().map_or(0, |x| x.1),
-                "first_half_mib_h": rss.first_mib_h,
-                "second_half_mib_h": rss.second_mib_h,
-                "second_half_growth_mib": rss.growth_mib,
+            "memory": {
+                "judged": judged,
+                "start_kib": points.first().map_or(0, |x| x.1),
+                "end_kib": points.last().map_or(0, |x| x.1),
+                "first_half_mib_h": mem.first_mib_h,
+                "second_half_mib_h": mem.second_mib_h,
+                "second_half_growth_mib": mem.growth_mib,
                 "growth_budget_mib": soak_rss_growth_mib(),
-                "samples": self.rss,
+                "heap_in_use": self.heap,
+                "rss": self.rss,
             },
             "warns": self.warns,
             "xa_rolled_back_retries": self.xa_rolled_back_retries,
@@ -2072,7 +2097,7 @@ const POSITION_STILL: &str = "the reported position has not advanced for";
 /// server. A connect that timed out reads `…: timed out after`; the colon keeps out the swap's lock
 /// wait, which "timed out after" too and is another cause.
 fn names_a_lost_server(msg: &str) -> bool {
-    const WORDS: [&str; 15] = [
+    const WORDS: [&str; 16] = [
         "connection closed",
         "Connection to the server is closed",
         "Connection refused",
@@ -2082,6 +2107,9 @@ fn names_a_lost_server(msg: &str) -> bool {
         "stopped answering",
         ": timed out after",
         "ERROR 1053",
+        // How MySQL ends a statement that waits for a lock when it shuts down, just before it says so
+        // (1053). The source pause always has one waiting.
+        "ERROR 1317",
         "ERROR 1927",
         "ERROR 2006",
         "ERROR 2013",

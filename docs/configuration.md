@@ -234,7 +234,17 @@ lists it. See [design: refresh supervisor](design-supervisor.md).
 | `LAZYVIEW_XA_HOLD_WAIT_MS` | `60000` | how long the rows a **prepared** XA transaction keeps may sit in memory while the [XA hold](performance.md#memory-what-is-bounded-and-by-what) is full, before the bound gives them up (`lazyview_xa_txn_shed_total`, `lazyview_xa_rows_dropped_total`). Nothing is kept once that budget is full, so this deadline does not protect memory: it decides how long a transaction that may still resolve is given before the views that read its tables pay one whole-view refresh each. `0` gives them up as soon as the pot is full. The binlog reader never waits for a prepared transaction, so the setting costs no lag for the rest of the instance; the saved position does wait for one, until it is an hour old ([XA transactions](views.md#xa-transactions)) |
 
 The defaults of the two pool sizes are interim values; they become 8 and 4 with the adaptive
-limiter. Pooled connections take the same session settings as the others (READ COMMITTED, the
+limiter. Neither is a throughput dial alone: **2 on each is the floor for a whole-view refresh to
+be swept in chunks instead of read in one statement.** The sweep's pass S holds one permit of the
+read pool for its whole pass (its cursor *is* that connection's open result set) and pass T holds
+one permit of a target's endpoint for its pass, while every chunk op of the same run acquires a
+permit of its own — so a pool of 1 on either side cannot host a sweep at all, the run would wait on
+its own cursor. `Supervisor::sweep_permits` refuses the sweep in that case and the view is read
+whole instead, which `lazyview_budget_decisions_total{kind="whole_pool_permits"}` counts
+([`pool_permits`](../src/engine/sweep.rs)); the shipped defaults clear the floor, and setting a
+pool to 1 buys a smaller read pool at the price of one view's whole peak per refresh
+([performance](performance.md#what-is-not-bounded-yet)). Pooled connections take the same session
+settings as the others (READ COMMITTED, the
 [sql_mode](server-setup.md#sql_mode) lazyview uses) and close after 30 s idle. What the pools
 cost in connections per server (the per-server counts and the build allowance):
 [performance](performance.md#memory-what-is-bounded-and-by-what).
