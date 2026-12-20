@@ -1655,7 +1655,10 @@ pub async fn full_mode_views(src: &Db) -> Result<HashSet<String>> {
     c.disconnect().await.ok();
     Ok(state
         .into_iter()
-        .filter(|r| r[1].as_deref().is_some_and(|m| m.eq_ignore_ascii_case("full")))
+        .filter(|r| {
+            r[1].as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("full"))
+        })
         .filter_map(|r| r[0].clone())
         .collect())
 }

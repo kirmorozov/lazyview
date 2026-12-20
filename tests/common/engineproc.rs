@@ -1216,12 +1216,7 @@ impl EngineProc {
 
     pub async fn get(&self, path: &str, authorized: bool) -> Result<(u16, String)> {
         let addr = self.health_addr().await?;
-        http_get(
-            &addr,
-            path,
-            if authorized { self.bearer() } else { None },
-        )
-        .await
+        http_get(&addr, path, if authorized { self.bearer() } else { None }).await
     }
 
     /// Polls an open probe until it answers 200 and returns the time **from the spawn**. The wait

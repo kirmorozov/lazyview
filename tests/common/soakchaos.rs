@@ -1637,9 +1637,7 @@ fn built_view(line: &str) -> Option<&str> {
 /// witness it has for longer than [`engine_bounds::stall`] still fails, with that bound in its
 /// message.
 pub async fn wait_streaming<E: SoakEngine>(eng: &mut E) -> Result<()> {
-    eng.wait_streaming(t_catchup())
-        .await
-        .map(|_| ())
+    eng.wait_streaming(t_catchup()).await.map(|_| ())
 }
 
 /// Waits until the source answers again after a `docker start` (the loop of

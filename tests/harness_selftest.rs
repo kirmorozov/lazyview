@@ -734,7 +734,10 @@ fn selftest_soak_engines_run_production_defaults() {
         assert_eq!(c.heartbeat, stock.heartbeat);
         assert_eq!(c.instance_id, stock.instance_id);
         assert!(!c.server_id_fixed, "the engine draws its own server id");
-        assert!(c.health_addr.is_some(), "the soak reads /metrics and /stats");
+        assert!(
+            c.health_addr.is_some(),
+            "the soak reads /metrics and /stats"
+        );
         assert!(c.health_token.is_none(), "a stock endpoint has no token");
     }
     let short = parse(&in_process_env(dsn, Defaults::Test));
