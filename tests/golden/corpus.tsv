@@ -499,6 +499,7 @@ def	tests/regressions/availability.rs:607#r_keep	CREATE VIEW r_keep AS SELECT gr
 def	tests/regressions/availability.rs:796#r_entities	CREATE VIEW r_entities AS SELECT id, grp, status FROM entities
 def	tests/regressions/availability.rs:923#r_entities	CREATE VIEW r_entities AS SELECT id, grp, status FROM entities
 def	tests/regressions/availability.rs:1015#r_entities	CREATE VIEW r_entities AS SELECT id, grp, status FROM entities
+def	tests/regressions/availability.rs:1228#r_spin	CREATE VIEW r_spin AS SELECT o.id, o.status, c.name FROM orders o JOIN customers c ON c.id = o.customer_id
 def	tests/regressions/builds.rs:12#r_fast	CREATE VIEW r_fast AS SELECT id, status FROM orders
 def	tests/regressions/builds.rs:82#r_extra	CREATE VIEW r_extra AS SELECT id, extra FROM orders
 def	tests/regressions/builds.rs:146#r_slow	CREATE VIEW r_slow AS SELECT id FROM orders
