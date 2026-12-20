@@ -685,6 +685,12 @@ fn counter(eng: &Engine, name: &str) -> u64 {
 ///
 /// Nothing is written to the source after the event, so the rebuild must not need another
 /// transaction to start: on MySQL the event follows a GTID and no commit closes the two.
+///
+/// Two restarts follow. The one from the row the run left owes nothing, with GTIDs or without. The
+/// one from the row as it stood before the event reads it again, and there the two modes differ. A
+/// GTID set can lag behind the position saved with it, and the position still says that the views
+/// are newer. Without GTIDs the position is all there is, so a row from before the event is a run
+/// that stopped before its rebuilds were saved, and they are repeated.
 #[test]
 fn exclusive_incident_rebuilds_the_views() {
     scenario("x_incident", |ctx| async move {
@@ -708,17 +714,24 @@ fn exclusive_incident_rebuilds_the_views() {
         let (db, mut eng) = setup_views(&ctx, "x_incident", &ddl, &specs, &ov).await?;
         let mut c = db.conn().await?;
 
-        // The GTID set the row holds before the event, for the re-read below.
+        // The cursor the row holds before the event, for the re-read below. Whether it has to carry
+        // a GTID set is the server's answer, so a set that is never saved is not taken for a source
+        // without GTIDs.
+        let gtids = ctx.server().is_mariadb()
+            || scalar(&mut c, "SELECT @@GLOBAL.gtid_mode")
+                .await?
+                .as_deref()
+                == Some("ON");
         let saved = "SELECT CAST(binlog_cursor AS CHAR) FROM _lazyview_status";
         let t = Instant::now();
-        let set = loop {
+        let before = loop {
             let cursor = scalar(&mut c, saved).await?.unwrap_or_default();
-            if let Some(at) = cursor.find("[g=") {
-                break cursor[at..].to_string();
+            if !cursor.is_empty() && cursor.contains("[g=") == gtids {
+                break cursor;
             }
             ensure!(
                 t.elapsed() < Duration::from_secs(30),
-                "no GTID set was saved before the event: {cursor:?}"
+                "no cursor of a source with gtids={gtids} was saved before the event: {cursor:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
@@ -794,24 +807,15 @@ fn exclusive_incident_rebuilds_the_views() {
             "want one ERROR line with the position and the number of views, got {said:?}"
         );
 
-        // The restart re-reads the event: the saved set may stay behind the saved position (a save
-        // held below the boundary), and a dump anchored on it sends everything after the set again.
-        exec(
-            &mut c,
-            &format!(
-                "UPDATE _lazyview_status SET binlog_cursor = \
-                 CONCAT(SUBSTRING_INDEX(binlog_cursor, '[g=', 1), {})",
-                q(&set)
-            ),
-        )
-        .await?;
+        let position = said[0]
+            .split_whitespace()
+            .find(|w| w.starts_with("position="))
+            .context("the ERROR line names no position")?
+            .to_string();
+
+        // A restart from the row as the run left it: the position is past the event, although no
+        // transaction followed it, so nothing is rebuilt again.
         let mut eng = ctx.start_engine(&db, &ov)?;
-        let again = wait_log_contains(
-            &eng.log_path,
-            "an INCIDENT event was re-read",
-            Duration::from_secs(60),
-        )
-        .await?;
         exec_all(
             &mut c,
             &[
@@ -820,11 +824,71 @@ fn exclusive_incident_rebuilds_the_views() {
             ],
         )
         .await?;
-        verify(&ctx, &mut eng, &db, &specs, "after the re-read").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the restart").await?;
         ensure!(
             counter(&eng, "full_rebuilds") == 0 && counter(&eng, "binlog_incidents") == 0,
-            "the re-read incident rebuilt {} views again: {again}",
+            "a restart from past the incident rebuilt {} views again",
             counter(&eng, "full_rebuilds")
+        );
+        eng.stop().await?;
+
+        // A restart that reads the event again. With GTIDs only the set goes back: it may stay
+        // behind the saved position (a save held below the boundary), and a dump anchored on it
+        // sends everything after the set again. Without them the whole cursor goes back.
+        let (cursor, line, owed) = match before.split_once("[g=") {
+            Some((_, set)) => (
+                format!(
+                    "CONCAT(SUBSTRING_INDEX(binlog_cursor, '[g=', 1), {})",
+                    q(&format!("[g={set}"))
+                ),
+                "an INCIDENT event was re-read",
+                0,
+            ),
+            None => (
+                q(&before),
+                "INCIDENT event in the binlog",
+                specs.len() as u64,
+            ),
+        };
+        exec(
+            &mut c,
+            &format!("UPDATE _lazyview_status SET binlog_cursor = {cursor}"),
+        )
+        .await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        let log = wait_log_contains(&eng.log_path, line, Duration::from_secs(60)).await?;
+        let again = log.lines().find(|l| l.contains(line)).unwrap_or_default();
+        ensure!(
+            again.split_whitespace().any(|w| w == position),
+            "want the incident at {position} read again, got {again}"
+        );
+        // The old rows are right already, so the views cannot show when the rebuilds are done.
+        wait_until(
+            "the rebuilds the re-read incident owes",
+            Duration::from_secs(60),
+            || {
+                let built = counter(&eng, "full_rebuilds");
+                async move { Ok(built >= owed) }
+            },
+        )
+        .await?;
+        exec_all(
+            &mut c,
+            &[
+                "INSERT INTO hits VALUES (4, 2, NULL)",
+                "INSERT INTO entities VALUES (15, 3, 'new')",
+            ],
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the re-read").await?;
+        let (built, counted) = (
+            counter(&eng, "full_rebuilds"),
+            counter(&eng, "binlog_incidents"),
+        );
+        ensure!(
+            built == owed && counted == u64::from(owed > 0),
+            "the re-read incident (gtids={gtids}) rebuilt {built} views and was counted {counted} \
+             times, want {owed} views: {again}"
         );
         eng.stop().await
     });
