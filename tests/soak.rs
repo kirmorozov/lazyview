@@ -6,7 +6,7 @@
 
 mod common;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use common::oracle::fingerprint;
 use common::soakchaos::{plan, run_event, soak_chaos_per_h, soak_containers, Chaos, ChaosRun};
 use common::soakcheck::{
@@ -17,7 +17,9 @@ use common::soakwork::{
     run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
     SOAK_TABLES,
 };
-use common::workload::{Sizes, XA_ROLLED_BACK_RETRIES};
+use common::workload::{
+    run_txn, xa_recover_supported, Sizes, Txn, XA_RECOVER_STMT, XA_ROLLED_BACK_RETRIES,
+};
 use common::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -96,7 +98,7 @@ fn soak_writers_pause_joins_every_writer() {
         let seed = ctx.sub_seed("seed");
         let db = ctx.new_db("soak_pause").await?;
         let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
-        let mut w = PacedWriters::start(&db, &ids, seed, soak_writers(), 10);
+        let mut w = PacedWriters::start(&db, &ids, seed, soak_writers(), 10).await?;
         let first = w.pause().await?;
         ensure!(!w.running(), "a writer is still running after the pause");
         // Nothing writes while paused: the same fingerprint on every one of five reads.
@@ -128,6 +130,601 @@ fn soak_writers_pause_joins_every_writer() {
         ));
         Ok(())
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The XA writer of #575: a crashed attempt keeps its branch id, and the writer must survive it
+// ---------------------------------------------------------------------------------------------
+
+/// The statement shapes of `SoakWorkload::xa_batch` as one two-phase branch under a fixed id
+/// (the `tests/xa.rs:14`–`28` shapes): the branch the #575 tests crash, collide and sweep.
+/// `item` is a high id no allocator of a `Sizes::tiny()` run reaches, so the rows are the
+/// test's own.
+fn xa575_branch(xid: &str, item: i64) -> Vec<String> {
+    vec![
+        format!("XA START '{xid}'"),
+        format!(
+            "INSERT INTO items (id, entity_id, grp, qty, price, label) VALUES ({item}, 1, 1, 1, 10.00, NULL)"
+        ),
+        format!("INSERT INTO tags (item_id, tag, n) VALUES ({item}, 'xa575', 1)"),
+        format!("UPDATE items SET qty = qty + 100 WHERE id = {item}"),
+        format!("XA END '{xid}'"),
+        format!("XA PREPARE '{xid}'"),
+        format!("XA COMMIT '{xid}'"),
+    ]
+}
+
+/// `SELECT COUNT(*)` over one condition.
+async fn count_where(conn: &mut mysql_async::Conn, table: &str, cond: &str) -> Result<i64> {
+    let r = rows(conn, &format!("SELECT COUNT(*) FROM {table} WHERE {cond}")).await?;
+    let v = r
+        .first()
+        .and_then(|c| c.first())
+        .and_then(|c| c.as_deref())
+        .unwrap_or("0");
+    v.parse::<i64>()
+        .map_err(|e| anyhow::anyhow!("COUNT(*) FROM {table} WHERE {cond} read {v:?}: {e}"))
+}
+
+/// #575, the exact death of the pinned cascade seeds: a batch whose id is already held by a
+/// PREPARED branch (what an attempt a crash tore down between `XA PREPARE` and its resolve
+/// leaves on the server — it outlives the session and the restart) must still run. Before the
+/// fix `XA START 'soak-<n>'` answered `ERROR 1440 (XAE08): XAER_DUPID` as FATAL on attempt 1
+/// and the paced writer died with the seed. Now the collision is resolved (the kill of the
+/// retry drops the leftover) and the re-run draws a fresh id, so the writer survives and the
+/// branch is applied exactly once — neither the crash's row nor a second copy may be left.
+///
+/// **There is no XA sweep in the product**, and this PR does not add one: nothing in `src/` lists
+/// or resolves recovered branches, and this leg does not wait for anything that does. What carries
+/// the run is the redraw (a fresh id per retry attempt, `1440` among the retryable codes under the
+/// unchanged 30-attempt bound). [`super::workload::sweep_prepared_xa_branches`] is *harness*
+/// hygiene, clearing the branches this harness's own runs left, and
+/// [`soak_xa_writer_start_sweeps_prepared_remnants`] pins that cleanup as such — nobody should
+/// later write a sweep into this leg believing the server asks for one.
+#[test]
+fn soak_xa_retry_survives_a_branch_left_prepared() {
+    scenario(
+        "soak_xa_retry_survives_a_branch_left_prepared",
+        |ctx| async move {
+            let seed = ctx.sub_seed("seed");
+            let db = ctx.new_db("soak_xa_dup").await?;
+            let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+            // The plant's id carries this run's prefix, like every other branch id in the harness.
+            // A PREPARED branch outlives the session *and* the restart, so a literal here would
+            // collide with a leftover an earlier failed run left on a server this one reuses: the
+            // fixture would then be the bug #575 is about. The collision the leg needs is with the
+            // writer's own batch under the SAME id, which is by construction either way.
+            let xid = format!("{}575-7", ids.xa_prefix);
+            // The crashed attempt: a branch left PREPARED under the very id the retry uses,
+            // then its session gone (a prepared branch survives exactly that — like the
+            // crash@+Ns of the chaos runs).
+            let mut left = db.conn().await?;
+            for s in [
+            format!("XA START '{xid}'"),
+            "INSERT INTO items (id, entity_id, grp, qty, price, label) VALUES (999998, 1, 1, 1, 1.00, NULL)".to_string(),
+            format!("XA END '{xid}'"),
+            format!("XA PREPARE '{xid}'"),
+        ] {
+            exec(&mut left, &s).await?;
+        }
+            left.disconnect().await.ok();
+            // The new batch under the same id: it must run to completion, not die on START.
+            let txn = Txn {
+                label: "xa575_dup".to_string(),
+                stmts: xa575_branch(&xid, 999999),
+                rollback: false,
+                retry_duplicate: false,
+            };
+            let before = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+            let mut w = db.conn().await?;
+            run_txn(&mut w, &txn)
+                .await
+                .context("a branch left prepared by a crash must not kill the retry")?;
+            // The retry really went through the recovery path (not a lucky no-op), the batch
+            // applied exactly once, and the crash's row was rolled back, never committed.
+            let retries =
+                XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed) - before;
+            ensure!(
+                retries >= 1,
+                "the collision did not reach the xa retry path"
+            );
+            let mut c = db.conn().await?;
+            ensure!(
+                count_where(&mut c, "items", "id = 999999").await? == 1,
+                "the branch was not applied exactly once under id {xid}"
+            );
+            ensure!(
+                count_where(&mut c, "items", "id = 999998").await? == 0,
+                "the crashed attempt's row must never land"
+            );
+            // The collision is resolved, not walked around: the id answers `XA START` again.
+            // (The probe leaves its own branch; END + ROLLBACK clears it.)
+            exec(&mut c, &format!("XA START '{xid}'"))
+                .await
+                .context("the leftover branch must be gone after the retry")?;
+            exec(&mut c, &format!("XA END '{xid}'")).await?;
+            exec(&mut c, &format!("XA ROLLBACK '{xid}'")).await?;
+            w.disconnect().await.ok();
+            c.disconnect().await.ok();
+            ctx.log(format!(
+                "retry survived the leftover under {xid} after {retries} xa retries"
+            ));
+            Ok(())
+        },
+    );
+}
+
+/// #575's load-bearing case: a leftover whose session the server has **not** ended.
+///
+/// This is the state a real crashed writer leaves. A process that dies does not close its TCP
+/// session politely — the server holds the session until it times out — and while MariaDB keeps a
+/// PREPARED branch attached to a live session `XA RECOVER` lists nothing. That asymmetry cost this
+/// PR two rounds: the sweep reported `listed 0` for a branch whose own `XA START` was answering
+/// `1440/XAER_DUPID`. It is why this leg asserts the writer's **survival** and never a cleared
+/// branch table: no implementation of a sweep can clear this leftover, on any server, because
+/// there is nothing for it to find. What protects the run is the redraw — a fresh id per retry
+/// attempt, `1440` among the retryable codes under the unchanged 30-attempt bound.
+///
+/// Approved for this PR on the condition that it *discriminates*, and it does: on `origin/main` it
+/// dies on attempt 1 with the issue's own line (`c3095398`, both flavors — see
+/// `tmp/out/lv-worker-fix-575/red-proof/`), here it passes. The two halves of its premise are not
+/// equally true and it says so rather than implying a gate that is not there: "invisible to
+/// `XA RECOVER` while the session lives" is MariaDB's, and MySQL's below 8.0.33 — on the grid's
+/// MySQL flavors `xa_detach_on_prepare` (default on since 8.0.33) detaches at `XA PREPARE`, so
+/// there the branch *is* listed while the session lives. What the leg proves, that a collision
+/// under a held id must be survived, holds on both families. It carries **no skip** on purpose:
+/// the guarantee it pins never goes through `XA RECOVER`, so an account that cannot run the sweep
+/// still gets this protection.
+#[test]
+fn soak_xa_retry_survives_a_branch_its_session_still_holds() {
+    scenario("soak_xa_retry_holds", |ctx| async move {
+        let seed = ctx.sub_seed("seed");
+        let db = ctx.new_db("soak_xa_holds").await?;
+        let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+        // Under this run's own prefix, in the range no writer draws: if the server *has*
+        // detached this branch, the sweep of a writer start would clear it — which is exactly
+        // the case this leg excludes, so no writer is ever started here.
+        let held = format!("{}999997", ids.xa_prefix);
+        // The same batch shape the paced writer runs, minus its resolve: a half-done branch,
+        // not a hand-written insert, so "the leftover's row never lands" means the batch was
+        // never applied rather than that some other statement was skipped.
+        let mut plant = xa575_branch(&held, 999995);
+        plant.pop(); // drop `XA COMMIT`: the crash landed here
+        let mut left = db.conn().await?;
+        for s in &plant {
+            exec(&mut left, s).await?;
+        }
+        // The state is *proven*, not asserted: this session is open on the server (a live
+        // CONNECTION_ID read back on that very session) and no session end is ever asked for.
+        let sess = scalar_i64(&mut left, "SELECT CONNECTION_ID()").await?;
+        let mut c = db.conn().await?;
+        if xa_recover_supported(&mut c).await? {
+            let ours = rows(&mut c, XA_RECOVER_STMT)
+                .await?
+                .into_iter()
+                .filter(|r| {
+                    r.last()
+                        .and_then(|d| d.as_deref())
+                        .is_some_and(|d| d.starts_with(&ids.xa_prefix))
+                })
+                .count();
+            ctx.log(format!(
+                "session {sess} holds '{held}' PREPARED and {XA_RECOVER_STMT} names {ours} \
+                     of our branches: whatever the sweep is, it cannot resolve this one"
+            ));
+        } else {
+            ctx.log(format!(
+                "{XA_RECOVER_STMT} is refused for this account, so the sweep is out of the \
+                     picture entirely and this leg must still pass — the redraw is the guarantee"
+            ));
+        }
+        // The writer's batch draws the very id the held branch carries. Before the fix this
+        // died on attempt 1 with XAER_DUPID; now the collision is a retryable code, the retry
+        // takes a fresh id, and the batch completes.
+        let txn = Txn {
+            label: "xa575_held".to_string(),
+            stmts: xa575_branch(&held, 999994),
+            rollback: false,
+            retry_duplicate: false,
+        };
+        let before = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut w = db.conn().await?;
+        run_txn(&mut w, &txn).await.context(
+            "a branch whose session the server has not ended must not kill the writer: the \
+                 redraw is what #575 rests on, and it has to hold when the sweep cannot reach the \
+                 leftover",
+        )?;
+        let retries = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        ensure!(
+            retries >= 1,
+            "the fixture never collided under '{held}' (session {sess} still open), so this \
+                 leg passed without testing the redraw it exists for"
+        );
+        ensure!(
+            count_where(&mut c, "items", "id = 999994").await? == 1,
+            "the writer's branch must apply exactly once, under a fresh id"
+        );
+        ensure!(
+            count_where(&mut c, "items", "id = 999995").await? == 0,
+            "the held branch's row must never land: nobody resolved it"
+        );
+        // And the half only this state can show: the leftover outlives the run's own cleanup
+        // and becomes reachable *when the server ends the session* — the writer's real crash
+        // path — where one resolve reaches it. Asserted by the server's answer, not claimed:
+        // while the session lived, the sweep could not name it; after the end, the rollback
+        // gets through (or it is already gone, 1397/XAER_NOTA, which holds nothing).
+        close_session(left, &mut c).await?;
+        match exec(&mut c, &format!("XA ROLLBACK '{held}'")).await {
+            Ok(()) => {}
+            Err(e) if matches!(server_code(&e), Some(1397)) => {}
+            Err(e) => return Err(e).context("clearing the branch once its session had ended"),
+        }
+        ctx.log(format!(
+            "survived the id held by open session {sess} after {retries} xa retries; the \
+                 leftover cleared only after that session ended"
+        ));
+        w.disconnect().await.ok();
+        c.disconnect().await.ok();
+        Ok(())
+    });
+}
+
+/// #575's other half: a crash forced mid-XA — the session is KILLED while the branch sits
+/// PREPARED between the acknowledged `XA PREPARE` and its `XA COMMIT` (the `SELECT SLEEP(3)`
+/// is the open window; the KILL lands only once the branch is visibly held on the server) —
+/// and the retry of the whole branch must still complete: exactly one row, no leftover, and
+/// the retry path taken.
+#[test]
+fn soak_xa_crash_after_prepare_retries_and_completes() {
+    scenario(
+        "soak_xa_crash_after_prepare_retries_and_completes",
+        |ctx| async move {
+            let seed = ctx.sub_seed("seed");
+            let db = ctx.new_db("soak_xa_crash").await?;
+            let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+            // Run-unique for the same reason as above: this leg's branch is left PREPARED on purpose
+            // and a KILL can land before its cleanup, so a fixed id would poison the next run.
+            let xid = format!("{}575-crash", ids.xa_prefix);
+            let mut stmts = xa575_branch(&xid, 999997);
+            let commit = stmts.pop().expect("the branch ends in its commit");
+            stmts.push("SELECT SLEEP(3)".to_string());
+            stmts.push(commit);
+            let txn = Txn {
+                label: "xa575_crash".to_string(),
+                stmts,
+                rollback: false,
+                retry_duplicate: false,
+            };
+            let mut w = db.conn().await?;
+            let tid: u64 = rows(&mut w, "SELECT CONNECTION_ID()")
+                .await?
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_deref())
+                .unwrap_or_default()
+                .parse()
+                .context("CONNECTION_ID() unreadable")?;
+            let before = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+            let h = tokio::spawn(async move { run_txn(&mut w, &txn).await });
+            // The crash window is open while the writer's own session sits in the `SELECT SLEEP(3)`
+            // that follows its acknowledged `XA PREPARE`: the statements go to one connection in
+            // order and `run_txn` awaits each, so seeing the sleep executing proves `XA PREPARE`
+            // was acknowledged and `XA COMMIT` has not run.
+            //
+            // READ-ONLY ON PURPOSE. The first version of this probe asked the question by *taking
+            // the id*: `XA START '<xid>'` from a second session, "refused ⇒ held". That is a
+            // mutation wearing a question's clothes. If the probe won the race at t≈0 it started
+            // the branch itself, the writer's `XA START` then met `1440/XAER_DUPID`, and — this
+            // being the fixed tree — the writer did what #575 now asks it to do: it drew a FRESH id
+            // and carried on. The probe kept asking about an id nobody would ever hold again, and
+            // the leg sat in `wait_until` until the scenario's own 900 s timeout took it
+            // (`soak_xa_crash_after_prepare_retries_and_completes ... FAILED after 900.0s: scenario
+            // timed out after 900s`, fence80, base seed 410248150338; it passed by timing on the
+            // four earlier runs, which is what made it worth catching). A probe that can steal the
+            // thing it waits for is not a probe, and the fix makes it faster as a side effect: a
+            // miss is no longer possible, so the window no longer has to be a race.
+            let pdb = db.clone();
+            let probe_tid = tid;
+            let retries_at_start = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(before));
+            wait_until(
+                "the branch to sit PREPARED on the server",
+                t_catchup(),
+                move || {
+                    let (d, t, r) = (pdb.clone(), probe_tid, retries_at_start.clone());
+                    async move {
+                        let mut c = d.conn().await?;
+                        // The same process-list view `session_ids` reads (performance_schema where
+                        // the server has it, information_schema otherwise), so this asks both
+                        // families the one question they both answer.
+                        let inside = session_ids(&mut c, &format!("ID = {t} AND COMMAND = 'Query' AND INFO LIKE '%SLEEP%'")).await?;
+                        if !inside.is_empty() {
+                            return Ok(true);
+                        }
+                        // The escape route the old probe could not see: a re-draw means someone
+                        // else held this id, and then this leg is no longer testing what it names.
+                        // Saying so now beats the 900 s silence.
+                        let now = XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+                        ensure!(
+                            now == r.load(std::sync::atomic::Ordering::Relaxed),
+                            "the writer re-drew its id before the crash window was observed: the \
+                             branch was held by someone other than this leg (xa retry counter moved \
+                             {now}) — the KILL would not land between PREPARE and COMMIT"
+                        );
+                        Ok(false)
+                    }
+                },
+            )
+            .await?;
+            // The crash itself: tear the session down under the open branch.
+            let mut k = db.conn().await?;
+            exec(&mut k, &format!("KILL {tid}"))
+                .await
+                .context("killing the session mid-branch")?;
+            h.await
+                .map_err(|e| anyhow::anyhow!("the crashed-branch task died: {e}"))?
+                .context("the retry after a mid-XA crash must complete")?;
+            let retries =
+                XA_ROLLED_BACK_RETRIES.load(std::sync::atomic::Ordering::Relaxed) - before;
+            ensure!(
+                retries >= 1,
+                "the crash did not reach the xa retry path at all"
+            );
+            let mut c = db.conn().await?;
+            ensure!(
+                count_where(&mut c, "items", "id = 999997").await? == 1,
+                "the crashed branch must be applied exactly once by the retry"
+            );
+            exec(&mut c, &format!("XA START '{xid}'"))
+                .await
+                .context("no branch may be left under the crashed id")?;
+            exec(&mut c, &format!("XA END '{xid}'")).await?;
+            exec(&mut c, &format!("XA ROLLBACK '{xid}'")).await?;
+            k.disconnect().await.ok();
+            c.disconnect().await.ok();
+            ctx.log(format!(
+                "mid-XA crash retried and completed ({retries} xa retries)"
+            ));
+            Ok(())
+        },
+    );
+}
+
+/// #575's privilege contract, pinned on the server itself (the #407 ruling: a leg that depends on
+/// a privilege proves the privilege is there). The sweep of
+/// `super::workload::sweep_prepared_xa_branches` gates on the answer `XA RECOVER` gives, so the
+/// grant that gates it is what this pins — and what it pins is what
+/// `tmp/lv-worker-fix-575-gate-probe.sh` **measured** on the grid's own pinned images (this repo's
+/// `docker/initdb` mounted the way `docker-compose.test.yml` mounts it), not what a manual says:
+///  - MySQL (8.0.46, 8.4.13 and 26.10.0 measured) gates `XA RECOVER` on the **dynamic**
+///    `XA_RECOVER_ADMIN`: revoking it makes the statement answer `ERROR 1401 (XAE03): XAER_RMERR`
+///    — the XA layer's refusal, which is why [`super::workload::xa_recover_supported`] reads 1401
+///    and not only `1227` — while revoking `SUPER` changes nothing. lv holds it because its global
+///    `GRANT ALL PRIVILEGES ON *.*` (`docker/initdb/01-lazyview.sql`, mirrored by
+///    `scripts/test-servers.sh`) carries the dynamic list: `SHOW GRANTS` prints `XA_RECOVER_ADMIN`
+///    among them, and that line is asserted here, not only the statement's effect.
+///  - MariaDB (10.11.20 measured) answers `XA RECOVER` with `RELOAD` **and** `SUPER` revoked, so
+///    this leg claims no gate on that family: it asserts the statement answers and that lv still
+///    holds the global grant the grid provisions, and says out loud that no privilege of the
+///    tested set gates the statement there — a green case must not imply a gate that is not there.
+///
+/// A server whose family says it must answer and does not is broken provisioning: named, never
+/// skipped. The sweep's own skip path exists for a run dialing an account that really lacks the
+/// privilege, and CI's `LAZYVIEW_TEST_STRICT=soak_xa_` refuses that skip outright (both directions
+/// are driven on a live server by `tmp/lv-worker-fix-575-redpriv-live.sh`).
+#[test]
+fn soak_xa_recover_privilege_is_provisioned() {
+    scenario(
+        "soak_xa_recover_privilege_is_provisioned",
+        |ctx| async move {
+            let db = ctx.new_db("soak_xa_priv").await?;
+            let mut c = db.conn().await?;
+            let ver = scalar(&mut c, "SELECT VERSION()")
+                .await?
+                .unwrap_or_default();
+            // Printed for the record on every flavor (the account the whole suite dials as), and
+            // parsed below: MySQL lists a dynamic privilege as its own `GRANT <priv> ON *.*` line.
+            let grants: Vec<String> = rows(&mut c, "SHOW GRANTS FOR CURRENT_USER()")
+                .await?
+                .into_iter()
+                .flat_map(|r| r.into_iter().flatten())
+                .collect();
+            for g in &grants {
+                ctx.log(format!("SHOW GRANTS FOR CURRENT_USER() [{ver}]: {g}"));
+            }
+            let has = |w: &str| {
+                grants
+                    .iter()
+                    .any(|g| g.to_ascii_uppercase().contains(&w.to_ascii_uppercase()))
+            };
+            // The leading `major.minor.patch` of VERSION(), taken as one run of digits and dots and
+            // then split on '.'. The first version of this line did
+            // `split(|ch| !ch.is_ascii_digit()).next()`, which yields only the FIRST group: every
+            // server looked like (major, 0, 0), so 8.4.13 compared as "below 8.0.29", the defensive
+            // pre-8.0.29 branch ran on the grid's MySQL flavors, and the two assertions below that
+            // name XA_RECOVER_ADMIN — the ones this leg exists to make — ran on nobody. The green
+            // that hid it was real (the statement answered, and lv does hold SUPER); the assertion
+            // that would have caught a revoked privilege was not. A version that will not parse now
+            // fails the leg instead of silently choosing the defensive branch.
+            let nums: Vec<u32> = ver
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+                .collect::<String>()
+                .split('.')
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            ensure!(
+                nums.len() >= 3,
+                "SELECT VERSION() answered {ver:?}, which does not start with a version triple; \
+                 this leg branches on that version and refuses to guess it"
+            );
+            let at = |i: usize| *nums.get(i).unwrap_or(&0);
+            let mariadb = ver.contains("MariaDB");
+            let dynamic_required = !mariadb && (at(0), at(1), at(2)) >= (8, 0, 29);
+            let recover = xa_recover_supported(&mut c).await?;
+            if dynamic_required {
+                ensure!(
+                    recover,
+                    "{ver} refuses XA RECOVER, and from 8.0.29 that statement needs the dynamic \
+                     XA_RECOVER_ADMIN (measured: revoking it answers ERROR 1401 (XAE03) \
+                     XAER_RMERR, which is what super::workload::xa_recover_supported reads). \
+                     lv holds it through its global GRANT ALL PRIVILEGES ON *.* \
+                     (docker/initdb/01-lazyview.sql, scripts/test-servers.sh), so this run is \
+                     dialing an account that is not the one the grid provisions"
+                );
+                ensure!(
+                    has("XA_RECOVER_ADMIN"),
+                    "{ver} answers XA RECOVER yet SHOW GRANTS does not name XA_RECOVER_ADMIN for \
+                     this account — the contract is pinned against the grant, not only its \
+                     effect: {grants:?}"
+                );
+            } else if mariadb {
+                // Measured on the grid's own image: the statement answers with RELOAD and SUPER
+                // both revoked, so NO privilege of the tested set gates it on this family and
+                // this leg claims none. What it pins is the provisioning the sweep runs on.
+                ensure!(
+                    recover,
+                    "{ver} refuses XA RECOVER, although measured on {ver} it answers even with \
+                     RELOAD and SUPER revoked: lv's global GRANT ALL PRIVILEGES ON *.* \
+                     (docker/initdb/01-lazyview.sql) should be leaving nothing it needs out"
+                );
+                ensure!(
+                    has("ALL PRIVILEGES"),
+                    "MariaDB: lv is expected to hold the global GRANT ALL PRIVILEGES ON *.* that \
+                     docker/initdb/01-lazyview.sql creates; SHOW GRANTS says {grants:?}"
+                );
+                ctx.log(
+                    "MariaDB: no gate claimed for XA RECOVER — the gate probe measured it \
+                     answering with RELOAD and SUPER both revoked",
+                );
+            } else {
+                // MySQL below 8.0.29 asked SUPER. No grid flavor runs this branch (8.0.46 is the
+                // floor): defensive, for a server set that adds an old one. The version parse above
+                // is what decides this branch, so it is asserted rather than assumed.
+                ensure!(
+                    has("SUPER") || has("ALL PRIVILEGES"),
+                    "{ver} (< 8.0.29) gates XA RECOVER on SUPER, which lv must hold \
+                     (GRANT ALL PRIVILEGES in docker/initdb/01-lazyview.sql): {grants:?}"
+                );
+                ensure!(
+                    recover,
+                    "{ver} (< 8.0.29) refuses XA RECOVER although lv holds SUPER; from 8.0.29 the \
+                     gate is the dynamic XA_RECOVER_ADMIN instead, and this branch only applies \
+                     below it — either the version did not parse as it reads, or an old server is \
+                     in a set it does not belong to: {grants:?}"
+                );
+            }
+            ctx.log(format!(
+                "XA privilege contract ok on {ver}: XA RECOVER answered, dynamic privilege \
+                 required = {dynamic_required}"
+            ));
+            Ok(())
+        },
+    );
+}
+
+/// #575's cleanup: the paced writers sweep the PREPARED branches their **own** run left on
+/// the server (the id prefix carries the pid and the run's nonce, so a live branch of a
+/// concurrent scenario is never theirs to touch). A remnant is forged the way a chaos crash
+/// leaves one, the writers start, and the remnant — branch and table entry — must be gone
+/// with its row rolled back, never committed. `XA RECOVER` is the privilege-gated statement here
+/// (MySQL from 8.0.29 asks the dynamic `XA_RECOVER_ADMIN`, which lv's global ALL PRIVILEGES
+/// carries; measured on MariaDB 10.11.20 nothing in the tested set gates it), so an account the
+/// server refuses reads the sweep as a visible skip: there the writers still run (a remnant cannot
+/// hurt them — ids are never re-drawn) and this leg skips honestly, while
+/// `soak_xa_recover_privilege_is_provisioned` fails by name in the same run.
+///
+/// Whose cleanup this is, plainly, because the distinction has already cost this PR a wrong
+/// acceptance bar: the sweep is [`super::workload::sweep_prepared_xa_branches`], called by
+/// [`super::soakwork::PacedWriters::start`] — **test harness**, `tests/common/`. The product has
+/// no XA sweep and needs none: no lazyview code ever reads `XA RECOVER`, and an id the server still
+/// holds is not the writer's problem any more once every attempt draws a fresh one. The `listed`
+/// and `cleared` counters this leg asserts on are therefore this harness reporting on itself
+/// ([`super::soakwork::PacedWriters::swept_at_start`]), which is the only honest thing for them to
+/// be: a leg cannot audit a product behavior that does not exist.
+#[test]
+fn soak_xa_writer_start_sweeps_prepared_remnants() {
+    scenario(
+        "soak_xa_writer_start_sweeps_prepared_remnants",
+        |ctx| async move {
+            let seed = ctx.sub_seed("seed");
+            let db = ctx.new_db("soak_xa_sweep").await?;
+            let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+            let mut probe = db.conn().await?;
+            if !xa_recover_supported(&mut probe).await? {
+                ctx.skip(
+                    "XA RECOVER is refused for this account: without the privilege that gates \
+                     it the sweep has no way to list the branches, so it cannot be proven here",
+                );
+                return Ok(());
+            }
+            let forged = format!("{}999999", ids.xa_prefix);
+            let mut left = db.conn().await?;
+            for s in [
+            format!("XA START '{forged}'"),
+            "INSERT INTO items (id, entity_id, grp, qty, price, label) VALUES (999996, 1, 1, 1, 1.00, NULL)".to_string(),
+            format!("XA END '{forged}'"),
+            format!("XA PREPARE '{forged}'"),
+        ] {
+            exec(&mut left, &s).await?;
+        }
+            // The crash has to be the server's kind of crash, not a pooled drop. `Conn::disconnect`
+            // returns once `COM_QUIT` is written on *our* side; the server ends the session after
+            // that, on its own thread — and MariaDB keeps a PREPARED branch attached to the session
+            // that prepared it until it does, so `XA RECOVER` lists nothing while that session
+            // lives. main pins exactly this in
+            // `xa_branch_resolves_elsewhere_once_its_session_ends` and ends the session through
+            // [`close_session`] for it; MySQL detaches at `XA PREPARE` instead when
+            // `xa_detach_on_prepare` is on. A crash has two shapes and this leg is the one the
+            // sweep can reach: the server HAS ended the session, which is what `close_session`
+            // produces (a writer whose process died ends up here too, once the server times the
+            // half-open session out). The other shape — the session the server has *not* ended, so
+            // the branch is attached and `XA RECOVER` names nothing — is pinned by
+            // `soak_xa_retry_survives_a_branch_its_session_still_holds`, where no sweep can help and
+            // the redraw carries the run. The `listed 0` this leg reported on mariadb1011 was the
+            // fixture holding its own branch hostage, not a sweep that swept nothing. Bounded wait
+            // (30 s), no sleep.
+            close_session(left, &mut probe).await?;
+            // Writer start IS the sweep: PacedWriters::start resolves the branches under
+            // `ids.xa_prefix` and awaits that before it returns, so what the probe below reads is
+            // the state a writer start leaves rather than a race with a spawned task.
+            let mut wr = PacedWriters::start(&db, &ids, seed, 2, soak_rate()).await?;
+            // The start is awaited *through* the sweep, so what it saw is evidence here rather
+            // than an assumption: it must have listed the remnant this test forged (under the
+            // run's own prefix) and resolved everything it listed. Asserting on the report is what
+            // tells "the sweep cleared it" apart from "the sweep never got there" — which is
+            // exactly how this leg first failed (3 pass/1 fail on mariadb1011: the sweep was still
+            // queued inside the writer's task while the probe below ran).
+            let swept = wr.swept_at_start();
+            let seen = swept.summary(&ids.xa_prefix);
+            ctx.log(format!("writer start swept: {seen}"));
+            ensure!(
+                !swept.refused,
+                "the sweep says XA RECOVER was refused although xa_recover_supported answered yes \
+                 for this account: {seen}"
+            );
+            ensure!(
+                swept.listed >= 1 && swept.cleared == swept.listed,
+                "the writer start did not clear the remnant it was given: {seen}"
+            );
+            let wrote = wr.pause().await?;
+            ctx.log(format!(
+                "writers started and paused after {wrote} txns; probing the remnant"
+            ));
+            // Gone: the id answers `XA START` again instead of XAER_DUPID…
+            exec(&mut probe, &format!("XA START '{forged}'"))
+                .await
+                .context("the writer start must have swept the prepared remnant")?;
+            exec(&mut probe, &format!("XA END '{forged}'")).await?;
+            exec(&mut probe, &format!("XA ROLLBACK '{forged}'")).await?;
+            // …and it was ROLLBACKed, not committed: the remnant's row never lands.
+            ensure!(
+                count_where(&mut probe, "items", "id = 999996").await? == 0,
+                "the swept remnant committed its row"
+            );
+            probe.disconnect().await.ok();
+            Ok(())
+        },
+    );
 }
 
 /// The `(rows, hash)` fingerprint of every soak table of `db`, in [`SOAK_TABLES`] order.
@@ -377,7 +974,7 @@ async fn soak_run(
 
     let n_writers = soak_writers();
     let per_writer = ((usize::try_from(soak_rate()).unwrap_or(1)) / n_writers).max(1) as u32;
-    let mut writers = PacedWriters::start(&db, &ids, seed, n_writers, per_writer);
+    let mut writers = PacedWriters::start(&db, &ids, seed, n_writers, per_writer).await?;
     let began = Instant::now();
     let deadline = began + Duration::from_secs(u64::from(minutes) * 60);
     let mut next_check = began + Duration::from_secs(check_s);
