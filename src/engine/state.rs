@@ -181,7 +181,7 @@ impl Engine {
 
     /// A failed metadata statement: connection-class errors heal the connection and are retried
     /// later, and so does a statement whose endpoint stopped answering (#549: the connection was
-    /// given up, see [`SourceConn`]); anything else (a changed epoch, a statement the server
+    /// given up, see [`RoleConn`]); anything else (a changed epoch, a statement the server
     /// refuses) is fatal. The error is logged whole, so the line names a silence as such.
     pub(super) async fn meta_failed(&mut self, e: anyhow::Error, what: &str) -> Result<()> {
         if !self.meta.gone(&e) {
