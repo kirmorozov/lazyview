@@ -777,7 +777,7 @@ fn sigstop_takeover(mid_statement: bool) {
 /// `WHERE`, exactly as for the position save above it.
 #[test]
 fn m2_touch_refreshed_matches_no_row() {
-    scenario("m2_touch_refreshed_matches_no_row", move |ctx| async move {
+    scenario("rec_m2_touch", move |ctx| async move {
         let seed = ctx.sub_seed("m2-touch");
         let (db, views) = setup(&ctx, "rec_m2_touch", seed, true).await?;
         let mut table = Table::default();
@@ -902,7 +902,7 @@ fn m2_touch_refreshed_matches_no_row() {
         old.resume()?;
         const STOPPED: &str = "the replaced instance to stop writing";
         if let Err(err) = wait_until(STOPPED, T_FENCE, || {
-            let (old, gated) = (&old, held_gate(&meta_link));
+            let (old, ctx, gated) = (&old, ctx.clone(), held_gate(&meta_link));
             async move {
                 gated?;
                 if !engineproc::pid_alive(old.pid()) {

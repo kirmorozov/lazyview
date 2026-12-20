@@ -981,7 +981,8 @@ fn reg_touch_refreshed_writes_only_while_its_epoch_is_current() {
             .await?;
             // `ORDER BY name, target` puts them where the indices below name them.
             async fn stamps(c: &mut mysql_async::Conn) -> Result<Vec<Vec<Option<String>>>> {
-                rows(
+                // `common::rows`, not this binary's `rows` (the MV oracle's reader).
+                common::rows(
                     c,
                     "SELECT CAST(`name` AS CHAR), CAST(`target` AS CHAR), \
                      CAST(`refreshed_at` AS CHAR), CAST(`updated_at` AS CHAR) \
