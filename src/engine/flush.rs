@@ -879,7 +879,10 @@ impl Engine {
             }
             if together && !self.slots.is_empty() {
                 let t1 = Instant::now();
-                self.refresh_all_live().await;
+                // Once per flush, so the heap (`engine::on_heap`, `clippy.toml`'s `future-size-
+                // threshold`): the merged boundary and the sweep's whole-read pricing grew this
+                // future past the limit, and boxing changes nothing but where the frame lives.
+                on_heap(|| self.refresh_all_live()).await;
                 slow.push((t1.elapsed(), "refresh (all views, from)", 0));
             }
             let t1 = Instant::now();
