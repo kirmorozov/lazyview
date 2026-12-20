@@ -199,6 +199,30 @@ impl Lag {
     pub(super) fn out_of_tries(&mut self, over: bool) -> bool {
         std::mem::replace(&mut self.last_try, over) && over
     }
+
+    /// Takes the attempt that [`Engine::lag_build`] counted back: this engine refused it itself
+    /// ([`BuildDone::not_tried`]), so it says nothing about the target. The next one is a last attempt
+    /// again, at the pace this one was given.
+    pub(super) fn not_tried(&mut self) {
+        self.failures = self.failures.saturating_sub(1);
+        self.last_try = false;
+    }
+}
+
+/// The source is back after `away`, and that time is not the targets' to answer for: while nothing can be
+/// read nothing more is held back for them, and where source and target are one server the target could
+/// not have taken anything either. So every [`Lag::held_since`] moves on by it, and after a maintenance
+/// a target has as much of the bound left as before.
+///
+/// By the time away, never to `now`: a source that reconnects often must not keep a target for ever that
+/// is gone for good.
+///
+/// Cost (guard R3): one pass over the lag entries per reconnect of the binlog stream, nothing per event.
+pub(super) fn source_was_away(slots: &mut [Slot], away: Duration, now: Instant) {
+    let live = slots.iter_mut().filter_map(|s| s.live.as_mut());
+    for g in live.flat_map(|l| l.lag.values_mut()) {
+        g.held_since = (g.held_since + away).min(now);
+    }
 }
 
 /// Lowers `floor` to `p` when that is a known position older than it.
@@ -3063,6 +3087,45 @@ pub(super) mod tests {
         );
         g.all = true;
         assert!(!g.out_of_tries(true), "the target took a build meanwhile");
+    }
+
+    /// The time in which the source was away is not the target's: both stages of the bound read the clock
+    /// it is taken out of. A source that comes and goes takes out its own gaps only, so a target that is
+    /// gone for good still reaches the bound.
+    #[test]
+    pub(crate) fn the_time_the_source_was_away_does_not_count_against_a_target() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let secs = Duration::from_secs;
+        let now = Instant::now() + secs(10_000);
+        let held = |since: Instant, gaps: &[(u64, Duration)]| {
+            let mut l = live(&p, false, None);
+            let mut g = lag(("binlog.000003", 100), false);
+            g.held_since = since;
+            l.lag.insert("t1".to_string(), g);
+            let mut slots = [slot(None, None), slot(Some(l), None)];
+            for (back, away) in gaps {
+                source_was_away(&mut slots, *away, now - secs(*back));
+            }
+            now - slots[1].live.as_ref().unwrap().lag["t1"].held_since
+        };
+        let hour = secs(3600);
+        assert_eq!(
+            held(now - 2 * hour, &[(0, hour)]),
+            hour,
+            "behind for two hours, one of them a maintenance"
+        );
+        assert_eq!(
+            held(now - secs(5), &[(0, hour)]),
+            secs(0),
+            "behind since the server went: the whole bound is before it, and no more than that"
+        );
+        // Connected for a second, away for a second, for an hour.
+        let flaps: Vec<_> = (0..1800).map(|i| (3598 - 2 * i, secs(1))).collect();
+        assert_eq!(
+            held(now - hour, &flaps),
+            hour / 2,
+            "its own gaps, not all of it"
+        );
     }
 
     /// #855: a whole-view ask that came while the build ran ends the debt as well, and is handed to the

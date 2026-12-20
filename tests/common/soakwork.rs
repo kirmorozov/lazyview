@@ -1891,6 +1891,7 @@ mod tests {
         assert_eq!(SoakIds::fresh(&c), 9);
         assert_eq!(SoakIds::max(&c), 9);
     }
+
     /// The steady tables of a long run, far into it: the writers work on the kept ids only, a batch of
     /// them deletes behind those and never one of them, and the same seed writes the same statements.
     /// Without the switch no batch retires anything, so every other user of the mix is as it was.
@@ -1954,5 +1955,76 @@ mod tests {
             assert!(s.contains(&behind), "expected `{behind}` in `{s}`");
         }
         assert!(retired(&mut late(false)).is_empty());
+    }
+
+    /// #247's own line: `items_txn` got the block form right for #229, but the `links` fan-outs
+    /// kept the `fetch_add(n) + 1` shape until #493's red (`chaos_refresh_failing_while_ready_is_visible`,
+    /// run 46947233396: `hammer(1)` died on `ERROR 1062 Duplicate entry '1-36-8140' for key
+    /// 'links.PRIMARY'`). This reproduces that duplicate key from the allocator outwards, at the
+    /// sizes of the scenario that hit it (`FANOUT` 8 000, the top-up `FANOUT / 4`) and with the one
+    /// detail that turns a reissued `seq` into a KEY violation rather than a repeated number: both
+    /// sides write `src_id 1` — the fan rows are `(1, dst, seq, 'fan')`, `hammer(1)`'s link arm is
+    /// `(1, dst, seq, …)` — so the writer collides whenever its `dst` is the dst of the row the
+    /// reissued seq belongs to. In CI that draw (1 in `seed_entities`) was what made the flake
+    /// rare; here the writer's first `dst` is fixed to exactly that row, so the boundary is crossed
+    /// every run and the red never depends on a draw. Run this test on a tree whose
+    /// `SoakIds::reserve` adds the `+ 1` back and its first assert fails (the red is quoted in the
+    /// PR that carries it); on the verbatim `fetch_add` the hands are disjoint and the boundary
+    /// hand is the block's last seq + 1, which is what the second assert pins.
+    ///
+    /// Audit (the second ask of #247): no block reservation outside `reserve` is left. Every
+    /// `fetch_add` in `tests/` (`git grep -n 'fetch_add' tests/`) is `reserve` itself, a single-step
+    /// id counter (`SoakIds::fresh`, `workload.rs`'s `Ids::fresh`, `mod.rs`'s `engine_seq`,
+    /// `toxi.rs`'s port and toxic counters, `engineproc.rs`'s proc counter), or a counter that is
+    /// not an id at all (`chaos.rs`'s `polls`, `workload.rs`'s XA-retry tally, `recovery.rs`,
+    /// `regressions.rs`, `generated_facts.rs`, `binlog_stream.rs`, `public_surface.rs`,
+    /// `supervisor.rs`). The one other block of ids is `chaos_recovery.rs`'s `burst`, which reserves
+    /// `BURST_SEQ.fetch_add(n)` VERBATIM on a counter of its own and writes the rows `base..base + n`.
+    #[test]
+    fn link_seq_fan_block_and_hammer_never_share_a_primary_key() {
+        // The sizes of `refresh_failing_while_ready` (tests/chaos.rs). `ENTITIES` is chosen so the
+        // fan's LAST row is `(1, 36, …)` — the primary key of the CI red, `1-36-8140` — which is
+        // the row the boundary hand must not be handed back: (8_000 - 1) % (ENTITIES - 1) + 2 = 36.
+        const FANOUT: i64 = 8_000;
+        const TOP_UP: i64 = FANOUT / 4;
+        const ENTITIES: i64 = 46;
+        // A `link_seq` past the seed's rows: the seed leaves the counter on the next free seq.
+        let seq = AtomicI64::new(1_000_001);
+        // Every `links` primary key the scenario writes, as the two sides write it.
+        let mut keys: Vec<(i64, i64, i64)> = Vec::new();
+
+        // 1. The fan-out: ONE reserved block of `FANOUT` rows, all with `src_id 1` and the dst
+        //    the scenario gives them, `(k % (entities - 1)) + 2`.
+        let from = SoakIds::reserve(&seq, FANOUT);
+        let fan = |k: i64| (1i64, (k % (ENTITIES - 1)) + 2, from + k);
+        keys.extend((0..FANOUT).map(fan));
+        let last = fan(FANOUT - 1); // the seq the `+ 1` shape left the counter holding
+
+        // 2. The paced writer, `hammer(1)`'s link arm. Its first hand is the boundary hand: the
+        //    `+ 1` shape handed it `last`'s seq, and its dst is fixed to `last`'s dst, so that
+        //    hand would repeat `last`'s primary key exactly as the CI red did.
+        let mut hands = vec![(1i64, last.1, SoakIds::fresh(&seq))];
+        hands.extend((0..TOP_UP).map(|k| (1, (k % (ENTITIES - 1)) + 2, SoakIds::fresh(&seq))));
+        keys.extend(hands.iter().copied());
+
+        // 3. The top-up block the scenario inserts while it waits for the failure streak.
+        let top_up = SoakIds::reserve(&seq, TOP_UP);
+        keys.extend((0..TOP_UP).map(|k| (1, (k % (ENTITIES - 1)) + 2, top_up + k)));
+
+        let uniq: std::collections::HashSet<(i64, i64, i64)> = keys.iter().copied().collect();
+        assert_eq!(
+            uniq.len(),
+            keys.len(),
+            "a paced writer was handed a `links` primary key a fan-out row already used — \
+             ERROR 1062 on links.PRIMARY (#247's shape: the block reserved `fetch_add(n) + 1`)"
+        );
+        // The same rule seen from the block's side: the hand that follows a reserved block starts
+        // one past its last seq, so nothing between them can ever meet on a row.
+        assert_eq!(
+            hands[0].2,
+            from + FANOUT,
+            "the first paced hand is not the seq after the reserved block: the block's last seq \
+             is back in the range `fresh` hands out (#247)"
+        );
     }
 }

@@ -437,7 +437,22 @@ PostgreSQL-as-source logical-replication smoke), `pgsrc_resume` (the resume guar
 walsender client and the source-floor refusal included — and check each answer against a second,
 ordinary SQL reading of the same fact from the same server: `systemid` against `pg_control_system()`,
 `timeline` against the timeline prefix of `pg_walfile_name(pg_current_wal_lsn())`, and `xlogpos`
-bracketed by two `pg_current_wal_lsn()` readings around the session. The second leg then drives
+bracketed by two `pg_current_wal_flush_lsn()` readings around the session — the flush end is the end
+`IDENTIFY_SYSTEM` answers with (PostgreSQL's `IdentifySystem()` prints `GetFlushRecPtr()`) and the
+end that only moves forward, while the write end `pg_current_wal_lsn()` prints is no bound for it:
+WAL reaches the operating system before it reaches the platter, and PostgreSQL leaves such a written
+tail unflushed until `wal_writer_flush_after` bytes accumulate or `wal_writer_delay` passes. So the
+leg drives that tail on purpose before it opens the session — a second session inserts inside one
+transaction that is never committed and is rolled back at the end, and the driving loop's condition
+is the server's own pair of ends, read in one statement, with a round bound that FAILS the leg when
+the ends never separate. The bracket this leg replaced read the WRITE end, and #867 went red on it
+88 bytes under a write end that had not moved: a server in order, not a server disagreeing with
+itself. So the bracket is now checked with the two ends apart — the leg asserts `flush <= write` at
+both readings, so a helper that read one end twice cannot pass, and `flush < write` at the first, so
+a leg that quietly stopped driving says so here instead of going green having measured nothing.
+Reading a replication position from the flush end is the suite's convention: `pgsrc_cursor`,
+`pgsrc_metrics` and `pgsrc_slot` read theirs from `pg_current_wal_flush_lsn()` too. The second leg
+then drives
 `verdict` on those live facts: the identity the server just printed goes on, one digit changed in it
 stops naming both clusters, a saved timeline above the server's stops with no branch point to name,
 and a cursor carrying no identity stops naming the row that has to save one
@@ -1051,8 +1066,10 @@ step `src/main.rs` reads 0 %.
 * `ghcr.io/kirmorozov/lazyview` is based on `gcr.io/distroless/static-debian12:nonroot`, pinned by
   digest in the `Dockerfile`. It has no shell and no package manager. It includes tzdata
   (`/usr/share/zoneinfo`) and the Debian CA bundle; lazyview does not use the bundle (see
-  [TLS](configuration.md#tls)). `/lazyview` is a static musl binary. One multi-arch image covers
-  `linux/amd64` and `linux/arm64`.
+  [TLS](configuration.md#tls)). `/lazyview` is a static musl binary. The release musl binary uses
+  mimalloc as its global allocator (musl-only dependency, `src/main.rs`) so freed memory is
+  returned to the OS: musl's own allocator keeps freed pages (#868). glibc builds and the library
+  use the system allocator. One multi-arch image covers `linux/amd64` and `linux/arm64`.
 * It runs as `65532:65532` (`nonroot`) with `ENTRYPOINT ["/lazyview"]`, exposes port 8080 and has
   `HEALTHCHECK ["/lazyview", "healthcheck"]` (every 30 s). It writes no files.
 * Tags:

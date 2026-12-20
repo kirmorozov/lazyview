@@ -33,7 +33,9 @@
 //!   on, in the PR body of `pgsrc-pgdatum`; pinned by `alloc_measure`.
 //! - **Per transaction**: one [`Open`] — the `u32` transaction id and the `u64` position its changes
 //!   end at — stored on the reader, plus the one small `String` the commit's cursor renders to
-//!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text), plus the id pushed
+//!   ([`super::slot::cursor_text`]: the LSN alone, the flavor's canonical text — the cluster identity
+//!   a persisted position also carries is added at the save, by
+//!   [`PgReader::cursor_at`], on the flush's cadence and not this one), plus the id pushed
 //!   once onto the fence's batch and one test whether that is full ([`super::fence`], S3a — dropped
 //!   again when a snapshot proves it visible). That is the whole of what knowing the xid costs: per *transaction*,
 //!   never per row.
@@ -59,11 +61,13 @@
 //!   PostgreSQL arm still refuses [`PgItem::Row`] rather than feeding it: `feed_rows` is the MySQL
 //!   family's shape, and the feed that carries a `RowImage::Pg` to it is PR S2j. This layer resolves
 //!   a relation, reads cells, and never applies anything.
-//! - **Resuming from a saved position**: landed with PR S3c. The caller says where it is
-//!   ([`Config::resume_from`]), [`super::slot::admission`] decides — before `START_REPLICATION` — whether
-//!   that stream may start at all (a lost, gone or recreated slot is one clean stop, never a resume and
-//!   never a rebuild), and [`PgReader::flush_and_ack`] puts each flush's ack behind its durable save.
-//!   Feeding the rows is still the row above.
+//! - **Resuming from a saved position**: landed with PR S3c, and PR H3 added the half it left for
+//!   itself. The caller says where it is ([`Config::resume_from`], which carries the whole saved
+//!   cursor, not the LSN alone), and two gates answer before `START_REPLICATION`, in this order:
+//!   [`super::resume::verdict`] on the cluster the saved cursor names versus the server this session
+//!   is connected to, then [`super::slot::admission`] on the slot row. Each is one function with one
+//!   call site, both are in [`PgReader::connect`], and a stop by either is one clean `Err` line with
+//!   nothing created, moved, dropped or rebuilt. Feeding the rows is still the row above.
 //! - **The publication**: S2d's preflight creates and checks it; this layer only names it.
 
 use anyhow::{anyhow, Context, Result};
@@ -140,9 +144,23 @@ pub enum PgItem {
     ///
     /// `end` is the number to hand [`PgReader::acknowledge`] — the end of the commit record, the only
     /// position that is safe to release WAL up to; `cursor` is the same position in the text the
-    /// metadata tables store. Both are carried because the engine needs the text for
-    /// `materialized_views.source_cursor` and the number for the protocol, and rendering it here
-    /// keeps [`crate::pgsrc::slot::cursor_text`] the only definition of that text.
+    /// metadata tables store (`0/1C298628`, the flavor's canonical LSN). Both are carried because the
+    /// engine needs the text for its boundary and `materialized_views.source_cursor` and the number
+    /// for the protocol, and rendering it here keeps
+    /// [`crate::source::postgres::cursor`]'s grammar the only definition of that text.
+    ///
+    /// **The cluster identity is NOT in this text, and that is a type fact rather than a style
+    /// choice.** `[g=…]` is a `Cursor`'s carried field, not part of its coordinate:
+    /// [`crate::source::postgres::cursor::normalize`] reads `file` as an LSN and answers **no position
+    /// at all** for a text that is not one, so a `cursor` carrying `[g=…]` here would become an empty
+    /// position the moment the core built a `Cursor` from this item's pair — a stream that applied
+    /// thousands of transactions and saved none of them. The identity is added where the MySQL
+    /// family adds its GTID set, at the save, by the wiring that builds the `Cursor`:
+    /// [`PgReader::cursor_at`] renders exactly the text that belongs in `binlog_cursor`, from the
+    /// facts this session read once at connect. A position persisted without it is a position no
+    /// guard can attribute to a server, and the resume that follows stops as
+    /// [`super::resume::ServerIdentity::Unproven`] — which is the wiring's failure to call
+    /// [`PgReader::cursor_at`], and [`super::resume`]'s lib test pins both halves of the round trip.
     Commit { end: u64, cursor: String },
     /// A `TRUNCATE` of one or more relations, which pgoutput reports as its own record in a
     /// transaction of its own.
@@ -179,8 +197,9 @@ pub enum PgItem {
     Other,
 }
 
-/// The transaction the stream is inside: the two values its `Begin` carried, which a commit's cursor
-/// and PR S3c's fence are built from. One per open transaction, on the reader.
+/// The transaction the stream is inside: the two values its `Begin` carried, which a `Commit` is
+/// checked against (a commit with no `Open` behind it is a cut stream, refused rather than
+/// rendered) and PR S3c's fence is built from. One per open transaction, on the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Open {
     /// The server's transaction id. What the engine's per-transaction state keys on; storing it here
@@ -198,8 +217,8 @@ impl PgItem {
     /// than lines inside [`PgReader::next_item`]: the tests of this module pin the contract — the
     /// order, what each item carries, what is refused — with no server in sight.
     ///
-    /// `open` is the transaction the stream is inside, updated as the boundaries pass: a `Commit`'s
-    /// cursor is rendered against the `Begin` that opened the transaction it closes.
+    /// `open` is the transaction the stream is inside, updated as the boundaries pass: a `Commit` is
+    /// only a resume point if a `Begin` opened the transaction it closes.
     fn from_event(event: Event, open: &mut Option<Open>) -> Result<Option<Self>> {
         match event {
             Event::Begin { xid, final_lsn } => {
@@ -224,7 +243,10 @@ impl PgItem {
                 );
                 Ok(Some(PgItem::Commit {
                     end,
-                    cursor: crate::pgsrc::slot::cursor_text(end),
+                    // The coordinate's text only — the carried identity belongs to the saved `Cursor`
+                    // and the save adds it ([`PgReader::cursor_at`], and [`PgItem::Commit`] for why
+                    // putting it here would lose the position outright).
+                    cursor: super::slot::cursor_text(end),
                 }))
             }
             Event::Heartbeat { wal_end } => Ok(Some(PgItem::Heartbeat { wal_end })),
@@ -439,6 +461,12 @@ pub struct PgReader {
     /// [`PgReader::observe_slot`] — never on the per-event path, which is what keeps the crossing
     /// at one line per change of state instead of one per measurement.
     keep_size: KeepSize,
+    /// The cluster this stream is reading: the identity its own walsender session answered at
+    /// connect ([`PgReader::connect`], one `IDENTIFY_SYSTEM` for the whole life of the stream). It is
+    /// both sides of one stream in one place: the facts the identity gate judged the saved cursor
+    /// against, and the facts [`PgReader::cursor_at`] renders every persisted position with — so the
+    /// claim a run resumes on and the claim this run wrote cannot be about different servers.
+    identity: super::resume::ClusterIdentity,
 }
 
 /// What the engine publishes about this stream's slot, in the one pass that flushes (PR S2i).
@@ -482,7 +510,7 @@ pub struct SlotLag {
 /// following the slot loses every change between the saved cursor and the slot's point and leaves the
 /// views wrong while they report themselves fresh, and an arm that reads as "I don't care" is how it
 /// comes back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeFrom {
     /// The caller has no saved position — this is the first stream this instance opens from this
     /// slot. [`PgReader::connect`] then makes the slot if the server has none ([`Slot::create`],
@@ -491,14 +519,21 @@ pub enum ResumeFrom {
     /// SNAPSHOT 'export'` in [`super::build`] makes that pair, and a stream that follows a build has
     /// a position to name and so comes under [`Self::Saved`].
     FirstStream,
-    /// The position the views durably applied — the engine's `persisted_at`, the number its
-    /// `persist_position` wrote to the meta store, in the same form [`super::slot::cursor_text`]
-    /// renders for `materialized_views.source_cursor`. This arm **never creates a slot**: the server
-    /// is asked what it has, and [`super::slot::admission`] decides whether the stream may start from
-    /// it at all. A saved `0` is a position claim (`0/0` is no PostgreSQL stream's position), so this
-    /// arm stops on it rather than treating it as "nothing saved"; a run that means "no position"
-    /// says so with [`Self::FirstStream`].
-    Saved(u64),
+    /// The position the views durably applied **and the cluster the saved cursor says wrote it**:
+    /// the engine's `persisted_at` plus the `[g=…]` field its `persist_position` stored beside it,
+    /// read out of the stored cursor by [`super::resume::saved`] — this arm carries the whole
+    /// [`super::resume::Saved`], because a resume that hands the guard only the LSN is a resume the
+    /// guard cannot check.
+    ///
+    /// This arm **never creates a slot**: the server is asked what it has, and the two gates in
+    /// [`PgReader::connect`] decide whether the stream may start from it at all —
+    /// [`super::resume::verdict`] first (is this the cluster the cursor names), then
+    /// [`super::slot::admission`] (is the slot still there, and at or behind the position). A saved
+    /// `0` is a position claim (`0/0` is no PostgreSQL stream's position), so the slot gate stops on
+    /// it rather than treating it as "nothing saved"; a run that means "no position" says so with
+    /// [`Self::FirstStream`]. A cursor that carries no identity at all stops too, as
+    /// [`super::resume::ServerIdentity::Unproven`] — nothing was recorded to check.
+    Saved(super::resume::Saved),
 }
 
 /// What one PostgreSQL flush cost or bought, as [`PgReader::flush_and_ack`] answered it (PR S3c).
@@ -539,8 +574,10 @@ pub struct Config<'a> {
     /// How often to tell the server what we have durably read.
     pub status_interval: std::time::Duration,
     /// Where the stream is asked to start, and what the reader may therefore do to the slot: see
-    /// [`ResumeFrom`]. This is the number [`super::slot::admission`] compares the slot's
-    /// `confirmed_flush_lsn` against before `START_REPLICATION` — one gate, one call site.
+    /// [`ResumeFrom`]. For [`ResumeFrom::Saved`] this is the whole saved cursor — the number
+    /// [`super::slot::admission`] compares the slot's `confirmed_flush_lsn` against, and the carried
+    /// identity [`super::resume::verdict`] compares the session's own `IDENTIFY_SYSTEM` answer
+    /// against. Both run before `START_REPLICATION`, one function and one call site each.
     pub resume_from: ResumeFrom,
 }
 
@@ -548,25 +585,43 @@ impl PgReader {
     /// Opens both sessions and starts streaming, or stops with the operator's line — and leaves the
     /// slot exactly as it found it either way.
     ///
-    /// **The gate.** [`super::slot::admission`] is the one function that decides whether a stream may
-    /// start from a saved cursor, and this is its one call site: it runs on a read of
-    /// `pg_replication_slots` *before* `START_REPLICATION`, because the server cannot be trusted to
-    /// say no — a logical stream is restored at the greater of the position asked for and the slot's
-    /// own `confirmed_flush_lsn` ([`super::transport::ReplicationStream::open_at`]), so a position
-    /// behind the slot's is silently moved forward and a slot that is lost, gone, or advanced past the
-    /// saved cursor would deliver a silently short stream and views that report themselves fresh. Every
-    /// stop returns one `Err` whose message is [`super::slot::ResumeVerdict::message`]: the slot, the
-    /// server's own word, the positions, and the play. A stop creates, advances and drops nothing,
-    /// rebuilds nothing, and leaves the views and the saved cursor where they were. A later
-    /// server-identity check (another cluster, a diverged timeline: PR H3's) belongs IN FRONT of this
-    /// call, not beside it (lv-super's ruling of 2026-12-15, so that the two can never disagree).
+    /// **The two gates, in this order, both before `START_REPLICATION`.** A saved cursor is a claim
+    /// about a *server* and about a *slot*, and the two are asked of two different places:
+    ///
+    /// 1. [`super::resume::verdict`] — the cluster the saved cursor's `[g=…]` field names, against
+    ///    what THIS session's `IDENTIFY_SYSTEM` answered (`IDENTIFY_SYSTEM` is the one command only
+    ///    the server itself can answer, and the session is the one this stream will stream on: the
+    ///    facts the guard judges and the facts the stream then saves can therefore never come from
+    ///    different servers). Another cluster, or a position on a branch this server's history file
+    ///    does not cover, is a stop; so is a cursor that carries no identity at all.
+    /// 2. [`super::slot::admission`] — the slot's row: lost, gone, or advanced past the saved
+    ///    position. It runs second, IN FRONT of nothing but its own reads, because the server cannot
+    ///    be trusted to say no — a logical stream is restored at the greater of the position asked
+    ///    for and the slot's own `confirmed_flush_lsn`
+    ///    ([`super::transport::ReplicationStream::open_at`]), so a position behind the slot's is
+    ///    silently moved forward and a slot that is lost, gone or recreated would deliver a silently
+    ///    short stream and views that report themselves fresh.
+    ///
+    /// Each is one function with one call site, this one: the identity check runs IN FRONT of the slot
+    /// check, so the two can never disagree about what a saved position means. Every stop returns
+    /// one `Err` whose message is that gate's own [`super::resume::ServerIdentity::message`] or
+    /// [`super::slot::ResumeVerdict::message`]: what happened, the positions, and the play. A stop
+    /// creates, advances and drops nothing, rebuilds nothing, and leaves the views and the saved
+    /// cursor where they were — including here, where the session it opened never reached
+    /// `START_REPLICATION`: it never became the slot's active pid, and `Drop` aborts it (see
+    /// [`super::transport::ReplicationStream`]).
     ///
     /// **The slot.** [`ResumeFrom::Saved`] never creates one: a run that has a position to resume from
     /// and no slot has lost the WAL that position lives in, and making a fresh slot there would start
     /// the stream at the server's *current* point — the silent gap the gate exists to refuse.
     /// [`ResumeFrom::FirstStream`] is the arm that makes the slot (failover-ready, this instance's
     /// name) when the server has none, and reuses the one that is there; it too refuses a slot the
-    /// server has marked lost.
+    /// server has marked lost. It is also the arm with no cursor to check, so gate 1 asks it nothing.
+    ///
+    /// **The cost of the gates**: one `IDENTIFY_SYSTEM` (plus `TIMELINE_HISTORY` above timeline 1) per
+    /// stream start, on the session the transport opened anyway — never per transaction, and never a
+    /// second session. The answer is kept on the reader as [`PgReader::identity`] and is what
+    /// [`PgReader::cursor_at`] renders every persisted position with.
     pub async fn connect(cfg: &Config<'_>) -> Result<Self> {
         // The target's own connect: one definition of what a PostgreSQL session's TLS means in this
         // crate (`crate::tls` is the one client-config builder), and the same session settings,
@@ -584,7 +639,7 @@ impl PgReader {
         //    thing: [`ResumeFrom::FirstStream`] may make the slot, [`ResumeFrom::Saved`] may not.
         //    Both end with the row, because both ask the same gate about it below.
         let mut created_at: Option<u64> = None;
-        let state = match cfg.resume_from {
+        let state = match &cfg.resume_from {
             // The resume path never reaches for `Slot::create`: a run with a position to return to
             // and no slot has lost the WAL that position lives in, and a slot made now starts at the
             // server's CURRENT point — the silent gap this arm exists to refuse. `None` here is the
@@ -628,36 +683,24 @@ impl PgReader {
                 }
             },
         };
-        // 2. THE gate. One function, one call site (lv-super's ruling of 2026-12-15, so PR H3's
-        //    server-identity check can be put in front of this call and beside nothing). A saved
-        //    cursor is what the caller claims the views durably applied; `FirstStream` claims none and
-        //    so asks only the questions the server can answer.
-        let saved = match cfg.resume_from {
-            ResumeFrom::Saved(at) => Some(at),
-            ResumeFrom::FirstStream => None,
-        };
-        let verdict = super::slot::admission(state.as_ref(), saved);
-        if verdict.is_stop() {
-            // One line, the operator's whole path, and nothing changed: no slot made or moved, no
-            // view touched, nothing rebuilt, the saved cursor where it was.
-            return Err(anyhow!("{}", verdict.message(slot.name())));
-        }
-        // The position to ask the server for, and the position the stream therefore delivers from.
-        // PostgreSQL restores a logical stream at the GREATER of the requested position and the slot's
-        // `confirmed_flush_lsn` (`protocol-replication`), so:
+        // 2. THE position to ask the server for, and the position the stream therefore delivers
+        //    from. PostgreSQL restores a logical stream at the GREATER of the requested position and
+        //    the slot's `confirmed_flush_lsn` (`protocol-replication`), so:
         //
-        //  - `Saved(at)`: the gate above proved `at >= confirmed`, so the ask is honoured exactly and
-        //    the first transaction the stream carries is the first one the views do not have. Ask for
-        //    nothing and the server sends everything since the slot's own point, and the core re-applies
-        //    transactions the saved cursor already covers: a crash between the durable save and the ack
-        //    would otherwise cost a full re-read of everything the views have.
-        //  - `FirstStream`: no position claimed, none asked for. The stream is restored at the slot's
-        //    own point, which for a slot made here is the consistent point `create_slot` answered with.
+        //    - `Saved(claim)`: the slot gate below proves the saved position is at or ahead of the
+        //      slot's, so the ask is honoured exactly and the first transaction the stream carries
+        //      is the first one the views do not have. Ask for nothing and the server sends
+        //      everything since the slot's own point, and the core re-applies transactions the saved
+        //      cursor already covers: a crash between the durable save and the ack would otherwise
+        //      cost a full re-read of everything the views have.
+        //    - `FirstStream`: no position claimed, none asked for. The stream is restored at the
+        //      slot's own point, which for a slot made here is the consistent point `create`
+        //      answered with.
         //
-        // The gate is what makes asking safe: a position behind the slot's would be moved forward
-        // silently, and that silent move is the gap `admission` refuses.
-        let (ask, start) = match cfg.resume_from {
-            ResumeFrom::Saved(at) => (Some(at), at),
+        //    Computing the ask is not a decision: the two gates below are what make asking safe, and
+        //    a stop before `START_REPLICATION` leaves the slot exactly as it was.
+        let (ask, start) = match &cfg.resume_from {
+            ResumeFrom::Saved(claim) => (Some(claim.at), claim.at),
             ResumeFrom::FirstStream => (
                 None,
                 state
@@ -671,6 +714,12 @@ impl PgReader {
             connect_timeout: cfg.connect_timeout,
             status_interval: cfg.status_interval,
         };
+        // One walsender session, opened before the gates and started after them. The startup packet
+        // names the slot to no one (pgwire-replication 0.5.0 sends `user`, `database` and
+        // `replication=database` only), and the server marks a slot `active` at `START_REPLICATION`,
+        // not here — so a session can be opened, asked `IDENTIFY_SYSTEM`, and abandoned without ever
+        // touching the slot: which is what a stop by either gate below does, and what lets the
+        // identity of a server be read for a slot the server has already lost.
         let mut stream =
             ReplicationStream::open_at(cfg.dsn, slot.name(), cfg.publication, &opts, ask)
                 .await
@@ -680,6 +729,45 @@ impl PgReader {
                         slot.name()
                     )
                 })?;
+        // 3. GATE ONE, and the only identity read of this stream: the facts of the server that
+        //    answered on the session this stream will stream on (`IDENTIFY_SYSTEM`, plus
+        //    `TIMELINE_HISTORY` above timeline 1) — taken from the transport, which read them inside
+        //    its own connect timeout. Asked of `Saved` only: `FirstStream` claims no position, so
+        //    there is nothing to attribute to a cluster. A stop here is one line, and the session
+        //    that never started is what `Drop` aborts: the slot was never acquired, the cursor was
+        //    never moved, nothing was created, dropped or marked.
+        let facts = stream.take_facts().with_context(|| {
+            format!(
+                "reading the identity of the server behind `{}`",
+                slot.name()
+            )
+        })?;
+        if let ResumeFrom::Saved(claim) = &cfg.resume_from {
+            let verdict = super::resume::verdict(claim, &facts);
+            if !verdict.is_go_on() {
+                return Err(anyhow!(
+                    "cannot resume the slot `{}` from the saved cursor: {}",
+                    slot.name(),
+                    verdict.message()
+                ));
+            }
+        }
+        // 4. GATE TWO, one function and one call site: the slot's own answer about the position.
+        //    Second, because a slot row that looks usable is not proof about the server (a promoted
+        //    standby carries the slot, its name and its `confirmed_flush_lsn`), while the identity
+        //    alone says nothing about whether the WAL behind the position is still reservable.
+        let saved = match cfg.resume_from {
+            ResumeFrom::Saved(ref claim) => Some(claim.at),
+            ResumeFrom::FirstStream => None,
+        };
+        let verdict = super::slot::admission(state.as_ref(), saved);
+        if verdict.is_stop() {
+            // One line, the operator's whole path, and nothing changed: no slot made or moved, no
+            // view touched, nothing rebuilt, the saved cursor where it was.
+            return Err(anyhow!("{}", verdict.message(slot.name())));
+        }
+        // Both gates answered: the server is the one the saved cursor names, and the slot will
+        // deliver from the position asked for. Ask the server for the stream.
         stream
             .start()
             .await
@@ -715,6 +803,10 @@ impl PgReader {
             wal_segment,
             keep_size,
             unproven: super::fence::Batch::default(),
+            // The same facts the identity gate above judged, kept for the life of this stream: every
+            // cursor it confirms is rendered with them, so the position the meta store ends up
+            // holding is the claim this session's server made about itself.
+            identity: facts.identity(),
         })
     }
 
@@ -918,8 +1010,35 @@ impl PgReader {
     /// an orderable coordinate: `Position`'s `Ord` is the MySQL family's file-sequence rule, and a
     /// PostgreSQL stream's resume rule is its slot's cursor, which the engine will hold in PR S3c.
     /// Until then nothing may compare this.
+    ///
+    /// `file` is the BARE canonical LSN, never a cursor text: this pair is a coordinate, and the
+    /// `[g=…]` carried field belongs to a `Cursor` beside it (see [`PgItem::Commit`] for what a
+    /// carrying text in `file` would cost). The text to persist for a position this stream confirmed —
+    /// coordinate plus cluster identity — is [`PgReader::cursor_at`].
     pub fn position(&self) -> &crate::source::Position {
         &self.pos
+    }
+
+    /// The cluster this stream is reading, as its own session's `IDENTIFY_SYSTEM` answered it at
+    /// connect: the same facts the identity gate judged the saved cursor against, kept for the life of
+    /// the stream so that the position it saves and the position it was admitted on are the same
+    /// server's words ([`super::resume::ClusterIdentity`]).
+    pub fn identity(&self) -> &super::resume::ClusterIdentity {
+        &self.identity
+    }
+
+    /// The cursor text to persist for a position this stream confirmed — what belongs in
+    /// `binlog_cursor`, and the only way to render it from a stream: the LSN in the flavor's canonical
+    /// spelling with this session's `[g=<system_identifier>:<database>:timeline=N]` beside it
+    /// ([`super::resume::ClusterIdentity::cursor_text`], which composes it through `Cursor`'s own
+    /// `Display` rather than formatting it here).
+    ///
+    /// This is the save side of the guard: [`super::resume::saved`] reads this text back into the
+    /// claim [`super::resume::verdict`] judges, so the two ends of a resume cannot disagree about
+    /// which server a position came from. One small `String` per saved position — the flush's cadence
+    /// (every `LAZYVIEW_POSITION_PERSIST_MS`), never per row and never per transaction.
+    pub fn cursor_at(&self, at: u64) -> String {
+        self.identity.cursor_text(at)
     }
 
     /// The slot this stream reads, by name: what the live leg asserts (it is the name the reader
