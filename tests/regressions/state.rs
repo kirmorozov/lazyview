@@ -1047,7 +1047,8 @@ fn reg_touch_refreshed_writes_only_while_its_epoch_is_current() {
             ensure!(
                 moved(&old, &touched) == vec![SRC, T2],
                 "the current owner's touch wrote rows {:#?}, expected the two r_touch rows {SRC} \
-                 and {T2}: {old:#?} -> {touched:#?}",
+                 and {T2} and neither the ready-but-unnamed r_other ({OTHER}) nor the named-but-\
+                 not-ready r_stale ({STALE}): {old:#?} -> {touched:#?}",
                 moved(&old, &touched)
             );
             ensure!(
