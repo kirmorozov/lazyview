@@ -7,8 +7,8 @@
 #                                      it; the long run below may not, S4/D9).
 #   scripts/soak.sh long [hours]     — the 24–72 hour run of §5 (soak_long), default 48 h, on
 #                                      the harness's own servers: the two throwaways of D1
-#                                      (lvtmp-soak-1, mysql84:34941, as the source; lvtmp-soak-2,
-#                                      mariadb1011:34942, as the chaos target), named by
+#                                      (lvtmp-soak-1, mysql84:24941, as the source; lvtmp-soak-2,
+#                                      mariadb1011:24942, as the chaos target), named by
 #                                      LAZYVIEW_TEST_SOAK_CONTAINERS (F7: only lvtmp-soak-* are
 #                                      ever stopped/started). The lock is taken around the
 #                                      pre-flight only, never around the multi-hour run. It
@@ -87,7 +87,7 @@ check_containers() { # <containers>
   command -v docker >/dev/null || die "docker is needed to verify the throwaways (or set LAZYVIEW_TEST_SOAK_CONTAINERS= for none)"
   for c in "$src" "$tgt"; do
     docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null | grep -qx true \
-      || die "refused: $c is not running (the harness's own servers of D1: lvtmp-soak-1 mysql84:34941, lvtmp-soak-2 mariadb1011:34942)"
+      || die "refused: $c is not running (the harness's own servers of D1: lvtmp-soak-1 mysql84:24941, lvtmp-soak-2 mariadb1011:24942)"
   done
 }
 
@@ -167,7 +167,7 @@ long() {
   containers=${LAZYVIEW_TEST_SOAK_CONTAINERS-source=lvtmp-soak-1,target=lvtmp-soak-2}
   # the source flavor only (D1): scenario() runs one soak per DSN flavor and the chaos
   # SourcePause stops the shared source container, so two soaks would fight over it.
-  dsns=${LAZYVIEW_TEST_DSNS:-mysql84=mysql://lv:lv@127.0.0.1:34941/lvtest}
+  dsns=${LAZYVIEW_TEST_DSNS:-mysql84=mysql://lv:lv@127.0.0.1:24941/lvtest}
   local utc; utc=$(date -u +%Y%m%dT%H%M%SZ)
   run=$RUNS/$utc-long-${hours}h; mkdir -p "$run"; : > "$run/summary.txt"
   echo "=== soak long $(date -u +%FT%TZ) hours=$hours containers=${containers:-none} tree=$W" >> "$run/summary.txt"

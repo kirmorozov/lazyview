@@ -9,7 +9,7 @@
 //! The shapes it mirrors are named in the comment above each item.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -495,7 +495,20 @@ pub struct SoakIds {
     pub ref_seq: AtomicI64,
     /// XA branch ids (`soak-<n>`), so a branch id is unique per run.
     pub xid: AtomicI64,
+    /// Whether the tables have a steady size ([`SoakIds::keep_the_newest`]).
+    pub steady: AtomicBool,
 }
+
+/// How many of the newest ids of each table a steady workload keeps. The mix inserts more than it
+/// deletes: at 40 transactions a second the source grows by 78 000 rows an hour and the views by twice
+/// that, and a check reads every view whole. Two days of it are gigabytes in the harness and checks
+/// longer than the time between them, which is no statement about the engine. These are the sizes the
+/// tables have after some ten minutes.
+const KEEP_ENTITIES: i64 = 5_000;
+const KEEP_ITEMS: i64 = 5_000;
+const KEEP_SETS: i64 = 500;
+const KEEP_SET_ITEMS: i64 = 1_000;
+const KEEP_SET_NOTES: i64 = 500;
 
 impl SoakIds {
     /// The `entities` base of the schema's bulk block, or `None` until [`bulk_entities`] has run —
@@ -525,6 +538,22 @@ impl SoakIds {
     /// Highest id handed out so far.
     fn max(c: &AtomicI64) -> i64 {
         (c.load(Ordering::SeqCst) - 1).max(1)
+    }
+
+    /// From here on the tables have a steady size: the writers work on the newest ids of each table and
+    /// delete the rows behind them ([`SoakWorkload::retire`]). For a run of hours; a scenario that
+    /// reserves blocks of ids would lose its own rows to it.
+    pub fn keep_the_newest(&self) {
+        self.steady.store(true, Ordering::SeqCst);
+    }
+
+    /// The highest id behind the `keep` newest of `c`, 0 when every id is kept.
+    fn retired(&self, c: &AtomicI64, keep: i64) -> i64 {
+        if self.steady.load(Ordering::SeqCst) {
+            (SoakIds::max(c) - keep).max(0)
+        } else {
+            0
+        }
     }
 }
 
@@ -787,6 +816,7 @@ pub fn soak_seed_statements(seed: u64, s: &Sizes) -> (Vec<String>, SoakIds) {
         set_note: AtomicI64::new(n_notes + 1),
         ref_seq: AtomicI64::new(ref_seq),
         xid: AtomicI64::new(1),
+        steady: AtomicBool::new(false),
     };
     (out, ids)
 }
@@ -821,10 +851,15 @@ impl SoakWorkload {
     }
 
     fn entity(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.entity, KEEP_ENTITIES);
         let hi = SoakIds::max(&self.ids.entity);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
     }
+    /// A seeded entity, and any kept one once the seeded ones have been retired.
     fn seed_entity(&mut self) -> i64 {
+        if self.ids.retired(&self.ids.entity, KEEP_ENTITIES) >= self.ids.seed_entities {
+            return self.entity();
+        }
         self.g.range(1, self.ids.seed_entities.max(1))
     }
     fn entity_opt(&mut self) -> String {
@@ -832,19 +867,66 @@ impl SoakWorkload {
         opt!(self.g, 0.05, e.to_string())
     }
     fn item(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.item, KEEP_ITEMS);
         let hi = SoakIds::max(&self.ids.item);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
     }
     fn grp(&mut self) -> i64 {
         self.g.range(1, SoakIds::max(&self.ids.group) + 1)
     }
     fn set(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.set, KEEP_SETS);
         let hi = SoakIds::max(&self.ids.set);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
     }
     fn set_item(&mut self) -> i64 {
+        let lo = self.ids.retired(&self.ids.set_item, KEEP_SET_ITEMS);
         let hi = SoakIds::max(&self.ids.set_item);
-        self.g.range(1, hi + 1)
+        self.g.range(lo + 1, hi + 1)
+    }
+
+    /// Deletes up to 100 rows of one table that lie behind the ids it keeps; the FK children go with
+    /// their parents. Transactions like the others, so the views follow them. The order makes `LIMIT`
+    /// pick the same rows on every run, as elsewhere in the mix.
+    fn retire(&mut self) -> Vec<Txn> {
+        let entity = self.ids.retired(&self.ids.entity, KEEP_ENTITIES);
+        let item = self.ids.retired(&self.ids.item, KEEP_ITEMS);
+        let set = self.ids.retired(&self.ids.set, KEEP_SETS);
+        let set_item = self.ids.retired(&self.ids.set_item, KEEP_SET_ITEMS);
+        let note = self.ids.retired(&self.ids.set_note, KEEP_SET_NOTES);
+        let (table, behind, order) = match self.g.range(0, 8) {
+            0 => ("entities", format!("id <= {entity}"), "id"),
+            1 => ("items", format!("id <= {item}"), "id"),
+            2 => (
+                "links",
+                format!("src_id <= {entity}"),
+                "src_id, dst_id, seq",
+            ),
+            3 => ("tags", format!("item_id <= {item}"), "item_id, tag"),
+            4 => (
+                "events",
+                format!("entity_id <= {entity}"),
+                "entity_id, kind, amount, happened_at",
+            ),
+            // No other statement finds these again: the mix moves 1 event in 20 to no entity.
+            5 => (
+                "events",
+                "entity_id IS NULL".to_string(),
+                "kind, amount, happened_at",
+            ),
+            6 => ("sets", format!("id <= {set}"), "id"),
+            7 => ("sets_items", format!("id <= {set_item}"), "id"),
+            _ => ("sets_notes", format!("id <= {note}"), "id"),
+        };
+        *self.stats.entry("retire").or_default() += 1;
+        vec![Txn {
+            label: format!("retire {table}"),
+            stmts: vec![format!(
+                "DELETE FROM {table} WHERE {behind} ORDER BY {order} LIMIT 100"
+            )],
+            rollback: false,
+            retry_duplicate: false,
+        }]
     }
 
     /// One fresh `items` row (its `entity_id` may point at a missing entity: no FK on purpose).
@@ -860,6 +942,9 @@ impl SoakWorkload {
     /// Next unit of work: usually one transaction, several for the hammer and the XA ops (the
     /// `workload.rs:936 next_batch` shape).
     pub fn next_batch(&mut self) -> Vec<Txn> {
+        if self.ids.steady.load(Ordering::SeqCst) && self.g.chance(0.05) {
+            return self.retire();
+        }
         if self.g.chance(self.p_xa) {
             return self.xa_batch();
         }
@@ -1891,6 +1976,71 @@ mod tests {
         // The counter holds the next free value, so the hand that follows continues the run.
         assert_eq!(SoakIds::fresh(&c), 9);
         assert_eq!(SoakIds::max(&c), 9);
+    }
+
+    /// The steady tables of a long run, far into it: the writers work on the kept ids only, a batch of
+    /// them deletes behind those and never one of them, and the same seed writes the same statements.
+    /// Without the switch no batch retires anything, so every other user of the mix is as it was.
+    #[test]
+    fn steady_tables_lose_only_what_the_writers_have_left() {
+        let late = |steady: bool| {
+            let (_, ids) = soak_seed_statements(7, &Sizes::tiny());
+            for c in [
+                &ids.entity,
+                &ids.item,
+                &ids.set,
+                &ids.set_item,
+                &ids.set_note,
+            ] {
+                c.store(50_001, Ordering::SeqCst);
+            }
+            if steady {
+                ids.keep_the_newest();
+            }
+            SoakWorkload::new(7, Arc::new(ids))
+        };
+        let mut w = late(true);
+        for _ in 0..1_000 {
+            assert!(
+                w.entity() > 50_000 - KEEP_ENTITIES && w.seed_entity() > 50_000 - KEEP_ENTITIES
+            );
+            assert!(w.item() > 50_000 - KEEP_ITEMS);
+            assert!(w.set() > 50_000 - KEEP_SETS && w.set_item() > 50_000 - KEEP_SET_ITEMS);
+        }
+        // Each statement that retires rows, with the newest ids at the time it was written.
+        let retired = |w: &mut SoakWorkload| -> Vec<(String, [i64; 4])> {
+            let mut out = Vec::new();
+            for _ in 0..2_000 {
+                for t in w.next_batch() {
+                    if t.label.starts_with("retire ") {
+                        let newest = [&w.ids.entity, &w.ids.item, &w.ids.set, &w.ids.set_item];
+                        out.extend(t.stmts.into_iter().map(|s| (s, newest.map(SoakIds::max))));
+                    }
+                }
+            }
+            out
+        };
+        let (one, two) = (retired(&mut late(true)), retired(&mut late(true)));
+        assert!(one.len() > 50 && one == two, "{} statements", one.len());
+        for (s, [entity, item, set, set_item]) in &one {
+            assert!(s.ends_with(" LIMIT 100"), "{s}");
+            // Exactly up to the oldest kept id, so no row that a writer may still pick.
+            let behind = match s.split_whitespace().nth(2).unwrap_or_default() {
+                "entities" => format!(" WHERE id <= {} ", entity - KEEP_ENTITIES),
+                "links" => format!(" WHERE src_id <= {} ", entity - KEEP_ENTITIES),
+                "events" if s.contains("IS NULL") => " WHERE entity_id IS NULL ".to_string(),
+                "events" => format!(" WHERE entity_id <= {} ", entity - KEEP_ENTITIES),
+                "items" => format!(" WHERE id <= {} ", item - KEEP_ITEMS),
+                "tags" => format!(" WHERE item_id <= {} ", item - KEEP_ITEMS),
+                "sets" => format!(" WHERE id <= {} ", set - KEEP_SETS),
+                "sets_items" => format!(" WHERE id <= {} ", set_item - KEEP_SET_ITEMS),
+                // The mix never picks a note by its id.
+                "sets_notes" => " WHERE id <= ".to_string(),
+                other => panic!("{other} is retired by no rule: {s}"),
+            };
+            assert!(s.contains(&behind), "expected `{behind}` in `{s}`");
+        }
+        assert!(retired(&mut late(false)).is_empty());
     }
 
     /// #247's own line: `items_txn` got the block form right for #229, but the `links` fan-outs
