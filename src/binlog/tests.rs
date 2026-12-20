@@ -790,6 +790,12 @@ fn unsupported_and_ignored_events() {
         ),
         "type {et}"
     );
+    // It ends its group: no commit event follows it, so its end is where a resume may start.
+    let Item::Incident { pos: end } = t.map_event(ev(et, 900, &[0; 4])).unwrap() else {
+        panic!("type {et} is not an Incident")
+    };
+    assert_eq!(end, pos("mariadb-bin.000001", 900));
+    assert_eq!(t.boundary, end, "an INCIDENT is a resumable boundary");
     // Dummy rows event (table id 0x00ffffff, end of statement) is not a Rows item.
     assert!(matches!(
         t.map_event(write_rows(0, DUMMY_TABLE_ID, 0)).unwrap(),

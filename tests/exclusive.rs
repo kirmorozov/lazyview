@@ -670,3 +670,162 @@ fn exclusive_killed_connections_are_not_fatal() {
         eng.stop().await
     });
 }
+
+/// One counter of the engine, by its name on `/metrics`; 0 when the build has no such counter.
+fn counter(eng: &Engine, name: &str) -> u64 {
+    let all = eng.metrics.counters();
+    all.iter().find(|(n, _)| *n == name).map_or(0, |(_, v)| *v)
+}
+
+/// #898: an INCIDENT event is how the source says that it lost changes, and lazyview logged one WARN
+/// and went on: views stayed `ready` without the rows. A real one, as a release server writes it: a
+/// statement on a non-transactional table outgrows `max_binlog_stmt_cache_size`, so its rows are in
+/// the table, cannot be rolled back, and are not in the binlog. Every engine that streams the server
+/// answers such an event, which is why the case needs a server of its own.
+///
+/// Nothing is written to the source after the event, so the rebuild must not need another
+/// transaction to start: on MySQL the event follows a GTID and no commit closes the two.
+#[test]
+fn exclusive_incident_rebuilds_the_views() {
+    scenario("x_incident", |ctx| async move {
+        if container(&ctx).is_none() {
+            ctx.note("SKIP: needs LAZYVIEW_TEST_EXCLUSIVE=<flavor>=<container>");
+            return Ok(());
+        }
+        let mut ddl = DDL.to_vec();
+        ddl.push(
+            "CREATE TABLE hits (id INT PRIMARY KEY, grp INT NOT NULL, note VARCHAR(1000) NULL) \
+             ENGINE=MyISAM",
+        );
+        ddl.push("INSERT INTO hits VALUES (1, 1, NULL), (2, 1, NULL)");
+        let mut specs = spec();
+        specs.push(ViewSpec::new(
+            "x_hits",
+            Kind::Incremental,
+            "SELECT grp, COUNT(*) AS n FROM hits GROUP BY grp",
+        ));
+        let ov = [("LAZYVIEW_POSITION_PERSIST_MS", "100")];
+        let (db, mut eng) = setup_views(&ctx, "x_incident", &ddl, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+
+        // The GTID set the row holds before the event, for the re-read below.
+        let saved = "SELECT CAST(binlog_cursor AS CHAR) FROM _lazyview_status";
+        let t = Instant::now();
+        let set = loop {
+            let cursor = scalar(&mut c, saved).await?.unwrap_or_default();
+            if let Some(at) = cursor.find("[g=") {
+                break cursor[at..].to_string();
+            }
+            ensure!(
+                t.elapsed() < Duration::from_secs(30),
+                "no GTID set was saved before the event: {cursor:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let builds = counter(&eng, "full_rebuilds");
+
+        // Lowering the maximum clamps `binlog_stmt_cache_size`, so both are saved and put back. A
+        // session sizes its cache when it first writes: the statement needs a new connection.
+        let small = [
+            ("max_binlog_stmt_cache_size", "4096"),
+            ("binlog_stmt_cache_size", "4096"),
+        ];
+        let mut globals = Globals::set(&mut c, &db.dsn, &small).await?;
+        let rows: Vec<String> = (100..140)
+            .map(|id| format!("({id}, 9, REPEAT('x', 900))"))
+            .collect();
+        let mut w = db.conn().await?;
+        let lost = exec(
+            &mut w,
+            &format!("INSERT INTO hits VALUES {}", rows.join(", ")),
+        )
+        .await;
+        globals.restore(&mut c).await?;
+        let refused = lost.err().map(|e| format!("{e:#}")).unwrap_or_default();
+        ensure!(
+            refused.contains("max_binlog_stmt_cache_size"),
+            "the statement did not outgrow its binlog cache: {refused:?}"
+        );
+        let in_source = scalar(&mut c, "SELECT COUNT(*) FROM hits WHERE grp = 9").await?;
+        ensure!(
+            in_source.as_deref().is_some_and(|n| n != "0"),
+            "the refused statement left no row behind, so nothing was lost"
+        );
+        wait_log_contains(&eng.log_path, "INCIDENT event", Duration::from_secs(30)).await?;
+
+        // The rows reach the view although no event ever names them.
+        let t = Instant::now();
+        loop {
+            let shown = scalar(&mut c, "SELECT n FROM x_hits WHERE grp = 9").await?;
+            if shown == in_source {
+                break;
+            }
+            ensure!(
+                t.elapsed() < Duration::from_secs(60),
+                "the source lost the changes of {in_source:?} rows and says so; 60 s later the view \
+                 shows {shown:?} of them"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        verify(&ctx, &mut eng, &db, &specs, "after the incident").await?;
+        ensure!(
+            counter(&eng, "binlog_incidents") == 1,
+            "want one counted incident, got {}",
+            counter(&eng, "binlog_incidents")
+        );
+        let built = counter(&eng, "full_rebuilds") - builds;
+        ensure!(
+            built == specs.len() as u64,
+            "want one rebuild per view, got {built} for {} views",
+            specs.len()
+        );
+        let log_path = eng.log_path.clone();
+        eng.stop().await?;
+        let log = std::fs::read_to_string(&log_path)?;
+        let said: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("INCIDENT event"))
+            .collect();
+        ensure!(
+            said.len() == 1
+                && said[0].contains("ERROR")
+                && said[0].contains("position=")
+                && said[0].contains("views=2"),
+            "want one ERROR line with the position and the number of views, got {said:?}"
+        );
+
+        // The restart re-reads the event: the saved set may stay behind the saved position (a save
+        // held below the boundary), and a dump anchored on it sends everything after the set again.
+        exec(
+            &mut c,
+            &format!(
+                "UPDATE _lazyview_status SET binlog_cursor = \
+                 CONCAT(SUBSTRING_INDEX(binlog_cursor, '[g=', 1), {})",
+                q(&set)
+            ),
+        )
+        .await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        let again = wait_log_contains(
+            &eng.log_path,
+            "an INCIDENT event was re-read",
+            Duration::from_secs(60),
+        )
+        .await?;
+        exec_all(
+            &mut c,
+            &[
+                "INSERT INTO hits VALUES (3, 2, NULL)",
+                "INSERT INTO entities VALUES (14, 3, 'new')",
+            ],
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the re-read").await?;
+        ensure!(
+            counter(&eng, "full_rebuilds") == 0 && counter(&eng, "binlog_incidents") == 0,
+            "the re-read incident rebuilt {} views again: {again}",
+            counter(&eng, "full_rebuilds")
+        );
+        eng.stop().await
+    });
+}

@@ -1166,10 +1166,12 @@ pub enum Item {
     Gtid {
         gtid: String,
     },
-    /// The source reports possibly lost changes (an `INCIDENT` event: it could not log the rows
-    /// of a statement, e.g. an unsafe statement written in row format). This module only reads
-    /// it; the caller logs it. `pos` is the position right after the event, not a boundary: the
-    /// transaction continues.
+    /// The source reports lost changes (an `INCIDENT` event: it could not log the rows of a
+    /// statement, e.g. one on a non-transactional table that outgrew
+    /// `max_binlog_stmt_cache_size`) and does not say of which table. This module only reads it;
+    /// the caller answers it. A resumable boundary like `Commit`: the event is a group of its own
+    /// that no commit event follows. MySQL/Percona write it right after its [`Item::Gtid`] (the
+    /// statement's cache is replaced by this one event), MariaDB without a GTID.
     Incident {
         pos: Position,
     },
