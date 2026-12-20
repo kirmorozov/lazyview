@@ -4042,7 +4042,13 @@ mod tests {
             primary: false,
         };
         assert_eq!(
-            self::carried(&uw, &[u_on_table.clone()], &none, &no_refs, &none),
+            self::carried(
+                &uw,
+                std::slice::from_ref(&u_on_table),
+                &none,
+                &no_refs,
+                &none
+            ),
             ["u_status_grp"],
             "a UNIQUE the data broke is still on the table: pending_indexes must not name it"
         );
