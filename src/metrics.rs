@@ -358,10 +358,12 @@ pub struct Gauges {
 /// transactions and whole-refresh views at once.
 ///
 /// The `whole_*` kinds hold no bytes: their `decisions` is the tally of *why* a view's whole refresh
-/// could not be a chunked sweep at all (a non-MySQL target, or which
-/// conjunct of [`crate::engine::sweep::whole_read_reason`] failed —
+/// could not be a chunked sweep at all (which conjunct of
+/// [`crate::engine::sweep::whole_read_reason`] failed —
 /// see [`crate::engine::sweep::WholeReason`]), one per whole-view ask, whether the read was then
-/// admitted or refused. Read `whole_non_mysql` or `whole_not_incremental` rising together with
+/// admitted or refused. Read `whole_pool_permits` (the pools could not spare a permit beside the
+/// cursors — the one reason that reads a sweepable view whole on purpose, and the one
+/// `LAZYVIEW_MAX_SOURCE_CONCURRENCY` can change) or `whole_not_incremental` rising together with
 /// `kind="xa"` decisions and the answer to "why is this view reading its source whole, and why is
 /// that read waiting" is in two numbers instead of a log search.
 ///

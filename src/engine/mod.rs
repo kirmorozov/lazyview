@@ -500,6 +500,13 @@ struct Slot {
     /// error in the view's state row), while a refused read never began, cost nothing, and says
     /// something an operator reads differently — the bound is acting, the view is not failing.
     whole_refusals: u32,
+    /// Whether this engine has already said [`crate::engine::sweep::note_whole_read_size`]'s line for
+    /// this view: the shape that makes it true is a property of the definition, and a Global view is
+    /// marked whole by any change of its tables, so a line per refresh would put a WARN behind every
+    /// binlog event of a busy view. Per slot, not per process, because a process runs several engines
+    /// (a test, a canary, a restart in place) and each of them owes the line to its own operator
+    /// again; per view, because the frequency is the counters' job and this line is the fact.
+    loud_global_read: bool,
     /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
     replan_after: bool,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
