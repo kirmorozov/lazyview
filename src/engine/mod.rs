@@ -1457,6 +1457,14 @@ struct Engine {
     /// Consecutive refused rewrites since the row last moved — kept for the log line, so a leg read
     /// off its own log can say how many intervals the price held and which decision broke the hold.
     set_refusals: u32,
+    /// Whole-row saves the loop gave up on because the link did not carry them inside
+    /// [`crate::engine::lag::set_write_hold_wait`] (#658): the bound sent a statement the price had
+    /// refused, and the loop waited for it only as long as one save may overrun its cadence — doubled
+    /// per attempt, which is what this count counts. Cleared when a save lands, like
+    /// [`Self::set_refusals`], because the escalation is per owed set. Kept for the same reason as
+    /// [`Self::set_refusals`] — the difference between a row that lags and a run that froze is in
+    /// these numbers, and a stall read off a leg's log should name the rule that bounded it.
+    set_waits_abandoned: u32,
     in_txn: bool,
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,
