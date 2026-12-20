@@ -100,6 +100,11 @@ const SQLSTATE_CRASH: &str = "SQLSTATE 57P02";
 /// The connection-exception class (`08xxx`, of which `08006` connection_failure is the common one):
 /// the peer is gone, reported as a server error rather than as an IO one.
 const SQLSTATE_CONN_CLASS: &str = "SQLSTATE 08";
+/// "replication slot is active": the server releases a slot a moment AFTER the walsender that held
+/// it was told to stop, so a stream re-opened right after `close` can meet the previous session
+/// still holding the slot. Waiting is the whole answer, which is what makes it transient; a slot
+/// that does not exist at all (42704) is the opposite and stays permanent.
+const SQLSTATE_SLOT_ACTIVE: &str = "SQLSTATE 55006";
 
 /// How a stream is opened. Both bounds are this layer's, never the DSN's: the address is resolved
 /// and the session's task is ours, so no parameter of the connection string can bound them.
@@ -507,10 +512,13 @@ impl Drop for ReplicationStream {
 /// (`error.rs:104`), and the live proof of this client found that a walsender killed by the server
 /// arrives as `Server` instead (see `tmp/out/lvs-pgsrc/client/report.md`), so those arms are added
 /// here — the crate's type is the only one that can recognise them, which is why they live in this
-/// module and not in `supervisor`. A slot that no longer exists (`SQLSTATE 42704`) is *not*
-/// transient: the name is gone, so a fresh connect to it fails the same way and the caller has to
-/// make a new slot or stop. The same holds for a TLS failure (`PgWireError::Tls`): a certificate
-/// the operator has not fixed is not fixed by redialling.
+/// module and not in `supervisor`. Re-opening a stream at once is one of them: the server lets go of
+/// the slot a moment after the old session closed, so `SQLSTATE 55006` ("replication slot is
+/// active") is a refusal that a second attempt clears — the live test of it is
+/// `pgsrc_transport_reopens_a_slot_the_server_still_holds_active`. A slot that no longer exists
+/// (`SQLSTATE 42704`) is *not* transient: the name is gone, so a fresh connect to it fails the same
+/// way and the caller has to make a new slot or stop. The same holds for a TLS failure
+/// (`PgWireError::Tls`): a certificate the operator has not fixed is not fixed by redialling.
 pub fn is_transient(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         let Some(err) = c.downcast_ref::<PgWireError>() else {
@@ -523,7 +531,8 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
             || matches!(err, PgWireError::Server(m)
                 if m.contains(SQLSTATE_ADMIN_KILL)
                     || m.contains(SQLSTATE_CRASH)
-                    || m.contains(SQLSTATE_CONN_CLASS))
+                    || m.contains(SQLSTATE_CONN_CLASS)
+                    || m.contains(SQLSTATE_SLOT_ACTIVE))
     })
 }
 
@@ -938,6 +947,13 @@ mod tests {
                 true,
             ),
             ("connection failure (SQLSTATE 08006)", true),
+            (
+                // What a stream re-opened right after `close` meets: the server has not let go of
+                // the slot yet, and the next attempt is the answer (the live test of the refusal is
+                // `pgsrc_transport_reopens_a_slot_the_server_still_holds_active`).
+                "replication slot \"lv_s\" is active for PID 4243 (SQLSTATE 55006)",
+                true,
+            ),
             (
                 "replication slot \"lv_s\" does not exist (SQLSTATE 42704)",
                 false,

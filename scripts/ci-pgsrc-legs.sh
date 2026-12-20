@@ -176,6 +176,7 @@ PGSRC_LEGS_PINNED=(
   row-image-layout
   slot
   slot-lost
+  slot-reopen
   smoke
   stream-admission
   transport

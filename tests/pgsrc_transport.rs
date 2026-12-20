@@ -147,6 +147,201 @@ async fn read_one_commit(
     (described, start, ack)
 }
 
+/// Opens a session on a slot that already exists and starts its stream: the two calls a reconnect
+/// makes together, and the pair the server can refuse while it still holds the slot for the session
+/// that was just stopped (`SQLSTATE 55006`).
+async fn open_started(
+    dsn: &str,
+    slot: &str,
+    publication: &str,
+    opts: &Options,
+) -> Result<ReplicationStream> {
+    let mut stream = ReplicationStream::open(dsn, slot, publication, opts)
+        .await
+        .context("opening a walsender session on the slot that exists")?;
+    stream
+        .start()
+        .await
+        .with_context(|| format!("START_REPLICATION SLOT {slot}"))?;
+    Ok(stream)
+}
+
+/// One re-open of the stream, as the supervisor's `Policy::CONNECT` would make it: keep attempting
+/// while every refusal is one the policy retries, and stop at the first acceptance. Returns the
+/// stream and how many attempts it took.
+async fn reopen_started(
+    dsn: &str,
+    slot: &str,
+    publication: &str,
+    opts: &Options,
+    what: &str,
+) -> (ReplicationStream, u32) {
+    let mut attempts = 0;
+    let deadline = Instant::now() + SERVER_DEADLINE;
+    loop {
+        attempts += 1;
+        match open_started(dsn, slot, publication, opts).await {
+            Ok(stream) => return (stream, attempts),
+            Err(e) => {
+                let text = format!("{e:#}");
+                assert!(
+                    is_transient(&e),
+                    "the {what} refusal is a reason to retry, not a permanent error: {text}"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "{attempts} re-open attempts inside {SERVER_DEADLINE:?} and none was accepted: \
+                     {text}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// The slot's active flag as the server sees it (`pg_replication_slots.active`), read as text for
+/// the same reason every other position here is read as text, and with `try_get` into an exact
+/// `Option<bool>` because a missing slot is a row that is not there, not a panic.
+async fn slot_active(admin: &Client, slot: &str) -> Result<Option<bool>> {
+    let row = admin
+        .query_opt(
+            "select active from pg_replication_slots where slot_name = $1",
+            &[&slot.to_string()],
+        )
+        .await
+        .with_context(|| format!("reading pg_replication_slots for `{slot}`"))?;
+    let Some(row) = row else { return Ok(None) };
+    let active: Option<bool> = row
+        .try_get(0)
+        .with_context(|| format!("reading `active` of `{slot}`"))?;
+    Ok(active)
+}
+
+/// M-08, live: a stream re-opened at once is refused with `SQLSTATE 55006` and the refusal is
+/// transient, so the one retry policy reconnects and the stream comes back.
+///
+/// The state is forced, not waited for: the server releases a logical slot a moment *after* the
+/// walsender that held it was told to stop, so a second `START_REPLICATION` for the same slot is
+/// refused with `replication slot "…" is active` while the first session is still there. Holding the
+/// slot with a started session and re-opening at once asks the server that question directly, and
+/// the answer decides two things this leg asserts: that `is_transient` calls the refusal a retry
+/// (a permanent verdict here would stop the engine over a race the server resolves by itself), and
+/// that the retry actually works — the closed stream is re-opened immediately and streams the next
+/// commit.
+#[tokio::test]
+async fn pgsrc_transport_reopens_a_slot_the_server_still_holds_active() {
+    const TEST: &str = "pgsrc_transport_reopens_a_slot_the_server_still_holds_active";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = servers[0].base_dsn.clone();
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let tbl = format!("lvsrc_transport_reopen_{sfx}");
+    let publication = format!("lvsrc_transport_reopen_pub_{sfx}");
+    let slot = format!("lvsrc_transport_reopen_slot_{sfx}");
+    let value = format!("row-{sfx}");
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl}(id int primary key, v text); \
+             CREATE PUBLICATION {publication} FOR TABLE {tbl} WITH (publish = 'insert');"
+        ))
+        .await
+        .expect("create the source table and its publication");
+
+    let opts = Options {
+        connect_timeout: Duration::from_secs(10),
+        status_interval: STATUS_INTERVAL,
+    };
+    // The session that holds the slot, on the transport's own path.
+    let mut holder = ReplicationStream::open(&dsn, &slot, &publication, &opts)
+        .await
+        .expect("a walsender session to hold the slot on");
+    holder
+        .create_slot()
+        .await
+        .expect("the slot the re-open will ask for");
+    holder
+        .start()
+        .await
+        .expect("the holding session streams");
+
+    // --- the refusal, forced: the slot is the server's to hold, and it still holds it ---
+    let held = slot_active(&admin, &slot)
+        .await
+        .expect("the server answers whether the slot is active");
+    assert_eq!(held, Some(true), "the started session holds `{slot}` active");
+    let refused = match open_started(&dsn, &slot, &publication, &opts).await {
+        Ok(_) => panic!(
+            "the server accepted a second stream for `{slot}` while the first session still held \
+             it: the leg has no refusal to judge"
+        ),
+        Err(e) => e,
+    };
+    let text = format!("{refused:#}");
+    assert!(
+        text.contains("SQLSTATE 55006"),
+        "the refusal is the server still holding the slot: {text}"
+    );
+    assert!(
+        is_transient(&refused),
+        "SQLSTATE 55006 is the server saying `try again in a moment`, not a permanent error: {text}"
+    );
+
+    // --- the retry: close the holder and re-open at once ---
+    let closed = holder.close().await;
+    let (mut stream, attempts) = reopen_started(&dsn, &slot, &publication, &opts, "slot-is-active").await;
+
+    // The re-opened stream is a real one: it carries what was committed after it opened.
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"),
+            &[&value],
+        )
+        .await
+        .expect("the committed INSERT the re-opened stream must carry");
+    let (described, start, ack) = read_one_commit(&mut stream, &tbl, &value).await;
+    stream.acknowledge(ack);
+
+    // --- teardown, then assert ---
+    let reopened_closed = stream.close().await;
+    let dropped = drop_slot(&admin, &slot).await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
+        ))
+        .await;
+
+    closed.expect("the holding session closed cleanly");
+    assert!(
+        attempts >= 1,
+        "the re-open made at least one attempt before it was accepted"
+    );
+    assert!(
+        described,
+        "pgoutput described {tbl} on the re-opened session (a Relation message)"
+    );
+    assert!(start > 0, "the re-opened stream carried the record's position");
+    reopened_closed.expect("the re-opened session closed cleanly");
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and the table are dropped");
+    let left: i64 = admin
+        .query(
+            "select count(*) from pg_replication_slots where slot_name = $1",
+            &[&slot.to_string()],
+        )
+        .await
+        .expect("counting the test's slots")
+        .first()
+        .map(|r| r.get(0))
+        .unwrap_or(-1);
+    assert_eq!(left, 0, "no slot of this test is left on the server");
+}
+
 /// The `%XX` spelling `src/config.rs`'s `encode` writes for a `<NAME>_TLS_CA` value, so the live
 /// TLS leg reads back the exact string the config layer produces (`src/tls.rs`'s decoder is
 /// `pub(crate)`; this test owns the encoder side of the round trip).
