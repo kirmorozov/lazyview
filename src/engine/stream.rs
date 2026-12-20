@@ -630,7 +630,7 @@ impl Engine {
                 };
             }
             if gtid.is_some() && !self.xa_gap_no_gtid_dump && self.flavor.is_mysql_family() {
-                let read = self.on_stream(async |c| binlog::gtid_state(c).await).await;
+                let read = self.stream_role().gtid_state().await;
                 let purged_ok = match &read {
                     Ok(st) => {
                         let purged =
@@ -673,7 +673,7 @@ impl Engine {
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only, and only for the flavor whose answer needs it.)
             if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
-                let unnamed = match self.on_stream(async |c| binlog::gtid_state(c).await).await {
+                let unnamed = match self.stream_role().gtid_state().await {
                     Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
@@ -1237,7 +1237,7 @@ impl Engine {
             return false;
         };
         matches!(
-            self.on_stream(async |c| source::can_resume(c, &saved).await)
+            self.stream_role().can_resume(&saved)
                 .await,
             Ok(false)
         )
@@ -1267,12 +1267,12 @@ impl Engine {
     /// that does not answer leaves the run as it was.
     async fn reseed_executed(&mut self) -> Result<()> {
         let st = self
-            .on_stream(async |c| binlog::gtid_state(c).await)
+            .stream_role().gtid_state()
             .await?;
         let seed = Self::rebuild_seed(self.flavor, &st);
         let hiw = match seed {
             Some(_) => Some(
-                self.on_stream(async |c| binlog::current_position(c).await)
+                self.stream_role().current_position()
                     .await?,
             ),
             None => None,
@@ -1351,7 +1351,7 @@ impl Engine {
                 self.boundary = Cursor::from_position(
                     self.flavor,
                     &self
-                        .on_stream(async |c| binlog::current_position(c).await)
+                        .stream_role().current_position()
                         .await?,
                 );
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
@@ -2723,11 +2723,7 @@ impl Engine {
     /// the next tick, which is what an idle source (lag 0 by construction) and a brief source
     /// hiccup both allow.
     pub(super) async fn refresh_source_clock(&mut self) {
-        match self
-            .src
-            .run(async |c| Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?))
-            .await
-        {
+        match self.src.source_clock().await {
             Ok(Some(src_now)) if src_now > 0 => {
                 self.clock.offset = src_now - crate::metrics::unix_now() as i64;
                 self.last_clock = Instant::now();

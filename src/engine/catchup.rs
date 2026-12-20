@@ -401,7 +401,7 @@ impl BufferedCtx {
         let (opts, wait) = (self.src_opts.clone(), self.lock_wait_s);
         let conn = connect_source(&opts, wait, &metrics).await?;
         let peer = target::Opts::Mysql(opts);
-        self.src = Some(SourceConn::new(conn, peer, self.target_timeout, &metrics));
+        self.src = Some(SourceConn::from_mysql(conn, peer, self.target_timeout, &metrics));
         if self.transient {
             // The injected connection-class fault: a source session that goes away mid-run, the
             // one shape of `Buffered::err` a healthy run reaches only through a real outage. A
@@ -433,9 +433,7 @@ impl BufferedCtx {
             .src
             .as_mut()
             .ok_or_else(|| anyhow!("no source session"))?;
-        let rows = src
-            .run(async |c| mv::exec_source(c, sql, params, fresh).await)
-            .await?;
+        let rows = src.exec_source(sql, params, fresh).await?;
         Metrics::add(&self.metrics.lookup_queries, 1);
         // And the run's own tally, which is the only one its `Work` may be made of: the counter
         // above is the instance's, and since N-03 more than one run reads through it at a time
@@ -449,7 +447,7 @@ impl BufferedCtx {
             .src
             .as_mut()
             .ok_or_else(|| anyhow!("no source session"))?;
-        src.run(async |c| binlog::current_position(c).await).await
+        src.current_position().await
     }
 
     /// The unit branch of `Engine::prepare_refresh`, on the task's own sessions: derive the

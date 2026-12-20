@@ -66,7 +66,7 @@ impl Engine {
         }
         let caps = self.caps;
         self.src
-            .run(async |c| self.catalog.get(c, &t.0, &t.1, caps).await)
+            .catalog_get(&mut self.catalog, &t.0, &t.1, caps)
             .await
     }
 
@@ -107,17 +107,13 @@ impl Engine {
                     || (marker.is_some()
                         && self
                             .src
-                            .run(async |c| {
-                                target::mysql::table_marker(c, &self.schema, &parsed.name).await
-                            })
+                            .table_marker(&self.schema, &parsed.name)
                             .await?
                             == marker);
                 if !ours {
                     if let Some(kind) = self
                         .src
-                        .run(async |c| {
-                            target::mysql::table_kind(c, &self.schema, &parsed.name).await
-                        })
+                        .table_kind(&self.schema, &parsed.name)
                         .await?
                     {
                         if targets.iter().any(|t| t == SOURCE_TARGET) {
@@ -186,16 +182,8 @@ impl Engine {
         // Stored / loadable functions read tables lazyview cannot see.
         let calls = analyze::function_calls(&parsed.query);
         if !calls.is_empty() {
-            let routines: Vec<(String, String)> = self
-                .src
-                .run(async |c| Ok(c.query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'").await?))
-                .await
-                .unwrap_or_default();
-            let udfs: Vec<String> = self
-                .src
-                .run(async |c| Ok(c.query("SELECT CAST(name AS CHAR) FROM mysql.func").await?))
-                .await
-                .unwrap_or_default();
+            let routines = self.src.routines().await?;
+            let udfs = self.src.udfs().await?;
             for (sch, f) in &calls {
                 let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
                 let stored = routines
@@ -427,7 +415,7 @@ impl Engine {
         // coordinates describe its own relaying log. The catalog read itself stays on the reader:
         // every DDL it saw came out of the writer's stream, so the writer's position now is still
         // an upper bound for what that read could have seen.
-        self.on_stream(async |c| binlog::current_position(c).await)
+        self.stream_role().current_position()
             .await
             .ok()
     }

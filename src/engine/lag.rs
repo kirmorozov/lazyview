@@ -2267,7 +2267,7 @@ impl Engine {
         let end = match asks {
             false => None,
             true => match self
-                .on_stream(async |c| binlog::current_position(c).await)
+                .stream_role().current_position()
                 .await
             {
                 Ok(p) => Some(p),

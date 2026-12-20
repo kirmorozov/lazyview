@@ -174,7 +174,11 @@ impl Engine {
         // view's own refresh span. Built only when telemetry is on; off, `otel_batch` stays `None`
         // and every span call below is one atomic load.
         let mut otel_flush = if otel::enabled() {
-            let parent = reader.mysql().read_batch_parent();
+            let parent = match reader {
+                Reader::Mysql(r) => r.read_batch_parent(),
+                #[cfg(feature = "service")]
+                Reader::Postgres(_) => None,
+            };
             let links = self.otel_links.remove(&OTEL_CORE).unwrap_or_default();
             let epoch = self.leader.epoch;
             Some(otel::span(otel::span::VIEW_FLUSH, |a| {
@@ -983,7 +987,7 @@ impl Engine {
                 n,
             } = st;
             let rows = self
-                .read_statement(async |c| crate::mv::exec_source(c, sql, params, fresh).await)
+                .read_statement(async |c| c.exec_source(sql, params, fresh).await)
                 .await?;
             by_hop
                 .entry(hop)

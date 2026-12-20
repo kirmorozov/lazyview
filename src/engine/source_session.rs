@@ -308,7 +308,7 @@ impl SourceConnection {
         .await
     }
 
-    pub(super) async fn source_clock(&mut self) -> Result<i64> {
+    pub(super) async fn source_clock(&mut self) -> Result<Option<i64>> {
         self.mysql("source clock", async move |c| {
             Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?)
         })
@@ -373,6 +373,6 @@ impl RoleConn<SourceConnection> {
     role_operation!(vanished(plan: &ViewPlan, layout: &Layout, chunk: &UnitChunk, metrics: &Metrics, fresh: bool) -> Result<Vanished>);
     role_operation!(probe(schema: &str, plan: &ViewPlan) -> Result<Layout>);
     role_operation!(seed_cache(plan: &ViewPlan, skipped: &mut Vec<bool>) -> Result<cascade::Cache>);
-    role_operation!(source_clock() -> Result<i64>);
+    role_operation!(source_clock() -> Result<Option<i64>>);
     role_operation!(leftover_tables(schema: &str, prefix: &str) -> Result<Vec<String>>);
 }
