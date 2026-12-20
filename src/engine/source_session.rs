@@ -337,7 +337,7 @@ impl SourceConnection {
 }
 
 macro_rules! role_operation {
-    ($name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty) => {
+    ($name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty) => {
         pub(super) async fn $name(&mut self, $($arg : $ty),*) -> $ret {
             self.run(async move |c| c.$name($($arg),*).await).await
         }
