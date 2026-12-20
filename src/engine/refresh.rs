@@ -622,6 +622,7 @@ impl Engine {
             for t in unread.drain(..) {
                 l.stands_alone(&t);
             }
+            l.left_unanswered(targets, lagging);
         }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {

@@ -68,6 +68,21 @@ impl Version {
         }
     }
 
+    /// A flush looked its keys up on the targets `asked` and left `excluded` out. Where every one it
+    /// asked answers for its own rows only ([`OwnRead`]), none answered for the others: a target left
+    /// out may still hold a row that a later source read has taken off all that were asked, and the
+    /// change that takes it out named no unit there (#910). So those left out answer for themselves
+    /// too: they keep the keys ([`hand_kept_keys`]) and are asked once they are back.
+    ///
+    /// Cost: per refresh of a view one map lookup while no target answers for itself.
+    pub(super) fn left_unanswered(&mut self, asked: &[String], excluded: &[String]) {
+        if asked.iter().all(|t| self.own_reads.contains_key(t)) {
+            for t in excluded {
+                self.stands_alone(t);
+            }
+        }
+    }
+
     /// The estimated bytes of the keys kept for target `t` beside its [`Lag`] entry
     /// ([`OwnRead::keys`]).
     pub(super) fn own_key_bytes(&self, t: &str) -> usize {
@@ -4067,6 +4082,43 @@ pub(super) mod tests {
         single.reads_alone("t1");
         single.stands_alone("t1");
         assert!(single.own_reads.is_empty());
+    }
+
+    /// #910: a target the flush left out keeps the keys as well when every target the flush asked
+    /// answers for its own rows only, and an attempt that never connects does not cost it them. One
+    /// that shares its rows with a target that was asked keeps none.
+    #[test]
+    pub(crate) fn a_target_nobody_answered_for_keeps_the_keys_it_was_not_asked_for() {
+        let join =
+            "CREATE VIEW v AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.kind_id";
+        let p = Arc::new(plan(join));
+        let k = p.lineage[0].alias;
+        let kept = |asked: &[&str]| {
+            let mut l = live(&p, false, None);
+            let nothing = RoundDebt::Units {
+                units: &UnitSet::default(),
+                partial: &[],
+                all: false,
+            };
+            let at = pos("binlog.000003", 42);
+            owe_excluded_target(&mut l, "out", &nothing, &at, Instant::now());
+            l.reads_alone("own");
+            let asked: Vec<String> = asked.iter().map(|t| t.to_string()).collect();
+            let out = ["out".to_string()];
+            l.left_unanswered(&asked, &out);
+            let mut looked_up = ViewDirty::for_aliases(p.aliases.len());
+            looked_up.images[k].insert(vec![crate::datum::Datum::Int(900)].into());
+            let r = Refreshed {
+                looked_up,
+                ..Default::default()
+            };
+            hand_kept_keys(&mut l, &r, &out);
+            let o = l.own_reads.get("out");
+            o.map(|o| (o.landed, o.keys.images[k].len()))
+        };
+        assert_eq!(kept(&["own"]), Some((true, 1)));
+        assert_eq!(kept(&["own", "shared"]), None);
+        assert_eq!(kept(&["shared"]), None);
     }
 
     /// The cadence of the bound (R-01): what makes `housekeeping` ask `retry_lag` about a slot. It
