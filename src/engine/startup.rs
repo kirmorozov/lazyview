@@ -896,11 +896,7 @@ impl Engine {
             // Validate definitions only (usable in CI: non-zero exit on any problem).
             let mut bad = 0;
             let mut names: HashMap<String, u64> = HashMap::new();
-            let stored = match e
-                .meta
-                .run(async |c| meta::load_state(c).await)
-                .await
-            {
+            let stored = match e.meta.run(async |c| meta::load_state(c).await).await {
                 Ok(rows) => rows,
                 Err(err) if e.meta.is_postgres() => return Err(err),
                 Err(_) => Default::default(),
