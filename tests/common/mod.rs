@@ -1131,6 +1131,7 @@ pub enum Defaults {
 /// `LAZYVIEW_SUPERVISOR` for every engine of its run (the release soak sets none).
 pub const SERVICE_KEYS: [&str; 3] = [
     "LAZYVIEW_DSN",
+    // Always `engine::HEALTH_ADDR_ANY` ([`engine_env`]): the engine allocates the port (#431).
     "LAZYVIEW_HEALTH_ADDR",
     "LAZYVIEW_SUPERVISOR",
 ];

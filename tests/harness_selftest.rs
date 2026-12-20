@@ -14,10 +14,9 @@ use anyhow::{bail, ensure, Context, Result};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    converge_within, counters_since, full_mode_views, judge_engines, percentiles, scan_warn_text,
-    scan_warns, slope_kib_per_hour, split_words, unexpected_warns, unix_now,
-    wait_full_mode_converged, Attribution, Check, EngineMem, Heap, Report, RssTrend, SourceLoss,
-    ViewRow,
+    counters_since, judge_engines, percentiles, scan_warn_text, scan_warns, slope_kib_per_hour,
+    split_words, unexpected_warns, unix_now, Attribution, Check, EngineMem, Heap, Report, RssTrend,
+    SourceLoss, ViewRow,
 };
 use common::soakengine::{reading_of, Life, Shipped, SoakEngine, ViewsNow};
 use common::workload::{
@@ -749,15 +748,16 @@ fn selftest_soak_engines_run_production_defaults() {
     );
 }
 
-/// The soak's wait for a view in `full` mode, against a real server and an engine with a full-refresh
-/// interval of its own (20 s, the test's short setting for the cadence the wait is measured against):
-/// a view that is provably behind after the catch-up fails a bound below the interval, and equals its
-/// oracle within the engine's own bound, the interval plus its stall bound. Without the first half, a
-/// wait that passed on anything would look the same.
+/// What the soak's check relies on for a view in `full` mode, against a real server and an engine
+/// with a full-refresh interval of its own (20 s, the test's short setting for the cadence): the
+/// view's deferred changes hold the reported position, so a catch-up returns only after the rebuild
+/// that has them went live, and the view is exact the moment it returns, with no wait of its own.
+/// The rebuild count shows the catch-up waited for one. The catch-up's stall bound is the engine's
+/// own and covers that hold ([`SoakEngine::position_hold`]).
 #[test]
-fn selftest_soak_full_mode_view_converges_within_its_interval() {
+fn selftest_soak_full_mode_view_is_exact_after_the_catch_up() {
     scenario(
-        "selftest_soak_full_mode_view_converges_within_its_interval",
+        "selftest_soak_full_mode_view_is_exact_after_the_catch_up",
         |ctx| async move {
             let db = ctx.new_db("self_soak_full").await?;
             let mut c = db.conn().await?;
@@ -778,42 +778,50 @@ fn selftest_soak_full_mode_view_converges_within_its_interval() {
                 &[("LAZYVIEW_FULL_REFRESH_MS", every.as_str())],
             )
             .await?;
+            let tt = SoakEngine::target_timeout(&eng);
             ensure!(
-                SoakEngine::full_refresh_interval(&eng) == interval,
-                "the wait reads the engine's own interval"
+                eng.position_hold(tt) == engine_bounds::stall(tt) + interval,
+                "the hold bound is the engine's stall bound plus its own interval"
             );
+            let mode = rows(
+                &mut c,
+                "SELECT CAST(mode AS CHAR) FROM _lazyview_state WHERE name = 'sf_union'",
+            )
+            .await?;
             ensure!(
-                full_mode_views(&db).await?.contains("sf_union"),
-                "the premise: the engine keeps sf_union in full mode"
+                mode.iter().all(|r| r[0].as_deref() == Some("full")) && !mode.is_empty(),
+                "the premise: the engine keeps sf_union in full mode, not {mode:?}"
             );
-            let targets = std::collections::HashMap::new();
-            // A first change: its rebuild may be due at once, and it opens the interval.
-            exec(&mut c, "INSERT INTO fb VALUES (1, 1)").await?;
-            eng.catch_up(&mut c, t_catchup(), 2).await?;
-            wait_full_mode_converged(&mut eng, &db, &targets, &specs).await?;
-            // A second one, inside the interval of the rebuild that just went live.
-            let opened = Instant::now();
-            exec(&mut c, "INSERT INTO fa VALUES (2, 2)").await?;
-            eng.catch_up(&mut c, t_catchup(), 2).await?;
-            let behind = check_views(&db, &specs).await.is_err();
-            ensure!(
-                behind,
-                "the premise: right after the catch-up the full-mode view is behind \
-                 ({:?} after the change, interval {interval:?})",
-                opened.elapsed()
-            );
-            let red = converge_within(&mut eng, &db, &targets, &specs, Duration::from_secs(1))
-                .await
-                .expect_err("a bound below the interval cannot see the rebuild");
-            let red = format!("{red:#}");
-            ensure!(red.contains("not converged within"), "{red}");
-            let green = wait_full_mode_converged(&mut eng, &db, &targets, &specs).await?;
-            ensure!(green.took <= green.bound, "{green}");
-            check_views(&db, &specs).await?;
-            ctx.log(format!(
-                "full-mode view: red with a 1 s bound, then {green}, {:?} after the change",
-                opened.elapsed()
-            ));
+            let refreshes = |v: &ViewsNow| {
+                v.view(&db, "sf_union")
+                    .map_or(0, |s| s.whole_view_refreshes)
+            };
+            for (i, stmt) in [
+                "INSERT INTO fb VALUES (1, 1)",
+                "INSERT INTO fa VALUES (2, 2)",
+                "UPDATE fb SET v = 3 WHERE id = 1",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let before = refreshes(&eng.views().await?);
+                let t = Instant::now();
+                exec(&mut c, stmt).await?;
+                eng.catch_up(&mut c, t_catchup(), 2).await?;
+                let took = t.elapsed();
+                check_views(&db, &specs)
+                    .await
+                    .with_context(|| format!("change {i} ({stmt}), {took:?} after it"))?;
+                let after = refreshes(&eng.views().await?);
+                ensure!(
+                    after > before,
+                    "change {i}: the catch-up returned without a rebuild of the full-mode view \
+                     ({before} -> {after} whole-view refreshes, {took:?})"
+                );
+                ctx.log(format!(
+                    "change {i}: exact after a catch-up of {took:?}, whole-view refreshes {before} -> {after}"
+                ));
+            }
             eng.stop().await?;
             Ok(())
         },

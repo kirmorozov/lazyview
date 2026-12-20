@@ -1414,23 +1414,16 @@ async fn check_once<E: SoakEngine>(
     // verify's re-check idea (`mod.rs:1013`–`1040`): poll before failing, so "applied() reported
     // too early" is told apart from "wrong"; both are recorded, only the second one fails.
     //
-    // A view the engine keeps in `full` mode is not maintained by the flush that applied the last
-    // change: it is rebuilt as a whole at most once per `LAZYVIEW_FULL_REFRESH_MS`, so with the
-    // writers stopped it may still be up to one interval behind its source (the soak's engines run
-    // the production interval, [`Defaults::Service`]). Those views are compared once they
-    // converge, within the engine's own bound ([`wait_full_mode_converged`]); every other view is
-    // held to the exact check right after the catch-up, as before. Which views are which is the
-    // engine's word (`_lazyview_state.mode`), not what the set expects of them.
-    let full_mode = full_mode_views(src).await?;
-    let (interval_bound, exact): (Vec<ViewSpec>, Vec<ViewSpec>) = specs
-        .iter()
-        .cloned()
-        .partition(|s| full_mode.contains(&s.name));
+    // A view the engine keeps in `full` mode is exact here too, with the production cadence: its
+    // deferred changes hold the reported position until the rebuild that has them goes live, so the
+    // catch-up above waited for it ([`SoakEngine::position_hold`] bounds that wait by the engine's
+    // own interval). A full-mode view that differs here is an engine that reported a position its
+    // table does not have.
     let mut rechecks = 0usize;
-    if let Err(first) = check_views_targets(src, targets, &exact).await {
+    if let Err(first) = check_views_targets(src, targets, specs).await {
         rechecks = 1;
         let again = wait_until("the oracle to match", Duration::from_secs(3), || async {
-            Ok(check_views_targets(src, targets, &exact).await.is_ok())
+            Ok(check_views_targets(src, targets, specs).await.is_ok())
         })
         .await;
         if let Err(late) = again {
@@ -1439,9 +1432,6 @@ async fn check_once<E: SoakEngine>(
             });
         }
     }
-    let converged = wait_full_mode_converged(eng, src, targets, &interval_bound)
-        .await
-        .with_context(|| format!("'{what}': the views in `full` mode"))?;
     // (4) the per-view rebuild rule (F5): `_lazyview_state.mode` × `whole_view_refreshes`, and the
     // reason of the last refresh (`last_whole_view_refresh`, `src/stats.rs:337`). The per-view
     // counter is cumulative since the engine started, so a chaos event that legitimately caused a
@@ -1598,7 +1588,7 @@ async fn check_once<E: SoakEngine>(
         heap_note += &format!(", rows {source} source {views} views");
     }
     let detail = format!(
-        "{what}: {} view rows, {} recheck(s), {converged}, full_rebuilds {}, whole_view_refreshes {} ({split}){}, \
+        "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {} ({split}){}, \
          lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}, {} ms",
         views.len(),
         rechecks,
@@ -1642,131 +1632,6 @@ async fn check_once<E: SoakEngine>(
     } else {
         Err(anyhow!("'{what}': {}", problems.join("; ")))
     }
-}
-
-/// The views the engine keeps in `full` mode, by its own `_lazyview_state.mode` (`src/meta.rs`).
-pub async fn full_mode_views(src: &Db) -> Result<HashSet<String>> {
-    let mut c = src.conn().await?;
-    let state = rows(
-        &mut c,
-        "SELECT CAST(name AS CHAR), COALESCE(CAST(mode AS CHAR), '') FROM _lazyview_state",
-    )
-    .await?;
-    c.disconnect().await.ok();
-    Ok(state
-        .into_iter()
-        .filter(|r| {
-            r[1].as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("full"))
-        })
-        .filter_map(|r| r[0].clone())
-        .collect())
-}
-
-/// How [`wait_full_mode_converged`] went: how long the views in `full` mode took to equal their
-/// oracle after the catch-up, against the bound they had. The check's row carries it.
-#[derive(Debug, Clone, Copy)]
-pub struct Converged {
-    pub views: usize,
-    pub took: Duration,
-    pub bound: Duration,
-}
-
-impl std::fmt::Display for Converged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.views == 0 {
-            return f.write_str("no view in full mode");
-        }
-        write!(
-            f,
-            "{} full-mode view(s) exact after {:.1} s (bound {:.0} s)",
-            self.views,
-            self.took.as_secs_f64(),
-            self.bound.as_secs_f64()
-        )
-    }
-}
-
-/// Waits until the views of `specs` equal their oracle, where every one of them is a view the
-/// engine keeps in `full` mode ([`full_mode_views`]): rebuilt as a whole at most once per
-/// `LAZYVIEW_FULL_REFRESH_MS` while its tables change, so with the writers stopped it may be up to
-/// one interval behind its source, and it is exact once a rebuild that read the stopped source has
-/// gone live.
-///
-/// The bound is the engine's own: its interval ([`SoakEngine::full_refresh_interval`]) plus
-/// [`engine_bounds::stall`] of its target timeout, the longest a living engine can be held up (one
-/// failed connect cycle and one timed-out statement) on its way to that rebuild and through it.
-/// There is no fixed sleep and no fixed window: the oracle is read at once, and again each time
-/// `/stats` says that one of the views went live with a new version (`whole_view_refreshes`,
-/// polled at [`HARNESS_POLL`]); those counts are read *before* each comparison, so a rebuild that
-/// goes live during one is not missed.
-pub async fn wait_full_mode_converged<E: SoakEngine>(
-    eng: &mut E,
-    src: &Db,
-    targets: &HashMap<String, Db>,
-    specs: &[ViewSpec],
-) -> Result<Converged> {
-    let bound = eng.full_refresh_interval() + engine_bounds::stall(eng.target_timeout());
-    let took = converge_within(eng, src, targets, specs, bound).await?;
-    Ok(Converged {
-        views: specs.len(),
-        took,
-        bound,
-    })
-}
-
-/// [`wait_full_mode_converged`] with the bound given, which a harness selftest holds below the
-/// interval to see the wait fail rather than pass on a view that is behind.
-pub async fn converge_within<E: SoakEngine>(
-    eng: &mut E,
-    src: &Db,
-    targets: &HashMap<String, Db>,
-    specs: &[ViewSpec],
-    bound: Duration,
-) -> Result<Duration> {
-    let start = Instant::now();
-    if specs.is_empty() {
-        return Ok(Duration::ZERO);
-    }
-    let first = refreshes_of(eng, src, specs).await?;
-    loop {
-        let seen = refreshes_of(eng, src, specs).await?;
-        let Err(e) = check_views_targets(src, targets, specs).await else {
-            return Ok(start.elapsed());
-        };
-        if start.elapsed() >= bound {
-            return Err(e.context(format!(
-                "not converged within {bound:?}: one LAZYVIEW_FULL_REFRESH_MS of {:?} plus the {:?} a \
-                 living engine can be held up; the views went live with a new version {} times \
-                 meanwhile",
-                eng.full_refresh_interval(),
-                engine_bounds::stall(eng.target_timeout()),
-                refreshes_of(eng, src, specs)
-                    .await
-                    .map_or("an unknown number of".to_string(), |now| {
-                        let before: u64 = first.iter().sum();
-                        (now.iter().sum::<u64>().saturating_sub(before)).to_string()
-                    }),
-            )));
-        }
-        loop {
-            eng.check_alive()?;
-            if start.elapsed() >= bound || refreshes_of(eng, src, specs).await? != seen {
-                break;
-            }
-            tokio::time::sleep(HARNESS_POLL).await;
-        }
-    }
-}
-
-/// `whole_view_refreshes` of `/stats` for each view of `specs`, in their order (0 for a view no
-/// flush has listed yet).
-async fn refreshes_of<E: SoakEngine>(eng: &E, src: &Db, specs: &[ViewSpec]) -> Result<Vec<u64>> {
-    let now = eng.views().await?;
-    Ok(specs
-        .iter()
-        .map(|s| now.view(src, &s.name).map_or(0, |v| v.whole_view_refreshes))
-        .collect())
 }
 
 /// The value of one counter in a [`counters`] table (0 when the table does not carry it).

@@ -1532,7 +1532,8 @@ const BUILDS_PER_OUTAGE: u64 = 1;
 /// engine can account for, or when a view is built again and again meanwhile. A view in `full` mode is
 /// built all the time by design and only counted.
 async fn wait_settled<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) -> Result<String> {
-    let stall = engine_bounds::stall(eng.target_timeout());
+    // Under load a view in `full` mode holds the saved position for up to one interval.
+    let stall = eng.position_hold(eng.target_timeout());
     let mut c = src.conn().await?;
     let over = server_position(&mut c).await?;
     c.disconnect().await.ok();

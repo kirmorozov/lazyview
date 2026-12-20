@@ -125,6 +125,17 @@ pub trait SoakEngine: Sized + Send + Sync {
     /// stream loop publishes progress ([`ReattachProgress`]). Returns how long it took.
     fn wait_streaming(&mut self, floor: Duration) -> impl Future<Output = Result<Duration>> + Send;
 
+    /// The longest a living engine with this configuration holds its reported and saved position
+    /// still: [`engine_bounds::stall`] of `target_timeout` (one failed connect cycle and one
+    /// timed-out statement), plus one `LAZYVIEW_FULL_REFRESH_MS`. A view in `full` mode holds both
+    /// positions at its oldest change until its next refresh slot opens and that rebuild goes live
+    /// (`Version::since`, src/engine/mod.rs), by design: with the suites' cadence of 0 the term is 0,
+    /// with production's it is one interval (60 s; 600 s with #918, past the 393 s of the first term
+    /// alone, so without it every catch-up after the writers stop would fail as a stall).
+    fn position_hold(&self, target_timeout: Duration) -> Duration {
+        engine_bounds::stall(target_timeout) + self.full_refresh_interval()
+    }
+
     /// Waits until a reading satisfies `want`, and returns it. An engine that ended ends the wait; one
     /// that does not answer for a moment only spends the time.
     fn wait_for(
@@ -154,7 +165,11 @@ pub trait SoakEngine: Sized + Send + Sync {
     }
 
     /// Waits until the engine has applied what the source holds, `rounds` times. `floor` bounds an
-    /// engine that stands still; one that gains goes on ([`CatchUp`], issue #248).
+    /// engine that stands still; one that gains goes on ([`CatchUp`], issue #248), and one that
+    /// stands still longer than [`Self::position_hold`] fails.
+    ///
+    /// A view in `full` mode is exact once this returns: its deferred changes hold the reported
+    /// position until the rebuild that has them goes live, so the catch-up IS the wait for it.
     fn catch_up(
         &mut self,
         src: &mut Conn,
@@ -163,7 +178,7 @@ pub trait SoakEngine: Sized + Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send {
         async move {
             let deadline = Instant::now() + floor;
-            let stall = engine_bounds::stall(
+            let stall = self.position_hold(
                 self.target_timeout()
                     .max(engine_bounds::default_target_timeout()),
             );
