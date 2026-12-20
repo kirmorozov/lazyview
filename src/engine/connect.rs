@@ -662,6 +662,15 @@ pub(super) const SRC_PING: Duration = Duration::from_secs(30);
 /// when the next position save, definitions read or state-row restore fails, after the leadership
 /// gate, as it does for a lost connection: the metadata role has no ping.
 ///
+/// The probe of that rule asks the endpoint whether **it** answers, never whether **this
+/// statement** does (#852): a connection whose own answer was lost — a firewall or a proxy that
+/// dropped that one connection's state keeps every fresh connect answerable — would be waited for
+/// to the kernel's retransmission limit, ~15 min, while the loop that asked stands in the
+/// statement. The metadata role therefore runs its round trips under a client-side answer
+/// deadline on top ([`Self::statement_deadline`]): its statements are small bookkeeping whose
+/// answer is expected within one `LAZYVIEW_TARGET_TIMEOUT_MS`, and one that beats the bound has
+/// lost its answer, which is an error to retry on a new connection, not a wait.
+///
 /// `C` is what the role talks on: a source role's driver connection ([`SourceConn`]), the metadata
 /// role's [`MetaStore`].
 pub(super) struct RoleConn<C> {
@@ -675,6 +684,14 @@ pub(super) struct RoleConn<C> {
     lost: bool,
     /// When the next ping is due ([`SRC_PING`] apart; at once after a silence).
     ping_at: Instant,
+    /// The client-side answer deadline of every round trip on this connection (`None`: the
+    /// liveness rule alone bounds it, a slow statement is waited for while the endpoint answers
+    /// its own connects; `Some(bound)`: a statement not answered within `bound` on **its own
+    /// connection** ends with a [`supervisor::Timeout`] whatever a probe of a fresh connection
+    /// says). The metadata role sets it (see [`Self::with_statement_deadline`], #852); the query
+    /// role and the read split's writer session leave it unset, because their long round trips —
+    /// the fence's wait, a refresh read — are statements a healthy endpoint must be waited for.
+    statement_deadline: Option<Duration>,
 }
 
 /// The connection of a source role: the query role, and the read split's writer session.
@@ -766,12 +783,30 @@ impl<C> RoleConn<C> {
             metrics: metrics.clone(),
             lost: false,
             ping_at: Instant::now() + SRC_PING,
+            statement_deadline: None,
         }
+    }
+
+    /// Run every round trip under a client-side answer deadline (see
+    /// [`Self::statement_deadline`], #852): a statement of this connection that the server has
+    /// not answered within `bound` is an error — its answer was lost — never a wait, whatever a
+    /// probe on a fresh connection of the same endpoint answers. The metadata role sets it to
+    /// the engine's statement bound (`LAZYVIEW_TARGET_TIMEOUT_MS`): its statements are the
+    /// position saves, the state rows, the definitions reads and the start's checks, all small
+    /// bookkeeping that a healthy store answers in ms; an answer past the bound is a store that
+    /// will not answer this statement at all, and waiting for one is what held the engine loop
+    /// while the server went on answering new connections.
+    pub(super) fn with_statement_deadline(mut self, bound: Duration) -> Self {
+        self.statement_deadline = Some(bound);
+        self
     }
 
     /// One round trip, `f` on the connection, while the endpoint answers (see [`RoleConn`]).
     /// Costs one timer, and one probe connect per `LAZYVIEW_TARGET_TIMEOUT_MS` only while the
-    /// round trip lasts longer than that.
+    /// round trip lasts longer than that. On a connection with a
+    /// [`Self::statement_deadline`] there is no probe at all: the probe asks the endpoint about
+    /// itself, and this round trip is not waiting for that answer (#852) — `f` is bounded by the
+    /// deadline directly, and a `Timeout` is reported in those words.
     pub(super) async fn run<T>(&mut self, f: impl AsyncFnOnce(&mut C) -> Result<T>) -> Result<T> {
         if self.lost {
             return Err(anyhow::Error::new(SourceLost));
@@ -779,7 +814,22 @@ impl<C> RoleConn<C> {
         // Pinned here and lent: each wrapper it went into by value would hold a copy of its own,
         // and every caller of `run` would carry them all.
         let call = std::pin::pin!(f(&mut self.conn));
-        let r = super::build::on_source(&self.peer, self.every, &self.metrics, call).await;
+        let r = match self.statement_deadline {
+            None => super::build::on_source(&self.peer, self.every, &self.metrics, call).await,
+            Some(bound) => supervisor::within(bound, call).await.map_err(|e| {
+                if e.is::<supervisor::Timeout>() {
+                    e.context(format!(
+                        "the statement got no answer on its own connection within {bound:?}: \
+                         its answer was lost (#852: the endpoint may well still answer new \
+                         connections — a probe asks the server, not this statement — but a \
+                         control-store statement is not waited for past its deadline). The \
+                         connection is given up and the round trip is retried on a new one."
+                    ))
+                } else {
+                    e
+                }
+            }),
+        };
         if r.as_ref().is_err_and(supervisor::timed_out) {
             self.lost = true;
             self.ping_at = Instant::now();
