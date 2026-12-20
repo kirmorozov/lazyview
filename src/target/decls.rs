@@ -3993,6 +3993,72 @@ mod tests {
         assert_eq!(still_owed(&rec, &wants, &carried), ["i_note"]);
         assert!(still_owed(&["i_total".to_string()], &wants, &carried).is_empty());
         assert_eq!(still_owed(&rec, &wants, &none), rec);
+        // ── The mixed-case pin (the asymmetry the guard wrote down, and why it strands nothing).
+        // A refusal whose name differs in LETTER CASE still excludes the carry, because the half that
+        // can meet a name the engine did not just write — the PHYSICAL one — is case-insensitive; and a
+        // record whose persisted name differs in case from the declaration is still cleared, because
+        // `still_owed` matches by either name. The one case-sensitive comparison in this function is
+        // therefore the tightest, not the loosest: it compares a refusal with `Wanted::declared`, and
+        // both are clones of one `IndexDecl::name` produced by the same `desired()` call.
+        let mixed = [Refusal {
+            name: "I_TOTAL".into(),
+            stmts: want.stmts.clone(),
+            reason: "server refused".into(),
+        }];
+        assert!(self::carried(&wants, &[], &sent, &mixed, &none).is_empty());
+        let echo = Actual {
+            name: "I_TOTAL".into(),
+            ..on_table(&["total"], false)
+        };
+        assert!(echo.matches(&want), "the catalog's own case still matches");
+        assert_eq!(
+            self::carried(&wants, &[echo], &none, &no_refs, &none),
+            ["i_total"]
+        );
+        assert!(still_owed(&["I_TOTAL".to_string()], &wants, &carried).is_empty());
+        // ── The UNIQUE the rows broke is on the table, and `carried` is right to say so: that is why
+        // the rows collided with it, and `/stats` must not claim the view runs without an index it has.
+        // What that list may NOT do is judge the FAILED record — the catalog cannot answer "a row of
+        // this view breaks this key" — which is why `Engine::clear_idx_failed_present` gates on
+        // `rows_break_it` instead of this function gating the list. E12 measures that wiring: without
+        // the filter, at `98cb4fb5`, all four went red — rebuild, break again, the failure said twice.
+        let uw = [Wanted {
+            name: "u_status_grp".into(),
+            declared: "u_status_grp".into(),
+            stmts: vec![
+                "CREATE UNIQUE INDEX `u_status_grp` ON `entity_status` (`status`, `grp`)".into(),
+            ],
+            cols: vec!["status".into(), "grp".into()],
+            parts: String::new(),
+            unique: true,
+            fulltext: false,
+        }];
+        let u_on_table = Actual {
+            name: "u_status_grp".into(),
+            cols: vec!["status".into(), "grp".into()],
+            unique: true,
+            fulltext: false,
+            invalid: false,
+            primary: false,
+        };
+        assert_eq!(
+            self::carried(&uw, &[u_on_table.clone()], &none, &no_refs, &none),
+            ["u_status_grp"],
+            "a UNIQUE the data broke is still on the table: pending_indexes must not name it"
+        );
+        let marked = format!(
+            "{ROW_BREAKS_IT}Server error: `ERROR 1062 (23000): Duplicate entry '1-new' for key \
+             'u_status_grp'`"
+        );
+        assert!(rows_break_it(&marked), "{marked}");
+        // And the honest half of that pin: judged by the list ALONE, the row would be forgotten. That
+        // is the `98cb4fb5` state, and the reason the mark belongs at the clear.
+        assert!(still_owed(
+            &["u_status_grp".to_string()],
+            &uw,
+            &self::carried(&uw, &[u_on_table], &none, &no_refs, &none)
+        )
+        .is_empty());
     }
 
     /// #809's boundary, and the one thing its rule may not forget: a `failed_indexes` row the WRITER
