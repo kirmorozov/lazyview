@@ -13405,36 +13405,48 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 }
 
 /// The recheck pass judged in the engine's OWN unit: watch a whole number of the periods the pass
-/// itself runs on and bound what it read, per period.
+/// itself runs on, and bound what it read period by period.
 ///
 /// A rate has no witness until the window is measured in the unit the measured thing runs on. This
 /// leg used to count wall-clock seconds, allow `rounds + 1` reads over `rounds` *estimated* periods
-/// (`secs / RECHECK + 1`), and leave the loop at the first poll that saw two reads answer. A pass
-/// that asked per view — three reads of one target per period, the thing the owner forbade on
-/// 2026-12-04 — passed that shape whenever its burst happened to land after the eighth second of the
-/// window, and both servers were green on it. Here the window is whole periods of the engine's own
-/// grid (aligned to the anchor the engine published as `index_recheck_epoch_ms`, so a boundary is
-/// never guessed at), it ends when the grid says so rather than when the counter says so — an early
-/// break is what hid the defect — and the bound is per period:
+/// (`secs / RECHECK + 1`), and leave the loop at the first poll that saw two reads answer. A pass that
+/// asked per view — three reads of one target in a period, the thing the owner forbade on 2026-12-04
+/// — passed that shape whenever its burst happened to land after the eighth second of the window, and
+/// both servers were green on it. Here the window is whole periods of the engine's own grid, aligned
+/// to the anchor the engine published as `index_recheck_epoch_ms` so a boundary is never guessed at,
+/// and it ends when the grid says so rather than when a counter says so — an early break is what hid
+/// the defect. What it bounds:
 ///
-/// * **at most** `targets` reads per period, plus the one a round whose due time fell just before
-///   the window's first boundary can answer just after it (the loop's own cadence is 250 ms, so
-///   that one read is the slop the grid allows and no more). Three views of one target are
-///   `targets = 1`, so a pass that asks per view reports `3 × periods` against `periods + 1`: caught
-///   with a margin that grows with the window, at any phase.
-/// * **at least** `targets` per period, less one at the other edge: a pass that stopped asking is
-///   not the same achievement as a pass that asks once, and `Engine::idx_next_due` re-arms from the
-///   round's own finish, so a round may slip a boundary and land in the next period.
-/// * and no two reads of ONE target nearer together than the pass's read window
-///   ([`lazyview::engine::IDX_READ_TTL`]), timed on the monotonic clock of the poll loop: a round
-///   re-arms only after it ends, at the nearest boundary to `finish + RECHECK`, so nothing the
-///   engine does legitimately puts two reads of a target nearer than half a period, while reads that
-///   arrive within one round trip's width — what asking per view looks like — cannot be anything
-///   else. That is the witness no total can give, and it is free here: the loop that waits for the
-///   grid to advance is already watching the counter.
+/// * **Every period holds at most `targets` reads** — one per target, the owner's bound — plus the one
+///   a round whose due time fell just before the boundary answers just after it: the engine's loop
+///   polls at `IDX_POLL` and `Engine::idx_next_due` rounds to the NEAREST tick, so a read can land a
+///   quarter of a period away from the tick that armed it. Three views of one target are `targets = 1`
+///   against a per-view pass's `3`, in EVERY period and at any phase of the grid.
+/// * **The window as a whole holds at most `periods × targets + views`**: the cadence, plus the read
+///   each of the rounds the setup still owed may answer (a round that has something to do — the
+///   confirm of an index the setup's `CREATE INDEX` just made, a refusal just recorded, a parked
+///   metadata lock — "is never held to the grid", [`idx_next_due`]'s own words, so a tail of those
+///   can reach into the window; there is at most one of them per view the setup converged). A burst
+///   escapes the per-period bound only by failing this one, and a per-view pass fails both.
+/// * **No fewer than `periods × targets`, less one**: a pass that stopped asking is not the same
+///   achievement as a pass that asks once, and a round re-arms from its own finish, so it can slip a
+///   boundary and leave one period empty while the next carries two.
+/// * **And no two reads of ONE target nearer together than the pass's read window**
+///   ([`lazyview::engine::IDX_READ_TTL`], half a period), timed on the monotonic clock of the poll
+///   loop: a round re-arms only after it has ended, so nothing the engine does legitimately puts two
+///   reads of a target nearer than half a period, while reads that arrive within one round trip's
+///   width — what asking per view looks like — cannot be anything else. That is the witness no total
+///   gives, and it is free here: the loop that waits for the grid to advance watches the counter
+///   anyway.
 ///
-/// Returns nothing but a verdict: the window, the bound it held and the spacing it saw are measured
-/// into the run's log, so a red says what the pass did rather than only that the leg disagreed.
+/// The window starts one period after the call, so what it measures is the pass AT REST: the caller
+/// has just watched every view converge, and one period is the engine's own time for the rounds that
+/// convergence left armed to come round and be done with. A leg that bounded the seconds right after
+/// `CREATE INDEX` would be measuring the build, not the cadence.
+///
+/// It returns nothing but a verdict, and measures what it saw into the run's log — the reads per
+/// period, the closest spacing, the polls — so a red says what the pass did rather than only that the
+/// leg disagreed with it.
 async fn idx_bound_reads_per_period(
     eng: &mut Engine,
     what: &str,
@@ -13442,39 +13454,48 @@ async fn idx_bound_reads_per_period(
     views: u64,
     periods: u64,
 ) {
+    // Two bounded periods at the least: one number is not a cadence, and a pass that read once and
+    // then went silent would look exactly like one that keeps its period.
+    assert!(
+        periods >= 2,
+        "{what}: this leg bounds a CADENCE, so the window needs at least two periods (asked for \
+         {periods})"
+    );
     use std::sync::atomic::Ordering::Relaxed;
     let period = lazyview::engine::RECHECK;
     let ttl = lazyview::engine::IDX_READ_TTL;
     let period_ms = period.as_millis() as u64;
-    // The engine's metrics, cloned out of the handle: the loop below asks the handle whether the
-    // engine is alive, and that needs it mutable.
+    // The engine's metrics, out of the handle: the loop below asks the handle whether the engine is
+    // alive, and that needs it mutable.
     let m = eng.metrics.clone();
     let epoch = m.gauges.index_recheck_epoch_ms.load(Relaxed);
     assert!(
         epoch > 0,
-        "{what}: the engine never published the anchor of its recheck grid          (`index_recheck_epoch_ms` is 0), so its periods cannot be placed in time and its cadence          cannot be bounded at all"
+        "{what}: the engine never published the anchor of its recheck grid \
+         (`index_recheck_epoch_ms` is 0), so its periods cannot be placed in time and its cadence \
+         cannot be bounded at all"
     );
     // Period i is (epoch + (i-1)·P, epoch + i·P]: these boundaries are where the engine rounds a
     // round's due time, so counting periods this way counts the grid the pass actually ran on.
     let period_of = |at: u64| at.saturating_sub(epoch).div_ceil(period_ms);
     let reads_of = || m.index_catalog_reads.load(Relaxed);
-    // Start on a boundary: every period of the window is one the engine ran whole while we watched,
-    // and the reads of the setup's rounds sit behind the first boundary instead of inside the count.
-    let first = period_of(lazyview::metrics::unix_millis()) + 1;
-    let base = reads_of();
-    // Driven by the grid, never by a stopwatch: the only way out is the grid having advanced by
-    // `periods`. What bounds the wait is the ceiling below and the engine being alive.
+    // Lead in by a whole period — driven by the grid, not by a pause — and take the baseline AT its
+    // first boundary, so the count is the pass at rest and not the tail of the setup's rounds.
+    let first = period_of(lazyview::metrics::unix_millis()) + 2;
     let began = std::time::Instant::now();
-    // Two periods and a few seconds more than the window: long enough that no server's round trip is
-    // the reason for it, short enough that a pass that stopped coming round is a verdict rather than
-    // a hang on a shared host.
-    let ceiling = Duration::from_secs((periods + 2) * period.as_secs() + 15);
+    // The lead-in plus the window, with three periods and a few seconds of slack: long enough that no
+    // server's round trip and no slow tick is the reason for it, short enough that a pass that stopped
+    // coming round is a verdict rather than a hang on a shared host.
+    let ceiling = Duration::from_secs((periods + 4) * period.as_secs() + 15);
     let mut polls = 0u32;
+    let mut base = reads_of();
+    let mut started = false;
     let mut prev = base;
-    // The spacings between consecutive reads the poll loop saw, oldest first, on the monotonic clock
-    // (`Instant`: a backwards NTP step must not invent a violation and a forward one must not hide
-    // one). The poll's own width is the only slop in them, which is why the bound they are held to is
-    // the pass's read window rather than the whole period.
+    // What each period of the window held, and the spacings between consecutive reads, both from the
+    // poll loop itself. The spacings are timed on the monotonic clock (`Instant`: a backwards NTP step
+    // must not invent a violation and a forward one must not hide one); the poll's own width is the
+    // only slop in them, which is why they are held to the pass's read window rather than the period.
+    let mut buckets = vec![0u64; periods as usize];
     let mut gaps: Vec<Duration> = Vec::new();
     let mut last_read: Option<Duration> = None;
     let mut period_at = period_of(lazyview::metrics::unix_millis());
@@ -13484,18 +13505,32 @@ async fn idx_bound_reads_per_period(
         let took = began.elapsed();
         assert!(
             took < ceiling,
-            "{what}: the engine's recheck grid advanced only {advanced} of {periods} periods in              {took:?} ({polls} polls): the pass must keep coming round on its period"
+            "{what}: the engine's recheck grid advanced only {advanced} of {periods} periods (after \
+             its lead-in) in {took:?} ({polls} polls): the pass must keep coming round on its period"
         );
         tokio::time::sleep(HARNESS_POLL).await;
         polls += 1;
         period_at = period_of(lazyview::metrics::unix_millis());
+        if !started {
+            if period_at < first {
+                continue;
+            }
+            // The window's own baseline, taken on its first boundary: everything the setup armed is
+            // behind it.
+            base = reads_of();
+            prev = base;
+            started = true;
+        }
         let since = began.elapsed();
         let seen = reads_of();
         if seen > prev {
-            // More than one read can answer between two polls, and that itself places them within
-            // one poll's width of each other: count them one at a time at this instant rather than
-            // trusting one gap for the batch.
+            // More than one read can answer between two polls, and that itself places them within one
+            // poll's width of each other: count them one at a time at this instant, and into the
+            // period this poll falls in (the poll that crosses a boundary charges its reads to the
+            // period it left, which is the one case the per-period `+1` exists for).
+            let b = period_at.saturating_sub(first).min(periods - 1) as usize;
             for _ in prev..seen {
+                buckets[b] += 1;
                 if let Some(at) = last_read {
                     gaps.push(since - at);
                 }
@@ -13504,30 +13539,65 @@ async fn idx_bound_reads_per_period(
             prev = seen;
         }
     }
-    let elapsed = period_at - first;
     let reads = reads_of() - base;
-    let bound = elapsed * targets;
-    let per_target = reads as f64 / bound.max(1) as f64;
-    // The bound itself, with the one carried read the grid allows at the front of the window.
+    let cadence = periods * targets;
+    let closest = gaps.iter().min().copied();
+    // The bound the owner named, period by period.
+    for (i, held) in buckets.iter().enumerate() {
+        let n = i + 1;
+        assert!(
+            *held <= targets + 1,
+            "{what}: period {n} of {periods} of the engine's OWN recheck grid held {held} catalog \
+             reads of {targets} target(s) carrying {views} view(s) ({period:#?} each, {polls} polls, \
+             the window held {buckets:?}): one read per target per period is the owner's bound of \
+             2026-12-04, plus the one a round whose due time fell just before the boundary answers \
+             just after it. The pass reads a target's index set once and the second and Nth view \
+             routed at that target are answered from that read, so {views} reads in a period is a \
+             pass that asks per view.",
+        );
+    }
+    // The same bound over the window, where the rounds the setup still owed have their allowance: a
+    // burst that slipped the period above by landing on a boundary is caught here.
     assert!(
-        reads <= bound + 1,
-        "{what}: {reads} catalog reads of {targets} target(s) carrying {views} view(s) over          {elapsed} whole periods of the engine's OWN recheck grid ({periods} watched at {period:#?}          each, {polls} polls): {per_target:.2} reads per target per period, where the owner's bound          (2026-12-04) is one. The pass reads a target's index set once and the second and Nth view          routed at that target are answered from that read, so {views} reads in a period is a pass          that asks per view"
+        reads <= cadence + views,
+        "{what}: {reads} catalog reads of {targets} target(s) carrying {views} view(s) over \
+         {periods} whole periods of the engine's grid ({buckets:?}, {polls} polls): {:.2} reads per \
+         target per period, where the owner's bound (2026-12-04) is one. The pass reads a target's \
+         index set once per period and the second and Nth view routed at that target are answered \
+         from that read; the allowance over the cadence is the {} rounds the setup still owed, which \
+         `idx_next_due` keeps off the grid.",
+        reads as f64 / cadence.max(1) as f64,
+        views,
     );
-    // ...and the same bound from the other side: silence is not convergence.
+    // ...and the bound from the other side: silence is not convergence.
     assert!(
-        reads + 1 >= bound,
-        "{what}: only {reads} catalog reads of {targets} target(s) over {elapsed} whole periods of          the grid ({polls} polls): the periodic pass must ASK again on each period — its read window          is half of it ({ttl:?}), so an answer that is young is not an answer that was never needed          — and a target that goes unasked is how a hand-dropped index waits for the next thing the          engine itself changed"
+        reads + 1 >= cadence,
+        "{what}: only {reads} catalog reads of {targets} target(s) over {periods} whole periods of \
+         the grid ({buckets:?}, {polls} polls): the periodic pass must ASK again on each period — its \
+         read window is half of it ({ttl:?}), so an answer that is young is not an answer that was \
+         never needed — and a target that goes unasked is how a hand-dropped index waits for the next \
+         thing the engine itself changed",
     );
+    // And the shape no total can show: reads that arrive inside one round trip's width.
     for (i, gap) in gaps.iter().enumerate() {
         let (a, b) = (i + 1, i + 2);
         assert!(
             *gap >= ttl - 2 * HARNESS_POLL,
-            "{what}: reads {a} and {b} of the window were {gap:?} apart, nearer than the pass's own              read window ({ttl:?}): a round re-arms only after it ends, on the grid, so that window              is the tightest spacing the engine can produce — reads nearer than it arrived inside one              round trip, which is what a pass that asks per view looks like"
+            "{what}: reads {a} and {b} of the window were {gap:?} apart, nearer than the pass's own \
+             read window ({ttl:?}): a round re-arms only after it ends, on the grid, so that window \
+             is the tightest spacing the engine can produce — reads nearer than it arrived inside one \
+             round trip, which is what a pass that asks per view looks like",
         );
     }
-    let min_gap = gaps.iter().min().copied().unwrap_or(Duration::ZERO);
     engineproc::measured(format!(
-        "{what}: {reads} catalog reads of {targets} target(s) / {views} view(s) over {elapsed} whole          periods of the engine's grid ({polls} polls, {period:#?}); bound was {bound}+1; closest two          reads {min_gap:?} apart against the {ttl:?} the pass re-arms on",
+        "{what}: {reads} catalog reads of {targets} target(s) / {views} view(s) over {periods} whole \
+         periods of the engine's grid ({period:#?}, {polls} polls) = {buckets:?}, bounded at {} per \
+         period and {cadence}+{views} in the window; closest two reads {} apart against the {ttl:?} \
+         the pass re-arms on",
+        targets + 1,
+        closest
+            .map(|d| format!("{d:?}"))
+            .unwrap_or_else(|| "n/a (fewer than two reads)".to_string()),
     ));
 }
 
@@ -13537,7 +13607,7 @@ async fn idx_bound_reads_per_period(
 /// counter is the engine's own (`index_catalog_reads`), counted per round trip: `performance_schema`
 /// is off on these servers, so the engine is the only witness. `edge · MYF`
 /// (a) three views, each with one declaration, all on the same target; (b) corpus `B`; (c) once the
-/// three are converged, three whole periods of the engine's own grid, bounded per period by
+/// three are converged, four whole periods of the engine's own grid, bounded period by period by
 /// [`idx_bound_reads_per_period`] — which is the whole point of (c): a window counted in seconds
 /// cannot say what a rate is, and this leg passed while a per-view pass answered three reads a
 /// period. `edge · MYF · PG`
@@ -13586,12 +13656,13 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 .await?;
                 myf_wait_idx(&mut eng, &mut c, "IM-reads", name, &[idx], t_ready()).await?;
             }
-            // Steady state: all three are converged, so the only thing left for the pass to do is
-            // the periodic read of the target they share. Three whole periods of the engine's OWN
-            // grid, bounded per period and watched to the end of the window: one target, three
-            // views, so a pass that asked per view would read three times a period here — the shape
-            // this leg exists to catch, and the shape a window counted in seconds let through.
-            idx_bound_reads_per_period(&mut eng, "IM-reads (c)", 1, 3, 3).await;
+            // Steady state: all three are converged, so the only thing left for the pass to do is the
+            // periodic read of the target they share. Four whole periods of the engine's OWN grid,
+            // bounded period by period and watched to the end of the window (lead in by one more, so
+            // what is measured is the pass at rest): one target carrying three views, so a pass that
+            // asked per view would read three times a period here — the shape this leg exists to
+            // catch, and the shape a window counted in seconds let through.
+            idx_bound_reads_per_period(&mut eng, "IM-reads (c)", 1, 3, 4).await;
             eng.stop().await?;
             // (c) the same bound on a PostgreSQL target, where it is the more expensive promise to
             // keep: the read that judges the pass is the target's own catalog — `pg_index` joined to
@@ -13640,10 +13711,10 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 .await?;
             }
             // Steady state: all three converged, so the only work left is the periodic read of the
-            // one target they share. Same proof as the MySQL leg, on the engine's own grid: three
-            // whole periods, bounded per period and watched to the end of the window — the shape a
-            // window counted in wall-clock seconds let through.
-            idx_bound_reads_per_period(&mut eng, "IM-reads (c) PG", 1, 3, 3).await;
+            // one target they share. Same proof as the MySQL leg, on the engine's own grid: four
+            // whole periods bounded one by one, and the same witness that a PostgreSQL target's
+            // catalog is asked once a period and not once a view.
+            idx_bound_reads_per_period(&mut eng, "IM-reads (c) PG", 1, 3, 4).await;
             // and the three keys the definitions declare are all still on their tables: the bound is
             // a bound on how often the pass asks, not on what it keeps.
             for (i, &(name, _, _, _)) in views.iter().enumerate() {
