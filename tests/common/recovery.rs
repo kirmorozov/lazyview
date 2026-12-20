@@ -845,8 +845,8 @@ pub struct Finished {
 }
 
 impl Finished {
-    /// The rows the statement matched, from the two shapes of [`Finished::answer`]: the number after
-    /// `Rows matched` where the server sent the info string, the OK body's length-encoded
+    /// The rows the statement matched, from the two shapes of [`Finished::answer`]: the first run of
+    /// digits after `Rows matched` where the server sent the info string, the OK body's length-encoded
     /// affected-row count where it did not. `None` when the answer has not come back, is an error
     /// packet, or is a count too large to have survived the link's lossy read of the packet as text
     /// (only the low bytes are exact) — a shape it cannot read is the caller's loud failure, never a
@@ -856,8 +856,8 @@ impl Finished {
         let answer = self.answer.as_deref()?;
         if let Some(at) = answer.find("Rows matched") {
             return answer[at + "Rows matched".len()..]
-                .trim_start()
                 .chars()
+                .skip_while(|c| !c.is_ascii_digit())
                 .take_while(char::is_ascii_digit)
                 .collect::<String>()
                 .parse()
