@@ -2484,7 +2484,14 @@ impl Engine {
                 self.on_heartbeat(reader);
             }
             Item::Incident { pos } => {
-                warn!(at = %pos, "INCIDENT event in the binlog: the source reports possibly lost changes");
+                // The event is a group of its own and no commit event follows it (`Item::Incident`),
+                // so it ends the transaction its GTID opened. Left open, no flush would run until
+                // another transaction arrives, and the rebuilds scheduled here would wait with it.
+                let before = self.end_txn(pos.clone()).to_position();
+                self.txn_foreign = false;
+                self.persist_needed = true;
+                self.on_incident(&before, &pos);
+                self.after_boundary();
             }
             Item::Other => {}
         }

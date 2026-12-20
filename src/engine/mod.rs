@@ -164,6 +164,13 @@ fn table_from_build(started: &Position, catalog_head: Option<&Position>) -> Posi
     }
 }
 
+/// The one history rule of a stream that is re-read: `Some(table_from)` when what was logged at `at`
+/// is older than a table that dates from `table_from` ([`Version::table_from`]), so it concerned an
+/// earlier table and the version already holds its outcome; `None` when it may concern this one.
+fn logged_before_table(at: &Position, table_from: &Position) -> Option<Position> {
+    (at < table_from).then(|| table_from.clone())
+}
+
 /// A target whose rows may come from a later source read than those of the view's other targets
 /// (#811): the retry of what it owed ([`Engine::lag_service`]), or a build that brought it alone.
 ///

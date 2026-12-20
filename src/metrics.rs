@@ -137,6 +137,10 @@ counters!(
     // until a rebuild (review C-03). Counted per event; the WARN line itself is rate-limited to
     // one per table per interval by `Engine::note_statement_dml`. For the alert work (03-obs-plan).
     statement_events_ignored,
+    // INCIDENT events: the source lost changes and does not say of which table, so every view was
+    // rebuilt online (`Engine::on_incident`, one ERROR line each). One that a reconnect or a restart
+    // re-reads after the views were built again is not counted a second time.
+    binlog_incidents,
     // Row events that left out a real column a view reading the table needs (a session set
     // `binlog_row_image` away from FULL, or the global value moved after startup — review
     // C-02): the misread values are never applied; the affected views are refreshed from the

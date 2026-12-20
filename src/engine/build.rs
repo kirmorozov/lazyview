@@ -9,7 +9,9 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{is_leader_hold, leader_holds, LeaderHold, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
+use crate::engine::lag::{
+    holds_at_read, lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES,
+};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -523,9 +525,77 @@ impl Engine {
                 let l = s.live.as_ref()?;
                 let on_source = l.targets.iter().any(|t| t == SOURCE_TARGET);
                 (on_source && tables.iter().any(|t| t.0 == schema && t.1 == l.name)).then(|| {
-                    let history = (*at < l.table_from).then(|| l.table_from.clone());
+                    let history = logged_before_table(at, &l.table_from);
                     (s.def_id, l.name.clone(), history)
                 })
+            })
+            .collect()
+    }
+
+    /// The source reports that it lost changes (an `INCIDENT` event ending at `pos`, after the
+    /// boundary `before`). The event names no table, so every view may miss rows it will never be
+    /// sent: each is rebuilt online from here on, as a view whose own table was emptied by hand is
+    /// ([`Engine::on_view_table_lost`]) — the old rows serve until the swap, and the position waits
+    /// for it. One ERROR line and one count per incident, not one per view. An incident that every
+    /// view was built after is one a reconnect or a restart re-read: nothing is owed for it. A
+    /// restart before the last of the views has swapped resumes before the incident and cannot tell
+    /// which tables are newer ([`Version::table_from`] is the resume position then), so it rebuilds
+    /// them all once more: repeated work, never a missed change.
+    pub(super) fn on_incident(&mut self, before: &Position, pos: &Position) {
+        // A dump anchored on a GTID set behind the saved position re-sends groups from before the
+        // boundary the run starts with; there the event's own position is the older of the two.
+        let at = before.min(pos);
+        let (mut rebuilt, mut newer) = (0u64, 0u64);
+        for (id, history) in Self::incident_hits(&self.slots, at) {
+            if history.is_some() {
+                newer += 1;
+            } else {
+                rebuilt += 1;
+                self.schedule_replan_at(id, false, false, at);
+            }
+        }
+        if rebuilt == 0 && newer > 0 {
+            info!(
+                position = %pos,
+                views = newer,
+                "an INCIDENT event was re-read; every view was built after it"
+            );
+            return;
+        }
+        Metrics::add(&self.metrics.binlog_incidents, 1);
+        error!(
+            position = %pos,
+            views = rebuilt,
+            "INCIDENT event in the binlog: the source lost changes and does not say which; \
+             rebuilding the views online (an earlier line with this position is the same \
+             incident, re-read after a reconnect or a restart)"
+        );
+    }
+
+    /// [`Engine::on_incident`]'s decision, pure over the slots: every view with a version, whatever
+    /// its targets (the loss is on the side all of them are read from), with `None` when it has to
+    /// be rebuilt, or with the position its table dates from when that is after the incident
+    /// ([`logged_before_table`], the rule of [`Engine::view_table_hits`]).
+    ///
+    /// The version asked is the one the view is served from next: a build in flight replaces the
+    /// live table, so one that started after the incident already answers it, and one that started
+    /// before it may have read the source too early, a first build included. Only a build that holds
+    /// the position at its read counts ([`holds_at_read`]): behind any other, a restart would
+    /// resume the live table past the incident.
+    pub(super) fn incident_hits(slots: &[Slot], at: &Position) -> Vec<(u64, Option<Position>)> {
+        slots
+            .iter()
+            .filter_map(|s| {
+                let live = s.live.as_ref();
+                let next = s
+                    .next
+                    .as_ref()
+                    .filter(|n| !n.partial && holds_at_read(live, n));
+                let table_from = match next {
+                    Some(n) => table_from_build(&n.started, n.catalog_head.as_ref()),
+                    None => live?.table_from.clone(),
+                };
+                Some((s.def_id, logged_before_table(at, &table_from)))
             })
             .collect()
     }
@@ -3058,6 +3128,78 @@ pub(super) mod tests {
         assert!(Engine::view_table_hits(&built, "other", &own, &pos(f3, 4)).is_empty());
         let other = vec![("db".to_string(), format!("{name}__lv_old"))];
         assert!(Engine::view_table_hits(&built, "db", &other, &pos(f3, 4)).is_empty());
+    }
+
+    /// #898: an INCIDENT names no table, so it costs every view a rebuild, whatever its targets and
+    /// its mode — except a view whose version was built after it, when the event is re-read.
+    #[test]
+    fn an_incident_rebuilds_every_view_but_the_ones_built_after_it() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let (f2, f3) = ("binlog.000002", "binlog.000003");
+        let version = |table_from: Position| {
+            let mut l = live(&p, false, None);
+            l.table_from = table_from;
+            l
+        };
+        let hits = |live: Option<Version>, next: Option<Next>, at: Position| {
+            Engine::incident_hits(&[slot(live, next)], &at)
+        };
+        let rebuilt = vec![(7, None)];
+        let newer = |from: Position| vec![(7, Some(from))];
+        let at = || pos(f2, 500);
+
+        // First read: the version dates from before it. The view lives on `t1`, not on the source.
+        assert_eq!(hits(Some(version(pos(f2, 100))), None, at()), rebuilt);
+        // Re-read once the rebuild it asked for is live: that build's catalog read came after it.
+        let after = table_from_build(&at(), Some(&pos(f3, 4)));
+        assert_eq!(
+            hits(Some(version(after.clone())), None, at()),
+            newer(after),
+            "the re-read of an incident the version was built after rebuilt it again"
+        );
+        // Re-read by a run that resumed past it: the run before answered it.
+        assert_eq!(
+            hits(Some(version(pos(f3, 200))), None, at()),
+            newer(pos(f3, 200))
+        );
+        // A run that resumed right before it (no save had passed it) has to answer it.
+        assert_eq!(hits(Some(version(at())), None, at()), rebuilt);
+
+        // A build in flight decides for its slot. Re-read while the rebuild runs: no second one.
+        let replan = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let building = |plan: &Arc<ViewPlan>, from| Some(next(plan, from, None));
+        assert_eq!(
+            hits(
+                Some(version(pos(f2, 100))),
+                building(&replan, pos(f3, 4)),
+                at()
+            ),
+            newer(pos(f3, 4))
+        );
+        // One that started before the incident may have read too early: a replan, or a first build.
+        assert_eq!(
+            hits(
+                Some(version(pos(f2, 100))),
+                building(&replan, pos(f2, 400)),
+                at()
+            ),
+            rebuilt
+        );
+        assert_eq!(hits(None, building(&p, pos(f2, 400)), at()), rebuilt);
+        // Neither the routine rebuild of the live version nor a build that only adds a target holds
+        // the position at its read: the live table is what a restart resumes, so it decides.
+        assert_eq!(
+            hits(Some(version(pos(f2, 100))), building(&p, pos(f3, 4)), at()),
+            rebuilt
+        );
+        let mut adds_target = next(&replan, pos(f3, 4), None);
+        adds_target.partial = true;
+        assert_eq!(
+            hits(Some(version(pos(f2, 100))), Some(adds_target), at()),
+            rebuilt
+        );
+        // No version at all: what it builds next reads the source after the incident.
+        assert!(hits(None, None, at()).is_empty());
     }
 
     /// #846: who owes what once a version is live on `t1` alone. `t2` and `t3` were behind and have no
