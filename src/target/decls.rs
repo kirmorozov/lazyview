@@ -30,6 +30,10 @@
 //!   empty table takes plain `CREATE [UNIQUE|FULLTEXT] INDEX` statements with no online clause at
 //!   all, which is also how a FULLTEXT index arrives — MySQL-family FULLTEXT can never be built
 //!   online (online-ddl-research.md item 1), and the shadow path is the only place it may be.
+//!   PostgreSQL sends its plain form there too (#819), not the `CONCURRENTLY` one: that statement
+//!   waits for every snapshot older than itself, so a transaction on some other table of the
+//!   database would hold a first build to its `lock_timeout`, although the table has no readers
+//!   yet.
 //! * the **live** table ([`converge`], `online = true`): every statement carries the product's
 //!   online clause explicitly — `CREATE [UNIQUE|FULLTEXT] INDEX … ON t (…)` and
 //!   `DROP INDEX … ON t` with `ALGORITHM=INPLACE, LOCK=NONE` on MySQL/Percona, and on MariaDB
@@ -48,6 +52,7 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use mysql_async::prelude::*;
 
+use super::postgres::IndexForm;
 use super::{
     q, unit_index, Conn, KeyPlan, Kind, Product, ServerInfo, MAX_KEY_PARTS, MY_KEY_BYTES,
     PG_KEY_BYTES,
@@ -134,7 +139,10 @@ pub(crate) struct Actual {
 }
 
 impl Actual {
-    fn matches(&self, w: &Wanted) -> bool {
+    /// Whether the table carries this index as the pass wants it: same physical name, same shape,
+    /// valid. The engine's own test for "the declaration is served" — the periodic plan owes such a
+    /// index nothing, and a failed record of it is a memory, not a verdict (#809).
+    pub(crate) fn matches(&self, w: &Wanted) -> bool {
         !self.invalid
             && self.name.eq_ignore_ascii_case(&w.name)
             && self.unique == w.unique
@@ -1634,6 +1642,49 @@ async fn mysql_apply(
         };
         match r {
             Ok(()) => {}
+            // #809 — the online build was thrown away because the table was written to faster than
+            // the build could read it: a MOMENT with an operator-side remedy, never a verdict, and
+            // never said again once this pass has said it (the engine's wait record says it once).
+            Err(e) if is_online_log_full(&e) => {
+                return Err(e.context(IndexWait {
+                    want: w.clone(),
+                    holder: "the writes to its table: the online ALTER log filled before the \
+                             build caught up (innodb_online_alter_log_max_size)"
+                        .into(),
+                    online_log_full: true,
+                }))
+            }
+            // #809 — the server says this name is already taken: not a verdict, a MEMORY. The build
+            // that took the name may be one this engine family sent and no longer remembers — the
+            // statement of an engine killed mid-build finishes on the server after its process is
+            // gone — so the pass FORGETS the read it planned from, reads the table again, and
+            // decides once from what is there: the index present (the answer the periodic pass
+            // already gives, "present → owed nothing"), arrived at late; or still absent, which is
+            // the server genuinely refusing this name, the declaration's verdict as today. PRESENT
+            // is the plan's own test, `Actual::matches` (name, columns, uniqueness, kind, valid):
+            // a name held by another SHAPE is not the declared index, and the pass that let it pass
+            // would owe the build forever — the plan filters on `matches` too, so it would still ask
+            // for what this arm said was there.
+            Err(e) if is_duplicate_name(&e) => {
+                let now = mysql_index_set(conn, schema, table).await?;
+                if now.iter().any(|a| a.matches(w)) {
+                    tracing::info!(
+                        view = %table, index = %w.name,
+                        "the server already carries this index: {} is the memory of a build this \
+                         engine no longer remembers (its process died before it could say so), not \
+                         a verdict on the declaration",
+                        format!("{e:#}")
+                    );
+                    continue;
+                }
+                tracing::debug!(
+                    view = %table, index = %w.name,
+                    "the name is taken and the re-read does not carry this index: {} is the \
+                     server's verdict on this declaration",
+                    format!("{e:#}")
+                );
+                refused.push(Refusal::of_wanted(w, &e));
+            }
             Err(e) if is_refusal(&e) => refused.push(Refusal::of_wanted(w, &e)),
             Err(e) => return Err(e),
         }
@@ -1652,6 +1703,12 @@ pub(crate) struct IndexWait {
     pub(crate) want: Wanted,
     /// Whose transaction it waits for, as far as the server shows it to this session.
     pub(crate) holder: String,
+    /// #809 — this is not a lock wait but MySQL-family `ERROR 1799`
+    /// (`ER_INNODB_ONLINE_LOG_TOO_BIG`): the online build was thrown away because the table was
+    /// written to faster than the build read it. It is a moment, not a verdict, and it asks for
+    /// something the operator can change, so the engine says it once, naming the setting
+    /// (`innodb_online_alter_log_max_size`) instead of the lock holder it has no way to name.
+    pub(crate) online_log_full: bool,
 }
 
 impl std::fmt::Display for IndexWait {
@@ -1666,13 +1723,55 @@ pub(crate) fn is_mdl_wait(e: &anyhow::Error) -> bool {
     super::is_lock_wait_timeout(e)
 }
 
+/// The server's answer to an ADD was "a thing under this name is already here": MySQL-family
+/// `ERROR 1061` (`Duplicate key name`) or PostgreSQL `42P07` (`relation already exists`).
+///
+/// This is NOT one of [`is_refusal`]'s verdicts on the declaration (#809): a name the server
+/// already holds is usually the memory of a build THIS engine family started and no longer
+/// remembers — the statement of an engine that was killed mid-build, which finishes on the server
+/// after its process is gone — or a build this session has no read of. What it means about the
+/// declaration is only answerable by reading the table again, which is what the callers do; a name
+/// that is really held by another table's object is a verdict, and the re-read finds that out.
+pub(crate) fn is_duplicate_name(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<mysql_async::Error>()
+            .and_then(|e| match e {
+                mysql_async::Error::Server(s) => Some(s.code),
+                _ => None,
+            })
+            .is_some_and(|code| code == 1061)
+            || c.downcast_ref::<tokio_postgres::Error>()
+                .and_then(|p| p.code())
+                .is_some_and(|code| code == &tokio_postgres::error::SqlState::DUPLICATE_TABLE)
+    })
+}
+
+/// MySQL-family `ERROR 1799` (`ER_INNODB_ONLINE_LOG_TOO_BIG`): an online `ALTER`/`CREATE INDEX`
+/// gave up because the row changes that arrived while it read the table overflowed
+/// `innodb_online_alter_log_max_size`.
+///
+/// Neither a verdict on the declaration nor a lock wait ([`is_refusal`]'s classes, #809): the table
+/// is simply busier than the build can keep up with at the setting the server runs. It is a
+/// MOMENT, and the remedy is the operator's — raise the setting or build off the peak — so the
+/// engine retries it on the wait pause and says so once, naming the setting.
+pub(crate) fn is_online_log_full(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<mysql_async::Error>()
+            .and_then(|e| match e {
+                mysql_async::Error::Server(s) => Some(s.code),
+                _ => None,
+            })
+            .is_some_and(|code| code == 1799)
+    })
+}
+
 /// Whether the target's answer to a declaration's own statement is a verdict about the
 /// declaration — the owner's failure rule applies ([`Refusal`]) — rather than about the moment:
 /// the server answered with an error code, and the code is not one of the transient classes (a
 /// lock wait, a deadlock, a server or connection going away, too many connections), which the
 /// pass retries. No answer at all (a timeout, a dropped link) is never a verdict.
 pub(crate) fn is_refusal(e: &anyhow::Error) -> bool {
-    if is_mdl_wait(e) || crate::source::is_transient(e) {
+    if is_mdl_wait(e) || is_online_log_full(e) || crate::source::is_transient(e) {
         return false;
     }
     e.chain().any(|c| {
@@ -1960,6 +2059,91 @@ pub(crate) fn online_plan(
     (drops, adds, shadow, refused, waiting)
 }
 
+/// The engine's own mark on a refusal the WRITER recorded, at `Engine::declared_collision` (in
+/// `src/engine/indexes.rs`): the view's ROWS break this declared UNIQUE, so the server is about to be
+/// asked to drop the index. It is a verdict on the data, and the catalog cannot contradict it — the
+/// index IS on the table at that moment, which is why the rows collided with it.
+///
+/// One definition, used by the writer when it prefixes the reason and by
+/// `Engine::clear_idx_failed_present` when it decides what #809's rule may forget: a `failed_indexes`
+/// row carrying this mark is never the memory of a build, so a pass that reads the index onto the
+/// table leaves it alone. The E12 family (`idx_unique_violated_at_apply_*`, `idx_unique_swap_*`,
+/// `idx_unique_case_only_rekey_*`, `idx_unique_two_declared_cycle_*`) is the guard: without the mark,
+/// #809's clearing reopens the loop those tests exist to close — the record goes, the pass builds the
+/// index the data breaks again, and the same failure is said a second time.
+pub(crate) const ROW_BREAKS_IT: &str = "a row the view must hold breaks it: ";
+
+/// Whether a persisted failure reason is that verdict rather than an answer to a build. Text, but
+/// text both sides take from [`ROW_BREAKS_IT`], so the writer cannot reword its way out of the rule.
+pub(crate) fn rows_break_it(reason: &str) -> bool {
+    reason.starts_with(ROW_BREAKS_IT)
+}
+
+/// What one pass can PROVE its target carries, as the physical names of its declarations: the
+/// indexes its own read found in the shape the declaration asks ([`Actual::matches`] — a same-named
+/// index of ANOTHER shape is not this rule's, the plan owes that one its drop-and-replace), plus the
+/// statements this pass sent itself and the server neither refused nor left paused: a DDL statement
+/// that came back with neither a verdict nor a pause is answered by the table having the index,
+/// whoever built it and whoever sent it before this engine did.
+///
+/// Both records of a view are judged against this list and never against their own memory (#809): a
+/// `failed_indexes` row or a `pending_indexes` name that contradicts it says the opposite of what the
+/// table says — and while a pause holds a name nothing sends it again, so a record written by a plan
+/// that predates the index would stand until the user edited the definition.
+///
+/// What the READ half cannot say is the boundary [`ROW_BREAKS_IT`] marks: presence in the catalog is
+/// no answer to "a row of this view breaks this key", because a unique index the data collided with is
+/// on the table precisely because it works. The `sent` half can, in the same round trip: a statement
+/// the server answered with a duplicate name cannot also have been answered by the rows.
+pub(crate) fn carried(
+    want: &[Wanted],
+    have: &[Actual],
+    sent: &[String],
+    refused: &[Refusal],
+    waiting: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = want
+        .iter()
+        .filter(|w| have.iter().any(|h| h.matches(w)))
+        .map(|w| w.name.clone())
+        .collect();
+    for n in sent {
+        let w = want.iter().find(|w| w.name.eq_ignore_ascii_case(n));
+        // Each half names the index its own way: a refusal by the name the DECLARATION wrote (see
+        // [`Refusal::name`]), a pause by the PHYSICAL one (see [`online_plan`]'s `waiting`). A name
+        // the server refused or paused is not carried: the first is a verdict, the second a build
+        // still on the server, and this list is only ever evidence of an index that IS there.
+        let refused = refused
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case(n) || w.is_some_and(|w| r.name == w.declared));
+        let paused = waiting.iter().any(|h| h.eq_ignore_ascii_case(n));
+        if refused || paused || out.iter().any(|c| c.eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        out.push(n.clone());
+    }
+    out
+}
+
+/// `names` — a record's, keyed by either name of its declaration — without the ones `carried` proves
+/// the table has. A name no declaration wants any more is matched directly, so only a name this
+/// pass's witness carries can clear it.
+pub(crate) fn still_owed(names: &[String], want: &[Wanted], carried: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| {
+            !carried.iter().any(|c| {
+                c.eq_ignore_ascii_case(n)
+                    || want.iter().any(|w| {
+                        (w.name.eq_ignore_ascii_case(n) || w.declared.eq_ignore_ascii_case(n))
+                            && w.name.eq_ignore_ascii_case(c)
+                    })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Converges the index set of the live table `schema`.`table` to `E ∪ declared ∪ the record's
 /// built set` with the family's online DDL. Idempotent: a table that already matches answers
 /// [`Outcome::Current`] without sending any statement (E2 (c): "the statement is not re-applied once
@@ -2029,7 +2213,8 @@ pub(crate) async fn converge(
             .await?
         }
         Conn::Postgres(c) => {
-            c.converge_declarations(schema, table, &drops, &adds)
+            // The live table is serving reads: its statements are the online ones (#819).
+            c.converge_declarations(schema, table, &drops, &adds, IndexForm::Concurrently)
                 .await?
         }
     };
@@ -2060,7 +2245,9 @@ pub(crate) async fn converge(
 /// already holds would die with 42P07 in the middle of a rebuild. A rebuild therefore leaves the
 /// declarations to the online pass, which the swap arms at once and which the state row waits for
 /// (`building` until the table carries them); a first build, with no live table to collide with,
-/// creates them here like every other family.
+/// creates them here like every other family — with the plain statements of
+/// [`IndexForm::Plain`], since the table nobody has read yet needs no online clause and pays no
+/// wait for a stranger's snapshot (#819).
 pub(crate) async fn apply_shadow(
     conn: &mut Conn,
     srv: &ServerInfo,
@@ -2098,7 +2285,8 @@ pub(crate) async fn apply_shadow(
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
             let (drops, adds, _) = plan_changes(table, &want, &have, &[], false, srv);
-            c.converge_declarations(schema, table, &drops, &adds)
+            // Nobody reads this table (#819): the plain statements, not the online ones.
+            c.converge_declarations(schema, table, &drops, &adds, IndexForm::Plain)
                 .await?
         }
     };
@@ -3682,5 +3870,240 @@ mod tests {
         let honest = carried.iter().find(|h| h.name == "hm_c").unwrap();
         assert!(honest.why.is_none());
         assert_eq!(honest.cols, vec!["c".to_string()]);
+    }
+
+    /// #809: the two answers that are NOT a verdict on the declaration are told from the codes
+    /// that are. The server's 1061 (the name is already taken — usually the memory of a build whose
+    /// engine died) and MySQL-family 1799 (the online ALTER log filled while the table was written
+    /// to) are moments the pass answers by reading the table again or by waiting; every other
+    /// server code stays the declaration's own verdict.
+    #[test]
+    fn a_late_duplicate_and_a_full_online_log_are_not_verdicts() {
+        let server = |code: u16, msg: &str| -> anyhow::Error {
+            anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: msg.into(),
+                state: "HY000".into(),
+            }))
+            .context("MySQL-family CREATE INDEX `i_total` of `item_totals`")
+        };
+        let dup = server(1061, "Duplicate key name 'i_total'");
+        // The wording is the server's own, measured on `mysql:8.4.13` while an in-place rebuild
+        // ALTER ran over a 600k-row table with concurrent writers and
+        // `innodb_online_alter_log_max_size = 65536` (the same answer an `ADD INDEX` of this
+        // engine's shape gets, were a build on this grid to meet the log at all):
+        //   ERROR 1799 (HY000) at line 1: Creating index 'PRIMARY' required more than
+        //   'innodb_online_alter_log_max_size' bytes of modification log. Please try again.
+        let full = server(
+            1799,
+            "Creating index 'i_total' required more than 'innodb_online_alter_log_max_size' \
+             bytes of modification log. Please try again.",
+        );
+        let verdict = server(1072, "Key column 'total' does not exist in table");
+        assert!(is_duplicate_name(&dup) && !is_online_log_full(&dup));
+        assert!(is_online_log_full(&full) && !is_duplicate_name(&full));
+        assert!(!is_duplicate_name(&verdict) && !is_online_log_full(&verdict));
+        // The seam the two arms of `mysql_apply` rely on: both ride among the codes `is_refusal`
+        // calls a verdict, so an ADD that does not ask the table again before that question is
+        // asked would bury a declaration the table contradicts. 1799 is not a verdict at all.
+        assert!(is_refusal(&dup), "1061 reaches the verdict class by code");
+        assert!(
+            !is_refusal(&full),
+            "1799 is transient by nature, not a verdict"
+        );
+        assert!(is_refusal(&verdict), "and a real refusal stays one");
+        // An error that is not the server's answer at all (a lost link) is never either.
+        let lost = anyhow::Error::new(mysql_async::Error::Io(mysql_async::IoError::Io(
+            std::io::Error::other("gone"),
+        )));
+        assert!(!is_duplicate_name(&lost) && !is_online_log_full(&lost));
+    }
+
+    /// The other half of #809's rule: what a pass may treat its table as carrying. `pending_indexes`
+    /// is the operator's statement of what a view runs WITHOUT and `failed_indexes` the statement of
+    /// what the server refused, so a name either of them holds that the pass's own witness covers is
+    /// a lie that outlives the moment that wrote it — nothing re-sends a name a pause holds.
+    #[test]
+    fn a_pass_carries_what_it_read_and_what_the_server_answered_it() {
+        let want = Wanted {
+            name: "i_total".into(),
+            declared: "i_total".into(),
+            stmts: vec!["CREATE INDEX `i_total` ON `item_totals` (`total`)".into()],
+            cols: vec!["total".into()],
+            parts: String::new(),
+            unique: false,
+            fulltext: false,
+        };
+        let on_table = |cols: &[&str], invalid: bool| Actual {
+            name: "i_total".into(),
+            cols: cols.iter().map(|c| (*c).to_string()).collect(),
+            unique: false,
+            fulltext: false,
+            invalid,
+            primary: false,
+        };
+        let wants = [want.clone()];
+        let none: [String; 0] = [];
+        let no_refs: [Refusal; 0] = [];
+        // Read from the catalog in the declared shape: carried. In ANOTHER shape, or an INVALID
+        // build of a `CONCURRENTLY` that never finished: not carried, the plan's own rule.
+        assert_eq!(
+            carried(
+                &wants,
+                &[on_table(&["total"], false)],
+                &none,
+                &no_refs,
+                &none
+            ),
+            ["i_total"]
+        );
+        assert!(carried(
+            &wants,
+            &[on_table(&["total", "id"], false)],
+            &none,
+            &no_refs,
+            &none
+        )
+        .is_empty());
+        assert!(carried(
+            &wants,
+            &[on_table(&["total"], true)],
+            &none,
+            &no_refs,
+            &none
+        )
+        .is_empty());
+        assert!(carried(&wants, &[], &none, &no_refs, &none).is_empty());
+        // The pass sent the statement itself and the server answered neither a verdict nor a pause:
+        // the table has it, whatever the pass's (older) read said — the build of an engine whose
+        // process died is what made the name a duplicate in the first place.
+        let sent = ["i_total".to_string()];
+        assert_eq!(carried(&wants, &[], &sent, &no_refs, &none), ["i_total"]);
+        // A refusal is a verdict and a pause a build still on the server: neither is a carry.
+        let refused = [Refusal {
+            name: "i_total".into(),
+            stmts: want.stmts.clone(),
+            reason: "server refused".into(),
+        }];
+        assert!(carried(&wants, &[], &sent, &refused, &none).is_empty());
+        assert!(carried(&wants, &[], &sent, &no_refs, &sent).is_empty());
+        // And a record's names are judged by either name of the declaration, keeping the ones this
+        // witness does not cover: a paused build and a deferred FULLTEXT are still owed.
+        let carried = carried(&wants, &[], &sent, &no_refs, &none);
+        let rec = ["i_total".to_string(), "i_note".to_string()];
+        assert_eq!(still_owed(&rec, &wants, &carried), ["i_note"]);
+        assert!(still_owed(&["i_total".to_string()], &wants, &carried).is_empty());
+        assert_eq!(still_owed(&rec, &wants, &none), rec);
+        // ── The mixed-case pin (the asymmetry the guard wrote down, and why it strands nothing).
+        // A refusal whose name differs in LETTER CASE still excludes the carry, because the half that
+        // can meet a name the engine did not just write — the PHYSICAL one — is case-insensitive; and a
+        // record whose persisted name differs in case from the declaration is still cleared, because
+        // `still_owed` matches by either name. The one case-sensitive comparison in this function is
+        // therefore the tightest, not the loosest: it compares a refusal with `Wanted::declared`, and
+        // both are clones of one `IndexDecl::name` produced by the same `desired()` call.
+        let mixed = [Refusal {
+            name: "I_TOTAL".into(),
+            stmts: want.stmts.clone(),
+            reason: "server refused".into(),
+        }];
+        assert!(self::carried(&wants, &[], &sent, &mixed, &none).is_empty());
+        let echo = Actual {
+            name: "I_TOTAL".into(),
+            ..on_table(&["total"], false)
+        };
+        assert!(echo.matches(&want), "the catalog's own case still matches");
+        assert_eq!(
+            self::carried(&wants, &[echo], &none, &no_refs, &none),
+            ["i_total"]
+        );
+        assert!(still_owed(&["I_TOTAL".to_string()], &wants, &carried).is_empty());
+        // ── The UNIQUE the rows broke is on the table, and `carried` is right to say so: that is why
+        // the rows collided with it, and `/stats` must not claim the view runs without an index it has.
+        // What that list may NOT do is judge the FAILED record — the catalog cannot answer "a row of
+        // this view breaks this key" — which is why `Engine::clear_idx_failed_present` gates on
+        // `rows_break_it` instead of this function gating the list. E12 measures that wiring: without
+        // the filter, at `98cb4fb5`, all four went red — rebuild, break again, the failure said twice.
+        let uw = [Wanted {
+            name: "u_status_grp".into(),
+            declared: "u_status_grp".into(),
+            stmts: vec![
+                "CREATE UNIQUE INDEX `u_status_grp` ON `entity_status` (`status`, `grp`)".into(),
+            ],
+            cols: vec!["status".into(), "grp".into()],
+            parts: String::new(),
+            unique: true,
+            fulltext: false,
+        }];
+        let u_on_table = Actual {
+            name: "u_status_grp".into(),
+            cols: vec!["status".into(), "grp".into()],
+            unique: true,
+            fulltext: false,
+            invalid: false,
+            primary: false,
+        };
+        assert_eq!(
+            self::carried(
+                &uw,
+                std::slice::from_ref(&u_on_table),
+                &none,
+                &no_refs,
+                &none
+            ),
+            ["u_status_grp"],
+            "a UNIQUE the data broke is still on the table: pending_indexes must not name it"
+        );
+        let marked = format!(
+            "{ROW_BREAKS_IT}Server error: `ERROR 1062 (23000): Duplicate entry '1-new' for key \
+             'u_status_grp'`"
+        );
+        assert!(rows_break_it(&marked), "{marked}");
+        // And the honest half of that pin: judged by the list ALONE, the row would be forgotten. That
+        // is the `98cb4fb5` state, and the reason the mark belongs at the clear.
+        assert!(still_owed(
+            &["u_status_grp".to_string()],
+            &uw,
+            &self::carried(&uw, &[u_on_table], &none, &no_refs, &none)
+        )
+        .is_empty());
+    }
+
+    /// #809's boundary, and the one thing its rule may not forget: a `failed_indexes` row the WRITER
+    /// marked is a verdict on the view's ROWS, not the memory of a build. The catalog cannot answer it
+    /// — the unique index the rows collided with sits on the table precisely because it works — so the
+    /// pass that reads it there leaves the record alone. Both halves of the mark's contract are pinned
+    /// here: the writer's own [`ROW_BREAKS_IT`] is what the predicate accepts (one definition, so the
+    /// writer cannot reword its way out of the rule), and a duplicate name answered to a BUILD is not
+    /// the mark, so #809's own clearing still works. The E12 family
+    /// (`idx_unique_violated_at_apply_*`, `idx_unique_swap_*`, `idx_unique_case_only_rekey_*`,
+    /// `idx_unique_two_declared_cycle_*`) is the integration guard that the writer applies the mark.
+    #[test]
+    fn a_verdict_of_the_rows_is_not_the_memory_of_a_build() {
+        // The two shapes `Engine::declared_collision` records, each as the writer prefixes it.
+        let duplicate = format!(
+            "{ROW_BREAKS_IT}Server error: `ERROR 1062 (23000): Duplicate entry '1-new' for key \
+             'u_status_grp'`"
+        );
+        let cycle = format!(
+            "{ROW_BREAKS_IT}the writes of one flush pass values of the declared UNIQUE \
+             `u_code_part`, `u_sku` round in a cycle (1): without a transaction no order of \
+             autocommit writes applies"
+        );
+        assert!(rows_break_it(&duplicate), "{duplicate}");
+        assert!(rows_break_it(&cycle), "{cycle}");
+        // The mark goes BEFORE the reason, never over it: the cycle's naming of BOTH declarations and
+        // the duplicate's own error are what the operator reads, and what E12 asserts.
+        assert!(cycle.contains("without a transaction") && cycle.contains("`u_sku`"));
+        assert!(duplicate.contains("1062"));
+        // And the answers to a BUILD are not the mark: these are what #809 forgets.
+        for reason in [
+            "Server error: `ERROR 1061 (42000): Duplicate key name 'i_total'`",
+            "creating declared index `i_total` of \"lvt_idx.item_totals\": db error: ERROR: \
+             relation \"i_total\" already exists",
+            "Server error: `ERROR 1799 (HY000): Creating index 'PRIMARY' required more than \
+             'innodb_online_alter_log_max_size' bytes of modification log. Please try again.`",
+        ] {
+            assert!(!rows_break_it(reason), "{reason}");
+        }
     }
 }

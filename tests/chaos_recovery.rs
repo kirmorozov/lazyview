@@ -54,6 +54,11 @@ use std::time::{Duration, Instant};
 const T_BOOT: Duration = Duration::from_secs(120);
 /// The binlog stream opening, and the drain a kill or a cut leaves behind.
 const T_STREAM: Duration = Duration::from_secs(150);
+/// How long a replaced instance that has seen the verdict may take to leave.
+const T_LEAVE: Duration = Duration::from_secs(20);
+/// The time between two position saves of these engines (`LAZYVIEW_POSITION_PERSIST_MS` in
+/// [`engine_env`]).
+const T_SAVE: Duration = Duration::from_millis(500);
 /// How long a replaced process gets to prove it wrote nothing (one lock beat is 1 s).
 const T_FENCE: Duration = Duration::from_secs(40);
 /// How long an armed `reset_peer` gets to show up in the engine's own reconnect counters. The RST
@@ -148,6 +153,29 @@ async fn status_epoch(db: &Db) -> Result<i64> {
     .await?;
     c.disconnect().await.ok();
     Ok(e)
+}
+
+/// The saved position and the state rows, as the server has them.
+async fn control_rows(db: &Db) -> Result<(Position, Vec<Vec<Option<String>>>)> {
+    let mut c = db.conn().await?;
+    let status = rows(
+        &mut c,
+        "SELECT `binlog_file`, `binlog_pos` FROM `_lazyview_status` WHERE `instance_id` = 'test'",
+    )
+    .await?;
+    let at = status.first().context("no status row")?;
+    let cell = |i: usize| at[i].clone().unwrap_or_default();
+    let pos = Position {
+        file: cell(0),
+        pos: cell(1).parse().context("binlog_pos")?,
+    };
+    let state = rows(
+        &mut c,
+        "SELECT `name`, `target`, `state`, `last_error` FROM `_lazyview_state` ORDER BY `name`, `target`",
+    )
+    .await?;
+    c.disconnect().await.ok();
+    Ok((pos, state))
 }
 
 /// The four reasons the engine's reader says a binlog stream came back for, and no others: a cut
@@ -463,7 +491,20 @@ fn m1_crash_loop_each_kill_lands_during_the_previous_recovery() {
 
 #[test]
 fn m2_pull_the_plug_sigstop_takeover() {
-    scenario("rec_m2_stop", |ctx| async move {
+    sigstop_takeover(false);
+}
+
+/// The same with the freeze where it can do the most: between the two packets of a position save, the
+/// prepare answered and the execute not yet sent. The engine asked its write gate before the first, so
+/// the second goes out on the wake, after the takeover, and only the `epoch` in its `WHERE` is left to
+/// stop it (CI run 49950411419 met this order by chance).
+#[test]
+fn m2_sigstop_between_prepare_and_execute() {
+    sigstop_takeover(true);
+}
+
+fn sigstop_takeover(mid_statement: bool) {
+    scenario("rec_m2_stop", move |ctx| async move {
         let seed = ctx.sub_seed("m2");
         let (db, views) = setup(&ctx, "rec_m2", seed, true).await?;
         let mut table = Table::default();
@@ -491,11 +532,44 @@ fn m2_pull_the_plug_sigstop_takeover() {
         // writes after the takeover is the defect, not a race with the workload.
         let backlog = burst(&db, seed, 1500).await?;
         recovery::wait_kill_point(&old, KillPoint::Steady, &backlog, &None, T_STREAM).await?;
+        if mid_statement {
+            // A new session has prepared nothing yet, so its next position save has both packets. The
+            // write that makes one due is to a table no view reads: no row of a view moves with it.
+            meta_link.hold_prepare("SET `binlog_file` = ?, `binlog_pos` = ? WHERE");
+            meta_link.cut();
+            let mut c = db.conn().await?;
+            exec_all(
+                &mut c,
+                &[
+                    "CREATE TABLE nobody_reads (id INT PRIMARY KEY)",
+                    "INSERT INTO nobody_reads VALUES (1)",
+                ],
+            )
+            .await?;
+            c.disconnect().await.ok();
+            meta_link.held(T_BOOT).await?;
+        } else {
+            // Applied is not saved: the engine saves its position right after the flush that applied
+            // the backlog, so a freeze at this moment falls next to a save, or into one (measured: 8 to
+            // 27 ms after it). It has to fall where nothing is under way on the control session.
+            wait_until("the whole backlog to be saved", T_STREAM, || {
+                let (db, want) = (&db, &backlog);
+                async move {
+                    let saved = recovery::saved_position(db).await?;
+                    Ok(saved.is_some_and(|at| at >= *want))
+                }
+            })
+            .await?;
+            meta_link.quiet_for(2 * T_SAVE, T_STREAM).await?;
+        }
         let quiet = WriteCounters::of(&old.scrape().await?);
         let epoch0 = status_epoch(&db).await?;
 
         old.freeze()?;
         recovery::wait_frozen(old.pid(), Duration::from_secs(5)).await?;
+        if mid_statement {
+            meta_link.release(T_BOOT).await?;
+        }
         // Its control links die with it, before the server's lease runs out: the close of the
         // expired lock session never reaches it.
         lock_link.silence();
@@ -545,6 +619,7 @@ fn m2_pull_the_plug_sigstop_takeover() {
         // deadline. A flush cycle counts even when it wrote no row: the cycle is where the
         // refreshes, the state rows and the position save are issued, and the gate it passed is
         // the one that must have been shut since the lease ran out (#472).
+        let (held_pos, held_rows) = control_rows(&db).await?;
         old.resume()?;
         let t0 = Instant::now();
         let (q_rows, q_flushes) = (quiet.rows, quiet.flushes);
@@ -622,9 +697,57 @@ fn m2_pull_the_plug_sigstop_takeover() {
             "the fencing epoch did not move on the takeover ({epoch0} → {epoch1}): a position write \
              of the old instance would not have been refused"
         );
-        let _ = old.wait_exit(Duration::from_secs(20));
-        // Gone now (or killed): what it sent on its way out was witnessed too.
+        // It leaves with the verdict. Not so with a statement cut in two: its answer is lost, and the
+        // engine waits for it for as long as its endpoint answers a new connect, which the link does.
+        // The wait gives the thread back: all flavors of a scenario are polled on one, and while one of
+        // them held it, no link of the others took a connection, so their engines could not see the
+        // lock held elsewhere (CI run 49977426188).
+        if !mid_statement {
+            let pid = old.pid();
+            let _ = wait_until("the replaced instance to leave", T_LEAVE, || {
+                let gone = !engineproc::pid_alive(pid);
+                async move { Ok(gone) }
+            })
+            .await;
+        }
+        // What it had begun before the freeze, at most one statement, reached the server, and the
+        // server says that it matched no row. So the control rows are the replacement's, as before.
+        let one = if mid_statement { 1..=1 } else { 0..=1 };
+        wait_until(
+            "the server's answer to the completed statement",
+            T_FENCE,
+            || {
+                let f = meta_link.finished();
+                let done = one.contains(&f.len()) && f.iter().all(|f| f.answer.is_some());
+                async move { Ok(done) }
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "expected {one:?} statements, got {:?}",
+                meta_link.finished()
+            )
+        })?;
+        kill_or_gone(&mut old);
+        old.wait_exit(Duration::from_secs(5))?;
+        // Gone now: what it sent on its way out was witnessed too.
         silent_on_meta(&meta_link)?;
+        for f in meta_link.finished() {
+            ctx.log(format!("completed after the takeover: {f:?}"));
+            ensure!(
+                f.answer
+                    .as_deref()
+                    .is_some_and(|a| a.starts_with("Rows matched: 0 ")),
+                "the replaced instance's statement reached a row after the takeover: {f:?}"
+            );
+        }
+        let (pos, rows) = control_rows(&db).await?;
+        ensure!(
+            pos >= held_pos && rows == held_rows && status_epoch(&db).await? == epoch1,
+            "the control rows are not the replacement's any more: {held_pos} {held_rows:?}, now {pos} \
+             {rows:?}"
+        );
         recovery::assert_views_exact(&db, &views).await?;
         let s = next.scrape().await?;
         recovery::assert_first_builds(
@@ -639,6 +762,168 @@ fn m2_pull_the_plug_sigstop_takeover() {
         Ok(())
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// M2b — the lost answer (#852): a control-store statement whose own answer is lost must not hold
+// the engine while the server answers everyone else. The liveness rule of #542 asks the endpoint
+// whether **it** answers — a fresh connect every `LAZYVIEW_TARGET_TIMEOUT_MS` — and never whether
+// **this statement** does; a path that dropped one connection's state keeps every fresh connect
+// answerable, so the metadata statement was waited for to the kernel's retransmission limit
+// (~15 min) with the flush loop standing in it. The engine's control-store round trips now carry
+// a client-side answer deadline (one `LAZYVIEW_TARGET_TIMEOUT_MS`, `SourceConn::
+// with_statement_deadline`): the lost answer becomes a `Timeout` — an overload error, healed by
+// `meta_failed` onto a new connection — never a wait.
+//
+// The shape: the engine's metadata session runs over a [`recovery::SilentLink`]; the link keeps
+// back the answer to the next position-save prepare and then falls silent, so that answer never
+// arrives while fresh connections of the same endpoint — exactly what the probe asks — keep
+// answering, and the work the test puts on the source lands. Before the fix the saved position
+// never moves again (that wait timing out **is** the red); after it the deadline fires, the loop
+// heals, the save resumes past the second backlog, and the engine says in its own log that the
+// statement's answer was lost.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn m2_lost_answer_ends_the_statement() {
+    scenario("m2_lost_answer_ends_the_statement", |ctx| async move {
+        let seed = ctx.sub_seed("m2la");
+        let (db, views) = setup(&ctx, "rec_m2la", seed, true).await?;
+        let meta_link = recovery::SilentLink::start(&db).await?;
+        let meta_dsn = meta_link.dsn(&db)?;
+        // The statement bound is dialed to 5 s: it is the engine's own answer deadline for the
+        // control store (#852), so the recovery below is measured against the bound that must
+        // end the wait, not a guessed window. A healthy store answers these small statements in
+        // ms, so 5 s bounds nothing else this scenario does.
+        let mut e = EngineProc::start(
+            &ctx,
+            &db,
+            &engine_env(&[
+                ("LAZYVIEW_TEST_META_DSN", &meta_dsn),
+                ("LAZYVIEW_TARGET_TIMEOUT_MS", "5000"),
+            ]),
+        )
+        .await?;
+        e.wait_streaming(T_STREAM).await?;
+        e.wait_ready(T_BOOT).await?;
+
+        // The link carries saves: the first backlog is applied and its position reaches the row.
+        // The quiescence is the witness that no save is still owed (an unsaved position re-arms
+        // the save every `LAZYVIEW_POSITION_PERSIST_MS`, and each one puts bytes on the link),
+        // and the read-back is the assertion — the trap must arm on a link that demonstrably
+        // saves, not on a claim in a log line.
+        let backlog1 = burst(&db, seed, 1500).await?;
+        recovery::wait_position_saved(&db, &None, T_STREAM).await?;
+        meta_link.quiet_for(2 * T_SAVE, T_STREAM).await?;
+        let saved1 = recovery::saved_position(&db).await?;
+        ensure!(
+            saved1.as_ref().is_some_and(|at| at >= &backlog1),
+            "the first backlog was never saved (row {saved1:?}, burst {backlog1}): the lost \
+             answer would be armed on a metadata link that cannot save, proving nothing"
+        );
+        ctx.log(format!(
+            "rec_m2la: saved {saved1:?} past burst {backlog1} and the link fell quiet; arming \
+             the lost answer on the metadata link"
+        ));
+
+        // Arm the trap on a fresh session — nothing prepared yet, so the save really sends its
+        // prepare (the statement cache would otherwise replay only an execute): the link keeps
+        // that prepare's answer back, and then carries nothing more on the open connections.
+        // The answer is lost the way a firewall loses it: no answer, no FIN, no RST.
+        meta_link.hold_prepare("`binlog_file` = ?");
+        meta_link.cut();
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE nobody_reads (id INT PRIMARY KEY)",
+                "INSERT INTO nobody_reads VALUES (1)",
+            ],
+        )
+        .await?;
+        c.disconnect().await.ok();
+        meta_link.held(T_BOOT).await?;
+        let flushes0 = e.scrape().await?.counter("flushes");
+        let began = Instant::now();
+        meta_link.silence();
+
+        // The server is healthy where the statement is not: a FRESH connection to the metadata
+        // endpoint — the very question the #542 probe asks — answers at once, and so does the
+        // work arriving on the source now. The held statement is the only thing that stopped;
+        // asserting it here is what makes the red below say "the engine is held", not "the
+        // server is down".
+        let mut probe = connect_once(&meta_dsn).await?;
+        let answered = scalar_i64(&mut probe, "SELECT 1").await?;
+        probe.disconnect().await.ok();
+        ensure!(
+            answered == 1,
+            "the fresh connection to the metadata endpoint did not answer: the server itself is \
+             unhealthy and this run would prove nothing"
+        );
+        let backlog2 = burst(&db, seed ^ 0x5eed, 1000).await?;
+
+        // The engine's own bound, with room for the heal (deadline + reconnect + one save tick
+        // of `LAZYVIEW_POSITION_PERSIST_MS`): a bounded wait on the condition itself, and its
+        // failure is the red of #852 — before the client-side deadline nothing ended the wait
+        // at all, so this wait cannot pass by accident.
+        wait_until(
+            "the position save to resume past the lost statement",
+            T_HEAL,
+            || {
+                let (db, want) = (&db, &backlog2);
+                async move {
+                    let saved = recovery::saved_position(db).await?;
+                    Ok(saved.is_some_and(|at| at >= *want))
+                }
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "the engine stayed held in the control-store statement whose answer was lost: the \
+                 saved position did not reach {backlog2} within {T_HEAL:?} (the engine's answer \
+                 deadline is 5 s) while the same endpoint answered every fresh connection — the \
+                 #852 hang. Log tail:\n{}",
+                e.log_tail(15)
+            )
+        })?;
+        recovery::measured(format!(
+            "M2b lost answer: the statement stood lost from the silence to the resumed save for \
+             {:.2?} (client deadline 5 s + heal; before #852: the kernel's ~15 min)",
+            began.elapsed()
+        ));
+
+        // The recovery ran THROUGH the deadline, not around it: `meta_failed` logs the given-up
+        // statement whole, and the deadline's own words are in it. A resume without that line
+        // would mean something else ended the wait and the case measured nothing.
+        let log = std::fs::read_to_string(&e.log_path).context("the engine's log")?;
+        ensure!(
+            log.contains("its answer was lost"),
+            "the save resumed without the #852 answer deadline ever firing (no line of it in \
+             the engine log): the recovery came from something else"
+        );
+        // The loop is alive on the other side of the heal: flush cycles moved past the standstill
+        // the hold left them at.
+        let s = e.scrape().await?;
+        ensure!(
+            s.counter("flushes") > flushes0,
+            "the saved position moved but no flush cycle ran since before the hold \
+             ({flushes0} → {}): the loop did not resume",
+            s.counter("flushes")
+        );
+        // Convergence, the owner's way: the writers are stopped, the engine has applied to the
+        // second backlog (the saved position proves it read past it, and the save follows the
+        // refreshes), so the comparison is exact — no lost and no duplicated row.
+        recovery::assert_views_exact(&db, &views).await?;
+        e.stop()?;
+        Ok(())
+    });
+}
+
+/// What the lost statement may cost the loop: the engine's own 5 s answer deadline plus the heal
+/// (a reconnect through the link and one `LAZYVIEW_POSITION_PERSIST_MS` tick), with the patience
+/// a loaded shared server costs. On the pre-#852 build nothing ended the wait, so this is exactly
+/// the window its red fails in.
+const T_HEAL: Duration = Duration::from_secs(45);
 
 // ---------------------------------------------------------------------------------------------
 // M3 — the connection crash: the shared toxiproxy cuts every connection the engine has to the
@@ -768,6 +1053,8 @@ fn m3_connection_crash_mid_flush() {
                     e.log_tail(15)
                 );
                 replaced = true;
+                // Killed first if it is still there: the wait for its end holds the thread.
+                kill_or_gone(&mut e);
                 let _ = e.wait_exit(Duration::from_secs(10));
                 // The killed process is gone and the replacement does not exist yet: read the state
                 // its start will consult to decide what resumes — the baseline of the assert below.

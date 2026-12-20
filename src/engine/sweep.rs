@@ -31,16 +31,25 @@
 //! * the vanished-unit pass asks the source once per chunk of the target's units (ruling 2), the
 //!   price of not merging two ordered streams across servers.
 //!
-//! What still reads the whole view at once, and why: a global aggregate is one row, and a view whose
-//! rows are not a set of units (a window function, a top-N, a non-incremental plan, a plan with no
-//! unit) has no unit list to walk — [`crate::mv`] keeps those reads behind its own `streamable`
-//! guard, and [`whole_read_reason`] here is the engine's mirror of it, so such a view keeps the read
-//! it has today. A PostgreSQL target is the same case: its unit cursor comes with the sweep's PostgreSQL
-//! leg (lv-super's ruling 7), so a view with one is refreshed as it is today rather than half
-//! swept, which would leave the units that vanished from the source in the table.
+//! What still reads the whole view at once, and why: a global aggregate is one row (or the few a
+//! `LIMIT` caps), and a view whose rows are not a set of units — a non-incremental plan or a plan
+//! with no unit — has no unit list to walk: [`crate::mv`] keeps those reads behind its own
+//! `streamable` guard, and [`whole_read_reason`] here is the engine's mirror of it. The one
+//! `O(view size)` peak left among them is a window the unit cannot be: windows that share no
+//! PARTITION BY are `Mode::Global`, one unit whose read is the whole statement, and no chunk filter
+//! can select part of a partition a window computes over (open follow-up, named in the PR body of
+//! `02-mem-chunk-whole-read`; the incremental unit path reads the same single unit today). A window
+//! whose plan is grouped IS swept: its unit is the PARTITION BY the windows share, so a chunk
+//! filter keeps whole partitions (see [`crate::mv::streamable`]). A PostgreSQL target walks its
+//! units by keyset pagination ([`crate::target::postgres::TargetUnitsPg`]): its client has no
+//! result set that outlives a query, so each chunk is one bounded statement on the pass's own
+//! backend. The one whole read that survives of this file's own choosing is
+//! [`WholeReason::PoolPermits`]: pools too small to spare a permit beside the cursors, which
+//! `LAZYVIEW_MAX_SOURCE_CONCURRENCY` and `LAZYVIEW_MAX_TARGET_CONCURRENCY` turn back into a
+//! sweep.
 
 use crate::accumulate::{UnitChunk, ViewDirty};
-use crate::analyze::ViewPlan;
+use crate::analyze::{Mode, ViewPlan};
 use crate::datum::Key;
 use crate::engine::connect::{connect_source, connect_target};
 use crate::engine::Engine;
@@ -162,28 +171,49 @@ impl Sweep {
                 // connection serves the whole pass.
                 for p in passes {
                     // A read session (`mv::target_units` selects): the #416 row-lock bound is
-                    // for the sessions that carry target WRITES, so `None` here.
+                    // for the sessions that carry target WRITES, so `None` here. One backend per
+                    // pass, either family: the MySQL cursor streams on it, the PostgreSQL one
+                    // runs one bounded keyset statement per chunk on it (#588).
                     let mut c =
                         connect_target(&p.opts, p.kind, lock_wait_s, None, &metrics).await?;
-                    let target::Conn::Mysql(mc) = &mut c else {
-                        continue; // (a PostgreSQL target never gets here: [`WholeReason::NonMysqlTarget`])
-                    };
-                    let mut cur =
-                        mv::target_units(mc, &p.schema, &table, &plan, &layout, chunk, &metrics)
+                    match &mut c {
+                        target::Conn::Mysql(mc) => {
+                            let mut cur = mv::target_units(
+                                mc, &p.schema, &table, &plan, &layout, chunk, &metrics,
+                            )
                             .await?;
-                    while let Some(keys) = cur.next_keys().await? {
-                        if tx
-                            .send(Ok(Chunk::Target {
-                                target: p.name.clone(),
-                                keys,
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(());
+                            while let Some(keys) = cur.next_keys().await? {
+                                if tx
+                                    .send(Ok(Chunk::Target {
+                                        target: p.name.clone(),
+                                        keys,
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            cur.finish().await?;
+                        }
+                        target::Conn::Postgres(pc) => {
+                            let mut cur = crate::target::postgres::TargetUnitsPg::new(
+                                pc, &p.schema, &table, &layout, chunk, &metrics,
+                            );
+                            while let Some(keys) = cur.next_keys().await? {
+                                if tx
+                                    .send(Ok(Chunk::Target {
+                                        target: p.name.clone(),
+                                        keys,
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
-                    cur.finish().await?;
                 }
                 Ok(())
             }
@@ -228,20 +258,21 @@ impl Drop for Sweep {
 /// made to wait".
 ///
 /// The plan conjuncts mirror [`crate::mv`]'s `streamable` guard one for one (see
-/// [`whole_read_reason`]); the
-/// target conjunct is the engine's own, because `mv` does not know who the rows are being written to.
+/// [`whole_read_reason`]). `PoolPermits` is the runtime's own conjunct, and after #588's chunked
+/// whole-read task it is the only one that reads a sweepable view whole on purpose: the plan
+/// conjuncts below stand as the honest floor for shapes the analyzer already routes elsewhere
+/// (a global aggregate and a top-N are `Mode::Global`, a plan with no unit of its own is
+/// `Mode::Full`), so seeing one rise on a live view means a plan that should have been routed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WholeReason {
-    /// A target of the view is not of the MySQL family: its unit cursor is the sweep's deferred
-    /// PostgreSQL leg (lv-super's ruling 7), so the view is refreshed as it was before the sweep
-    /// rather than half swept, which would leave the units that vanished from the source sitting in
-    /// the table.
-    NonMysqlTarget,
     /// The plan has no unit list at all: there is nothing for a cursor to walk.
     NoUnits,
     /// The plan is not incremental (its rows are not a set of units the cursors could enumerate).
     NotIncremental,
-    /// A window function: its rows depend on other rows, so no unit chunk is a complete answer.
+    /// A window whose plan is not grouped: its partitions are not the unit, so no unit chunk keeps
+    /// the window's values whole. (A grouped window plan IS swept — see
+    /// [`crate::mv::streamable`]; a window with no shared partition is `Mode::Global`, which never
+    /// asks this question.)
     Window,
     /// A top-N (`ORDER BY … LIMIT`): the rows it holds are a property of the whole view.
     OrderLimit,
@@ -259,8 +290,7 @@ impl WholeReason {
     /// ([`install_xa_bound`]) so an operator scraping an idle instance sees every reason with its `0`
     /// beside it and can tell "this view never went whole" from "this engine was never asked", which
     /// a missing row cannot.
-    pub(crate) const ALL: [WholeReason; 7] = [
-        WholeReason::NonMysqlTarget,
+    pub(crate) const ALL: [WholeReason; 6] = [
         WholeReason::NoUnits,
         WholeReason::NotIncremental,
         WholeReason::Window,
@@ -273,7 +303,6 @@ impl WholeReason {
     /// and its neighbours.
     pub(crate) fn kind(self) -> &'static str {
         match self {
-            WholeReason::NonMysqlTarget => "whole_non_mysql",
             WholeReason::NoUnits => "whole_no_units",
             WholeReason::NotIncremental => "whole_not_incremental",
             WholeReason::Window => "whole_window",
@@ -286,16 +315,12 @@ impl WholeReason {
     /// The reason in the words an operator, a log line and a test message read.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            WholeReason::NonMysqlTarget => {
-                "a target is not of the MySQL family, whose unit cursor \
-                                            the sweep's PostgreSQL leg still owes"
-            }
             WholeReason::NoUnits => "the plan has no unit list for a cursor to walk",
             WholeReason::NotIncremental => {
                 "the plan is not incremental: its rows are not a set of \
                                             units"
             }
-            WholeReason::Window => "the view has a window function",
+            WholeReason::Window => "the view has a window whose partitions are not the unit",
             WholeReason::OrderLimit => "the view has an ORDER BY / LIMIT",
             WholeReason::UnitPosMismatch => {
                 "the layout's unit columns and the plan's unit \
@@ -308,25 +333,25 @@ impl WholeReason {
 
 /// Why this view's whole refresh cannot be a sweep, if it cannot: `None` means a cursor can walk it
 /// (and the read is bounded by its chunks, so the XA pot has nothing to say about it). `Some` is the
-/// first conjunct that fails, in the order they are checked below and then the target family, so
-/// the reason is the same fact the decision is made from and not a second guess about it.
+/// first conjunct that fails, in the order they are checked below, so the reason is the same fact
+/// the decision is made from and not a second guess about it.
 ///
 /// Mirrored rather than exported from `mv` so the engine can decide before it spends a connection on
 /// a cursor that would refuse the plan; this function and
 /// [`crate::supervisor::Supervisor::sweep_permits`] (through [`pool_permits`]) are the two places that
-/// keep the guard.
-pub(crate) fn whole_read_reason(
-    plan: &ViewPlan,
-    layout: &Layout,
-    mut target_kinds: impl Iterator<Item = Kind>,
-) -> Option<WholeReason> {
+/// keep the guard. After #588's chunked whole-read task there is no target-family conjunct: a
+/// PostgreSQL target walks its units by keyset pagination
+/// ([`crate::target::postgres::TargetUnitsPg`]) like any other target.
+pub(crate) fn whole_read_reason(plan: &ViewPlan, layout: &Layout) -> Option<WholeReason> {
     if !plan.is_incremental() {
         return Some(WholeReason::NotIncremental);
     }
     if plan.unit_exprs.is_empty() {
         return Some(WholeReason::NoUnits);
     }
-    if plan.named_windows() {
+    if plan.named_windows()
+        && (!matches!(plan.mode, Mode::Grouped) || plan.select().having.is_some())
+    {
         return Some(WholeReason::Window);
     }
     if plan.top_n() {
@@ -334,9 +359,6 @@ pub(crate) fn whole_read_reason(
     }
     if layout.unit_pos.len() != plan.unit_exprs.len() {
         return Some(WholeReason::UnitPosMismatch);
-    }
-    if target_kinds.any(|k| k != Kind::Mysql) {
-        return Some(WholeReason::NonMysqlTarget);
     }
     None
 }
@@ -359,6 +381,53 @@ pub(crate) const WHOLE_READ_SHARES: u64 = 4;
 /// `LAZYVIEW_MAX_TARGET_CONCURRENCY` are the knobs that make it a sweep again.
 pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item = usize>) -> bool {
     read_max >= 2 && target_maxes.all(|m| m >= 2)
+}
+
+/// The one whole read whose peak is the size of the view, said out loud.
+///
+/// Every plan conjunct of [`whole_read_reason`] except one refuses a shape that is bounded by being
+/// what it is: a global aggregate is one row, a top-N the few its `LIMIT` caps, a `Mode::Full` plan
+/// rides the chunked fill rather than this read. The exception is the analyzer's own mode rule
+/// (`analyze/build.rs`: `windowed && (partition.is_empty() || has_agg || …)` is `Mode::Global`): a
+/// view whose windows share **no** PARTITION BY — or whose window sits beside an aggregate — plans
+/// Global, and a Global plan has no unit, so there is nothing for a cursor to page and
+/// [`crate::mv::read_source`] with no chunk reads every row of the view in one statement. It is the
+/// same branch as the one-row aggregate, which is why the row count and not the mode is the fact
+/// worth reporting: this line fires when the shape that reads "global aggregate" is holding the view.
+///
+/// The remedy is in the view, not the engine — give the windows a PARTITION BY they share, and the
+/// plan is `Mode::Grouped` with that partition as its unit, which the sweep walks (see
+/// [`crate::mv::streamable`]). Chunking a global window from the engine would mean deciding what a
+/// partition is that the definition never named, i.e. choosing the view's row identity: the open
+/// follow-up of `02-mem-chunk-whole-read`, filed as its own issue rather than folded in here.
+///
+/// Whether this engine has already said this line for this view — `Slot::loud_global_read`, passed
+/// in as `said` below. Per view of per engine, not per process: which views have this shape is a
+/// property of their definition, and a Global view is marked whole by any change of its tables, so a
+/// line per refresh would put a WARN behind every binlog event of a busy view; and a process runs
+/// several engines (a test, a canary, a restart in place), each of which owes the fact to its own
+/// reader again. The frequency is the counters' job (`/stats`' `whole_view_reads`, the
+/// `lazyview_budget_decisions_total{kind=…}` of the reason that made the read whole); this line is
+/// the thing an operator has to know before they read a `/stats` row.
+///
+/// `chunk` is the batch the sweep would have used (`LAZYVIEW_QUERY_CHUNK`): the read is loud when it
+/// held more rows than one chunk of that. `rows` is what the read really held — the rows of the
+/// unsupervised arm's read, and the biggest op of the run on the supervised one, which for a run that
+/// read the view whole IS the whole view (`Outcome::max_chunk_rows`).
+pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize, said: &mut bool) {
+    if *said || !(matches!(plan.mode, Mode::Global) && plan.named_windows() && rows > chunk) {
+        return;
+    }
+    *said = true;
+    warn!(
+        view = %plan.name,
+        rows,
+        chunk,
+        "whole-view refresh: this view's windows share no PARTITION BY, so its plan is one global \
+         unit no cursor can page and the read was one statement over every row of the view — give \
+         the windows a PARTITION BY they share to have it swept in chunks (the chunked global read \
+         is the open follow-up)"
+    );
 }
 
 /// One whole-view read that drew its share from the XA pot: the RAII half of [`admit_whole_read`],
@@ -470,8 +539,9 @@ pub(crate) fn admit_whole_read(reason: WholeReason) -> Option<WholeRead> {
 /// its `failed` list, so a completed sweep and the unit path that follows it report as one refresh.
 pub(super) enum SweepRound {
     /// No sweep for this view: the caller keeps the single read of the whole view it has today, and
-    /// `WholeReason` is why no cursor could walk it (asked of the pot before the read starts, see
-    /// [`admit_whole_read`]).
+    /// `WholeReason` is why this whole refresh is not a sweep — a plan a chunk cannot hold whole, or
+    /// [`WholeReason::PoolPermits`], the pools too small to carry the cursors beside the chunk ops
+    /// (asked of the pot before the read starts, see [`admit_whole_read`]).
     Whole(WholeReason),
     /// Chunks were applied and the cursors have more: the sweep stands on the slot, and the round
     /// reports no refresh (`Refreshed::all` stays false, so the sweep counts once, at the end).
@@ -506,11 +576,7 @@ impl Engine {
         work: &mut Work,
         failed: &mut Vec<(String, anyhow::Error)>,
     ) -> Result<SweepRound> {
-        if let Some(reason) = whole_read_reason(
-            plan,
-            layout,
-            targets.iter().map(|t| self.targets[t.as_str()].kind),
-        ) {
+        if let Some(reason) = whole_read_reason(plan, layout) {
             return Ok(SweepRound::Whole(reason));
         }
         let chunk = self.cfg.query_chunk;

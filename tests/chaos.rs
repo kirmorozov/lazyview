@@ -565,6 +565,19 @@ impl Fix {
         self.toxi.remove_toxic(p, name).await
     }
 
+    /// `PATCH {"enabled":false}` on the role's proxy: the proxy stops serving and every live stream
+    /// ends, while the listen socket itself stays open (`tests/common/toxi.rs`, pinned by
+    /// `selftest_toxi_restart_drops_live_streams`, whose `Toxi::restart` is this pair of calls). An
+    /// attempt through it is accepted at the socket and closed without a greeting: it fails fast, and
+    /// it never reaches the instant at which a completed connect would publish the `streaming` gauge.
+    /// That is the **long outage**; [`Self::arm`] is a toxic on a stream that keeps handshaking — a
+    /// different fault, and for a wait whose subject is that gauge the wrong one (see
+    /// `chaos_src_streaming_survives_a_slow_reattach`).
+    async fn down(&self, role: &str) -> Result<()> {
+        let p = self.proxy(role)?;
+        self.toxi.disable(p).await
+    }
+
     /// The binlog gap between the server and what the engine has applied, in bytes of the current
     /// file (a file rollover counts as [`u64::MAX`]: the engine is behind by at least a whole file).
     async fn gap_bytes(&self) -> Result<u64> {
@@ -1174,6 +1187,293 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
     );
 }
 
+/// Issue #346, reproduced on purpose: the dump link stays down **longer than the fixed 180 s the
+/// streaming wait used to be given** — the exact shape of the release-gate death
+/// (`scripts/soak.sh long`, mysql84, nightly run 45086682083 / job 137406816143: the harness
+/// logged `start engine` at +3895.1 s of the run and `timed out after 180s waiting for the
+/// engine streaming again` at +4077.5 s, 182.4 s later, after a `crash` event; the run's two
+/// other `crash` restarts had their event check — which runs *after* this wait — logged 0.7 s and
+/// 1.3 s after their `start engine` lines, so this is a tail and not a fixed cost; the same
+/// message at 180.2 s is on disk from `reg_cascade_refusal_seed_replay` on mysql97 at TPS 400,
+/// `tmp/out/lvs-cascseed/fix5-m97-tps400/a2-135857Z`).
+///
+/// The fault is the **proxy stopped**, not a toxic on a live stream: `PATCH {"enabled":false}` ends
+/// the dump stream and stops the proxy serving while its listen socket stays open
+/// (`tests/common/toxi.rs`), so an attempt is accepted at the socket and then closed without a
+/// greeting (`opening the binlog connection: Input/output error: connection closed`). It fails
+/// fast, it never reaches the point where the gauge is published, and the loop's report of it is one
+/// `binlog connect failed` per `Policy::CONNECT` run. The fault's own engine log is the evidence
+/// that this is a fault a gauge-bound wait can be proved against: the whole run holds **one**
+/// `streaming binlog` line — the pre-fault attach — and no other, while the fault is armed
+/// (`tmp/out/lv-worker-fix-346/evidence-red-run/engine-0.log`).
+///
+/// Choosing it is the whole difficulty of this scenario, and the two runs that got it wrong are the
+/// record of it:
+///
+/// * `timeout{0}`, the black hole of `chaos_src_binlog_blackhole`, makes every attempt *hang* in the
+///   20 s handshake timeout, so the loop says nothing at all until a whole `Policy::CONNECT` run
+///   ends: that run died at 110.3 s with "the fault landed but the engine never said a word about
+///   retrying the dump link … timed out after 90s waiting for the stream loop to report a failed
+///   connect" (`…/evidence-v1/red-suite-v1.log`). A loop that quiet for that long cannot be told
+///   apart from a wedged one, and this scenario's green half must not be built on an assumption.
+/// * `reset_peer{0}` fails fast but ends each round at the top of the loop, so the rhythm was one
+///   `binlog connect failed` every ~66 s — and the version that *gated* the heal on "two of those
+///   lines past the floor, within one `connect_cycle`" fired its own valve at floor + 152.5 s and
+///   failed the scenario ("the stream loop published nothing for the whole 152.5s past the 180s
+///   floor and the fault came off on the valve, not on its own rounds"). A gate that can move the
+///   fault's end is a moving goalpost: the heal is now timed and liveness is asserted after the join.
+///
+/// What decided both rests on a distinction between two lines that read alike, so it is worth
+/// writing down. The one that publishes `streaming = 1` is `streaming binlog`, set in the same
+/// `Metrics::set_and_report` call as the gauge the moment `get_binlog_stream` returns — registered as
+/// a replica with zero events read, before the `UNIX_TIMESTAMP()` round trip (#437, and the truth
+/// #264 records for the recovery proofs; `src/engine/stream.rs:785-800`). `binlog dump anchored on
+/// the consumed GTID set` is **not** that: it names the anchor the round is about to try and is
+/// written *before* `Reader::connect` (`src/engine/stream.rs:698-703`), so it appears once per round
+/// whether the connect then succeeds or fails — the stopped-proxy log above holds three of them and
+/// no gauge. A fault that lets a connect complete can therefore still flip the gauge inside a window
+/// the wait is watching, which is why the fault's landing is *waited for* below (the gauge to 0,
+/// then a line of the loop's own) instead of assumed from the shape of the toxic.
+///
+/// Its landing is waited for (the gauge, then a line of the loop's own), and then **two waits run
+/// over the one engine in the one armed window**:
+///
+/// * **the old bound** ([`Engine::wait_streaming_fixed`], byte for byte what `soakchaos
+///   ::wait_streaming` was) must expire at `t_catchup()` on a live engine whose loop is still
+///   publishing rounds. That it never caught the engine is not hoped at: the wall polls the gauge
+///   every [`HARNESS_POLL`] for its whole life, so its expiry *is* the proof that `streaming` never
+///   went to 1 inside the window.
+/// * **the engine's own bound** — the wait the issue names, called as the soak calls it,
+///   `soakchaos::wait_streaming` with [`Engine::wait_streaming_progressive`] underneath — must
+///   reach the same property (`streaming == 1`): the loop may retry as long as it keeps publishing
+///   its own attempts, and fails the moment they stop for longer than `engine_bounds::stall`.
+///
+/// The link is healed one poll of the wait under test past that floor: enough that "the wall had no
+/// look at the gauge left" is a fact and not a race. Everything else about a live loop is an
+/// *assertion* rather than a gate, so a broken premise fails the scenario instead of quietly moving
+/// the goalposts: at least two of the loop's own round lines since the fault (the round that noticed
+/// the link dying, and one whole failed `Policy::CONNECT` run, which costs
+/// [`engine_bounds::connect_cycle`] when the source answers nothing), the engine alive, and the
+/// attach arriving within one cycle of the heal — more than that is a different defect, and a
+/// finding.
+///
+/// On a tree where `soakchaos::wait_streaming` is still the fixed wall, the second wait is the line
+/// that dies, with the nightly's message: that is this PR's red run, and it is the same binary and
+/// the same scenario, which is what makes the two halves one proof.
+///
+/// The engine is then verified exact against the source (writers quiesced, applied up to the
+/// source's position, the owner's convergence rule), and no incremental view may have taken a
+/// whole rebuild.
+#[test]
+fn chaos_src_streaming_survives_a_slow_reattach() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_src_streaming_survives_a_slow_reattach",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            let seed = ctx.sub_seed("chaos_src_streaming_survives_a_slow_reattach");
+            let mut f = setup(&ctx, "chaos_s346", &toxi, &["binlog"]).await?;
+            let mut w = spawn_writers(&f.db, &f.ids, seed);
+            f.wait_streaming().await?;
+            // Where the loop stood before the fault, so "it kept retrying" is a delta of the engine's
+            // own counters and not an impression.
+            let mut rd = ReattachReader::for_engine(&f.eng);
+            let before = rd.read(&f.eng.metrics);
+            ensure!(
+                before.streaming,
+                "the scenario's own wait left the engine not streaming (rounds {}, lines {})",
+                before.rounds,
+                before.statements
+            );
+            let t_arm = Instant::now();
+            f.down("binlog").await?;
+            // The engine's verdicts on the fault are waited for rather than sampled at an instant —
+            // the #437 shape of `chaos_src_binlog_blackhole`, where the gauge and the line that
+            // explains it are two statements and one read of each races the publication. Each keeps
+            // its own bound and its own "the fault never landed" claim.
+            let m = f.eng.metrics.clone();
+            wait_until(
+                "the engine to stop reporting the stopped proxy's dump stream",
+                FAULT,
+                || {
+                    let m = m.clone();
+                    async move { Ok(m.gauges.streaming.load(Ordering::Relaxed) == 0) }
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "the fault never landed: the engine still reported itself streaming {} after the \
+                     proxy in front of its dump link was stopped",
+                    FAULT.as_secs()
+                )
+            })?;
+            // And the loop is *working* on it, which is all the two waits below are allowed to lean
+            // on: one line of its own — the round that noticed (`binlog stream error:` / `… closed by
+            // server`, `no binlog event or heartbeat`, or the per-run `binlog connect failed`,
+            // src/engine/stream.rs:772-975) — inside one whole `Policy::CONNECT` cycle. A loop wedged
+            // inside one call writes none of them, and a wedged engine is not a slow one: the
+            // reproduction would be watching a hang and proving nothing about a bound.
+            let armed = loop {
+                let armed = rd.read(&f.eng.metrics);
+                if armed.statements > before.statements {
+                    break armed;
+                }
+                ensure!(
+                    t_arm.elapsed() < engine_bounds::connect_cycle(),
+                    "the fault landed on the dump link and the engine never said a word about it: \
+                     no re-attach line at all within {:?} (one whole `Policy::CONNECT` cycle) — a \
+                     stream loop silent for a cycle is wedged, and #346's waits would be watching a \
+                     hang, not a slow re-attach",
+                    engine_bounds::connect_cycle()
+                );
+                tokio::time::sleep(HARNESS_POLL).await;
+            };
+            ensure!(
+                !armed.streaming,
+                "the engine attached again while the proxy in front of its dump link was stopped \
+                 (rounds {}, lines {}): this is not the fault #346 is about",
+                armed.rounds,
+                armed.statements
+            );
+            // --- one armed window, two waits on the one engine at the one instant: the bound #346
+            // died on, and the bound that replaced it.
+            //
+            // Everything the three futures read is a clone taken here: the fixture's `wait_streaming`
+            // holds the engine for its whole future, so the other two may not borrow it too (which is
+            // also why `Engine::wait_streaming_fixed` takes the metrics and the label instead of
+            // `&self`).
+            let floor = t_catchup();
+            let stall = engine_bounds::stall(engine_bounds::default_target_timeout());
+            let cycle = engine_bounds::connect_cycle();
+            let t0 = Instant::now();
+            let red = {
+                let (m, label) = (f.eng.metrics.clone(), f.eng.label.clone());
+                async move {
+                    let t = Instant::now();
+                    let r = Engine::wait_streaming_fixed(m, label, floor).await;
+                    (r, t.elapsed())
+                }
+            };
+            let heal = {
+                let (toxi, proxy) = (f.toxi.clone(), f.proxy("binlog")?.clone());
+                async move {
+                    // The scenario's one timer, and it is the fault's own duration rather than a wait
+                    // for a state: #346's premise is that the link stayed down *longer than
+                    // `t_catchup()`*, so the window has to be that long. The poll past it is what
+                    // leaves the wall under test no look at the gauge after the heal. Every state this
+                    // scenario needs is still a bounded condition wait.
+                    let hold = floor + HARNESS_POLL - t0.elapsed();
+                    tokio::time::sleep(hold).await;
+                    let healed = t0.elapsed();
+                    toxi.enable(&proxy).await?;
+                    // Enabled is not listening: `Toxi::restart` waits the same way before a scenario
+                    // trusts the link back.
+                    toxi.wait_listening(&proxy).await?;
+                    Ok::<_, anyhow::Error>(healed)
+                }
+            };
+            let green = f.wait_streaming();
+            let (red, green, healed) = tokio::join!(red, green, heal);
+            let (red, expired) = red;
+            let healed = healed?;
+            f.eng.check_alive()?;
+            let attached = rd.read(&f.eng.metrics);
+            let attached_at = t0.elapsed();
+            // 1. The premise, asserted rather than assumed. A link that outlasted the old wall; a
+            // loop that published its own rounds while the wall expired — the round that noticed the
+            // link die, and at least one whole failed `Policy::CONNECT` run, which costs
+            // `connect_cycle()` when the source answers nothing; a wall that really did expire; and
+            // an engine that was alive the whole time. If any of those is false the reproduction is
+            // not one, #346's premise needs re-reading, and the green half below must not be built on
+            // a hang.
+            ensure!(
+                healed > floor,
+                "the reproduction is not one: the link healed after {healed:?}, inside the \
+                 {floor:?} the old wall allowed, so nothing here ever outran that bound"
+            );
+            ensure!(
+                red.is_err(),
+                "the reproduction is not one: the fixed streaming bound of {floor:?} caught the \
+                 engine anyway ({expired:?}), so no re-attach of this shape could have timed out — \
+                 #346's premise needs re-reading. Underlying error: {red:#?}"
+            );
+            ensure!(
+                expired >= floor,
+                "the fixed wait gave up at {expired:?}, before its own bound of {floor:?}"
+            );
+            ensure!(
+                attached.statements >= before.statements + 2,
+                "the stream loop published {} line(s) since the fault, fewer than the two that make \
+                 it a working loop — the round that noticed the link die and one whole failed \
+                 `Policy::CONNECT` run of {:?}: a loop that says nothing is a stalled engine, and \
+                 #346's green half must not be built on one (rounds {} -> {}, applied {:?})",
+                attached.statements - before.statements,
+                cycle,
+                before.rounds,
+                attached.rounds,
+                attached.applied,
+            );
+            ensure!(
+                attached.rounds > before.rounds,
+                "the stream loop ended no round while the fixed bound expired: `stream_reconnect_*` \
+                 stayed at {} — the lines it wrote were not the record of a loop that retried",
+                before.rounds,
+            );
+            ctx.log(format!(
+                "reproduced #346: the fixed streaming bound expired at {expired:?} on a live engine \
+                 that had written {} of its own re-attach line(s) and ended {} round(s) since the \
+                 fault (applied {:?}); the proxy came back {healed:?} into the window, past the \
+                 {floor:?} the old wall allowed",
+                attached.statements - before.statements,
+                attached.rounds - before.rounds,
+                attached.applied,
+            ));
+            // 2. The half that is red on a tree without the fix: `soakchaos::wait_streaming`, the
+            // wait the soak's `crash` and `source_pause` events use, called exactly as they call it.
+            // On `origin/main` this is where the run stops — `timed out after 180s waiting for the
+            // engine streaming again`, the message of the nightly that started this — on a tree whose
+            // only difference from this branch is that one function (this PR's red run).
+            green.with_context(|| {
+                format!(
+                    "the streaming wait the soak events use gave up on an engine that could not open \
+                     its dump link at all: detached for {healed:?} of this window at {} round(s) and \
+                     {} re-attach line(s), and the engine's own bound on a silent loop is {stall:?} \
+                     (engine_bounds::stall)",
+                    attached.rounds, attached.statements
+                )
+            })?;
+            ensure!(
+                attached_at >= healed,
+                "the engine reported itself streaming at {attached_at:?}, before the link came back \
+                 at {healed:?}: something attached through a fault that was still armed, and then \
+                 neither wait measured what it thinks it measured"
+            );
+            ensure!(
+                attached_at - healed <= cycle,
+                "the engine took {:?} to attach after the link came back — more than one whole \
+                 `Policy::CONNECT` cycle ({cycle:?}): a healthy attach after a healed link is not the \
+                 tail #346 is about, so this is a different defect and a finding",
+                attached_at - healed
+            );
+            ctx.log(format!(
+                "#346 green: streaming again {attached_at:?} into the window — {:?} after the link \
+                 came back, in a window whose fixed wall died at {expired:?}",
+                attached_at - healed
+            ));
+            finish(&ctx, &mut f, &mut w, "after the slow re-attach").await?;
+            ensure!(
+                f.counter("full_rebuilds") == 0,
+                "a dump link that was down for {healed:?} cost {} whole rebuild(s) of the engine",
+                f.counter("full_rebuilds")
+            );
+            Ok(())
+        },
+    );
+}
+
 /// All three source roles behind one proxy with `latency{120,60}` both ways and `bandwidth{64}`
 /// both ways: the view must lag while the fault is armed and return to ~0 after it is removed,
 /// without ever losing exactness. Both samples are bounded waits on an observable, never a sleep
@@ -1634,9 +1934,9 @@ fn chaos_src_refresh_result_cut() {
 ///    A transaction of the test reads it, so the rebuild's `DROP TABLE` parks on its metadata
 ///    lock. By then the rebuild has read the view's layout from the source, and has not started
 ///    its read. (A lock on `items` alone would park that layout probe first: it opens the table.)
-/// 2. With the `DROP` parked, the test locks `items` (`LOCK TABLES items WRITE`), and only then
-///    ends the transaction. The rebuild creates its shadow table, and its `SELECT` parks on the
-///    lock of `items`, which the test waits for in `information_schema.PROCESSLIST`.
+/// 2. With the `DROP` parked, the test locks a table of the view (`LOCK TABLES items WRITE`), and
+///    only then ends the transaction. The rebuild creates its shadow table, and its `SELECT` parks
+///    on that lock, which the test waits for in `information_schema.PROCESSLIST`.
 /// 3. The query role's link goes silent in both directions, and the arm is read back.
 /// 4. The test checks again that the `SELECT` is still parked, and only then releases the lock.
 ///    The server runs the read, and its answer never reaches lazyview.
@@ -1650,18 +1950,32 @@ fn chaos_src_refresh_result_cut() {
 /// The build must give up on its silent source and say so. Its `build failed` line is written by
 /// the build task itself, so whatever the binlog loop is waiting on cannot hide it. Once the source
 /// answers again, the normal retry must serve the request, and the view must take new rows.
-async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
-    const VIEW: &str = "w_items_direct";
-    let tag = "chaos_bhbr";
+///
+/// The live table serves all the while and the retry needs nobody, so nothing of it may page an
+/// operator: the state row says `building` and names the silence, and no line about the view is an
+/// ERROR (lv-super ruling 2026-12-16: every database restart would otherwise be one).
+///
+/// `locked` is the table of the view the test locks. `owed` is a row the view reads from another
+/// table, committed under the parked read, and how to find it in the view. Only a full-mode view
+/// owes it to the interrupted rebuild (an incremental one applies it to its live table), and until
+/// the view shows it the reported position must stay below it.
+async fn src_blackhole_mid_build_read(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    tag: &str,
+    view: &str,
+    locked: &str,
+    owed: Option<(&str, &str)>,
+) -> Result<()> {
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
     let specs: Vec<ViewSpec> = chaos_specs("t1")
         .into_iter()
-        .filter(|s| s.name == VIEW)
+        .filter(|s| s.name == view)
         .collect();
-    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {view}");
     let p = toxi
         .proxy(&db.name, "query", &toxi::upstream(&db.flavor))
         .await?;
@@ -1686,12 +2000,12 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         "initial build",
     )
     .await?;
-    let failed_before = log_lines_about(&eng.log_path, VIEW, "build failed");
-    let shadow = lazyview::target::shadow_name(VIEW);
+    let failed_before = log_lines_about(&eng.log_path, view, "build failed");
+    let shadow = lazyview::target::shadow_name(view);
     let mut left = t1.conn().await?;
     exec(
         &mut left,
-        &format!("CREATE TABLE {} LIKE {}", ident(&shadow), ident(VIEW)),
+        &format!("CREATE TABLE {} LIKE {}", ident(&shadow), ident(view)),
     )
     .await?;
     exec(&mut left, "START TRANSACTION").await?;
@@ -1701,7 +2015,7 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     )
     .await?;
     let mut c = db.conn().await?;
-    request_rebuild(&mut c, VIEW).await?;
+    request_rebuild(&mut c, view).await?;
     let poll = tokio::sync::Mutex::new(db.conn().await?);
     let drop_sql = format!(
         "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
@@ -1740,17 +2054,22 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
     }
     let mut gate = db.conn().await?;
-    exec(&mut gate, "LOCK TABLES items WRITE").await?;
+    exec(&mut gate, &format!("LOCK TABLES {} WRITE", ident(locked))).await?;
     exec(&mut left, "COMMIT").await?;
     left.disconnect().await.ok();
     if let Err(e) = wait_until(
-        "the rebuild's read of the source to park on the test's lock of items",
+        "the rebuild's read of the source to park on the test's lock of its table",
         FAULT_BUDGET,
         read_parked,
     )
     .await
     {
         return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    let mut owed_at = None;
+    if let Some((insert, _)) = owed {
+        exec(&mut c, insert).await?;
+        owed_at = Some(server_position(&mut c).await?);
     }
     // Longer than every wait the test takes while it is armed, so the silence never ends on its
     // own: the test ends it.
@@ -1761,8 +2080,8 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     }
     ensure!(
         read_parked().await?,
-        "{tag}: the build's read left the lock of items before the silence was read back, so this \
-         run proves nothing"
+        "{tag}: the build's read left the lock before the silence was read back, so this run \
+         proves nothing"
     );
     exec(&mut gate, "UNLOCK TABLES").await?;
     gate.disconnect().await.ok();
@@ -1772,13 +2091,13 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         FAULT_BUDGET,
         || {
             let log = &log;
-            async move { Ok(log_lines_about(log, VIEW, "build failed") > failed_before) }
+            async move { Ok(log_lines_about(log, view, "build failed") > failed_before) }
         },
     )
     .await?;
     let line = std::fs::read_to_string(&log)?
         .lines()
-        .rfind(|l| l.contains(VIEW) && l.contains("build failed"))
+        .rfind(|l| l.contains(view) && l.contains("build failed"))
         .unwrap_or_default()
         .to_string();
     ensure!(
@@ -1789,7 +2108,60 @@ async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     for name in ["hole_up", "hole_down"] {
         toxi.remove_toxic(&p, name).await?;
     }
-    let id = definition_id(&mut c, VIEW).await?;
+    // The row says so from the round that takes the report in until the retry starts, no sooner than
+    // the first re-plan backoff (1 s) later. The position is read before the view, so a change the
+    // engine claims and the view does not show is one it really claimed too early.
+    let said = std::sync::atomic::AtomicBool::new(false);
+    let tc = tokio::sync::Mutex::new(t1.conn().await?);
+    wait_until(
+        "the interrupted rebuild to be reported as `building`, and the view to show the row owed",
+        FAULT_BUDGET,
+        || {
+            let applied = eng.applied();
+            let (poll, tc, said, owed_at) = (&poll, &tc, &said, &owed_at);
+            async move {
+                for r in view_state(&mut *poll.lock().await, view).await? {
+                    ensure!(
+                        r.state != "error",
+                        "{tag}: the interrupted rebuild put the view in error: {r:?}"
+                    );
+                    if r.state == "building"
+                        && r.last_error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("stopped answering"))
+                    {
+                        said.store(true, Ordering::Relaxed);
+                    }
+                }
+                let said = said.load(Ordering::Relaxed);
+                let Some((_, shown_sql)) = owed else {
+                    return Ok(said);
+                };
+                let shown = scalar_i64(&mut *tc.lock().await, shown_sql).await? > 0;
+                ensure!(
+                    shown || applied < *owed_at,
+                    "{tag}: the engine reports {applied:?} applied, past the row committed before \
+                     {owed_at:?}, and the view does not show that row"
+                );
+                Ok(said && shown)
+            }
+        },
+    )
+    .await?;
+    let errors: Vec<String> = std::fs::read_to_string(&log)?
+        .lines()
+        .filter(|l| l.contains(view))
+        .filter(|l| {
+            l.split_once(": ")
+                .is_some_and(|(head, _)| common::soakcheck::word(head, "ERROR"))
+        })
+        .map(str::to_string)
+        .collect();
+    ensure!(
+        errors.is_empty(),
+        "{tag}: an interrupted rebuild of a view that went on serving logged {errors:?}"
+    );
+    let id = definition_id(&mut c, view).await?;
     let asked = scalar_i64(
         &mut c,
         &format!("SELECT `rebuild` FROM `_lazyview` WHERE `id` = {id}"),
@@ -1830,7 +2202,157 @@ fn chaos_src_blackhole_mid_build_read() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        src_blackhole_mid_build_read(&ctx, &toxi).await
+        src_blackhole_mid_build_read(&ctx, &toxi, "chaos_bhbr", "w_items_direct", "items", None)
+            .await
+    });
+}
+
+#[test]
+fn chaos_src_blackhole_mid_full_rebuild() {
+    let _one = toxi::exclusive();
+    scenario("chaos_src_blackhole_mid_full_rebuild", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_build_read(
+            &ctx,
+            &toxi,
+            "chaos_bhfr",
+            "w_union_kinds",
+            "entities",
+            Some((
+                "INSERT INTO sets (id, name) VALUES (990001, 'owed')",
+                "SELECT COUNT(*) FROM w_union_kinds WHERE src = 's' AND id = 990001",
+            )),
+        )
+        .await
+    });
+}
+
+/// A failed rebuild that could not write its state row loses nothing over a restart.
+///
+/// A full-mode view owes a row to its next rebuild. The rebuild fails for good (its probe view's name
+/// is taken), so the view goes into `error` and stops holding the saved position: the `error` row is
+/// what makes the next start rebuild it. The metadata link is down at that moment, so the row cannot
+/// be written. Once the link is back, the engine must not save a position past the owed row while the
+/// state row still says `ready`: a restart would resume the view from there without the row, and say
+/// nothing (lv-super, 2026-12-16).
+///
+/// The engine is killed at the first moment either of the two is visible in the source's own tables:
+/// the saved position past the row, or a state row that no longer says `ready`. Whichever came first,
+/// the next engine must show the row. Three failures come first, so that the retry after the kill
+/// point is four seconds away and cannot write the row on its own meanwhile.
+async fn meta_lost_state_row(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_owed";
+    let tag = "chaos_msr";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut c = db.conn().await?;
+    exec_all(
+        &mut c,
+        &[
+            "CREATE TABLE entities (id INT PRIMARY KEY)",
+            "CREATE TABLE items (id INT PRIMARY KEY)",
+            "INSERT INTO entities VALUES (1), (2)",
+            "INSERT INTO items VALUES (1)",
+        ],
+    )
+    .await?;
+    let spec = ViewSpec::new(
+        VIEW,
+        Kind::Full,
+        "SELECT 'e' AS src, id FROM entities UNION SELECT 'i', id FROM items",
+    )
+    .with_targets("t1");
+    let specs = std::slice::from_ref(&spec);
+    let p = toxi
+        .proxy(&db.name, "meta", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_META_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    // The lock stays provable, so that its gate is not what holds the writes back.
+    ov.push(("LAZYVIEW_TEST_LOCK_DSN".into(), engine_dsn(&db)));
+    ov.push(("LAZYVIEW_POSITION_PERSIST_MS".into(), "50".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    let none = HashMap::new();
+    verify_targets(ctx, &mut eng, &db, &tmysql, &none, specs, "initial build").await?;
+
+    let probe = format!(
+        "_lv_probe_{}",
+        lazyview::analyze::definition_hash(&rename_for(&db, &spec.definition)?)
+    );
+    exec(&mut c, &format!("CREATE TABLE {} (x INT)", ident(&probe))).await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    toxi.disable(&p).await?;
+    exec(&mut c, "INSERT INTO items VALUES (990001)").await?;
+    let owed_at = server_position(&mut c).await?;
+    let log = eng.log_path.clone();
+    let unwritten = format!("writing _lazyview_state for {VIEW}@t1");
+    wait_until(
+        "three failed rebuilds whose state row could not be written",
+        FAULT_BUDGET,
+        || {
+            let (log, unwritten) = (&log, &unwritten);
+            async move {
+                Ok(log_lines_about(log, VIEW, "build failed") >= 3
+                    && log_lines_about(log, VIEW, unwritten) >= 3)
+            }
+        },
+    )
+    .await?;
+    toxi.enable(&p).await?;
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let seen = std::sync::Mutex::new(String::new());
+    wait_until(
+        "the saved position to pass the owed row, or the state row to say what happened",
+        FAULT_BUDGET,
+        || {
+            let (poll, db, owed_at, seen) = (&poll, &db, &owed_at, &seen);
+            async move {
+                let saved = soakchaos::saved_position(db).await?;
+                let rows = view_state(&mut *poll.lock().await, VIEW).await?;
+                let state = rows.first().map_or("no row", |r| r.state.as_str());
+                *seen.lock().unwrap() =
+                    format!("saved {saved}, the owed row ends at {owed_at}, the view is `{state}`");
+                Ok(saved >= *owed_at || state != "ready")
+            }
+        },
+    )
+    .await?;
+    eng.crash().await?;
+    ctx.log(format!("killed with {}", seen.lock().unwrap()));
+    exec(&mut c, &format!("DROP TABLE {}", ident(&probe))).await?;
+    let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
+    wait_ready(&mut c, &mut eng, &[VIEW], t_ready()).await?;
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &none,
+        specs,
+        "after the restart",
+    )
+    .await
+    .with_context(|| format!("{tag}: killed with {}", seen.lock().unwrap()))?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_src_meta_lost_state_row() {
+    let _one = toxi::exclusive();
+    scenario("chaos_src_meta_lost_state_row", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        meta_lost_state_row(&ctx, &toxi).await
     });
 }
 
@@ -2597,7 +3119,8 @@ async fn count_target_rows(db: &Db, view: &str) -> Result<i64> {
 ///    every wait below. Only *then* is the test's own lock on the status row released, so the save's
 ///    answer is produced by the server but never reaches lazyview.
 /// 3. While it is still holed: the loop must give up on the silent metadata round trip (the #549 /
-///    #554 liveness), the leadership beat must have noticed the silent lock and closed the write
+///    #554 liveness rule, or since #852 its statement deadline — see [`save_gave_up`]), the
+///    leadership beat must have noticed the silent lock and closed the write
 ///    gates (`leader_uncertain` climbs), and NOTHING may reach the target — no `mv_*` write, no whole
 ///    rebuild, the target's own table unchanged and the reported applied position kept inside the
 ///    window the silence allows — even as the trigger is driven again and again. A lone instance must
@@ -2608,7 +3131,13 @@ async fn count_target_rows(db: &Db, view: &str) -> Result<i64> {
 /// Fail-before (base `7d33fc0`, before #554 made the metadata role a `SourceConn`): the parked save
 /// is a raw, unbounded round trip on the silent endpoint, so step 3's "gave up on the silent metadata
 /// round trip" line never appears while holed — the RED, captured before healing exactly as #549's own
-/// scenario captures its RED. The no-write, gate-closed, applied-bounded and no-rebuild assertions are
+/// scenario captures its RED. Since #852 the give-up is the statement deadline (a save whose answer the
+/// black-holed link never returns fails at `target_timeout` as `its answer was lost`) rather than the
+/// probe's `stopped answering`: with the whole endpoint under the silence the leadership gate closes,
+/// `persist_position` is held from re-issuing, so the given-up-connection `stopped answering` line the
+/// sibling [`meta_blackhole_mid_position_save`] still sees never appears here, and only the deadline
+/// names the silence. [`save_gave_up`] accepts either wording; the raw round trip of base produced
+/// neither. The no-write, gate-closed, applied-bounded and no-rebuild assertions are
 /// invariants that hold on base and head alike.
 ///
 /// Why the reported position is bounded rather than frozen: the give-up at step 3 is what *ends* the
@@ -2739,30 +3268,36 @@ async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()>
     gate.disconnect().await.ok();
 
     // Two independent witnesses must appear while it is still holed: the loop gave up on the silent
-    // metadata round trip (#549 / #554), and the leadership beat closed the write gates on the silent
-    // lock. Neither is a target write, so they prove the engine noticed without writing anything.
+    // metadata round trip (the #549 / #554 liveness rule, or since #852 its statement deadline — see
+    // [`save_gave_up`]), and the leadership beat closed the write gates on the silent lock. Neither
+    // is a target write, so they prove the engine noticed without writing anything.
     let uncertain_before = ctr(&eng.metrics, "leader_uncertain");
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         eng.check_alive()?;
-        let done = log_lines_about(&log, SAVE, "stopped answering") > 0
-            && ctr(&eng.metrics, "leader_uncertain") > uncertain_before;
+        let done =
+            save_gave_up(&log, SAVE) && ctr(&eng.metrics, "leader_uncertain") > uncertain_before;
         if done || Instant::now() > until {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     ensure!(
-        log_lines_about(&log, SAVE, "stopped answering") > 0,
-        "{TAG}: the loop never gave up on the silent metadata round trip (no '{SAVE} ... stopped \
-         answering') while the whole endpoint was silent — the #554 liveness give-up is what ends the \
-         held refresh, and without it the run wedges on the unacknowledged save (the fail-before)"
+        save_gave_up(&log, SAVE),
+        "{TAG}: the loop never gave up on the silent metadata round trip (no '{SAVE} ...' line naming \
+         the silence: neither the liveness 'stopped answering' nor the #852 deadline 'its answer was \
+         lost') while the whole endpoint was silent — that give-up is what ends the held refresh, and \
+         without it the run wedges on the unacknowledged save (the fail-before)"
     );
     ensure!(
         ctr(&eng.metrics, "leader_uncertain") > uncertain_before,
         "{TAG}: the leadership gate never closed on the silent lock (leader_uncertain stayed at \
          {uncertain_before})"
     );
+    ctx.log(format!(
+        "the loop gave up on its silent metadata round trip: {}",
+        save_giveup_line(&log, SAVE)
+    ));
 
     // With the gates closed, drive the trigger again and again: nothing may reach the target while
     // the source and the lock are both silent. The source being silent means these rows cannot even
@@ -2967,6 +3502,145 @@ fn chaos_tgt_pg_refresh_failing_while_ready_is_visible() {
     });
 }
 
+/// Per view: the builds that replaced no live version, and the rebuilds that did.
+fn builds_of(eng: &Engine, db: &Db, specs: &[ViewSpec]) -> Result<Vec<(u64, u64)>> {
+    specs
+        .iter()
+        .map(|s| {
+            let v = eng.stats_of(db, &s.name)?;
+            Ok((v.builds, v.whole_view_refreshes))
+        })
+        .collect()
+}
+
+/// The whole-view debts the engine declared for itself, per `(view, target)`: the line
+/// `Engine::lag_build` writes once per catch-up it starts for ONE such target
+/// (`src/engine/build.rs`, "the whole view is owed to a lagging target: its catch-up is the
+/// streamed build"). Read line by line, never whole: this is the log of a chaos run on a shared
+/// host, and the test binary shares this container with the servers.
+fn whole_view_debts(log: &std::path::Path) -> Result<HashMap<(String, String), u64>> {
+    use std::io::BufRead;
+    let mut out: HashMap<(String, String), u64> = HashMap::new();
+    let rd = std::io::BufReader::new(std::fs::File::open(log)?);
+    for line in rd.lines() {
+        let line = line?;
+        if !line.contains("the whole view is owed to a lagging target") {
+            continue;
+        }
+        let (mut view, mut target) = (None, None);
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("view=") {
+                view = Some(v.trim_matches('"').to_string());
+            } else if let Some(v) = tok.strip_prefix("target=") {
+                target = Some(v.trim_matches('"').to_string());
+            }
+        }
+        if let (Some(v), Some(t)) = (view, target) {
+            *out.entry((v, t)).or_insert(0) += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// A refresh that fails is retried, never rebuilt (the rule of
+/// `reg_failing_refresh_retries_without_rebuild`) — and this is what the case means by it, stated
+/// rather than left to a number.
+///
+/// Held, whoever seemed to ask for it: over the window the fault opened, NO view of `specs` had its
+/// LIVE version replaced (`whole_view_refreshes` never moves for any of them). That is the rule; an
+/// escalation of the failing refresh is exactly what would move that counter.
+///
+/// `rebuilds`, the engine's `full_rebuilds` over the same window, is NOT simply 0, and saying why
+/// is what this function is for: that one counter counts two different things — the rebuild that
+/// replaced a live version, and the build that gives ONE target the whole view it owes beside the
+/// live version, which goes on serving (`Engine::lag_build`, `BuildKind::LagCatchUp`). The fault
+/// here cuts the READS of the source and no write; but the scenario pins `LAZYVIEW_TARGET_TIMEOUT_MS`
+/// at 2 s, and that allowance bounds every target write of the flush, `source` included. On a host
+/// whose disk is busy a write goes over the allowance and is lost; the target that lost it owes what
+/// the write carried, and all a single-row aggregate has is the view, so the whole view is what it
+/// owes. Since #858 that debt is paid by exactly ONE streamed catch-up build per lost write, and
+/// the payment ends the debt — time alone gives no target the view again.
+///
+/// So the case does NOT claim the fault stands at the fan target alone: a write lost to the shared
+/// 2 s allowance is not the fault, and the build that pays it is legal on ANY target of the view,
+/// `source` as much as the fan target. It is allowed here, and counted: at most one per debt the
+/// engine declared for itself ([`whole_view_debts`]), and only for a target the view actually has.
+/// Red is a live version replaced anywhere; a build with no debt behind it; more builds than that
+/// view's debts; a debt declared for a target the view does not have; a `full_rebuilds` the
+/// per-view numbers do not account for.
+///
+/// What it allowed comes back as one line for the run's log, so a reader sees the lost writes the
+/// case paid for instead of trusting an assertion that silently had nothing to do.
+fn ensure_retried_never_rebuilt(
+    eng: &Engine,
+    db: &Db,
+    specs: &[ViewSpec],
+    before: &[(u64, u64)],
+    rebuilds: u64,
+) -> Result<String> {
+    let debts = whole_view_debts(&eng.log_path)?;
+    let mut paid = 0;
+    let mut seen: Vec<String> = Vec::new();
+    for ((s, then), now) in specs.iter().zip(before).zip(builds_of(eng, db, specs)?) {
+        let (builds, replaced) = (now.0 - then.0, now.1 - then.1);
+        let mine = s.target_names();
+        let mut debt = 0;
+        let mut on: Vec<String> = Vec::new();
+        for t in &mine {
+            if let Some(n) = debts.get(&(s.name.clone(), t.clone())) {
+                debt += *n;
+                on.push(format!("{t}={n}"));
+            }
+        }
+        // A debt for a target the view does not have pays nothing here and never makes a build
+        // legal: it is the lag ledger naming a table this view never had.
+        let stray: Vec<&str> = debts
+            .keys()
+            .filter(|(v, t)| v == &s.name && !mine.iter().any(|m| m == t))
+            .map(|(_, t)| t.as_str())
+            .collect();
+        ensure!(
+            stray.is_empty(),
+            "{}: the engine owes the whole view to {}, which is not one of the view's targets [{}]",
+            s.name,
+            stray.join(", "),
+            mine.join(",")
+        );
+        ensure!(
+            replaced == 0 && builds <= debt,
+            "{}: a failing refresh escalated to a whole rebuild; it must be retried, never rebuilt: \
+             {replaced} rebuild(s) of the live version, {builds} build(s) for a target that owed the \
+             whole view {debt} time(s){}",
+            s.name,
+            if on.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} owed)", on.join(", "))
+            }
+        );
+        paid += builds;
+        if builds > 0 || debt > 0 {
+            seen.push(format!(
+                "{}/{}: {builds} build(s), {debt} debt(s)",
+                s.name,
+                on.join("+")
+            ));
+        }
+    }
+    ensure!(
+        rebuilds == paid,
+        "the engine counted {rebuilds} rebuild(s), {paid} of them for a target that owed the whole view"
+    );
+    Ok(if seen.is_empty() {
+        "no target lost a write: no catch-up build was owed or made".to_string()
+    } else {
+        format!(
+            "{paid} catch-up build(s) paid the whole view the engine owed: {}",
+            seen.join(", ")
+        )
+    })
+}
+
 /// The review's state, made to happen: the refresh's own read of the source dies mid-result-set
 /// on every attempt, and the view keeps its live version — retried with backoff on the same
 /// changes, never re-planned, never rebuilt (owner rule). Everything the probes and the six old
@@ -3047,6 +3721,7 @@ async fn refresh_failing_while_ready(
     eng.wait_caught_up(&mut c, t_catchup()).await?;
     c.disconnect().await.ok();
     let window = Window::now(&eng);
+    let built = builds_of(&eng, &db, &specs)?;
     let mut w = spawn_writers(&db, &ids, ctx.sub_seed(tag));
     soakchaos::wait_streaming(&mut eng).await?;
     let errs0 = counter_after(&eng, &window, "refresh_errors");
@@ -3208,13 +3883,10 @@ async fn refresh_failing_while_ready(
         "after the refresh link recovered",
     )
     .await?;
-    ensure!(
-        counter_after(&eng, &window, "full_rebuilds") == 0,
-        "a failing refresh escalated to a whole rebuild; it must be retried, never rebuilt \
-         (the rule of reg_failing_refresh_retries_without_rebuild)"
-    );
+    let rebuilds = counter_after(&eng, &window, "full_rebuilds");
+    let paid = ensure_retried_never_rebuilt(&eng, &db, &specs, &built, rebuilds)?;
     ctx.log(format!(
-        "failing-while-ready visible: {} failed refreshes behind a green readyz",
+        "failing-while-ready visible: {} failed refreshes behind a green readyz; {paid}",
         counter_after(&eng, &window, "refresh_errors")
     ));
     eng.check_alive()?;
@@ -3336,6 +4008,54 @@ fn log_lines_about(log_path: &std::path::Path, target: &str, what: &str) -> usiz
     text.lines()
         .filter(|l| l.contains(target) && l.contains(what))
         .count()
+}
+
+/// Whether the loop gave up on the position save's silent metadata round trip, naming the silence.
+/// There are two honest give-ups to recognise on the metadata role, and this counts either one of
+/// them (each is the line `meta_failed` writes as `"{save}: {cause}"`):
+///
+///  - the #549 / #554 liveness rule — the `SourceConn`'s own probe of the endpoint found it silent,
+///    or a later round trip met the given-up connection (`not sent: ... given up when its endpoint
+///    stopped answering`), so the cause says `stopped answering`;
+///  - since #852 gave the metadata role a client-side **statement deadline** in place of that probe
+///    (`SourceConn::with_statement_deadline`, `src/engine/connect.rs:600`, wired at
+///    `src/engine/startup.rs:389`), a save whose answer the black-holed link never returns is an
+///    error at the deadline, whatever a fresh connection would answer — its cause says `its answer
+///    was lost`.
+///
+/// Both mean the loop ended the held refresh instead of wedging on the unacknowledged save, which is
+/// the property [`whole_endpoint_silent_mid_refresh`] proves. The fail-before (base `7d33fc0`, where
+/// the save was a raw unbounded round trip) produced NEITHER line, so accepting either keeps that RED
+/// honest. Streamed line by line: this is the log of a chaos run on a shared host, polled while the
+/// silence is armed.
+fn save_gave_up(log_path: &std::path::Path, save: &str) -> bool {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(log_path) else {
+        return false;
+    };
+    const GIVE_UP: [&str; 2] = ["stopped answering", "its answer was lost"];
+    std::io::BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| l.contains(save) && GIVE_UP.iter().any(|phrase| l.contains(phrase)))
+}
+
+/// The last line [`save_gave_up`] would have matched (the empty string when there is none): the
+/// witness, shown to the run's log so a reader sees WHICH give-up ended the held refresh, exactly as
+/// [`meta_blackhole_mid_position_save`] quotes its own. Streamed, like [`save_gave_up`].
+fn save_giveup_line(log_path: &std::path::Path, save: &str) -> String {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(log_path) else {
+        return String::new();
+    };
+    const GIVE_UP: [&str; 2] = ["stopped answering", "its answer was lost"];
+    let mut last = String::new();
+    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        if l.contains(save) && GIVE_UP.iter().any(|phrase| l.contains(phrase)) {
+            last = l;
+        }
+    }
+    last
 }
 
 /// The value of one `/metrics` series: `name{key="value"}` for a labelled gauge, `name` for a

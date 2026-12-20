@@ -95,13 +95,20 @@ CREATE VIEW v AS SELECT c.name, COUNT(*) AS n FROM orders o JOIN customers c ON 
 -- > hop: SELECT 0 AS `__lnk`, `t0`.* FROM (SELECT DISTINCT `c`.`id`, c.name FROM `db`.`customers` AS `c` WHERE true AND ((`c`.`id`) IN (?))) AS `t0` UNION ALL SELECT 1 AS `__lnk`, `t1`.* FROM (SELECT DISTINCT `c`.`id`, c.name FROM `db`.`customers` AS `c` WHERE true AND ((`c`.`id`) IN (?))) AS `t1` [Bytes("0"), Bytes("1")]
 -- > seed: SELECT `id`, `region_id`, `id`, `name`, `region_id` FROM `db`.`customers` WHERE `region_id` IS NOT NULL
 CREATE VIEW v AS SELECT id, SUM(total) OVER w AS run FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)
--- = Grouped build=4958cc1fd5e01658 refresh=8dabdc5393dc3e1c
+-- = Grouped build=4958cc1fd5e01658 refresh=8dabdc5393dc3e1c chunk-units=89c84453945d549f units=22d8dfdcb94800d6
 -- > build: SELECT id, SUM(total) OVER w AS run, customer_id AS `_lv_u0` FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)
 -- > refresh: SELECT id, SUM(total) OVER w AS run, customer_id AS `_lv_u0` FROM orders WHERE (customer_id) IN (?) WINDOW w AS (PARTITION BY customer_id ORDER BY id) [Int(0)]
+-- > chunk-units: SELECT DISTINCT customer_id FROM orders WHERE (customer_id) IN (?) ORDER BY customer_id [Int(0)]
 -- > refresh: SELECT id, SUM(total) OVER w AS run, customer_id AS `_lv_u0` FROM orders WHERE ((customer_id) IN (?,?,?) OR ((customer_id) IS NULL) OR ((customer_id) <=> ?)) WINDOW w AS (PARTITION BY customer_id ORDER BY id) [Int(0), Int(10), Date("'2024-01-02 03:04:00'"), Time("'001:02:00.000005'")]
+-- > chunk-units: SELECT DISTINCT customer_id FROM orders WHERE ((customer_id) IN (?,?,?) OR ((customer_id) IS NULL) OR ((customer_id) <=> ?)) ORDER BY customer_id [Int(0), Int(10), Date("'2024-01-02 03:04:00'"), Time("'001:02:00.000005'")]
 -- > refresh: SELECT id, SUM(total) OVER w AS run, customer_id AS `_lv_u0` FROM orders WHERE ((customer_id) BETWEEN 1 AND 5 OR (customer_id) IN (9)) WINDOW w AS (PARTITION BY customer_id ORDER BY id) []
+-- > chunk-units: SELECT DISTINCT customer_id FROM orders WHERE ((customer_id) BETWEEN 1 AND 5 OR (customer_id) IN (9)) ORDER BY customer_id []
+-- > units: SELECT DISTINCT customer_id FROM orders ORDER BY customer_id
 -- > build: SELECT UNIX_TIMESTAMP(id) AS `_lv_ts0`, UNIX_TIMESTAMP(SUM(total) OVER w) AS `_lv_ts1`, UNIX_TIMESTAMP(customer_id) AS `_lv_ts2`, id, SUM(total) OVER w AS run, customer_id AS `_lv_u0` FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)
 -- > refresh: SELECT UNIX_TIMESTAMP(id) AS `_lv_ts0`, UNIX_TIMESTAMP(SUM(total) OVER w) AS `_lv_ts1`, UNIX_TIMESTAMP(customer_id) AS `_lv_ts2`, id, SUM(total) OVER w AS run, customer_id AS `_lv_u0` FROM orders WHERE (customer_id) IN (?) WINDOW w AS (PARTITION BY customer_id ORDER BY id) [Int(0)]
+-- > chunk-units: SELECT DISTINCT UNIX_TIMESTAMP(customer_id) FROM orders WHERE (customer_id) IN (?) ORDER BY UNIX_TIMESTAMP(customer_id) [Int(0)]
+-- > units: SELECT DISTINCT UNIX_TIMESTAMP(customer_id) FROM orders ORDER BY UNIX_TIMESTAMP(customer_id)
+-- > units: SELECT DISTINCT CAST(customer_id AS CHAR) FROM orders ORDER BY CAST(customer_id AS CHAR)
 CREATE VIEW v AS SELECT id, total FROM orders ORDER BY total DESC, id LIMIT 3
 -- = Global build=6fb5bb5f29db32ca
 -- > build: SELECT id, total FROM orders ORDER BY total DESC, id LIMIT 3
@@ -775,9 +782,9 @@ CREATE VIEW v AS SELECT id, status FROM orders ORDER BY 2 DESC LIMIT 2
 CREATE VIEW v AS SELECT id, SUM(total) OVER (PARTITION BY customer_id ORDER BY status) AS s FROM orders
 -- = Grouped build=9bb3164c5c7022dc refresh=6407505c28cec4c4 chunk-units=89c84453945d549f units=22d8dfdcb94800d6
 CREATE VIEW v AS SELECT id, customer_id, ROW_NUMBER() OVER w AS rn, SUM(total) OVER w AS run FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)
--- = Grouped build=acfc7eb88b0a70c5 refresh=fb23a710ecde1d24
+-- = Grouped build=acfc7eb88b0a70c5 refresh=fb23a710ecde1d24 chunk-units=89c84453945d549f units=22d8dfdcb94800d6
 CREATE VIEW v AS SELECT id, SUM(total) OVER (w ORDER BY id) AS run FROM orders WINDOW w AS (PARTITION BY customer_id)
--- = Grouped build=bbc0554e43de81ed refresh=a2032941015ad04c
+-- = Grouped build=bbc0554e43de81ed refresh=a2032941015ad04c chunk-units=89c84453945d549f units=22d8dfdcb94800d6
 CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (ORDER BY id)
 -- = Global build=0611c3a0cd31cb7b
 CREATE TABLE t_c (k INT PRIMARY KEY, x INT, y INT, z INT)
@@ -884,7 +891,7 @@ CREATE VIEW v AS SELECT id FROM orders ORDER BY total
 CREATE VIEW v AS WITH big AS (SELECT id FROM orders WHERE total > 5) SELECT id FROM big
 -- = Spj build=c2fa09edb44e9ecb refresh=255ea8ea0a8e693f chunk-units=35b4fbb88f32ce93 units=da889ecf0988821e
 CREATE VIEW v AS SELECT id, customer_id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, SUM(total) OVER w AS run FROM orders WINDOW w AS (PARTITION BY customer_id, status ORDER BY id)
--- = Grouped build=4cc87b4040f69afb refresh=36cd985858e42d93
+-- = Grouped build=4cc87b4040f69afb refresh=36cd985858e42d93 chunk-units=89c84453945d549f units=22d8dfdcb94800d6
 CREATE VIEW v AS SELECT id, RANK() OVER (ORDER BY total DESC) AS r FROM orders
 -- = Global build=191f7a3c527f09af
 CREATE VIEW v AS SELECT customer_id, SUM(total), RANK() OVER (ORDER BY SUM(total)) FROM orders GROUP BY customer_id
@@ -1278,9 +1285,9 @@ CREATE VIEW v AS WITH t AS (SELECT customer_id, SUM(total) s FROM orders GROUP B
 CREATE VIEW v AS SELECT DISTINCT customer_id, COUNT(*) FROM orders GROUP BY CUSTOMER_ID
 -- = Grouped build=fd38b4a22407cc2c refresh=cd96610979067f1c chunk-units=9604ff0ec3349d38 units=5f757058a645fea6
 CREATE VIEW v AS SELECT customer_id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, SUM(total) OVER w AS run FROM orders WINDOW w AS (PARTITION BY CUSTOMER_ID ORDER BY id)
--- = Grouped build=84c1c1b101f06aee refresh=847e2197b17cfd16
+-- = Grouped build=84c1c1b101f06aee refresh=847e2197b17cfd16 chunk-units=89c84453945d549f units=22d8dfdcb94800d6
 CREATE VIEW v AS SELECT customer_id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, SUM(total) OVER w AS run FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)
--- = Grouped build=eea21cd75ed46df9 refresh=33d46f3b26e1ffe0
+-- = Grouped build=eea21cd75ed46df9 refresh=33d46f3b26e1ffe0 chunk-units=89c84453945d549f units=22d8dfdcb94800d6
 -- src/analyzer/tests/group_scope.rs
 CREATE VIEW v AS SELECT status AS g, COUNT(*) AS n FROM orders GROUP BY g
 -- = Grouped build=43a82db7102c93ab refresh=3c654b5a83b5285a chunk-units=5e2f104453a577a6 units=2f5c2f5296b36300
@@ -2356,11 +2363,11 @@ CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY total DESC, id) AS rn FR
 CREATE VIEW v AS SELECT o.id, RANK() OVER (ORDER BY c.name, o.id) AS rk FROM l_orders o JOIN l_customers c ON c.id = o.customer_id
 -- = Global build=aaf1ebb4321bc8bd
 CREATE VIEW v AS SELECT id, customer_id, ROW_NUMBER() OVER w AS rn, SUM(total) OVER w AS run FROM l_orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)
--- = Grouped build=c11f7c47a036962f refresh=0e8896903f33658a
+-- = Grouped build=c11f7c47a036962f refresh=0e8896903f33658a chunk-units=9b2d66116931e74b units=8f72442aa2957de8
 CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w AS rn FROM l_orders WINDOW w AS (ORDER BY total DESC, id)
 -- = Global build=05fa6be7e6676389
 CREATE VIEW v AS SELECT id, SUM(total) OVER (w ORDER BY id) AS run FROM l_orders WINDOW w AS (PARTITION BY customer_id)
--- = Grouped build=e70f34ff503ba84f refresh=64093a9f843292c0
+-- = Grouped build=e70f34ff503ba84f refresh=64093a9f843292c0 chunk-units=9b2d66116931e74b units=8f72442aa2957de8
 CREATE TABLE sk_items (code VARCHAR(10) NOT NULL, a INT NOT NULL, b INT NOT NULL, note VARCHAR(40) NULL, g INT GENERATED ALWAYS AS (a + b) VIRTUAL, s INT GENERATED ALWAYS AS (a * 2) STORED, UNIQUE KEY u_code (code), UNIQUE KEY u_ab (a, b), KEY k_a (a))
 CREATE VIEW v AS SELECT note, a, g FROM sk_items WHERE s > 2
 -- = Spj build=2a3ebc283fd5259b refresh=6981c93f1e3db261 chunk-units=48da614fc52dd3bc units=caad25575320deef
@@ -3321,13 +3328,13 @@ CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos IN
 CREATE VIEW v AS SELECT COUNT(DISTINCT gid) FROM links
 -- = Global build=9243d4ff2969cf41
 CREATE VIEW v AS SELECT gid, eid, pos, ROW_NUMBER() OVER w AS rn FROM links WINDOW w AS (PARTITION BY gid ORDER BY pos, eid)
--- = Grouped build=7d9319c4d35ed9cf refresh=1ada915a5800bd5c
+-- = Grouped build=7d9319c4d35ed9cf refresh=1ada915a5800bd5c chunk-units=07d1201708473783 units=9c1d3f032118881b
 CREATE VIEW v AS SELECT gid, eid, pos, SUM(pos) OVER w AS s FROM links WINDOW w AS (PARTITION BY gid)
--- = Grouped build=a7c3bda4dcfe0bbb refresh=f410da135ffdf3a9
+-- = Grouped build=a7c3bda4dcfe0bbb refresh=f410da135ffdf3a9 chunk-units=07d1201708473783 units=9c1d3f032118881b
 CREATE VIEW v AS SELECT gid, eid, pos, COUNT(*) OVER w AS n FROM links WINDOW w AS (PARTITION BY gid)
--- = Grouped build=a4576fd3546b0d81 refresh=5bb7400b774bdd45
+-- = Grouped build=a4576fd3546b0d81 refresh=5bb7400b774bdd45 chunk-units=07d1201708473783 units=9c1d3f032118881b
 CREATE VIEW v AS SELECT gid, eid, pos, RANK() OVER w AS rnk FROM links WINDOW w AS (PARTITION BY gid ORDER BY pos DESC)
--- = Grouped build=78e525f6944d4e22 refresh=77861f93930c4053
+-- = Grouped build=78e525f6944d4e22 refresh=77861f93930c4053 chunk-units=07d1201708473783 units=9c1d3f032118881b
 -- by hand: literals and names with escapes where an expression is moved into a new one
 CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50), region_id INT)
 CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status VARCHAR(20), total DECIMAL(10,2), note TEXT)
