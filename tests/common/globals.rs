@@ -17,7 +17,8 @@ pub fn opted_in(var: &str) -> bool {
 /// A numeric value as a number (the server rejects a quoted string for an integer variable),
 /// anything else as a string literal (`ON`, `OFF`).
 fn lit(value: &str) -> String {
-    if value.parse::<i64>().is_ok() {
+    // `i128`: the default of a size variable can be above `i64::MAX` (max_binlog_stmt_cache_size).
+    if value.parse::<i128>().is_ok() {
         value.to_string()
     } else {
         q(value)

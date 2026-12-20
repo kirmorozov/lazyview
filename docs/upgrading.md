@@ -172,3 +172,19 @@ planned names.
   now ends its debt, so one build pays such a debt however fast the source writes. Nothing to
   configure; keep alerting on `error`, and ask the rebuild only once the target is back
   ([rebuilding a view](views.md#rebuilding-a-view)).
+
+## Downgrading from v0.2 to v0.1
+
+* Going back to v0.1.0 rebuilds once, on its first start, every view whose v0.2 `rebuild` counter
+  has moved. v0.1.0 reads a non-zero `rebuild` as a pending request (its `load_definitions` takes
+  `rebuild != 0`) and clears the column to `0` once the rebuilt table is live (`clear_rebuild`,
+  [`src/meta.rs`](../src/meta.rs) at the `v0.1.0` tag), while v0.2 acknowledges a request by
+  copying the counter into `_lazyview_state.rebuild_served` (`serve_rebuild`,
+  [`src/meta.rs`](../src/meta.rs)) and leaves `rebuild` itself alone — so every view that was
+  rebuilt at all on v0.2 still shows a non-zero counter and looks pending to the old release.
+  Expect one rebuild per such view and none for the rest: it is expected, it happens once, nothing
+  is lost, and it is the work of a rebuild — plan the time for it.
+* v0.1.0's service writes `_lazyview` again (`set_name`, `clear_rebuild`), so re-grant the
+  `UPDATE` rights the upgrade above told you to revoke before starting it. Nothing else needs
+  doing to the schema: everything v0.2 added to the tables is nullable or defaulted and v0.1.0's
+  statements name their own columns (`MIGRATIONS`, [`src/meta.rs`](../src/meta.rs)).

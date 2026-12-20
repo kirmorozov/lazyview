@@ -329,7 +329,8 @@ has "$OUT/prom-on.yaml" 'app.kubernetes.io/component: metrics'
 for alert in LazyviewDown LazyviewUnavailable LazyviewNotScraped LazyviewNotStreaming \
              LazyviewViewsInError LazyviewViewsNotLive LazyviewRefreshFailing LazyviewRefreshErrors \
              LazyviewViewBehindSource LazyviewBinlogReadingPaused LazyviewBinlogReadingStuck \
-             LazyviewTargetBehind LazyviewViewMetricAbsent LazyviewStreamUndecodable; do
+             LazyviewTargetBehind LazyviewViewMetricAbsent LazyviewStreamUndecodable \
+             LazyviewPositionStandsStill; do
   has "$OUT/prom-on.yaml" "alert: ${alert}$"
 done
 # The Prometheus templating of the rules survived the chart ({{ $labels.job }} is literal text).

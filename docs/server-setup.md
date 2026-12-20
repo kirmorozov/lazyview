@@ -109,7 +109,9 @@ on, `binlog_format=ROW`, `binlog_row_image=FULL`, the binlog filters not
 excluding a schema a view reads. What no check can cover is a session changing
 its own settings while lazyview runs: a session that writes short row images is
 caught by the engine instead
-([below](#a-session-that-writes-short-row-images)), and nothing can cover
+([below](#a-session-that-writes-short-row-images)), a session that sets its own
+`binlog_format` the same way
+([below](#a-session-that-sets-its-own-binlog_format)), and nothing can cover
 `sql_log_bin=0` above. A `preflight` command that runs the static
 checks is planned; no version is promised for it.
 
@@ -145,6 +147,31 @@ What to do: find the session or loader that sets `binlog_row_image` below
 `FULL` and stop it, or accept the extra refreshes — the counter going flat is
 the sign the stream is clean again. The views need no hand attention either
 way.
+
+### A session that sets its own binlog_format
+
+`binlog_format` is dynamic and session-settable like `binlog_row_image`, and
+lazyview's startup check reads the `GLOBAL` value only (`@@GLOBAL.binlog_format`
+in `server_info`, [`src/binlog/connect.rs`](../src/binlog/connect.rs)): a
+client that sets `STATEMENT` or `MIXED` for its own session passes it, and the
+changes written on that session land in the binlog as statement events — a
+`QUERY` event carrying the SQL, with no row images in it. Rows cannot be read
+out of such an event, so lazyview never guesses what the rows were: the
+statement-format DML is ignored, counted (`statement_events_ignored`, the
+counter paragraph of [metrics](operations.md#metrics)) and named in a WARN per
+schema and table — statement kind, schema, binlog position, and the number of
+events folded into the line — at most one line per table per minute
+(`note_statement_dml`, [`src/engine/stream.rs`](../src/engine/stream.rs)),
+with the words `DML logged in statement format: its rows never reach the
+stream, the views reading the table stay stale until they are rebuilt`. The
+views reading those tables do stay stale until each is rebuilt
+([rebuilding a view](views.md#rebuilding-a-view)).
+
+What to do: do not let clients that write to a source lazyview reads change
+`binlog_format` for their own session — set it in those clients' own
+configuration, or keep the right to change it off the accounts that write
+there. Alert on `statement_events_ignored`: it is the only operator-visible
+sign of changes that never reached the views.
 
 ## Supported servers
 

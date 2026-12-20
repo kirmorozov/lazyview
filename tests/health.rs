@@ -1369,6 +1369,7 @@ fn alert_rule_file_matches_its_overrides() {
             "LazyviewTargetBehind",
             "LazyviewViewMetricAbsent",
             "LazyviewStreamUndecodable",
+            "LazyviewPositionStandsStill",
         ],
         "the shipped rule list changed"
     );
@@ -1381,6 +1382,7 @@ fn alert_rule_file_matches_its_overrides() {
         ("LazyviewTargetBehind", "warning", "30m"),
         ("LazyviewViewMetricAbsent", "warning", "15m"),
         ("LazyviewStreamUndecodable", "critical", "2m"),
+        ("LazyviewPositionStandsStill", "warning", "15m"),
     ] {
         assert_eq!(
             rule_field(&body, alert, "severity").unwrap(),
@@ -1417,6 +1419,10 @@ fn alert_rule_file_matches_its_overrides() {
         (
             "LazyviewStreamUndecodable",
             "increase(lazyview_stream_reconnect_undecodable_total[5m]) > 3",
+        ),
+        (
+            "LazyviewPositionStandsStill",
+            "max by (namespace, job) (lazyview_applied_position_age_seconds) > 1800 and on (namespace, job) (max by (namespace, job) (lazyview_streaming) == 1) and on (namespace, job) (max by (namespace, job) (increase(lazyview_rows_seen_total[30m])) > 0)",
         ),
     ] {
         assert_eq!(
