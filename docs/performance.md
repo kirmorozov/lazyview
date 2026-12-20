@@ -31,7 +31,7 @@ wall time — is the measure the nightly's verdict reads
 | one extra **live view** | per item: one `O(1)` counter read per live version in the key-count check ([`key_count`](../src/engine/state.rs)) and one `O(1)` byte sum in `over_bound`; per flush: one prepared refresh and one executor run's worth of chunk ops per version, paced by that view's own dirty set, not the fleet's ([`prepare_refresh`](../src/engine/refresh.rs), [`chunk_size`](../src/supervisor.rs)) | code above; `feed` counted work per id is unchanged between 1 and 100 targets apart from the per-(id, target) term |
 | one **flush** (a window's drain) | the window's ids leave the core in chunks (`LAZYVIEW_QUERY_CHUNK`-bounded): one read op per chunk of units on the source pool, one write op per chunk and target on its pool ([`chunk_size`](../src/supervisor.rs)). The diff of a big chunk — old + new rows ≥ 4096 (`OFFLOAD_ROWS`) or ≥ 65 536 values (`OFFLOAD_DATUMS`) — runs off the async threads in `spawn_blocking`, gated by the `LAZYVIEW_CPU_WORKERS` semaphore ([`OFFLOAD_ROWS`, `OFFLOAD_DATUMS`](../src/supervisor.rs)). At 100k ids the window drains in ten jobs per target (`flush_jobs=10` at `n=100000`, run 48069821717) | counted `flush` column, same run; offload constants in `src/supervisor.rs` |
 | **whole-view refresh** of a streamable view | the two unit cursors stream the units and the chunks are applied as they arrive: "its memory is a chunk's and not the view's" — started once per whole refresh, never per event, one chunk of keys allocated at a time; a restart re-runs the sweep, which is idempotent. A round applies at most 32 chunks / 250 ms, so the binlog reader is never starved | [`UnitStream`](../src/mv.rs), [`CHUNKS_PER_ROUND`, `ROUND_BUDGET`](../src/engine/sweep.rs) |
-| **whole read** of a view no cursor can walk (a window function, a top-N, a plan without a unit, a non-incremental plan — or a view on a PostgreSQL target, whose unit cursor ships with the sweep's PG leg) | keeps a whole read: `read_source(chunk: None)` reads the view at once, so its peak is the view's own size. A global aggregate is exempt: one row. This peak is **not bounded yet** — see [what is not bounded](#what-is-not-bounded-yet) | [`streamable`](../src/mv.rs), [`src/engine/sweep.rs`](../src/engine/sweep.rs) (module docs), [`read_source`](../src/mv.rs) |
+| **whole read** of a view the sweep does not take — a plan with no unit, a non-incremental plan, a top-N, a window whose partitions are not the unit, a layout whose unit columns disagree with the plan (normally transient), or `WholeReason::PoolPermits`: pools too small to hold the sweep's two cursors beside its chunk ops | `read_source(chunk: None)` reads the view at once, so its peak is the view's own size; the `xa` pot bounds how many of these read at once, never the size of one. Every plan conjunct but one refuses a shape that is bounded by being what it is (a global aggregate is one row, a top-N its `LIMIT`, a `Mode::Full` plan rides the chunked fill instead of this read), and `PoolPermits` is one setting from a sweep (`LAZYVIEW_MAX_SOURCE_CONCURRENCY` and every target's `LAZYVIEW_MAX_TARGET_CONCURRENCY` at 2 or more). The one shape here that really is the size of the view: a window whose windows share no `PARTITION BY` — or whose window sits beside an aggregate — plans `Mode::Global`, which has no unit for a cursor to page, and the engine says so once per view per engine (`whole-view refresh: this view's windows share no PARTITION BY …`, with `rows` the whole view and `chunk` the batch the sweep would have used) — the fix is in the view: give the windows a `PARTITION BY` they share. A **PostgreSQL target** and a **grouped window plan** are not on this row (PR [#889](https://github.com/kirmorozov/lazyview/pull/889)): the target's units page by keyset statement, one bounded statement per chunk, and a window plan whose unit IS the shared `PARTITION BY` is swept on that unit | [`streamable`](../src/mv.rs), [`whole_read_reason`](../src/engine/sweep.rs), [`TargetUnitsPg`](../src/target/postgres.rs), [`note_whole_read_size`](../src/engine/sweep.rs), [`read_source`](../src/mv.rs) |
 | **build / rebuild** (the shadow-table fill) | one streaming, non-locking `SELECT` from the source, written out in chunks: the engine holds a chunk, not the table ([`fill`](../src/mv.rs)). Full-mode views ride this path on the `LAZYVIEW_FULL_REFRESH_MS` cadence | code above |
 | **declared-index reconcile** | never on the event path: four triggers — a declaration change, a rebuild/swap, every start, and a periodic `RECHECK` every **8 s** — and every round trip runs off the binlog loop on a task of its own; a target reads the catalog once per turn for all views queued for it | [`RECHECK`](../src/engine/indexes.rs), [`src/engine/reconcile.rs`](../src/engine/reconcile.rs) (module docs) |
 | **catch-up** after a build (the buffered set applied to the shadow before the swap) | the supervisor's chunked run on a task of its own with connections of its own: "the task holds one chunk at a time"; work is linear in the buffered changes at the per-id costs above; the loop keeps beating, so `/livez` needs nothing from it. How long a healthy stall of any kind may last (the retry-bound arithmetic, ≈ 393 s by the shipped defaults) is in [operations](operations.md#health-endpoints) | [`src/engine/catchup.rs`](../src/engine/catchup.rs) (module docs) |
@@ -152,9 +152,10 @@ wide rows, since the limit is what every bound below derives from.
 
 Named openly, with the open work that closes each:
 
-* **The whole read of a view no cursor can walk** — a window-function or top-N view,
-  a plan with no unit, a non-incremental plan, or a unit cursor owed to a PostgreSQL
-  target — reads the view at once, so its peak is `O(view size)`
+* **The whole read of a view the sweep does not take** — a plan with no unit, a
+  non-incremental plan, a top-N, a window whose partitions are not the unit, or a
+  sweepable view whose pools hold too few permits — reads the view at once, so its peak
+  is `O(view size)`
   ([`src/engine/sweep.rs`](../src/engine/sweep.rs) module docs,
   [`streamable`](../src/mv.rs)). PR
   [#588](https://github.com/kirmorozov/lazyview/pull/588) landed the refusal gate that
@@ -163,8 +164,45 @@ Named openly, with the open work that closes each:
   their debt and ask again after a backoff; when the pot has no share left, exactly one
   read goes through alone and uncharged — the progress guarantee that a view bigger than
   the pot can still pay what it owes
-  ([`admit_whole_read`](../src/engine/sweep.rs)). The chunked form of the read
-  itself is open task `02-mem-chunk-whole-read`.
+  ([`admit_whole_read`](../src/engine/sweep.rs)). The chunked form of the read itself
+  landed for every **chunk-shaped** view in PR
+  [#889](https://github.com/kirmorozov/lazyview/pull/889): a PostgreSQL target now walks
+  its own units by keyset pagination — one bounded statement per batch, and between
+  chunks the cursor holds no connection at all
+  ([`TargetUnitsPg`](../src/target/postgres.rs)) — and a window plan whose unit IS the
+  `PARTITION BY` its windows share is swept on that unit, the same read the incremental
+  path already performs for it ([`streamable`](../src/mv.rs), pinned by
+  `sup_grouped_window_whole_view_refresh_runs_from_the_unit_cursors` of
+  [`tests/supervisor.rs`](../tests/supervisor.rs)). What stays on this row is the plan
+  floor plus one setting, and the two chunked forms left to do are named rather than
+  hedged:
+
+  * **the plan floor** — [`whole_read_reason`](../src/engine/sweep.rs)'s five plan
+    conjuncts (`NoUnits`, `NotIncremental`, `Window`, `OrderLimit`, `UnitPosMismatch`) —
+    is the honest floor for shapes the analyzer routes elsewhere (a global aggregate and
+    a top-N plan `Mode::Global`, and a plan it cannot maintain incrementally at all
+    becomes `Mode::Full`, which rides the chunked fill rather than this read); each
+    conjunct's kind on `/metrics` is what tells an operator which one rose on a live view
+    and that a plan meant to be routed was not ([operations](operations.md#metrics)).
+  * **the `Mode::Global` window read is the one peak that is the size of the view**: a
+    view whose windows share no `PARTITION BY` — or whose window sits beside an
+    aggregate — plans `Mode::Global` by the analyzer's own rule, a Global plan has no
+    unit, and so nothing for a cursor to page; chunking it from the engine would mean
+    deciding a partition the definition never named, which is the view's row identity
+    (the open follow-up of task `02-mem-chunk-whole-read`, named in #889). The engine
+    says the fact and its size out loud
+    ([`note_whole_read_size`](../src/engine/sweep.rs)), once per view per engine, and the
+    remedy is in the view: give the windows a `PARTITION BY` they share.
+  * **a keyset walk of the *source*'s units** is what would retire
+    [`WholeReason::PoolPermits`](../src/engine/sweep.rs): pass T already holds nothing
+    between its statements on PostgreSQL, while pass S's cursor *is* its connection's
+    open result set for its whole pass, so a pool of 1 on either side cannot host the
+    run's chunk ops beside it and the view is read whole instead. That is why
+    `Supervisor::sweep_permits` asks for 2 on both sides, and why the two pool settings
+    are a floor and not a throughput dial
+    ([configuration](configuration.md#concurrent-refreshes)); both halves of the pair are
+    pinned by `sup_a_grouped_window_whole_view_read_is_taken_when_the_pools_hold_one_permit`
+    and its default-pools twin in [`tests/supervisor.rs`](../tests/supervisor.rs).
 
 Everything else above the line is bounded by a setting or a constant named with its
 file:line — and the bounds derive from the process's memory total, so a container
@@ -179,7 +217,12 @@ workflow (the [`throughput`](../.github/workflows/nightly.yml) job)
 runs [`tests/bench_throughput.rs`](../tests/bench_throughput.rs) in **release**, per view
 shape on three legs, and
 [`scripts/throughput-check.sh`](../scripts/throughput-check.sh) turns that run's lines
-into a table on the job's summary, beside what the numbers were taken on.
+into a table on the job's summary, beside what the numbers were taken on. That script holds
+no rate, so a rate going quietly slower is the job's other half:
+[`scripts/throughput-guard.sh`](../scripts/throughput-guard.sh) judges each cell
+(`(leg, flavor, shape)` × `events_s`/`rows_s`) against the floor its own green reference
+nights published, never a picked percentage, and a confirmed drop opens an owner issue
+([development: the throughput guard](development.md#the-throughput-guard)).
 
 **No rate is quoted on this page.** The job landed with #676 on 2026-12-10, and no scheduled
 run of `main` had published a table before that date, so there is nothing here to cite yet. The

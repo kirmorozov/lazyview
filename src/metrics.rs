@@ -301,6 +301,20 @@ pub struct Gauges {
     /// with nothing acknowledged there is no resume point to be behind, and publishing the server's
     /// whole WAL end as "lag" would have every fresh instance alarm at startup on any real server.
     pub pg_slot_lag_bytes: AtomicU64,
+    /// Unix **milliseconds** of the instant this instance anchored its declared-index recheck grid
+    /// (the engine's `idx_epoch`, whose step is [`crate::engine::RECHECK`]), written once where the
+    /// engine is built. It is the witness of a RATE that the counter alone cannot give:
+    /// `index_catalog_reads` counts one read per answered round trip of the reconcile, and the
+    /// owner's bound of 2026-12-04 — one catalog read per target per period, whatever number of
+    /// views the target carries — is a number of reads per PERIOD, which needs the boundaries the
+    /// engine rounds a round's due time onto. Milliseconds, not the seconds the other `*_unix`
+    /// gauges use: an anchor rounded to a second would move every period's boundary by up to a
+    /// second, which is as much slack as a read's worth. `0` before the engine constructed itself.
+    ///
+    /// It is not on `/metrics`, deliberately rather than by omission: two scrapes of the counter
+    /// already answer an operator's question, while the boundaries are of use to no one but the leg
+    /// that bounds the pass — the company of [`Self::leader_last_beat_ok`].
+    pub index_recheck_epoch_ms: AtomicU64,
 }
 
 /// The ONE shape of "a buffer the engine bounds by bytes, and what its byte budget decided"
@@ -783,6 +797,17 @@ pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// [`unix_now`] in milliseconds, for the few places that measure a span of the engine's own
+/// schedule rather than an age an operator reads: the declared-index recheck publishes its grid
+/// anchor with this precision ([`Gauges::index_recheck_epoch_ms`]), because its period is seconds
+/// and an anchor rounded to a second would move every period's boundary by up to a second.
+pub fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
