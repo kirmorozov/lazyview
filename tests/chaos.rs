@@ -10150,9 +10150,9 @@ fn chaos_build_write_phase_blocks_rest() {
         let mut next = max + 1; // the id the fill starts at: dense above the seed
         let mut live = shapes.len() as i64; // rows the table holds as this round starts
         for _ in 0..9 {
+            // The seeded shapes, cycled: the fill copies rows, it does not invent values.
             let mut vals = String::new();
             let mut held = 0i64; // rows in the statement being built
-            // The seeded shapes, cycled: the fill copies rows, it does not invent values.
             for (id, (grp, at)) in (next..).zip(shapes.iter().cycle()).take(live as usize) {
                 if held > 0 {
                     vals.push_str(", ");
