@@ -2793,8 +2793,14 @@ async fn late_row_build(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()>
 /// 4. `l_after` is released. The deletion was read while that flush ran, which puts the source behind
 ///    (`LAZYVIEW_TEST_LAG_HOLD_BYTES`), so the next flush looks the group up on `far` only.
 ///
-/// The case counts only if that flush left the source out, which its claim afterwards shows; on a
-/// loaded host the source can be back before that flush, which costs another row.
+/// The flag that leaves the source out of that flush must be the one the held flush sets as it ends:
+/// a flag ends at its retry time (`connect_retry_delay(1)`, 0.5 s at the least), and the next flush
+/// decides on it a few steps of the loop later. A flag an earlier flush set would run out while the
+/// loop is held, and the source would be back. The engine does not flag a target again while one
+/// is pending, so before step 2 the case waits until the source has none ([`source_settled`]).
+///
+/// The case counts only if that flush left the source out, which its claim afterwards shows; a row
+/// whose flush did not is not counted, and a run where no row formed the case fails.
 async fn late_row_left_out(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
     let ov = [("LAZYVIEW_TEST_LAG_HOLD_BYTES", "1")];
     let started = LateRow::start(ctx, tag, family, "out", false, (&[], vec![]), &ov);
@@ -2812,6 +2818,11 @@ async fn late_row_left_out(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<
         run.change(&enters, false).await?;
         run.verify(ctx, &mut eng, &format!("row {k} is on both targets"))
             .await?;
+        wait_until("no flag of the source to be pending", t_ready(), || {
+            let settled = source_settled(&eng);
+            async move { Ok(settled) }
+        })
+        .await?;
         // 2.
         let hold_before = RowLock::take(&run.src, "l_before").await?;
         let hold_after = RowLock::take(&run.src, "l_after").await?;
@@ -2861,7 +2872,8 @@ async fn late_row_left_out(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<
     }
     ensure!(
         formed,
-        "{}: the source was back before every flush that should have left it out",
+        "{}: the case never formed: the source was back in every flush that should have left it \
+         out, so no row's deletion was looked up on far alone",
         run.leg
     );
     let d = eng.snapshot().since(&before);
@@ -2872,6 +2884,19 @@ async fn late_row_left_out(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<
         d.full_rebuilds
     );
     run.finish(eng).await
+}
+
+/// Whether no behind flag of the source and no lag entry it led to is pending for either view of
+/// [`LATE`], by the engine's own lines: a flag is set with `writes to this target are behind`, and it
+/// ends either at its retry time with nothing owed, or as a lag entry, whose retry ends with
+/// `lag retry caught up`. While an entry or a flag is pending the engine sets no other one. The source
+/// never fails a write in this case, so every entry of it comes from a flag.
+fn source_settled(eng: &Engine) -> bool {
+    LATE.into_iter().all(|view| {
+        let of = |what: &str| log_lines(eng, &[what, &format!("view={view} "), "target=source"]);
+        let resolved = "behind flag resolved with nothing owed: back to the flush path";
+        of("writes to this target are behind") <= of(resolved) + of("lag retry caught up")
+    })
 }
 
 /// Runs the legs of one #811 case at once, each with its own schemas and engine, and each on a task of
