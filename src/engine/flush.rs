@@ -681,11 +681,22 @@ impl Engine {
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
+        //
+        // #845: a source whose connect is in the heal backoff holds it the same way, and for the
+        // same reason. The flush's first act is its visibility fence, so a flush woken while the
+        // source is unreachable applies nothing — it ends where it began, with the same trigger
+        // due — which is the loop that made 2 949 connects and WARN lines in 33 s. The hold is the
+        // ladder's deadline capped at `SRC_HEAL_WAKE` (`HealBackoff::wake`): the loop keeps its
+        // once-a-second beat, and the attempts it makes are the ladder's, not the loop's.
+        let hold = [self.leader_hold, self.src_heal.wake(now)]
+            .into_iter()
+            .flatten()
+            .max();
         let next = [urgent, batch, persist, idle_save]
             .into_iter()
             .flatten()
             .min();
-        match (next, self.leader_hold) {
+        match (next, hold) {
             (Some(d), Some(hold)) => Some(d.max(hold)),
             (None, hold) => hold,
             (d, None) => d,
