@@ -1733,6 +1733,55 @@ fn selftest_engineproc_applies_changes() {
     });
 }
 
+/// The product default for a full-mode view, exercised by the real binary rather than the
+/// in-process harness (which deliberately supplies cadence 0). The view and its source rows exist
+/// before the process starts, so its first build must converge even though the cadence is ten
+/// minutes; no `LAZYVIEW_FULL_REFRESH_MS` override is supplied to the child.
+#[test]
+fn full_refresh_default_process_converges() {
+    scenario("full_refresh_default_process", |ctx| async move {
+        let db = ctx.new_db("frd").await?;
+        let spec = ViewSpec::new(
+            "frd_union",
+            Kind::Full,
+            "SELECT 'a' AS src, id FROM items UNION SELECT 'b', id FROM items",
+        );
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE items (id INT PRIMARY KEY)",
+                "INSERT INTO items VALUES (1), (2), (3)",
+            ],
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        add_views(&mut c, std::slice::from_ref(&spec)).await?;
+        common::oracle::install_oracle(&mut c, &spec).await?;
+        c.disconnect().await.ok();
+
+        // EngineProc clears the child's environment and this override list is empty on purpose:
+        // the product's 600000 ms default, not the harness's cadence 0, is under test.
+        let mut e = EngineProc::start(&ctx, &db, &[]).await?;
+        e.wait_ready(Duration::from_secs(120)).await?;
+
+        let mut c = db.conn().await?;
+        let mode = scalar(
+            &mut c,
+            "SELECT mode FROM _lazyview_state WHERE name = 'frd_union'",
+        )
+        .await?;
+        ensure!(
+            mode.as_deref() == Some("full"),
+            "the live case did not plan a full-mode view: {mode:?}"
+        );
+        c.disconnect().await.ok();
+        common::oracle::check_views(&db, std::slice::from_ref(&spec)).await?;
+        e.stop()?;
+        Ok(())
+    });
+}
+
 // ── Issue #431: the harness never hands out a port it has released ──────────────────────────────
 // `health_database_outage` failed on main at seed 492910921413 (CI job 141397841478, percona97):
 // the `/readyz` poll was answered by *another flavour's* MySQL server. The polled engine had been
