@@ -838,6 +838,20 @@ src/lib.rs                               base lts
 # idx_pg_late_dup_killed_build_is_not_a_failure (#809): its subject is the `42P07` a
 # `CREATE INDEX CONCURRENTLY` meets when the build an engine that died left finished the index first
 # on the TARGET, which needs a PostgreSQL server to be answered at all.
+#
+# The row of #845 below (2026-12-19) is the regression of a production incident, named for that
+# reason. With the source unreachable the flush's first act is its visibility fence, so every turn of
+# the loop ended in one refused connect and one `source database still unreachable` WARN: the report
+# measured 2 949 of them in 33 s on mysql84 (589 in one second) and 521 in 23 s on mariadb1011, two
+# lines per attempt there because `retry_src`'s ladder was restarted by the next flush. The case
+# reproduces it on those two flavors and costs seconds — its window is thirty rows reaching the
+# binlog reader, never a clock. Shard B runs the whole `regressions` binary on every cell flavor, and
+# the case has no skip path (its fault is a port of its own: no external service, no opt-in), so it
+# runs in every cell already; what the name buys is that the catch-all is no longer its only claim.
+# `skips()` drops a leg from the cells only when another job's units cover it, so a row that names
+# `cells` is one a shard rebalance or a filter has to move deliberately rather than drop by accident —
+# the difference between a regression that outlives its author's shard table and one that quietly
+# stops running.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -846,6 +860,7 @@ lib                 target::postgres::live::                        pg
 lib                 scale_check::                               none the nightly report of the dedup core: the scale job of .github/workflows/nightly.yml measures it in release, advisory and never on a pull request, and the debug lib steps of ci.yml filter it out
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
+regressions         reg_unreachable_source_lets_the_flush_sleep     cells
 targets             targets_                                        cells multi
 targets             targets_pg_                                     pg pgall
 chaos               *                                               -
