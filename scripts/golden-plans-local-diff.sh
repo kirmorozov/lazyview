@@ -30,7 +30,12 @@ mkdir -p "$GP"
 # the builder: the host's cargo shim when present, plain cargo otherwise. It returns the lib test
 # executable's path; the build log stays under $GP.
 build_exe() { # <name> <tree-dir> -> echo exe path
-  local name=$1 tree=$2 target="$GP/$name-target" log="$GP/$name-build.log"
+  # one `local` per name: bash expands every word of the command BEFORE it assigns any of them,
+  # so `local name=$1 target="$GP/$name-target"` reads $name while set -u still calls it unbound.
+  local name=$1
+  local tree=$2
+  local target="$GP/$name-target"
+  local log="$GP/$name-build.log"
   if [ -n "${LVS_CARGO:-}" ] || [ -x tmp/lvs-cargo.sh ] || [ -x /home/dev/orca/Projects/lazyview/tmp/lvs-cargo.sh ]; then
     local cargo_shim=${LVS_CARGO:-}
     [ -n "$cargo_shim" ] || { [ -x tmp/lvs-cargo.sh ] && cargo_shim=tmp/lvs-cargo.sh \
@@ -51,8 +56,6 @@ key=$(scripts/golden-plans.sh key "$base")
 base_plans=$GP/cache/$key
 head_plans=$GP/head
 mkdir -p "$base_plans" "$head_plans"
-
-t_gen_total=0
 
 # ---- the base side (cached under the CI key) ------------------------------------------------------
 if [ -s "$base_plans/plans-mysql.txt" ] && [ -s "$base_plans/plans-postgres.txt" ]; then

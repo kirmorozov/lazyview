@@ -1845,7 +1845,7 @@ jobs:
     steps:
       - name: docs-only run
         if: needs.scope.outputs.code != 'true'
-        run: echo "docs-only pull request: no code, the plans cannot have moved, nothing to compare (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: 'echo "docs-only pull request: no code, the plans cannot have moved, nothing to compare (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.scope.outputs.code == 'true'
         with:
@@ -1892,7 +1892,7 @@ jobs:
           # build-tests stays the ONE writer of the shared cache (its step says so); this job only
           # reads it, so the base build never tramples the integration one.
           save-if: false
-      - name: generate the base's plans (cache miss: the base's planner over the head's corpus)
+      - name: "generate the base's plans (cache miss: the base's planner over the head's corpus)"
         # `base-tree` = the base's whole tree (git archive) with the head's command and inputs
         # overlaid (golden_plans.rs, corpus.tsv, catalog.tsv): the base's planner, the head's
         # corpus, the head's command. When the command no longer compiles against the base the

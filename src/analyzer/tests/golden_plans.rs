@@ -371,9 +371,5 @@ fn golden_plan_corpus_replans() {
     }
     let base = golden_catalog();
     assert_complete(&render(&defs, &base, Family::Mysql), &defs, "mysql");
-    assert_complete(
-        &render(&defs, &base, Family::Postgres),
-        &defs,
-        "postgres",
-    );
+    assert_complete(&render(&defs, &base, Family::Postgres), &defs, "postgres");
 }

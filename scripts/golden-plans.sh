@@ -155,10 +155,15 @@ $(head -20 "$log")"
       fi
       rc=1
       echo "plans-$family.txt: $n diff line(s)"
-      diff "$b" "$h" | head -40
+      # head <(diff ...) and NOT diff | head: diff writes its ~700 lines before head's 40, so head
+      # closes the pipe first and diff dies of SIGPIPE. With `set -o pipefail` that pipeline answers
+      # 141 and `set -e` kills the script BEFORE the label handling and the job summary below —
+      # an unlabelled PR would be red for the wrong reason and a labelled one could never go green.
+      # Process substitution keeps diff's status out of every pipeline.
+      head -40 <(diff "$b" "$h")
       if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         { echo "- \`plans-$family.txt\`: **$n diff line(s)** (first 40 below)"
-          echo '```diff'; diff "$b" "$h" | head -40; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo '```diff'; head -40 <(diff "$b" "$h"); echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       fi
     done
     if [ "$rc" = 1 ] && [ "${PLANS_CHANGE:-0}" = 1 ]; then
