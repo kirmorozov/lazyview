@@ -1,5 +1,8 @@
 use super::*;
 
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
 /// #853: two idle instances on one source kept each other saving their position.
 ///
 /// Each position save is a small transaction on the source (a `binlog_cursor` rewrite, or the
@@ -21,61 +24,136 @@ use super::*;
 /// [`SAVE_STORM`] with no real work — the climb IS the bug, so red does not burn the whole
 /// bound.
 const PERSIST_MS: &str = "200";
-/// Poll period of the quiet wait (the harness cap).
-const QUIET_POLL: Duration = Duration::from_millis(50);
-/// How long after the last real change the save streams must fall quiet: many times the save
-/// cadence, so a healthy settle (a flush finishing, a probe in flight) passes and a self-
-/// sustaining save loop never does.
-const QUIET_SETTLE: Duration = Duration::from_secs(4);
-/// The bound of the quiet wait: a loop that never goes quiet fails here even if it somehow
-/// stayed under [`SAVE_STORM`] between polls.
-const QUIET_BOUND: Duration = Duration::from_secs(30);
-/// Climbs this many saves past the last settled reading are the bug, not a tail: three cadence
+/// Neutral fixture used by both shapes: `entities (id, grp)` is the same kind of table and column
+/// naming the other regression suites use, without the orders/customer/status vocabulary.
+const IDLE_DDL: &[&str] = &[
+    "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL)",
+    "INSERT INTO entities VALUES (10, 1), (11, 2)",
+];
+/// Observe three whole persist periods after the engine's own save tail has had one period to
+/// drain. These are counts of the engine's configured cadence, not wall-clock settle windows.
+const QUIET_PERIODS: u32 = 3;
+/// The shared wait's bound is derived from the same configured interval. It is deliberately
+/// generous compared with lead-in + three quiet periods + the fail-fast storm allowance.
+const QUIET_BOUND_PERIODS: u32 = 64;
+/// Climbs this many saves past the idle window's baseline are the bug, not a tail: three cadence
 /// ticks with nothing to say.
 const SAVE_STORM: u64 = 3;
 
-/// The wait of #853: every engine's `position_saves` stops moving. Fails fast (naming the
-/// climb) once any engine gains [`SAVE_STORM`] saves with no real work, and fails at
-/// [`QUIET_BOUND`] otherwise. Every real change the caller made is already converged before
-/// this is asked, so an engine with work left is an engine inventing it.
-async fn wait_saves_quiet(engines: &[&Engine]) -> Result<()> {
-    let started = std::time::Instant::now();
-    let base: Vec<u64> = engines
-        .iter()
-        .map(|e| e.snapshot().position_saves)
-        .collect();
-    let mut last = base.clone();
-    let mut settled = std::time::Instant::now();
-    loop {
-        tokio::time::sleep(QUIET_POLL).await;
-        let now: Vec<u64> = engines
+/// The counters and the engine-owned cadence observed by [`wait_saves_quiet`]. The metrics are
+/// owned by the handles so the shared `wait_until` closure can poll without borrowing `&mut`
+/// engines across its `FnMut` boundary.
+struct SaveQuiet {
+    metrics: Vec<Arc<lazyview::Metrics>>,
+    labels: Vec<String>,
+    periods: Vec<Duration>,
+    started: Instant,
+    lead_in: bool,
+    base: Vec<u64>,
+    last: Vec<u64>,
+    quiet_since: Vec<Instant>,
+}
+
+impl SaveQuiet {
+    fn new(engines: &[&Engine]) -> Self {
+        let metrics: Vec<Arc<lazyview::Metrics>> =
+            engines.iter().map(|e| Arc::clone(&e.metrics)).collect();
+        let labels = engines.iter().map(|e| e.label.clone()).collect();
+        let periods = engines
             .iter()
-            .map(|e| e.snapshot().position_saves)
+            .map(|e| e.cfg.position_persist_interval)
             .collect();
+        let base: Vec<u64> = metrics
+            .iter()
+            .map(|m| m.snapshot().position_saves)
+            .collect();
+        let started = Instant::now();
+        Self {
+            metrics,
+            labels,
+            periods,
+            started,
+            lead_in: true,
+            last: base.clone(),
+            base,
+            quiet_since: vec![started; engines.len()],
+        }
+    }
+
+    /// One shared-wait poll. The first period is lead-in: real work that the caller just converged
+    /// can still finish a save or a price probe. The measured window then starts at that baseline;
+    /// every engine must be flat for three whole periods of ITS OWN configured interval.
+    fn poll(&mut self) -> Result<bool> {
+        let now: Vec<u64> = self
+            .metrics
+            .iter()
+            .map(|m| m.snapshot().position_saves)
+            .collect();
+        if self.lead_in {
+            let drained = self
+                .periods
+                .iter()
+                .all(|period| self.started.elapsed() >= *period);
+            if !drained {
+                self.last = now;
+                return Ok(false);
+            }
+            self.base = now.clone();
+            self.last = now;
+            let at = Instant::now();
+            self.quiet_since = vec![at; self.periods.len()];
+            self.lead_in = false;
+            return Ok(false);
+        }
+
         for (i, n) in now.iter().enumerate() {
+            let climbed = n.saturating_sub(self.base[i]);
+            let last = self.base[i];
             ensure!(
-                n.saturating_sub(last[i]) < SAVE_STORM,
+                climbed < SAVE_STORM,
                 "engine {} keeps saving with nothing to apply: position_saves climbed \
-                 {last}->{n} ({} since the run settled) with no real work on the source — \
+                 {last}->{n} ({climbed} since the run settled) with no real work on the source — \
                  each instance is answering the other's saves with a save of its own (#853)",
-                engines[i].label,
-                n - base[i],
-                last = last[i],
+                self.labels[i],
             );
-            if n != &last[i] {
-                settled = std::time::Instant::now();
+        }
+        for (i, n) in now.iter().enumerate() {
+            if n != &self.last[i] {
+                self.last[i] = *n;
+                self.quiet_since[i] = Instant::now();
             }
         }
-        if now == last && settled.elapsed() >= QUIET_SETTLE {
-            return Ok(());
-        }
-        last = now;
-        ensure!(
-            started.elapsed() < QUIET_BOUND,
-            "the position saves never fell quiet within {QUIET_BOUND:?}: position_saves \
-             {base:?} -> {last:?} (#853 save loop)"
-        );
+        Ok(self.periods.iter().enumerate().all(|(i, period)| {
+            now[i] == self.last[i] && self.quiet_since[i].elapsed() >= *period * QUIET_PERIODS
+        }))
     }
+}
+
+/// The wait of #853: every engine's `position_saves` stays flat for three whole persist periods
+/// of its own `LAZYVIEW_POSITION_PERSIST_MS` configuration. The shared bounded condition wait
+/// does the polling; a save storm fails fast with the original #853 message once an engine gains
+/// [`SAVE_STORM`] saves since the measured idle window began.
+async fn wait_saves_quiet(engines: &[&Engine]) -> Result<()> {
+    let period = engines
+        .iter()
+        .map(|e| e.cfg.position_persist_interval)
+        .max()
+        .context("wait_saves_quiet needs at least one engine")?;
+    ensure!(
+        !period.is_zero(),
+        "the engine persist interval must be non-zero"
+    );
+    let bound = period * QUIET_BOUND_PERIODS;
+    let state = Arc::new(Mutex::new(SaveQuiet::new(engines)));
+    wait_until(
+        &format!("position_saves to stay flat for {QUIET_PERIODS} whole engine persist periods"),
+        bound,
+        || {
+            let state = Arc::clone(&state);
+            async move { state.lock().unwrap().poll() }
+        },
+    )
+    .await
 }
 
 /// One schema, two instances of one lazyview deployment (different `LAZYVIEW_INSTANCE_ID`s, the
@@ -91,12 +169,12 @@ fn reg_two_instances_one_schema_quiet_when_idle() {
             let specs = [ViewSpec::new(
                 "r_idle",
                 Kind::Incremental,
-                "SELECT id, customer_id, status FROM orders WHERE status = 'paid'",
+                "SELECT id, grp FROM entities",
             )];
-            let (db, mut a) = setup(
+            let (db, mut a) = setup_views(
                 &ctx,
                 "reg_853_same",
-                &[],
+                IDLE_DDL,
                 &specs,
                 &[
                     ("LAZYVIEW_INSTANCE_ID", "idle-a"),
@@ -124,11 +202,7 @@ fn reg_two_instances_one_schema_quiet_when_idle() {
             // only honest at convergence, and convergence is what the idle phase then asserts from).
             for k in 0..5u32 {
                 let id = 900 + k as i64;
-                exec(
-                    &mut src,
-                    &format!("INSERT INTO orders VALUES ({id}, 1, 'paid')"),
-                )
-                .await?;
+                exec(&mut src, &format!("INSERT INTO entities VALUES ({id}, 1)")).await?;
                 a.wait_caught_up(&mut src, t_catchup()).await?;
                 b.wait_caught_up(&mut src, t_catchup()).await?;
             }
@@ -166,21 +240,21 @@ fn reg_two_deployments_one_server_quiet_when_idle() {
                 vec![ViewSpec::new(
                     "r_idle",
                     Kind::Incremental,
-                    "SELECT id, customer_id, status FROM orders WHERE status = 'paid'",
+                    "SELECT id, grp FROM entities",
                 )]
             };
-            let (db_a, mut a) = setup(
+            let (db_a, mut a) = setup_views(
                 &ctx,
                 "reg_853_dep_a",
-                &[],
+                IDLE_DDL,
                 &specs(),
                 &[("LAZYVIEW_POSITION_PERSIST_MS", PERSIST_MS)],
             )
             .await?;
-            let (db_b, mut b) = setup(
+            let (db_b, mut b) = setup_views(
                 &ctx,
                 "reg_853_dep_b",
-                &[],
+                IDLE_DDL,
                 &specs(),
                 &[("LAZYVIEW_POSITION_PERSIST_MS", PERSIST_MS)],
             )
@@ -199,7 +273,7 @@ fn reg_two_deployments_one_server_quiet_when_idle() {
                 let id = 900 + k as i64;
                 exec(
                     &mut src_a,
-                    &format!("INSERT INTO orders VALUES ({id}, 1, 'paid')"),
+                    &format!("INSERT INTO entities VALUES ({id}, 1)"),
                 )
                 .await?;
                 a.wait_caught_up(&mut src_a, t_catchup()).await?;
