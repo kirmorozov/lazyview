@@ -556,14 +556,21 @@ holds the binlog reader: the only pauses `binlog_backpressure` counts are a full
 a building version over its byte budget. The remedy is again more memory to the process.
 
 Why a view reads its source whole instead of in chunks is the same counter with a `whole_*` kind, one
-per whole-view ask, whether the read then ran or was refused:
-`lazyview_budget_decisions_total{kind="whole_window"}` for a window function, and its neighbours
+per whole-view ask, whether the read then ran or was refused. There are six, the list
+[`WholeReason::ALL`](../src/engine/sweep.rs) registers at startup so an idle instance still shows each
+with its `0`: `lazyview_budget_decisions_total{kind="whole_window"}` for a window whose partitions are
+not the unit (a `HAVING` on a grouped window plan is counted here too, since it can drop rows inside a
+partition), and its neighbours
 `whole_order_limit` (a top-N), `whole_no_units` (the plan has no unit list for a cursor to walk),
 `whole_not_incremental`, `whole_unit_pos_mismatch` (the materialized layout and the plan's unit
-expressions disagree, normally transient), `whole_non_mysql` (a target of another family, whose unit
-cursor the sweep's PostgreSQL leg still owes) and `whole_pool_permits` (the read pools cannot spare a
+expressions disagree, normally transient) and `whole_pool_permits` (the read pools cannot spare a
 permit for each cursor — `LAZYVIEW_MAX_SOURCE_CONCURRENCY` and `LAZYVIEW_MAX_TARGET_CONCURRENCY` are
-the knobs that make it a sweep again). `whole_window` rising together with `kind="xa"` decisions says
+the knobs that make it a sweep again, and 2 each is the floor: below it a view that a cursor COULD
+walk is read whole, because the sweep holds one permit for its cursor and one for the chunk ops beside
+it). A PostgreSQL target is not a reason any more: since PR
+[#889](https://github.com/kirmorozov/lazyview/pull/889) its units are swept by keyset statement
+([`TargetUnitsPg`](../src/target/postgres.rs)), so a target of that family never lands on this counter
+for being that family. `whole_window` rising together with `kind="xa"` decisions says
 views are waiting on the XA pot for a read no cursor could walk.
 
 Per view, labelled `{view="<schema>.<view>"}`: the counters of
