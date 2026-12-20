@@ -9523,22 +9523,71 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
 /// (a scrape that says otherwise is a [`RestStep::Mismatch`]), so a scenario that starts its holder
 /// with `LAZYVIEW_SUPERVISOR=off` itself proves the off arm in every leg.
 async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) -> Result<Scraped> {
+    wait_at_rest_arm_within(db, a, off_leg, BOUND, what).await
+}
+
+/// [`wait_at_rest_arm`] with the caller's bound on the rest loop itself (the applied-position
+/// wait keeps `t_catchup`). The scenarios that prove the bar REFUSES pass a bound that ends
+/// inside a phase they have shown is running — a #593 build caught mid-write, say — so the
+/// refusal is the verdict, not a timeout the phase happened to outlive: the same call at the
+/// engine's own bound must then PASS once the phase ends, which the calling scenario asserts too.
+async fn wait_at_rest_arm_within(
+    db: &Db,
+    a: &EngineProc,
+    off_leg: bool,
+    bound: Duration,
+    what: &str,
+) -> Result<Scraped> {
+    wait_at_rest_bar(db, a, off_leg, bound, what, true).await
+}
+
+/// [`wait_at_rest_arm_within`] WITHOUT the leading applied-catch-up wait: the bar is asked
+/// `are you at rest RIGHT NOW` against the head read at the call. A scenario calling this
+/// mid-phase must skip that wait on purpose — a gated build legitimately holds catch-up back
+/// until its swap, so waiting for the head first would sleep THROUGH the phase and let the
+/// predicate answer after the fact. The refusal then is `rest_step`'s own verdict on the
+/// held phase, and its Ok is the #593 defect itself: rest declared while the instance writes.
+async fn wait_at_rest_arm_now(
+    db: &Db,
+    a: &EngineProc,
+    off_leg: bool,
+    bound: Duration,
+    what: &str,
+) -> Result<Scraped> {
+    wait_at_rest_bar(db, a, off_leg, bound, what, false).await
+}
+
+async fn wait_at_rest_bar(
+    db: &Db,
+    a: &EngineProc,
+    off_leg: bool,
+    bound: Duration,
+    what: &str,
+    catch_up: bool,
+) -> Result<Scraped> {
     let head = {
         let mut c = db.conn().await?;
         let p = server_position(&mut c).await?;
         c.disconnect().await.ok();
         p
     };
-    let (_, at) = a
-        .wait_scrape(t_catchup(), what, |s| {
+    let at = if catch_up {
+        a.wait_scrape(t_catchup(), what, |s| {
             s.applied_position().as_ref().is_some_and(|p| p >= &head)
         })
-        .await?;
+        .await?
+        .1
+    } else {
+        // Mid-phase the head is exactly what the held phase withholds: no catch-up wait,
+        // the bar answers on the numbers of this scrape (see [`wait_at_rest_arm_now`]).
+        a.scrape().await?
+    };
     let mut last = at.counter("mv_rows_inserted") + at.counter("mv_rows_deleted");
     let mut still = 0;
-    let deadline = Instant::now() + BOUND;
+    let deadline = Instant::now() + bound;
     let mut why = "its row counters moved";
     let mut last_inflight;
+    let mut last_build_writes;
     let mut last_saved: Option<lazyview::binlog::Position> = None;
     let mut last_claim: Option<FloorClaim> = None;
     let mut rest_rows;
@@ -9551,6 +9600,11 @@ async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) ->
             Some(n) => n.to_string(),
             None => "None (no write pools on this scrape)".to_string(),
         };
+        // #593: the build/swap population the pool gauge cannot see. Both arms read it (it is
+        // the engine's own gauge, published in either supervisor mode), so a build writing on
+        // its own connections refuses rest in both.
+        let build_writes = s.build_writes_in_flight();
+        last_build_writes = build_writes;
         // The floor claim, read fresh every step on the off arm; the on arm is #581's predicate
         // exactly and ignores it.
         let floor_covers_head = if off_leg {
@@ -9570,6 +9624,7 @@ async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) ->
             floor_covers_head,
             s.gauge("lag_bytes_held").max(0.0).round() as u64,
             s.gauge("views_building").max(0.0).round() as u64,
+            build_writes,
         ) {
             RestStep::Rest => {
                 still += 1;
@@ -9607,8 +9662,9 @@ async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) ->
         }
         ensure!(
             Instant::now() < deadline,
-            "the holder came to rest {what} within {BOUND:?}: its row counters last read {now} \
-             and {why} (supervisor {}, write ops in flight on a target: {last_inflight}, the \
+            "the holder came to rest {what} within {bound:?}: its row counters last read {now} \
+             and {why} (supervisor {}, write ops in flight on a target: {last_inflight}, \
+             build/swap write phases in flight: {last_build_writes}, the \
              saved position covers the source position: {floor_covers_head}; saved row {}, \
              source position {head}, between them: {}); log tail:\n{}",
             if off_leg { "off" } else { "on" },
@@ -9654,6 +9710,14 @@ fn rest_evidence_line(
         .iter()
         .find(|x| x.name == "lazyview_views_building" || x.name == "views_building")
         .map_or_else(|| "<absent>".to_string(), |x| x.value.to_string());
+    // #593: the build/swap witness the bar now requires of both arms. `<absent>` says an engine
+    // older than the gauge — the state the #593 red measures — and is visible here, not silently
+    // treated as zero, in the line a passing leg writes.
+    let build_writes = s
+        .samples
+        .iter()
+        .find(|x| x.name == "lazyview_build_writes_in_flight" || x.name == "build_writes_in_flight")
+        .map_or_else(|| "<absent>".to_string(), |x| x.value.to_string());
     let pos = |p: &lazyview::binlog::Position| format!("{}:{}", p.file, p.pos);
     let (arm, claim) = if off_leg {
         (
@@ -9661,7 +9725,7 @@ fn rest_evidence_line(
             format!(
                 "the floor claim: saved row {}, head {}, between them {} (read fresh every poll), \
                  and the holders of the floor read lag_bytes_held={held}, \
-                 views_building={building}",
+                 views_building={building}, build_writes={build_writes}",
                 floor.map_or_else(|| "<unread>".to_string(), |(p, _)| pos(p)),
                 pos(head),
                 floor.map_or_else(|| "<unread>".to_string(), |(_, c)| c.to_string()),
@@ -9672,7 +9736,8 @@ fn rest_evidence_line(
             "on",
             format!(
                 "the write-pool gauge: ops in flight Some({}) with lag_bytes_held={held}, \
-                 views_building={building} (#581's rule; the saved row is not consulted on this arm)",
+                 views_building={building}, build_writes={build_writes} (#581's rule with the \
+                 #593 build/swap population; the saved row is not consulted on this arm)",
                 inflight.unwrap_or(u64::MAX)
             ),
         )
@@ -9726,12 +9791,17 @@ enum RestStep {
 /// dedup id (`FloorPin::Dedup`) and a building version (`FloorPin::Building`, published as
 /// `views_building`). Off mode has no detached writer to slip past the pins either: `lag_service`
 /// claims only when a supervisor exists (`src/engine/lag.rs:1853-1856`) and the sweep driver task
-/// only reads (`src/engine/sweep.rs:141`). The one window invisible to *both* arms is a routine
-/// full-mode rebuild: `build_task` holds no write permit even when the supervisor runs
-/// (`src/engine/build.rs:175`), so the gauge is blind to it too — equal strength, and none of the
-/// scenario's `CHAOS_VIEWS` is a full-mode view. `floor_covers_head` is [`FloorClaim::covers`]:
-/// the floor covers the head when the saved row reached it or every change between the two is one
-/// of the engine's own metadata writes, which by design arm no save of their own (#587).
+/// only reads (`src/engine/sweep.rs:141`). #587 restated this with the one window *invisible to
+/// both arms* named: a build writes on connections of its own (`build_task` holds no write permit,
+/// `mv::fill` and the swaps never pass `admit_write`), so the pool gauge was blind to it and the
+/// on arm could declare rest over a build mid-write. #593 closed that window for both arms at
+/// once: `build_writes` is `lazyview_build_writes_in_flight` — one hold per build/swap write
+/// phase from the build's admission to its last rename (`Metrics::hold_build_writes`) — and a
+/// scrape showing a phase alive is NOT rest on either arm, whichever population a pool gauge
+/// happens to cover. `floor_covers_head` is [`FloorClaim::covers`]: the floor covers the head when
+/// the saved row reached it or every change between the two is one of the engine's own metadata
+/// writes, which by design arm no save of their own (#587).
+#[allow(clippy::too_many_arguments)]
 fn rest_step(
     off_leg: bool,
     inflight: Option<u64>,
@@ -9739,6 +9809,7 @@ fn rest_step(
     floor_covers_head: bool,
     lag_bytes_held: u64,
     views_building: u64,
+    build_writes: u64,
 ) -> RestStep {
     if off_leg {
         if inflight.is_some() {
@@ -9761,6 +9832,11 @@ fn rest_step(
             )
         } else if views_building > 0 {
             RestStep::Waiting("a version is building (it pins the floor at its start)")
+        } else if build_writes > 0 {
+            RestStep::Waiting(
+                "a build or swap of the instance holds a write phase (its shadow DDLs, fill or \
+                 rename run on connections of their own — #593)",
+            )
         } else {
             RestStep::Rest
         }
@@ -9771,6 +9847,15 @@ fn rest_step(
                  unmeasured, not zero (#581, #587)",
             ),
             Some(n) if n >= 1 => RestStep::Waiting("it still holds write op(s) on a target"),
+            // #593: the population the pool gauge has never seen — a build is filling its shadow
+            // or a swap is renaming, on connections of their own, holding no permit. The row
+            // counters cannot cover this: the fill charges them per chunk, so between chunks (and
+            // across the whole shadow DDL, seed and read phase) they stand still while statements
+            // are still coming.
+            Some(_) if build_writes > 0 => RestStep::Waiting(
+                "a build or swap of the instance holds a write phase (its shadow DDLs, fill or \
+                 rename run on connections of their own — #593)",
+            ),
             Some(_) if !rows_still => RestStep::Waiting("its row counters moved"),
             Some(_) => RestStep::Rest,
         }
@@ -9790,7 +9875,7 @@ fn chaos_selftest_rest_step_arms_never_substitute() {
     // this is the exact hole #581 closed and #587 refuses to reopen.
     assert!(
         matches!(
-            rest_step(false, None, true, true, 0, 0),
+            rest_step(false, None, true, true, 0, 0, 0),
             RestStep::Mismatch(_)
         ),
         "None read as rest on the supervisor-on arm"
@@ -9798,55 +9883,86 @@ fn chaos_selftest_rest_step_arms_never_substitute() {
     // An admitted op that has charged nothing yet (reading the target, building its diff) is the
     // #565 half-run: quiet counters must not call it rest.
     assert!(matches!(
-        rest_step(false, Some(1), true, true, 0, 0),
+        rest_step(false, Some(1), true, true, 0, 0, 0),
         RestStep::Waiting(_)
     ));
     assert!(matches!(
-        rest_step(false, Some(2), true, true, 0, 0),
+        rest_step(false, Some(2), true, true, 0, 0, 0),
         RestStep::Waiting(_)
     ));
     // Moved counters are never rest, whatever the gauge says.
     assert!(matches!(
-        rest_step(false, Some(0), false, true, 0, 0),
+        rest_step(false, Some(0), false, true, 0, 0, 0),
         RestStep::Waiting(_)
     ));
-    // The one rest shape: no op holds a pool permit, counters still.
-    assert_eq!(rest_step(false, Some(0), true, true, 0, 0), RestStep::Rest);
+    // #593: the population the pool gauge is blind to. A build holding a write phase while the
+    // pool reads empty and the counters stand still (between the fill's chunks, or across its
+    // shadow DDL / seed / read phase — exactly when the row counters have charged nothing) is the
+    // rest claim the frozen scenario's bar was shown and passed; it must refuse.
+    assert!(matches!(
+        rest_step(false, Some(0), true, true, 0, 0, 1),
+        RestStep::Waiting(_)
+    ));
+    assert!(matches!(
+        rest_step(false, Some(0), true, true, 0, 0, 3),
+        RestStep::Waiting(_)
+    ));
+    // It refuses even beside a Mismatch-adjacent shape: the pool gauge still answers (Some(0)),
+    // the build says no rest.
+    assert!(matches!(
+        rest_step(false, Some(0), false, true, 0, 0, 2),
+        RestStep::Waiting(_)
+    ));
+    // The one rest shape: no op holds a pool permit, no build/swap phase is held, counters still.
+    assert_eq!(
+        rest_step(false, Some(0), true, true, 0, 0, 0),
+        RestStep::Rest
+    );
 
     // --- supervisor off: the floor claim replaces the gauge; this is None-as-zero's opposite. ---
     // Quiet counters alone are the pre-#581 lie: the save (the delivery floor) must have landed.
     assert!(matches!(
-        rest_step(true, None, true, false, 0, 0),
+        rest_step(true, None, true, false, 0, 0, 0),
         RestStep::Waiting(_)
     ));
     // Keys owed to a behind target mean a retry is armed or mid-retry, and its pins hold the
     // floor: not rest.
     assert!(matches!(
-        rest_step(true, None, true, true, 1, 0),
+        rest_step(true, None, true, true, 1, 0, 0),
         RestStep::Waiting(_)
     ));
     // A version building pins the floor at its start: not rest.
     assert!(matches!(
-        rest_step(true, None, true, true, 0, 1),
+        rest_step(true, None, true, true, 0, 1, 0),
         RestStep::Waiting(_)
     ));
     // Moved counters are never rest off-mode either.
     assert!(matches!(
-        rest_step(true, None, false, true, 0, 0),
+        rest_step(true, None, false, true, 0, 0, 0),
         RestStep::Waiting(_)
     ));
-    // The off arm's rest shape: floor landed, nothing owed, nothing building, counters still.
-    assert_eq!(rest_step(true, None, true, true, 0, 0), RestStep::Rest);
+    // #593: the build gauge guards the off arm too — belt and braces beside the pins, and the
+    // one claim ("a build/swap of mine is writing") stated the same way on both arms. The shape
+    // is the one `views_building` alone would miss: the phase outlives its version's `next` slot
+    // nowhere today, but the bar must not need that argument to hold.
+    assert!(matches!(
+        rest_step(true, None, true, true, 0, 0, 1),
+        RestStep::Waiting(_)
+    ));
+    // The off arm's rest shape: floor landed, nothing owed, nothing building, no build/swap
+    // phase held, counters still.
+    assert_eq!(rest_step(true, None, true, true, 0, 0, 0), RestStep::Rest);
 
     // --- The arms never substitute: a scrape that contradicts the leg's mode is an error. ---
     // Pool samples while the leg says off: the engines did not start with the leg's mode.
     assert!(matches!(
-        rest_step(true, Some(0), true, true, 0, 0),
+        rest_step(true, Some(0), true, true, 0, 0, 0),
         RestStep::Mismatch(_)
     ));
-    // No samples at all while the leg says on: the gauge arm refuses to guess.
+    // No samples at all while the leg says on: the gauge arm refuses to guess. A held build does
+    // not make the Mismatch a mere wait — the mode itself is contradicted.
     assert!(matches!(
-        rest_step(false, None, true, true, 0, 0),
+        rest_step(false, None, true, true, 0, 0, 1),
         RestStep::Mismatch(_)
     ));
 }
@@ -10073,6 +10189,439 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
             Ok(())
         },
     );
+}
+
+// The strings the red judge (`tmp/lv-worker-fix-593-red-chain.sh`) greps each leg's log for
+// before it will call that leg EXPECTED_FAIL. Pinned here so that rewording the engine line
+// the anchor keys on, or a RED-PROOF clause, is a one-line review-visible edit in one place
+// — and so that drift turns into a loud `FAILED` from the judge, never a silent pass.
+//
+// The anchor is the ROUTINE arm of the same statement pair in `start_build`
+// (src/engine/build.rs): a build of the unchanged live version — which is exactly what a
+// full-mode refresh is — logs `debug!(view = %name, "rebuilding")`, and only a NON-routine
+// build (the first build of a version) logs `info!(…, "building")` with the same field. So
+// the line this scenario waits for is DEBUG-level, and the engine's filter has to be raised
+// for that module (see the `RUST_LOG` override in `ov`); the `building` line the scenario
+// used to key on is emitted once per view at startup and NEVER for the rebuild it is waiting
+// for, which is why every earlier version of this anchor timed out on both trees. Whoever
+// changes either line's text, or the `routine` condition beside them, moves this const.
+const REBUILD_LOG_KEY: &str = "rebuilding view=";
+const RED_RACE: &str = "RED-PROOF (the race half";
+const RED_OFF_ARM: &str = "RED-PROOF (the off-arm half";
+const RED_WITNESS: &str = "RED-PROOF (the witness half";
+
+/// #593, pinned on the write that hid it on main: a build's target writes ARE writes of the
+/// instance even though they hold no supervisor write permit. `build_task` fills its shadow
+/// table and the swap renames it on connections of the task's own — the shadow DDLs, every
+/// chunk of `mv::fill` and the rename never pass `Endpoint::admit_write` — so
+/// `lazyview_supervisor_inflight{pool="write"}`, the gauge the at-rest predicate of #581/#587
+/// trusts, reads empty across the whole phase and a rest proof could be declared over a build
+/// mid-write in BOTH supervisor modes. The scenario gates a real full-mode build in its wide
+/// test-delay window (`LAZYVIEW_TEST_BUILD_DELAY`, the same knob the health and supervisor
+/// suites gate fills with) and asserts what must be true while the phase is held:
+///
+/// * a quiet baseline — the write pool is first warmed by one real permit-taking write (an
+///   `items` row applied online to the incremental companion view `w_lv593_inc`, which
+///   shares no table with the subject), so the blindness is witnessed as the supervisor's
+///   own gauge publishing a zero, not as an absent series; the bar at its normal bound then
+///   passes BEFORE the trigger (the instance really rests when nothing is held). One
+///   base-table write then starts the run's only rebuild: the scenario pins
+///   `LAZYVIEW_FULL_REFRESH_MS=0`, the harness's own convention, so a full-mode view rebuilds
+///   on the flush that sees the change (an engine AS A PROCESS does not inherit it — its
+///   default is a 60 s slot, and `live_begin` starts a whole-version rebuild only once that
+///   slot opens: `full_due`, src/engine/refresh.rs). Nothing writes the base table
+///   again. Its window is anchored on the engine's own line, not on any metric: a build of
+///   the unchanged live version — which a full-mode refresh is — logs
+///   `rebuilding view=w_lv593_union` (`debug!` in `start_build`, src/engine/build.rs, whose
+///   INFO sibling `building` belongs to a NON-routine build and so appears only at startup),
+///   and the gated delay `build_task` sleeps in comes after its slot admission, so the line
+///   proves the task exists and is about to hold its write phase. The scenario raises that
+///   module to DEBUG in the engine's `RUST_LOG` to see it, and requires ZERO such lines
+///   before the trigger (the startup build is not a routine one), so the line it waits for IS
+///   the gated build's. That key exists identically on main
+///   and with the fix, and needs neither the new gauge nor the pool: a red whose only cause
+///   were a metric name missing from `/metrics` would prove the test depends on the gauge,
+///   not that main's rest predicate is wrong;
+/// * THE RACE (this leg's red on main): [`wait_at_rest_arm_now`] — the bar asked
+///   `are you at rest RIGHT NOW`, with no applied-catch-up wait (a gated phase legitimately
+///   withholds catch-up; waiting for it first would sleep through the phase and let the
+///   predicate answer after the fact) — with a bound ending well before the delay releases
+///   must REFUSE while the phase is held — on main it returns `Ok`, which is the defect:
+///   the bar's own polls saw the pool quiet and the row counters still
+///   (they charge per chunk, so between chunks they stand still across the whole shadow DDL,
+///   seed and read phase) and called it rest over an admitted build. The failure message
+///   names the held phase and what the instance's own build-write counter read at the anchor
+///   (0, absent from `/metrics` on main); that counter is only the OBSERVATION — the
+///   assertion never requires it to be anything for the red to fire, so a hypothetical main
+///   that published the gauge but kept `rest_step` blind to it would fail here exactly the
+///   same. With the fix the refusal comes from `rest_step` itself, and its ensure line must
+///   print `build/swap write phases in flight: 1` on BOTH legs (on main that number is
+///   always 0: the bar refused, if at all, without ever seeing the population — the off leg's
+///   red on main is this witness clause, because main's off arm already blocks through the
+///   building pin, which predates #593 and is kept as a witness, not as the subject); on the
+///   on leg the refusal's own reason must additionally name the #593 hold;
+/// * the writes themselves: the shadow table of the gated fill is caught holding rows, so the
+///   refusal was about a phase that writes, not a flag;
+/// * convergence — after the build completes, the same bar at its normal bound passes on the
+///   leg's arm, and the view equals its oracle (the same call that refused mid-write must
+///   PASS once the phase ends, or the bar would just be a hang).
+#[test]
+fn chaos_build_write_phase_blocks_rest() {
+    scenario("chaos_build_writes_rest", |ctx| async move {
+        let db = ctx.new_db("bwr").await?;
+        setup_soak(&db, ctx.sub_seed("bwr"), Sizes::tiny()).await?;
+        // A full-mode view (UNION: the `w_union_kinds` shape) whose definition carries the
+        // delay marker: `LAZYVIEW_TEST_BUILD_DELAY` sleeps inside every build whose
+        // definition contains it, between the slot admission and the fill — exactly where
+        // #593's hold begins, so the window IS the held phase. 20 s: longer than the refusal
+        // bound below, shorter than the convergence waits.
+        let spec = ViewSpec::new(
+            "w_lv593_union",
+            Kind::Full,
+            "SELECT 'e' AS src, e.id AS id FROM entities e WHERE e.id % 2 = 0
+             UNION SELECT 't', e.id FROM entities e WHERE e.id % 3 = 0 /* lv593 */",
+        );
+        // The witness companion: an INCREMENTAL view over `items` (the `item_totals` shape).
+        // Its online apply is the scenario's pool-warming write (#581's fence population):
+        // the increment reaches the target through `Endpoint::admit_write`, which brings the
+        // write pool's series up — without a population the on-arm bar could only ever
+        // learn the series is ABSENT, never witness the #593 blindness as it really is: the
+        // supervisor's own gauge reading a published ZERO while the instance writes. It
+        // shares no table with the full-mode view, so the gated rebuild and its work never
+        // overlap, and it never reaches `build_task` after the startup save.
+        let inc = ViewSpec::new(
+            "w_lv593_inc",
+            Kind::Incremental,
+            "SELECT entity_id, SUM(qty) AS total FROM items GROUP BY entity_id",
+        );
+        // Enough fill rows to catch mid-statement: `LAZYVIEW_WRITE_BATCH_ROWS=1` makes every
+        // chunk one statement of its own, so the shadow grows row by row for a second or two
+        // after the delay releases, and the shadow poll below cannot miss it. (The soak
+        // schema's `entities` is the parent of items/links/entity_refs; fresh ids above the
+        // seed's copy children to nothing, and 8 × 2⁹ stays inside INT.)
+        let mut c = db.conn().await?;
+        for _ in 0..9 {
+            let max: Option<i64> = c.query_first("SELECT MAX(id) FROM entities").await?;
+            let max = max.context("the soak seeded no entities to grow from")?;
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO entities (id, grp, created_at)
+                     SELECT id + {max}, grp, created_at FROM entities"
+                ),
+            )
+            .await?;
+        }
+        ensure_lazyview_table(&mut c).await?;
+        add_views(&mut c, &[spec.clone(), inc.clone()]).await?;
+        // The oracle view `_oracle_w_lv593_union` (the same SELECT as a plain view) is what
+        // the convergence check below reads: `add_views` registers the materialized view
+        // only, so the oracle is installed here, from the same connection.
+        oracle::install_oracle(&mut c, &spec).await?;
+        c.disconnect().await.ok();
+        let mut ov: Vec<(&str, &str)> = vec![
+            ("LAZYVIEW_TEST_BUILD_DELAY", "lv593:20000"),
+            ("LAZYVIEW_WRITE_BATCH_ROWS", "1"),
+            // Rebuild the full-mode view on the flush that sees its base change. This is the
+            // harness convention (`test_full_refresh_ms`, default 0, which `Ctx::start_engine`
+            // hands an in-process engine) but an engine AS A PROCESS does not inherit it: the
+            // child's own `LAZYVIEW_FULL_REFRESH_MS` default is 60 s (src/config.rs), and
+            // `live_begin` starts a whole-version rebuild only once that slot opens
+            // (`full_due`, src/engine/refresh.rs) — so with the default the trigger write below
+            // left the view stale for a minute and the gated build was never born. Same reason
+            // `tests/supervisor.rs` and `tests/cte.rs` pass `0` themselves. Nothing writes
+            // `entities` again before the convergence bar, so no rebuild is owed that the bar
+            // must wait out.
+            ("LAZYVIEW_FULL_REFRESH_MS", "0"),
+            // The anchor line is DEBUG-level (the `routine` arm of `start_build`'s pair — see
+            // `REBUILD_LOG_KEY`), and `EngineProc` builds the child's `RUST_LOG` from the
+            // TEST's own `LAZYVIEW_TEST_LOG` (default `lazyview=info,warn`): a scenario that
+            // waits for a DEBUG line has to raise the module itself, not hope the leg runs
+            // with a loud filter. `lazyview::health=info` stays because
+            // `EngineProc::health_addr` reads the bound port back from that line, exactly as
+            // the harness appends it (tests/common/engineproc.rs).
+            (
+                "RUST_LOG",
+                "lazyview=info,warn,lazyview::engine::build=debug,lazyview::health=info",
+            ),
+        ];
+        // The leg's mode is the harness's (`LAZYVIEW_SUPERVISOR` is forwarded to every engine by
+        // the harness); the arm below is the arm the engine really runs, and an explicit `off`
+        // here says so in the scenario itself. Anything else (adaptive, the CI default when
+        // unset, or fixed) is the on arm: it has the write pool.
+        let off_leg = std::env::var("LAZYVIEW_SUPERVISOR")
+            .map(|v| v.eq_ignore_ascii_case("off"))
+            .unwrap_or(false);
+        if off_leg {
+            ov.push(("LAZYVIEW_SUPERVISOR", "off"));
+        } else {
+            // The on leg states its mode rather than inheriting it: `fixed` is the
+            // supervisor WITH the write pool the #581 arm trusts (adaptive is unimplemented
+            // and falls back to fixed anyway). The warm-up write below then proves the
+            // pool's series really populate — the #593 blindness is witnessed as the
+            // supervisor's own gauge publishing a zero, not as an absent series.
+            ov.push(("LAZYVIEW_SUPERVISOR", "fixed"));
+        }
+        let mut a = EngineProc::start(&ctx, &db, &ov).await?;
+        a.wait_startup(t_ready()).await?;
+        // Wait for the STARTUP-save build of the subject view to complete on the engine's
+        // own word: `live view=<name>` is the completion line of a swap-in. Nothing is
+        // measured before it, so the routine-rebuild count the anchor takes next starts from
+        // a settled engine and the gated build's line is the only one it can see.
+        let lkey = format!("live view={}", spec.name);
+        wait_until(
+            "the startup build to complete (`live view=` line)",
+            Duration::from_secs(120),
+            || async { Ok(std::fs::read_to_string(&a.log_path)?.contains(lkey.as_str())) },
+        )
+        .await?;
+        // Warm the write pool before measuring anything: one fresh `items` row goes to
+        // `w_lv593_inc` through the supervisor's own write permit (online apply), registering
+        // and populating the pool's series. The baseline bar then proves the pool reads a
+        // published zero at rest — and its applied-position wait doubles as the proof that
+        // this very write went through the fence. The id is above the seed's items and the
+        // row belongs to no other view.
+        let mut c = db.conn().await?;
+        exec(
+            &mut c,
+            "INSERT INTO items (id, entity_id, grp, qty, price, label)
+             VALUES (999001, 1, 1, 5, 9.99, 'warm593')",
+        )
+        .await?;
+        c.disconnect().await.ok();
+        // Quiet baseline: the bar at its normal bound must PASS before anything is held —
+        // the instance really rests when idle, so the mid-write refusal below is a verdict
+        // about the held phase and not a bar that never rests.
+        let quiet = wait_at_rest_arm(&db, &a, off_leg, "before the gated rebuild").await?;
+        ctx.log(format!(
+            "quiet baseline: pool {:?}, build_writes_in_flight {} (supervisor {})",
+            quiet.write_ops_in_flight(),
+            quiet.build_writes_in_flight(),
+            if off_leg { "off" } else { "on" },
+        ));
+        // The anchor key: `start_build` logs the start of a build of the UNCHANGED live
+        // version — which a full-mode refresh is — as `debug!(view = <name>, "rebuilding")`
+        // (src/engine/build.rs, the `routine` arm; the INFO `building` line beside it belongs
+        // to a NON-routine build, so it appears once per view at startup and never for the
+        // rebuild this scenario waits for: keying on it is why every earlier anchor timed
+        // out). The line is logged by the loop right after the task is spawned, and the
+        // gated delay `build_task` sleeps in comes after its slot admission, so the window
+        // this opens is the phase the bar must refuse. The engine's own log exists on main
+        // and with the fix and needs no metric.
+        let bkey = format!("{REBUILD_LOG_KEY}{}", spec.name);
+        let logged = || -> Result<usize> {
+            Ok(std::fs::read_to_string(&a.log_path)
+                .with_context(|| format!("read {}", a.log_path.display()))?
+                .matches(bkey.as_str())
+                .count())
+        };
+        // No routine rebuild may have happened before the trigger: the startup build is not
+        // one (it is a version's first build), and the warm-up write touches only the
+        // incremental companion's table. If this ever reads otherwise, the "second line"
+        // this leg waits for would not be the gated build's, and everything below it would
+        // be measuring somebody else's write phase.
+        let baseline = logged()?;
+        ensure!(
+            baseline == 0,
+            "{} routine rebuild(s) of {} were logged before the trigger write ({bkey:?} in \
+             {}): the scenario needs to own the only rebuild it measures, or the line it \
+             waits for is not the gated build's",
+            baseline,
+            spec.name,
+            a.log_path.display()
+        );
+        // The trigger: one plain write to the full-mode view's base table. The flush that
+        // sees it starts the whole-version rebuild (the run's cadence is 0 — see the `ov`
+        // comment); nothing else writes `entities` from here, so this is the run's only
+        // measured rebuild and the convergence bar owes nothing beyond it.
+        let mut c = db.conn().await?;
+        let max: i64 = c
+            .query_first("SELECT COALESCE(MAX(id), 0) FROM entities")
+            .await?
+            .unwrap_or(0);
+        let mut vals = String::new();
+        for k in 1..=3 {
+            if !vals.is_empty() {
+                vals.push_str(", ");
+            }
+            vals.push_str(&format!("({}, 1, '2026-01-01 00:00:00.000000')", max + k));
+        }
+        exec(
+            &mut c,
+            &format!("INSERT INTO entities (id, grp, created_at) VALUES {vals}"),
+        )
+        .await?;
+        c.disconnect().await.ok();
+        let t0 = Instant::now();
+        wait_until(
+            "the gated rebuild to log its start (the first `rebuilding view=` line)",
+            Duration::from_secs(30),
+            || async { Ok(logged()? > baseline) },
+        )
+        .await?;
+        let started = t0.elapsed();
+        // The observation, not a precondition: what the #593 counter reads inside the
+        // window. On main the series is absent and this reads 0; nothing asserted below
+        // depends on it. (The startup-save build's delay already elapsed, so any build
+        // logging right now is the triggered one.)
+        let (_, s) = a
+            .wait_scrape(
+                Duration::from_secs(10),
+                "a scrape inside the gated write window",
+                |_| true,
+            )
+            .await?;
+        let observed_holds = s.build_writes_in_flight();
+        ctx.log(format!(
+            "gated rebuild caught in its write window: `rebuilding` logged {started:?} after \
+             the trigger, pool {:?}, views_building {}, build_writes_in_flight reads \
+             {observed_holds} (0 on main, where the series is absent — the red is the bar \
+             call below, not this number) (supervisor {})",
+            s.write_ops_in_flight(),
+            s.gauge("views_building"),
+            if off_leg { "off" } else { "on" },
+        ));
+        // THE RACE assertion, and the on-leg red on main: a bar that trusts the pool gauge
+        // has nothing left to look at here — the pool is quiet, the row counters cannot move
+        // (the build is asleep before its first statement) — so main's predicate returns Ok,
+        // declaring rest over an admitted build whose next acts are DDLs and fill chunks on a
+        // target connection of its own. 5 s ends a quarter of the way into the still-held
+        // 20 s delay, so the refusal (required below) is the predicate's verdict; the
+        // scenario ends by running the same bar at its normal bound and requiring it to PASS.
+        let refused = wait_at_rest_arm_now(
+            &db,
+            &a,
+            off_leg,
+            Duration::from_secs(5),
+            "while its gated build held a write phase",
+        )
+        .await;
+        // The label states what THIS leg measures, so the run log names the half next to
+        // the result: on the on leg main's red is the race (the bar declares rest over an
+        // admitted build); on the off leg main's red is the witness (it refuses through the
+        // pre-#593 building pin, so an Ok here means even the pin missed the running build,
+        // and the designed-off failure is the refusal line below reading `phases: 0`).
+        let race_label = if off_leg {
+            format!("{RED_OFF_ARM}: even the building pin let a running build rest)")
+        } else {
+            format!("{RED_RACE}: rest was DECLARED over the gated build)")
+        };
+        ensure!(
+            refused.is_err(),
+            "{race_label}. {} was admitted to its slot and still held the write phase (`{}' \
+             logged {started:?} after the trigger, pool {:?} on the rest scrape, and the bar \
+             itself only answers Ok after three polls with the row counters standing still — \
+             the shape of a fill between its chunks), yet wait_at_rest_arm_now returned \
+             Ok: {ok_desc}. The instance's own build-write counter read {observed_holds} — \
+             on main the series is absent from /metrics, which is how the phase hid; nothing \
+             in this assertion depends on that number, so a main that published the gauge yet \
+             still let `rest_step` run during a held phase would fail here exactly the same.",
+            spec.name,
+            bkey,
+            s.write_ops_in_flight(),
+            ok_desc = match refused.as_ref().ok() {
+                Some(s) => format!(
+                    "applied {:?} with build_writes {} on the rest scrape",
+                    s.applied_position(),
+                    s.build_writes_in_flight()
+                ),
+                None => "impossible".to_string(),
+            },
+        );
+        let msg = refused
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "wait_at_rest_arm_now returned Ok".to_string());
+        // Both legs must have SEEN the held phase on the bar's own numbers: the refusal line
+        // prints the gauge per poll. On main the series is absent, the number is 0, and this
+        // is red in either mode — the bar cannot prove what it never measured.
+        ensure!(
+            msg.contains("build/swap write phases in flight: 1"),
+            "{RED_WITNESS}{}): the refusal did not witness the held build/swap \
+             phase (the ensure line read {msg}): the bar refused, but not because it saw the \
+             #593 population count the build — on main the gauge is absent from /metrics, so \
+             the count prints 0 even when the off arm's building pin refused",
+            if off_leg {
+                ", the off leg's red on main"
+            } else {
+                ""
+            }
+        );
+        if !off_leg {
+            ensure!(
+                msg.contains("build or swap of the instance holds a write phase"),
+                "the on-arm refusal did not name the #593 hold as its reason: {msg}"
+            );
+        }
+        // The phase WRITES: after the delay releases, the fill runs statement by statement
+        // into the shadow table; catch it holding rows before the swap renames it away.
+        let shadow = format!("{}__lv_new", spec.name);
+        wait_until(
+            "the shadow table of the gated fill to hold rows",
+            t_catchup(),
+            || async {
+                let mut c = db.conn().await?;
+                let exists: Option<i64> = c
+                    .query_first(format!(
+                        "SELECT COUNT(*) FROM information_schema.tables WHERE \
+                             table_schema = DATABASE() AND table_name = {}",
+                        q(&shadow)
+                    ))
+                    .await?;
+                let n = if exists.unwrap_or(0) > 0 {
+                    c.query_first(format!("SELECT COUNT(*) FROM {}", ident(&shadow)))
+                        .await?
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                c.disconnect().await.ok();
+                Ok(n > 0)
+            },
+        )
+        .await?;
+        // Convergence: the build completes, the view serves, and the SAME bar at its normal
+        // bound must now pass on the leg's arm — the mid-write refusal was a verdict about
+        // the held phase, not a bar that simply never rests.
+        a.wait_ready(t_ready()).await?;
+        let rested = wait_at_rest_arm(&db, &a, off_leg, "after its gated build completed").await?;
+        ctx.log(format!(
+            "rest declared after the gated build: build_writes_in_flight back at {}, pool \
+             {:?} (supervisor {})",
+            rested.build_writes_in_flight(),
+            rested.write_ops_in_flight(),
+            if off_leg { "off" } else { "on" },
+        ));
+        // And the write the bar guarded produced the right table: the fill's rows are exactly
+        // the oracle's.
+        let mut c = db.conn().await?;
+        let got = oracle::fetch(&mut c, &format!("SELECT * FROM {}", ident(&spec.name))).await?;
+        let want = oracle::fetch(
+            &mut c,
+            &format!("SELECT * FROM {}", ident(&format!("_oracle_{}", spec.name))),
+        )
+        .await?;
+        c.disconnect().await.ok();
+        ensure!(
+            !got.rows.is_empty(),
+            "the gated build swapped in an empty table: {} oracle rows, {} MV rows",
+            want.rows.len(),
+            got.rows.len()
+        );
+        let (mut g, mut w) = (got.rows.clone(), want.rows.clone());
+        g.sort();
+        w.sort();
+        ensure!(
+            g == w,
+            "the gated build's table does not equal its oracle ({} vs {} rows): #593's bar \
+             refused rest while the fill wrote, and the fill it guarded wrote the wrong rows",
+            got.rows.len(),
+            want.rows.len()
+        );
+        a.stop()?;
+        Ok(())
+    });
 }
 
 /// Every MV table of `specs` on the `source` target, read the way the oracle reads one
