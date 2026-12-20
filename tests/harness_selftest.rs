@@ -14,8 +14,9 @@ use anyhow::{bail, ensure, Context, Result};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    counters_since, judge_engines, percentiles, scan_warn_text, scan_warns, slope_kib_per_hour,
-    unexpected_warns, unix_now, Attribution, Check, EngineMem, Heap, Report, RssTrend, SourceLoss,
+    converge_within, counters_since, full_mode_views, judge_engines, percentiles, scan_warn_text,
+    scan_warns, slope_kib_per_hour, unexpected_warns, unix_now, wait_full_mode_converged,
+    Attribution, Check, EngineMem, Heap, Report, RssTrend, SourceLoss,
 };
 use common::soakengine::{reading_of, Shipped, SoakEngine, ViewsNow};
 use common::workload::{
@@ -697,6 +698,77 @@ fn selftest_soak_engines_run_production_defaults() {
     assert_eq!(
         short.full_refresh_interval,
         Duration::from_millis(test_full_refresh_ms())
+    );
+}
+
+/// The soak's wait for a view in `full` mode, against a real server and an engine with a full-refresh
+/// interval of its own (20 s, the test's short setting for the cadence the wait is measured against):
+/// a view that is provably behind after the catch-up fails a bound below the interval, and equals its
+/// oracle within the engine's own bound, the interval plus its stall bound. Without the first half, a
+/// wait that passed on anything would look the same.
+#[test]
+fn selftest_soak_full_mode_view_converges_within_its_interval() {
+    scenario(
+        "selftest_soak_full_mode_view_converges_within_its_interval",
+        |ctx| async move {
+            let db = ctx.new_db("self_soak_full").await?;
+            let mut c = db.conn().await?;
+            exec(&mut c, "CREATE TABLE fa (id INT PRIMARY KEY, v INT)").await?;
+            exec(&mut c, "CREATE TABLE fb (id INT PRIMARY KEY, v INT)").await?;
+            exec(&mut c, "INSERT INTO fa VALUES (1, 1)").await?;
+            let specs = [ViewSpec::new(
+                "sf_union",
+                Kind::Full,
+                "SELECT 'a' AS src, id, v FROM fa UNION SELECT 'b', id, v FROM fb",
+            )];
+            let interval = Duration::from_secs(20);
+            let every = interval.as_millis().to_string();
+            let (mut eng, _) = start_engine_with_views::<Engine>(
+                &ctx,
+                &db,
+                &specs,
+                &[("LAZYVIEW_FULL_REFRESH_MS", every.as_str())],
+            )
+            .await?;
+            ensure!(
+                SoakEngine::full_refresh_interval(&eng) == interval,
+                "the wait reads the engine's own interval"
+            );
+            ensure!(
+                full_mode_views(&db).await?.contains("sf_union"),
+                "the premise: the engine keeps sf_union in full mode"
+            );
+            let targets = std::collections::HashMap::new();
+            // A first change: its rebuild may be due at once, and it opens the interval.
+            exec(&mut c, "INSERT INTO fb VALUES (1, 1)").await?;
+            eng.catch_up(&mut c, t_catchup(), 2).await?;
+            wait_full_mode_converged(&mut eng, &db, &targets, &specs).await?;
+            // A second one, inside the interval of the rebuild that just went live.
+            let opened = Instant::now();
+            exec(&mut c, "INSERT INTO fa VALUES (2, 2)").await?;
+            eng.catch_up(&mut c, t_catchup(), 2).await?;
+            let behind = check_views(&db, &specs).await.is_err();
+            ensure!(
+                behind,
+                "the premise: right after the catch-up the full-mode view is behind \
+                 ({:?} after the change, interval {interval:?})",
+                opened.elapsed()
+            );
+            let red = converge_within(&mut eng, &db, &targets, &specs, Duration::from_secs(1))
+                .await
+                .expect_err("a bound below the interval cannot see the rebuild");
+            let red = format!("{red:#}");
+            ensure!(red.contains("not converged within"), "{red}");
+            let green = wait_full_mode_converged(&mut eng, &db, &targets, &specs).await?;
+            ensure!(green.took <= green.bound, "{green}");
+            check_views(&db, &specs).await?;
+            ctx.log(format!(
+                "full-mode view: red with a 1 s bound, then {green}, {:?} after the change",
+                opened.elapsed()
+            ));
+            eng.stop().await?;
+            Ok(())
+        },
     );
 }
 

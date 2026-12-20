@@ -103,6 +103,9 @@ pub trait SoakEngine: Sized + Send + Sync {
     fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> impl Future<Output = Result<Self>> + Send;
     fn log_path(&self) -> &Path;
     fn target_timeout(&self) -> Duration;
+    /// `LAZYVIEW_FULL_REFRESH_MS` as the engine reads it: how often at most a view in `full` mode is
+    /// rebuilt as a whole while its tables change.
+    fn full_refresh_interval(&self) -> Duration;
     /// Errors when the engine has ended, with how it ended.
     fn check_alive(&mut self) -> Result<()>;
     fn reading(&mut self) -> impl Future<Output = Result<Reading>> + Send;
@@ -203,6 +206,10 @@ impl SoakEngine for Engine {
 
     fn target_timeout(&self) -> Duration {
         self.cfg.target_timeout
+    }
+
+    fn full_refresh_interval(&self) -> Duration {
+        self.cfg.full_refresh_interval
     }
 
     fn check_alive(&mut self) -> Result<()> {
@@ -373,6 +380,10 @@ impl SoakEngine for Shipped {
 
     fn target_timeout(&self) -> Duration {
         self.cfg.target_timeout
+    }
+
+    fn full_refresh_interval(&self) -> Duration {
+        self.cfg.full_refresh_interval
     }
 
     fn check_alive(&mut self) -> Result<()> {
