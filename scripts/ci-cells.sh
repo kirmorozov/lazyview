@@ -847,7 +847,10 @@ src/lib.rs                               base lts
 # waits for an older snapshot. And so is idx_pg_first_build_waits_for_no_stranger (#819): its subject
 # is the index build of a FIRST build on a PostgreSQL TARGET — the statements the new shadow table
 # receives while an unrelated transaction holds an older snapshot — and a MySQL cell has no PostgreSQL
-# server for it at all, so there it could only print a SKIP that STRICT=idx_ turns red.
+# server for it at all, so there it could only print a SKIP that STRICT=idx_ turns red. And so is
+# idx_pg_late_dup_killed_build_is_not_a_failure (#809): its subject is the `42P07` a
+# `CREATE INDEX CONCURRENTLY` meets when the build an engine that died left finished the index first
+# on the TARGET, which needs a PostgreSQL server to be answered at all.
 #
 # The row of #845 below (2026-12-19) is the regression of a production incident, named for that
 # reason. With the source unreachable the flush's first act is its visibility fence, so every turn of
@@ -901,6 +904,7 @@ indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
 indexes             idx_pg_open_snapshot_doubles_the_pause          pg pgall
 indexes             idx_pg_index_ddl_lock_wait_does_not_stall_writes  pg pgall
 indexes             idx_pg_first_build_waits_for_no_stranger        pg pgall
+indexes             idx_pg_late_dup_killed_build_is_not_a_failure   pg pgall
 tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases

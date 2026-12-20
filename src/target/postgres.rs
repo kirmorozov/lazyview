@@ -761,6 +761,14 @@ pub(crate) trait IndexServer: Sync {
         table: &str,
         create: bool,
     ) -> impl Future<Output = Result<Option<(i32, Option<i64>)>>> + Send;
+    /// The indexes the table carries, read again: what an ADD answered "a thing under this name is
+    /// already here" asks for (#809), because only the table says whether the name is OUR finished
+    /// build (no verdict) or somebody else's object (the declaration's verdict).
+    fn current_index_set(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> impl Future<Output = Result<Vec<crate::target::decls::Actual>>> + Send;
 }
 
 impl IndexServer for PgConn {
@@ -817,6 +825,16 @@ impl IndexServer for PgConn {
             .await?;
         row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
     }
+
+    /// The same read the periodic pass makes of this table ([`PgConn::index_set`]), for the one
+    /// question an ADD's duplicate answer raises (#809).
+    async fn current_index_set(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<crate::target::decls::Actual>> {
+        PgConn::index_set(self, schema, table).await
+    }
 }
 
 /// How [`converge_indexes`] sends its statements, which is the one thing the two callers of the same
@@ -858,7 +876,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
     adds: &[crate::target::decls::Wanted],
     form: IndexForm,
 ) -> Result<Vec<crate::target::decls::Refusal>> {
-    use crate::target::decls::{is_mdl_wait, is_refusal, IndexWait, Refusal};
+    use crate::target::decls::{is_duplicate_name, is_mdl_wait, is_refusal, IndexWait, Refusal};
     let concurrent = matches!(form, IndexForm::Concurrently);
     let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
     let online = if concurrent { "CONCURRENTLY " } else { "" };
@@ -890,6 +908,7 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
                 (true, Some(want)) if is_mdl_wait(&e) => e.context(IndexWait {
                     want: want.clone(),
                     holder: holder(false).await,
+                    online_log_full: false,
                 }),
                 _ => e,
             });
@@ -917,7 +936,35 @@ pub(crate) async fn converge_indexes<S: IndexServer>(
             return Err(e.context(IndexWait {
                 want: w.clone(),
                 holder,
+                online_log_full: false,
             }));
+        }
+        // #809 — the name is already here: read OUR table again and decide once, the same rule the
+        // MySQL family's 1061 answer takes. A build this engine no longer remembers (the statement
+        // of an engine killed mid-build, which `CREATE INDEX CONCURRENTLY` leaves on the server as
+        // its process dies) finishes there and answers this pass's statement 42P07: the table
+        // carrying it, valid, is the whole answer, and the declaration is neither failed nor owed.
+        // A name held by another table's object in this schema-wide namespace is NOT in our read,
+        // and falls through to the verdict below, which is also what keeps #624's valid index of
+        // another table out of the drop.
+        if is_duplicate_name(&e) {
+            let now = server.current_index_set(schema, table).await?;
+            if now.iter().any(|a| a.matches(w)) {
+                tracing::info!(
+                    view = %table, index = %w.name,
+                    "the server already carries this index: {} is the memory of a build this \
+                     engine no longer remembers (its process died before it could say so), not a \
+                     verdict on the declaration",
+                    format!("{e:#}")
+                );
+                continue;
+            }
+            tracing::debug!(
+                view = %table, index = %w.name,
+                "the name is taken and our table does not carry this index: {} is the server's \
+                 verdict on this declaration",
+                format!("{e:#}")
+            );
         }
         if !is_refusal(&e) {
             return Err(e);
@@ -4559,6 +4606,33 @@ mod tests {
                 _: bool,
             ) -> Result<Option<(i32, Option<i64>)>> {
                 Ok(Some((4711, Some(120))))
+            }
+
+            /// The table carries what this fake accepted: every `CREATE` it was sent, by name — the
+            /// answer a duplicate ADD re-reads when the server says the name is already here (#809).
+            async fn current_index_set(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Vec<crate::target::decls::Actual>> {
+                Ok(self
+                    .ddl
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|s| {
+                        let start = s.find('"')? + 1;
+                        let end = start + s[start..].find('"')?;
+                        Some(crate::target::decls::Actual {
+                            name: s[start..end].to_string(),
+                            cols: Vec::new(),
+                            unique: s.starts_with("CREATE UNIQUE "),
+                            fulltext: false,
+                            invalid: false,
+                            primary: false,
+                        })
+                    })
+                    .collect())
             }
         }
 
