@@ -144,7 +144,7 @@ impl Fam<'_> {
     async fn set_state(&mut self, u: StateUpdate<'_>) -> Result<()> {
         let label = u.name.to_string();
         match self {
-            Fam::Mysql { conn, .. } => meta::set_state(conn, u)
+            Fam::Mysql { conn, .. } => meta::set_state(MetaConn::Mysql(conn), u)
                 .await
                 .with_context(|| format!("set_state {label}"))?,
             Fam::Pg { client, schema } => postgres::set_state(client, schema, u)
@@ -163,7 +163,7 @@ impl Fam<'_> {
     ) -> Result<()> {
         match self {
             Fam::Mysql { conn, .. } => {
-                meta::serve_rebuild(conn, definition_id, name, targets, served).await?
+                meta::serve_rebuild(MetaConn::Mysql(conn), definition_id, name, targets, served).await?
             }
             Fam::Pg { client, schema } => {
                 postgres::serve_rebuild(client, schema, definition_id, name, targets, served)
@@ -175,7 +175,7 @@ impl Fam<'_> {
 
     async fn mark_all_error(&mut self, reason: &str) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::mark_all_error(conn, reason).await?,
+            Fam::Mysql { conn, .. } => meta::mark_all_error(MetaConn::Mysql(conn), reason).await?,
             Fam::Pg { client, schema } => postgres::mark_all_error(client, schema, reason).await?,
         }
         Ok(())
@@ -188,7 +188,7 @@ impl Fam<'_> {
         error: Option<&str>,
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_last_error(conn, name, target, error).await?,
+            Fam::Mysql { conn, .. } => meta::set_last_error(MetaConn::Mysql(conn), name, target, error).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_last_error(client, schema, name, target, error).await?
             }
@@ -203,7 +203,7 @@ impl Fam<'_> {
         list: &[PendingIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_pending_indexes(conn, name, target, list).await?,
+            Fam::Mysql { conn, .. } => meta::set_pending_indexes(MetaConn::Mysql(conn), name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_pending_indexes(client, schema, name, target, list).await?
             }
@@ -218,7 +218,7 @@ impl Fam<'_> {
         list: &[BuiltIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_built_indexes(conn, name, target, list).await?,
+            Fam::Mysql { conn, .. } => meta::set_built_indexes(MetaConn::Mysql(conn), name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_built_indexes(client, schema, name, target, list).await?
             }
@@ -233,7 +233,7 @@ impl Fam<'_> {
         list: &[CarryIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_carry_indexes(conn, name, target, list).await?,
+            Fam::Mysql { conn, .. } => meta::set_carry_indexes(MetaConn::Mysql(conn), name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_carry_indexes(client, schema, name, target, list).await?
             }
@@ -248,7 +248,7 @@ impl Fam<'_> {
         list: &[FailedIndex],
     ) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::set_failed_indexes(conn, name, target, list).await?,
+            Fam::Mysql { conn, .. } => meta::set_failed_indexes(MetaConn::Mysql(conn), name, target, list).await?,
             Fam::Pg { client, schema } => {
                 postgres::set_failed_indexes(client, schema, name, target, list).await?
             }
@@ -258,7 +258,7 @@ impl Fam<'_> {
 
     async fn delete_stale_state(&mut self, definition_id: u64, keep: &str) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::delete_stale_state(conn, definition_id, keep).await?,
+            Fam::Mysql { conn, .. } => meta::delete_stale_state(MetaConn::Mysql(conn), definition_id, keep).await?,
             Fam::Pg { client, schema } => {
                 postgres::delete_stale_state(client, schema, definition_id, keep).await?
             }
@@ -268,7 +268,7 @@ impl Fam<'_> {
 
     async fn touch_refreshed(&mut self, names: &[String]) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::touch_refreshed(conn, names).await?,
+            Fam::Mysql { conn, .. } => meta::touch_refreshed(MetaConn::Mysql(conn), names).await?,
             Fam::Pg { client, schema } => postgres::touch_refreshed(client, schema, names).await?,
         }
         Ok(())
