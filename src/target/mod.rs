@@ -499,6 +499,16 @@ pub enum Opts {
     Postgres(String),
 }
 
+impl Opts {
+    /// The family these options connect to.
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            Opts::Mysql(_) => Kind::Mysql,
+            Opts::Postgres(_) => Kind::Postgres,
+        }
+    }
+}
+
 /// Parses a target DSN once: its family and options (`src/engine/startup.rs:581`, at startup).
 /// The MySQL-family parser stays in [`crate::binlog`]: a target DSN is not a replica DSN.
 pub fn opts(dsn: &str) -> Result<(Kind, Opts)> {
