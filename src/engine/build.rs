@@ -9,7 +9,9 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{is_leader_hold, leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
+use crate::engine::lag::{
+    holds_at_read, lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES,
+};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
