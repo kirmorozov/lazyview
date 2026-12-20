@@ -1371,7 +1371,8 @@ async fn check_once<E: SoakEngine>(
     let whole_view_refreshes: u64 = views.iter().map(|v| v.whole_view_refreshes).sum();
     // (5) the counter budget (§4), with the chaos attribution of #266: a stop/crash event of this
     // run may own a `supervisor_zombie_kills` rise, and the row says which one.
-    let counters = counters_since(&eng.reading().await?.counters, &Snapshot::default());
+    let reading = eng.reading().await?;
+    let counters = counters_since(&reading.counters, &Snapshot::default());
     let budget = budget_problems(&counters, attribution, unix_now());
     // (5b) #357: the whole-view rebuild RATE of every `mode = full` view, over the window this
     // check closes. F5 asks whether an incremental view ever rebuilt; this asks the other question,
@@ -1383,10 +1384,12 @@ async fn check_once<E: SoakEngine>(
     // A window with an event, an outage or a restart in it is not judged, and neither is one too
     // quiet to carry a rate.
     //
-    // The flush count comes from the engine's own `Snapshot`, not from [`counters`]: that table is
-    // the seven budget counters the check gates on, and reading a name it does not carry through
-    // [`counter`] answers `0` — which here would have quietly unjudged every window of every run.
-    let flushes = eng.snapshot().flushes;
+    // The flush count comes from the engine's own `Snapshot` (of the same reading as the budget
+    // table), not from [`counters`]: that table is the seven budget counters the check gates on,
+    // and reading a name it does not carry through [`counter`] answers `0` — which here would
+    // have quietly unjudged every window of every run. An engine that runs as a process of its
+    // own reads it from `/metrics`, where it has to be there ([`soakengine::reading_of`]).
+    let flushes = reading.counters.flushes;
     let quiet = writers_running && attribution.outages.iter().all(|o| o.ended.is_some());
     let mut rate_notes: Vec<String> = Vec::new();
     let mut rate_problems: Vec<String> = Vec::new();

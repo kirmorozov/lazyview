@@ -330,6 +330,7 @@ fn counters_of(s: &Scraped) -> Result<Snapshot> {
         };
     }
     Ok(read!(
+        flushes,
         full_rebuilds,
         refresh_errors,
         plans_timed_out,
@@ -457,7 +458,20 @@ impl SoakEngine for Shipped {
             }
             sig.statements = rd.lines();
             if sig.streaming {
-                return Ok(start.elapsed());
+                let elapsed = start.elapsed();
+                if elapsed > rule.floor() {
+                    eprintln!(
+                        "streaming-wait measure [{}]: attached in {elapsed:?} past the {:?} floor \
+                         — {} progress tick(s), at {} stream round(s) and {} re-attach line(s) \
+                         since this wait began (#346: what re-attaching costs this engine)",
+                        self.proc.label,
+                        rule.floor(),
+                        rule.ticks(),
+                        sig.rounds,
+                        sig.statements
+                    );
+                }
+                return Ok(elapsed);
             }
             if let CatchUpVerdict::Failed(why) = rule.sample(Instant::now(), &sig) {
                 bail!(
