@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use mysql_async::prelude::*;
@@ -66,8 +67,10 @@ pub struct Layout {
     /// `+00:00` session (see [`Layout::source_sql`]). Empty when the view has none or one cannot
     /// be read that way.
     pub epoch: Vec<usize>,
-    /// The finished reads of the source ([`Layout::finish`]).
-    pub reads: Reads,
+    /// The finished reads of the source ([`Layout::finish`]), on the heap: the engine's futures
+    /// hold layouts by value, and in line these five lists made each of them 120 bytes larger
+    /// for every layout it holds (a clone shares them).
+    pub reads: Arc<Reads>,
     /// Columns no two rows agree on (positions in `cols`): the unit columns of views with at most
     /// one row per unit, followed by the lineage columns for select/join views whose rows they
     /// identify (see [`ViewPlan::rows_identified`]). Empty when rows have no identity. Rows are
@@ -248,7 +251,7 @@ impl Layout {
     /// Finishes the reads of the source for `plan`, once the layout is known.
     pub fn finish(&mut self, plan: &ViewPlan) {
         let rows = |keyed| plan.rows_template(&self.hidden, &self.epoch, keyed);
-        self.reads = Reads {
+        let mut reads = Reads {
             whole: rows(false),
             keyed: rows(true),
             ..Reads::default()
@@ -256,10 +259,11 @@ impl Layout {
         if streamable(plan, self).is_ok() {
             let (cols, unit) = unit_cols(plan, self);
             let units = |keyed| follow::units(plan, &cols, keyed).template(&[]);
-            self.reads.units = units(false);
-            self.reads.chunk_units = units(true);
-            self.reads.unit = unit;
+            reads.units = units(false);
+            reads.chunk_units = units(true);
+            reads.unit = unit;
         }
+        self.reads = Arc::new(reads);
     }
 
     /// The SELECT that reads the source rows (filtered by a unit predicate): the plan's SELECT
@@ -622,7 +626,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         primary,
         lineage,
         epoch,
-        reads: Reads::default(),
+        reads: Arc::default(),
         identity,
         partial: plan.partial.sets.clone(),
         key_budget: crate::target::MY_KEY_BYTES,

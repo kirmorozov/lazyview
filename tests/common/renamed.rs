@@ -295,7 +295,7 @@ pub fn unrename_plan(db: &Db, mut p: lazyview::analyze::ViewPlan) -> lazyview::a
     p.full_select = p.full_select.as_deref().map(sql);
     let text = format!("CREATE VIEW v AS {}", sql(&p.query.to_string()));
     if let Ok(d) = lazyview::analyze::parse_definition(&text) {
-        p.query = d.query;
+        *p.query = d.query;
     }
     p
 }

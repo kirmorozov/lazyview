@@ -279,7 +279,9 @@ pub struct ViewPlan {
     pub aliases: Vec<AliasPlan>,
     /// The view's SELECT: an incremental plan's flat one, every column that is not in the row
     /// images inlined, ORDER BY and LIMIT only of a top-N view; a full plan's as it was parsed.
-    pub query: Query,
+    /// On the heap, like `lookup_where`: the engine holds a plan by value while it plans one, and
+    /// in line the two trees made the plan about 2 KB larger, and each future holding it too.
+    pub query: Box<Query>,
     /// Per projection item of `query`, the operator's own text where the server names the column
     /// after it.
     pub written: Vec<Option<String>>,
@@ -305,7 +307,7 @@ pub struct ViewPlan {
     /// WHERE of the lookups of the aliases marked `lookup_where`: the view's own without the
     /// subquery predicates (evaluated on the substituted rows instead) and without conjuncts that
     /// keep NULL-extended rows.
-    pub lookup_where: Option<Expr>,
+    pub lookup_where: Option<Box<Expr>>,
     /// The semi-/anti-join subqueries, whose tables are the last aliases.
     pub semis: Vec<SemiJoin>,
     /// Per alias of the FROM clause: its constant filters (aliases past the end have none).
@@ -502,7 +504,7 @@ impl ViewPlan {
             having_sql: text(&s.having),
             window_sql: list(s.named_window.iter().map(|w| w.to_string()).collect())
                 .map(|w| format!("WINDOW {w}")),
-            lookup_where_sql: text(&self.lookup_where),
+            lookup_where_sql: self.lookup_where.as_deref().map(Expr::to_string),
         }
     }
 }

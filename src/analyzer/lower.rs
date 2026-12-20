@@ -147,7 +147,7 @@ fn attach_semis(
     };
     let mut where_ = plan.select().selection.clone().ok_or_else(missing)?;
     // Lookups of the subquery tables evaluate their predicates on the substituted rows.
-    let mut lookup_where = plan.lookup_where.clone().unwrap_or_else(|| where_.clone());
+    let mut lookup_where = plan.lookup_where.as_deref().unwrap_or(&where_).clone();
     let yes = Expr::value(Value::Boolean(true));
     // The subquery's own aliases must not capture the outer expressions filled in (F3).
     let taken: HashSet<String> = b.items.iter().map(|i| i.alias.to_lowercase()).collect();
@@ -234,7 +234,7 @@ fn attach_semis(
     if let SetExpr::Select(s) = plan.query.body.as_mut() {
         s.selection = Some(where_);
     }
-    plan.lookup_where = Some(lookup_where);
+    plan.lookup_where = Some(Box::new(lookup_where));
     plan.sql = Statements::of(plan);
     Ok(())
 }
