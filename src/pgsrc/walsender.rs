@@ -109,7 +109,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::Instant;
 
-use crate::pgsrc::transport::Pending;
+use crate::pgsrc::transport::{ByteProgress, Pending};
 
 /// The read buffer between the socket and the framing reader — the crate's own size (its
 /// `run_on_stream` wraps the stream in a 128 KiB `BufReader`), so batch delivery of WAL messages
@@ -279,6 +279,67 @@ type Wire = BufReader<Box<dyn Stream>>;
 pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
+/// The socket with the session's byte counter on it: every read the session's task takes adds what
+/// the socket handed it, and nothing else touches the counter.
+///
+/// It sits under the TLS upgrade and under the 128 KiB read buffer, which is the point: the framing
+/// reader answers a message only when its last byte has arrived, so a counter taken from the message
+/// layer would move once per message and say nothing about a message that is still coming. Read from
+/// here, the number moves while the bytes do — which is what a consumer parked inside a 60 MiB
+/// `XLogData` needs to tell a slow link from a dead one ([`Walsender::bytes_progress`]).
+///
+/// Cost per read: one relaxed add when the socket gave something, and the two delegated polls
+/// unchanged. No allocation, no copy, and nothing per byte.
+struct CountingStream {
+    inner: Box<dyn Stream>,
+    received: Arc<AtomicU64>,
+}
+
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let ready = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &ready {
+            // `filled` only ever grows across one poll_read, so this is exactly what the socket
+            // handed over — and an Err says nothing about the buffer, so it is not counted.
+            let got = buf.filled().len() - before;
+            if got > 0 {
+                this.received.fetch_add(got as u64, Ordering::Relaxed);
+            }
+        }
+        ready
+    }
+}
+
+impl AsyncWrite for CountingStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// A live walsender session driven by this module's own task. After [`Walsender::connect`] the
 /// session is authenticated and idle at the gate; [`Walsender::simple_query`] runs a statement on
 /// it, [`Walsender::start`] enters the COPY stream, [`Walsender::next`] reads the stream, and
@@ -300,6 +361,10 @@ pub(crate) struct Walsender {
     /// last `XLogData` or `KeepAlive`). Shared because the slot's lag gauge is
     /// `server_wal_end − flushed`, and only this loop hears the server's positions.
     server_wal: Arc<AtomicU64>,
+    /// Bytes the session's socket has read, bumped by [`CountingStream`] on whatever thread the
+    /// session's task runs on. Shared because a consumer that is parked inside one large message
+    /// cannot ask the message layer for progress: [`Walsender::bytes_progress`] hands it out.
+    received: Arc<AtomicU64>,
     /// Signalled with every refund above, waking a producer the budget had parked.
     budget_wake: Arc<Notify>,
     /// See `Worker::parks`; the tests read the same counter the parked loop writes.
@@ -343,6 +408,14 @@ impl Walsender {
         let queued = Arc::new(AtomicU64::new(0));
         let server_wal = Arc::new(AtomicU64::new(0));
         let budget_wake = Arc::new(Notify::new());
+        // The socket goes out counting. Under TLS on purpose: what a session's liveness has to know
+        // is whether the peer is putting anything on the wire, and that question is answered below
+        // the handshake, not inside it.
+        let received = Arc::new(AtomicU64::new(0));
+        let stream = Box::new(CountingStream {
+            inner: stream,
+            received: Arc::clone(&received),
+        });
         #[cfg(test)]
         let parks = Arc::new(AtomicU64::new(0));
 
@@ -400,6 +473,7 @@ impl Walsender {
             queued,
             budget,
             server_wal,
+            received,
             budget_wake,
             #[cfg(test)]
             parks,
@@ -497,6 +571,13 @@ impl Walsender {
             bytes: self.queued.load(Ordering::Relaxed),
             bound: self.budget.max_queued_bytes,
         }
+    }
+
+    /// What the session's socket has received: a handle on the counter [`CountingStream`] bumps per
+    /// read, so a consumer parked inside one large message can still see the message arriving
+    /// ([`crate::pgsrc::transport::ByteProgress`]).
+    pub(crate) fn bytes_progress(&self) -> ByteProgress {
+        ByteProgress::new(Arc::clone(&self.received))
     }
 
     /// Graceful teardown of a started session: the worker writes `CopyDone`, the task finishes,
@@ -2579,6 +2660,60 @@ mod tests {
                 whole.len()
             );
         }
+    }
+
+    /// The byte counter a consumer watches for liveness has to move INSIDE a message, not only when
+    /// one lands. The message layer can say nothing else: a server busy sending one large frame
+    /// sends no heartbeat while it sends it, so at that level a slow link and a dead one are the
+    /// same picture — silence. Half a frame goes onto the socket here and the other half is held
+    /// back: `next()` stays silent, which is the silence an engine's watchdog sees, while
+    /// [`Walsender::bytes_progress`] counts the bytes that did arrive. A counter taken above the
+    /// framing reader would have stayed at zero here and the watchdog would have reconnected a
+    /// stream that was, in fact, mid-message.
+    #[tokio::test]
+    async fn bytes_move_while_a_message_is_half_here() {
+        let cfg = config();
+        let (mut ws, mut server) = connected(&cfg).await;
+        started(&mut ws, &mut server, &cfg).await;
+
+        let progress = ws.bytes_progress();
+        let before = progress.received();
+        let record = insert_record(&[7u8; 8 * 1024]);
+        let whole = xlog_frame(1, 2, &record);
+        let (head, tail) = whole.split_at(whole.len() / 2);
+
+        server.write_raw(head).await;
+        let want = head.len() as u64;
+        let deadline = Instant::now() + WAIT;
+        while progress.received() - before < want {
+            assert!(
+                Instant::now() < deadline,
+                "the counter reached {} of {want} bytes while the message was still arriving: it is \
+                 not counting what the socket handed the session's task",
+                progress.received() - before
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The bytes are there and the message is not: the consumer's view of the session is silence.
+        quiet(&mut ws).await;
+
+        // The rest of the frame arrives, the message completes, and the counter carries its bytes
+        // too — one count of one socket, not two accounts to keep in step.
+        server.write_raw(tail).await;
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Data {
+                payload: Bytes::from(record),
+                start: 1,
+                end: 2,
+            }),
+            "the held-back half completes the message"
+        );
+        assert_eq!(
+            progress.received() - before,
+            whole.len() as u64,
+            "every byte of the message is counted, and nothing else is"
+        );
     }
 
     /// lv-super's condition 2, fourth case: a server that goes away is the caller's

@@ -22,12 +22,16 @@
 //! `visibility_commit_fence_exact`'s load: ten single-row autocommit changes and one XA
 //! transaction under `WIDEN`, checked against the oracle after every change.
 //!
+//! One more test is about the other fence, the zombie fence of a killed target write: the process
+//! list, which that fence trusts, names a killed session until its commit has ended.
+//!
 //! The tests change server globals, so they run one at a time and restore the globals
 //! afterwards.
 
 mod common;
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use common::*;
@@ -761,4 +765,334 @@ fn visibility_fence_per_flavor() {
         ensure_exact(&log, &log_path, &f)?;
         Ok(())
     });
+}
+
+/// The two commits [`visibility_killed_session_is_listed_until_its_commit_ends`] kills.
+const ROLES: [&str; 2] = ["leader", "follower"];
+
+/// The zombie fence's witness (`kill_and_wait`, src/target/mysql.rs): a killed write is over once
+/// `SHOW PROCESSLIST` no longer names its session. A kill closes the session's socket at once, and
+/// a statement past its last kill check still commits, so this holds only while the server lists a
+/// session until its statement has returned. If one left the list earlier, the fence would let the
+/// retry read a target that the killed write has yet to change: a keyless view gets that row twice.
+///
+/// Two autocommit inserts are held inside one group commit, the leader and a follower that joined
+/// it (their transactions are prepared, which is past the last kill check), and both sessions are
+/// killed with the fence's own two statements on the engine's account. Every listing that a read
+/// of the table then proves was taken before the commit must name both sessions, and what the table
+/// holds when a session has left the list is final: a later commit in the same order adds nothing.
+/// MySQL and Percona Server hold a commit for at most 1 s, so a round is repeated until enough
+/// listings fell inside one; MariaDB holds it until a third commit arrives, which the test sends.
+#[test]
+fn visibility_killed_session_is_listed_until_its_commit_ends() {
+    let _serial = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+    scenario(
+        "visibility_killed_session_is_listed_until_its_commit_ends",
+        |ctx| async move {
+            if !opted_in(OPT_IN) {
+                ctx.skip(OPT_IN_SKIP);
+                return Ok(());
+            }
+            let db = ctx.new_db("vis_killed").await?;
+            let mut admin = db.conn().await?;
+            let mariadb = Fences::probe(&mut admin).await?.mariadb;
+            exec(
+                &mut admin,
+                "CREATE TABLE killed (who VARCHAR(10) NOT NULL) ENGINE=InnoDB",
+            )
+            .await?;
+            let hold: &[(&str, &str)] = if mariadb {
+                &[
+                    ("binlog_commit_wait_count", "3"),
+                    ("binlog_commit_wait_usec", "30000000"),
+                ]
+            } else {
+                &[("binlog_group_commit_sync_delay", "1000000")]
+            };
+            let mut listings = 0;
+            for round in 0..10 {
+                exec(&mut admin, "DELETE FROM killed").await?;
+                let mut globals = Globals::set(&mut admin, &db.dsn, hold).await?;
+                let r = killed_commits(&db, mariadb).await;
+                let restored = globals.restore(&mut admin).await;
+                let seen = both(r, restored)?;
+                // Commits become visible in binlog order: whatever the killed sessions had still
+                // to commit is in the table once this later commit is.
+                exec(&mut admin, "INSERT INTO killed VALUES ('after')").await?;
+                let last = committed(&mut admin).await?;
+                ctx.log(format!("round {round}: {seen:?}, committed {last:?}"));
+                for (i, role) in ROLES.iter().enumerate() {
+                    ensure!(
+                        !seen.unlisted[i] || !last[i],
+                        "the {role}'s session had left the process list before its commit: the \
+                         zombie fence would have passed a write still to come ({seen:?})"
+                    );
+                }
+                if last == [true; 2] {
+                    listings += seen.listed;
+                }
+                if listings >= 10 {
+                    return Ok(());
+                }
+            }
+            bail!("only {listings} listings fell between the kill and the commit in 10 rounds")
+        },
+    );
+}
+
+/// Which of [`ROLES`] have a committed row.
+async fn committed(c: &mut Conn) -> Result<[bool; 2]> {
+    let who = rows(c, "SELECT who FROM killed").await?;
+    Ok(ROLES.map(|r| who.iter().any(|w| w[0].as_deref() == Some(r))))
+}
+
+/// What the process list said about the two killed sessions while their commit was outstanding.
+#[derive(Debug, Default)]
+struct Listed {
+    /// Listings after the kill, before the commit, that named both sessions.
+    listed: usize,
+    /// A listing before the commit that did not name the session.
+    unlisted: [bool; 2],
+    /// What the first listing said (command, state) about each session.
+    first: Vec<String>,
+}
+
+/// One round: holds the two commits, kills their sessions, and reads the process list until it
+/// names neither.
+async fn killed_commits(db: &Db, mariadb: bool) -> Result<Listed> {
+    let dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
+        Ok(u) if !u.is_empty() => dsn_with_user(&db.dsn, &u),
+        _ => db.dsn.clone(),
+    };
+    let admin = tokio::sync::Mutex::new(db.conn().await?);
+    let mut fence = connect(&dsn).await?;
+    let mut sessions = [connect(&dsn).await?, connect(&dsn).await?];
+    let ids = [sessions[0].id(), sessions[1].id()];
+    let [leader, follower] = &mut sessions;
+    let insert = |role: &str| format!("INSERT INTO killed VALUES ('{role}')");
+    // The kill takes the sessions' answers, so what each insert returns says nothing: the table does.
+    let writes = async {
+        let first = leader.query_drop(insert(ROLES[0]));
+        let second = async {
+            held(&admin, ids[0], 0).await?;
+            let _ = follower.query_drop(insert(ROLES[1])).await;
+            anyhow::Ok(())
+        };
+        let (_, second) = tokio::join!(first, second);
+        second
+    };
+    let watch = async {
+        held(&admin, ids[0], 0).await?;
+        held(&admin, ids[1], 1).await?;
+        for id in ids {
+            exec(&mut fence, &format!("KILL CONNECTION {id}")).await?;
+        }
+        let state = tokio::sync::Mutex::new((&mut fence, Listed::default()));
+        wait_until(
+            "the process list to name neither killed session",
+            Duration::from_secs(60),
+            || async {
+                let (fence, seen) = &mut *state.lock().await;
+                let list = rows(fence, "SHOW PROCESSLIST").await?;
+                // Read after the list: a row still missing here was not committed at the listing.
+                let done = committed(&mut *admin.lock().await).await?;
+                let row = |id: u32| {
+                    let id = id.to_string();
+                    list.iter().find(|r| r[0].as_deref() == Some(id.as_str()))
+                };
+                let named = ids.map(|id| row(id).is_some());
+                if seen.first.is_empty() {
+                    let cell = |v: &Option<String>| v.clone().unwrap_or_default();
+                    seen.first = ids
+                        .map(|id| match row(id) {
+                            Some(r) => format!("{}: {}", cell(&r[4]), cell(&r[6])),
+                            None => "not listed".into(),
+                        })
+                        .into();
+                }
+                for i in 0..2 {
+                    seen.unlisted[i] |= !named[i] && !done[i];
+                }
+                if named == [true; 2] && done == [false; 2] {
+                    seen.listed += 1;
+                    if mariadb && seen.listed == 10 {
+                        exec(
+                            &mut *admin.lock().await,
+                            "INSERT INTO killed VALUES ('third')",
+                        )
+                        .await?;
+                    }
+                }
+                Ok(named == [false; 2])
+            },
+        )
+        .await?;
+        Ok(state.into_inner().1)
+    };
+    let (w, seen) = tokio::join!(writes, watch);
+    w?;
+    seen
+}
+
+/// Waits until session `id`'s transaction is prepared, i.e. inside its held commit, or its row
+/// (`ROLES[role]`) is committed already: the round then proves nothing and is repeated.
+async fn held(admin: &tokio::sync::Mutex<Conn>, id: u32, role: usize) -> Result<()> {
+    wait_until(
+        &format!("the {}'s commit to be held", ROLES[role]),
+        Duration::from_secs(30),
+        || async {
+            let mut c = admin.lock().await;
+            let status = rows(&mut c, "SHOW ENGINE INNODB STATUS").await?;
+            let text = status
+                .first()
+                .and_then(|r| r[2].clone())
+                .unwrap_or_default();
+            let prepared = text.split("---TRANSACTION").any(|t| {
+                t.contains("ACTIVE (PREPARED)") && t.contains(&format!(" thread id {id}, "))
+            });
+            Ok(prepared || committed(&mut c).await?[role])
+        },
+    )
+    .await
+}
+
+/// The soak finding of 2026-12-20 (48 h run, mysql84): a source DDL drains the dedup core's queue
+/// before it re-plans the view it changed, and the drain runs the due jobs of EVERY view on the
+/// core. Run before the fence, it read the table of another view while a transaction the engine had
+/// already been sent was not visible yet: the group's mark was spent on a read without its rows and
+/// the group stayed missing. So: an INSERT held between the binlog and InnoDB, a DDL on a table its
+/// view does not read, and both views must equal their oracle.
+#[test]
+fn visibility_ddl_drain_is_fenced() {
+    let _serial = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+    scenario("visibility_ddl_drain_is_fenced", |ctx| async move {
+        if !opted_in(OPT_IN) {
+            ctx.skip(OPT_IN_SKIP);
+            return Ok(());
+        }
+        let db = ctx.new_db("vis_ddl").await?;
+        let mut admin = db.conn().await?;
+        let f = Fences::probe(&mut admin).await?;
+        if f.mariadb {
+            // Nothing there holds a commit between the binlog and the engine for a set time.
+            ctx.log("no binlog_group_commit_sync_delay on MariaDB: the window cannot be held open");
+            return Ok(());
+        }
+        exec(
+            &mut admin,
+            "CREATE TABLE ev (entity_id INT NULL, kind VARCHAR(20) NOT NULL, amount DECIMAL(10,2) NULL)",
+        )
+        .await?;
+        let specs = vec![
+            view(),
+            ViewSpec::new(
+                "v_ev",
+                Kind::Incremental,
+                "SELECT kind, entity_id, COUNT(*) AS n, SUM(amount) AS total
+                 FROM ev GROUP BY kind, entity_id",
+            ),
+        ];
+        // The longest delay the server takes: the DDL must reach the engine inside it.
+        let widen = [
+            ("sync_binlog", "0"),
+            ("binlog_group_commit_sync_delay", "1000000"),
+        ];
+        let mut globals = Globals::set(&mut admin, &db.dsn, &widen).await?;
+        let r = ddl_drain_run(&ctx, &db, &specs).await;
+        let restored = globals.restore(&mut admin).await;
+        let log_path = both(r, restored)?;
+        let log = std::fs::read_to_string(&log_path)?;
+        ensure!(
+            log.contains("new column positions, no rebuild"),
+            "the DDL was not answered by the in-place swap this test is about, see {}",
+            log_path.display()
+        );
+        ensure_exact(&log, &log_path, &f)?;
+        Ok(())
+    });
+}
+
+/// The load of [`visibility_ddl_drain_is_fenced`]. The batch window is longer than the commit
+/// delay, so no flush of its own takes the INSERT's marks before the DDL arrives. A try counts only
+/// if the DDL was in the binlog while the INSERT was still invisible; a loaded runner gets more.
+async fn ddl_drain_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path::PathBuf> {
+    const TRIES: usize = 5;
+    let (mut c, mut eng) =
+        start_with(ctx, db, specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "3000")]).await?;
+    exec(&mut c, "CREATE TABLE vis_mark (id INT PRIMARY KEY)").await?;
+    let mut w = db.conn().await?;
+    let mut held = false;
+    for i in 0..TRIES {
+        // Nothing of the engine's own in flight (as in `xa_tail_run`).
+        let mark = marker(&mut c, i).await?;
+        wait_until("the engine to save past the marker", t_catchup(), || {
+            let (db, mark) = (db, mark.clone());
+            async move { Ok(saved_position(db).await?.is_some_and(|p| p >= mark)) }
+        })
+        .await?;
+        let from = server_position(&mut c).await?;
+        // One group whose every amount is NULL, as in the soak, and one whose sum is not.
+        let insert = format!(
+            "INSERT INTO ev (entity_id, kind, amount) VALUES \
+             ({i}, 'sync', NULL), ({i}, 'sync', NULL), ({i}, 'open', 1.50)"
+        );
+        let alter = format!("ALTER TABLE t ADD COLUMN spare{i} INT NULL");
+        let ddl = async {
+            wait_logged(db, &from, "Table_map", ".ev)").await?;
+            let seen = async {
+                wait_logged(db, &from, "Query", &format!("ADD COLUMN spare{i} ")).await?;
+                let sql = format!("SELECT COUNT(*) FROM ev WHERE entity_id = {i}");
+                scalar_i64(&mut db.conn().await?, &sql).await
+            };
+            let (seen, ()) = tokio::try_join!(seen, exec(&mut c, &alter))?;
+            Ok::<_, anyhow::Error>(seen == 0)
+        };
+        let (open, ()) = tokio::try_join!(ddl, exec(&mut w, &insert))?;
+        ctx.log(format!(
+            "try {i}: the INSERT was {} when the DDL was logged",
+            if open { "invisible" } else { "visible" }
+        ));
+        verify(
+            ctx,
+            &mut eng,
+            db,
+            specs,
+            &format!("INSERT then DDL, try {i}"),
+        )
+        .await?;
+        if open {
+            held = true;
+            break;
+        }
+    }
+    ensure!(
+        held,
+        "the DDL never reached the binlog while the INSERT was invisible ({TRIES} tries)"
+    );
+    let log = eng.log_path.clone();
+    eng.stop().await?;
+    Ok(log)
+}
+
+/// Waits until the binlog holds an event of `kind` whose info contains `what`, after `from`.
+async fn wait_logged(
+    db: &Db,
+    from: &lazyview::source::Position,
+    kind: &str,
+    what: &str,
+) -> Result<()> {
+    let sql = format!("SHOW BINLOG EVENTS IN {} FROM {}", q(&from.file), from.pos);
+    let sql = sql.as_str();
+    wait_until(
+        &format!("`{what}` in the binlog"),
+        t_catchup(),
+        || async move {
+            let events = rows(&mut db.conn().await?, sql).await?;
+            Ok(events.iter().any(|e| {
+                let col = |i: usize| e.get(i).and_then(|v| v.as_deref()).unwrap_or_default();
+                col(2) == kind && col(5).contains(what)
+            }))
+        },
+    )
+    .await
 }
