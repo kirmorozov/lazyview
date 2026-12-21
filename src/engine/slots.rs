@@ -1,5 +1,6 @@
 //! slots: the definition rows the engine keeps, and what arrives, retires or is dropped from them.
 use crate::analyze;
+use crate::analyze::Mode;
 use crate::engine::fence::leader_holds;
 use crate::engine::indexes::index_decls;
 use crate::engine::*;
