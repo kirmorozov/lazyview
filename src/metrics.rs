@@ -431,7 +431,7 @@ pub struct HeldGauge {
 /// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
 /// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
 /// fast on the day it ran; these counts say what the code touches, whatever the size of what it
-/// could touch. Three of them, one per site the byte bounds were found to read per event:
+/// could touch. Four of them, one per site whose work must not grow with what is held:
 ///
 /// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
 ///   cascade cache pays per kept child row (`crate::accumulate::cache_child`) — what a keep pays
@@ -442,7 +442,10 @@ pub struct HeldGauge {
 ///   `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
-///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`).
+///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`);
+/// * [`kept_ask`]: one looked-up key compared with those kept for a target a refresh left out
+///   (`crate::engine::lag::hand_kept_keys`), which stops at the target's share (pinned by
+///   `what_the_targets_left_out_keep_is_bounded_by_their_share_at_any_size`).
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
@@ -451,6 +454,7 @@ pub(crate) mod work {
         static LOADS: Cell<u64> = const { Cell::new(0) };
         static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
+        static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// One load of a kind's aggregate, from the code that asks for it.
@@ -481,6 +485,16 @@ pub(crate) mod work {
     /// The registry visits made on this thread since the last call.
     pub(crate) fn take_registry_locks() -> u64 {
         REGISTRY_LOCKS.with(|v| v.replace(0))
+    }
+
+    /// One looked-up key compared with those kept for a target that was not asked.
+    pub(crate) fn kept_ask() {
+        KEPT_ASKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The looked-up keys compared on this thread since the last call.
+    pub(crate) fn take_kept_asks() -> u64 {
+        KEPT_ASKS.with(|v| v.replace(0))
     }
 }
 
