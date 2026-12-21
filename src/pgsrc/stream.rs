@@ -1191,6 +1191,15 @@ impl PgReader {
         self.stream.pending()
     }
 
+    /// What the walsender session's socket has received, as a handle the caller can keep
+    /// ([`super::transport::ByteProgress`]). The reader answers in whole [`PgItem`]s, so inside one
+    /// large message this counter is the only sign the stream is alive: the silence arm compares it
+    /// across the bound and re-arms rather than reconnecting, the way the MySQL source's twin
+    /// compares the wake count of [`crate::source::liveness::Liveness`].
+    pub fn bytes_progress(&self) -> super::transport::ByteProgress {
+        self.stream.bytes_progress()
+    }
+
     /// Ends both sessions: the walsender's (a `'X'` and the server's reply, bounded inside the
     /// transport) and then the catalog session, whose driver task ends when the client is dropped.
     pub async fn close(self) -> Result<()> {

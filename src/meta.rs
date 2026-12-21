@@ -1664,33 +1664,39 @@ pub async fn delete_stale_state<'a>(
 /// asks its leadership gate (`engine::fence::leader_holds`) before it issues this; the epoch is
 /// the backstop for the touch already on the wire when the gate closed, exactly as it is for a
 /// save.
+///
+/// Cost (guard R3): both arms are O(names) — the MySQL arm builds `vec!["?"; names.len()]` and
+/// maps over `names` for the placeholders and args, the Postgres arm clones `names.to_vec()` for
+/// the `= ANY($3::text[])` parameter; each call issues exactly one statement. The engine calls
+/// this at most once per 10s per flush when the drained `self.refreshed` list is non-empty
+/// (src/engine/flush.rs, gated by `last_touch.elapsed() >= 10s`), so the per-flush cost is
+/// bounded by the number of targets refreshed in that flush.
 pub async fn touch_refreshed<'a>(
     conn: impl Into<MetaConn<'a>>,
     names: &[String],
     instance: &str,
     epoch: u64,
 ) -> Result<()> {
-    let conn = match conn.into() {
-        MetaConn::Mysql(c) => c,
-        // No PostgreSQL statement yet, so a touch for a PostgreSQL store sends nothing and
-        // matches no row — the fence holds by absence. Whoever writes the twin must carry
-        // the same `instance_id`/`epoch` guard in that one statement, as the
-        // [`postgres::save_position`] twin carries its epoch.
-        MetaConn::Postgres { .. } => return no_twin("touch_refreshed"),
-    };
-    let marks = vec!["?"; names.len()].join(",");
-    let mut args: Vec<Value> = vec![instance.into(), epoch.into()];
-    args.extend(names.iter().map(|n| n.as_str().into()));
-    conn.exec_drop(
-        format!(
-            "UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) \
-             WHERE EXISTS (SELECT 1 FROM `_lazyview_status` WHERE `instance_id` = ? AND `epoch` = ?) \
-               AND `state` = 'ready' AND `name` IN ({marks})"
-        ),
-        args,
-    )
-    .await?;
-    Ok(())
+    match conn.into() {
+        MetaConn::Mysql(c) => {
+            let marks = vec!["?"; names.len()].join(",");
+            let mut args: Vec<Value> = vec![instance.into(), epoch.into()];
+            args.extend(names.iter().map(|n| n.as_str().into()));
+            c.exec_drop(
+                format!(
+                    "UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) \
+                     WHERE EXISTS (SELECT 1 FROM `_lazyview_status` WHERE `instance_id` = ? AND `epoch` = ?) \
+                       AND `state` = 'ready' AND `name` IN ({marks})"
+                ),
+                args,
+            )
+            .await?;
+            Ok(())
+        }
+        MetaConn::Postgres { client, schema } => {
+            postgres::touch_refreshed(client, schema, instance, epoch as i64, names).await
+        }
+    }
 }
 
 /// `(name, target)` of every state row.

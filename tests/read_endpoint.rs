@@ -1496,22 +1496,35 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
 
             // The condition, per flavor, restored on every path out of the case.
             let mut restore: Vec<String> = Vec::new();
+            let gtparam = if maria {
+                "gtid_strict_mode"
+            } else {
+                "gtid_mode"
+            };
             if maria {
-                // Measured on the galera lane at 09:25Z (`lvt_re_preflight_vanpit`): with
-                // `gtid_strict_mode = OFF` the reader answered the pre-flight's own probe
-                // (`MASTER_GTID_WAIT('<server_id>-0-0', 0)`) and the run built both views normally,
-                // because that switch gates `GET_MASTER_GTID_POS` — the dump's anchor, which is
-                // asked of the *writer* — and not the read side's wait. So this flavor has no
-                // runtime lever that makes a reader unfenceable without damaging the family, and
-                // the engine offers no refusal for the case to assert. Asserting one anyway would
-                // be a test that passes only while nobody reads it; adding the refusal to
-                // `maria::read_preflight` is a rule about who may run a read endpoint, which is
-                // lv-super's and the owner's call (ruling of 10:44Z), and it is filed as an issue
-                // with that measurement. The MySQL family's arm below is what this lane proves.
-                ctx.log(format!(
-                    "EXCLUDED from the claimed proof: the MariaDB arm needs a reader the flavor                      cannot fence, and no runtime condition on {base} does that —                      gtid_strict_mode=OFF gates the dump's anchor on the writer, not the read                      side's wait (measured 09:25Z, lvt_re_preflight_vanpit: the wait answered 0 and                      both views built); the hazard is filed as an issue, the refusal is not ours to                      add"
-                ));
-                return Ok(());
+                // On a Galera node this arm cannot assert a refusal: maria::read_preflight's
+                // wsrep branch returns Ok(()) at src/source/maria.rs:712, before the
+                // gtid_strict_mode check at :719, and the per-batch fence on a member is
+                // wsrep_sync_wait=1 plus a gtid_covers check of gtid_binlog_state
+                // (src/engine/read.rs:120-133) — neither reads gtid_strict_mode. Measured on
+                // the galera lane at 09:25Z (lvt_re_preflight_vanpit): with gtid_strict_mode =
+                // OFF the reader answered the pre-flight's own probe (MASTER_GTID_WAIT
+                // ('<server_id>-0-0', 0)) and both views built normally, because that switch
+                // gates GET_MASTER_GTID_POS — the dump's anchor, asked of the writer — and not
+                // the read side's wait; on a member every writeset arrives through the provider
+                // with a GTID in gtid_binlog_state regardless of the switch. The refusal stands
+                // for non-wsrep MariaDB replicas, where the fence is MASTER_GTID_WAIT.
+                let wsrep = global_var(&base, "wsrep_provider").await?;
+                if wsrep.as_deref().is_some_and(|p| p != "none") {
+                    ctx.log(
+                        "EXCLUDED from the claimed proof on a Galera node: maria::read_preflight's \
+                         wsrep branch returns before the gtid_strict_mode check, and the member's \
+                         fence (wsrep_sync_wait + gtid_covers) does not read that variable \
+                         (measured 09:25Z, lvt_re_preflight_vanpit: with gtid_strict_mode = OFF \
+                         the probe answered and both views built)",
+                    );
+                    return Ok(());
+                }
             }
             let rd = {
                 // The documented staged transition, dynamic on an idle server. The reader's own applier
@@ -1522,36 +1535,49 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                     .context("stopping the reader's applier")?;
                 r.disconnect().await.ok();
                 restore.push("START REPLICA".to_string());
-                // Staged, dynamic, and stopped at OFF_PERMISSIVE: that is already "not ON", which
-                // is all the pre-flight needs to refuse. The last step to OFF is MySQL's to refuse
-                // (3111 on a server with GTID history, and 8.4 keeps enforce_gtid_consistency from
-                // going OFF at all), and the fence treats OFF_PERMISSIVE exactly as OFF — so the
-                // case asks the server for the condition the endpoint actually sees, not for a
-                // harder one it gains nothing from.
-                for (s, back) in [
-                    (
-                        "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
-                        "SET GLOBAL gtid_mode = 'ON'",
-                    ),
-                    (
-                        "SET GLOBAL gtid_mode = 'OFF_PERMISSIVE'",
-                        "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
-                    ),
-                ] {
+                if maria {
+                    // MariaDB: `gtid_strict_mode = OFF` lets the node take direct non-transactional
+                    // writes that carry no GTID, so a satisfied `MASTER_GTID_WAIT` can still miss
+                    // rows — a silent-divergence hazard. The pre-flight refuses it (issue #586).
                     let mut r = connect(&base).await?;
-                    let e = exec(&mut r, s)
+                    let e = exec(&mut r, "SET GLOBAL gtid_strict_mode = OFF")
                         .await
-                        .with_context(|| format!("the reader refused {s}"));
+                        .with_context(|| "the reader refused SET GLOBAL gtid_strict_mode = OFF");
                     r.disconnect().await.ok();
                     e?;
-                    restore.push(back.to_string());
+                    restore.push("SET GLOBAL gtid_strict_mode = ON".to_string());
+                } else {
+                    // Staged, dynamic, and stopped at OFF_PERMISSIVE: that is already "not ON", which
+                    // is all the pre-flight needs to refuse. The last step to OFF is MySQL's to refuse
+                    // (3111 on a server with GTID history, and 8.4 keeps enforce_gtid_consistency from
+                    // going OFF at all), and the fence treats OFF_PERMISSIVE exactly as OFF — so the
+                    // case asks the server for the condition the endpoint actually sees, not for a
+                    // harder one it gains nothing from.
+                    for (s, back) in [
+                        (
+                            "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
+                            "SET GLOBAL gtid_mode = 'ON'",
+                        ),
+                        (
+                            "SET GLOBAL gtid_mode = 'OFF_PERMISSIVE'",
+                            "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
+                        ),
+                    ] {
+                        let mut r = connect(&base).await?;
+                        let e = exec(&mut r, s)
+                            .await
+                            .with_context(|| format!("the reader refused {s}"));
+                        r.disconnect().await.ok();
+                        e?;
+                        restore.push(back.to_string());
+                    }
                 }
                 let mut r = connect(&base).await?;
-                let mode = scalar(&mut r, "SELECT @@GLOBAL.gtid_mode").await?;
+                let mode = scalar(&mut r, &format!("SELECT @@GLOBAL.{gtparam}")).await?;
                 r.disconnect().await.ok();
                 ensure!(
                     mode.as_deref() != Some("ON"),
-                    "the reader's gtid_mode is still {mode:?}: the pre-flight would accept it"
+                    "the reader's {gtparam} is still {mode:?}: the pre-flight would accept it"
                 );
                 reader_dsn(&readers, seat, &db.name)
             };
@@ -1586,7 +1612,7 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                 "the refusal does not name the operator's path: {msg}"
             );
             ensure!(
-                msg.contains("gtid_mode") && msg.contains("must be ON"),
+                msg.contains(gtparam) && msg.contains("must be ON"),
                 "the refusal does not name the GTID condition: {msg}"
             );
             let mut c = db.conn().await?;

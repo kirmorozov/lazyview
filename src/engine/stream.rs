@@ -1150,6 +1150,14 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
+            // Its GTID is read again with it, and no commit of this round proved it: kept, it
+            // would join the consumed set at the next boundary of any kind, and that need not be
+            // the transaction's own commit. #925: MariaDB's GTID dump sends an INCIDENT from
+            // earlier in the file, which has no GTID of its own, before it comes back to the
+            // transaction; the INCIDENT's boundary merged the stuck transaction's number, and the
+            // next dump, anchored on that set, started past a transaction that was never read.
+            self.pending_gtid = None;
+            self.in_xa_txn = false;
             // The same value the report above keyed on: the next round reads from here, so a
             // reader stuck on one event names one position, round after round.
             pos = resume;
@@ -5341,7 +5349,10 @@ mod live {
         let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
             .await
             .expect("the build read on the exported snapshot");
-        let build_rows = read.next_chunk(100).await.expect("the build's rows");
+        let build_rows = read
+            .next_chunk(crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"))
+            .await
+            .expect("the build's rows");
         assert_eq!(
             build_rows.len(),
             3,
