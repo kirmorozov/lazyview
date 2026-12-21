@@ -3608,7 +3608,6 @@ pub(super) mod tests {
     use crate::engine::build::tests::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
-    use crate::pgsrc::build::ChunkRows;
 
     /// The drain queue keeps its byte total and the file of its oldest events in step with
     /// pushes and pops, stops at its bounds and at the end of the stream, and gives back its
@@ -5217,7 +5216,7 @@ mod live {
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
     use crate::mv::{layout_from, MvCol};
-    use crate::pgsrc::build::{BuildRead, ExportSession};
+    use crate::pgsrc::build::{BuildRead, ChunkRows, ExportSession};
     use crate::pgsrc::catalog::load_table_pg;
     use crate::pgsrc::slot::{slot_name, Slot};
     use crate::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
