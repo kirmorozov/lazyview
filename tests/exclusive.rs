@@ -581,25 +581,41 @@ fn exclusive_mariadb_compressed_window_is_unreadable() {
             "the reported error lacks the documented fix hint — log {}",
             eng.log_path.display()
         );
-        // ...and it keeps retrying rather than dying. The GLOBAL is OFF again and the writer is
-        // idle, so anything that moved the position would have been the reader passing the events
-        // it cannot decode — that is what the position check below rules out.
-        eng.check_alive()?;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // ...and it keeps coming back to them rather than dying: two more rounds after the first,
+        // each refused at the window again. The GLOBAL is OFF again and the writer is idle, so a
+        // round that is not refused there has passed the events it cannot decode, and so has any
+        // saved position past the window. Both are asked on every poll, so a reader that passes
+        // the window fails here however the backoff happens to be timed (#925: a fixed two-second
+        // look saw the position pass on main with 0.1 s to spare, and missed it on the pull
+        // request that caused it).
         let mut mc = db.conn().await?;
-        let saved: (String, u64) = mc
-            .query_first("SELECT CAST(binlog_file AS CHAR), binlog_pos FROM _lazyview_status")
-            .await?
-            .context("no saved position after the window")?;
-        ensure!(
-            (saved.0.as_str(), saved.1) < (window_end.file.as_str(), window_end.pos),
-            "the reader passed the unreadable events: it saved {}:{} while the window's \
-             transaction ends at {}:{}",
-            saved.0,
-            saved.1,
-            window_end.file,
-            window_end.pos
-        );
+        let t = Instant::now();
+        loop {
+            eng.check_alive()?;
+            let saved: (String, u64) = mc
+                .query_first("SELECT CAST(binlog_file AS CHAR), binlog_pos FROM _lazyview_status")
+                .await?
+                .context("no saved position after the window")?;
+            ensure!(
+                (saved.0.as_str(), saved.1) < (window_end.file.as_str(), window_end.pos),
+                "the reader passed the unreadable events: it saved {}:{} while the window's \
+                 transaction ends at {}:{}",
+                saved.0,
+                saved.1,
+                window_end.file,
+                window_end.pos
+            );
+            let refused = counter(&eng, "stream_reconnect_undecodable");
+            if refused >= 3 {
+                break;
+            }
+            ensure!(
+                t.elapsed() < Duration::from_secs(60),
+                "the reader was refused at the window {refused} times in 60 s, want 3: a round that \
+                 is not refused there read past the unreadable events"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         ensure!(
             scalar_i64(&mut mc, "SELECT COUNT(*) FROM items WHERE id = 987654").await? == 1,
             "the compressed marker row was not written to items"
