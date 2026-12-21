@@ -14,9 +14,10 @@
 # Nothing lands in git: trees, binaries and dumps live under tmp/out/golden-plans/ (git-ignored).
 # The base side is cached there under the SAME key the CI job uses (base sha + a hash of the
 # generator and its inputs), so the second run for the same base and corpus is instant; the head
-# side always rebuilds (cargo is incremental). Builds go through tmp/lvs-cargo.sh when present
-# (the host's box-queue cargo shim: one build at a time, a docker rust container) — set
-# LVS_CARGO=/path/to/lvs-cargo.sh, or unset it and plain cargo is used.
+# side always rebuilds (cargo is incremental). Builds use plain cargo by default; to route them
+# through a custom builder (e.g. a host cargo shim that serializes builds through a docker rust
+# container), set CARGO to that command — on the lv-super host the agents call it with
+# CARGO=tmp/lvs-cargo.sh, which takes <tree-dir> <target-dir> <log-file> then cargo args.
 #
 # Timing (owner 2026-12-20: "we don't need to commit output for generator, unless it is slow"):
 # every build and every dump run prints its seconds; the last line totals the GENERATION time
@@ -27,8 +28,10 @@ cd "$(dirname "$0")/.."
 GP=tmp/out/golden-plans
 mkdir -p "$GP"
 
-# the builder: the host's cargo shim when present, plain cargo otherwise. It returns the lib test
-# executable's path; the build log stays under $GP.
+# the builder: plain cargo by default; when CARGO is set to a different command, that command is
+# called as CARGO <tree-dir> <target-dir> <log-file> test --locked --lib --no-run
+# --message-format=json instead. It returns the lib test executable's path; the build log stays
+# under $GP.
 build_exe() { # <name> <tree-dir> -> echo exe path
   # one `local` per name: bash expands every word of the command BEFORE it assigns any of them,
   # so `local name=$1 target="$GP/$name-target"` reads $name while set -u still calls it unbound.
@@ -36,12 +39,9 @@ build_exe() { # <name> <tree-dir> -> echo exe path
   local tree=$2
   local target="$GP/$name-target"
   local log="$GP/$name-build.log"
-  if [ -n "${LVS_CARGO:-}" ] || [ -x tmp/lvs-cargo.sh ] || [ -x /home/dev/orca/Projects/lazyview/tmp/lvs-cargo.sh ]; then
-    local cargo_shim=${LVS_CARGO:-}
-    [ -n "$cargo_shim" ] || { [ -x tmp/lvs-cargo.sh ] && cargo_shim=tmp/lvs-cargo.sh \
-                              || cargo_shim=/home/dev/orca/Projects/lazyview/tmp/lvs-cargo.sh; }
-    echo "building $name via $cargo_shim (log: $log)" >&2
-    "$cargo_shim" "$tree" "$target" "$log" test --locked --lib --no-run --message-format=json \
+  if [ -n "${CARGO:-}" ] && [ "$CARGO" != "cargo" ]; then
+    echo "building $name via $CARGO (log: $log)" >&2
+    "$CARGO" "$tree" "$target" "$log" test --locked --lib --no-run --message-format=json \
       || { echo "::error::the $name build failed (see $log):" >&2; tail -30 "$log" >&2; exit 1; }
     scripts/golden-plans.sh exe "$log"
   else
