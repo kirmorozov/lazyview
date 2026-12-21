@@ -1,7 +1,7 @@
 //! connections: the three source roles, the target, retries, and the errors each of them answers.
 use crate::binlog::{self, Flavor};
-use crate::engine::Target;
 use crate::engine::*;
+use crate::engine::{ServerSettings, Target};
 use crate::meta::MetaStore;
 use crate::metrics::Metrics;
 use crate::supervisor;
@@ -988,11 +988,16 @@ impl Engine {
             match r {
                 Ok((c, w, srv, mode)) => {
                     target.conn = Some(c);
-                    target.write = Some(w);
+                    // The connection and the answers of its server come from one connect and go
+                    // into one value: a caller holding the session holds its limits (see
+                    // [`ServerSettings`]).
+                    target.settings = Some(ServerSettings {
+                        write: w,
+                        sql_mode: mode,
+                    });
                     // The server's own answer, read with the write options it already gave: this is
                     // the target's one product answer from here on (#332).
                     target.srv = srv;
-                    target.sql_mode = Some(mode);
                     target.failures = 0;
                     target.retry_at = None;
                 }
@@ -1004,6 +1009,22 @@ impl Engine {
             }
         }
         Ok(target.conn.as_mut().unwrap())
+    }
+
+    /// [`Engine::target_conn`] for a caller that needs the target's server answers as values: the
+    /// engine's write session if the target has none yet, then the two answers that connect read
+    /// (`write` limits and session sql_mode, see [`ServerSettings`]). The invariant is this
+    /// function's own and its callers ask for no second proof of it — the one arm that puts a
+    /// connection on the target puts these on it with it.
+    pub(super) async fn dial_settings(&mut self, t: &str) -> Result<ServerSettings> {
+        self.target_conn(t).await?;
+        Ok(self
+            .targets
+            .get_mut(t)
+            .unwrap()
+            .settings
+            .clone()
+            .expect("target_conn fills the server answers with the connection"))
     }
 
     /// [`Engine::target_conn`] together with the target's one product answer (#332). The two travel

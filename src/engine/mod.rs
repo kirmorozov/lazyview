@@ -81,6 +81,24 @@ fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
     Box::pin(make())
 }
 
+/// What one successful connect read from a target's server besides the connection itself: the
+/// statement limits and upsert syntax of the server, and the session sql_mode of the write
+/// session. The two are one value because they were never filled or read apart:
+/// [`Engine::target_conn`] takes both from the same connect, in the same arm that puts the
+/// connection in [`Target::conn`], and nothing ever clears them. So `Some` says exactly one thing
+/// — a connect of this run has read them — and no accessor has to ask the two separately.
+///
+/// They outlive the connection on purpose (#214, #785): a refresh round writes through the
+/// supervisor's own pool and keeps using these after the engine's session went away, so such a
+/// round never waits for a connect to a target that may be dead.
+#[derive(Clone)]
+struct ServerSettings {
+    /// Statement limits and upsert syntax of this server.
+    write: mv::WriteOpts,
+    /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
+    sql_mode: String,
+}
+
 struct Target {
     /// The target family, from the DSN's scheme.
     kind: target::Kind,
@@ -104,10 +122,9 @@ struct Target {
     /// one statement that lowers the session's `lock_wait_timeout`
     /// (`target::decls::mysql_apply`), which must not become the write session's.
     ddl_conn: Option<target::Conn>,
-    /// Statement limits and upsert syntax of this server (read with the connection).
-    write: Option<mv::WriteOpts>,
-    /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
-    sql_mode: Option<String>,
+    /// Statement limits and upsert syntax of this server, and its session sql_mode: read with the
+    /// connection by [`Engine::target_conn`] and kept after it (see [`ServerSettings`]).
+    settings: Option<ServerSettings>,
     /// Unreachable: connection attempts fail fast until then (backoff), so a dead target never
     /// stalls the binlog loop for more than one connect timeout per period.
     retry_at: Option<Instant>,
@@ -118,6 +135,16 @@ struct Target {
     ddl_failures: u32,
     /// What the log says about this target not answering (#785).
     outage: lag::Outage,
+}
+
+impl Target {
+    /// The write session together with the statement limits of its server. The two are one
+    /// connect's ([`ServerSettings`]), so this hands out both or neither: a caller never holds a
+    /// session whose limits it has to go and look for apart, and never a connection that was
+    /// filled without them. `None` is the state [`Engine::target_conn`] connects from.
+    fn writing(&mut self) -> Option<(&mut target::Conn, mv::WriteOpts)> {
+        Some((self.conn.as_mut()?, self.settings.as_ref()?.write))
+    }
 }
 
 struct Version {
@@ -1492,8 +1519,10 @@ struct Engine {
     /// The GTID of the transaction being read, whose commit has not arrived yet: merged into
     /// the consumed set by `end_txn` (the commit proves the whole transaction was read — an
     /// undecodable event or a lost connection stops the stream before it, and the dump must
-    /// come back to that transaction, never resume past it). An XA transaction moves it to
-    /// [`XaTxn::gtid`] at `Item::XaStart` and gets it merged only at its XA COMMIT.
+    /// come back to that transaction, never resume past it). A round that ends before the
+    /// commit forgets it, so no boundary of the next round can merge it (#925). An XA
+    /// transaction moves it to [`XaTxn::gtid`] at `Item::XaStart` and gets it merged only at
+    /// its XA COMMIT.
     pending_gtid: Option<String>,
     /// An XA COMMIT was read for a transaction this run never saw prepared: its rows are a
     /// gap the consumed set cannot name, so the stream anchors on file and position (the GTID
