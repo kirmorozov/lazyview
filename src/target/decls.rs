@@ -1508,7 +1508,6 @@ const DDL_RETRY: crate::supervisor::Policy = crate::supervisor::Policy {
     base: std::time::Duration::from_millis(50),
     cap: std::time::Duration::from_millis(50),
     jitter: false,
-    any_error: false,
 };
 
 /// One MySQL-family statement, sent once: see [`DDL_RETRY`] for why the usual retry policy of an
