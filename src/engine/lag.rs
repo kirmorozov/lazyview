@@ -6,6 +6,7 @@ use crate::config::LagOverBudget;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::flush::{buffer_bytes, units_bytes};
 use crate::engine::refresh::{finish_refresh, run_pending};
+use crate::engine::slots::{full_due_of, waits_for_refresh_slot};
 use crate::engine::stream::INT_KEY_BYTES;
 use crate::engine::{
     Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, OwnRead, Refreshed, RoundDebt, Slot,
@@ -760,6 +761,91 @@ pub(super) fn a_build_is_coming(slots: &[Slot], def_id: u64) -> bool {
     })
 }
 
+/// Whether the pin is a live version's own buffer waiting for its next refresh slot (#920, #923
+/// round 2). A view the flush defers to its slot — a full-mode view (`dirty.all`) or any view
+/// whose affected rows are unknown after a source DDL (`dirty.rebuild`), the one predicate
+/// [`waits_for_refresh_slot`] — is rebuilt at most once per `LAZYVIEW_FULL_REFRESH_MS`: until its
+/// slot opens ([`full_due_of`], the time `live_begin` and the flush deadline read), the live
+/// version keeps what it owes buffered and its `since` holds the reported and the saved position,
+/// by design. A still position there is a refresh that is coming, as a running build is (#511),
+/// so the 30 s clock starts when the slot opens; a view whose slot is open and whose position
+/// still does not move keeps the line.
+///
+/// Only [`FloorPin::LiveSince`] of a maintained (not frozen) live version is excused: that buffer
+/// is the one the slot defers. A frozen version is refreshed no more and waits for its new
+/// version's build, and a target's debt, a stale pin or the dedup core's hold of the same view is
+/// not paid by the slot either, so none of them is excused. `last_full == None` (no rebuild in this
+/// run yet, a resumed view) means right away: the slot is open. A view the flush does NOT defer —
+/// an incremental view with known units, a `Global` view's whole read — is refreshed by the next
+/// flush and waits for no slot, and a chained view is one of these like any other. Cost: one find
+/// over the slots and one predicate, in the once-a-second look, never per event.
+pub(super) fn a_refresh_slot_is_coming(
+    pin: &FloorPin<'_>,
+    slots: &[Slot],
+    now: Instant,
+    full_refresh_interval: Duration,
+) -> bool {
+    let FloorPin::LiveSince { def_id } = *pin else {
+        return false;
+    };
+    slots.iter().find(|s| s.def_id == def_id).is_some_and(|s| {
+        s.live
+            .as_ref()
+            .is_some_and(|l| !l.frozen && waits_for_refresh_slot(l))
+            && full_due_of(s, full_refresh_interval).is_some_and(|due| due > now)
+    })
+}
+
+/// What [`Engine::report_floor_stall`] accepts as something coming for the view behind the
+/// pin: a build that has not reported ([`a_build_is_coming`], #511), or the refresh slot of a
+/// view the flush defers to it ([`a_refresh_slot_is_coming`], #920 #923 round 2).
+pub(super) fn floor_stall_excused(
+    pin: &FloorPin<'_>,
+    slots: &[Slot],
+    now: Instant,
+    full_refresh_interval: Duration,
+) -> bool {
+    a_build_is_coming(slots, pin.def_id())
+        || a_refresh_slot_is_coming(pin, slots, now, full_refresh_interval)
+}
+
+/// One look of [`Engine::report_floor_stall`] at a floor held below the read position, without
+/// the rest of the engine: `true` when the line is due now. `held` and `warned_at` are its two
+/// latches (`floor_held`, `floor_warned_at`): the floor and when it was first seen, and when the
+/// line was last printed. An excused look clears both, so the position gets its own `bound` once
+/// the excuse is gone; a floor seen for the first time is latched and not reported; the same
+/// floor is reported once it has stood for `bound`, and then once a minute.
+pub(super) fn floor_stall_due(
+    held: &mut Option<(Position, Instant)>,
+    warned_at: &mut Option<Instant>,
+    floor: &Position,
+    excused: bool,
+    now: Instant,
+    bound: Duration,
+) -> bool {
+    if excused {
+        *held = None;
+        *warned_at = None;
+        return false;
+    }
+    match held {
+        Some((at, since)) if at == floor => {
+            if *since + bound > now
+                || warned_at.is_some_and(|w| now.duration_since(w) < Duration::from_secs(60))
+            {
+                return false;
+            }
+            *warned_at = Some(now);
+            true
+        }
+        _ => {
+            *held = Some((floor.clone(), now));
+            *warned_at = None;
+            false
+        }
+    }
+}
+
 /// Pins a slot's `stale_since` (`stale`) at `since`: the live table misses a change from there on
 /// that no buffer of the live version covers any more. Lowered, never raised, so an older miss
 /// keeps its position. Both floors read the pin ([`floor_pins_of`]), and only the swap of a
@@ -1231,13 +1317,16 @@ impl Engine {
     ///
     /// A build of the pinned view that is still running is none of those answers: the position
     /// cannot move while the build holds the floor, so the line keeps silent for as long as the
-    /// build is coming ([`a_build_is_coming`], #511).
+    /// build is coming ([`a_build_is_coming`], #511). Neither is a view the flush defers to its
+    /// refresh slot before that slot opens ([`a_refresh_slot_is_coming`], #920 #923 round 2): the
+    /// slot is when that view is refreshed, by design, so the clock starts there.
     ///
-    /// At most one pass over the slots per second for the floor (plus the short look
-    /// [`a_build_is_coming`] takes for one `Next`), and one line per minute of a continuing stall
-    /// (the `floor_held` and `floor_warned_at` latches), so it is never per event and never per
-    /// tick. The counters stay the alerting signal (`/livez`'s beat, `lag_over_budget`); this is
-    /// the diagnosis an operator or a CI log reads once something is already wrong.
+    /// At most one pass over the slots per second for the floor (plus the short looks
+    /// [`floor_stall_excused`] takes for the pinned view's slot), and one line per minute of a
+    /// continuing stall (the `floor_held` and `floor_warned_at` latches, [`floor_stall_due`]), so
+    /// it is never per event and never per tick. The counters stay the alerting signal (`/livez`'s
+    /// beat, `lag_over_budget`); this is the diagnosis an operator or a CI log reads once
+    /// something is already wrong.
     pub(super) fn report_floor_stall(&mut self) {
         if self.floor_checked.elapsed() < Duration::from_secs(1) {
             return;
@@ -1273,33 +1362,22 @@ impl Engine {
         // line and cost the soak its §4. Nothing is latched here either: a position that stopped
         // because of the build has no stall to report, and one that outlives it starts its clock
         // from the second the build's excuse is gone.
-        if a_build_is_coming(&self.slots, def_id) {
-            // Both latches go with the excuse: the position gets its own 30 s once the build is
-            // over, which is what covers the bounded step after a report — the swap, waiting for
-            // its metadata lock — instead of naming it a stall the second the build reports.
-            self.floor_held = None;
-            self.floor_warned_at = None;
-            return;
-        }
+        // #920 #923 round 2: so is a view the flush defers to its refresh slot before it opens.
+        // Both latches go with the excuse: the position gets its own 30 s once the build is over,
+        // which is what covers the bounded step after a report — the swap, waiting for its
+        // metadata lock — instead of naming it a stall the second the build reports.
         let now = Instant::now();
-        match &self.floor_held {
-            Some((at, since)) if *at == floor => {
-                if *since + self.floor_stall_bound() > now {
-                    return;
-                }
-                if self
-                    .floor_warned_at
-                    .is_some_and(|w| w.elapsed() < Duration::from_secs(60))
-                {
-                    return;
-                }
-                self.floor_warned_at = Some(now);
-            }
-            _ => {
-                self.floor_held = Some((floor.clone(), now));
-                self.floor_warned_at = None;
-                return;
-            }
+        let excused = floor_stall_excused(&pin, &self.slots, now, self.cfg.full_refresh_interval);
+        let bound = self.floor_stall_bound();
+        if !floor_stall_due(
+            &mut self.floor_held,
+            &mut self.floor_warned_at,
+            &floor,
+            excused,
+            now,
+            bound,
+        ) {
+            return;
         }
         let view = self
             .slots
@@ -3632,6 +3710,193 @@ pub(super) mod tests {
         assert!(
             !a_build_is_coming(&slots, 7),
             "a build of another view explains nothing about this one"
+        );
+    }
+
+    /// #920: a full-mode view is rebuilt once per `LAZYVIEW_FULL_REFRESH_MS`, so until its slot
+    /// opens its buffer holds the position by design and the watchdog stays silent; from the slot
+    /// on, a position that does not move gets its 30 s and the line exactly as before. An
+    /// incremental view's buffer waits for no slot and keeps the line it had. Driven through the
+    /// watchdog's own two steps (`floor_stall_excused`, `floor_stall_due`) on the test's clock, one
+    /// look per second as the engine takes them, with the production bound.
+    #[test]
+    pub(crate) fn a_full_mode_view_waiting_for_its_refresh_slot_is_not_a_stall() {
+        let interval = Duration::from_secs(60);
+        let boundary = pos("binlog.000009", 500);
+        let held_at = || Some(pos("binlog.000004", 400));
+        let incremental = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut full = plan("CREATE VIEW v AS SELECT i.id FROM items i");
+        full.mode = Mode::Full("a test".into());
+        let full = Arc::new(full);
+        // The last rebuild started at `t0`: the next slot opens at `t0 + interval`.
+        let t0 = Instant::now();
+        let at_t0 = |mut s: Slot| {
+            s.last_full = Some(t0);
+            s
+        };
+        // The seconds after `t0`, from `from` to `to`, at which the line is printed.
+        type Latches = (Option<(Position, Instant)>, Option<Instant>);
+        let looks = |slots: &[Slot], latches: &mut Latches, from: u64, to: u64| -> Vec<u64> {
+            (from..=to)
+                .filter(|&sec| {
+                    let now = t0 + Duration::from_secs(sec);
+                    let (pin, floor) = floor_pin_of(&boundary, slots, |_| None, false)
+                        .expect("the buffer holds the position below the reader");
+                    let excused = floor_stall_excused(&pin, slots, now, interval);
+                    floor_stall_due(
+                        &mut latches.0,
+                        &mut latches.1,
+                        &floor,
+                        excused,
+                        now,
+                        FLOOR_STALL_WARN,
+                    )
+                })
+                .collect()
+        };
+
+        // (a) Inside its interval: the slot has not opened, nothing is wrong, nothing is printed.
+        // #923 round 2: the flush defers a full-mode view to its slot only when its whole read is
+        // owed (`dirty.all`), so the fixture sets it — the mode alone no longer excuses.
+        let all = |mut l: Version| {
+            l.dirty.all = true;
+            l
+        };
+        let slots = [at_t0(slot(Some(all(live(&full, false, held_at()))), None))];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "the full-mode view's own buffer holds the position"
+        );
+        let mut latches = (None, None);
+        assert_eq!(
+            looks(&slots, &mut latches, 1, 59),
+            Vec::<u64>::new(),
+            "a full-mode view waiting for its refresh slot is not a stall"
+        );
+        // (b) The same view, its slot open at 60 s and the position still not moving: the clock
+        // starts at the slot, and the line comes 30 s later, then once a minute as before.
+        assert_eq!(
+            looks(&slots, &mut latches, 60, 150),
+            vec![90, 150],
+            "past its slot, a still position is the stall the line names"
+        );
+
+        // (c) An incremental view with the same buffer and the same `last_full`: no slot holds
+        // it, so its 30 s run from the first look, unchanged.
+        let slots = [at_t0(slot(
+            Some(live(&incremental, false, held_at())),
+            None,
+        ))];
+        assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
+
+        // A full-mode view with no rebuild in this run yet (a resumed view): its slot is open,
+        // so it is not excused either.
+        let slots = [slot(Some(live(&full, false, held_at())), None)];
+        assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
+        // A frozen version is refreshed no more: what it waits for is its new version's build,
+        // never its slot.
+        let slots = [at_t0(slot(Some(live(&full, true, held_at())), None))];
+        assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
+        // The slot defers the version's own buffer and nothing else of the view: a target's debt
+        // or a stale pin is not paid by it.
+        let slots = [at_t0(slot(Some(live(&full, false, held_at())), None))];
+        let now = t0 + Duration::from_secs(1);
+        for pin in [
+            FloorPin::Lag {
+                def_id: 7,
+                target: "t1",
+                all: true,
+            },
+            FloorPin::Stale { def_id: 7 },
+        ] {
+            assert!(
+                !a_refresh_slot_is_coming(&pin, &slots, now, interval),
+                "{pin:?} is not the buffer the slot defers"
+            );
+        }
+    }
+
+    /// The flush's condition, not the mode, is what defers a view to its refresh slot (#923 round
+    /// 2): the flush waits when `l.dirty.rebuild || (l.dirty.all && Mode::Full(_))`, so an
+    /// INCREMENTAL view whose affected rows are unknown after a source DDL (`dirty.rebuild`) waits
+    /// for the same slot and the watchdog must stay silent with it. Driven through the watchdog's
+    /// own two steps on the test's clock, one look per second, with the production bound.
+    #[test]
+    pub(crate) fn an_incremental_view_with_unknown_units_waits_for_its_refresh_slot_too() {
+        let interval = Duration::from_secs(60);
+        let boundary = pos("binlog.000009", 500);
+        let held_at = || Some(pos("binlog.000004", 400));
+        let incremental = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let t0 = Instant::now();
+        // The last rebuild started at `t0`: the next slot opens at `t0 + interval`.
+        let at_t0 = |mut s: Slot| {
+            s.last_full = Some(t0);
+            s
+        };
+        // The seconds after `t0`, from `from` to `to`, at which the line is printed.
+        type Latches = (Option<(Position, Instant)>, Option<Instant>);
+        let looks = |slots: &[Slot], latches: &mut Latches, from: u64, to: u64| -> Vec<u64> {
+            (from..=to)
+                .filter(|&sec| {
+                    let now = t0 + Duration::from_secs(sec);
+                    let (pin, floor) = floor_pin_of(&boundary, slots, |_| None, false)
+                        .expect("the buffer holds the position below the reader");
+                    let excused = floor_stall_excused(&pin, slots, now, interval);
+                    floor_stall_due(
+                        &mut latches.0,
+                        &mut latches.1,
+                        &floor,
+                        excused,
+                        now,
+                        FLOOR_STALL_WARN,
+                    )
+                })
+                .collect()
+        };
+        // An incremental view whose affected rows are unknown after a DDL: `dirty.rebuild`.
+        let rebuild = |mut l: Version| {
+            l.dirty.rebuild = true;
+            l
+        };
+
+        // (a) A full-mode view with `dirty.all` inside its interval: no line.
+        let mut full = plan("CREATE VIEW v AS SELECT i.id FROM items i");
+        full.mode = Mode::Full("a test".into());
+        let full = Arc::new(full);
+        let all = |mut l: Version| {
+            l.dirty.all = true;
+            l
+        };
+        let slots = [at_t0(slot(Some(all(live(&full, false, held_at()))), None))];
+        assert_eq!(looks(&slots, &mut (None, None), 1, 59), Vec::<u64>::new());
+
+        // (b) The same view past its slot: the clock starts at the slot, the line 30 s later.
+        assert_eq!(looks(&slots, &mut (None, None), 60, 150), vec![90, 150]);
+
+        // (c) An incremental view with neither `all` nor `rebuild`: no slot holds it, its 30 s
+        // run from the first look, unchanged.
+        let slots = [at_t0(slot(
+            Some(live(&incremental, false, held_at())),
+            None,
+        ))];
+        assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
+
+        // (d) An incremental view with `dirty.rebuild` inside its interval: the flush waits for
+        // the slot, so the watchdog stays silent; past the slot + 30 s the line comes.
+        let slots = [at_t0(slot(
+            Some(rebuild(live(&incremental, false, held_at()))),
+            None,
+        ))];
+        assert_eq!(
+            looks(&slots, &mut (None, None), 1, 59),
+            Vec::<u64>::new(),
+            "an incremental view whose units are unknown waits for its slot like a full-mode view"
+        );
+        assert_eq!(
+            looks(&slots, &mut (None, None), 60, 150),
+            vec![90, 150],
+            "past its slot the unknown units are a stall the line names"
         );
     }
 
