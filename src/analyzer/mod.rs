@@ -28,6 +28,7 @@ use sqlparser::ast::{Query, SetExpr, TableFactor};
 
 use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
 pub(crate) use normalize::expr_key;
+pub(crate) use normalize::is_semi_marker;
 
 pub(crate) use ast::{binary, call, cast, function_name, has_subquery, number, object_table_ref};
 pub(crate) use normalize::AGGREGATES;

@@ -56,6 +56,21 @@ pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
     }
 }
 
+/// A function-catalog read that failed, logged exactly once per catalog per process: a warning
+/// per plan would bury the log. Correctness does not depend on the read: the analyzer's
+/// deterministic allow-list (`crate::analyze::expr::scan_exprs`, advisor R8) treats any called
+/// name it does not know as non-deterministic, so an unreadable catalog costs only the sharper
+/// "stored function" refusal wording, never a false-deterministic plan.
+fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err: &anyhow::Error) {
+    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!(
+            "function catalog `{catalog}` is not readable by the source user ({err:#}): a call to \
+             a name that is not a built-in lazyview knows to be deterministic is planned as a \
+             full rebuild, not refused as a stored function"
+        );
+    }
+}
+
 impl Engine {
     // ---------------------------------------------------------------- definitions & planning
 
@@ -183,29 +198,48 @@ impl Engine {
                 infos.insert(t, info);
             }
         }
-        // Stored / loadable functions read tables lazyview cannot see.
+        // Stored functions read tables lazyview cannot see.
         let calls = analyze::function_calls(&parsed.query);
         if !calls.is_empty() {
-            let routines: Vec<(String, String)> = self
+            // G8: a failed catalog read is NOT an empty catalog. An unreadable catalog is kept
+            // distinct from an empty one: names cannot be identified through it, and a call whose
+            // name is not a built-in lazyview knows to be deterministic is planned as a full
+            // rebuild by `analyze::expr::scan_exprs` (the allow-list, R8) — the safe side, never
+            // accepted. The read only sharpens the refusal text ("stored function"), so a denial
+            // is logged once per process (`catalog_denied_once`), not swallowed.
+            static ROUTINES_DENIED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let routines: Option<Vec<(String, String)>> = match self
                 .src
                 .run(async |c| Ok(c.query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'").await?))
                 .await
-                .unwrap_or_default();
-            let udfs: Vec<String> = self
-                .src
-                .run(async |c| Ok(c.query("SELECT CAST(name AS CHAR) FROM mysql.func").await?))
-                .await
-                .unwrap_or_default();
+            {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    catalog_denied_once(&ROUTINES_DENIED, "information_schema.ROUTINES", &e);
+                    None
+                }
+            };
             for (sch, f) in &calls {
-                let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
-                let stored = routines
-                    .iter()
-                    .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f));
-                let udf = udfs.iter().any(|u| u.eq_ignore_ascii_case(f));
-                if stored || udf {
+                // A call named like the analyzer's own semi-join marker (`__lv_semi_{id}__`) must
+                // be the user's — the planner mints those only after this gate — and the scan
+                // exempts that shape (it is the planner's vocabulary), so refuse it as a reserved
+                // name here: the allow-list must never leave a function of this shape accepted
+                // (G8, zero false-deterministic).
+                if crate::analyzer::is_semi_marker(f) {
                     bail!(
-                        "view calls {} function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct",
-                        if udf { "loadable" } else { "stored" }
+                        "view calls function `{f}`: that name is reserved for lazyview's \
+                         internal semi-join rewrite"
+                    );
+                }
+                let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
+                let stored = routines.as_ref().is_some_and(|r| {
+                    r.iter()
+                        .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f))
+                });
+                if stored {
+                    bail!(
+                        "view calls stored function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct"
                     );
                 }
             }

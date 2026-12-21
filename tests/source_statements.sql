@@ -944,7 +944,7 @@ CREATE VIEW v AS SELECT doc->>'$.a' k, COUNT(*) FROM docs GROUP BY k
 CREATE VIEW v AS SELECT flags, COUNT(*) FROM docs GROUP BY flags
 -- = Grouped build=caa555f6e39f02c6 refresh=98f08615276770ab chunk-units=4803bc2ade5859a4 units=34fd0b4bac4e8520
 CREATE VIEW v AS SELECT id, my_fn(total), app.calc(id) FROM orders WHERE UPPER(status) = 'X'
--- = Spj build=dde89ebddc236e41 refresh=7301976ed5959154 chunk-units=301c52eb230ba31a units=e6051888554ed9da
+-- = Full("unknown function MY_FN: not a built-in lazyview knows to be deterministic on this server") full=465d8e76e5023d53
 CREATE VIEW v AS SELECT id, status FROM orders WHERE status = 'a\'b' OR status LIKE 'x\_y' OR note = '\\n'
 -- = Spj build=d7cb9c385c477269 refresh=6763227ba403c4ce chunk-units=9c3abcd3180cb739 units=621d469037caf8bf
 CREATE VIEW v AS SELECT CONCAT(status, '\\n') k, COUNT(*) FROM orders GROUP BY k
@@ -1479,9 +1479,9 @@ CREATE VIEW v AS SELECT grp, JSON_OBJECT('k', doc) AS k, COUNT(*) AS n FROM docs
 CREATE VIEW v AS SELECT doc -> '$.a' AS k, COUNT(*) AS n FROM docs GROUP BY k
 -- = Full("group key `doc -> '$.a'` is a JSON value computed by a function (MariaDB compares it as JSON, its unit filter as text): group by the column, or by its text with ->> / JSON_UNQUOTE") full=d94a614403362071
 CREATE VIEW v AS SELECT grp, jsonb_build_object('g', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k
--- = Grouped build=dba7f21c52264db8 refresh=e83fad625ea13c1b chunk-units=b4a2b2191b7804eb units=0f10aa58126c44be
+-- = Full("unknown function JSONB_BUILD_OBJECT: not a built-in lazyview knows to be deterministic on this server") full=df1cb95eddc875c1
 CREATE VIEW v AS SELECT grp, to_jsonb(grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k
--- = Grouped build=69289c536bd92cc7 refresh=626743deb6107886 chunk-units=1ec64aff377e970a units=b742ec67578e454a
+-- = Full("unknown function TO_JSONB: not a built-in lazyview knows to be deterministic on this server") full=bad9b2ec0b5314cc
 CREATE VIEW v AS SELECT grp, JSON_OBJECT('k', grp) AS k, COUNT(*) AS n FROM docs GROUP BY grp, k
 -- = Grouped build=2a856d1e07306028 refresh=4504a822555c8c8b chunk-units=41a3db23b0547b62 units=03fc969eacb512fe
 CREATE VIEW v AS SELECT DISTINCT doc ->> '$.a' AS a FROM docs
