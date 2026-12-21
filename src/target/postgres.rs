@@ -1955,8 +1955,7 @@ impl PgConn {
             )
             .await
             .with_context(|| format!("reading the indexes of {schema}"))?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|r| {
                 Ok(IndexRow {
                     table: r.try_get(0)?,
@@ -1967,7 +1966,7 @@ impl PgConn {
                     cols: r.try_get::<_, Option<Vec<String>>>(5)?.unwrap_or_default(),
                 })
             })
-            .collect::<Result<Vec<_>>>()?)
+            .collect::<Result<Vec<_>>>()
     }
 
     /// The **hand-made** indexes (kind 3) of one of our tables, for the rebuild that carries them
