@@ -1940,6 +1940,11 @@ pub async fn fragment_gtid_stream(
         // #901: transactions no view reads only reach the idle backstop; one transaction on a
         // read table arms the save, so the grown set is saved now and measured.
         if let Some(stmt) = arm {
+            if !maria {
+                // The GTID_NEXT injection is still set; reset it so the arm statement runs with
+                // the server's own GTID. The next loop iteration sets the injection again.
+                exec(c, "SET @@SESSION.GTID_NEXT = 'AUTOMATIC'").await?;
+            }
             exec(c, stmt).await?;
         }
         // What the row holds is the thing under test; the server's own text is read alongside it
