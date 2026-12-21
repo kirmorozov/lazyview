@@ -1004,7 +1004,14 @@ client-side deadline of one `LAZYVIEW_LOCK_HEARTBEAT_MS`, and two periods withou
 close every write gate at once — flushes, the saved position, the state rows, the refresh writes,
 and the target DDL (a rebuild's `RENAME TABLE` swap, dropping a shadow or an owned table, reclaiming
 an orphan) — while the writes already in flight are ended through the zombie fence instead of being
-left to run to `LAZYVIEW_TARGET_TIMEOUT_MS`. Checking a gate is one read of the lock task's own
+left to run to `LAZYVIEW_TARGET_TIMEOUT_MS`. A target that is behind is not caught up while the
+gates are closed, with or without the supervisor. A catch-up that comes due is not started: nothing
+is read from the source or the target, the keys it owes stay owed, and it is tried again one
+backoff step later. A write that the instance's own gate refused is never counted as the target's
+failure. So `failures=` in the lagged target WARN, `lazyview_target_down` and the target error
+counters describe the target only, and a healthy target is never reported down because this
+instance lost its lock. Once the lock is confirmed again, the owed keys are caught up as usual.
+Checking a gate is one read of the lock task's own
 state, so it is not work on the event path. The task then re-opens the session and asks for the
 lock without waiting (`GET_LOCK(name, 0)`: the answer is immediate, or the server is not there). A
 fencing epoch that moved while the session was away says this instance was replaced: it logs
