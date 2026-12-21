@@ -9,15 +9,22 @@ use crate::metrics::Metrics;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// [`Engine::full_due`] over one slot and the configured `interval`, without the rest of the
+/// engine: the one formula of the refresh slot, which the flush waits for and the position
+/// watchdog excuses ([`crate::engine::lag::a_refresh_slot_is_coming`], #920).
+pub(super) fn full_due_of(s: &Slot, interval: Duration) -> Option<Instant> {
+    s.last_full.map(|t| t + interval)
+}
 
 impl Engine {
     /// Earliest time a routine full rebuild of this slot may start (rebuilds of full-mode views,
     /// or of incremental views whose affected rows are unknown, run at most once per interval).
     /// `None`: right away (no rebuild in this run yet, e.g. a resumed view).
     pub(super) fn full_due(&self, s: &Slot) -> Option<Instant> {
-        s.last_full.map(|t| t + self.cfg.full_refresh_interval)
+        full_due_of(s, self.cfg.full_refresh_interval)
     }
 
     /// Re-reads `_lazyview` and reconciles slots: new, changed, renamed, retargeted, removed.
