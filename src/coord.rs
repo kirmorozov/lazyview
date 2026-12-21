@@ -5,6 +5,10 @@
 //! infrastructure. The lock lives as long as that connection; if it drops, a standby takes over.
 //! The epoch (`_lazyview_status.epoch`, incremented on every takeover) is checked by every
 //! position write, so an instance that lost the lock stops at its next flush.
+//! A server that refuses `GET_LOCK` outright (ERROR 1105: Percona XtraDB Cluster's default
+//! `pxc_strict_mode=ENFORCING`, #569) gets no named lock: the epoch alone holds leadership there,
+//! each beat reads it back, and a second instance with the same id fences the first one instead
+//! of standing by.
 //! A ZooKeeper / ClickHouse Keeper backend can implement the same contract (ephemeral node +
 //! epoch from the node's version) without touching the engine.
 //!
@@ -36,6 +40,14 @@ const GET_LOCK_NOW: &str = "SELECT GET_LOCK(?, 0)";
 const BEAT_PROBE: &str = "DO 1";
 /// Whether this very session still holds the lock (the check [`MysqlLock::beat`] makes).
 const LOCK_OWNED: &str = "SELECT IS_USED_LOCK(?) = CONNECTION_ID()";
+/// The fencing epoch as the status row has it now: [`bump_epoch`]'s read-back, [`reacquire`]'s
+/// check, and — on a server that refuses named locks — the whole of a beat ([`MysqlLock::beat`]).
+const EPOCH_OF: &str = "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?";
+/// The server error a `GET_LOCK` is refused with when the server forbids named locks as a policy
+/// rather than answering about this lock (#569): Percona XtraDB Cluster's default
+/// `pxc_strict_mode=ENFORCING` answers `ERROR 1105 (HY000): Percona-XtraDB-Cluster prohibits use of
+/// GET_LOCK with pxc_strict_mode = ENFORCING`. No wait and no new session changes that answer.
+const NAMED_LOCK_REFUSED: u16 = 1105;
 
 /// Takes the leadership lock on a PostgreSQL session without waiting for it (`true` = this session
 /// holds it) — [`GET_LOCK_NOW`]'s counterpart on the control store's server (§3 of the lost-node
@@ -221,6 +233,12 @@ pub trait LockBackend: Send {
         l: &Leadership,
         instance_id: &str,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Whether a lock the server keeps is what holds leadership: `false` once the server refused
+    /// named locks at the start (#569, [`NAMED_LOCK_REFUSED`]) and the fencing epoch alone does.
+    fn named_lock(&self) -> bool {
+        true
+    }
 }
 
 /// The MySQL backend for [`LockSession`]: a named lock (`GET_LOCK`) on a session whose own
@@ -237,6 +255,18 @@ pub struct MysqlLock {
     /// most one `heartbeat` — so a statement that cannot be answered returns in time for the beat
     /// task to reach its time-driven `Uncertain` check (lv-super ruling 1, A-06).
     stmt_deadline: Duration,
+    /// `Some` when the server refused `GET_LOCK` outright at the start ([`NAMED_LOCK_REFUSED`],
+    /// #569): no named lock is held, and the epoch this instance bumped is what every beat reads
+    /// back from `_lazyview_status` instead of asking after the lock. `None` = the named lock.
+    epoch_only: Option<EpochGuard>,
+}
+
+/// What a beat checks on a server that refuses named locks: the status row of `instance_id` still
+/// carries the epoch this instance bumped when it started. Any other instance that starts with the
+/// same id bumps it again, so the next beat reads the moved epoch and this instance is fenced.
+struct EpochGuard {
+    instance_id: String,
+    epoch: u64,
 }
 
 impl MysqlLock {
@@ -248,6 +278,7 @@ impl MysqlLock {
             name: lock_name(schema, instance_id),
             lease_stmt: lease_statement(lease.lease),
             stmt_deadline: lease.beat_timeout,
+            epoch_only: None,
         }
     }
 }
@@ -273,6 +304,16 @@ impl LockBackend for MysqlLock {
     }
 
     async fn beat(&mut self, conn: &mut Conn) -> Result<bool> {
+        if let Some(g) = &self.epoch_only {
+            // No named lock to ask after (#569): one one-row read per beat, which is also the
+            // activity that keeps the session's `wait_timeout` from running out. A moved epoch is
+            // the answer "someone else holds it now", the same verdict a lost named lock gives.
+            let epoch: Option<u64> = conn
+                .exec_first(EPOCH_OF, (&g.instance_id,))
+                .await
+                .context("lock session: epoch check")?;
+            return Ok(epoch == Some(g.epoch));
+        }
         conn.exec_drop(BEAT_PROBE, ())
             .await
             .context("lock session: keepalive")?;
@@ -284,7 +325,16 @@ impl LockBackend for MysqlLock {
     }
 
     async fn rejoin(&mut self, conn: &mut Conn, l: &Leadership, instance_id: &str) -> Result<()> {
+        if self.epoch_only.is_some() {
+            // No named lock to take back: the epoch alone says whether we were replaced.
+            let epoch = read_epoch(conn, instance_id, Some(self.stmt_deadline)).await?;
+            return check_epoch(epoch.unwrap_or(0), l.epoch);
+        }
         reacquire(conn, l, instance_id, Some(self.stmt_deadline)).await
+    }
+
+    fn named_lock(&self) -> bool {
+        self.epoch_only.is_none()
     }
 }
 
@@ -679,7 +729,7 @@ impl LockSession<MysqlLock> {
         let mut backend = MysqlLock::new(opts.clone(), schema, instance_id, lease);
         let mut session = backend.open().await?;
         let setup = backend.lease_statements();
-        let Some(leadership) = acquire_with_setup(
+        let Some((leadership, named)) = acquire_with_setup(
             &mut session,
             &opts,
             schema,
@@ -692,6 +742,12 @@ impl LockSession<MysqlLock> {
         else {
             return Ok(None);
         };
+        if !named {
+            backend.epoch_only = Some(EpochGuard {
+                instance_id: instance_id.to_string(),
+                epoch: leadership.epoch,
+            });
+        }
         Ok(Some(LockSession {
             backend,
             session: Some(session),
@@ -739,6 +795,12 @@ impl<B: LockBackend> LockSession<B> {
         Ok(())
     }
 
+    /// Whether the server keeps a lock for this instance, or the fencing epoch alone holds its
+    /// leadership because the server refused named locks (#569, [`LockBackend::named_lock`]).
+    pub fn named_lock(&self) -> bool {
+        self.backend.named_lock()
+    }
+
     /// A session that already holds the lock, on any backend: what `open` and
     /// `open_control_store` return once they have taken it, for the engine's lock-task tests to
     /// drive through the beat task with a scripted backend (#444).
@@ -763,6 +825,12 @@ impl<B: LockBackend> LockSession<B> {
 /// re-opened (`opts`) with the session statements `setup` — the lease [`LockSession::open`] gives
 /// the lock, so a connection opened after a blip has the same lease as the one it replaces: the
 /// database being away for a while is not a reason to exit.
+///
+/// The `bool` says whether a named lock is held. A server that refuses `GET_LOCK` outright
+/// ([`NAMED_LOCK_REFUSED`], #569) is not a reason to exit either: the named lock is skipped — one
+/// WARN, here, and `GET_LOCK` is not asked again — and the fencing epoch bumped below holds
+/// leadership alone, as it already does for every position write and every target write. There is
+/// no standing by then: a second instance with the same id bumps the epoch and this one is fenced.
 async fn acquire_with_setup(
     conn: &mut Conn,
     opts: &Opts,
@@ -771,14 +839,20 @@ async fn acquire_with_setup(
     metrics: &Metrics,
     shutdown: &mut watch::Receiver<bool>,
     setup: &[String],
-) -> Result<Option<Leadership>> {
+) -> Result<Option<(Leadership, bool)>> {
     let name = lock_name(schema, instance_id);
     let mut logged = false;
+    let mut named = true;
     let mut wait = Duration::from_millis(250);
     loop {
         match try_hold(conn, &name, None).await {
             Ok(Take::Held) => break,
             Ok(Take::Busy) => {}
+            Err(e) if named_lock_refused(&e) => {
+                warn!("the lock server refused the leadership lock `{name}` ({e:#}): the named lock is skipped, and this instance (LAZYVIEW_INSTANCE_ID={instance_id}) holds leadership by the fencing epoch in `_lazyview_status` and its heartbeat lease alone; there is no hot standby, so run one instance per LAZYVIEW_INSTANCE_ID on this server");
+                named = false;
+                break;
+            }
             Ok(Take::Lost(e)) => {
                 warn!("standby: lock connection lost ({e}); reconnecting");
                 metrics.beat();
@@ -811,10 +885,13 @@ async fn acquire_with_setup(
         info!("took over as active instance");
     }
     let epoch = bump_epoch(conn, instance_id).await?;
-    Ok(Some(Leadership {
-        lock_name: name,
-        epoch,
-    }))
+    Ok(Some((
+        Leadership {
+            lock_name: name,
+            epoch,
+        },
+        named,
+    )))
 }
 
 /// Tries to take the leadership lock on `conn` without waiting for it, sorted into the cases
@@ -828,6 +905,12 @@ async fn try_hold(conn: &mut Conn, name: &str, deadline: Option<Duration>) -> Re
             .await
             .map_err(|_| lock_deadline("lock session: GET_LOCK did not answer in time"))?,
     };
+    take_of(got)
+}
+
+/// [`try_hold`]'s answer, sorted: what one `GET_LOCK` came back with, apart from the round-trip so
+/// a unit test can hand it every answer.
+fn take_of(got: std::result::Result<Option<Option<i64>>, mysql_async::Error>) -> Result<Take> {
     match got {
         Ok(got) if got.flatten() == Some(1) => Ok(Take::Held),
         Ok(_) => Ok(Take::Busy),
@@ -838,6 +921,18 @@ async fn try_hold(conn: &mut Conn, name: &str, deadline: Option<Duration>) -> Re
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether `e`, the error a `GET_LOCK` was answered with, is the server refusing named locks as a
+/// policy ([`NAMED_LOCK_REFUSED`]) — decided on the server's error code alone, never on its name or
+/// version, so any server that answers the same way gets the same fallback. Every other error is
+/// what it was before (#569): fatal at the start, because the server refused this lock for a reason
+/// the epoch cannot stand in for.
+fn named_lock_refused(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<mysql_async::Error>(),
+        Some(mysql_async::Error::Server(s)) if s.code == NAMED_LOCK_REFUSED
+    )
 }
 
 /// A client-side deadline miss on the lock session, typed so [`binlog::is_transient`] recognises
@@ -924,12 +1019,7 @@ async fn bump_epoch(conn: &mut Conn, instance_id: &str) -> Result<u64> {
             (instance_id,),
         )
         .await?;
-        let epoch: Option<u64> = conn
-            .exec_first(
-                "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?",
-                (instance_id,),
-            )
-            .await?;
+        let epoch: Option<u64> = conn.exec_first(EPOCH_OF, (instance_id,)).await?;
         Ok(epoch.unwrap_or(1))
     }
     .await;
@@ -967,14 +1057,7 @@ pub async fn reacquire(
     .await?;
     // Read our epoch back either way: it is what tells a takeover (fence) from our own previous
     // session still holding the lock under a lease that has not expired yet (stay `Uncertain`).
-    let epoch: Option<u64> = bounded(
-        deadline,
-        conn.exec_first(
-            "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?",
-            (instance_id,),
-        ),
-    )
-    .await?;
+    let epoch = read_epoch(conn, instance_id, deadline).await?;
     if epoch != Some(l.epoch) {
         // The epoch moved while we were away: another instance bumped it and took the lock. This
         // one is the replaced one and must stop (a definitive verdict, not a deferral).
@@ -994,6 +1077,16 @@ pub async fn reacquire(
         )));
     }
     Ok(())
+}
+
+/// The fencing epoch of `instance_id` as the status row has it now ([`EPOCH_OF`]), under the lock
+/// session's `deadline`: `None` when there is no row.
+async fn read_epoch(
+    conn: &mut Conn,
+    instance_id: &str,
+    deadline: Option<Duration>,
+) -> Result<Option<u64>> {
+    bounded(deadline, conn.exec_first(EPOCH_OF, (instance_id,))).await
 }
 
 #[cfg(test)]
@@ -1133,6 +1226,64 @@ mod tests {
         );
         // The lock name is the one `acquire_with_setup` takes: schema + instance, hashed.
         assert_eq!(b.name, lock_name("testdb", "default"));
+        // A backend starts on the named lock; only a refused `GET_LOCK` moves it to the epoch.
+        assert!(b.named_lock());
+        assert_eq!(
+            EPOCH_OF,
+            "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?"
+        );
+    }
+
+    /// What the start does with each answer to `GET_LOCK` (#569): ours, someone else's, a session to
+    /// replace — and the server refusing named locks as a policy, ERROR 1105 (what Percona XtraDB
+    /// Cluster's default `pxc_strict_mode=ENFORCING` answers), which skips the named lock instead of
+    /// stopping the engine. Every other server error stays fatal, exactly as before: the decision is
+    /// the error code, not the server's name, and not "any refusal".
+    #[test]
+    fn get_lock_refused_by_policy_skips_the_named_lock_and_nothing_else_does() {
+        fn server(code: u16, message: &str) -> mysql_async::Error {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: message.to_string(),
+                state: "HY000".to_string(),
+            })
+        }
+        assert!(matches!(take_of(Ok(Some(Some(1)))), Ok(Take::Held)));
+        assert!(matches!(take_of(Ok(Some(Some(0)))), Ok(Take::Busy)));
+        assert!(matches!(take_of(Ok(Some(None))), Ok(Take::Busy)));
+        let lost = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "gone");
+        assert!(matches!(take_of(Err(lost.into())), Ok(Take::Lost(_))));
+
+        let refused = take_of(Err(server(
+            1105,
+            "Percona-XtraDB-Cluster prohibits use of GET_LOCK with pxc_strict_mode = ENFORCING",
+        )))
+        .err()
+        .expect("a refusal is not a lock");
+        assert!(named_lock_refused(&refused), "{refused:#}");
+        // Any wording: the server's code decides, not its message or its product.
+        let refused = take_of(Err(server(1105, "named locks are disabled here")))
+            .err()
+            .expect("a refusal is not a lock");
+        assert!(named_lock_refused(&refused), "{refused:#}");
+
+        // Every other answer the server refuses the lock with stays the fatal error it was:
+        // missing rights, a lock name the server will not take, a killed statement.
+        for (code, message) in [
+            (1044, "Access denied for user 'lv'@'%' to database 'lvtest'"),
+            (3057, "Incorrect user-level lock name 'x'."),
+            (1317, "Query execution was interrupted"),
+        ] {
+            let e = take_of(Err(server(code, message)))
+                .err()
+                .unwrap_or_else(|| panic!("{code} is an error"));
+            assert!(!named_lock_refused(&e), "{code}: {e:#}");
+            assert!(e.to_string().contains(message), "{code}: {e:#}");
+        }
+        // A refusal is a server answer: the same code from anywhere else is not one.
+        assert!(!named_lock_refused(&anyhow!(
+            "ERROR 1105 (HY000): text only"
+        )));
     }
 
     /// A row of one number: the PostgreSQL backend asks it only on the way in (`bump`) and on the

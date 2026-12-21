@@ -568,12 +568,21 @@ impl Engine {
             lock_name: session.leadership.lock_name.clone(),
             epoch: session.leadership.epoch,
         };
-        info!(
-            "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
-            leader.lock_name,
-            cfg.lock_heartbeat.as_secs_f64(),
-            cfg.lock_lease.as_secs_f64()
-        );
+        if session.named_lock() {
+            info!(
+                "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
+                leader.lock_name,
+                cfg.lock_heartbeat.as_secs_f64(),
+                cfg.lock_lease.as_secs_f64()
+            );
+        } else {
+            info!(
+                "leadership held by fencing epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
+                leader.epoch,
+                cfg.lock_heartbeat.as_secs_f64(),
+                cfg.lock_lease.as_secs_f64()
+            );
+        }
         // The beat task, on the runtime and not on the binlog loop, so a loop occupied past the
         // lease cannot starve the beats (condition 2). The engine owns the only stop sender: when
         // it goes, the task stops and closes the session, which releases the named lock at once.

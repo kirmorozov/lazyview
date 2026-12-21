@@ -59,10 +59,15 @@ impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
     async fn beat(&mut self) -> Result<Beat> {
         if self.session.beat().await? {
             Ok(Beat::Held)
-        } else {
+        } else if self.session.named_lock() {
             Ok(Beat::Taken(format!(
                 "another session holds the leadership lock `{}` while we hold epoch {}",
                 self.lock_name, self.epoch
+            )))
+        } else {
+            Ok(Beat::Taken(format!(
+                "another instance moved the fencing epoch past ours ({}); the server refuses named locks, so the epoch is the lock (#569)",
+                self.epoch
             )))
         }
     }
