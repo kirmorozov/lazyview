@@ -56,7 +56,7 @@ use lazyview::analyze::{parse_definition, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::{Column, TableInfo};
 use lazyview::mv::{layout_from, Layout, MvCol};
-use lazyview::pgsrc::build::{resume_from, BuildRead, ChunkRows, ExportSession, ExportedSnapshot};
+use lazyview::pgsrc::build::{resume_from, BuildRead, ExportSession, ExportedSnapshot};
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
 use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport::Options;
@@ -279,7 +279,7 @@ async fn run_build_read(
     loop {
         // Two rows per `FETCH`: the chunking path itself, not one big fetch.
         let chunk = read
-            .next_chunk(ChunkRows::new(2)?)
+            .next_chunk(2)
             .await
             .with_context(|| format!("the build read after {} row(s)", rows.len()))?;
         if chunk.is_empty() {
@@ -951,9 +951,7 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
             .unwrap();
         got.push((name.into(), v));
     }
-    read.next_chunk(ChunkRows::new(10).expect("10 rows is a chunk"))
-        .await
-        .unwrap();
+    read.next_chunk(10).await.unwrap();
     read.finish().await.unwrap();
     drop(reader);
     drop(session);
