@@ -954,6 +954,8 @@ async fn held(admin: &tokio::sync::Mutex<Conn>, id: u32, role: usize) -> Result<
         },
     )
     .await
+}
+
 /// The soak finding of 2026-12-20 (48 h run, mysql84): a source DDL drains the dedup core's queue
 /// before it re-plans the view it changed, and the drain runs the due jobs of EVERY view on the
 /// core. Run before the fence, it read the table of another view while a transaction the engine had
