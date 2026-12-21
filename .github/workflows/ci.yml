@@ -1408,16 +1408,6 @@ jobs:
         # this to the one step beside the other lint-level cargo runs, and the unit-tests job
         # compiles nothing (it runs the build-tests artifact).
         run: 'cargo test --locked --lib --features copyset-serde-compat otel::'
-      - name: golden plan corpus is current (PR0)
-        # tests/golden/corpus.tsv and tests/golden/catalog.tsv have one writer,
-        # scripts/extract-golden-corpus.py: the extractor scans the suites' own sources
-        # (VIEW_CORPUS plus every static case(...)/ViewSpec::new definition and CREATE
-        # TABLE literal) and writes the corpus the golden plan check of `unit tests`
-        # replans (src/analyzer/tests/golden_plans.rs). That check READS these files, so
-        # it cannot notice an edited suite definition on its own -- this step re-extracts
-        # from the sources and fails when the checked-in corpus is not the current
-        # extraction, exactly like the other gates that check their own inputs.
-        run: python3 scripts/extract-golden-corpus.py --check
       - name: guard (mechanical)
         # The MECHANICAL half of the generic guard (.claude/agents/generic-guard.md), as one step of the
         # job scripts/ci-cells.sh --required already names for every code diff: no model call, no
@@ -1841,20 +1831,19 @@ jobs:
     # diffs the two printings: same plans green; different plans RED with the first lines and the
     # count in the job summary, unless the PR carries the `plans-change` label (owner: a planned
     # change is a reviewed diff, and the label is how the author says so). Both sides render the
-    # HEAD's corpus (scripts/golden-plans.sh base-tree overlays the head's command and inputs on
-    # the base's tree): the diff is pure planner drift, so editing a suite definition — which only
-    # moves the corpus, and whose extraction `lint` already checks — never needs the label.
-    # A push to main compares with NOTHING (the choice, since a push has no base to compare with):
-    # the pushed commit IS the base the next PR compares against, so the push generates its plans
-    # and writes them to the plans cache. Caching (owner 2026-12-20: "ci can keep caching"): the
-    # base's generated plans live in actions/cache under `golden-plans-<base sha>-<hash of the
-    # generator and its inputs>` (scripts/golden-plans.sh key), so a pull request normally
-    # generates ONLY its own side — the head's binary is this run's `test-bins` artifact and the
-    # base's plans are a cache hit, no compile in the job at all; a cache miss builds the base
-    # tree's lib test binary, the one compile this job may ever do. The head-side generation
-    # prints its seconds per family (the owner asked for the cost to be measurable: it goes to
-    # the job log and the summary). Locally, scripts/golden-plans-local-diff.sh does the same
-    # against origin/main before a push.
+    # HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into the job's
+    # own output dir (gp/corpus/), never committed; the base side is the base's planner over the
+    # head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
+    # (the choice, since a push has no base to compare with): the pushed commit IS the base the
+    # next PR compares against, so the push generates its plans and writes them to the plans
+    # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
+    # in actions/cache under `golden-plans-<base sha>-<hash of the generator>`
+    # (scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
+    # head's binary is this run's `test-bins` artifact and the base's plans are a cache hit, no
+    # compile in the job at all; a cache miss builds the base tree's lib test binary, the one
+    # compile this job may ever do. The head-side generation prints its seconds per family (the
+    # owner asked for the cost to be measurable: it goes to the job log and the summary). Locally,
+    # scripts/golden-plans-local-diff.sh does the same against origin/main before a push.
     name: golden plans
     needs: [scope, build-tests]
     # The shape of `unit tests`: not part of the #647 base group and no `base_covered` clause —
@@ -1878,6 +1867,17 @@ jobs:
           # main (git merge-base below); a push needs neither.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
+      - name: extract the corpus
+        # The corpus is GENERATED OUTPUT, never committed (owner 2026-12-20). The extractor
+        # scans the suites' own sources (VIEW_CORPUS plus every static case(...)/ViewSpec::new
+        # definition and CREATE TABLE literal) and writes corpus.tsv and catalog.tsv into the
+        # job's own output dir (gp/corpus/). The lib test binary reads them through
+        # LAZYVIEW_GOLDEN_CORPUS_DIR.
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p gp/corpus
+          scripts/golden-plans.sh extract . gp/corpus
       - name: the plans-cache key
         if: needs.scope.outputs.code == 'true'
         id: keys
@@ -1916,11 +1916,12 @@ jobs:
           # reads it, so the base build never tramples the integration one.
           save-if: false
       - name: "generate the base's plans (cache miss: the base's planner over the head's corpus)"
-        # `base-tree` = the base's whole tree (git archive) with the head's command and inputs
-        # overlaid (golden_plans.rs, corpus.tsv, catalog.tsv): the base's planner, the head's
-        # corpus, the head's command. When the command no longer compiles against the base the
-        # planner internals moved — a planned command change: with `plans-change` this step
-        # reports and passes (no comparison is possible), without it the job is red.
+        # `base-tree` = the base's whole tree (git archive) with the head's command overlaid
+        # (golden_plans.rs): the base's planner, the head's corpus, the head's command. The
+        # corpus was extracted by the `extract the corpus` step into gp/corpus/. When the command
+        # no longer compiles against the base the planner internals moved — a planned command
+        # change: with `plans-change` this step reports and passes (no comparison is possible),
+        # without it the job is red.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
         env:
           PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
@@ -1941,8 +1942,8 @@ jobs:
             exit 0
           fi
           chmod +x "$exe"
-          { scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/build-tree/tests/golden/corpus.tsv
-            scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/build-tree/tests/golden/corpus.tsv; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: get the test binaries (built once by build-tests)
         # The head side needs no compile: same artifact `unit tests` runs, same bounded-retry pair
@@ -1971,8 +1972,8 @@ jobs:
           exe=$(awk -F'\t' '$1 == "lib" { print $2 }' ci-bins/ci-manifest.tsv)
           { [ -n "$exe" ] && [ -x "$exe" ]; } \
             || { echo "::error::no lib test binary in ci-bins/ci-manifest.tsv (suite 'lib')" >&2; exit 1; }
-          { scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt
-            scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: same plans at the base and at the head
         # The check. A push to main never lands here (job header: nothing to compare); a

@@ -11,12 +11,12 @@
 #
 #   scripts/golden-plans-local-diff.sh [BASE_REF]     BASE_REF default: origin/main
 #
-# Nothing lands in git: trees, binaries and dumps live under tmp/out/golden-plans/ (git-ignored).
-# The base side is cached there under the SAME key the CI job uses (base sha + a hash of the
-# generator and its inputs), so the second run for the same base and corpus is instant; the head
-# side always rebuilds (cargo is incremental). Builds use plain cargo by default; to route them
-# through a custom builder (e.g. a host cargo shim that serializes builds through a docker rust
-# container), set CARGO to that command — on the lv-super host the agents call it with
+# Nothing lands in git: trees, binaries, the extracted corpus and dumps live under
+# tmp/out/golden-plans/ (git-ignored). The base side is cached there under the SAME key the CI job
+# uses (base sha + a hash of the generator), so the second run for the same base and corpus is
+# instant; the head side always rebuilds (cargo is incremental). Builds use plain cargo by default;
+# to route them through a custom builder (e.g. a host cargo shim that serializes builds through a
+# docker rust container), set CARGO to that command — on the lv-super host the agents call it with
 # CARGO=tmp/lvs-cargo.sh, which takes <tree-dir> <target-dir> <log-file> then cargo args.
 #
 # Timing (owner 2026-12-20: "we don't need to commit output for generator, unless it is slow"):
@@ -63,10 +63,14 @@ if [ -s "$base_plans/plans-mysql.txt" ] && [ -s "$base_plans/plans-postgres.txt"
 else
   rm -f "$base_plans"/plans-*.txt
   scripts/golden-plans.sh base-tree "$GP/base-tree" "$base" HEAD
+  # extract the corpus from the base tree into the base's own output dir
+  base_corpus=$GP/base-corpus
+  mkdir -p "$base_corpus"
+  scripts/golden-plans.sh extract "$GP/base-tree" "$base_corpus"
   base_exe=$(build_exe base "$GP/base-tree")
   chmod +x "$base_exe"
-  scripts/golden-plans.sh dump "$base_exe" mysql    "$base_plans/plans-mysql.txt"     "$GP/base-tree/tests/golden/corpus.tsv"
-  scripts/golden-plans.sh dump "$base_exe" postgres "$base_plans/plans-postgres.txt" "$GP/base-tree/tests/golden/corpus.tsv"
+  scripts/golden-plans.sh dump "$base_exe" mysql    "$base_plans/plans-mysql.txt"     "$base_corpus"
+  scripts/golden-plans.sh dump "$base_exe" postgres "$base_plans/plans-postgres.txt" "$base_corpus"
 fi
 
 # ---- the head side (the working tree, always rebuilt) ---------------------------------------------
@@ -75,9 +79,13 @@ if ! git diff --quiet HEAD -- src tests Cargo.toml Cargo.lock; then
 fi
 head_exe=$(build_exe head .)
 chmod +x "$head_exe"
-# the head binary reads its corpus through its own (compiled-in) tree path: this one
-scripts/golden-plans.sh dump "$head_exe" mysql    "$head_plans/plans-mysql.txt"
-scripts/golden-plans.sh dump "$head_exe" postgres "$head_plans/plans-postgres.txt"
+# extract the corpus from the head tree into the head's own output dir
+head_corpus=$GP/head-corpus
+mkdir -p "$head_corpus"
+scripts/golden-plans.sh extract . "$head_corpus"
+# the head binary reads its corpus through LAZYVIEW_GOLDEN_CORPUS_DIR
+scripts/golden-plans.sh dump "$head_exe" mysql    "$head_plans/plans-mysql.txt"     "$head_corpus"
+scripts/golden-plans.sh dump "$head_exe" postgres "$head_plans/plans-postgres.txt" "$head_corpus"
 
 # ---- the verdict -----------------------------------------------------------------------------------
 echo "comparing $base (base) against the working tree (head), key $key"

@@ -2,17 +2,17 @@
 # The golden plan-equivalence check (PR0), driven from ONE command.
 #
 # The plans are generated, never stored (owner 2026-12-20: "if generated, can we commit generator
-# instead?"): the corpus inputs (tests/golden/{corpus,catalog}.tsv) and the code that replans them
-# (src/analyzer/tests/golden_plans.rs) are what git holds. The lib test binary in dump mode is the
-# ONE command that turns the corpus into plans: `LAZYVIEW_GOLDEN_DUMP=<family>
-# LAZYVIEW_GOLDEN_OUT=<file> <lib-test-exe> --exact
+# instead?"): the corpus is extracted by `scripts/extract-golden-corpus.py` into a directory the
+# caller names (CI and scripts/golden-plans-local-diff.sh use their own run's output dir), and the
+# code that replans it (src/analyzer/tests/golden_plans.rs) is what git holds. The lib test binary
+# in dump mode is the ONE command that turns the corpus into plans: `LAZYVIEW_GOLDEN_DUMP=<family>
+# LAZYVIEW_GOLDEN_OUT=<file> LAZYVIEW_GOLDEN_CORPUS_DIR=<dir> <lib-test-exe> --exact
 # analyzer::tests::golden_plans::golden_plan_corpus_dump` (scripts/golden-plans.sh dump wraps it,
 # times it and checks the result). The CI job `golden plans` (.github/workflows/ci.yml) generates
 # the dumps of the merge base with origin/main and of the PR head and diffs them: same plans green,
 # different plans red with the diff in the job summary, unless the PR carries the `plans-change`
 # label. Both sides render the HEAD's corpus: the base side is the base's planner over the head's
-# corpus, so the diff is pure planner drift (a corpus edit alone is a reviewable corpus diff, and
-# `lint` already refuses a stale extraction). On a push to main nothing is compared (a push has no
+# corpus, so the diff is pure planner drift. On a push to main nothing is compared (a push has no
 # base to compare): the job regenerates the pushed commit's plans and writes them to the plans
 # cache pull requests read (owner 2026-12-20: "ci can keep caching" — so a PR only generates its
 # own side; a cache miss builds the base tree too). Locally, scripts/golden-plans-local-diff.sh
@@ -20,24 +20,26 @@
 #
 #   scripts/golden-plans.sh key <commit-for-name>
 #       the plans-cache key: golden-plans-<commit-for-name>-<hash>, the hash over the GENERATOR
-#       AND ITS INPUTS of the CURRENT working tree (src/analyzer/tests/golden_plans.rs,
-#       tests/golden/corpus.tsv, tests/golden/catalog.tsv, scripts/golden-plans.sh,
-#       scripts/extract-golden-corpus.py). The same base commit and the same generator+inputs
-#       always give the same key, so a pull request hits the entry `main` wrote for that commit
-#       even when the PR itself EDITS the generator (the name is a commit, the hash is of the
-#       files the base side renders).
+#       of the CURRENT working tree (src/analyzer/tests/golden_plans.rs, scripts/golden-plans.sh,
+#       scripts/extract-golden-corpus.py). The same base commit and the same generator always give
+#       the same key, so a pull request hits the entry `main` wrote for that commit even when the
+#       PR itself EDITS the generator (the name is a commit, the hash is of the files the base
+#       side renders).
 #   scripts/golden-plans.sh base-tree <dest> <base-sha> [<head-ref>]
 #       build the base side's tree at <dest>: the base's whole tree (git archive), then the head's
-#       command and inputs overlaid on it — src/analyzer/tests/golden_plans.rs,
-#       tests/golden/{corpus,catalog}.tsv (head-ref, default HEAD) — and the `mod golden_plans;`
-#       line if the base predates it. The base side is therefore the BASE's planner over the
-#       HEAD's corpus, rendered by the HEAD's command. When the two drifted so far that the head's
-#       command does not compile against the base, the build fails and the job says so: that is a
-#       planned command change, and the `plans-change` label is its way through.
-#   scripts/golden-plans.sh dump <lib-test-exe> <mysql|postgres> <out-file> [<corpus-tsv>]
+#       command overlaid on it — src/analyzer/tests/golden_plans.rs (head-ref, default HEAD) — and
+#       the `mod golden_plans;` line if the base predates it. The base side is therefore the
+#       BASE's planner over the HEAD's corpus, rendered by the HEAD's command. When the two
+#       drifted so far that the head's command does not compile against the base, the build fails
+#       and the job says so: that is a planned command change, and the `plans-change` label is its
+#       way through.
+#   scripts/golden-plans.sh extract <tree-dir> <out-dir>
+#       run scripts/extract-golden-corpus.py in <tree-dir>, writing corpus.tsv and catalog.tsv
+#       into <out-dir>. The lib test binary reads them through LAZYVIEW_GOLDEN_CORPUS_DIR.
+#   scripts/golden-plans.sh dump <lib-test-exe> <mysql|postgres> <out-file> <corpus-dir>
 #       run the command once, timed; judge the run (libtest result line, the test ran by name, the
-#       file exists with one `###` block per definition of <corpus-tsv>, default the working
-#       tree's own tests/golden/corpus.tsv) and print "generated ... in Ns".
+#       file exists with one `###` block per definition of <corpus-dir>/corpus.tsv) and print
+#       "generated ... in Ns".
 #   scripts/golden-plans.sh build <tree-dir> <target-dir>
 #       CI-side leg: cargo test --lib --no-run in <tree-dir> (a git-archive tree) and print the
 #       lib test executable's path. Plain cargo: the `golden plans` job installs the toolchain and
@@ -55,9 +57,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DUMP_TEST=analyzer::tests::golden_plans::golden_plan_corpus_dump
-GEN_FILES=(src/analyzer/tests/golden_plans.rs tests/golden/corpus.tsv tests/golden/catalog.tsv
-           scripts/golden-plans.sh scripts/extract-golden-corpus.py)
-OVERLAY=(src/analyzer/tests/golden_plans.rs tests/golden/corpus.tsv tests/golden/catalog.tsv)
+GEN_FILES=(src/analyzer/tests/golden_plans.rs scripts/golden-plans.sh scripts/extract-golden-corpus.py)
+OVERLAY=(src/analyzer/tests/golden_plans.rs)
 die() { echo "::error::golden-plans: $*" >&2; exit 1; }
 
 # corpus definition count (the header lines are comments; the def lines carry the tag)
@@ -90,20 +91,27 @@ case "${1:-}" in
     tests_rs="$dest/src/analyzer/tests.rs"
     [ -f "$tests_rs" ] || die "base-tree: $base has no src/analyzer/tests.rs to hang the command on"
     grep -q '^mod golden_plans;' "$tests_rs" || echo 'mod golden_plans;' >> "$tests_rs"
-    echo "base-tree: $base at $dest, command and inputs from $headref"
+    echo "base-tree: $base at $dest, command from $headref"
+    ;;
+  extract)
+    tree=${2:?usage: golden-plans.sh extract <tree-dir> <out-dir>}
+    out=${3:?usage: golden-plans.sh extract <tree-dir> <out-dir>}
+    [ -f "$tree/scripts/extract-golden-corpus.py" ] || die "extract: $tree has no extractor"
+    mkdir -p "$out"
+    python3 "$tree/scripts/extract-golden-corpus.py" "$out"
     ;;
   dump)
-    exe=${2:?}; family=${3:?}; out=${4:?}; corpus_tsv=${5:-tests/golden/corpus.tsv}
+    exe=${2:?}; family=${3:?}; out=${4:?}; corpus_dir=${5:?usage: golden-plans.sh dump <exe> <family> <out-file> <corpus-dir>}
     case $family in mysql|postgres) ;; *) die "dump: family must be mysql or postgres, got '$family'";; esac
     [ -x "$exe" ] || die "dump: $exe is not an executable (build the lib test binary first)"
-    [ -f "$corpus_tsv" ] || die "dump: no corpus at $corpus_tsv"
+    [ -f "$corpus_dir/corpus.tsv" ] || die "dump: no corpus at $corpus_dir/corpus.tsv (run: golden-plans.sh extract <tree> <corpus-dir>)"
     mkdir -p "$(dirname "$out")"; rm -f "$out"
-    defs=$(corpus_count "$corpus_tsv")
-    [ "$defs" -gt 300 ] || die "dump: $corpus_tsv holds only $defs definitions"
+    defs=$(corpus_count "$corpus_dir/corpus.tsv")
+    [ "$defs" -gt 300 ] || die "dump: $corpus_dir/corpus.tsv holds only $defs definitions"
     t0=$(date +%s)
     log="$out.log"
     rc=0
-    LAZYVIEW_GOLDEN_DUMP=$family LAZYVIEW_GOLDEN_OUT=$out \
+    LAZYVIEW_GOLDEN_DUMP=$family LAZYVIEW_GOLDEN_OUT=$out LAZYVIEW_GOLDEN_CORPUS_DIR=$corpus_dir \
       "$exe" --exact "$DUMP_TEST" --color never > "$log" 2>&1 || rc=$?
     secs=$(( $(date +%s) - t0 ))
     # judge by the result line plus the name in the log (libtest splits a test line when the test
@@ -183,5 +191,5 @@ $(head -20 "$log")"
     exit "$rc"
     ;;
   *)
-    sed -n '2,55p' "$0" >&2; exit 2;;
+    sed -n '2,50p' "$0" >&2; exit 2;;
 esac

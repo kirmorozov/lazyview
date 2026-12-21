@@ -7,14 +7,19 @@ profiles; the plans are generated, never stored, and the CI job `golden plans`
 diffs the dump of the merge base with the dump of the PR head. This script is
 the ONLY writer of the corpus inputs:
 
-    tests/golden/corpus.tsv    one definition per line (id + the statement text,
-                               tabs and newlines escaped); the lib test reads this
-    tests/golden/catalog.tsv   the tables the definitions resolve against, parsed
-                               from the suites' static CREATE TABLE literals
+    corpus.tsv    one definition per line (id + the statement text,
+                  tabs and newlines escaped); the lib test reads this
+    catalog.tsv   the tables the definitions resolve against, parsed
+                  from the suites' static CREATE TABLE literals
 
 Usage:
-    python3 scripts/extract-golden-corpus.py            # write the files
-    python3 scripts/extract-golden-corpus.py --check    # fail if they differ (CI)
+    python3 scripts/extract-golden-corpus.py <output-dir>            # write the files
+    python3 scripts/extract-golden-corpus.py --check <output-dir>    # fail if they differ
+
+The output directory is REQUIRED: the corpus is generated output, never
+committed (owner 2026-12-20: "commit the generator, not its output"). CI and
+scripts/golden-plans-local-diff.sh pass their own run's output dir; the lib
+test reads the directory named by LAZYVIEW_GOLDEN_CORPUS_DIR.
 
 What is extracted (static literals only; a definition built at runtime from a
 format! template is listed as a `# skipped:` line, never silently dropped):
@@ -37,7 +42,6 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT_DIR = os.path.join(ROOT, "tests", "golden")
 
 # (path, mode): mode picks which literals of the file are definitions.
 SOURCES = [
@@ -660,13 +664,21 @@ def build():
 
 
 def main():
+    args = [a for a in sys.argv[1:] if a != "--check"]
     check = "--check" in sys.argv[1:]
+    if len(args) != 1:
+        sys.stderr.write(
+            "usage: extract-golden-corpus.py [--check] <output-dir>\n"
+            "  <output-dir> is REQUIRED: the corpus is generated output, never committed.\n"
+            "  CI and scripts/golden-plans-local-diff.sh pass their own run's output dir.\n")
+        sys.exit(2)
+    out_dir = args[0]
     corpus, catalog, n_defs, n_skips = build()
     paths = {
-        os.path.join(OUT_DIR, "corpus.tsv"): corpus,
-        os.path.join(OUT_DIR, "catalog.tsv"): catalog,
+        os.path.join(out_dir, "corpus.tsv"): corpus,
+        os.path.join(out_dir, "catalog.tsv"): catalog,
     }
-    os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     bad = []
     for path, want in paths.items():
         have = ""
@@ -675,18 +687,18 @@ def main():
                 have = f.read()
         if check:
             if have != want:
-                bad.append(os.path.relpath(path, ROOT))
+                bad.append(path)
         else:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(want)
     if bad:
         sys.stderr.write(
             "the golden corpus is not current: %s differ from a fresh extraction\n"
-            "(run python3 scripts/extract-golden-corpus.py and commit the result)\n"
+            "(run python3 scripts/extract-golden-corpus.py <output-dir> to regenerate)\n"
             % ", ".join(bad))
         sys.exit(1)
     print("definitions: %d, skipped dynamic sites: %d%s"
-          % (n_defs, n_skips, " (check)" if check else " (written)"))
+          % (n_defs, n_skips, " (check)" if check else " (written to %s)" % out_dir))
 
 
 if __name__ == "__main__":
