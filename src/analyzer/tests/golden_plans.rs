@@ -41,7 +41,7 @@ use crate::access::AccessPlan;
 use crate::catalog::{FkAction, ForeignKey};
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The directory the extractor wrote `corpus.tsv` and `catalog.tsv` into, from
 /// `LAZYVIEW_GOLDEN_CORPUS_DIR`. `None` in an ordinary `cargo test --lib` run:
@@ -80,7 +80,7 @@ fn escape(s: &str) -> String {
 
 /// `(id, definition)` from `corpus.tsv`, in extraction order — the stable
 /// order every dump and every diff is written and read in.
-fn corpus(dir: &PathBuf) -> Vec<(String, String)> {
+fn corpus(dir: &Path) -> Vec<(String, String)> {
     let text = fs::read_to_string(dir.join("corpus.tsv"))
         .expect("corpus.tsv: run scripts/extract-golden-corpus.py <dir>");
     text.lines()
@@ -184,7 +184,7 @@ impl Build {
 /// The extracted tables merged onto `wide_catalog()`, keyed like the test
 /// catalog's (`db`, name). A column seen in several suites keeps the shape of
 /// the first DDL that defined it, as the extractor merged them.
-fn golden_catalog(dir: &PathBuf) -> HashMap<TableRef, Arc<TableInfo>> {
+fn golden_catalog(dir: &Path) -> HashMap<TableRef, Arc<TableInfo>> {
     let text = fs::read_to_string(dir.join("catalog.tsv"))
         .expect("catalog.tsv: run scripts/extract-golden-corpus.py <dir>");
     let mut order: Vec<String> = Vec::new();
