@@ -6563,7 +6563,10 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             // that turns one save into 147 s on a link that costs 2 ms a byte — the bill this leg
             // exists to price, not a smaller one that flatters it.
             let (groups, s, server_bytes) =
-                fragment_gtid_stream(&mut c, &instance, maria, "frag_noise", 70_000).await?;
+                fragment_gtid_stream(&mut c, &instance, maria, "frag_noise", 70_000, Some(
+                    "UPDATE items SET qty = qty + 1 WHERE id = 1",
+                ))
+                .await?;
             saved = s;
             ctx.log(format!(
                 "fragmented the server's stream with {groups} transactions: the engine's saved cursor is \
