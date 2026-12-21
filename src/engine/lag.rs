@@ -3756,7 +3756,13 @@ pub(super) mod tests {
         };
 
         // (a) Inside its interval: the slot has not opened, nothing is wrong, nothing is printed.
-        let slots = [at_t0(slot(Some(live(&full, false, held_at())), None))];
+        // #923 round 2: the flush defers a full-mode view to its slot only when its whole read is
+        // owed (`dirty.all`), so the fixture sets it — the mode alone no longer excuses.
+        let all = |mut l: Version| {
+            l.dirty.all = true;
+            l
+        };
+        let slots = [at_t0(slot(Some(all(live(&full, false, held_at()))), None))];
         assert_eq!(
             floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
             Some(FloorPin::LiveSince { def_id: 7 }),
