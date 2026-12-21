@@ -5216,7 +5216,7 @@ mod live {
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
     use crate::mv::{layout_from, MvCol};
-    use crate::pgsrc::build::{BuildRead, ChunkRows, ExportSession};
+    use crate::pgsrc::build::{BuildRead, ExportSession};
     use crate::pgsrc::catalog::load_table_pg;
     use crate::pgsrc::slot::{slot_name, Slot};
     use crate::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
@@ -5337,7 +5337,9 @@ mod live {
             .await
             .expect("the build read on the exported snapshot");
         let build_rows = read
-            .next_chunk(ChunkRows::new(100).expect("100 rows is a chunk"))
+            .next_chunk(
+                crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"),
+            )
             .await
             .expect("the build's rows");
         assert_eq!(
