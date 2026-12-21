@@ -414,7 +414,8 @@ impl Catalog {
     }
 
     /// The PostgreSQL source loader. A missing or unsupported shape is a named error, never an
-    /// empty catalog entry.
+    /// empty catalog entry. Both the connection and the loader live behind `service`.
+    #[cfg(feature = "service")]
     pub(crate) async fn get_postgres(
         &mut self,
         conn: &crate::target::postgres::PgConn,
