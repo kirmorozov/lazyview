@@ -5337,9 +5337,7 @@ mod live {
             .await
             .expect("the build read on the exported snapshot");
         let build_rows = read
-            .next_chunk(
-                crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"),
-            )
+            .next_chunk(crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"))
             .await
             .expect("the build's rows");
         assert_eq!(
