@@ -61,7 +61,13 @@ pub(crate) mod sweep;
 pub use self::connect::{stream_silence, BINLOG_CONNECT_TIMEOUT};
 use self::connect::{HealBackoff, RoleConn, SourceConn};
 use self::fence::ExecutedRenders;
+pub(crate) use self::fence::LeaderHold;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
+// The recheck cadence, for the one thing that judges it from outside the engine: the leg of
+// `tests/indexes.rs` that proves a target is asked once per period reads its periods and its
+// shortest-legal spacing from here, so the numbers it bounds the pass against are the numbers the
+// pass runs on (`crate::engine::indexes` keeps the why of both).
+pub use self::indexes::{IDX_READ_TTL, RECHECK};
 pub use self::startup::run;
 
 /// The future `make` builds, on the heap, for work the binlog loop awaits in line but reaches at most
@@ -161,6 +167,13 @@ fn table_from_build(started: &Position, catalog_head: Option<&Position>) -> Posi
         Some(h) if h > started => h.clone(),
         _ => started.clone(),
     }
+}
+
+/// The one history rule of a stream that is re-read: `Some(table_from)` when what was logged at `at`
+/// is older than a table that dates from `table_from` ([`Version::table_from`]), so it concerned an
+/// earlier table and the version already holds its outcome; `None` when it may concern this one.
+fn logged_before_table(at: &Position, table_from: &Position) -> Option<Position> {
+    (at < table_from).then(|| table_from.clone())
 }
 
 /// A target whose rows may come from a later source read than those of the view's other targets
@@ -1458,6 +1471,14 @@ struct Engine {
     /// Consecutive refused rewrites since the row last moved — kept for the log line, so a leg read
     /// off its own log can say how many intervals the price held and which decision broke the hold.
     set_refusals: u32,
+    /// Whole-row saves the loop gave up on because the link did not carry them inside
+    /// [`crate::engine::lag::set_write_hold_wait`] (#658): the bound sent a statement the price had
+    /// refused, and the loop waited for it only as long as one save may overrun its cadence — doubled
+    /// per attempt, which is what this count counts. Cleared when a save lands, like
+    /// [`Self::set_refusals`], because the escalation is per owed set. Kept for the same reason as
+    /// [`Self::set_refusals`] — the difference between a row that lags and a run that froze is in
+    /// these numbers, and a stall read off a leg's log should name the rule that bounded it.
+    set_waits_abandoned: u32,
     in_txn: bool,
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,

@@ -188,6 +188,12 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     (STATUS, "binlog_cursor", "TEXT"),
     (STATUS, "server_identity", "TEXT"),
     (STATE, "route", "VARCHAR(16)"),
+    // The MySQL arm's #656 width rule for this column is n.a. on PG: `TEXT` here has no
+    // per-column width (a value is bounded by the family's ~1 GiB limit, not by the column), and
+    // a server that cannot take a value refuses it loudly instead of keeping its first bytes and
+    // answering success — the silent cut the bound refuses is a `sql_mode` failure of the MySQL
+    // family this dialect does not have (module doc), so `access` stays plain `TEXT` and this
+    // family carries no `MAX_*_BYTES` twin of the MySQL writer's bound.
     (STATE, "access", "TEXT"),
     (STATE, "rebuild_served", "BIGINT NOT NULL DEFAULT 0"),
     (STATE, "failed_indexes", "TEXT"),

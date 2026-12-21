@@ -464,6 +464,17 @@ re-reads from the saved boundary, so none of these counters means a change was l
 arrives as a statement-format `QUERY` event (a session whose `binlog_format` was moved away from
 `ROW`) never reaches the stream with its rows: `statement_events_ignored` counts those events, and
 the views reading the table stay stale until a rebuild (the WARN line is rate-limited per table).
+An alert on it is worth having: a counted event is a change its views did not receive, and no
+startup check can catch such a session — the check reads the `GLOBAL` value only, and a client
+that set the format for its own session keeps it
+([session `binlog_format`](server-setup.md#a-session-that-sets-its-own-binlog_format)).
+`binlog_incidents` counts `INCIDENT` events, by which a MySQL-family source says that it lost
+changes without saying of which table. lazyview then rebuilds every view online (the old rows
+serve until the swap, the saved position waits for it) and logs one ERROR line with the event's
+position and the number of views; nothing has to be done by hand. An incident that a reconnect or
+a restart re-reads after every view was built again is not counted a second time (`an INCIDENT
+event was re-read; every view was built after it`, at INFO). An alert on this counter is worth
+having: the rebuild repairs the views, but a replica of the same source has lost the same changes.
 `refresh_errors` counts failed refresh attempts of live views — each is retried with backoff and
 never re-plans or rebuilds, so the per-view streak is `lazyview_view_refresh_failures` below.
 `late_build_reports` counts reports that arrived for a build already abandoned or retired: an
@@ -552,14 +563,21 @@ holds the binlog reader: the only pauses `binlog_backpressure` counts are a full
 a building version over its byte budget. The remedy is again more memory to the process.
 
 Why a view reads its source whole instead of in chunks is the same counter with a `whole_*` kind, one
-per whole-view ask, whether the read then ran or was refused:
-`lazyview_budget_decisions_total{kind="whole_window"}` for a window function, and its neighbours
+per whole-view ask, whether the read then ran or was refused. There are six, the list
+[`WholeReason::ALL`](../src/engine/sweep.rs) registers at startup so an idle instance still shows each
+with its `0`: `lazyview_budget_decisions_total{kind="whole_window"}` for a window whose partitions are
+not the unit (a `HAVING` on a grouped window plan is counted here too, since it can drop rows inside a
+partition), and its neighbours
 `whole_order_limit` (a top-N), `whole_no_units` (the plan has no unit list for a cursor to walk),
 `whole_not_incremental`, `whole_unit_pos_mismatch` (the materialized layout and the plan's unit
-expressions disagree, normally transient), `whole_non_mysql` (a target of another family, whose unit
-cursor the sweep's PostgreSQL leg still owes) and `whole_pool_permits` (the read pools cannot spare a
+expressions disagree, normally transient) and `whole_pool_permits` (the read pools cannot spare a
 permit for each cursor — `LAZYVIEW_MAX_SOURCE_CONCURRENCY` and `LAZYVIEW_MAX_TARGET_CONCURRENCY` are
-the knobs that make it a sweep again). `whole_window` rising together with `kind="xa"` decisions says
+the knobs that make it a sweep again, and 2 each is the floor: below it a view that a cursor COULD
+walk is read whole, because the sweep holds one permit for its cursor and one for the chunk ops beside
+it). A PostgreSQL target is not a reason any more: since PR
+[#889](https://github.com/kirmorozov/lazyview/pull/889) its units are swept by keyset statement
+([`TargetUnitsPg`](../src/target/postgres.rs)), so a target of that family never lands on this counter
+for being that family. `whole_window` rising together with `kind="xa"` decisions says
 views are waiting on the XA pot for a read no cursor could walk.
 
 Per view, labelled `{view="<schema>.<view>"}`: the counters of

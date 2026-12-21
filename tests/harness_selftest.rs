@@ -560,6 +560,43 @@ fn selftest_rss_growth_of_a_long_run() {
     assert!(!RssTrend::of(&[(300.0, 1), (600.0, 1), (900.0, 1)]).steady(64.0));
 }
 
+/// With the engine inside the test process the heap in use decides and not the RSS of that process,
+/// which holds the allocator's reserves too. Where no heap can be read, the RSS decides.
+#[test]
+fn selftest_memory_is_judged_by_the_heap_in_use() {
+    let hours = |kib_per_hour: f64| -> Vec<(f64, u64)> {
+        (1u32..=48)
+            .map(|h| {
+                let h = f64::from(h);
+                (h * 3600.0, (50_000.0 + h * kib_per_hour) as u64)
+            })
+            .collect()
+    };
+    let (flat, climbs) = (hours(0.0), hours(10.0 * 1024.0));
+    let verdict = |heap: &[(f64, u64)], rss: &[(f64, u64)]| {
+        let r = Report {
+            heap: heap.to_vec(),
+            rss: rss.to_vec(),
+            ..Default::default()
+        };
+        r.mem_check()
+    };
+    let reserves = verdict(&flat, &climbs);
+    assert_eq!(reserves.pass, Some(true), "{reserves:?}");
+    assert!(
+        reserves.detail.starts_with("heap in use: 0.0 MiB"),
+        "{reserves:?}"
+    );
+    assert_eq!(verdict(&climbs, &flat).pass, Some(false), "a leak");
+    assert_eq!(verdict(&[], &climbs).pass, Some(false), "no heap: the RSS");
+    assert_eq!(verdict(&[], &flat).pass, Some(true));
+    assert_eq!(
+        verdict(&[], &[]).pass,
+        Some(false),
+        "no samples prove nothing"
+    );
+}
+
 /// WARN accounting (§4): a synthetic 40-line log, two allowlisted buckets (a target behind and
 /// reconnecting, `EXPECTED_WARNS`) and one unexpected one; an `ERROR` line and a panic are hard
 /// failures, and a level word inside a message must not move the line's bucket.
@@ -656,6 +693,11 @@ fn selftest_warns_of_a_source_outage() {
             "the swap's lock wait timed out after 5 s per try",
         ),
         line("1:33", " WARN", still),
+        line(
+            "1:34",
+            " WARN",
+            "writing to target source: ERROR 1317 (70100): Query execution was interrupted; retry 1",
+        ),
     ];
     let warns = scan_warn_text(&open.join("\n"), "synthetic", run.outages()).unwrap();
     assert_eq!(
@@ -665,7 +707,7 @@ fn selftest_warns_of_a_source_outage() {
     );
     assert_eq!(
         warns.get("source outage: 2026-11-12T11:01:00"),
-        Some(&4),
+        Some(&5),
         "one bucket per outage, named after its beginning: {warns:?}"
     );
     run.source_outage_ended(1_794_481_260 + 40); // 11:01:40
@@ -1023,16 +1065,26 @@ fn selftest_engineproc_kill_points_seeded() {
 /// The sampler against the kernel's own accounting for **one** process: `VmHWM` is what `time -v`
 /// prints as maximum resident set size and `utime+stime` what it prints as user+system (both come
 /// from `getrusage`'s source), so the sampled peak RSS has to land within 5 % of the peak the kernel
-/// recorded. GNU `time` is compared as well when the host has it — it is not installed here, and a
-/// host without it still gets the kernel's numbers, which are the same ones. `sort` on a seeded file:
+/// recorded. GNU `time` is compared as well when the host has it; a host without it still gets the
+/// kernel's numbers (the same ones `time -v` reports), and the missing `time -v` leg is a **loud**
+/// skip — a visible `SKIP` line that `LAZYVIEW_TEST_STRICT` or CI turns red rather than a captured
+/// note that reads green (#407). `sort` on a seeded file:
 /// deterministic, and it holds megabytes in memory, so a 5 % band says something.
 ///
 /// The window is sized by **work**, not by the runner: the sampler takes one sample per interval, so a
 /// fixed input measures a different number of samples on every machine class — a fast runner sorted the
 /// first input in 20 ms and the window came out at 9 samples, too few to say anything about a peak. So
 /// the input doubles from the size that proves the claim on a slow host until the run outlasts the
-/// minimum window by a margin. A fast runner gets more work, never a shorter look. The bar below is
+/// minimum window by a margin. A fast runner gets more work, never a shorter look. The bars below are
 /// what has to be cleared either way.
+///
+/// The second bar is in **CPU**, from the reference itself (`time -v`'s user+sys, the kernel's
+/// cumulative figure for the child): the sampler's window can sit below that figure only by the CPU
+/// the child spent before the sampler's first and after its last `/proc` read — a runner-side attach
+/// gap of some tens of ms that no workload size shrinks (on a loaded CI runner a 60 ms gap over a
+/// 160 ms window crossed the old 5 %-with-0.05 s-floor band, #407). A window whose kernel figure is a
+/// multiple of that gap cannot be crossed by it; the same multiple is what keeps the first sample
+/// inside `sort`'s ramp, so "the sampler saw the memory grow" holds under load too.
 #[test]
 fn selftest_engineproc_sampler_vs_time() {
     /// The bar: below it a "peak" is one `/proc` read of one process and nothing more.
@@ -1040,9 +1092,23 @@ fn selftest_engineproc_sampler_vs_time() {
     /// How far above the bar the window is driven, so a runner several times faster than this host
     /// cannot land the sample count on the edge of the bar.
     const WINDOW_MARGIN: usize = 3;
-    /// Ceiling on the growth: room to clear the margin on a very fast runner, small enough that
-    /// `sort` stays a fraction of the harness's own memory.
-    const MAX_LINES: usize = 600_000;
+    /// The CPU bar the growth loop also sizes to, read from the reference (`time -v`'s user+sys;
+    /// the sampler's own window figure when the host has no `time`, which asks nothing of it).
+    /// `sort` of the cap-size file below measured 2.3 s of user+sys on this host, so the bar has
+    /// room for a runner whose `sort` is several times more CPU-efficient; a runner that reaches
+    /// the cap below the bar sorts the cap anyway — it is the work floor, and the band below is
+    /// priced for it.
+    const MIN_KERNEL_CPU: f64 = 1.8;
+    /// The CPU-vs-reference band, as a share of the kernel's cumulative figure plus three clock
+    /// ticks (0.01 s each): one for the `/proc` field's tick resolution, two for `time`'s own 0.01 s
+    /// display rounding of user and sys. At the CPU bar that is 0.21 s — several times the worst
+    /// attach gap observed on a loaded runner (60 ms, #407), while everything this cross-check
+    /// exists to catch (the wrong pid, the wrong field, the wrong tick rate) misses by multiples.
+    const CPU_BAND: f64 = 0.10;
+    /// Ceiling on the growth: room to clear the sample margin and the CPU bar on a very fast
+    /// runner, small enough that `sort` (which holds its whole input) stays a fraction of the
+    /// harness's own memory — 1.92 M lines sorted ~290 MiB here.
+    const MAX_LINES: usize = 1_920_000;
     const INTERVAL: Duration = Duration::from_millis(2);
 
     let dir = logs_root().join(format!("selftest-sampler-{}", std::process::id()));
@@ -1074,19 +1140,30 @@ fn selftest_engineproc_sampler_vs_time() {
         )
         .expect("run sort under the sampler");
         engineproc::measured(format!(
-            "sampler: {lines} lines, {} KiB in: {}",
+            "sampler: {lines} lines, {} KiB in, kernel cpu {:.3}s: {}",
             data.len() / 1024,
+            gnu.map_or(u.cpu_seconds, |t| t.user_s + t.sys_s),
             u.line()
         ));
-        if u.samples >= MIN_SAMPLES * WINDOW_MARGIN {
+        // Both bars, from the reference where it has one: `sort` keeps doubling until the window
+        // is wide enough to say anything (samples) and the kernel's cumulative figure for the run
+        // is far enough above any runner-side attach gap to price a band against it (CPU). The
+        // cap is the work floor: a runner whose `sort` burns little CPU still sorts it.
+        let kernel_cpu = gnu.map_or(u.cpu_seconds, |t| t.user_s + t.sys_s);
+        if u.samples >= MIN_SAMPLES * WINDOW_MARGIN
+            && (gnu.is_none() || kernel_cpu >= MIN_KERNEL_CPU || lines >= MAX_LINES)
+        {
             break (u, gnu);
         }
         assert!(
             lines * 2 <= MAX_LINES,
-            "sort of {} lines still only filled the window with {}/{} samples: {}",
+            "sort of {} lines still only filled the window with {}/{} samples and {:.2}/{:.2}s \
+             of kernel cpu: {}",
             lines,
             u.samples,
             MIN_SAMPLES,
+            kernel_cpu,
+            MIN_KERNEL_CPU,
             u.line()
         );
         lines *= 2;
@@ -1121,14 +1198,28 @@ fn selftest_engineproc_sampler_vs_time() {
         u.line()
     );
     if let Some(t) = gnu {
-        let near = |a: f64, b: f64, floor: f64| (a - b).abs() <= (a.max(b) * 0.05).max(floor);
+        // The reference is the kernel's OWN CUMULATIVE figure for the measured child: `time -v`'s
+        // user+sys is `getrusage` on the waited-for child, the same finalized `utime+stime` the
+        // sampler's `/proc` reads sample. The window it takes is a slice of that total and can sit
+        // below it only by the CPU spent before its first and after its last read — a runner-side
+        // attach gap, not a property of the program (#407: the old `near` with its constant 0.05 s
+        // floor let a 60 ms gap red a 160 ms window on a loaded runner). Priced as a share of the
+        // figure itself, with the window sized to MIN_KERNEL_CPU of it above, no scheduling noise
+        // has room to cross; quantization — three ticks, the `/proc` field's resolution and
+        // `time`'s own display rounding — covers the rest.
+        let kernel = t.user_s + t.sys_s;
         assert!(
-            near(u.cpu_seconds, t.user_s + t.sys_s, 0.05),
-            "sampler cpu {:.3}s vs time -v {:.3}+{:.3}s",
+            (u.cpu_seconds - kernel).abs() <= kernel * CPU_BAND + 0.03,
+            "sampler cpu {:.3}s vs time -v {:.3}+{:.3}s: {:.1}% off the kernel's cumulative \
+             {kernel:.3}s (band {:.0}% + 3 ticks): {}",
             u.cpu_seconds,
             t.user_s,
-            t.sys_s
+            t.sys_s,
+            100.0 * (u.cpu_seconds - kernel).abs() / kernel,
+            CPU_BAND * 100.0,
+            u.line()
         );
+        let near = |a: f64, b: f64, floor: f64| (a - b).abs() <= (a.max(b) * 0.05).max(floor);
         assert!(
             near(u.vmhwm_kib as f64, t.max_rss_kib as f64, 256.0),
             "sampler vmhwm {}KiB vs time -v {}KiB",
@@ -1136,10 +1227,29 @@ fn selftest_engineproc_sampler_vs_time() {
             t.max_rss_kib
         );
     } else {
-        println!(
-            "NOTE: /usr/bin/time (GNU time) is not on this host: the kernel's own VmHWM and \
-                  utime+stime were compared, which is what `time -v` reports"
-        );
+        // The leg that compares against `time -v` ran nowhere: it used to print a captured NOTE
+        // and count as green, which is #407's own class (a self-test that does not self-test)
+        // living on the other side of the band. The skip is now the loud kind, the shape
+        // `skip_multi` and the gate above `selftest_engineproc_finished_time_run` use: visible on
+        // the real stderr where the job's skip guard (#285) reads it, refused by
+        // `LAZYVIEW_TEST_STRICT` covering this test, and refused outright on CI — CI runs
+        // ubuntu-24.04, which has GNU `time`, so a CI runner that cannot find it has broken
+        // under the test, and that is a red rather than a silently missing leg. The kernel's own
+        // numbers above are asserted either way.
+        let why = "/usr/bin/time (GNU time) is not usable here (missing, or `-v /bin/true` does \
+                   not exit 0): the cpu/vmhwm cross-check against `time -v` did not run (CI runs \
+                   ubuntu-24.04, which has it)";
+        if std::env::var("CI")
+            .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false" | "FALSE" | "no"))
+        {
+            panic!(
+                "selftest_engineproc_sampler_vs_time: {why}; on CI this leg must run — a runner \
+                 without GNU time is the runner breaking, not a reason to skip: install the \
+                 `time` package in this job (ubuntu-24.04 ships it; `apt-get install -y time` \
+                 restores it after an image regression) or run this leg where GNU time exists"
+            );
+        }
+        skip_scenario("selftest_engineproc_sampler_vs_time", why);
     }
     engineproc::measured(format!(
         "sampler-test harness peak RSS {} MiB (cap: well under 500)",

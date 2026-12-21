@@ -108,8 +108,9 @@ groups:
         # clock on both sides (src/engine/stream.rs:312, SourceClock::lag — a clock the engine
         # measures at connect and at every housekeeping tick), so it reads 0 while a caught-up view
         # sits idle and grows with the real age of a backlog. The instance's other age metric,
-        # lazyview_applied_position_age_seconds, also grows while the source is idle and so stays a
-        # diagnostic only: this is the one to alert on. The guard keeps the states LazyviewDown /
+        # lazyview_applied_position_age_seconds, also grows while the source is idle; the
+        # rule that alerts on it, LazyviewPositionStandsStill, is guarded on rows_seen
+        # rising, so idle growth alone never alerts. The guard keeps the states LazyviewDown /
         # LazyviewNotScraped / LazyviewNotStreaming own off this rule: here the stream is running
         # and only the view is late. 300 s is the shipped default, a per-deployment setting, not a
         # code constant (owner 2026-11-16): a deployment whose refresh cadence is normally slower
@@ -203,3 +204,19 @@ groups:
         annotations:
           summary: "lazyview instance {{ $labels.job }} in {{ $labels.namespace }} has been reconnecting onto an undecodable binlog event ({{ $value }} rounds in the last 5 m): the applied position is pinned."
           description: "The ERROR line 'binlog event cannot be decoded' names the kind, table and position once per position; lazyview_applied_position_age_seconds stays above 0 while this rises. Fix the decoder or the event — there is no skip control (see the plan's open question)"
+      - alert: LazyviewPositionStandsStill
+        # Instance-wide backstop: the applied position stands still while the source writes;
+        # the saved position and the source's binlogs wait with it.
+        # Guard lazyview_streaming == 1: a disconnect is LazyviewNotStreaming's own state.
+        # Guard lazyview_rows_seen_total rising: heartbeats move lazyview_events_total, never
+        # rows, so a genuinely idle source stays quiet.
+        # 1800 s sits below LAZYVIEW_LAG_HOLD_MAX_MS (default 1 h) on purpose: the warning
+        # comes before the engine gives up on a target that is behind.
+        # The one healthy case: a very large first build holds the position until it lands.
+        expr: max by (namespace, job) (lazyview_applied_position_age_seconds) > 1800 and on (namespace, job) (max by (namespace, job) (lazyview_streaming) == 1) and on (namespace, job) (max by (namespace, job) (increase(lazyview_rows_seen_total[30m])) > 0)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lazyview instance {{ $labels.job }} in {{ $labels.namespace }}: the applied position has not advanced for {{ $value }} s while the source keeps writing."
+          description: "The applied position has stopped advancing while the source keeps writing, so the whole instance waits behind it: the saved position and the source's binlogs wait with it. SELECT name, target, state, last_error, refreshed_at FROM _lazyview_state (a target in 'error' or a version stuck in 'building' holds the position) and lazyview_lag_bytes_held (the bytes kept for the target that is behind: which target holds it). The changes kept for it live only in memory, so the source must keep its binlogs (binlog_expire_logs_seconds / max_binlog_size) until the position moves: if the source purges past the pinned position a restart cannot replay the outage. A very large view's first build is a harmless cause: the position stands still until the build lands."

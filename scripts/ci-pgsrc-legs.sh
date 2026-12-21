@@ -149,6 +149,7 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 PGSRC_LEGS_PINNED=(
   boundaries
   build-read
+  build-truncate-vs-swap
   cursor
   ddl-check
   export-snapshot
