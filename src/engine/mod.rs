@@ -1491,8 +1491,10 @@ struct Engine {
     /// The GTID of the transaction being read, whose commit has not arrived yet: merged into
     /// the consumed set by `end_txn` (the commit proves the whole transaction was read — an
     /// undecodable event or a lost connection stops the stream before it, and the dump must
-    /// come back to that transaction, never resume past it). An XA transaction moves it to
-    /// [`XaTxn::gtid`] at `Item::XaStart` and gets it merged only at its XA COMMIT.
+    /// come back to that transaction, never resume past it). A round that ends before the
+    /// commit forgets it, so no boundary of the next round can merge it (#925). An XA
+    /// transaction moves it to [`XaTxn::gtid`] at `Item::XaStart` and gets it merged only at
+    /// its XA COMMIT.
     pending_gtid: Option<String>,
     /// An XA COMMIT was read for a transaction this run never saw prepared: its rows are a
     /// gap the consumed set cannot name, so the stream anchors on file and position (the GTID
