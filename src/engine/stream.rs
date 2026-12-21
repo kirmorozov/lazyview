@@ -3608,6 +3608,7 @@ pub(super) mod tests {
     use crate::engine::build::tests::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
+    use crate::pgsrc::build::ChunkRows;
 
     /// The drain queue keeps its byte total and the file of its oldest events in step with
     /// pushes and pops, stops at its bounds and at the end of the stream, and gives back its
@@ -5336,7 +5337,10 @@ mod live {
         let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
             .await
             .expect("the build read on the exported snapshot");
-        let build_rows = read.next_chunk(100).await.expect("the build's rows");
+        let build_rows = read
+            .next_chunk(ChunkRows::new(100).expect("100 rows is a chunk"))
+            .await
+            .expect("the build's rows");
         assert_eq!(
             build_rows.len(),
             3,
