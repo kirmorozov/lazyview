@@ -1895,6 +1895,7 @@ pub async fn fragment_gtid_stream(
     maria: bool,
     table: &str,
     at_least: usize,
+    arm: Option<&str>,
 ) -> Result<(usize, usize, usize)> {
     let started = std::time::Instant::now();
     let mut groups = 0usize;
@@ -1935,6 +1936,11 @@ pub async fn fragment_gtid_stream(
         groups += 1;
         if !groups.is_multiple_of(200) {
             continue;
+        }
+        // #901: transactions no view reads only reach the idle backstop; one transaction on a
+        // read table arms the save, so the grown set is saved now and measured.
+        if let Some(stmt) = arm {
+            exec(c, stmt).await?;
         }
         // What the row holds is the thing under test; the server's own text is read alongside it
         // so a run that fails says what both sides measured.
