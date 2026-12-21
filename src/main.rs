@@ -162,6 +162,15 @@ async fn main() -> ExitCode {
             w.var
         );
     }
+    // A full-refresh cadence below the default (`DEFAULT_FULL_REFRESH_MS`, 10 minutes) is the
+    // operator's own deviation, not a misconfiguration: the red path is what it buys, and the
+    // start says it once and carries on ([`full_refresh_below_minimum_warning`]). The test suites
+    // set their own cadence through the variable — 0 included — and get the same line, they get
+    // it at every process start and carry on.
+    if let Some(w) = lazyview::config::full_refresh_below_minimum_warning(cfg.full_refresh_interval)
+    {
+        tracing::warn!("{w}");
+    }
     let (tx, rx) = watch::channel(false);
     tokio::spawn(async move {
         shutdown_signal().await;
