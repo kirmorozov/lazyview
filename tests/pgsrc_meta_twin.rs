@@ -744,9 +744,7 @@ async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
             conn: &mut mysql_conn,
             db: mysql_db.clone(),
         };
-        fam.ensure()
-            .await
-            .expect("the MySQL meta schema");
+        fam.ensure().await.expect("the MySQL meta schema");
         fam.set_state(update(NAME, TARGET, "ready", false))
             .await
             .expect("seeding the MySQL ready row");
@@ -760,9 +758,7 @@ async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
             client: &client,
             schema: db.schema.clone(),
         };
-        fam.ensure()
-            .await
-            .expect("the PostgreSQL meta schema");
+        fam.ensure().await.expect("the PostgreSQL meta schema");
         fam.set_state(update(NAME, TARGET, "ready", false))
             .await
             .expect("seeding the PostgreSQL ready row");
