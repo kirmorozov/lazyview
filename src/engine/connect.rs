@@ -2,6 +2,7 @@
 use crate::binlog::{self, Flavor};
 use crate::engine::*;
 use crate::engine::{ServerSettings, Target};
+use crate::meta::MetaStore;
 use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
@@ -13,7 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub(crate) fn is_tls_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
@@ -125,95 +126,234 @@ pub(super) async fn connect_wait(
     }
 }
 
-/// What one pass of [`retry_src`] through the supervisor's retry step owns: the read itself, the
-/// session it rides, the answers a re-open of that session needs, and which try this is (1-based,
-/// so the read can fail its first tries and the WARN can name the try that just failed). The read
-/// lives HERE, beside the session it borrows, rather than in the retry step's closure: the step
-/// hands its state to every try, so a future that borrows both of them is allowed to leave the
-/// closure ([`supervisor::retrying_mut`]).
-struct SrcRetry<'a, F> {
-    src: &'a mut SourceConn,
-    opts: &'a Opts,
-    lock_wait_s: u64,
-    try_no: usize,
-    read: F,
+/// Tries of one idempotent read of the source connection before it is given up on
+/// (see [`retry_src`]).
+pub(super) const SRC_TRIES: usize = 5;
+
+/// How long the flush loop is ever held back by a source in its heal backoff (#845): the wake is
+/// the ladder's deadline capped at this, so an unreachable source costs the loop one wake a second
+/// instead of one per turn of the loop. The loop beats at the top of every iteration, and a wait
+/// for a database that is not there beats once a second everywhere else too ([`connect_wait`] does
+/// exactly this while it waits for a server) — an un-beaten sleep of a whole ladder step would let
+/// `/livez` read a heartbeat as old as the step says (30 s), which the loop never does today.
+pub(super) const SRC_HEAL_WAKE: Duration = Duration::from_secs(1);
+
+/// The shortest gap between two WARN lines of one source outage ([`HealBackoff`]). The first failed
+/// connect of an outage always warns; after that the record is one line per bound, which is what
+/// keeps an hour of an unreachable source at ~a hundred lines where the loop of #845 wrote 2
+/// million. The cause is never lost: the ladder itself answers at most one connect per
+/// [`supervisor::Policy::CONNECT`] cap, and each of those is one line here at most.
+pub(super) const SRC_HEAL_LOG: Duration = Duration::from_secs(30);
+
+/// What one refused connect of a source role reports (see [`HealBackoff::failed`]).
+pub(super) struct HealRefused {
+    /// The attempt's number in this outage: 1 is the first, and it is the one that always warns.
+    pub(super) attempt: u32,
+    /// How long the next connect of the role is held for.
+    pub(super) delay: Duration,
+    /// Whether this refusal is a WARN (the first of the outage, or [`SRC_HEAL_LOG`] has passed)
+    /// or one of the quiet ones the line above already covers.
+    pub(super) warn: bool,
+    /// How long the role has been away, from the first failed connect of this outage.
+    pub(super) away: Duration,
 }
 
-/// Repeats one idempotent read of the source connection: the supervisor's one retry step
-/// ([`supervisor::retrying_mut`]) under [`supervisor::Policy::SRC_READS`] — 5 retries, the 200 ms
-/// doubling to 2 s of every source-boundary read, `metrics.beat()` between tries — and a re-opened
-/// connection before a retry after a connection-class error (the reconnect half of
-/// [`Engine::heal_src`]: this early in a start nothing is fenced yet, so there is no verdict to
-/// drop). `f` gets the 1-based try number, so a read can fail its first tries (a test hook). A read
-/// that keeps failing is an `Err`, never a default: a value a correctness guard depends on must
-/// stay an error. `src` is a [`SourceConn`] of the query role or of the metadata role: a given-up
-/// connection is re-opened like a lost one.
+/// #845: who may connect a source role, and when — the policy the reconnect storm of #845 had
+/// none of.
 ///
-/// The one thing the step does not own is this function's WARN: every try that is going to be
-/// repeated gets its own line naming the read and the try that failed, which is what
-/// `reg_transient_snapshot_failure_keeps_exact_fence` and
-/// `reg_failed_state_read_never_asks_for_a_rebuild` read as the proof that a read was retried and
-/// not given up. The step's own operator line is the OVERLOAD one and is rate-limited per op by
-/// design (#260): a plain error of the source is no overload, and folding these proofs into it
-/// would both misname them and hide them.
-pub(super) async fn retry_src<T, F>(
+/// With the source unreachable, a flush asked for its visibility fence, the fence failed,
+/// [`Engine::heal_src`] tried one connect, failed and WARNed, and the flush ended having done
+/// nothing; whatever was due was still due, so the next flush started at once. On mysql84 that was
+/// one connect and one WARN every 1.7 ms (2 949 lines in 33 s), and on mariadb1011 each of those
+/// flushes also restarted [`retry_src`]'s ladder at try 1 (two lines per attempt, ~11 a second).
+/// Nothing bounded it because no one owned the question "may this role connect yet": the ladder of
+/// [`supervisor::Policy::CONNECT`] lives in the helpers that run a whole policy *run* per call
+/// ([`connect_wait`]), and a flush calls once.
+///
+/// The policy is here, and every dial of the role asks it first:
+///
+/// * [`Engine::heal_src`] answers "not yet" while [`Self::held`] is true — no connect, no line;
+/// * [`retry_src`]'s reconnect half does the same, and gives the read up rather than repeat it
+///   against a connection that cannot answer (that is the mariadb half: its ladder restarts when
+///   the role is *allowed* to connect again, not when a flush happens to turn);
+/// * [`Engine::flush_deadline`] will not wake the loop before the hold ends (capped at
+///   [`SRC_HEAL_WAKE`], see there).
+///
+/// The ladder is the one the whole engine shares — [`supervisor::Policy::CONNECT`], 1 s doubling
+/// to 30 s, jittered — so the wait between real attempts is bounded by `backoff_max` of the
+/// harness, and a connect that goes through clears the state: a source that answers is never held.
+#[derive(Default)]
+pub(super) struct HealBackoff {
+    /// Consecutive failed connects of this role since one answered.
+    attempts: u32,
+    /// The next connect is allowed no earlier than this. `None`: nothing is held.
+    next_try: Option<Instant>,
+    /// The first failed connect of this outage (`None` while the role answers): what `away` is
+    /// measured from.
+    since: Option<Instant>,
+    /// The last WARN of this outage, so the rate limit of #845 is per outage and not per process:
+    /// a source that comes back and goes again gets its first line again.
+    warned_at: Option<Instant>,
+}
+
+impl HealBackoff {
+    /// Whether a connect of this role is forbidden right now.
+    pub(super) fn held(&self, now: Instant) -> bool {
+        self.next_try.is_some_and(|t| now < t)
+    }
+
+    /// When the flush loop may next wake for work that needs this role (#845): the end of the hold,
+    /// capped at [`SRC_HEAL_WAKE`] so a long ladder step still leaves the loop beating. `None`:
+    /// nothing is held, wake as the triggers say.
+    pub(super) fn wake(&self, now: Instant) -> Option<Instant> {
+        self.next_try
+            .filter(|t| *t > now)
+            .map(|t| t.min(now + SRC_HEAL_WAKE))
+    }
+
+    /// Records a connect that failed: the ladder moves one step and the next attempt is held for
+    /// that step, in the caller's words for its log line.
+    pub(super) fn failed(&mut self, now: Instant) -> HealRefused {
+        let p = supervisor::Policy::CONNECT;
+        self.attempts = self.attempts.saturating_add(1);
+        self.since = Some(self.since.unwrap_or(now));
+        let delay = supervisor::backoff(self.attempts, p.base, p.cap, p.jitter);
+        self.next_try = Some(now + delay);
+        let warn = self.warned_at.is_none_or(|t| now - t >= SRC_HEAL_LOG);
+        if warn {
+            self.warned_at = Some(now);
+        }
+        HealRefused {
+            attempt: self.attempts,
+            delay,
+            warn,
+            away: now.duration_since(self.since.unwrap_or(now)),
+        }
+    }
+
+    /// Records a connect that went through: the outage is over, so the ladder and the rate limit
+    /// start again from nothing — the next outage's first line is a WARN again. Answers whether
+    /// there WAS an outage to end, which is what tells its caller to say so once.
+    pub(super) fn healed(&mut self) -> bool {
+        let was = self.attempts > 0;
+        *self = Self::default();
+        was
+    }
+}
+
+/// Repeats one idempotent read of the source connection: [`SRC_TRIES`] tries, 200 ms × 2ⁿ
+/// capped at 2 s, `metrics.beat()` between tries, and a re-opened connection before a retry
+/// after a connection-class error (the reconnect half of [`Engine::heal_src`]: this early in a
+/// start nothing is fenced yet, so there is no verdict to drop). `f` gets the 1-based try
+/// number, so a read can fail its first tries (a test hook). A read that keeps failing is an
+/// `Err`, never a default: a value a correctness guard depends on must stay an error.
+/// R2 replaces this copy with the shared `retry_source`. `src` is the [`RoleConn`] of any role, and
+/// `dial` opens that role's connection: a given-up connection is re-opened like a lost one.
+///
+/// `heal` is that role's [`HealBackoff`], for a role whose connects the engine's policy owns (the
+/// query role, #845): while the hold is on, a gone connection is not re-dialled and the read is
+/// given up at once instead of repeating against a connection that cannot answer. `None` is a role
+/// the policy does not speak for (the metadata role, which reconnects through
+/// [`Engine::heal_meta`]): every try of its ladder reconnects and says so, as it did before.
+pub(super) async fn retry_src<C, T, D, F>(
     metrics: &Metrics,
     what: &str,
-    src: &mut SourceConn,
-    opts: &Opts,
-    lock_wait_s: u64,
-    f: F,
+    src: &mut RoleConn<C>,
+    dial: impl Fn() -> D,
+    mut heal: Option<&mut HealBackoff>,
+    mut f: F,
 ) -> Result<T>
 where
-    T: Send,
+    D: Future<Output = Result<C>>,
     F: for<'a> FnMut(
         usize,
-        &'a mut SourceConn,
+        &'a mut RoleConn<C>,
     ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
-    F: Send,
 {
-    let policy = supervisor::Policy::SRC_READS;
-    // The last try that a retry follows (`next_try` repeats a failure while fewer than
-    // `policy.attempts` retries are spent): the try after it gets no WARN, because nothing retries
-    // it — its error is what the caller reports.
-    let last_retried = policy.attempts as usize;
-    let mut st = SrcRetry {
-        src,
-        opts,
-        lock_wait_s,
-        try_no: 0,
-        read: f,
-    };
-    supervisor::retrying_mut(metrics, what, policy, &mut st, |st| {
-        Box::pin(async move {
-            st.try_no += 1;
-            let try_no = st.try_no;
-            let r = (st.read)(try_no, &mut *st.src).await;
-            if let Err(e) = r.as_ref() {
-                // Naming the try that failed is what a test reads as the proof the read was
-                // retried at all; the wait itself is the step's to own (it is jittered, so a
-                // number here would be a guess).
-                if try_no <= last_retried {
-                    warn!(
-                        "{what} failed (try {try_no} of {}): {}; retrying",
-                        policy.attempts + 1,
-                        e.root_cause()
-                    );
-                    if st.src.gone(e) {
-                        match connect_source(st.opts, st.lock_wait_s, metrics).await {
-                            Ok(c) => st.src.replace(c),
-                            Err(e) => warn!(
-                                "{what}: source database still unreachable: {}",
-                                e.root_cause()
-                            ),
+    let mut backoff = Duration::from_millis(200);
+    let mut try_no = 0;
+    loop {
+        try_no += 1;
+        let err = match f(try_no, src).await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        if try_no >= SRC_TRIES {
+            return Err(err);
+        }
+        // The read still ran on the connection it had, hold or no hold: a refused *connect* says
+        // nothing about a session that is already open (a source at `max_connections` refuses new
+        // connects and answers its old ones), so the ladder holds connects, never reads.
+        let gone = src.gone(&err);
+        // #845: the role is away and the policy holds its connect. Repeating the read against a
+        // connection that cannot answer, and dialling a connect the ladder has forbidden, is what
+        // turned one unreachable source into a fresh ladder per flush (the mariadb half of the
+        // report: two WARN lines per attempt, the ladder restarted every flush). The read ends
+        // here, on the same `Err` every spent ladder ends on — nothing is answered by default —
+        // and whoever asked is woken by the deadline the hold sets (`flush_deadline`). It says
+        // DEBUG, not the "retrying in" WARN below: there is no retry to announce.
+        if gone && heal.as_deref().is_some_and(|h| h.held(Instant::now())) {
+            debug!(
+                "{what}: the source is away and its reconnect is held; the read is not repeated"
+            );
+            return Err(err);
+        }
+        warn!(
+            "{what} failed (try {try_no} of {SRC_TRIES}): {}; retrying in {backoff:?}",
+            err.root_cause()
+        );
+        metrics.beat();
+        if gone {
+            match dial().await {
+                Ok(c) => {
+                    src.replace(c);
+                    // The role the policy speaks for (#845): its reconnect is one fact, whichever
+                    // half of the ladder re-dialled it. Before the policy existed this arm was
+                    // silent — `heal_src` owned the INFO line and the `src_heals` count — and on
+                    // the mariadb class of the report the fence's own ladder was the half that
+                    // re-dialled, so an operator saw the outage's WARN and never its end.
+                    if let Some(h) = heal.as_deref_mut() {
+                        if h.healed() {
+                            info!("reconnected to source database");
+                            Metrics::add(&metrics.src_heals, 1);
                         }
                     }
                 }
+                Err(e) => match heal.as_deref_mut() {
+                    // The policy's own line: the first of the outage warns, the rest are covered
+                    // by it and by the summary of the bound (#845).
+                    Some(h) => {
+                        let r = h.failed(Instant::now());
+                        if r.warn {
+                            warn!(
+                                "{what}: source database still unreachable: {} (attempt {}, away \
+                                 {:?}, the next connect is held {:?})",
+                                e.root_cause(),
+                                r.attempt,
+                                r.away,
+                                r.delay
+                            );
+                        } else {
+                            debug!(
+                                "{what}: source database still unreachable: {} (attempt {}, held \
+                                 {:?})",
+                                e.root_cause(),
+                                r.attempt,
+                                r.delay
+                            );
+                        }
+                    }
+                    None => warn!(
+                        "{what}: source database still unreachable: {}",
+                        e.root_cause()
+                    ),
+                },
             }
-            r
-        })
-    })
-    .await
+        } else {
+            tokio::time::sleep(backoff).await;
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(2));
+    }
 }
 
 /// One connect attempt to a target (TCP + handshake), well inside the liveness window.
@@ -324,6 +464,20 @@ pub(super) async fn connect_source(
             opts.tcp_port(),
             supervisor::CONNECT_TIMEOUT,
         ))),
+    }
+}
+
+/// Opens the metadata role's connection, in the family of its endpoint.
+pub(super) async fn connect_meta(
+    opts: &target::Opts,
+    lock_wait_s: u64,
+    metrics: &Metrics,
+) -> Result<MetaStore> {
+    match opts {
+        target::Opts::Mysql(o) => connect_source(o, lock_wait_s, metrics)
+            .await
+            .map(MetaStore::Mysql),
+        target::Opts::Postgres(_) => bail!("a PostgreSQL metadata endpoint is not supported yet"),
     }
 }
 
@@ -488,7 +642,7 @@ impl ReadBound {
 /// long after a failed reconnect it tries again.
 pub(super) const SRC_PING: Duration = Duration::from_secs(30);
 
-/// A source connection the engine keeps and talks on in line: the query role
+/// The connection of one role, which the engine keeps and talks on in line: the query role
 /// (`Engine::src`, the binlog loop's lookups, refresh reads, fences, catalog and position reads,
 /// the startup checks and the resume seed), the read split's writer session (`ReadRole::ctrl`) and
 /// the metadata role (`Engine::meta`, #549: the position saves, the state rows, the definitions
@@ -507,8 +661,20 @@ pub(super) const SRC_PING: Duration = Duration::from_secs(30);
 /// once. For the metadata role it is [`Engine::heal_meta`], which [`Engine::meta_failed`] runs
 /// when the next position save, definitions read or state-row restore fails, after the leadership
 /// gate, as it does for a lost connection: the metadata role has no ping.
-pub(super) struct SourceConn {
-    conn: Conn,
+///
+/// The probe of that rule asks the endpoint whether **it** answers, never whether **this
+/// statement** does (#852): a connection whose own answer was lost — a firewall or a proxy that
+/// dropped that one connection's state keeps every fresh connect answerable — would be waited for
+/// to the kernel's retransmission limit, ~15 min, while the loop that asked stands in the
+/// statement. The metadata role therefore runs its round trips under a client-side answer
+/// deadline on top ([`Self::statement_deadline`]): its statements are small bookkeeping whose
+/// answer is expected within one `LAZYVIEW_TARGET_TIMEOUT_MS`, and one that beats the bound has
+/// lost its answer, which is an error to retry on a new connection, not a wait.
+///
+/// `C` is what the role talks on: a source role's driver connection ([`SourceConn`]), the metadata
+/// role's [`MetaStore`].
+pub(super) struct RoleConn<C> {
+    conn: C,
     /// The endpoint the probe dials: this connection's own DSN.
     peer: target::Opts,
     /// The probe period, `LAZYVIEW_TARGET_TIMEOUT_MS`.
@@ -518,9 +684,20 @@ pub(super) struct SourceConn {
     lost: bool,
     /// When the next ping is due ([`SRC_PING`] apart; at once after a silence).
     ping_at: Instant,
+    /// The client-side answer deadline of every round trip on this connection (`None`: the
+    /// liveness rule alone bounds it, a slow statement is waited for while the endpoint answers
+    /// its own connects; `Some(bound)`: a statement not answered within `bound` on **its own
+    /// connection** ends with a [`supervisor::Timeout`] whatever a probe of a fresh connection
+    /// says). The metadata role sets it (see [`Self::with_statement_deadline`], #852); the query
+    /// role and the read split's writer session leave it unset, because their long round trips —
+    /// the fence's wait, a refresh read — are statements a healthy endpoint must be waited for.
+    statement_deadline: Option<Duration>,
 }
 
-/// The answer of a [`SourceConn`] that was given up after a silence, before it is replaced.
+/// The connection of a source role: the query role, and the read split's writer session.
+pub(super) type SourceConn = RoleConn<Conn>;
+
+/// The answer of a [`RoleConn`] that was given up after a silence, before it is replaced.
 #[derive(Debug)]
 pub(super) struct SourceLost;
 
@@ -592,30 +769,67 @@ pub(super) fn server_gone(e: &anyhow::Error) -> bool {
     }
 }
 
-impl SourceConn {
-    pub(super) fn new(conn: Conn, opts: &Opts, every: Duration, metrics: &Arc<Metrics>) -> Self {
-        SourceConn {
+impl<C> RoleConn<C> {
+    pub(super) fn new(
+        conn: C,
+        peer: target::Opts,
+        every: Duration,
+        metrics: &Arc<Metrics>,
+    ) -> Self {
+        RoleConn {
             conn,
-            peer: target::Opts::Mysql(opts.clone()),
+            peer,
             every,
             metrics: metrics.clone(),
             lost: false,
             ping_at: Instant::now() + SRC_PING,
+            statement_deadline: None,
         }
     }
 
-    /// One round trip, `f` on the connection, while the endpoint answers (see [`SourceConn`]).
+    /// Run every round trip under a client-side answer deadline (see
+    /// [`Self::statement_deadline`], #852): a statement of this connection that the server has
+    /// not answered within `bound` is an error — its answer was lost — never a wait, whatever a
+    /// probe on a fresh connection of the same endpoint answers. The metadata role sets it to
+    /// the engine's statement bound (`LAZYVIEW_TARGET_TIMEOUT_MS`): its statements are the
+    /// position saves, the state rows, the definitions reads and the start's checks, all small
+    /// bookkeeping that a healthy store answers in ms; an answer past the bound is a store that
+    /// will not answer this statement at all, and waiting for one is what held the engine loop
+    /// while the server went on answering new connections.
+    pub(super) fn with_statement_deadline(mut self, bound: Duration) -> Self {
+        self.statement_deadline = Some(bound);
+        self
+    }
+
+    /// One round trip, `f` on the connection, while the endpoint answers (see [`RoleConn`]).
     /// Costs one timer, and one probe connect per `LAZYVIEW_TARGET_TIMEOUT_MS` only while the
-    /// round trip lasts longer than that.
-    pub(super) async fn run<T>(
-        &mut self,
-        f: impl AsyncFnOnce(&mut Conn) -> Result<T>,
-    ) -> Result<T> {
+    /// round trip lasts longer than that. On a connection with a
+    /// [`Self::statement_deadline`] there is no probe at all: the probe asks the endpoint about
+    /// itself, and this round trip is not waiting for that answer (#852) — `f` is bounded by the
+    /// deadline directly, and a `Timeout` is reported in those words.
+    pub(super) async fn run<T>(&mut self, f: impl AsyncFnOnce(&mut C) -> Result<T>) -> Result<T> {
         if self.lost {
             return Err(anyhow::Error::new(SourceLost));
         }
-        let r =
-            super::build::on_source(&self.peer, self.every, &self.metrics, f(&mut self.conn)).await;
+        // Pinned here and lent: each wrapper it went into by value would hold a copy of its own,
+        // and every caller of `run` would carry them all.
+        let call = std::pin::pin!(f(&mut self.conn));
+        let r = match self.statement_deadline {
+            None => super::build::on_source(&self.peer, self.every, &self.metrics, call).await,
+            Some(bound) => supervisor::within(bound, call).await.map_err(|e| {
+                if e.is::<supervisor::Timeout>() {
+                    e.context(format!(
+                        "the statement got no answer on its own connection within {bound:?}: \
+                         its answer was lost (#852: the endpoint may well still answer new \
+                         connections — a probe asks the server, not this statement — but a \
+                         control-store statement is not waited for past its deadline). The \
+                         connection is given up and the round trip is retried on a new one."
+                    ))
+                } else {
+                    e
+                }
+            }),
+        };
         if r.as_ref().is_err_and(supervisor::timed_out) {
             self.lost = true;
             self.ping_at = Instant::now();
@@ -625,7 +839,7 @@ impl SourceConn {
 
     /// A new connection in the place of this one (the caller drops whatever it knew about the old
     /// one: [`Engine::heal_src`]).
-    pub(super) fn replace(&mut self, conn: Conn) {
+    pub(super) fn replace(&mut self, conn: C) {
         self.conn = conn;
         self.lost = false;
     }
@@ -633,7 +847,7 @@ impl SourceConn {
     /// Whether `e`, the answer of the last round trip, asks for a new connection before the next
     /// one: the connection was given up after a silence, or the error is connection-class.
     pub(super) fn gone(&self, e: &anyhow::Error) -> bool {
-        self.lost || binlog::is_transient(e)
+        self.lost || binlog::is_transient(e) || supervisor::pg_backend_lost(e)
     }
 
     /// Whether the housekeeping ping is due: [`SRC_PING`] after the last one, or at once once the
@@ -641,7 +855,9 @@ impl SourceConn {
     pub(super) fn ping_due(&self) -> bool {
         Instant::now() >= self.ping_at
     }
+}
 
+impl SourceConn {
     /// The housekeeping ping (`DO 1`). An `Err` (a given-up connection included) asks the caller
     /// to reconnect.
     pub(super) async fn ping(&mut self) -> Result<()> {
@@ -804,7 +1020,11 @@ impl Engine {
         let (opts, kind) = (self.targets[t].opts.clone(), self.targets[t].kind);
         let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
         let (c, srv) = self.target_conn_srv(t).await?;
-        let r = target::while_answering(&opts, kind, every, &metrics, f(c, srv)).await;
+        let r = {
+            // Lent, not moved, for the size of the callers' futures (see [`RoleConn::run`]).
+            let call = std::pin::pin!(f(c, srv));
+            target::while_answering(&opts, kind, every, &metrics, call).await
+        };
         if r.as_ref().is_err_and(supervisor::timed_out) {
             if let Some(target) = self.targets.get_mut(t) {
                 target.conn = None;
@@ -940,5 +1160,98 @@ pub(super) mod role_dsn_tests {
         // The lock's own hook wins, and moves nothing else.
         let o = of(Some(lock), Some(meta));
         assert_eq!((o.ip_or_hostname(), o.tcp_port()), ("127.0.0.1", 3312));
+    }
+}
+
+#[cfg(test)]
+mod role_conn_tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    /// A loopback endpoint that accepts every connection and never says a word.
+    async fn silent_port() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        port
+    }
+
+    /// The one rule of a role's connection, whatever the endpoint's family: a silence ends the
+    /// round trip and gives the connection up, nothing is sent on it again, and the replacement
+    /// answers. `C` is a number here, so the rule is proven apart from any driver.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_endpoint_gives_the_connection_up_until_it_is_replaced() {
+        let port = silent_port().await;
+        let metrics = Arc::new(Metrics::default());
+        for dsn in [
+            format!("mysql://lv:p@127.0.0.1:{port}/app"),
+            format!("postgres://lv:p@127.0.0.1:{port}/app?sslmode=disable"),
+        ] {
+            let (_, peer) = target::opts(&dsn).unwrap();
+            let mut c = RoleConn::new(1, peer, Duration::from_millis(50), &metrics);
+            assert_eq!(c.run(async |n| Ok(*n)).await.unwrap(), 1, "{dsn}");
+            assert!(!c.gone(&anyhow!("a statement the server refused")));
+
+            let e = c
+                .run(async |_| std::future::pending::<Result<()>>().await)
+                .await
+                .unwrap_err();
+            assert!(supervisor::timed_out(&e), "{dsn}: {e:#}");
+            assert!(c.gone(&e) && c.ping_due(), "{dsn}");
+
+            let mut sent = false;
+            let e = c
+                .run(async |_| {
+                    sent = true;
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert!(e.is::<SourceLost>() && !sent, "{dsn}: {e:#}");
+
+            c.replace(2);
+            assert_eq!(c.run(async |n| Ok(*n)).await.unwrap(), 2, "{dsn}");
+        }
+    }
+
+    /// The edge's one retry policy re-opens a connection a silence gave up through the role's own
+    /// `dial`, and leaves the connection alone after an error the server answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_dials_the_role_again_only_when_its_connection_is_gone() {
+        let (_, peer) = target::opts("mysql://lv:p@127.0.0.1:1/app").unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let mut c = RoleConn::new(1, peer, Duration::from_secs(1), &metrics);
+        let dials = std::sync::atomic::AtomicU32::new(0);
+        let seen = retry_src(
+            &metrics,
+            "a read",
+            &mut c,
+            || async {
+                dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(2)
+            },
+            None,
+            |try_no, c| {
+                Box::pin(async move {
+                    match try_no {
+                        1 => bail!("a statement the server refused"),
+                        2 => bail!(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                        _ => c.run(async |n| Ok(*n)).await,
+                    }
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (seen, dials.into_inner()),
+            (2, 1),
+            "(the connection, the dials)"
+        );
     }
 }

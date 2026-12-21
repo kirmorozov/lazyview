@@ -183,10 +183,14 @@ impl Cursor {
     /// one here. Ordering and equality ignore it (see [`Cursor`]).
     ///
     /// The PostgreSQL flavor carries the same container with a different payload: not a set but
-    /// the cluster identity (`system_identifier:database`, the failover plan §3) that
-    /// `pgsrc::resume::verdict` compares across a promote — which is why the timeline is never
-    /// in it: a field that changes on switchover would turn every switchover into a false stop.
-    /// Ordered never, carried always, exactly the contract this field already kept for GTIDs.
+    /// the cluster identity — `system_identifier:database:timeline=N`, the failover plan §3 — that
+    /// `pgsrc::resume::verdict` compares before a saved position is trusted. The timeline IS in it
+    /// (PR H3 wired the check, and the check needs the fact): a saved position on an older
+    /// timeline is the one case that separates "this standby inherited that WAL" from "this
+    /// standby never had it", and a newer timeline is no stop by itself — the verdict judges it by
+    /// the branch point in the server's history file, so a promote that inherited the position
+    /// goes on. Ordered never, carried always, exactly the contract this field already kept for
+    /// GTIDs: [`Cursor`]'s `Ord`, `Eq` and `Hash` do not look at this text at all.
     pub fn gtid(&self) -> Option<&str> {
         self.gtid.as_deref()
     }
@@ -1166,10 +1170,12 @@ pub enum Item {
     Gtid {
         gtid: String,
     },
-    /// The source reports possibly lost changes (an `INCIDENT` event: it could not log the rows
-    /// of a statement, e.g. an unsafe statement written in row format). This module only reads
-    /// it; the caller logs it. `pos` is the position right after the event, not a boundary: the
-    /// transaction continues.
+    /// The source reports lost changes (an `INCIDENT` event: it could not log the rows of a
+    /// statement, e.g. one on a non-transactional table that outgrew
+    /// `max_binlog_stmt_cache_size`) and does not say of which table. This module only reads it;
+    /// the caller answers it. A resumable boundary like `Commit`: the event is a group of its own
+    /// that no commit event follows. MySQL/Percona write it right after its [`Item::Gtid`] (the
+    /// statement's cache is replaced by this one event), MariaDB without a GTID.
     Incident {
         pos: Position,
     },

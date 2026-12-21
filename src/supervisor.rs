@@ -61,13 +61,6 @@ pub struct Policy {
     pub base: Duration,
     pub cap: Duration,
     pub jitter: bool,
-    /// Whether a failed try is repeated for **any** error rather than only an overload one
-    /// ([`is_overload`]). `false` is every edge the supervisor calls: a statement that fails for a
-    /// reason of its own (a syntax error, a missing table) fails at once, and repeating it only
-    /// holds up the flush for nothing. `true` is [`Policy::SRC_READS`] alone: those reads are the
-    /// engine's own source session and have no other path, so giving up on the first failure is
-    /// itself the failure the operator must be told about.
-    pub any_error: bool,
 }
 
 impl Policy {
@@ -79,7 +72,6 @@ impl Policy {
         base: Duration::from_millis(50),
         cap: Duration::from_millis(500),
         jitter: true,
-        any_error: false,
     };
     /// An idempotent read at a source boundary: 5 retries, 200 ms doubling to 2 s, jittered.
     pub const READS: Policy = Policy {
@@ -88,18 +80,6 @@ impl Policy {
         base: Duration::from_millis(200),
         cap: Duration::from_secs(2),
         jitter: true,
-        any_error: false,
-    };
-    /// An idempotent read of the engine's OWN source session (`Engine::retry_src`: the
-    /// `_lazyview_state` rows of a start, the stream server's identity, the consistent-snapshot
-    /// position): [`Policy::READS`]'s shape, and every failure is repeated, not only an overload
-    /// one — these reads have no other path to their answer and the run that needs them does not
-    /// continue without it (`reg_failed_state_read_never_asks_for_a_rebuild`,
-    /// `reg_transient_snapshot_failure_keeps_exact_fence`).
-    pub const SRC_READS: Policy = Policy {
-        name: "src_reads",
-        any_error: true,
-        ..Policy::READS
     };
     /// A repeat of a connect: 5 retries, 1 s doubling to 30 s, jittered.
     pub const CONNECT: Policy = Policy {
@@ -108,7 +88,6 @@ impl Policy {
         base: Duration::from_secs(1),
         cap: Duration::from_secs(30),
         jitter: true,
-        any_error: false,
     };
     /// The shadow swap (N-01): the lock wait is the operator's own setting
     /// (`Config::swap_lock_wait_s`), one try per statement group and a single retry for
@@ -122,7 +101,6 @@ impl Policy {
         base: Duration::from_millis(50),
         cap: Duration::from_millis(50),
         jitter: false,
-        any_error: false,
     };
 }
 /// Diffs (old + new rows) of at least this many rows run off the async threads...
@@ -217,7 +195,7 @@ pub(crate) fn timed_out(e: &anyhow::Error) -> bool {
 /// this arm a lost PostgreSQL write is never retried while the MySQL one is. Scoped to chains
 /// that actually carry a `tokio_postgres::Error` so it never widens the MySQL retry (a local io
 /// failure of a kind `is_transient` does not list stays non-retried there, §4.2).
-fn pg_backend_lost(e: &anyhow::Error) -> bool {
+pub(crate) fn pg_backend_lost(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<tokio_postgres::Error>().is_some_and(|e| {
             e.is_closed()
@@ -1293,22 +1271,19 @@ impl Supervisor {
     }
 
     /// Whether a whole-view sweep can run on `job`'s pools: each cursor of [`Self::run_sweep`]
-    /// holds one endpoint permit and its connection for the run's whole duration (the cursor
-    /// *is* the connection's open result set — see [`mv::UnitStream`]), and the chunk ops of the
-    /// same run must still be able to read and write, so both pools need one permit to spare.
-    /// A PostgreSQL target has no unit cursor yet (lv-super's ruling 7: the PostgreSQL leg
-    /// comes with its own client's stream, not as code nothing calls), so such a job keeps the
-    /// single whole read. Cost note (owner rule): the two cursors are opened once per whole
-    /// refresh, never per binlog event; each is one statement on a connection of its own, and
-    /// the vanished-unit pass is one bounded key-only read per chunk of a target's units.
+    /// holds one endpoint permit and its connection for the run's whole duration (the MySQL
+    /// cursor *is* the connection's open result set — see [`mv::UnitStream`]; the PostgreSQL
+    /// leg holds its pooled backend for the pass though its keyset statement holds nothing
+    /// between chunks), and the chunk ops of the same run must still be able to read and write,
+    /// so both pools need one permit to spare. Cost note (owner rule): the two cursors are
+    /// opened once per whole refresh, never per binlog event; each is one statement on a
+    /// connection of its own, and the vanished-unit pass is one bounded key-only read per chunk
+    /// of a target's units.
     fn sweep_permits(&self, job: &Job) -> bool {
         crate::engine::sweep::pool_permits(
             self.read.max,
             job.targets.iter().map(|t| t.endpoint.max),
-        ) && job
-            .targets
-            .iter()
-            .all(|t| matches!(t.kind, crate::target::Kind::Mysql))
+        )
     }
 
     /// The whole-view refresh of a unit-based view (R-02: no path may hold a whole view in
@@ -1412,28 +1387,42 @@ impl Supervisor {
                 continue;
             }
             let mut t_conn = match target.endpoint.conn().await {
-                Ok(WriteConn::Mysql(c)) => c,
-                Ok(_) => unreachable!("internal: sweep_permits admits MySQL targets only"),
+                Ok(c) => c,
                 Err(e) => {
                     drop(t_permit);
                     metrics::lock(&run.failed).entry(name).or_insert(e);
                     continue;
                 }
             };
-            let mut t_cur = match mv::target_units(
-                &mut t_conn,
-                &target.schema,
-                &job.table,
-                &job.plan,
-                &job.layout,
-                chunk,
-                &self.metrics,
-            )
-            .await
-            {
+            // The cursor of this target's family, borrowed from the backend the pass holds: the
+            // MySQL one *is* that connection's open result set; the PostgreSQL one runs one
+            // bounded keyset statement per chunk on it (#588's chunked whole-read task).
+            let opened: Result<TargetCursor<'_>> = match &mut t_conn {
+                WriteConn::Mysql(mc) => mv::target_units(
+                    mc,
+                    &target.schema,
+                    &job.table,
+                    &job.plan,
+                    &job.layout,
+                    chunk,
+                    &self.metrics,
+                )
+                .await
+                .map(TargetCursor::Mysql),
+                WriteConn::Postgres(pc) => Ok(TargetCursor::Postgres(
+                    crate::target::postgres::TargetUnitsPg::new(
+                        pc,
+                        &target.schema,
+                        &job.table,
+                        &job.layout,
+                        chunk,
+                        &self.metrics,
+                    ),
+                )),
+            };
+            let mut t_cur = match opened {
                 Ok(s) => s,
                 Err(e) => {
-                    drop(t_conn);
                     drop(t_permit);
                     metrics::lock(&run.failed).entry(name).or_insert(e);
                     continue;
@@ -1503,6 +1492,37 @@ impl Supervisor {
         let endpoints: Vec<Arc<Endpoint>> = metrics::lock(&self.write).values().cloned().collect();
         for e in endpoints {
             e.disconnect().await;
+        }
+    }
+}
+
+/// The target-side cursor of [`Supervisor::run_sweep`]'s pass T, one per family: the two walks of
+/// the units a materialized view holds, seen as the same iterator of unit chunks. The MySQL arm is
+/// [`mv::UnitStream`] — the connection's open result set, which is why the pass holds a backend for
+/// its whole run. The PostgreSQL arm is [`crate::target::postgres::TargetUnitsPg`], which has no
+/// result set that outlives a statement (#588's chunked whole-read task) and instead runs one
+/// keyset-paginated read per chunk on the backend the pass holds: the same chunk of unit keys,
+/// ordered by the unit columns, resumed after the last key the pass handed out. Both hand the
+/// chunks to [`vanished_op`], whose existence read and deletes are the family's own below.
+enum TargetCursor<'a> {
+    Mysql(mv::UnitStream<'a>),
+    Postgres(crate::target::postgres::TargetUnitsPg<'a>),
+}
+
+impl<'a> TargetCursor<'a> {
+    /// The next chunk of the target's units, `None` when the table holds no more.
+    async fn next_chunk(&mut self) -> Result<Option<UnitChunk>> {
+        match self {
+            TargetCursor::Mysql(s) => s.next_chunk().await,
+            TargetCursor::Postgres(c) => Ok(c.next_keys().await?.map(|k| mv::keys_chunk(&k))),
+        }
+    }
+
+    /// Ends the walk: the MySQL arm closes its result set so the backend is clean for the next
+    /// query; the PostgreSQL arm has nothing open between chunks.
+    async fn finish(self) {
+        if let TargetCursor::Mysql(s) = self {
+            let _ = s.finish().await;
         }
     }
 }
@@ -1606,14 +1626,13 @@ fn note_overload(
 }
 
 /// One failed try of [`retrying`] / [`retrying_mut`]: the wait before the next try, or `None`
-/// when `e` is not repeated or `policy`'s retries are spent. Overload errors are repeated, and so
-/// is every other error of a policy that says [`Policy::any_error`] (the engine's own source
-/// reads, [`crate::engine::connect::retry_src`]); a write's failed connect is repeated by neither,
-/// and neither is a zombie fence that could not confirm (one retry policy per edge, see
-/// [`is_write_connect`] and [`is_unfenced`]). A write the flush handed to its target's own retry
-/// ([`TargetLost`]) is counted here as the failed and repeated try it is, and not repeated here.
-/// Counts the overload error and the retry, logs an overload ([`note_overload`]) and beats the
-/// liveness heartbeat, so a retry loop cannot starve /livez.
+/// when `e` is not repeated or `policy`'s retries are spent. Overload errors are repeated; a
+/// write's failed connect is not one, and neither is a zombie fence that could not confirm (one
+/// retry policy per edge, see [`is_write_connect`] and [`is_unfenced`]). A write the flush handed to
+/// its target's own retry ([`TargetLost`]) is counted here as the failed and repeated try it is, and
+/// not repeated here. Counts the overload
+/// error and the retry, logs it ([`note_overload`]) and beats the liveness heartbeat, so a retry
+/// loop cannot starve /livez.
 fn next_try(
     metrics: &Metrics,
     what: &str,
@@ -1621,13 +1640,10 @@ fn next_try(
     attempt: &mut u32,
     e: &anyhow::Error,
 ) -> Option<Duration> {
-    let overloaded = is_overload(e);
-    if !(overloaded || policy.any_error) || is_write_connect(e) || is_unfenced(e) {
+    if !is_overload(e) || is_write_connect(e) || is_unfenced(e) {
         return None;
     }
-    if overloaded {
-        Metrics::add(&metrics.supervisor_overload_errors, 1);
-    }
+    Metrics::add(&metrics.supervisor_overload_errors, 1);
     if *attempt >= policy.attempts {
         return None;
     }
@@ -1635,13 +1651,7 @@ fn next_try(
     *attempt += 1;
     Metrics::add(&metrics.supervisor_retries, 1);
     debug!("{what}: {e:#}; retry {attempt} of {}", policy.attempts);
-    // The rate-limited operator line is the OVERLOAD one (#260). A policy that repeats any error
-    // has its caller's own WARN per try instead (`engine::connect::retry_src`): a plain error of
-    // the source is no overload, and folding it into this line would both misname it and hide the
-    // per-try line a test reads as the proof that the read was retried at all.
-    if overloaded {
-        note_overload(metrics, what, policy, *attempt, e);
-    }
+    note_overload(metrics, what, policy, *attempt, e);
     metrics.beat();
     (!handed_over).then(|| backoff(*attempt, policy.base, policy.cap, policy.jitter))
 }
@@ -1872,6 +1882,10 @@ async fn read_chunk(
 /// reaches the target through [`write_op`] directly.
 async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Value>>) -> Result<()> {
     let job = &run.job;
+    // The size of the biggest read of this run, which for a run that read the view whole IS the
+    // whole read: `Outcome::max_chunk_rows` is what `Engine::refresh` prices the loud whole-read
+    // line with (`crate::engine::sweep::note_whole_read_size`), the one place the schema of the
+    // engine — the key the line is said once per — is in hand.
     run.note_chunk_rows(rows.len());
     let _held = run.budget.hold(rows.len());
     let prepared = if rows.len() >= OFFLOAD_ROWS {
@@ -3241,7 +3255,6 @@ mod tests {
             base: Duration::from_millis(1),
             cap: Duration::from_millis(1),
             jitter: false,
-            any_error: false,
         };
         // A unique `what` per test: the rate-limit table is a process-wide static and the unit
         // tests run in parallel.
@@ -3300,7 +3313,6 @@ mod tests {
             base: Duration::from_millis(1),
             cap: Duration::from_millis(1),
             jitter: false,
-            any_error: false,
         };
         let e = anyhow::Error::new(Timeout(Duration::from_millis(1))).context("write op");
         let what = "unit: per-engine trace";

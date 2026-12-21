@@ -26,6 +26,7 @@ use anyhow::{Context, Result};
 use mysql_async::prelude::*;
 use mysql_async::Conn;
 use mysql_async::Params;
+use mysql_async::Value;
 
 use crate::source::{Cursor, Flavor};
 use crate::stats::BuiltIndex;
@@ -52,8 +53,6 @@ pub enum MetaConn<'a> {
     /// The MySQL-family arm, unchanged from before #57 S4a.
     Mysql(&'a mut mysql_async::Conn),
     /// The PostgreSQL arm: the driver client and the schema of lazyview's own tables.
-    /// Reached only once a PostgreSQL meta connection is wired (the control-store and
-    /// source-lift PRs); until then every start is `Mysql`.
     Postgres {
         client: &'a tokio_postgres::Client,
         schema: &'a str,
@@ -64,6 +63,43 @@ impl<'a> From<&'a mut mysql_async::Conn> for MetaConn<'a> {
     fn from(c: &'a mut mysql_async::Conn) -> Self {
         MetaConn::Mysql(c)
     }
+}
+
+/// The connection the engine's metadata role owns, in the family of its endpoint. Every accessor
+/// borrows it as a [`MetaConn`]. Nothing opens the PostgreSQL one yet.
+pub enum MetaStore {
+    Mysql(mysql_async::Conn),
+    Postgres {
+        client: tokio_postgres::Client,
+        schema: String,
+    },
+}
+
+impl<'a> From<&'a mut MetaStore> for MetaConn<'a> {
+    fn from(s: &'a mut MetaStore) -> Self {
+        match s {
+            MetaStore::Mysql(c) => MetaConn::Mysql(c),
+            MetaStore::Postgres { client, schema } => MetaConn::Postgres { client, schema },
+        }
+    }
+}
+
+impl MetaStore {
+    /// The MySQL-family connection, for a question about the source's own tables that is asked on
+    /// this role. A PostgreSQL store cannot answer it, and the refusal names `what`.
+    pub(crate) fn mysql(&mut self, what: &str) -> Result<&mut mysql_async::Conn> {
+        match self {
+            MetaStore::Mysql(c) => Ok(c),
+            MetaStore::Postgres { .. } => {
+                anyhow::bail!("{what} is not asked on a PostgreSQL metadata connection")
+            }
+        }
+    }
+}
+
+/// The answer of an accessor that has no PostgreSQL statement yet.
+fn no_twin<T>(accessor: &str) -> Result<T> {
+    anyhow::bail!("{accessor} is not written for a PostgreSQL metadata connection yet")
 }
 
 pub mod postgres;
@@ -117,6 +153,23 @@ pub const MAX_ERROR_BYTES: usize = MEDIUMTEXT_BYTES - CURSOR_HEADROOM_BYTES;
 /// it was told not to try.
 pub const MAX_INDEX_LIST_BYTES: usize = 4 * 1024 * 1024;
 
+/// The longest access-plan text `_lazyview_state.access` holds whole, and so the longest one
+/// [`set_state`] hands the server (#656). The column is written by the engine alone
+/// ([`crate::access::AccessPlan::of`] and its `Display`: a header line and one line per id part,
+/// occurrence and cascade), and a real view's text is kilobytes, so as for
+/// [`MAX_INDEX_LIST_BYTES`] four MiB is orders of magnitude above any value a view produces and
+/// far under the 16 MiB a MariaDB server caps a statement at — the same reason that bound and not
+/// the column's own: a refusal at the column's own width could never be sent to such a server to
+/// be proven. A text above it means a definition of megabytes was parsed — the writer has lost
+/// its way — and it is refused loudly ([`state_text`]) instead of stored as its first bytes: the
+/// `Display` puts the header (route, ` fp ` fingerprint) first, so a cut row keeps the fingerprint
+/// of the whole plan and loses lines of its body — the operator reads an access plan that quietly
+/// omits occurrences and cascades it has, and the sync check still answers `access same`. The
+/// marker reads back as *no state* ([`crate::access::AccessPlan::fingerprint_of`] finds no ` fp `),
+/// which is the safe answer: nothing acts on an access plan but that comparison and the operator's
+/// read. The bound is checked against the column by `state_rules_match_the_columns_they_widen`.
+pub const MAX_ACCESS_BYTES: usize = 4 * 1024 * 1024;
+
 /// Columns whose width is a rule rather than a nicety, as `(table, column)`. Each holds a value the
 /// engine reads back and acts on, and the MySQL family — `sql_mode` without `STRICT_TRANS_TABLES`,
 /// which is the servers' default — stores the **first bytes** of an over-long value and answers
@@ -138,6 +191,10 @@ const MEDIUMTEXT_RULES: &[(&str, &str)] = &[
     // operator's index with no trace at all — both silent, both from the one server behaviour.
     (STATE, "built_indexes"),
     (STATE, "carry_indexes"),
+    // #656: the last status text of this table still plain `TEXT`, taken in for the same class as
+    // #600 — the engine's own access-plan text ([`MAX_ACCESS_BYTES`]), which the silent cut would
+    // strip of body lines under a header that still carries the whole plan's fingerprint.
+    (STATE, "access"),
 ];
 
 /// What to store in one of the [`MEDIUMTEXT_RULES`] columns for `value`.
@@ -187,7 +244,8 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// rebuild request, and this table is the only one the service writes (see `serve_rebuild`).
 ///
 /// Every text column here is `MEDIUMTEXT` and bounded ([`MEDIUMTEXT_RULES`], [`MAX_ERROR_BYTES`],
-/// [`MAX_INDEX_LIST_BYTES`]), on #347's precedent — `last_error` first among them, because the
+/// [`MAX_INDEX_LIST_BYTES`], [`MAX_ACCESS_BYTES`] for the `access` text the `MIGRATIONS` entry
+/// adds), on #347's precedent — `last_error` first among them, because the
 /// message of a stopped view quotes the saved cursor: `file:pos[g=…]`, and that set is the server's
 /// whole history once the consumed set seeds from the server's own GTID state
 /// ([`crate::source::consumed_state`]). The `TEXT` column of the day kept the first 65,535 bytes and
@@ -195,7 +253,8 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// `stale: lazyview stopped: saved binlog position mariadb-bin.000011:…` with no verdict after it,
 /// which is the half-sentence that tells them what to do (issue #600). Nothing here can overflow the
 /// width either: a cursor above [`MAX_CURSOR_BYTES`] is refused by [`save_position`] rather than
-/// stored, and a longer message or index record is refused by [`state_text`] — never cut.
+/// stored, and a longer message, index record or access-plan text (#656) is refused by
+/// [`state_text`] — never cut.
 const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   `target` VARCHAR(64) NOT NULL,
@@ -279,7 +338,17 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ),
     (STATUS, "server_identity", "VARCHAR(255) NULL AFTER `epoch`"),
     (STATE, "route", "VARCHAR(16) NULL AFTER `detail`"),
-    (STATE, "access", "TEXT NULL AFTER `route`"),
+    (
+        // #656: the view's access-plan text, written by the engine with every state row and read
+        // back by the sync check ([`crate::access::AccessPlan::fingerprint_of`]). `MEDIUMTEXT`
+        // (#600's pattern): a fresh install gets the width from this entry — the column is not in
+        // `CREATE_STATE` — and an install that already has the old `TEXT` is widened by [`ensure`]
+        // from [`MEDIUMTEXT_RULES`]; the writer refuses what even `MEDIUMTEXT` could not hold
+        // whole ([`state_text`], [`MAX_ACCESS_BYTES`]) rather than keep its first bytes in silence.
+        STATE,
+        "access",
+        "MEDIUMTEXT NULL AFTER `route`",
+    ),
     (
         STATE,
         "rebuild_served",
@@ -931,13 +1000,17 @@ impl DefRow {
 ///
 /// Cost: one UPDATE per view per served request, on the build-completion path — never per binlog
 /// event. The `<> ?` guard keeps it from rewriting a row that already carries the value.
-pub async fn serve_rebuild(
-    conn: &mut Conn,
+pub async fn serve_rebuild<'a>(
+    conn: impl Into<MetaConn<'a>>,
     definition_id: u64,
     name: &str,
     targets: &[String],
     served: u64,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("serve_rebuild"),
+    };
     if targets.is_empty() {
         return Ok(());
     }
@@ -1196,12 +1269,16 @@ pub fn parse_failed_indexes(target: &str, text: Option<&str>) -> Vec<FailedIndex
 /// persisted record a restart reads back, so nothing it names is tried again, and the view's
 /// degraded mark next to its `ready` state. Only this column is written; a row that does not
 /// exist yet is not created here (the engine writes the record after the row's own write).
-pub async fn set_failed_indexes(
-    conn: &mut Conn,
+pub async fn set_failed_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[FailedIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_failed_indexes"),
+    };
     let rendered = render_failed_indexes(list);
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `failed_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1236,7 +1313,11 @@ pub struct StateUpdate<'a> {
     pub rebuild_served: u64,
 }
 
-pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
+pub async fn set_state<'a>(conn: impl Into<MetaConn<'a>>, u: StateUpdate<'_>) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_state"),
+    };
     let refreshed = u.state == "ready";
     conn.exec_drop(
         "INSERT INTO `_lazyview_state` (`name`, `target`, `definition_id`, `definition_hash`, `mode`, `detail`, `route`, `access`, `state`, `managed`, `last_error`, `refreshed_at`, `rebuild_served`) \
@@ -1255,7 +1336,11 @@ pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
             u.mode.into(),
             u.detail.into(),
             u.route.into(),
-            u.access.into(),
+            // Bounded like the other state texts (#656): the access-plan text is the engine's own
+            // writer, and one the column could not hold whole is refused rather than stored as
+            // its first bytes under a header that still quotes the whole plan's fingerprint
+            // ([`state_text`], [`MAX_ACCESS_BYTES`]).
+            state_text("access", MAX_ACCESS_BYTES, u.access).into(),
             u.state.into(),
             u.managed.into(),
             // Bounded like the two other writers of this column: the message of a stopped view
@@ -1273,7 +1358,11 @@ pub async fn set_state(conn: &mut Conn, u: StateUpdate<'_>) -> Result<()> {
 
 /// Puts every state row into `error` with `reason` (lazyview stops because the views can no longer
 /// be kept up to date, see `Engine::mark_unusable`).
-pub async fn mark_all_error(conn: &mut Conn, reason: &str) -> Result<()> {
+pub async fn mark_all_error<'a>(conn: impl Into<MetaConn<'a>>, reason: &str) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("mark_all_error"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `state` = 'error', `last_error` = ?",
         (state_text("last_error", MAX_ERROR_BYTES, Some(reason)),),
@@ -1288,12 +1377,16 @@ pub async fn mark_all_error(conn: &mut Conn, reason: &str) -> Result<()> {
 /// A message the column cannot hold whole is refused, never cut: [`state_text`] drops it, logs the
 /// ERROR, and writes the marker that says how many bytes were dropped, so the row tells the operator
 /// that what is missing was dropped on purpose (#600).
-pub async fn set_last_error(
-    conn: &mut Conn,
+pub async fn set_last_error<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     error: Option<&str>,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_last_error"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `last_error` = ? WHERE `name` = ? AND `target` = ? AND `state` = 'ready'",
         (state_text("last_error", MAX_ERROR_BYTES, error), name, target),
@@ -1348,12 +1441,16 @@ pub fn parse_pending_indexes(target: &str, text: Option<&str>) -> Vec<PendingInd
 /// end of does not resume as if the table were converged. Only this column is written, never
 /// `state`, `managed` or `refreshed_at`; a row that does not exist yet is not created here (the
 /// engine writes the record after the row's own write).
-pub async fn set_pending_indexes(
-    conn: &mut Conn,
+pub async fn set_pending_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[PendingIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_pending_indexes"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (
@@ -1408,12 +1505,16 @@ pub fn parse_built_indexes(target: &str, text: Option<&str>) -> Vec<BuiltIndex> 
 /// Writes the indexes lazyview built on one view and target (the index model of 2026-12-04). Only
 /// this column is written, never `state`, `managed` or `refreshed_at`; a row that does not exist yet
 /// is not created here, as for the other two index records.
-pub async fn set_built_indexes(
-    conn: &mut Conn,
+pub async fn set_built_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[BuiltIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_built_indexes"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (
@@ -1498,12 +1599,16 @@ pub fn parse_carry_indexes(target: &str, text: Option<&str>) -> Vec<CarryIndex> 
 /// rebuild's carry (see [`set_built_indexes`] for the sibling records). Only this column is written;
 /// the pass that creates them writes it back empty, which is what makes an index the operator then
 /// drops by hand stay dropped across a restart.
-pub async fn set_carry_indexes(
-    conn: &mut Conn,
+pub async fn set_carry_indexes<'a>(
+    conn: impl Into<MetaConn<'a>>,
     name: &str,
     target: &str,
     list: &[CarryIndex],
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("set_carry_indexes"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `carry_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (
@@ -1521,11 +1626,15 @@ pub async fn set_carry_indexes(
 }
 
 /// Removes leftover error rows of a definition under other names (e.g. `#7` before it parsed).
-pub async fn delete_stale_state(
-    conn: &mut Conn,
+pub async fn delete_stale_state<'a>(
+    conn: impl Into<MetaConn<'a>>,
     definition_id: u64,
     keep_name: &str,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("delete_stale_state"),
+    };
     conn.exec_drop(
         "DELETE FROM `_lazyview_state` WHERE `definition_id` = ? AND `name` <> ? AND `managed` = 0",
         (definition_id, keep_name),
@@ -1536,11 +1645,49 @@ pub async fn delete_stale_state(
 
 /// Bumps `refreshed_at` of views that were refreshed incrementally. `names` is never empty:
 /// the only caller (the engine's flush loop) skips the batch when nothing was refreshed.
-pub async fn touch_refreshed(conn: &mut Conn, names: &[String]) -> Result<()> {
+///
+/// The write carries the fencing condition every other writer of the control store carries
+/// (#854). A state row says what the *leader* saw, so a replaced instance has no more right to
+/// advance `refreshed_at` than to save a position: an instance frozen mid-flush (a paused VM) and
+/// replaced meanwhile wakes and sends exactly one such touch, and before this it wrote rows the
+/// new leader owns with no check at all. `refreshed_at` is the one column a wrong value of is not
+/// caught by a later read — no view row and no position moves with it — so it was the one write
+/// that could drift ahead of the truth without ever being noticed.
+///
+/// `_lazyview_state` has no epoch column of its own (it is per view and target, not per instance),
+/// so the guard borrows the coordination store's: the statement stamps a row only while
+/// `_lazyview_status` still holds *this* instance at *this* epoch, the same `instance_id`/`epoch`
+/// pair that [`save_position`] and [`save_position_pair`] put in their `WHERE`. It is one statement, so
+/// there is no read-then-write window for a replaced instance to slip through, and the guard is a
+/// plain consistent read, so a stale touch never takes a lock on the row the new leader is saving.
+/// A status row that is gone matches nothing either: no row, no proof of leadership. The engine
+/// asks its leadership gate (`engine::fence::leader_holds`) before it issues this; the epoch is
+/// the backstop for the touch already on the wire when the gate closed, exactly as it is for a
+/// save.
+pub async fn touch_refreshed<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    names: &[String],
+    instance: &str,
+    epoch: u64,
+) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        // No PostgreSQL statement yet, so a touch for a PostgreSQL store sends nothing and
+        // matches no row — the fence holds by absence. Whoever writes the twin must carry
+        // the same `instance_id`/`epoch` guard in that one statement, as the
+        // [`postgres::save_position`] twin carries its epoch.
+        MetaConn::Postgres { .. } => return no_twin("touch_refreshed"),
+    };
     let marks = vec!["?"; names.len()].join(",");
+    let mut args: Vec<Value> = vec![instance.into(), epoch.into()];
+    args.extend(names.iter().map(|n| n.as_str().into()));
     conn.exec_drop(
-        format!("UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) WHERE `state` = 'ready' AND `name` IN ({marks})"),
-        names.to_vec(),
+        format!(
+            "UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) \
+             WHERE EXISTS (SELECT 1 FROM `_lazyview_status` WHERE `instance_id` = ? AND `epoch` = ?) \
+               AND `state` = 'ready' AND `name` IN ({marks})"
+        ),
+        args,
     )
     .await?;
     Ok(())
@@ -1581,12 +1728,25 @@ pub async fn delete_state<'a>(
 /// has its position there, and the flavor parses it back). Cursor text that does not parse is an
 /// error, never a fresh start: `LAZYVIEW_ON_MISSING_BINLOG=fail` is what keeps a wrong one from
 /// being quietly rebuilt over.
-pub async fn load_position(
-    conn: &mut Conn,
+pub async fn load_position<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     flavor: Flavor,
 ) -> Result<Option<Cursor>> {
-    Ok(load_position_row(conn, instance, flavor).await?.0)
+    match conn.into() {
+        MetaConn::Mysql(c) => Ok(load_position_row(c, instance, flavor).await?.0),
+        MetaConn::Postgres { client, schema } => postgres::load_position(client, schema, instance)
+            .await?
+            .map(|text| saved_cursor(flavor, &text))
+            .transpose(),
+    }
+}
+
+/// The cursor a saved text names, in the source's own spelling.
+fn saved_cursor(flavor: Flavor, text: &str) -> Result<Cursor> {
+    flavor
+        .parse_cursor(text)
+        .with_context(|| format!("the saved position {text:?} is no cursor this source speaks"))
 }
 
 /// Both halves of the resume point as the row actually holds them: the cursor [`load_position`]
@@ -1602,11 +1762,15 @@ pub async fn load_position(
 /// _lazyview_status`) silent about where its run began, and leaves a row with no cursor text with no
 /// position at all for the fallback above to read. Red on CI run 45670984231 as
 /// `lifecycle_bootstrap_and_live_definitions` waiting 60 s for a `binlog_file <> ''` row.
-pub async fn load_position_row(
-    conn: &mut Conn,
+pub async fn load_position_row<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     flavor: Flavor,
 ) -> Result<(Option<Cursor>, crate::binlog::Position)> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("load_position_row"),
+    };
     let row: Option<(String, u64, Option<String>)> = conn
         .exec_first(
             "SELECT `binlog_file`, `binlog_pos`, `binlog_cursor` FROM `_lazyview_status` WHERE `instance_id` = ?",
@@ -1625,9 +1789,7 @@ pub async fn load_position_row(
     // below carry it.
     let text = text.unwrap_or_default();
     if !text.is_empty() {
-        let cursor = flavor.parse_cursor(&text).with_context(|| {
-            format!("the saved position {text:?} is no cursor this source speaks")
-        })?;
+        let cursor = saved_cursor(flavor, &text)?;
         return Ok((Some(cursor), crate::binlog::Position { file, pos }));
     }
     if file.is_empty() {
@@ -1731,12 +1893,21 @@ fn cursor_too_long(text_len: usize, gtid: Option<&str>) -> anyhow::Error {
 /// the same statement wrote instead of the truncated text it cannot parse. A refused or mismatched
 /// save is an error, never a warning: the caller must stop, because a position the row does not
 /// actually hold is worse than no save at all.
-pub async fn save_position(
-    conn: &mut Conn,
+pub async fn save_position<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     c: &Cursor,
     epoch: u64,
 ) -> Result<Cursor> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { client, schema } => {
+            let epoch = i64::try_from(epoch).context("the leadership epoch is past a BIGINT")?;
+            let kept =
+                postgres::save_position(client, schema, instance, &c.to_string(), epoch).await?;
+            return saved_cursor(c.flavor(), &kept);
+        }
+    };
     // `binlog_cursor` is the value a start reads; the two pre-cursor columns stay filled through
     // the bump, so an older build (and the harness) still finds the position there.
     let at = c.to_position();
@@ -1834,12 +2005,16 @@ pub fn cheap_save_bytes(at: &crate::binlog::Position, instance: &str, epoch: u64
 /// cursor never leaves a position *ahead* of a set (the direction that would let a resume skip
 /// transactions), only a set behind a position, which is the safe direction. Fails when another
 /// instance took the row over.
-pub async fn save_position_pair(
-    conn: &mut Conn,
+pub async fn save_position_pair<'a>(
+    conn: impl Into<MetaConn<'a>>,
     instance: &str,
     at: &crate::binlog::Position,
     epoch: u64,
 ) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { .. } => return no_twin("save_position_pair"),
+    };
     conn.exec_drop(
         "UPDATE `_lazyview_status` SET `binlog_file` = ?, `binlog_pos` = ? WHERE `instance_id` = ? AND `epoch` = ?",
         (&at.file, at.pos, instance, epoch),
@@ -2378,9 +2553,11 @@ mod tests {
         );
     }
 
-    /// Every column [`MEDIUMTEXT_RULES`] names is created `MEDIUMTEXT` and migrated to `MEDIUMTEXT`,
-    /// and every bound that guards one sits inside the width it guards and past the 65,535 the
-    /// `TEXT` columns stopped at (#600, the promise #347's cursor has:
+    /// Every column [`MEDIUMTEXT_RULES`] names is created `MEDIUMTEXT` — or, for a column the
+    /// first release did not have (`access`), added `MEDIUMTEXT` by `MIGRATIONS`, the entry that
+    /// gives it to a fresh install too — and migrated to `MEDIUMTEXT`, and every bound that guards
+    /// one sits inside the width it guards and past the 65,535 the `TEXT` columns stopped at
+    /// (#600, #656, the promise #347's cursor has:
     /// `cursor_column_is_the_mediumtext_the_bound_measures`). A rule that outlives the column it
     /// describes is the bug this catches: `ensure` and `verify` read this table, so a name that
     /// drifts silently stops widening or stops refusing.
@@ -2392,11 +2569,28 @@ mod tests {
                 STATE => CREATE_STATE,
                 other => panic!("{other} is in MEDIUMTEXT_RULES but has no CREATE_* here"),
             };
-            assert!(
-                create.contains(&format!("`{col}` MEDIUMTEXT NULL")),
-                "{table}.{col} is a width rule but {table} is not created MEDIUMTEXT"
-            );
-            if let Some((_, _, def)) = MIGRATIONS.iter().find(|(t, c, _)| t == table && c == col) {
+            let migration = MIGRATIONS.iter().find(|(t, c, _)| t == table && c == col);
+            if create.contains(&format!("`{col}`")) {
+                assert!(
+                    create.contains(&format!("`{col}` MEDIUMTEXT NULL")),
+                    "{table}.{col} is a width rule but {table} is not created MEDIUMTEXT"
+                );
+            } else {
+                // A column added after the first release (route/access shape): a fresh install
+                // gets it — and its width — from the MIGRATIONS entry, so that entry has to be the
+                // wide one or every fresh install is the one `verify` then refuses to start.
+                let (_, _, def) = migration.unwrap_or_else(|| {
+                    panic!(
+                        "{table}.{col} is a width rule, created by neither CREATE_* nor MIGRATIONS"
+                    )
+                });
+                assert!(
+                    def.starts_with("MEDIUMTEXT"),
+                    "{table}.{col} exists only in MIGRATIONS, as {def:?}: the width a fresh \
+                     install gets is the width verify refuses"
+                );
+            }
+            if let Some((_, _, def)) = migration {
                 assert!(
                     def.starts_with("MEDIUMTEXT"),
                     "{table}.{col} is added by MIGRATIONS as {def:?}, so an install that predates \
@@ -2409,6 +2603,7 @@ mod tests {
         const {
             assert!(MAX_ERROR_BYTES > 65_535 && MAX_ERROR_BYTES <= MEDIUMTEXT_BYTES);
             assert!(MAX_INDEX_LIST_BYTES > 65_535 && MAX_INDEX_LIST_BYTES <= MEDIUMTEXT_BYTES);
+            assert!(MAX_ACCESS_BYTES > 65_535 && MAX_ACCESS_BYTES <= MEDIUMTEXT_BYTES);
             // A message that quotes one whole saved cursor is never the value refused: the column
             // behind `last_error` has to hold the widest cursor `save_position` can store.
             assert!(MAX_ERROR_BYTES >= MAX_CURSOR_BYTES);
@@ -2454,6 +2649,45 @@ mod tests {
         assert_eq!(
             state_text("last_error", MAX_ERROR_BYTES, Some(&quoted)).unwrap(),
             quoted
+        );
+    }
+
+    /// A PostgreSQL store refuses what it has no statement for by name, and sends nothing.
+    #[tokio::test]
+    async fn a_postgresql_store_refuses_by_name_what_it_cannot_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, mut server) = tokio::io::duplex(4096);
+        // AuthenticationOk and ReadyForQuery: the whole of a server's side of this session.
+        server
+            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        let (client, session) = tokio_postgres::Config::new()
+            .user("lv")
+            .connect_raw(ours, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        let session = tokio::spawn(session);
+        let mut store = MetaStore::Postgres {
+            client,
+            schema: "lv".into(),
+        };
+        let e = store.mysql("the leftover tables").err().unwrap();
+        assert!(e.to_string().contains("the leftover tables"), "{e}");
+        let e = set_last_error(&mut store, "v", "source", None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("set_last_error"), "{e}");
+
+        drop(store);
+        session.await.unwrap().unwrap();
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await.unwrap();
+        let startup = u32::from_be_bytes(sent[..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            &sent[startup..],
+            b"X\0\0\0\x04",
+            "only the goodbye follows the startup message"
         );
     }
 }

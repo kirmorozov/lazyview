@@ -3767,3 +3767,524 @@ fn sup_whole_view_refresh_runs_from_the_unit_cursors() {
         eng.stop().await
     });
 }
+
+/// The window half of the same proof, and the half #588's chunked whole-read task opened: a view
+/// whose unit IS the PARTITION BY its windows share (`WINDOW w AS (PARTITION BY …)`, `Mode::Grouped`)
+/// is walked by the two unit cursors too, instead of reading its whole view in one statement.
+/// [`crate::mv::streamable`] lets such a plan through because a chunk filter selects WHOLE
+/// partitions: the chunk read computes every window value over exactly the rows the whole view
+/// computes it over — the same read the incremental unit path already performs for these views —
+/// and it refuses the plan again the moment a `HAVING` could drop rows INSIDE a partition (where a
+/// units statement cannot even name the window its HAVING was written against).
+///
+/// The shape is [`sup_whole_view_refresh_runs_from_the_unit_cursors`]'s, with TWO rows per group so
+/// the window values are real ones (`rn` is 1 and 2, `s` the partition's running sum): a replayed
+/// cascade parent delete makes the view whole-dirty, `LAZYVIEW_QUERY_CHUNK=2` puts the run at many
+/// chunks, and the engine still accounts for exactly ONE whole refresh — no rebuild, no chunk ever
+/// holding more than its `2 units × 2 rows` of view rows, the sweep's own counters equal to the
+/// chunks the two cursors owed, and the view exact against the oracle. That last one is what says
+/// no partition was cut in half on the way: a chunk that saw only part of a partition would number
+/// its rows differently from the source's own answer, and `verify` compares the two row for row.
+#[test]
+fn sup_grouped_window_whole_view_refresh_runs_from_the_unit_cursors() {
+    scenario(
+        "sup_grouped_window_whole_view_refresh_runs_from_the_unit_cursors",
+        |ctx| async move {
+            let db = ctx.new_db("sup_win").await?;
+            let units: i64 = 120;
+            let mut ddl: Vec<String> = vec![
+                "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+             pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), \
+             FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+             FOREIGN KEY (gid) REFERENCES items (gid))"
+                    .into(),
+            ];
+            let items: Vec<String> = (1..=units).map(|g| format!("({g}, 'i{g}')")).collect();
+            ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+            ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".into());
+            // TWO links rows in every group, so every partition has two rows to number and to sum. The
+            // groups under entity 6 (both of their rows) are the ones the parent delete vanishes.
+            let mut links: Vec<String> = Vec::new();
+            for g in 1..=units {
+                let eid = if g % 10 == 3 { 6 } else { 5 };
+                links.push(format!("({g}, {eid}, {})", g * 10));
+                links.push(format!("({g}, {eid}, {})", g * 10 + 1));
+            }
+            ddl.push(format!(
+                "INSERT INTO links (gid, eid, pos) VALUES {}",
+                links.join(", ")
+            ));
+            let mut c = db.conn().await?;
+            exec_all(&mut c, &ddl).await?;
+            drop(c);
+            // One named window, used by both window functions: the analyzer makes its PARTITION BY the
+            // view's unit (an inline `OVER (PARTITION BY …)` would leave `window_sql` empty and take
+            // the same route; the named form is the shape that used to be refused).
+            let specs = vec![ViewSpec::new(
+                "s_win",
+                Kind::Incremental,
+                "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER w AS rn, SUM(l.pos) OVER w AS s \
+             FROM links l WINDOW w AS (PARTITION BY l.gid ORDER BY l.pos)",
+            )];
+            let (mut eng, _) = start_with_views(
+                &ctx,
+                &db,
+                &specs,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+                ],
+            )
+            .await?;
+            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+            let mut sc = db.conn().await?;
+            eng.stop().await?;
+            // The replayed parent delete: a counted gap window, and the whole refresh of a view of
+            // `units` units against a batch of 2.
+            exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+            let mut eng = ctx.start_engine(
+                &db,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_QUERY_CHUNK", "2"),
+                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+                ],
+            )?;
+            wait_ready(
+                &mut sc,
+                &mut eng,
+                &common::workload::names(&specs),
+                t_ready(),
+            )
+            .await?;
+            eng.wait_caught_up(&mut sc, t_catchup()).await?;
+            verify(&ctx, &mut eng, &db, &specs, "after the sweep").await?;
+            // One sweep, counted: pass S over the source's units, pass T over the target's, and the
+            // cursor reads far above the single whole read the same refresh would have cost.
+            const CHUNK: u64 = 2; // LAZYVIEW_QUERY_CHUNK, the restart's override above
+            const ROWS_PER_UNIT: u64 = 2; // the two links rows of every partition
+            const CHUNK_ROWS: u64 = CHUNK * ROWS_PER_UNIT;
+            const VANISHED: u64 = 12; // the groups under entity 6, both of their rows
+            let all_units = units as u64;
+            let source_units = all_units - VANISHED;
+            let chunks_at_batch = source_units / CHUNK + all_units / CHUNK;
+            let floor = (units / 2 + units / 10) as u64;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let stats = loop {
+                let got = eng.view_stats(&db, "s_win");
+                if got.as_ref().is_some_and(|s| {
+                    s.cascade_gaps >= 1 && s.source_queries >= floor && s.whole_view_sweeps >= 1
+                }) {
+                    break got.unwrap();
+                }
+                ensure!(
+                std::time::Instant::now() < deadline,
+                "the replayed parent delete never produced a counted gap-window sweep fed by the \
+                 unit cursors (a whole refresh of a windowed view must be swept in chunks, not \
+                 read in one statement): last {got:?}"
+            );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            let d = eng.snapshot();
+            ensure!(
+                stats.flushes == 1 && d.full_rebuilds == 0,
+                "s_win: the gap window was not exactly one refresh without a rebuild: {stats:?} {}",
+                fmt_snapshot(&d)
+            );
+            ensure!(
+                stats.source_queries >= floor,
+                "s_win: the whole-view refresh was not fed by the unit cursors: {stats:?}"
+            );
+            // The 12 vanished partitions lost their rows and only theirs; the 108 the source still
+            // answers for were re-read chunk by chunk and found equal.
+            ensure!(
+                stats.rows_deleted == VANISHED * ROWS_PER_UNIT
+                    && stats.rows_unchanged == source_units * ROWS_PER_UNIT,
+                "s_win: the swept whole refresh did not leave exactly the vanished partitions \
+             deleted and the rest untouched: {stats:?}"
+            );
+            // The engine's own account of the run, checked against the completion line it printed (the
+            // pair `view=s_win chunks=` is this view's run: the same shape as the GROUP BY case).
+            let needle = "view=s_win chunks=".to_string();
+            let line = match eng.wait_log_line(&needle, t_catchup()).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let s = eng.stats_of(&db, "s_win")?;
+                    let (sweeps, chunks, max_rows, refreshes) = (
+                        s.whole_view_sweeps,
+                        s.sweep_chunks,
+                        s.sweep_max_chunk_rows,
+                        s.whole_view_refreshes,
+                    );
+                    bail!(
+                        "s_win: no whole-view sweep completion line matching `{needle}` within \
+                     t_catchup; `/stats` says whole_view_sweeps={sweeps} sweep_chunks={chunks} \
+                     sweep_max_chunk_rows={max_rows} whole_view_refreshes={refreshes}; expected \
+                     chunks={chunks_at_batch} max_chunk_rows={CHUNK_ROWS}; wait error {e:#}"
+                    );
+                }
+            };
+            ctx.log(line.clone());
+            let s = eng.stats_of(&db, "s_win")?;
+            let (logged_chunks, logged_rows) = (
+                log_field(&line, "chunks"),
+                log_field(&line, "max_chunk_rows"),
+            );
+            ensure!(
+            s.whole_view_sweeps == 1
+                && s.sweep_chunks == chunks_at_batch
+                && s.sweep_max_chunk_rows == CHUNK_ROWS
+                && s.whole_view_refreshes == 0
+                && logged_chunks == Some(chunks_at_batch)
+                && logged_rows == Some(CHUNK_ROWS),
+            "s_win: the swept window refresh did not account for itself as it reported itself — \
+             whole_view_sweeps: expected 1, got {} | sweep_chunks: expected {chunks_at_batch}, \
+             /stats says {}, the line says {logged_chunks:?} | sweep_max_chunk_rows: expected \
+             {CHUNK_ROWS} ({CHUNK} units of {ROWS_PER_UNIT} rows), /stats says {}, the line says \
+             {logged_rows:?} | whole_view_refreshes: expected 0, got {} | one completed sweep is \
+             one refresh, and the whole view was never read in one statement | why that count: \
+             pass S over the source's {source_units} units and pass T over the target's \
+             {all_units}, at a {CHUNK}-unit batch | the window is the point: a chunk that cut a \
+             partition would number its rows wrongly and fail `verify` above \
+             | completion line: {line} | full snapshot: {s:?}",
+            s.whole_view_sweeps,
+            s.sweep_chunks,
+            s.sweep_max_chunk_rows,
+            s.whole_view_refreshes,
+        );
+            let peak = peak_writes(&eng);
+            ctx.log(format!(
+                "sweep-fed whole refresh of a grouped window view: {s:?} peak writes {peak} {}",
+                fmt_snapshot(&d)
+            ));
+            ensure!(
+                peak <= 2,
+                "writes in flight {peak} passed the pool bound of 2"
+            );
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
+}
+
+/// The other half of the pair lv-super-deputy asked for on the `PoolPermits` ruling
+/// (msg_5a6329480583): the whole read this site still takes, on the same view shape as
+/// [`sup_grouped_window_whole_view_refresh_runs_from_the_unit_cursors`], with the reason it was
+/// taken read out of the process's own counter rather than asserted by the test. The pools are
+/// pinned to ONE source permit (`LAZYVIEW_MAX_SOURCE_CONCURRENCY=1`), which is exactly the
+/// condition `Supervisor::sweep_permits` asks about: a sweep holds one permit of the read pool for
+/// the whole of pass S (`s_conn` and `s_permit` in `run_sweep`, because the MySQL unit cursor *is*
+/// that connection's open result set) while every chunk op of the same run acquires another one,
+/// so a pool of one cannot host a sweep at all — the guard is structural, not a preference.
+///
+/// What the case therefore pins, in the order the run does it:
+/// * the sweep is refused at this site (`whole_view_sweeps` and `sweep_chunks` stay 0) and the whole
+///   read answers the debt instead (`whole_view_reads` at least 1, and `whole_view_refreshes` — the
+///   rebuild storm alarm — stays 0, because an in-place read is a refresh and not a rebuild) — with
+///   the fallback present the read IS taken, which is the fail-before half of the ruling;
+/// * the reason is the starved pool and not a plan class: the process's
+///   `lazyview_budget_decisions_total{kind="whole_pool_permits"}` row moves for this view (the
+///   number `admit_whole_read` records under the `WholeReason` that made the read whole,
+///   `src/engine/sweep.rs`), so the fail-before says which conjunct it saw;
+/// * the view is still EXACTLY its oracle: the read is expensive at a pool of one, never wrong.
+///
+/// Its twin, at the default pools, is the fail-after half: same view, same chunk, swept in 114
+/// chunks with no whole read at all. Together they are the pair — one view, two pool sizes, and the
+/// sweep or the read following from the number the operator set.
+#[test]
+fn sup_a_grouped_window_whole_view_read_is_taken_when_the_pools_hold_one_permit() {
+    scenario(
+        "sup_a_grouped_window_whole_view_read_is_taken_when_the_pools_hold_one_permit",
+        |ctx| async move {
+            let db = ctx.new_db("sup_win_pool").await?;
+            let units: i64 = 60;
+            let mut ddl: Vec<String> = vec![
+                "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .into(),
+                "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+                 pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), \
+                 FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+                 FOREIGN KEY (gid) REFERENCES items (gid))"
+                    .into(),
+            ];
+            let items: Vec<String> = (1..=units).map(|g| format!("({g}, 'i{g}')")).collect();
+            ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+            ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".into());
+            let mut links: Vec<String> = Vec::new();
+            for g in 1..=units {
+                let eid = if g % 10 == 3 { 6 } else { 5 };
+                links.push(format!("({g}, {eid}, {})", g * 10));
+                links.push(format!("({g}, {eid}, {})", g * 10 + 1));
+            }
+            ddl.push(format!(
+                "INSERT INTO links (gid, eid, pos) VALUES {}",
+                links.join(", ")
+            ));
+            let mut c = db.conn().await?;
+            exec_all(&mut c, &ddl).await?;
+            drop(c);
+            let specs = vec![ViewSpec::new(
+                "s_win_pool",
+                Kind::Incremental,
+                "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER w AS rn, SUM(l.pos) OVER w AS s \
+                 FROM links l WINDOW w AS (PARTITION BY l.gid ORDER BY l.pos)",
+            )];
+            let (mut eng, _) =
+                start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", "fixed")]).await?;
+            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+            let mut sc = db.conn().await?;
+            eng.stop().await?;
+            // The same debt as the twin: a replayed parent delete makes the view whole-dirty.
+            exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+            // The reason counter, before the run that must move it: the process is the shared one,
+            // so the case compares the row's own delta and not its absolute value.
+            let pool = lazyview::metrics::held_gauge("whole_pool_permits");
+            let asked0 = pool.decisions();
+            let mut eng = ctx.start_engine(
+                &db,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_QUERY_CHUNK", "2"),
+                    // The one conjunct: one source permit cannot hold pass S's cursor beside the
+                    // chunk ops' own reads. Targets keep two, so the starved pool is the source's.
+                    ("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "1"),
+                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+                ],
+            )?;
+            wait_ready(
+                &mut sc,
+                &mut eng,
+                &common::workload::names(&specs),
+                t_ready(),
+            )
+            .await?;
+            eng.wait_caught_up(&mut sc, t_catchup()).await?;
+            // Expensive at a pool of one, and still exactly right.
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                &specs,
+                "after the starved-pool whole read",
+            )
+            .await?;
+            let s = eng.stats_of(&db, "s_win_pool")?;
+            // The read answered the whole-view ask in place (`whole_view_reads`, `src/stats.rs`),
+            // the sweep never claimed the view (`whole_view_sweeps`, `sweep_chunks`, and no chunk
+            // ever held rows), and it was a REFRESH and not a rebuild: `whole_view_refreshes` counts
+            // rebuilds that replaced a live version, and its non-zero value on an incremental view is
+            // `stats-check.sh`'s storm alarm — which is why the read of a whole view is priced in
+            // `whole_view_reads` and never here.
+            ensure!(
+                s.whole_view_sweeps == 0
+                    && s.sweep_chunks == 0
+                    && s.sweep_max_chunk_rows == 0
+                    && s.whole_view_reads >= 1
+                    && s.whole_view_refreshes == 0,
+                "s_win_pool at one source permit: the whole refresh was not served by the whole \
+                 read (whole_view_sweeps={}, sweep_chunks={}, sweep_max_chunk_rows={}, \
+                 whole_view_reads={}, whole_view_refreshes={}) — a sweep holds a read permit for all \
+                 of pass S while its chunk ops ask another, so a pool of one must be refused the \
+                 sweep and answered by the in-place whole read, and that read is a refresh, not a \
+                 rebuild: {s:?}",
+                s.whole_view_sweeps,
+                s.sweep_chunks,
+                s.sweep_max_chunk_rows,
+                s.whole_view_reads,
+                s.whole_view_refreshes,
+            );
+            let asked = pool.decisions();
+            ensure!(
+                asked > asked0,
+                "s_win_pool at one source permit: the whole read was taken without saying why — \
+                 lazyview_budget_decisions_total{{kind=\"whole_pool_permits\"}} did not move ({} \
+                 before the run, {} after) while whole_view_reads={}: the read the guard leaves \
+                 must be counted under the WholeReason that made it whole, or the fail-before of \
+                 this case says nothing about which conjunct it saw | {s:?}",
+                asked0,
+                asked,
+                s.whole_view_reads,
+            );
+            ctx.log(format!(
+                "starved-pool whole read of a grouped window view: {s:?} asks under \
+                 whole_pool_permits {asked0} -> {asked}"
+            ));
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
+}
+
+/// The body of the two global-window cases: one view whose windows share no PARTITION BY, one
+/// refresh route (`supervisor` is `"fixed"` or `"off"`), one row count the whole read must carry.
+///
+/// The shape is deliberate: two named windows over two different columns
+/// (`w1 PARTITION BY l.gid`, `w2 PARTITION BY l.eid`), so the analyzer's own mode rule
+/// (`analyze/build.rs`: `windowed && (partition.is_empty() || has_agg || …)`) finds no PARTITION BY
+/// the windows share and plans `Mode::Global` — the build says so out loud
+/// (`building view=… (single-row aggregate)`), and a Global plan has no unit, so neither cursor has
+/// anything to page and the refresh is one `mv::read_source` over every row the view holds. That is
+/// the one whole read left whose peak is the size of the view rather than the size of a chunk, and
+/// the same branch holds a global aggregate's ONE row and a top-N's `LIMIT`: the row count, not the
+/// mode, is the fact worth printing, which is what
+/// [`crate::engine::sweep::note_whole_read_size`] does with it.
+///
+/// The order of the work is what makes the assertion mean something. The view is built by an engine
+/// that is then stopped (a build is not a whole read: it logs `building view=…`, never
+/// `whole-view refresh`, and does not touch the once-per-`schema`-and-`view` set the line is gated
+/// by). The change is written while NO engine runs. So the first whole read of this `(schema, view)`
+/// in this process is the one this case asserts on — the engine's catch-up of that change, carrying
+/// `rows` of 83 (the 80 seeded rows and the 3 the change adds) against the `chunk` of 2 the sweep
+/// would have used. Everything the case then says is about that one read:
+/// * the line, with the numbers the read really held (`log_field` ties the line to `/stats`, so the
+///   test compares the engine's report with its own counters and never with a second estimate);
+/// * `whole_view_reads` 1, `whole_view_sweeps` / `sweep_chunks` / `sweep_max_chunk_rows` 0 — the
+///   sweep never claimed a plan with no unit, which is the honest limit of the chunking and why the
+///   chunked global read is a filed follow-up rather than a claim of this patch;
+/// * `whole_view_refreshes` 0: the read is a refresh, not a rebuild, and its non-zero value on an
+///   incremental view is `stats-check.sh`'s storm alarm;
+/// * and the view EXACTLY its oracle: a whole read is allowed to be expensive, never wrong.
+///
+/// Why one route per case: the line is said once per `(schema, view)` per process, and an engine
+/// serves every view of its schema. Two routes in one case would mean two engines over one schema,
+/// and the first of them would answer the whole read of BOTH views — the second route's view would
+/// have had its line already spent, and the case would fail on the harness's de-duplication rather
+/// than on the engine.
+async fn global_window_route(
+    ctx: &Arc<Ctx>,
+    db_tag: &str,
+    view: &str,
+    supervisor: &str,
+) -> Result<()> {
+    let db = ctx.new_db(db_tag).await?;
+    let groups: i64 = 40;
+    let mut ddl: Vec<String> = vec![
+        "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+         pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), \
+         FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+         FOREIGN KEY (gid) REFERENCES items (gid))"
+            .into(),
+    ];
+    let items: Vec<String> = (1..=groups).map(|g| format!("({g}, 'i{g}')")).collect();
+    ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+    ddl.push("INSERT INTO entities VALUES (5, 'e5')".into());
+    let mut links: Vec<String> = Vec::new();
+    for g in 1..=groups {
+        for k in 0..2 {
+            links.push(format!("({g}, 5, {})", g * 10 + k));
+        }
+    }
+    ddl.push(format!(
+        "INSERT INTO links (gid, eid, pos) VALUES {}",
+        links.join(", ")
+    ));
+    let mut c = db.conn().await?;
+    exec_all(&mut c, &ddl).await?;
+    // TWO windows whose PARTITION BYs share nothing, so the analyzer keeps no unit for the plan.
+    const SQL: &str = "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER w1 AS rn, \
+                       SUM(l.pos) OVER w2 AS s FROM links l \
+                       WINDOW w1 AS (PARTITION BY l.gid ORDER BY l.pos), \
+                       w2 AS (PARTITION BY l.eid ORDER BY l.pos)";
+    let specs = vec![ViewSpec::new(view, Kind::Incremental, SQL)];
+    // The build, by an engine that is then stopped: it reads the view whole, but as a BUILD, which
+    // is not the whole read this case is about and leaves the line's gate untouched.
+    let (mut eng, _) =
+        start_with_views(ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", supervisor)]).await?;
+    verify(ctx, &mut eng, &db, &specs, "initial").await?;
+    eng.stop().await?;
+    // The change, with no engine running: the asserting engine's first whole read of this view is
+    // its catch-up of these rows, so `rows` below is the row count it must carry and not a race.
+    exec(&mut c, "INSERT INTO items VALUES (41, 'i41')").await?;
+    exec(
+        &mut c,
+        "INSERT INTO links (gid, eid, pos) VALUES (41, 5, 1000), (41, 5, 1001), (41, 5, 1002)",
+    )
+    .await?;
+    let rows_now = (groups * 2 + 3) as u64;
+    const CHUNK: u64 = 2; // LAZYVIEW_QUERY_CHUNK, the override below
+    let mut eng = ctx.start_engine(
+        &db,
+        &[
+            ("LAZYVIEW_SUPERVISOR", supervisor),
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+        ],
+    )?;
+    let needle = format!("view={view} rows={rows_now} chunk={CHUNK}");
+    // The absence of the line is reported with what it was supposed to say (lv-super-deputy's
+    // requirement of a red that names the side that disagreed, #596).
+    let line = match eng.wait_log_line(&needle, t_catchup()).await {
+        Ok(l) => l,
+        Err(e) => bail!(
+            "{view} on the {supervisor} route: the whole read of a window with no shared PARTITION \
+             BY said nothing about its size (expected a line matching '{needle}' — one statement \
+             over every row of the view, which is the one peak the sweep does not bound; `rows` is \
+             the view's rows and `chunk` the batch the sweep would have used); last /stats {}; \
+             wait error {e:#}",
+            eng.stats_of(&db, view)
+                .map_or_else(|e| format!("{e:#}"), |s| format!("{s:?}")),
+        ),
+    };
+    ctx.log(line.clone());
+    let (rows, chunk) = (log_field(&line, "rows"), log_field(&line, "chunk"));
+    ensure!(
+        rows == Some(rows_now) && chunk == Some(CHUNK) && rows > chunk,
+        "{view} on the {supervisor} route: the loud line did not price the read it describes — \
+         rows: expected {rows_now} (every links row of the view), got {rows:?} | chunk: expected \
+         {CHUNK} (LAZYVIEW_QUERY_CHUNK, the batch the sweep would have used), got {chunk:?} | the \
+         point of the line is that one read carried the view while the batch stayed a chunk | \
+         line: {line}",
+    );
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    verify(ctx, &mut eng, &db, &specs, "after the whole read").await?;
+    let s = eng.stats_of(&db, view)?;
+    ensure!(
+        s.whole_view_sweeps == 0
+            && s.sweep_chunks == 0
+            && s.sweep_max_chunk_rows == 0
+            && s.whole_view_reads >= 1
+            && s.whole_view_refreshes == 0,
+        "{view} on the {supervisor} route: the global window view was not served by the in-place \
+         whole read alone (whole_view_sweeps={}, sweep_chunks={}, sweep_max_chunk_rows={}, \
+         whole_view_reads={}, whole_view_refreshes={}) — a plan with no unit has no cursor to \
+         walk, so the sweep must never claim it and the whole read must be what served it, as a \
+         refresh and not a rebuild: {s:?}",
+        s.whole_view_sweeps,
+        s.sweep_chunks,
+        s.sweep_max_chunk_rows,
+        s.whole_view_reads,
+        s.whole_view_refreshes,
+    );
+    ctx.log(format!("{view} on the {supervisor} route: {s:?}"));
+    eng.check_alive()?;
+    eng.stop().await
+}
+
+/// The whole read the sweep does not take, on the **supervised** route: see
+/// [`global_window_route`] for the shape and for why one route is one case.
+#[test]
+fn sup_a_global_window_view_says_the_size_of_the_read_the_sweep_cannot_take() {
+    scenario(
+        "sup_a_global_window_view_says_the_size_of_the_read_the_sweep_cannot_take",
+        |ctx| async move { global_window_route(&ctx, "sup_global_win", "g_win_sup", "fixed").await },
+    );
+}
+
+/// The same read, on the **sequential** route (`LAZYVIEW_SUPERVISOR=off`): the two routes read whole
+/// in two different places (the supervised run's single read, priced from the run's biggest op, and
+/// the engine's own `Mode::Global` branch, priced from the rows it read), so each needs its own
+/// proof that the line is said and the view still converges exact.
+#[test]
+fn sup_a_global_window_view_says_the_same_line_on_the_sequential_route() {
+    scenario(
+        "sup_a_global_window_view_says_the_same_line_on_the_sequential_route",
+        |ctx| async move { global_window_route(&ctx, "sup_global_win_seq", "g_win_seq", "off").await },
+    );
+}

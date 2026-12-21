@@ -16,10 +16,37 @@ use tracing::{error, info, warn};
 /// The period of the declared-index recheck (E4): how soon an index the operator dropped by hand, or
 /// one the definition stopped declaring, is noticed while the engine runs. Every live view is asked
 /// again on this period — an empty declared set is not a reason to skip one (owner, 2026-12-04) — and
-/// it is the clock [`Engine::IDX_READ_TTL`] measures a target's catalog read against: the window is
-/// half of this, deliberately, so that a pass is never answered out of a read that only looks young
-/// (see that constant for what equal spans measured).
-pub(super) const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
+/// it is the clock the pass's `Engine::IDX_READ_TTL` window measures a target's catalog read
+/// against: the window is half of this, deliberately, so that a pass is never answered out of a read
+/// that only looks young (see [`IDX_READ_TTL`] for what equal spans measured).
+///
+/// `pub` because the bound it carries is proved against the engine's OWN cadence: a test that
+/// rewrites `8` here and the test keeps passing while watching the wrong window
+/// (`tests/indexes.rs`, `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`, reads
+/// this and [`IDX_READ_TTL`] from here rather than naming the numbers again).
+pub const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
+
+/// The window one read of a table's index set answers for: **half** [`RECHECK`], the same value the
+/// pass reads as its own `Engine::IDX_READ_TTL`. This is
+/// what makes the owner's bound — **one catalog read per target per period** — a property of the
+/// engine rather than an accident of when each view happened to be armed: the second and Nth view of
+/// a target to come round in the same period are answered from the read the first one took.
+///
+/// It has to be STRICTLY shorter than the cadence it serves, and half of it is the plain choice.
+/// With the window equal to the period, an entry read a hair before a tick is still young when the
+/// tick comes round, and the same thing happens on the next tick and the one after: every pass is
+/// answered from the cache and the target is never asked again. Measured on
+/// `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`: three views of one target,
+/// one read at the start and then no read for the 109 s the test watched. "Silent because converged"
+/// and "silent because not looking" must not be the same line, and equal windows make them so — a
+/// hand-dropped index would wait for the next thing the engine itself changed.
+///
+/// It is also the SHORTEST spacing two reads of ONE target can have: a round re-arms only after it
+/// ends, on the grid, and the nearest tick to `finish + RECHECK` is half a period away. That is why
+/// the leg that proves the bound reads this number instead of guessing one: three reads of one
+/// target inside one round trip's width (a pass that asked per view) cannot be anything but a
+/// broken cadence, while two reads half a period apart are what the grid itself allows.
+pub const IDX_READ_TTL: Duration = Duration::from_secs(RECHECK_SECS / 2);
 
 /// [`RECHECK`] in whole seconds, so [`Engine::IDX_READ_TTL`] can be a constant fraction of it
 /// (`Duration` divides only at runtime). Half is the read window: keep the two in step here.
@@ -256,20 +283,9 @@ impl Engine {
     }
 
     /// The window one read of a table's index set answers for: **half** the periodic pass's period
-    /// ([`RECHECK`]). This is what makes the owner's bound — **one catalog read per target per
-    /// period** — a property of the engine rather than an accident of when each view happened to be
-    /// armed: the second and Nth view of a target to come round in the same period are answered from
-    /// the read the first one took.
-    ///
-    /// It has to be STRICTLY shorter than the cadence it serves, and half of it is the plain choice.
-    /// With the window equal to the period, an entry read a hair before a tick is still young when
-    /// the tick comes round, and the same thing happens on the next tick and the one after: every
-    /// pass is answered from the cache and the target is never asked again. Measured on
-    /// `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`: three views of one target,
-    /// one read at the start and then no read for the 109 s the test watched. "Silent because
-    /// converged" and "silent because not looking" must not be the same line, and equal windows make
-    /// them so — a hand-dropped index would wait for the next thing the engine itself changed.
-    pub(super) const IDX_READ_TTL: Duration = Duration::from_secs(RECHECK_SECS / 2);
+    /// ([`RECHECK`]) — [`IDX_READ_TTL`], the pass's own spelling of it, so the reconcile reads the
+    /// window as part of the engine rather than as a constant of another module.
+    pub(super) const IDX_READ_TTL: Duration = IDX_READ_TTL;
 
     /// The re-arm of a pass that found nothing to do, put on the engine's recheck grid rather than
     /// at `now + RECHECK`: every view comes round on the same tick, so one target is asked once per
@@ -372,6 +388,13 @@ impl Engine {
         let have = got.remove(name).unwrap_or_default();
         let srv = self.targets[t].srv.clone();
         let job = self.idx_job(idx, t, name, layout, true, 0);
+        // #809: this start's read of the table is what a record left by the last run is judged
+        // against. An index the table carries was built — by the run whose death the record
+        // remembers, or by any earlier one — and a record of it "failed" contradicts the table:
+        // it goes, and the declaration is tried again (the pass that finds it missing builds it).
+        // Nothing has been sent yet in this pass, so this start's read is the whole witness.
+        let carried = self.idx_carried(idx, t, &job, &have, &[], &[], &[]);
+        self.clear_idx_failed_present(idx, t, &job, &carried).await;
         let owed = target::decls::owed_online(
             name,
             layout,
@@ -394,6 +417,138 @@ impl Engine {
             self.record_idx_failures(idx, t, refused).await;
         }
         Ok(())
+    }
+
+    /// #809 — the other half of the same rule, applied to the PENDING record instead of the failed
+    /// one: of the names this target's record names, the ones this pass's witness ([`idx_carried`],
+    /// built by [`target::decls::carried`] from what the pass read and what the server answered its
+    /// own statements) proves the table has are not owed. The record is what the operator reads as
+    /// "this view runs without X", so naming a carried index says the opposite of the truth; and
+    /// unlike a failed record it is not even retried while a pause holds the name, so a record written
+    /// by a plan that predates the index — the build of an engine whose process died, arriving late as
+    /// a duplicate the re-read dismissed — would stand until the declaration changed.
+    ///
+    /// Names the witness does NOT carry are kept exactly as they were, the deferred FULLTEXT
+    /// included: the rebuild that would add it has not run, so the view really does run without it.
+    pub(super) async fn clear_idx_owed_present(
+        &mut self,
+        idx: usize,
+        t: &str,
+        job: &crate::engine::reconcile::IdxJob,
+        carried: &[String],
+    ) {
+        let cur: Vec<String> = self.slots[idx]
+            .decl_owed
+            .iter()
+            .filter(|p| p.target == t)
+            .map(|p| p.index.clone())
+            .collect();
+        if cur.is_empty() {
+            return;
+        }
+        let s = &self.slots[idx];
+        let (want, _) = target::decls::desired(
+            &job.name,
+            &s.decls,
+            &job.layout,
+            &self.targets[t].srv,
+            &job.naming,
+        );
+        let keep = target::decls::still_owed(&cur, &want, carried);
+        if keep.len() == cur.len() {
+            return;
+        }
+        self.set_decl_owed(idx, t, &keep).await;
+    }
+
+    /// The indexes one pass may treat its target as carrying, in the names both records use:
+    /// [`target::decls::carried`] over what the pass read (`have`), what it sent itself (`sent`), and
+    /// what the server answered back as a verdict (`refused`) or a pause (`waiting`). A pass's own
+    /// statements belong to its turn, so the fold hands them down here instead of asking the server
+    /// again — the one catalog read per target per period the owner set stands.
+    pub(super) fn idx_carried(
+        &self,
+        idx: usize,
+        t: &str,
+        job: &crate::engine::reconcile::IdxJob,
+        have: &[target::decls::Actual],
+        sent: &[String],
+        refused: &[target::decls::Refusal],
+        waiting: &[String],
+    ) -> Vec<String> {
+        let s = &self.slots[idx];
+        let (want, _) = target::decls::desired(
+            &job.name,
+            &s.decls,
+            &job.layout,
+            &self.targets[t].srv,
+            &job.naming,
+        );
+        target::decls::carried(&want, have, sent, refused, waiting)
+    }
+
+    /// #809 — forgets the failed records of one target that the table itself contradicts: an index
+    /// the pass's witness CARRIES ([`idx_carried`]: its read in the shape the declaration asks, or a
+    /// statement of this very pass the server neither refused nor paused), is not a declaration that
+    /// failed, no matter which engine wrote the record or when. This is the rule the periodic pass
+    /// already answers from (`Actual::matches`: present → owed nothing), applied to the record instead
+    /// of to the plan: without it, a build whose process died before it could say what the server
+    /// made of it leaves a declaration buried until the user edits the definition.
+    ///
+    /// A same-named index of a DIFFERENT shape is not cleared: that record is the server's verdict
+    /// on a real refusal, and the plan's drop-and-replace is what answers the mismatch.
+    pub(super) async fn clear_idx_failed_present(
+        &mut self,
+        idx: usize,
+        t: &str,
+        job: &crate::engine::reconcile::IdxJob,
+        carried: &[String],
+    ) {
+        if self.slots[idx].idx_failed.is_empty() {
+            return;
+        }
+        // The same wanted set the pass plans from, taken from what the DEFINITION declares (not
+        // from the job's set: the job is already without the declarations a record filters out,
+        // which are exactly the ones this rule judges). The record's name is the DECLARATION's,
+        // the table's is the PHYSICAL one, and the shape both sides agree on is the statement's.
+        let s = &self.slots[idx];
+        let (want, _) = target::decls::desired(
+            &job.name,
+            &s.decls,
+            &job.layout,
+            &self.targets[t].srv,
+            &job.naming,
+        );
+        let s = &mut self.slots[idx];
+        let gone: Vec<String> = s
+            .idx_failed
+            .iter()
+            .filter(|f| f.target == t)
+            // #809's rule is about the memory of a BUILD. A row the writer marked is a verdict on the
+            // view's ROWS (see `target::decls::ROW_BREAKS_IT`), and the catalog cannot answer it: the
+            // unique index the rows collided with is on the table because it works, and the engine is
+            // about to ask the server to drop it. Forgetting that record reopens the loop the E12
+            // family guards — rebuild, break again, say the same failure twice.
+            .filter(|f| !target::decls::rows_break_it(&f.reason))
+            .filter(|f| {
+                target::decls::still_owed(std::slice::from_ref(&f.index), &want, carried).is_empty()
+            })
+            .map(|f| f.index.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        {
+            let list = Arc::make_mut(&mut s.idx_failed);
+            list.retain(|f| !(f.target == t && gone.contains(&f.index)));
+        }
+        s.idx_unsaved.insert(t.to_string());
+        for name in &gone {
+            info!(view = %s.name, target = %t, index = %name,
+                  "the table carries this index: the failed record is the memory of a build this \
+                   engine no longer remembers, not a verdict on the declaration, and it is forgotten");
+        }
+        self.save_idx_records(idx).await;
     }
 
     /// The engine's side of a converge that answered: what the engine remembers about the table it
@@ -926,11 +1081,13 @@ impl Engine {
             .iter()
             .find(|w| w.unique && w.name.eq_ignore_ascii_case(&phys))?;
         let mut r = target::decls::Refusal::of_wanted(w, e);
-        // #650: a cycle of the chunk's writes (a swap) is named by the error itself, which the
-        // writer prefixed with it (`mv::Diff::explain`); anything else is the view's own rows.
-        if e.downcast_ref::<crate::mv::UniqueCycle>().is_none() {
-            r.reason = format!("a row the view must hold breaks it: {}", r.reason);
-        }
+        // Marked as the writer's verdict on the DATA (#809's boundary, see
+        // `target::decls::ROW_BREAKS_IT`): a pass that later reads this index onto the table must not
+        // mistake the record for the memory of a build and forget it. #650: a cycle of the chunk's
+        // writes (a swap) is named by the error itself, which the writer prefixed with it
+        // (`mv::Diff::explain`); anything else is the view's own rows. Both are the rows breaking it,
+        // so both carry the mark and the cycle's own naming stays intact after it.
+        r.reason = format!("{}{}", target::decls::ROW_BREAKS_IT, r.reason);
         Some((w.name.clone(), r))
     }
 

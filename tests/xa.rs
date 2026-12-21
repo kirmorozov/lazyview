@@ -776,18 +776,19 @@ fn xa_prepared_rows_outliving_the_hold_are_shed() {
 
 // ------------------------------------------- the byte bound, and what a shed costs another target
 
-/// The third arm of the same bound, on the target family the two tests above do not cover: what
-/// one shed costs a view that lives on a **PostgreSQL** target.
+/// The third arm of the same bound, on the target family the two tests above do not cover: what one
+/// shed costs a view that lives on a **PostgreSQL** target, and how that view pays it back.
 ///
-/// `Engine::sweep_round` refuses its unit cursors for a view with a non-MySQL target
-/// (`crate::engine::sweep::whole_read_reason`'s `NonMysqlTarget`, lv-super's deferred ruling 7),
-/// so the `dirty.all` a shed owes such a view is the single read at the end of the whole-view
-/// branch — `mv::read_source(…, None)` and `mv::prepare` (the `!swept` arm of `Engine::refresh`):
-/// the whole view, in memory, in ONE statement, and none of it is charged against
-/// `Config::mem.xa_hold_bytes`. This test is the
-/// answer to finding 2 of `tmp/out/lv-super-deputy/honesty/588.md`: it drives the shed on a
-/// PostgreSQL target and prices the repair, as a differential against the same view on a
-/// MySQL-family target.
+/// The `dirty.all` a shed owes is the whole-view branch of `Engine::refresh`, and for this family it
+/// used to be ONE statement — `mv::read_source(…, None)` plus `mv::prepare` of everything the view
+/// holds (the `!swept` arm), the whole view in memory and none of it charged against
+/// `Config::mem.xa_hold_bytes`: finding 2 of `tmp/out/lv-super-deputy/honesty/588.md`, which this test
+/// was written to price. It is not any more. The sweep walks a PostgreSQL target since #588's
+/// chunked whole-read task: pass T pages the target's own units with one keyset statement per chunk
+/// (`crate::target::postgres::TargetUnitsPg`), so the repair is the chunked run a MySQL-family target
+/// gets. What the test prices now is both halves at once — the bound still refuses the WHOLE branch
+/// (that is what leaves the view owing `all`), and what pays the debt back is a sweep and not a
+/// whole read: `whole_view_sweeps` +1, `whole_view_refreshes` unmoved, no chunk above the batch.
 ///
 /// One engine, one source, two views of one definition (`links` grouped by its own `gid`, the
 /// unit shape `sup_whole_view_refresh_runs_from_the_unit_cursors` proves for the cursors):
@@ -796,17 +797,18 @@ fn xa_prepared_rows_outliving_the_hold_are_shed() {
 /// fills the hold from the OTHER side of the gate — a prepared transaction on `fill`, a table no
 /// view reads, whose rows the unrouted arm keeps — so that every event of the routed branch that
 /// follows is refused from its first one, and the branch's rows all share one `gid`: the ordinary
-/// unit path owes each view one unit at the commit, which leaves the whole-view read as what is
-/// being counted. The two numbers that decide the finding, per phase:
+/// unit path owes each view one unit at the commit, which leaves the whole-view debt as what is
+/// being paid. The numbers that decide it, per phase:
 ///
-/// * the MySQL-family view's repair scales with the view — at `LAZYVIEW_QUERY_CHUNK=64` its
-///   `source_queries` grow by at least one read per chunk of units (`floor`, the proof idiom of
-///   `sup_whole_view_refresh_runs_from_the_unit_cursors`) — while the PostgreSQL view's repair is a
-///   small constant (`WHOLE_READ_MAX`, the one read of `dirty.all` plus its one unit), the same in
-///   both phases and too few reads to have walked the units at all; and
-/// * that constant read carries the VIEW: the two phases refuse the same branch, the second view is
-///   several times bigger, and the same one statement carries several times the bytes of source
-///   columns — bytes the `xa_hold_bytes` budget, which refused 900 rows of ~70 B each, never prices.
+/// * BOTH repairs scale with the view — at `LAZYVIEW_QUERY_CHUNK=64` each view's `source_queries`
+///   grow by at least one read per chunk of units (`floor`, the proof idiom of
+///   `sup_whole_view_refresh_runs_from_the_unit_cursors`) — and the PostgreSQL view's own sweep
+///   counters say WHO did the reading: exactly one sweep answered the debt, it wrote its chunks,
+///   no read of the whole view ran, and the most view rows any one chunk held is the batch's
+///   `CHUNK` (`sweep_max_chunk_rows`), which is the bound this whole task exists to hold; and
+/// * the bound stayed a bound through it: the phase refused every rows event of the branch, the
+///   hold never passed its budget plus one event's allowance, and the sweep held one read-pool
+///   permit for its cursors while the chunk ops ran on the others.
 ///
 /// The `fill` transaction is rolled back at the end of each phase and both views are checked again:
 /// an unrouted prepared transaction keeps its rows and costs the views nothing.
@@ -816,9 +818,9 @@ fn xa_prepared_rows_outliving_the_hold_are_shed() {
 /// `LAZYVIEW_TEST_PG_DSNS` (and `LAZYVIEW_TEST_REQUIRE_PG=1` on a run that must not skip it), the
 /// same gating every other PostgreSQL-target leg uses (`tests/common/pg.rs`, `tests/targets.rs`).
 #[test]
-fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
+fn xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep() {
     let Some(pgs) =
-        pg::servers_or_skip("xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read")
+        pg::servers_or_skip("xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep")
     else {
         return;
     };
@@ -839,15 +841,11 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
             /// them no longer fits the hold, so none of the branch is kept. All of them share one
             /// `gid` (one unit), so the ordinary unit path is not what is being counted.
             const BRANCH: i64 = 900;
-            /// The whole-view debt EXACTLY, with no slack: `dirty.all` is one flag consumed by one
-            /// whole read (`stats.whole_read`, counted once at its completion and cleared when it is
-            /// consumed, so a second one would need a second mark and nothing marks again in this
-            /// window), plus the one unit the branch marked, which the unit path of
-            /// `Engine::refresh` reads in one chunk (`ceil(1 / CHUNK) = 1`). A third read could only
-            /// be a second whole read — the exact regression this test exists to catch — and `floor`
-            /// (one read per chunk of units) is far above the sum either way, which is what says the
-            /// PostgreSQL target's repair was not chunked.
-            const WHOLE_READ_MAX: u64 = 2;
+            /// The most view rows one chunk of a sweep may hold: a unit of this view is one
+            /// `GROUP BY gid` row, so a chunk of `CHUNK` units is `CHUNK` rows. `sweep_max_chunk_rows`
+            /// above it would mean a chunk wider than `LAZYVIEW_QUERY_CHUNK` — the bound the whole
+            /// task exists to hold, and the number that used to be the view's size.
+            const CHUNK_ROWS_MAX: u64 = CHUNK as u64;
             let src = ctx.new_db("xa_pg_src").await?;
             let pgdb = pg::new_pg_db(&pgs1[0], "xa_pg").await?;
             let def = "SELECT l.gid AS gid, COUNT(*) AS n, SUM(l.pos) AS s FROM links l \
@@ -916,8 +914,9 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
                 // event) to some 26 KiB of the 32 KiB budget. The routed branch that follows cannot
                 // fit even its first event, so NONE of the branch is kept: at its commit the two
                 // views owe the whole-view debt (`dirty.all`) and, for the branch's rows, the one
-                // unit they marked when they were read — the unit cursors for the MySQL-family
-                // target, the single whole read for the PostgreSQL one.
+                // unit they marked when they were read. Both families pay the whole-view debt with
+                // the unit cursors now (the PostgreSQL target's pass T by keyset pagination); the
+                // single whole read is the fallback the pools can still hand back.
                 // `LAZYVIEW_XA_HOLD_WAIT_MS` is raised for this test so the aged release (the other
                 // test's subject) cannot empty the hold mid-phase; each preparing session goes away
                 // first (ended by the server, `close_session`, #733), the shape a two-phase
@@ -1006,14 +1005,20 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
                     },
                 )
                 .await?;
+                // The PostgreSQL repair started, and the sweep is the thing that started it: the
+                // source reads of pass S and the sweep's own chunk counter move together.
                 let sq_pg = pg0.source_queries;
+                let sw_pg = pg0.whole_view_sweeps;
                 wait_until(
-                    "v_links_pg to read its source for the rows the hold refused",
+                    "v_links_pg to sweep the whole-view debt the hold left behind",
                     std::time::Duration::from_secs(180),
                     || {
                         let e = &eng;
                         let d = &src;
-                        async move { Ok(e.stats_of(d, "v_links_pg")?.source_queries > sq_pg) }
+                        async move {
+                            let s = e.stats_of(d, "v_links_pg")?;
+                            Ok(s.source_queries > sq_pg && s.whole_view_sweeps > sw_pg)
+                        }
                     },
                 )
                 .await?;
@@ -1056,30 +1061,39 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
                 }
                 let d_my = my.source_queries - sq_my;
                 let d_pg = pg.source_queries - sq_pg;
-                // The finding's number: the branch marked exactly one unit, so the window owes the
-                // unit path exactly one read and everything else in it is the whole read —
-                // `WHOLE_READ_MAX` is that sum, not a guess above it. The count does not move when
-                // the view grows (the next phase compares it). `floor` is the MySQL-family target's
-                // count for the same debt, one read per chunk of units.
-                ensure!(
-                    d_pg <= WHOLE_READ_MAX,
-                    "{tag}: v_links_pg's repair was not the single whole-view read \
-                     (source_queries +{d_pg}, expected at most {WHOLE_READ_MAX}: one read of \
-                     `dirty.all` plus the one unit the branch marked). The whole read is the only \
-                     read a PostgreSQL target's `dirty.all` may take (the `!swept` arm of \
-                     `Engine::refresh`); the sweep that would chunk it refuses a PostgreSQL target at \
-                     `crate::engine::sweep::whole_read_reason`'s `NonMysqlTarget",
-                );
-                ensure!(
-                    d_pg.saturating_mul(CHUNK as u64) < units as u64,
-                    "{tag}: v_links_pg read the source {d_pg} time(s) for {units} units — too many \
-                     to be one whole read rather than a chunked path",
-                );
+                // The finding's number, in both directions now. The MySQL-family view's repair is
+                // fed by the cursors (one source read per chunk of units, the proof idiom of the
+                // supervised sweep test); the PostgreSQL view's is the SAME run, and its own sweep
+                // account is what says so: exactly one sweep answered the debt, it wrote chunks,
+                // no read of the whole view ran, and no chunk held more than the batch's rows.
                 ensure!(
                     d_my >= floor,
                     "{tag}: v_links_my's repair was not fed by the unit cursors \
                      (source_queries +{d_my}, expected at least {floor} for {units} units at \
                      chunk {CHUNK})",
+                );
+                ensure!(
+                    d_pg >= floor,
+                    "{tag}: v_links_pg's repair was not fed by the unit cursors \
+                     (source_queries +{d_pg}, expected at least {floor} for {units} units at \
+                     chunk {CHUNK}: pass S of its sweep reads the source a chunk of units at a \
+                     time on its own backend)",
+                );
+                ensure!(
+                    pg.whole_view_sweeps == pg0.whole_view_sweeps + 1
+                        && pg.sweep_chunks > pg0.sweep_chunks
+                        && pg.sweep_max_chunk_rows <= CHUNK_ROWS_MAX,
+                    "{tag}: v_links_pg's whole-view debt was not repaid by the unit sweep \
+                     (whole_view_sweeps {} -> {}, sweep_chunks {} -> {}, sweep_max_chunk_rows {} \
+                     against a {CHUNK_ROWS_MAX}-row batch): one whole refresh is one sweep, its \
+                     chunks the batch's size, and the whole read it replaced is the `!swept` arm of \
+                     `Engine::refresh` — the read `mv::read_source(…, None)` of the whole view that \
+                     the sweep's PostgreSQL leg (`crate::target::postgres::TargetUnitsPg`) took over",
+                    pg0.whole_view_sweeps,
+                    pg.whole_view_sweeps,
+                    pg0.sweep_chunks,
+                    pg.sweep_chunks,
+                    pg.sweep_max_chunk_rows,
                 );
                 // And the transaction that filled the hold was unrouted: giving its rows back
                 // costs the two views nothing at all.
@@ -1107,45 +1121,45 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
                     ),
                 )
                 .await?;
+                let max_rows = pg.sweep_max_chunk_rows;
+                let pct = bytes * 100 / BUDGET;
                 ctx.log(format!(
                     "MEASURED {tag} shed on a PostgreSQL target: the bound refused {} row image(s) \
-                     (hold {held} B of a {BUDGET} B budget) and v_links_pg repaired its whole-view \
-                     debt in {d_pg} source read(s) in total — the one whole read plus the branch's \
-                     single unit — that one read carrying the whole view: {rows} rows, {bytes} B of \
-                     source columns, {}% of the budget that refused the branch, none of it charged \
-                     against it; the same view on a MySQL-family target repaired the same shed \
-                     with {d_my} reads of {CHUNK} units (units {units}, floor {floor}); exact \
+                     (hold {held} B of a {BUDGET} B budget) and v_links_pg repaid its whole-view \
+                     debt with one unit sweep — {d_pg} source reads for {units} units at chunk \
+                     {CHUNK}, the most any chunk held {max_rows} view rows against the batch's \
+                     {CHUNK_ROWS_MAX} — never holding the view the sweep made it read: {rows} rows, \
+                     {bytes} B of source columns, {pct}% of the budget that refused the branch, \
+                     none of it charged against that budget; the same view on a MySQL-family target \
+                     repaid the same shed with {d_my} reads of {CHUNK} units (floor {floor}); exact \
                      against the oracle on both targets",
                     d.xa_rows_dropped,
-                    bytes * 100 / BUDGET,
                 ));
                 priced.push((rows, bytes, d_my, d_pg));
             }
-            // The finding's shape: the whole read's COUNT does not scale with the view (it is a
-            // constant, `WHOLE_READ_MAX`), while the bytes it carries and the chunked path's count
-            // both follow the view's size.
+            // The shape both families show now: a repair that reads one chunk of units at a time
+            // reads more chunks as the view grows, on either family. What neither number is
+            // allowed to follow is the size of a CHUNK — `sweep_max_chunk_rows` was pinned to the
+            // batch in each phase above, while the two phases differ by several times the view.
             let (rows1, bytes1, my1, pg1) = priced[0];
             let (rows2, bytes2, my2, pg2) = priced[1];
-            ensure!(
-                pg1 == pg2,
-                "the PostgreSQL target's repair scaled with the view's size: {pg1} read(s) at \
-                 {rows1} rows, {pg2} read(s) at {rows2} rows — a constant count is the claim"
-            );
             ensure!(
                 rows2 >= 3 * rows1 && bytes2 >= 3 * bytes1,
                 "the phases did not compare a four-times-bigger view: {rows1} rows / {bytes1} B \
                  against {rows2} rows / {bytes2} B"
             );
             ensure!(
-                my2 > my1,
-                "the chunked repair's read count did not grow with the view: {my1} -> {my2} \
-                 (rows {rows1} -> {rows2})"
+                my2 > my1 && pg2 > pg1,
+                "a chunked repair whose read count did not grow with the view: MySQL-family \
+                 {my1} -> {my2}, PostgreSQL {pg1} -> {pg2} (rows {rows1} -> {rows2}) — one read per \
+                 chunk of units means more reads for more units, on either family"
             );
             ctx.log(format!(
-                "MEASURED the whole read is priced by the view, not by the shed: {rows1} rows / \
-                 {bytes1} B and {rows2} rows / {bytes2} B, each repaired by the same {pg1} source \
-                 reads (the one whole read plus the branch's one unit) — against a {BUDGET} B XA \
-                 hold that refused the branch and prices none of those bytes"
+                "MEASURED the chunked repair on both families: {rows1} rows / {bytes1} B repaid in \
+                 {pg1} PostgreSQL source reads and {my1} MySQL-family ones, {rows2} rows / \
+                 {bytes2} B in {pg2} and {my2} — each view several times the {BUDGET} B XA hold that \
+                 refused the branch and priced none of its bytes, and neither family held a view: \
+                 the widest chunk either sweep wrote held at most {CHUNK_ROWS_MAX} rows"
             ));
             eng.stop().await?;
             pg::drop_dbs(&[pgdb]).await?;
@@ -1156,21 +1170,26 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
 
 /// The fan-out PR #588's guard names, and the two halves of the answer to it (review R-2'1 of the
 /// 2026-12-05 reconciliation). ONE prepared XA transaction gives up a table that `k` views read, so
-/// at its commit every one of them owes a whole-view read at the same moment; for a view no unit
-/// cursor can walk that read is ONE `SELECT` over its whole view — every row of it, and the
+/// at its commit every one of them owes a whole-view read at the same moment; for a view the sweep
+/// does not take — here because the pools cannot hold the sweep's two cursors — that read is ONE
+/// `SELECT` over its whole view: every row of it, and the
 /// `Prepared` converted from them, in this process until the apply returns — so `k` of them at once
 /// is the AGGREGATE exposure the XA pot exists for.
 ///
 /// The four views are window functions over a NAMED window partitioned by `links.gid`
 /// (`WINDOW w AS (PARTITION BY gid …)`): the analyzer keeps such a view incremental
 /// (`Mode::Grouped`, its unit is the partition key) and keeps the named window in the plan
-/// (`ViewPlan::window_sql`), which is the conjunct `crate::engine::sweep::whole_read_reason`
-/// refuses as a sweep (`WholeReason::Window`, mirroring `mv::streamable`). That is what makes these
-/// reads the pot's to bound: neither exempt as a one-row aggregate nor handed to a build. (Round 5:
-/// the first version wrote the windows inline, `OVER (PARTITION BY gid)`; an inline window leaves
-/// `window_sql` empty, so all four views were walked by the unit cursors — the engine log says
-/// "swept the view in chunks, nothing held" for each — the pot was never asked, and the test timed
-/// out waiting for a `whole_window` ask that this plan never makes.)
+/// (`ViewPlan::window_sql`). Since #588's chunked whole-read task such a plan IS swept — the unit
+/// is the PARTITION BY the windows share, so a chunk filter keeps whole partitions — so what makes
+/// these reads whole here is the OTHER conjunct of `crate::engine::sweep::whole_read_reason`:
+/// `LAZYVIEW_MAX_SOURCE_CONCURRENCY=1`, which makes `Supervisor::sweep_permits` answer that the
+/// pools cannot hold the sweep's two cursors (`WholeReason::PoolPermits`). The views are still
+/// neither exempt as a one-row aggregate nor handed to a build, and the supervisor stays adaptive:
+/// only the sweep is starved, the ops still serialize on the single source permit they always used.
+/// (Round 5 chose the named windows because an inline `OVER (PARTITION BY gid)` left `window_sql`
+/// empty and the cursors walked those views; the windows now survive the sweep guard, and the
+/// starved pool is what leaves the whole read standing — which is also the point: the read the pot
+/// bounds is the sweep's fallback, not a shape no cursor could ever walk.)
 ///
 /// What is proved, in order:
 /// * the pot is FULL when the fan-out arrives (an unrouted prepared transaction holds it) and a
@@ -1219,9 +1238,9 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         /// commit the four views owe the whole-view debt. All share one `gid`, one new unit, so what
         /// is being exercised is the whole read and not the unit path.
         const BRANCH: i64 = 900;
-        /// `WholeReason::Window::kind()`, mirrored (the reason kinds are `pub(crate)`): the
-        /// `lazyview_budget_decisions_total{kind="whole_window"}` row.
-        const WINDOW_KIND: &str = "whole_window";
+        /// `WholeReason::PoolPermits::kind()`, mirrored (the reason kinds are `pub(crate)`): the
+        /// `lazyview_budget_decisions_total{kind="whole_pool_permits"}` row.
+        const POOL_KIND: &str = "whole_pool_permits";
         pot_starts_empty().await?;
         let src = ctx.new_db("xa_fan_src").await?;
         let mut c = src.conn().await?;
@@ -1272,6 +1291,9 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
             ("LAZYVIEW_TEST_XA_HOLD_BYTES".into(), BUDGET.to_string()),
             ("LAZYVIEW_XA_HOLD_WAIT_MS".into(), "3600000".to_string()),
             ("LAZYVIEW_SUPERVISOR".into(), "adaptive".to_string()),
+            // The sweep's own guard: one source permit cannot hold the sweep's cursor beside the
+            // read of its chunk, so every whole read of this test is refused by the pools.
+            ("LAZYVIEW_MAX_SOURCE_CONCURRENCY".into(), "1".to_string()),
         ];
         let mut eng = ctx.start_engine(&src, &ov_refs(&env))?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
@@ -1285,7 +1307,7 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         eng.wait_caught_up(&mut c, t_catchup()).await?;
         verify(&ctx, &mut eng, &src, &specs, "fan-out: seeded").await?;
         let pot = lazyview::metrics::xa_held_gauge();
-        let window = lazyview::metrics::held_gauge(WINDOW_KIND);
+        let pool = lazyview::metrics::held_gauge(POOL_KIND);
         // The budget the pot refuses against is this engine's: it installed it at its start and,
         // alone in the process, nobody has installed another since.
         ensure!(
@@ -1351,7 +1373,7 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         // moment the only thing that can move the pot's decisions is a whole-view read it turned
         // away — which is why the counter is a proof and not a hint.
         let refused0 = pot.decisions();
-        let asked0 = window.decisions();
+        let asked0 = pool.decisions();
         let mut builds0 = Vec::new();
         for s in &specs {
             builds0.push(eng.stats_of(&src, &s.name)?.builds);
@@ -1371,9 +1393,9 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         // and every view of the fan-out is counted as whole, under the reason that made it whole
         // (the `/metrics` half of review R-7: which `whole_read_reason` conjunct failed, in a number).
         wait_until(
-            "each of the four views to be counted as a whole read under the window reason",
+            "each of the four views to be counted as a whole read under the starved-pool reason",
             std::time::Duration::from_secs(120),
-            || async move { Ok(window.decisions() - asked0 >= n_views) },
+            || async move { Ok(pool.decisions() - asked0 >= n_views) },
         )
         .await?;
         // (4) The bound itself, sampled at every poll from here on: at most ONE read that no cursor
@@ -1384,7 +1406,7 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
                 lazyview::metrics::unfit_whole_reads().load(std::sync::atomic::Ordering::Relaxed);
             ensure!(
                 n <= 1,
-                "the pot let {n} whole-view reads no cursor could walk run at once: its one \
+                "the pot let {n} whole-view reads the sweep did not take run at once: its one \
                  in-flight slot is the bound for the reads too big to carry a share, and the \
                  fan-out is meant to be served one at a time"
             );
@@ -1429,11 +1451,11 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         // at least once: asks ≥ refusals + views. (Each view's last ask is the admitted one — a view
         // whose debt the refusal had dropped would never have asked again.)
         let refused = pot.decisions() - refused0;
-        let asked = window.decisions() - asked0;
+        let asked = pool.decisions() - asked0;
         ensure!(
             refused >= n_views - 1 && asked >= refused + n_views,
             "the refused views did not come back for their reads: {refused} refusal(s), {asked} \
-             ask(s) under kind={WINDOW_KIND} for {n_views} views (every refusal is followed by an \
+             ask(s) under kind={POOL_KIND} for {n_views} views (every refusal is followed by an \
              ask of its view, and every view's last ask is admitted)"
         );
         // (6) Release the pot: the transaction that filled it is rolled back. With no XA
@@ -1473,9 +1495,10 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         }
         ctx.log(format!(
             "MEASURED the whole-read fan-out: one prepared transaction shedding `links` marked \
-             {n_views} named-window views `all` at once; against a {BUDGET} B pot holding \
+             {n_views} window views `all` at once, with the sweep starved of its second source \
+             permit; against a {BUDGET} B pot holding \
              {held_full} B (a share is {share} B) the pot said no {refused} time(s) and counted \
-             {asked} whole asks under kind={WINDOW_KIND}; with the source silent and the pot still \
+             {asked} whole asks under kind={POOL_KIND}; with the source silent and the pot still \
              full ({held_served} B) every refused view came back on its own backoff and was served \
              through the one in-flight slot, exact against the oracle, and after the release the pot \
              gave every byte back (per-view builds unchanged at {builds0:?})"

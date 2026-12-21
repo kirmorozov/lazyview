@@ -190,8 +190,7 @@ impl Engine {
         };
         self.otel_batch = otel_flush.as_ref().and_then(otel::Span::trace_parent);
         let r = {
-            let flush = self.flush();
-            tokio::pin!(flush);
+            let mut flush = on_heap(|| self.flush());
             loop {
                 if !full && drained.full() {
                     full = true;
@@ -445,7 +444,7 @@ impl Engine {
                     // where it was, which is what lets the view whose reads did not change swap in
                     // place instead of rebuilding. The re-plan is the same call the binlog `QUERY`
                     // event reaches, so it is fallible the same way and its error aborts the flush.
-                    self.on_tables_changed(&tables, true, since).await?;
+                    on_heap(|| self.on_tables_changed(&tables, true, since)).await?;
                 }
                 Recheck::Lost { tables, why } => {
                     for t in &tables {
@@ -672,8 +671,19 @@ impl Engine {
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
+        //
+        // #845: a source whose connect is in the heal backoff holds it the same way, and for the
+        // same reason. The flush's first act is its visibility fence, so a flush woken while the
+        // source is unreachable applies nothing — it ends where it began, with the same trigger
+        // due — which is the loop that made 2 949 connects and WARN lines in 33 s. The hold is the
+        // ladder's deadline capped at `SRC_HEAL_WAKE` (`HealBackoff::wake`): the loop keeps its
+        // once-a-second beat, and the attempts it makes are the ladder's, not the loop's.
+        let hold = [self.leader_hold, self.src_heal.wake(now)]
+            .into_iter()
+            .flatten()
+            .max();
         let next = [urgent, batch, persist].into_iter().flatten().min();
-        match (next, self.leader_hold) {
+        match (next, hold) {
             (Some(d), Some(hold)) => Some(d.max(hold)),
             (None, hold) => hold,
             (d, None) => d,
@@ -744,7 +754,7 @@ impl Engine {
                             + self.cfg.visibility_delay.max(Duration::from_millis(50)) * 10,
                     )
                 };
-                if let Err(e) = self.reload_definitions().await {
+                if let Err(e) = on_heap(|| self.reload_definitions()).await {
                     // Read again once the metadata connection is back.
                     self.defs_dirty = true;
                     self.meta_failed(e, "reading _lazyview").await?;
@@ -869,11 +879,23 @@ impl Engine {
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;
         }
-        if !self.refreshed.is_empty() && self.last_touch.elapsed() >= Duration::from_secs(10) {
+        // #854: this is a write of the control store like the save above, so it asks the same
+        // gate. The flush entered while the lock was believed, and the line is reached only after
+        // every refresh, build and index turn of this round: an instance whose beats stopped being
+        // answered (or that was frozen and replaced) in the middle of a long flush would otherwise
+        // advance `refreshed_at` of rows the new leader owns. Held back, never failed: the names
+        // stay in `refreshed`, so the touch follows the next flush the same way `persist_needed`
+        // keeps a held save armed, and `meta::touch_refreshed`'s own epoch is the backstop for the
+        // one touch already on the wire when the gate closed.
+        if !self.refreshed.is_empty()
+            && self.last_touch.elapsed() >= Duration::from_secs(10)
+            && !self.leader_holds_writes()
+        {
             let names: Vec<String> = self.refreshed.drain().collect();
+            let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
             let touched = self
                 .meta
-                .run(async |c| meta::touch_refreshed(c, &names).await)
+                .run(async |c| meta::touch_refreshed(c, &names, instance, epoch).await)
                 .await;
             if let Err(e) = touched {
                 warn!("recording refresh times: {e:#}");
@@ -922,6 +944,10 @@ impl Engine {
     /// Executor (a): the dedup core's due jobs until none is due (a failed job's lane holds it
     /// back, so the loop ends). One job at a time; each job's refresh runs its chunks
     /// concurrently when supervised.
+    ///
+    /// The caller has fenced ([`Self::fence`] answered `true`) since the last row was fed: these are
+    /// the jobs of every view on the core, each reads its sources once and its marks are gone after
+    /// it, so a read that comes before its transaction is visible is never repeated.
     pub(super) async fn flush_dedup(&mut self) {
         loop {
             let jobs = self.dedup.core.due(Instant::now());
@@ -984,7 +1010,7 @@ impl Engine {
         Ok((by_hop.into_iter().collect(), stmts))
     }
 
-    /// One job: its hop items answered on the source (the flush's fence covers `Chunk::high`),
+    /// One job: its hop items answered on the source (the caller's fence covers `Chunk::high`),
     /// then its ids refreshed on every target database of the version through `refresh`, as
     /// executor (b) refreshes units.
     pub(super) async fn run_dedup_job(

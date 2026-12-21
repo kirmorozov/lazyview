@@ -18,7 +18,7 @@
 //!   the run's `Vec`, because `finish_run` removes the log dir (F12) and the logs are the
 //!   evidence.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -453,6 +453,8 @@ pub async fn run_event(
     let mut eng = eng;
     let mut problems: Vec<String> = Vec::new();
     let mut extra: Vec<String> = Vec::new();
+    // The counters, and the builds from there on, before an outage that costs the engine a write.
+    let mut write_lost: Option<(Snapshot, Builds)> = None;
 
     match kind {
         // The `reg_crash_with_stale_full_view` set (`regressions/lifecycle.rs:310`): drop the
@@ -735,6 +737,8 @@ pub async fn run_event(
                 );
             }
             Some((source, _)) => {
+                let gate = hold_a_write(run.src, ONE_ROW_VIEW).await?;
+                write_lost = Some((eng.snapshot(), Builds::from_here(&eng.log_path)));
                 let loss = SourceLoss::before(&eng);
                 run.attribution.source_outage_began(unix_now());
                 docker_blocking(vec![
@@ -744,6 +748,7 @@ pub async fn run_event(
                     source.clone(),
                 ])
                 .await?;
+                drop(gate);
                 docker_blocking(vec!["start".to_string(), source.clone()]).await?;
                 wait_server_up(run.src).await?;
                 let back = unix_now();
@@ -751,12 +756,10 @@ pub async fn run_event(
                 // The stream reconnects on its own; the gauge says how long it was gone.
                 wait_streaming(&mut eng).await?;
                 let noticed = loss.noticed(&mut eng, back).await?;
-                let mut c = run.src.conn().await?;
-                wait_ready_tolerant(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
-                c.disconnect().await.ok();
+                wait_each_ready(&mut eng, run.src, run.specs).await?;
                 extra.push(format!(
-                    "stopped and started {source} (-t 5), the stream reconnected; new sessions after \
-                     the source answered: {noticed}"
+                    "stopped and started {source} (-t 5) with a write to {ONE_ROW_VIEW} under way, the \
+                     stream reconnected; new sessions after the source answered: {noticed}"
                 ));
             }
         },
@@ -795,7 +798,7 @@ pub async fn run_event(
             exec(&mut c, "CREATE INDEX k_kind ON entities(kind)")
                 .await
                 .ok();
-            wait_ready_tolerant(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
+            wait_each_ready(&mut eng, run.src, run.specs).await?;
             // The wave is over when the engine says so: a view a DDL makes stale holds the reported
             // position at that DDL until a rebuild that started after it is swapped in
             // (`Slot::stale_since`, src/engine/plan.rs). A chained view is stale from its upstream's
@@ -974,6 +977,37 @@ pub async fn run_event(
     // check's own rule (`soakcheck.rs:585`) fails it.
     if let Err(e) = wait_flushed(&eng, run.src, run.specs).await {
         problems.push(format!("{e:#}"));
+    }
+
+    // With the writers running, because a pause ends what this is here to find.
+    match wait_settled(&mut eng, run.src, run.specs).await {
+        Ok(note) => extra.push(note),
+        Err(e) => problems.push(format!("{e:#}")),
+    }
+    // A green event has to have had something to judge. The counter never goes back, so a debt that was
+    // paid at once is seen as well.
+    if let Some((before, mut builds)) = write_lost.take() {
+        let before = &before;
+        builds.read()?;
+        let again = builds.over(BUILDS_PER_OUTAGE, run.specs);
+        if !again.is_empty() {
+            problems.push(format!(
+                "more than {BUILDS_PER_OUTAGE} build of {again:?} since the outage began: {builds}"
+            ));
+        }
+        let paid = counter(&counters(&eng, before), "target_catchups");
+        let held = Metrics::get(&eng.metrics.gauges.lag_bytes_held);
+        let note = format!(
+            "a write to {ONE_ROW_VIEW} was lost with the server: {paid} debts to a target paid since \
+             (target_catchups), {held} bytes still held"
+        );
+        if paid == 0 && held == 0 {
+            problems.push(format!(
+                "{note}; no target was ever behind, so this event judged nothing"
+            ));
+        } else {
+            extra.push(format!("{note}, built since: {builds}"));
+        }
     }
 
     // The budget attribution of #266: the two kinds that stop the engine leave the write they had
@@ -1372,14 +1406,192 @@ async fn wait_flushed(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> 
     Ok(())
 }
 
-/// Waits until the engine is connected to the binlog stream again (`streaming == 1`,
-/// `src/metrics.rs:101`).
-pub async fn wait_streaming(eng: &mut Engine) -> Result<()> {
-    let m = eng.metrics.clone();
-    wait_until("the engine streaming again", t_catchup(), || async {
-        Ok(m.gauges.streaming.load(Ordering::Relaxed) == 1)
-    })
+/// A view of one row, so that every change of its tables is a change of the whole view.
+const ONE_ROW_VIEW: &str = "w_total_amount";
+
+/// Makes sure that the outage costs the engine a write: locks the table of `view` and returns once a
+/// write of the engine waits for the lock, which then ends with the server. Left to chance, an outage
+/// meets a write to this view about every other time, and only an outage that does leaves the engine
+/// with a target that is behind (2026-12-17: two pauses in a row without, after an hour lost to one
+/// with). The writers have to be running.
+async fn hold_a_write(src: &Db, view: &str) -> Result<Conn> {
+    let gate = recovery::hold_writer_lock(src, view).await?;
+    let waits = format!("STATE LIKE 'Waiting for table%lock' AND INFO LIKE '%{view}%'");
+    wait_until(
+        "the engine to write to the locked view",
+        t_catchup(),
+        || async {
+            let mut c = src.conn().await?;
+            let waiting = !session_ids(&mut c, &waits).await?.is_empty();
+            c.disconnect().await.ok();
+            Ok(waiting)
+        },
+    )
     .await
+    .with_context(|| format!("the table of {view} is locked"))?;
+    Ok(gate)
+}
+
+/// Waits until every view has been `ready` once. Not all of them at one moment: a view in `full` mode
+/// is rebuilt all the time under load, and on 2026-12-17 the wait for that moment had no end. It goes
+/// on while views are still being seen ready for the first time, and names the ones that never were.
+async fn wait_each_ready(eng: &mut Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> {
+    let stall = engine_bounds::stall(eng.cfg.target_timeout);
+    let mut left: HashSet<&str> = names(specs).into_iter().collect();
+    let (mut c, mut moved) = (src.conn().await?, Instant::now());
+    while !left.is_empty() {
+        eng.check_alive()?;
+        let states = view_states(&mut c).await?;
+        let before = left.len();
+        left.retain(|v| {
+            let mut of = states.iter().filter(|r| r.name == *v).peekable();
+            of.peek().is_none() || of.any(|r| r.state != "ready")
+        });
+        if left.len() < before {
+            moved = Instant::now();
+        }
+        ensure!(
+            moved.elapsed() < stall,
+            "not ready once within {stall:?}: {left:?}; their rows: {:?}",
+            states
+                .iter()
+                .filter(|r| left.contains(r.name.as_str()))
+                .map(|r| format!("{} {} {:?}", r.name, r.state, r.last_error))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    c.disconnect().await.ok();
+    Ok(())
+}
+
+/// How often an engine may build a view anew in the time it takes to settle after an event. An event
+/// may start builds of its own (a schema change rebuilds a view and what reads it), so this is only the
+/// line past which it is a loop.
+const BUILDS_TO_SETTLE: u64 = 5;
+
+/// How often an outage may cost an incremental view a build, counted from its beginning: once. A view
+/// of one row whose write was lost owes its target the whole view, and the build that reaches the
+/// target pays that, whatever was written meanwhile (#855). The soak has one target per view.
+const BUILDS_PER_OUTAGE: u64 = 1;
+
+/// An event is over for a user when a restart would no longer replay it: the saved position has to
+/// pass the place where the server stands now, while the writers go on. On 2026-12-17 an engine kept
+/// two views in an endless rebuild after a lost connection: every row was right, no line of the log
+/// warned, and the saved position stood still from then on. No check saw it, because a check pauses
+/// the writers, and the first quiet moment ends such a loop.
+///
+/// It goes on while the saved position moves, and fails when that stands for longer than a living
+/// engine can account for, or when a view is built again and again meanwhile. A view in `full` mode is
+/// built all the time by design and only counted.
+async fn wait_settled(eng: &mut Engine, src: &Db, specs: &[ViewSpec]) -> Result<String> {
+    let stall = engine_bounds::stall(eng.cfg.target_timeout);
+    let mut c = src.conn().await?;
+    let over = server_position(&mut c).await?;
+    c.disconnect().await.ok();
+    let began = Instant::now();
+    let mut builds = Builds::from_here(&eng.log_path);
+    let (mut saved, mut moved) = (None, began);
+    loop {
+        eng.check_alive()?;
+        let now = recovery::saved_position(src).await?;
+        builds.read()?;
+        if now != saved {
+            (saved, moved) = (now, Instant::now());
+        }
+        let again = builds.over(BUILDS_TO_SETTLE, specs);
+        ensure!(
+            again.is_empty() && moved.elapsed() < stall,
+            "not settled {:?} after the event, with the writers running: the saved position is {} and \
+             the event ended at {over}; it has not moved for {:?}; built since: {builds}",
+            began.elapsed(),
+            saved.as_ref().map_or("none".to_string(), |p| p.to_string()),
+            moved.elapsed(),
+        );
+        if saved.as_ref().is_some_and(|p| *p >= over) {
+            return Ok(format!(
+                "settled after {:.1} s under load (the saved position passed {over}), built \
+                 meanwhile: {builds}",
+                began.elapsed().as_secs_f64()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// How often a build of each view has gone live, counted in the engine's log from one moment on. Not how
+/// often one has begun: a build that meets the outage fails and begins again.
+struct Builds {
+    log: PathBuf,
+    at: u64,
+    of: BTreeMap<String, u64>,
+}
+
+impl Builds {
+    fn from_here(log: &Path) -> Builds {
+        Builds {
+            log: log.to_path_buf(),
+            at: std::fs::metadata(log).map_or(0, |m| m.len()),
+            of: BTreeMap::new(),
+        }
+    }
+
+    /// Counts the lines written since the last call.
+    fn read(&mut self) -> Result<()> {
+        while let Some(line) =
+            engineproc::first_line_with(&self.log, "engine::build: live view=", &mut self.at)
+        {
+            if let Some(v) = built_view(&line) {
+                *self.of.entry(v.to_string()).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The views of `specs` that are maintained incrementally and were built more often than `most`.
+    fn over<'a>(&self, most: u64, specs: &'a [ViewSpec]) -> Vec<&'a str> {
+        specs
+            .iter()
+            .filter(|s| s.kind == Kind::Incremental)
+            .filter(|s| self.of.get(&s.name).is_some_and(|n| *n > most))
+            .map(|s| s.name.as_str())
+            .collect()
+    }
+}
+
+impl std::fmt::Display for Builds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.of.is_empty() {
+            return f.write_str("none");
+        }
+        let each: Vec<String> = self.of.iter().map(|(v, n)| format!("{v} {n}x")).collect();
+        f.write_str(&each.join(", "))
+    }
+}
+
+/// The view of a `live view=w_total_amount targets=source` line.
+fn built_view(line: &str) -> Option<&str> {
+    line.split_once("live view=")?.1.split_whitespace().next()
+}
+
+/// Waits until the engine is connected to the binlog stream again (`streaming == 1`,
+/// `src/metrics.rs:252`).
+///
+/// #346: this was the last wait of the catch-up family still held to a **hard** `t_catchup()`,
+/// and it is what killed the local release gate — `scripts/soak.sh long` on mysql84 died 68 min
+/// into run 45086682083 with `timed out after 180s waiting for the engine streaming again`
+/// (nightly job 137406816143: the engine was started at +3895.1 s of a 4077.5 s run and the wait
+/// expired at +4077.5 s). Its two earlier `crash` restarts were streaming again inside the 0.7 s
+/// and 1.3 s their event check took, and that check runs after this wait — so the wait was never
+/// the cost, it was the guess. The stream loop puts no bound on its own retrying
+/// ([`Engine::wait_streaming_progressive`], the rule of #248), so `t_catchup()` is a **floor**
+/// here and only the engine's own numbers take it longer — and a loop that goes silent on every
+/// witness it has for longer than [`engine_bounds::stall`] still fails, with that bound in its
+/// message.
+pub async fn wait_streaming(eng: &mut Engine) -> Result<()> {
+    eng.wait_streaming_progressive(t_catchup())
+        .await
+        .map(|_| ())
 }
 
 /// Waits until the source answers again after a `docker start` (the loop of
@@ -1404,7 +1616,46 @@ async fn wait_server_up(db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::reads_column;
+    use super::{reads_column, Builds, BUILDS_TO_SETTLE};
+    use crate::common::{Kind, ViewSpec};
+
+    /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only
+    /// builds that went live, a line still without its end not yet, and only incremental views can be
+    /// built too often.
+    #[test]
+    fn builds_of_a_view_are_counted_from_one_moment_on() {
+        use std::io::Write as _;
+        let dir = crate::common::logs_root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("builds-{}.log", std::process::id()));
+        let mut log = std::fs::File::create(&path).unwrap();
+        let line = |what: &str, view: &str| {
+            format!("2026-12-17T06:30:31Z  INFO lazyview::engine::build: {what} view={view} targets=source\n")
+        };
+        log.write_all(line("live", "w_a").as_bytes()).unwrap();
+        let mut b = Builds::from_here(&path);
+        b.read().unwrap();
+        assert_eq!(b.to_string(), "none", "before the event");
+        for _ in 0..=BUILDS_TO_SETTLE {
+            for (what, view) in [("building", "w_a"), ("live", "w_a"), ("live", "w_full")] {
+                log.write_all(line(what, view).as_bytes()).unwrap();
+            }
+        }
+        log.write_all(b"2026-12-17T06:30:32Z  INFO lazyview::engine::build: live view=w_b")
+            .unwrap();
+        b.read().unwrap();
+        assert_eq!(b.to_string(), "w_a 6x, w_full 6x");
+        let specs = [
+            ViewSpec::new("w_a", Kind::Incremental, "SELECT 1"),
+            ViewSpec::new("w_full", Kind::Full, "SELECT 1"),
+        ];
+        assert_eq!(b.over(BUILDS_TO_SETTLE, &specs), ["w_a"]);
+        assert!(b.over(BUILDS_TO_SETTLE + 1, &specs).is_empty());
+        log.write_all(b" targets=source\n").unwrap();
+        b.read().unwrap();
+        assert_eq!(b.to_string(), "w_a 6x, w_b 1x, w_full 6x");
+        std::fs::remove_file(&path).ok();
+    }
 
     // The lines are the engine's own shape (`src/access.rs:776`), including the ", "-joined
     // read list that broke an earlier token-by-token parser, a `*`, and a filter whose

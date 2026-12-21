@@ -7,9 +7,11 @@ use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
-use crate::engine::fence::{is_leader_hold, leader_holds, LEADER_HOLD_WORDS};
+use crate::engine::fence::{is_leader_hold, leader_holds, LeaderHold, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES};
+use crate::engine::lag::{
+    holds_at_read, lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES,
+};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -57,6 +59,19 @@ impl BuildDone {
             }
         }
     }
+}
+
+/// The build task's own refusal to start `{name}`: this instance's leadership lock is not
+/// confirmed, so the build is left to the instance that holds it. A typed [`LeaderHold`] so
+/// [`is_leader_hold`] classifies it by **type** (the fill's own refusal is [`crate::mv::fill_hold`],
+/// and the refresh supervisor's write ops ask the same gate through `supervisor::LeaderGate`), and
+/// `Display` is today's exact words so the state row and the log read the same as before. The
+/// engine's test `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds these words
+/// so this site cannot drift from the operator's wording.
+pub(super) fn build_hold(name: &str) -> anyhow::Error {
+    anyhow::Error::new(LeaderHold::said(format!(
+        "{LEADER_HOLD_WORDS}; the build of `{name}` is left to the instance that holds the lock"
+    )))
 }
 
 impl Engine {
@@ -385,6 +400,18 @@ impl Engine {
         }
         held.retain(|t, _| !touched.contains(t));
         let (def, targets) = (s.definition.clone(), s.targets.clone());
+        // The fence comes before the drain, and the one fence covers both reads below. The catalog
+        // read must see the DDL; and the drain runs the due jobs of EVERY view on the core, not only
+        // this one's, each a read of its own sources ([`Self::flush_dedup`]). Drained before the
+        // fence, a view this DDL does not touch read its table while a transaction the stream had
+        // already delivered was not visible yet: its mark was spent on a read without those rows,
+        // and the view stayed wrong for good (the 48 h soak of 0.2.0-rc.1: a group missing).
+        // `false` leaves every queued row where it is. A PostgreSQL source reaching the MySQL-family
+        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
+        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
+        if !self.fence().await? {
+            return Ok(false);
+        }
         // A core-owned version's queued rows predate this DDL: drain them here, between
         // transactions, while (a) is still the authority and `l.plan` is not swapped yet (a job
         // of a version the executor has taken over only drains the queue and answers empty, so
@@ -393,12 +420,6 @@ impl Engine {
         // `on_core` false and executor (b) takes the view over with a rebuild.
         if !self.in_txn && self.on_core(id) {
             self.flush_dedup().await;
-        }
-        // The catalog read below must see the DDL. A PostgreSQL source reaching the MySQL-family
-        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
-        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
-        if !self.fence().await? {
-            return Ok(false);
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
@@ -510,9 +531,77 @@ impl Engine {
                 let l = s.live.as_ref()?;
                 let on_source = l.targets.iter().any(|t| t == SOURCE_TARGET);
                 (on_source && tables.iter().any(|t| t.0 == schema && t.1 == l.name)).then(|| {
-                    let history = (*at < l.table_from).then(|| l.table_from.clone());
+                    let history = logged_before_table(at, &l.table_from);
                     (s.def_id, l.name.clone(), history)
                 })
+            })
+            .collect()
+    }
+
+    /// The source reports that it lost changes (an `INCIDENT` event ending at `pos`, after the
+    /// boundary `before`). The event names no table, so every view may miss rows it will never be
+    /// sent: each is rebuilt online from here on, as a view whose own table was emptied by hand is
+    /// ([`Engine::on_view_table_lost`]) — the old rows serve until the swap, and the position waits
+    /// for it. One ERROR line and one count per incident, not one per view. An incident that every
+    /// view was built after is one a reconnect or a restart re-read: nothing is owed for it. A
+    /// restart before the last of the views has swapped resumes before the incident and cannot tell
+    /// which tables are newer ([`Version::table_from`] is the resume position then), so it rebuilds
+    /// them all once more: repeated work, never a missed change.
+    pub(super) fn on_incident(&mut self, before: &Position, pos: &Position) {
+        // A dump anchored on a GTID set behind the saved position re-sends groups from before the
+        // boundary the run starts with; there the event's own position is the older of the two.
+        let at = before.min(pos);
+        let (mut rebuilt, mut newer) = (0u64, 0u64);
+        for (id, history) in Self::incident_hits(&self.slots, at) {
+            if history.is_some() {
+                newer += 1;
+            } else {
+                rebuilt += 1;
+                self.schedule_replan_at(id, false, false, at);
+            }
+        }
+        if rebuilt == 0 && newer > 0 {
+            info!(
+                position = %pos,
+                views = newer,
+                "an INCIDENT event was re-read; every view was built after it"
+            );
+            return;
+        }
+        Metrics::add(&self.metrics.binlog_incidents, 1);
+        error!(
+            position = %pos,
+            views = rebuilt,
+            "INCIDENT event in the binlog: the source lost changes and does not say which; \
+             rebuilding the views online (an earlier line with this position is the same \
+             incident, re-read after a reconnect or a restart)"
+        );
+    }
+
+    /// [`Engine::on_incident`]'s decision, pure over the slots: every view with a version, whatever
+    /// its targets (the loss is on the side all of them are read from), with `None` when it has to
+    /// be rebuilt, or with the position its table dates from when that is after the incident
+    /// ([`logged_before_table`], the rule of [`Engine::view_table_hits`]).
+    ///
+    /// The version asked is the one the view is served from next: a build in flight replaces the
+    /// live table, so one that started after the incident already answers it, and one that started
+    /// before it may have read the source too early, a first build included. Only a build that holds
+    /// the position at its read counts ([`holds_at_read`]): behind any other, a restart would
+    /// resume the live table past the incident.
+    pub(super) fn incident_hits(slots: &[Slot], at: &Position) -> Vec<(u64, Option<Position>)> {
+        slots
+            .iter()
+            .filter_map(|s| {
+                let live = s.live.as_ref();
+                let next = s
+                    .next
+                    .as_ref()
+                    .filter(|n| !n.partial && holds_at_read(live, n));
+                let table_from = match next {
+                    Some(n) => table_from_build(&n.started, n.catalog_head.as_ref()),
+                    None => live?.table_from.clone(),
+                };
+                Some((s.def_id, logged_before_table(at, &table_from)))
             })
             .collect()
     }
@@ -1240,6 +1329,12 @@ impl Engine {
                 return;
             }
         }
+        // #593: the swaps the loop itself performs (the tail of one the build task or the swap
+        // task left, N-01/N-02) are the same swap population as theirs: their rename rides the
+        // loop's own target connection (`on_target`), not a supervisor write permit, so the pool
+        // gauge is as blind to them as it is to the tasks'. One hold for this loop's swap
+        // statements, released when no rename of this version can be issued any more.
+        let build_writes = self.metrics.hold_build_writes();
         for t in n.targets.clone() {
             if n.swapped.contains(&t) {
                 continue;
@@ -1416,6 +1511,9 @@ impl Engine {
                 }
             }
         }
+        // #593: no rename of this version is issued below this line, so the loop-side swap phase
+        // this loop charged ends here.
+        drop(build_writes);
         if n.swapped.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
             self.next_failed(i, n, e).await;
@@ -2045,7 +2143,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|n| n.done.is_some())
                 {
-                    self.finish_next(i).await;
+                    on_heap(|| self.finish_next(i)).await;
                     advanced = true;
                 }
             }
@@ -2231,6 +2329,11 @@ pub(super) async fn swap_task(
     // Targets that did not answer within their bound (#379): this report's failures, as in the
     // build task, rather than swaps handed to the binlog loop to wait on again.
     let mut failed = Vec::new();
+    // #593: a rename is a write to a target on a connection of this task's own, invisible to the
+    // write-pool gauge like the build's fill is. One hold for the task's swap phases — from here
+    // (the connects included, the way the write op holds its permit from admission) through the
+    // last rename — released when the task reports, never per target and never per statement.
+    let _build_writes = metrics.hold_build_writes();
     for (t, opts, schema, kind, check) in targets {
         let r = async {
             // The swap renames a table on a target, which is a write: it asks the one leadership
@@ -2462,9 +2565,10 @@ pub(super) async fn seed_cache(
     Ok(cache)
 }
 
-/// One round trip of a build to a source endpoint, `peer` (#531). A source is a MySQL-family server
-/// that [`connect_source`] dials the way [`target::Kind::connect`] dials a MySQL target: the same
-/// handshake bound and the same session setup. So the round trip runs under the rule a build
+/// One round trip of a build to a source endpoint, `peer` (#531), and of every role connection the
+/// engine keeps ([`super::connect::RoleConn::run`]). [`connect_source`] dials a MySQL-family
+/// endpoint the way [`target::Kind::connect`] dials a MySQL target: the same handshake bound and
+/// the same session setup. So the round trip runs under the rule a build
 /// statement on a target runs under ([`target::while_answering`], #379): for as long as `peer`
 /// answers a connect of its own, asked every `every`. A slow source is waited for, because a failed
 /// build starts again from the first row. A silent one fails the build: the task drops its
@@ -2475,7 +2579,7 @@ pub(super) async fn on_source<T>(
     metrics: &Metrics,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    target::while_answering(peer, target::Kind::Mysql, every, metrics, fut).await
+    target::while_answering(peer, peer.kind(), every, metrics, fut).await
 }
 
 /// No statement on a target can hold the task forever (#379). The task's report is what ends the
@@ -2543,6 +2647,19 @@ pub(super) async fn build_task(
         // named, compiled in every profile, unreachable while config refuses `postgres://`).
         refuse_postgres_at_build(source_family)?;
         let _permit = slots.acquire_owned().await?;
+        // #593: this build's target writes ARE writes of the instance even though they take no
+        // supervisor write permit — the shadow DDLs, every chunk of `mv::fill` and the swaps below
+        // ride connections of the task's own, so the write-pool gauge the at-rest predicate
+        // (#581) trusts never counts them and rest could be declared over a build mid-write in
+        // either supervisor mode. The hold runs from admission (here: the build is admitted, its
+        // next statements are its own, the same moment a flush op's permit begins for the flush)
+        // to the end of the swap loop below, where this task's last statement can still be
+        // outstanding — one hold per phase, never per chunk, statement or row; the release is the
+        // guard's drop, so a task that fails or is dropped mid-fill cannot leave a phantom count.
+        // It is deliberately held across the task's reads (probe, seed, the fill's streaming
+        // SELECT between chunks): what the rest proof must never miss is a phase that will issue
+        // another statement, exactly as the flush's op is counted while it reads the target.
+        let build_writes = metrics.hold_build_writes();
         if let Some(d) = test_delay {
             tokio::time::sleep(d).await;
         }
@@ -2652,13 +2769,7 @@ pub(super) async fn build_task(
                 debug!(view = %name, target = %spec.target,
                     "build fill held: the leadership lock does not allow new writes; the build is \
                      left to the instance that holds the lock");
-                failed.push((
-                    spec.target.clone(),
-                    anyhow::anyhow!(
-                        "{}; the build of `{name}` is left to the instance that holds the lock",
-                        LEADER_HOLD_WORDS
-                    ),
-                ));
+                failed.push((spec.target.clone(), build_hold(&name)));
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, target_timeout, Some(target_lock_wait), &metrics).await {
@@ -2871,6 +2982,11 @@ pub(super) async fn build_task(
                 }
             }
         }
+        // #593: this task's last statement is the rename of the swap loop above; from here it only
+        // closes connections, so the phase it charged to the build-writes gauge ends here (the
+        // report that ends the version follows, and any swap this build left to the engine charges
+        // its own hold in `swap_task` or the loop's tail).
+        drop(build_writes);
         // A connection whose statement got no answer is dropped, never asked to say goodbye: its
         // QUIT would wait behind that statement. The others close politely, within the target's
         // bound.
@@ -3018,6 +3134,78 @@ pub(super) mod tests {
         assert!(Engine::view_table_hits(&built, "other", &own, &pos(f3, 4)).is_empty());
         let other = vec![("db".to_string(), format!("{name}__lv_old"))];
         assert!(Engine::view_table_hits(&built, "db", &other, &pos(f3, 4)).is_empty());
+    }
+
+    /// #898: an INCIDENT names no table, so it costs every view a rebuild, whatever its targets and
+    /// its mode — except a view whose version was built after it, when the event is re-read.
+    #[test]
+    fn an_incident_rebuilds_every_view_but_the_ones_built_after_it() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let (f2, f3) = ("binlog.000002", "binlog.000003");
+        let version = |table_from: Position| {
+            let mut l = live(&p, false, None);
+            l.table_from = table_from;
+            l
+        };
+        let hits = |live: Option<Version>, next: Option<Next>, at: Position| {
+            Engine::incident_hits(&[slot(live, next)], &at)
+        };
+        let rebuilt = vec![(7, None)];
+        let newer = |from: Position| vec![(7, Some(from))];
+        let at = || pos(f2, 500);
+
+        // First read: the version dates from before it. The view lives on `t1`, not on the source.
+        assert_eq!(hits(Some(version(pos(f2, 100))), None, at()), rebuilt);
+        // Re-read once the rebuild it asked for is live: that build's catalog read came after it.
+        let after = table_from_build(&at(), Some(&pos(f3, 4)));
+        assert_eq!(
+            hits(Some(version(after.clone())), None, at()),
+            newer(after),
+            "the re-read of an incident the version was built after rebuilt it again"
+        );
+        // Re-read by a run that resumed past it: the run before answered it.
+        assert_eq!(
+            hits(Some(version(pos(f3, 200))), None, at()),
+            newer(pos(f3, 200))
+        );
+        // A run that resumed right before it (no save had passed it) has to answer it.
+        assert_eq!(hits(Some(version(at())), None, at()), rebuilt);
+
+        // A build in flight decides for its slot. Re-read while the rebuild runs: no second one.
+        let replan = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let building = |plan: &Arc<ViewPlan>, from| Some(next(plan, from, None));
+        assert_eq!(
+            hits(
+                Some(version(pos(f2, 100))),
+                building(&replan, pos(f3, 4)),
+                at()
+            ),
+            newer(pos(f3, 4))
+        );
+        // One that started before the incident may have read too early: a replan, or a first build.
+        assert_eq!(
+            hits(
+                Some(version(pos(f2, 100))),
+                building(&replan, pos(f2, 400)),
+                at()
+            ),
+            rebuilt
+        );
+        assert_eq!(hits(None, building(&p, pos(f2, 400)), at()), rebuilt);
+        // Neither the routine rebuild of the live version nor a build that only adds a target holds
+        // the position at its read: the live table is what a restart resumes, so it decides.
+        assert_eq!(
+            hits(Some(version(pos(f2, 100))), building(&p, pos(f3, 4)), at()),
+            rebuilt
+        );
+        let mut adds_target = next(&replan, pos(f3, 4), None);
+        adds_target.partial = true;
+        assert_eq!(
+            hits(Some(version(pos(f2, 100))), Some(adds_target), at()),
+            rebuilt
+        );
+        // No version at all: what it builds next reads the source after the incident.
+        assert!(hits(None, None, at()).is_empty());
     }
 
     /// #846: who owes what once a version is live on `t1` alone. `t2` and `t3` were behind and have no

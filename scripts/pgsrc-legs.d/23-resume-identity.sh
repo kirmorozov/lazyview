@@ -23,12 +23,16 @@
 # facts: the identity the server just printed goes on, one digit changed in it stops naming both
 # clusters and the rebuild-once way out, a saved timeline above the server's stops with no branch
 # point to name, and a cursor carrying no identity stops naming the row that has to save one
-# (`_lazyview_status.binlog_cursor`, the column `meta::postgres::save_position_sql` writes: today's
-# PG cursor rows carry the cluster id and the database only — the timeline is not saved, so the
-# branch rule has no live cursor to fire on yet, which the PR body states as today's gap).
+# (`_lazyview_status.binlog_cursor`, the column `meta::postgres::save_position_sql` writes). A stream's
+# own cursor carries all three facts now: every position a stream persists is rendered by
+# `resume::ClusterIdentity::cursor_text` as `system_identifier:database:timeline=N`, from the
+# `IDENTIFY_SYSTEM` its own session answered at connect (`pgsrc_stream_an_ordinary_restart_resumes_from_the_saved_cursor`
+# pins that text against a live server), so the branch rule has a real cursor to judge. What a single
+# server still cannot do is produce a second timeline.
 #
-# What this leg deliberately does NOT do is promote anything: no flavor of
-# docker-compose.test.yml is an HA flavor, so no row of this matrix can move a timeline, and the
+# What this leg deliberately does NOT do is promote anything: the pair that can sits behind the compose
+# `pg-ha` profile and belongs to scripts/pgsrc-legs.d/23-failover-promote.sh and
+# 23d-failover-resume-gate.sh, which start it themselves. The
 # multi-entry history file the branch rule needs is pinned in the lib truth table from bytes
 # recorded off a real promoted pg17.12 (two real promotes, recorded offline once outside the repo;
 # the fixture's provenance — image, version, sha256 — is in the test's doc comment). What is
