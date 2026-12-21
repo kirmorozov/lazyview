@@ -489,7 +489,7 @@ pub struct Config {
     pub test_lock_dsn: Option<String>,
     /// Test hook `LAZYVIEW_TEST_LOCK_WAIT_S=<s>` (default 60): how long at most a session the
     /// engine opens waits for a table lock (`SET SESSION lock_wait_timeout`, the third statement
-    /// of `crate::target::source_session_setup`); a refresh blocked longer fails and is retried with backoff.
+    /// of `crate::target::session_setup`); a refresh blocked longer fails and is retried with backoff.
     pub lock_wait_s: u64,
     /// `LAZYVIEW_SWAP_LOCK_WAIT_S=<s>` (default 5): how long at most one try of the shadow
     /// swap waits for the view table's metadata lock (MySQL `lock_wait_timeout`, PostgreSQL
