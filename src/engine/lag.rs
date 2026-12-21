@@ -6,7 +6,7 @@ use crate::config::LagOverBudget;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::flush::{buffer_bytes, units_bytes};
 use crate::engine::refresh::{finish_refresh, run_pending};
-use crate::engine::stream::INT_KEY_BYTES;
+use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::{
     Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, OwnRead, Refreshed, RoundDebt, Slot,
     Target, Version,
@@ -45,26 +45,56 @@ impl Version {
         }
     }
 
-    /// A source read of its own is about to write target `t`, so the target answers for its own rows
-    /// ([`OwnRead`]). Nothing to note for a view whose changes never look a unit up in the
-    /// materialized rows.
-    pub(super) fn reads_alone(&mut self, t: &str) {
-        let p = &self.plan;
-        if p.lineage.is_empty()
-            && p.presence.is_empty()
-            && p.cascades.iter().all(|c| c.name_cols.is_none())
-        {
-            return;
+    /// The [`OwnRead`] entry of target `t`, made now if it has none. `None` for a view whose changes
+    /// never look a unit up in the materialized rows: there is nothing to note for it.
+    fn own_read(&mut self, t: &str) -> Option<&mut OwnRead> {
+        if !self.own_reads.contains_key(t) {
+            let p = &self.plan;
+            if p.lineage.is_empty()
+                && p.presence.is_empty()
+                && p.cascades.iter().all(|c| c.name_cols.is_none())
+            {
+                return None;
+            }
+            self.own_reads.insert(t.to_string(), OwnRead::default());
         }
-        self.own_reads.entry(t.to_string()).or_default().until = None;
+        self.own_reads.get_mut(t)
+    }
+
+    /// A source read of its own is about to write target `t`, so the target answers for its own rows
+    /// ([`OwnRead`]).
+    pub(super) fn reads_alone(&mut self, t: &str) {
+        if let Some(o) = self.own_read(t) {
+            o.until = None;
+        }
     }
 
     /// [`Self::reads_alone`] for a target whose rows already are its own: a build of its own replaced
     /// its table, or it did not answer a lookup the others went through without it.
     pub(super) fn stands_alone(&mut self, t: &str) {
-        self.reads_alone(t);
-        if let Some(o) = self.own_reads.get_mut(t) {
+        if let Some(o) = self.own_read(t) {
+            o.until = None;
             o.landed = true;
+        }
+    }
+
+    /// A flush looked its keys up on the targets `asked` and left `excluded` out. Where every one it
+    /// asked answers for its own rows only ([`OwnRead`]), none answered for the others: a target left
+    /// out may still hold a row that a later source read has taken off all that were asked, and the
+    /// change that takes it out named no unit there (#910). So those left out answer for themselves
+    /// too: they keep the keys ([`hand_kept_keys`]) and are asked once they are back.
+    ///
+    /// Cost (guard R3), per refresh of a view, nothing per event: one lookup in `own_reads` per target
+    /// asked, up to the first that does not answer for itself, so a single one while none does. Only
+    /// where all of them do, two more per target left out. Such a target's first time also looks at
+    /// the plan's cascades and allocates its name ([`Self::own_read`]); after that nothing is
+    /// allocated. Both lists hold targets of the view, fixed by its definition, and the cascades are
+    /// fixed by its plan: none of it grows with rows or changes.
+    pub(super) fn left_unanswered(&mut self, asked: &[String], excluded: &[String]) {
+        if asked.iter().all(|t| self.own_reads.contains_key(t)) {
+            for t in excluded {
+                self.stands_alone(t);
+            }
         }
     }
 
@@ -279,16 +309,54 @@ pub(super) fn lag_retry_due(now: Instant, slots: &[Slot]) -> Vec<usize> {
 /// Keeps what a refresh looked up without asking a target that answers for its own rows
 /// ([`OwnRead::keys`]): the old keys of the aliases with a lineage key, and the two other kinds that
 /// are looked up in the materialized rows. A key of any other alias is joined with the source.
-fn keep_looked_up(o: &mut OwnRead, plan: &ViewPlan, looked_up: &ViewDirty) {
-    let mut keys = ViewDirty::for_aliases(plan.aliases.len());
+///
+/// They are kept within `budget` bytes, the target's own share of the lag budget
+/// ([`crate::mem::MemoryBudget::lag_target_bytes`]). `false`: the next key would pass it. Nothing more
+/// is copied, and the caller owes the target the whole view instead ([`Engine::lag_shed_to_build`]).
+///
+/// Cost (guard R3), per refresh: one lookup in the kept set per key looked up, and a copy of a key only
+/// the first time it is kept. What is held is known from the sizes of the sets, without a walk. A mark
+/// or a named parent key is compared with the kept ones one by one, as in every [`ViewDirty`].
+fn keep_looked_up(o: &mut OwnRead, plan: &ViewPlan, looked_up: &ViewDirty, budget: usize) -> bool {
+    let mut room = budget.saturating_sub(buffer_bytes(&o.keys)) / KEY_BYTES;
+    let mut fits = || {
+        let fits = room > 0;
+        room = room.saturating_sub(1);
+        fits
+    };
+    let keys = &mut o.keys;
+    if keys.images.len() < plan.aliases.len() {
+        keys.images.resize(plan.aliases.len(), KeySet::default());
+    }
     for k in &plan.lineage {
-        if let Some(set) = looked_up.images.get(k.alias) {
-            keys.images[k.alias] = set.clone();
+        for key in looked_up.images.get(k.alias).into_iter().flatten() {
+            #[cfg(test)]
+            crate::metrics::work::kept_ask();
+            if !keys.images[k.alias].contains(key) {
+                if !fits() {
+                    return false;
+                }
+                keys.images[k.alias].insert(key.clone());
+            }
         }
     }
-    keys.marks = looked_up.marks.clone();
-    keys.name_pending = looked_up.name_pending.clone();
-    o.keys.merge(keys);
+    for m in &looked_up.marks {
+        if !keys.marks.contains(m) {
+            if !fits() {
+                return false;
+            }
+            keys.marks.push(m.clone());
+        }
+    }
+    for n in &looked_up.name_pending {
+        if !keys.name_pending.contains(n) {
+            if !fits() {
+                return false;
+            }
+            keys.name_pending.push(n.clone());
+        }
+    }
+    true
 }
 
 /// Hands the units of a refresh to the targets of that view that were not written to: the ones the
@@ -306,7 +374,19 @@ fn keep_looked_up(o: &mut OwnRead, plan: &ViewPlan, looked_up: &ViewDirty) {
 /// 904166813483): all five of the view's behind targets were shed and reported, and `lag_bytes_held`
 /// still read 96 B when the scenario timed out waiting for it to drain — the last flush's units, put
 /// back into an entry the bound had just emptied.
-pub(super) fn hand_kept_keys(l: &mut Version, r: &Refreshed, lagging: &[String]) {
+///
+/// Returns the targets whose looked-up keys no longer fit `budget` ([`keep_looked_up`]): the caller
+/// sheds them in this same call, so no target ever holds more of these keys than its own share.
+///
+/// Cost (guard R3), per refresh and per target it did not write: a copy of the refresh's units, and for
+/// a target that answers for its own rows what [`keep_looked_up`] costs. Nothing per event.
+pub(super) fn hand_kept_keys(
+    l: &mut Version,
+    r: &Refreshed,
+    lagging: &[String],
+    budget: usize,
+) -> Vec<String> {
+    let mut over = Vec::new();
     for t in r.failed.iter().map(|(t, _)| t).chain(lagging) {
         let Some(g) = l.lag.get_mut(t) else {
             continue;
@@ -320,12 +400,15 @@ pub(super) fn hand_kept_keys(l: &mut Version, r: &Refreshed, lagging: &[String])
         // passed is not re-decided every flush. The #214 marks below still go in — a feed that lands
         // after the fill's read started must stay owed, or the swap loses the row.
         if !(g.keys_shed || g.all) {
+            if let Some(o) = l.own_reads.get_mut(t) {
+                if !keep_looked_up(o, &l.plan, &r.looked_up, budget) {
+                    over.push(t.clone());
+                    continue;
+                }
+            }
             g.units.extend(r.units.clone());
             extend_partial(&mut g.partial, r.partial.clone());
             g.all |= r.all;
-            if let Some(o) = l.own_reads.get_mut(t) {
-                keep_looked_up(o, &l.plan, &r.looked_up);
-            }
         }
         // #214: this target's retry may be claimed and running detached, and its write can predate
         // this refresh; post the same sets so the fold of that claim keeps them owed. The marks
@@ -335,6 +418,7 @@ pub(super) fn hand_kept_keys(l: &mut Version, r: &Refreshed, lagging: &[String])
         extend_partial(&mut g.posted_partial, r.partial.clone());
         g.posted_all |= r.all;
     }
+    over
 }
 
 /// Makes room for one excluded target's owed group and hands it what the round carried, the way
@@ -1571,6 +1655,27 @@ impl Engine {
              — one target behind never holds the reader the other targets are applied with");
     }
 
+    /// [`Self::lag_shed_to_build`] for the targets `over` of slot `i`, whose looked-up keys
+    /// ([`OwnRead::keys`]) no longer fit their own share at the refresh that fed them
+    /// ([`hand_kept_keys`]). Decided there, not when a retry ends as for the owed units: until a retry
+    /// ends nothing else bounds what every flush adds. A retry under way is not disturbed: its fold
+    /// leaves a whole-view debt owed ([`Self::lag_subtract`]).
+    pub(super) fn lag_shed_kept(&mut self, i: usize, name: &str, over: Vec<String>) {
+        for t in over {
+            let Some(l) = self.slots[i].live.as_mut() else {
+                return;
+            };
+            let Some(mut g) = l.lag.remove(&t) else {
+                continue;
+            };
+            let held = lag_entry_held(&g) + l.own_key_bytes(&t);
+            self.lag_shed_to_build(i, name, &t, &mut g, held);
+            if let Some(l) = self.slots[i].live.as_mut() {
+                l.lag.insert(t, g);
+            }
+        }
+    }
+
     /// Stage 2 of the bound: what was owed was already the whole view and its catch-up build has not
     /// landed either, so the target is not coming back and the engine stops waiting for it. Its debt
     /// goes, it leaves the version's `targets`, its state row and an ERROR line say that its rows are
@@ -1815,17 +1920,6 @@ impl Engine {
                     retry.claimed_all,
                 ) {
                     g.answered();
-                    // #811: what it was not asked for waits until the group empties, and a slow target
-                    // under load can stay a little behind for good. Past the target's own share the
-                    // keys go as its key sets go: it owes the whole view, which the build fills.
-                    let kept = l.own_key_bytes(&t);
-                    if kept > self.cfg.mem.lag_target_bytes {
-                        self.lag_shed_to_build(i, &name, &t, &mut g, kept);
-                        if let Some(l) = self.slots[i].live.as_mut() {
-                            l.lag.insert(t, g);
-                        }
-                        return;
-                    }
                     if g.wants_a_retry_after(&retry.claimed_units, &retry.claimed_partial) {
                         debug!(view = %name, target = %t,
                                left = g.units.ints.len() as usize + g.units.keys.len(),
@@ -3989,7 +4083,12 @@ pub(super) mod tests {
             failed: vec![("t1".to_string(), anyhow!("t1 is gone"))],
             ..Default::default()
         };
-        hand_kept_keys(&mut l, &r, &["t2".to_string(), "t9".to_string()]);
+        hand_kept_keys(
+            &mut l,
+            &r,
+            &["t2".to_string(), "t9".to_string()],
+            usize::MAX,
+        );
         let g = &l.lag["t1"];
         assert!(
             g.units.ints.is_empty() && g.units.keys.is_empty() && g.partial.is_empty() && !g.all,
@@ -4048,7 +4147,8 @@ pub(super) mod tests {
             ..Default::default()
         };
         let lagging = ["own", "flushed", "whole"].map(String::from);
-        hand_kept_keys(&mut l, &r, &lagging);
+        let over = hand_kept_keys(&mut l, &r, &lagging, KEY_BYTES);
+        assert!(over.is_empty(), "one key fits a share of one key");
         let keys = &l.own_reads["own"].keys;
         assert_eq!(keys.images[k].len(), 1, "the key its own rows may answer");
         assert_eq!(keys.key_count(), 1, "and no other");
@@ -4067,6 +4167,107 @@ pub(super) mod tests {
         single.reads_alone("t1");
         single.stands_alone("t1");
         assert!(single.own_reads.is_empty());
+    }
+
+    /// #910: a target the flush left out keeps the keys as well when every target the flush asked
+    /// answers for its own rows only, and an attempt that never connects does not cost it them. One
+    /// that shares its rows with a target that was asked keeps none.
+    #[test]
+    pub(crate) fn a_target_nobody_answered_for_keeps_the_keys_it_was_not_asked_for() {
+        let join =
+            "CREATE VIEW v AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.kind_id";
+        let p = Arc::new(plan(join));
+        let k = p.lineage[0].alias;
+        let kept = |asked: &[&str]| {
+            let mut l = live(&p, false, None);
+            let nothing = RoundDebt::Units {
+                units: &UnitSet::default(),
+                partial: &[],
+                all: false,
+            };
+            let at = pos("binlog.000003", 42);
+            owe_excluded_target(&mut l, "out", &nothing, &at, Instant::now());
+            l.reads_alone("own");
+            let asked: Vec<String> = asked.iter().map(|t| t.to_string()).collect();
+            let out = ["out".to_string()];
+            l.left_unanswered(&asked, &out);
+            let mut looked_up = ViewDirty::for_aliases(p.aliases.len());
+            looked_up.images[k].insert(vec![crate::datum::Datum::Int(900)].into());
+            let r = Refreshed {
+                looked_up,
+                ..Default::default()
+            };
+            hand_kept_keys(&mut l, &r, &out, usize::MAX);
+            let o = l.own_reads.get("out");
+            o.map(|o| (o.landed, o.keys.images[k].len()))
+        };
+        assert_eq!(kept(&["own"]), Some((true, 1)));
+        assert_eq!(kept(&["own", "shared"]), None);
+        assert_eq!(kept(&["shared"]), None);
+    }
+
+    /// #910, guard R3: what a refresh looked up is copied for every target it left out, so the copies
+    /// are bounded by each target's own share and not by the refresh. The same run at 1 000 and 10 000
+    /// keys, the keys compared and the bytes held counted:
+    ///
+    /// * inside the share every key is compared once per refresh, at both sizes, and kept once: the
+    ///   second refresh with the same keys adds nothing;
+    /// * past it every target stops at its share, so ten times the keys hold the same bytes and cost
+    ///   the same work, and all of them are named for [`Engine::lag_shed_kept`].
+    #[test]
+    pub(crate) fn what_the_targets_left_out_keep_is_bounded_by_their_share_at_any_size() {
+        const SHARE: usize = 500;
+        let join =
+            "CREATE VIEW v AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.kind_id";
+        let p = Arc::new(plan(join));
+        let k = p.lineage[0].alias;
+        let out = ["a", "b", "c"].map(String::from);
+        // (keys compared, bytes held per target, targets past their share) after two equal refreshes.
+        let run = |size: usize, budget: usize| {
+            let mut l = live(&p, false, None);
+            let nothing = RoundDebt::Units {
+                units: &UnitSet::default(),
+                partial: &[],
+                all: false,
+            };
+            let at = pos("binlog.000003", 42);
+            for t in &out {
+                owe_excluded_target(&mut l, t, &nothing, &at, Instant::now());
+            }
+            l.reads_alone("own");
+            l.left_unanswered(&["own".to_string()], &out);
+            let mut looked_up = ViewDirty::for_aliases(p.aliases.len());
+            for i in 0..size {
+                looked_up.images[k].insert(vec![crate::datum::Datum::Int(i as i64)].into());
+            }
+            let r = Refreshed {
+                looked_up,
+                ..Default::default()
+            };
+            crate::metrics::work::take_kept_asks();
+            hand_kept_keys(&mut l, &r, &out, budget);
+            let over = hand_kept_keys(&mut l, &r, &out, budget);
+            let asks = crate::metrics::work::take_kept_asks() as usize;
+            let held = out.each_ref().map(|t| l.own_key_bytes(t));
+            (asks, held, over.len())
+        };
+        for size in [1_000, 10_000] {
+            let fits = run(size, size * KEY_BYTES);
+            assert_eq!(
+                fits,
+                (2 * 3 * size, [size * KEY_BYTES; 3], 0),
+                "{size} keys inside the share"
+            );
+        }
+        // Each refresh of each target compares the keys kept and the first one that does not fit.
+        for size in [1_000, 10_000] {
+            let past = run(size, SHARE * KEY_BYTES);
+            assert_eq!(
+                past,
+                (2 * 3 * (SHARE + 1), [SHARE * KEY_BYTES; 3], 3),
+                "{size} keys past the share"
+            );
+        }
     }
 
     /// The cadence of the bound (R-01): what makes `housekeeping` ask `retry_lag` about a slot. It
