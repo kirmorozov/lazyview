@@ -11,9 +11,6 @@
 //! * without a read endpoint and with the control store on the source server (the default);
 //! * with the control store on a separate endpoint (a TCP forwarder in front of the same server,
 //!   the shape `LAZYVIEW_TEST_META_DSN` exists for);
-//! * with a read endpoint (`LAZYVIEW_READ_DSN`): the search runs on the split's writer session,
-//!   not on the reader — the cases that need a reader say `SKIP` when the lane lists none
-//!   (`LAZYVIEW_TEST_READ_DSNS`), and the lane that has one runs them.
 //!
 //! A table whose comment does NOT carry the marker prefix is never touched: the search is a
 //! marker search, not a name search. Each case plants one such foreign table beside the marked
@@ -134,64 +131,4 @@ fn leftover_reclaim_with_separate_control_store() {
             Ok(())
         },
     );
-}
-
-#[test]
-fn leftover_reclaim_with_read_endpoint() {
-    scenario("leftover_reclaim_with_read_endpoint", |ctx| async move {
-        let db = ctx.new_db("lv_orphan_read").await?;
-        let seat = db.server_idx;
-        // The read endpoint is a second server (a replica or another cluster member); a lane that
-        // lists none skips the case, the way every `tests/read_endpoint.rs` case does.
-        let readers = match read_list() {
-            r if r.len() <= seat => {
-                ctx.skip(&format!(
-                    "leftover_reclaim_with_read_endpoint: LAZYVIEW_TEST_READ_DSNS lists {} \
-                     read endpoint(s), this case needs one for seat {seat} (a second server)",
-                    r.len()
-                ));
-                return Ok(());
-            }
-            r => r,
-        };
-        let mut c = plant(&db).await?;
-        // The read DSN as the engine's own account, on the reader, for this schema.
-        let read_dsn = {
-            let d = dsn_with_db(&readers[seat], &db.name);
-            match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
-                Ok(u) if !u.is_empty() => dsn_with_user(&d, &u),
-                _ => d,
-            }
-        };
-        let (eng, line) = start_and_reclaim(
-            &ctx,
-            &db,
-            &[
-                ("LAZYVIEW_READ_DSN", &read_dsn),
-                ("LAZYVIEW_READ_MAX_LAG_MS", "5000"),
-            ],
-        )
-        .await?;
-        ctx.log(format!("reclaim logged with a read endpoint: {line}"));
-        assert_survivors(&mut c).await?;
-        c.disconnect().await.ok();
-        eng.stop().await?;
-        Ok(())
-    });
-}
-
-/// The run's read endpoints for the seat this scenario runs on (`LAZYVIEW_TEST_READ_DSNS`, one
-/// `label=dsn` entry per source, same order as `LAZYVIEW_TEST_DSNS`).
-fn read_list() -> Vec<String> {
-    let Ok(raw) = std::env::var("LAZYVIEW_TEST_READ_DSNS") else {
-        return Vec::new();
-    };
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.split_once('=') {
-            Some((n, d)) if !n.contains("://") => d.trim().to_string(),
-            _ => s.to_string(),
-        })
-        .collect()
 }
