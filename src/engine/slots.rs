@@ -19,6 +19,16 @@ pub(super) fn full_due_of(s: &Slot, interval: Duration) -> Option<Instant> {
     s.last_full.map(|t| t + interval)
 }
 
+/// Whether the live version `l` waits for its next refresh slot, by the flush's own condition
+/// (#923 round 2): a full-mode view whose whole read is owed (`dirty.all`), or any view whose
+/// affected rows are unknown after a source DDL (`dirty.rebuild`). ONE predicate, read by the
+/// flush when it schedules the wake (`flush_due`) and by the position watchdog when it excuses
+/// the still position ([`crate::engine::lag::a_refresh_slot_is_coming`]), so the two can never
+/// disagree about which views the slot defers.
+pub(super) fn waits_for_refresh_slot(l: &Version) -> bool {
+    l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)))
+}
+
 impl Engine {
     /// Earliest time a routine full rebuild of this slot may start (rebuilds of full-mode views,
     /// or of incremental views whose affected rows are unknown, run at most once per interval).
