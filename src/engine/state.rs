@@ -5,8 +5,8 @@ use crate::binlog::Position;
 use crate::engine::connect::{server_gone, RoleConn};
 use crate::engine::fence::{is_leader_hold, XA_PIN_MAX};
 use crate::engine::lag::{
-    pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
-    set_write_hold_bound, set_write_hold_wait, set_write_wait_is_bounded,
+    idle_save_interval, pair_publishes_the_rows_set, save_floor_of, set_write_affordable,
+    set_write_budget, set_write_hold_bound, set_write_hold_wait, set_write_wait_is_bounded,
 };
 use crate::engine::plan::{mode_name, pending_ids};
 use crate::engine::*;
@@ -761,6 +761,10 @@ impl Engine {
         self.meta
             .run(async |c| meta::save_position_pair(c, instance, at, epoch).await)
             .await?;
+        // #853: the statement that just landed is a transaction on the source (its rows are a
+        // row event of the status table), so it is what the other instances of this server will
+        // see: the counter the idle-quietness of #853 is measured with.
+        crate::metrics::Metrics::add(&self.metrics.position_saves, 1);
         let took = began.elapsed();
         // A fixed-size statement that cost more than the loop's own interval is the link saying it
         // has changed — the fact every price here turns on. Said out loud, so a leg that timed out
@@ -869,15 +873,29 @@ impl Engine {
         //
         // The set growing is not on this list (#587). Every transaction the reader consumes grows
         // it, this engine's own saves included — on a GTID source the save is itself a transaction —
-        // and every other transaction already arms `persist_needed` (`txn_foreign`). Asked here, the
-        // own save's number reopened the gate at the next flush, so the row was written again to
-        // record the save before it: on an idle source one `_lazyview_status` write per flush,
-        // forever, which `txn_foreign` exists to prevent — and the recheck of declared indexes wakes
-        // the flush of every live view each period (#585). The row such a save leaves is the pair it
-        // stored, a position and the set that belongs to it; a resume from it re-reads the own save
-        // and nothing else. `executed_renders` stays what it is everywhere else: the render caches'
-        // flags, so the next save that goes renders the whole set.
-        let position_moved = self.persist_needed && pos != self.persisted_at;
+        // and every transaction that touches a table any view reads already arms `persist_needed`
+        // (`txn_foreign` and `txn_view_seen`, #853). Asked here, the own save's number reopened the
+        // gate at the next flush, so the row was written again to record the save before it: on an
+        // idle source one `_lazyview_status` write per flush, forever, which `txn_foreign` exists to
+        // prevent — and the recheck of declared indexes wakes the flush of every live view each
+        // period (#585). The row such a save leaves is the pair it stored, a position and the set
+        // that belongs to it; a resume from it re-reads the own save and nothing else.
+        // `executed_renders` stays what it is everywhere else: the render caches' flags, so the next
+        // save that goes renders the whole set.
+        //
+        // #853 completes what #587 started: a transaction that touches no table any view reads
+        // (another instance's status-row save on one shared server among them) no longer arms
+        // `persist_needed` at all, so such a stream does not make this instance answer the other's
+        // saves with saves of its own. The row must still not lag the stream without bound —
+        // a restart replays everything between the row and the head, and a binlog purged under it
+        // costs the whole plan's rebuild — so the position also moves when the idle cadence of
+        // [`crate::engine::lag::idle_save_interval`] has passed since the last save: the same
+        // decision, at a floor of [`crate::engine::lag::IDLE_SAVE_FLOOR`] instead of the flush
+        // interval.
+        let position_moved = (self.persist_needed
+            || self.last_persist.elapsed()
+                >= idle_save_interval(self.cfg.position_persist_interval))
+            && pos != self.persisted_at;
         if !force && !position_moved && !self.set_pending && self.gtid_seed_hiw.is_none() {
             self.last_persist = Instant::now();
             return Ok(());
@@ -1120,6 +1138,9 @@ impl Engine {
                 return Ok(());
             };
             let saved = saved?;
+            // #853: the whole-cursor save is the other statement of the pair that lands on the
+            // source; counted with the fixed-size one above (`save_pair_and_time`).
+            crate::metrics::Metrics::add(&self.metrics.position_saves, 1);
             // Timed for the log line below, never for the price: a rewrite's duration is not a
             // per-byte rate the next decision may use (#743, [`Self::set_write_cost`]).
             let took = began.elapsed();

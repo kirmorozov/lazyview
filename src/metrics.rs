@@ -248,6 +248,13 @@ counters!(
     // oracle of `tests/indexes.rs` reads to prove the bound: a view added to the same target must
     // not move it. Counted per round trip, never per view and never per index.
     index_catalog_reads,
+    // #853: Position statements that landed on the source — a whole `binlog_cursor` rewrite
+    // (`meta::save_position`) or the fixed-size `binlog_file`/`binlog_pos` pair
+    // (`meta::save_position_pair`, which the price probe of `Engine::price_set_write` also
+    // sends). Each is a small transaction on the source, so this is the counter that says
+    // whether idle instances on one server are still answering each other's saves with saves of
+    // their own: engines with nothing to apply must show a flat line here.
+    position_saves,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.

@@ -1150,6 +1150,7 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
+            self.txn_view_seen = false;
             // The same value the report above keyed on: the next round reads from here, so a
             // reader stuck on one event names one position, round after round.
             pos = resume;
@@ -1417,7 +1418,13 @@ impl Engine {
         item: PgItem,
     ) -> Result<()> {
         match item {
-            PgItem::Row { .. } => self.postgres_row_feed(reader, item).await,
+            PgItem::Row { .. } => {
+                // #853: every change a publication carries is a table the views of this stream
+                // were subscribed for, so a transaction with a row of it is one the position save
+                // is owed (see the arm of `PgItem::Commit` and `Engine::txn_view_seen`).
+                self.txn_view_seen = true;
+                self.postgres_row_feed(reader, item).await
+            }
             PgItem::Begin { xid, final_lsn } => {
                 // Opens the transaction exactly as `Item::Gtid` does, with the two differences this
                 // family's facts ask for: there is no server id to compare (so nothing to reset in
@@ -1426,6 +1433,7 @@ impl Engine {
                 // table) because another server wrote all of them.
                 self.in_txn = true;
                 self.txn_foreign = true;
+                self.txn_view_seen = false;
                 // One clock read per transaction, which every row of it stamps the head with. A
                 // pgoutput record carries no timestamp (`SourceClock::lag` says so), and `Begin`
                 // gives no time either, so the engine's clock is the only honest source of "when the
@@ -1451,7 +1459,11 @@ impl Engine {
                 // The transaction's stamp is spent: a row of the next one reads the clock afresh at
                 // its `Begin`, and a row that somehow arrives with no `Begin` asks per row (0).
                 self.pg_txn_ts = 0;
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
                 Ok(())
             }
@@ -2214,6 +2226,12 @@ impl Engine {
                 // table. This is the newest change handed to the views and (once) the oldest
                 // this connection has read; the non-zero branch of `lag` ages both against the
                 // source's clock, and only a heartbeat may call the stream at the head again.
+                // #853: this is the one place that knows a transaction carries a change a view
+                // reads (the two unrouted arms above returned every other table), so it is the
+                // one place that arms the position save's `txn_view_seen`. Cost: one bool store
+                // per rows event of a table a view reads — strictly fewer than the flag reads
+                // the old `txn_foreign`-only arm paid per commit.
+                self.txn_view_seen = true;
                 let ts = u64::from(event.header().timestamp());
                 if ts != 0 {
                     if self.clock.fed_ts == 0 {
@@ -2374,7 +2392,11 @@ impl Engine {
                     xa.prepared_at = Instant::now();
                     self.xa_pending.insert(key, xa);
                 }
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
             }
             Item::XaEnd { xid, commit, pos } => {
@@ -2473,14 +2495,25 @@ impl Engine {
                         self.consume_gtid(&g);
                     }
                 }
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                // #853: the save is armed by a transaction that carries something a view can
+                // see, not by every transaction that is not our own bookkeeping: with several
+                // instances on one server the other's status-row save is foreign to us (its
+                // schema is not ours), and arming on it alone made each instance answer the
+                // other's save with a save of its own, one transaction per interval and
+                // instance, forever. A transaction that moved the position over nothing a view
+                // reads is saved by the idle cadence of `Engine::idle_save_interval` instead.
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
             }
             Item::Statement { schema, query, pos } => {
                 self.note_statement_dml(&schema, &query, &pos);
                 let before = self.end_txn(pos).to_position();
                 self.txn_foreign = false;
-                self.persist_needed = true;
+                self.txn_view_seen = false;
                 let effects = crate::ddl::statement_effects(&query, &schema);
                 let tables = effects.tables;
                 // Two of the six flags decide what a statement means here. A source that logs no
@@ -2519,6 +2552,15 @@ impl Engine {
                         self.on_view_table_lost(&effects.dropped, &before, "dropped");
                     }
                 }
+                // #853: the save is armed only when this statement's DDL reaches a table a view
+                // reads — `on_tables_changed` raises `txn_view_seen` on exactly the views it
+                // re-plans (a live, building or wanted one matched), so the save's arm and the
+                // rebuild's trigger are the same decision. The arm used to be an unconditional
+                // `persist_needed = true`: on a shared server every other deployment's CREATE
+                // TABLE then forced a save at the persist cadence — the #853 loop seen through
+                // DDL instead of rows. A statement that reaches nothing a view reads moves the
+                // position and is saved by the idle backstop, like any foreign transaction.
+                self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
             Item::Heartbeat => {
