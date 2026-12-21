@@ -664,14 +664,16 @@ async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
         .expect("a fresh PostgreSQL database on the target");
     let client = db.client().await.expect("a client on the target schema");
 
-    // Claim the status row at epoch 5 on both families, with a `ready` state row to touch.
+    // Seed a `ready` row through each family's accessor, clear its refresh timestamp, then claim
+    // the status row at epoch 5. A ready-row insert also stamps refreshed_at; leaving that value
+    // in place would make the stale-epoch assertion pass or fail for the seed write, not the touch.
     const EPOCH: u64 = 5;
     async fn claim_status(fam: &mut Fam<'_>) -> Result<()> {
         match fam {
             Fam::Mysql { conn, .. } => {
                 conn.exec_drop(
-                    "INSERT INTO `_lazyview_state` (`name`, `target`, `definition_id`, `hash`, \
-                     `state`, `managed`) VALUES (?, ?, 1, '00', 'ready', FALSE)",
+                    "UPDATE `_lazyview_state` SET `refreshed_at` = NULL \
+                     WHERE `name` = ? AND `target` = ?",
                     (NAME, TARGET),
                 )
                 .await?;
@@ -686,8 +688,8 @@ async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
                 client
                     .execute(
                         &format!(
-                            "INSERT INTO {}.{} (\"name\", \"target\", \"definition_id\", \"hash\", \
-                             \"state\", \"managed\") VALUES ($1, $2, 1, '00', 'ready', FALSE)",
+                            "UPDATE {}.{} SET \"refreshed_at\" = NULL \
+                             WHERE \"name\" = $1 AND \"target\" = $2",
                             pg::qid(schema.as_str()),
                             pg::qid(STATE)
                         ),
@@ -742,7 +744,12 @@ async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
             conn: &mut mysql_conn,
             db: mysql_db.clone(),
         };
-        fam.ensure().await.expect("the MySQL meta schema");
+        fam.ensure()
+            .await
+            .expect("the MySQL meta schema");
+        fam.set_state(update(NAME, TARGET, "ready", false))
+            .await
+            .expect("seeding the MySQL ready row");
         claim_status(&mut fam)
             .await
             .expect("claiming the MySQL status row");
@@ -753,12 +760,32 @@ async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
             client: &client,
             schema: db.schema.clone(),
         };
-        fam.ensure().await.expect("the PostgreSQL meta schema");
+        fam.ensure()
+            .await
+            .expect("the PostgreSQL meta schema");
+        fam.set_state(update(NAME, TARGET, "ready", false))
+            .await
+            .expect("seeding the PostgreSQL ready row");
         claim_status(&mut fam)
             .await
             .expect("claiming the PostgreSQL status row");
         fam
     };
+
+    // Both seeds must start unstamped; otherwise the stale-touch assertion below measures the
+    // seed write rather than the fence.
+    assert!(
+        !refreshed_set(&mut mysql)
+            .await
+            .expect("probing the MySQL seed"),
+        "the MySQL seed unexpectedly stamped refreshed_at"
+    );
+    assert!(
+        !refreshed_set(&mut pg)
+            .await
+            .expect("probing the PostgreSQL seed"),
+        "the PostgreSQL seed unexpectedly stamped refreshed_at"
+    );
 
     // 1. A stale epoch (3, while the row holds 5) stamps nothing on either family.
     mysql
