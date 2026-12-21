@@ -897,7 +897,14 @@ impl Engine {
                 >= idle_save_interval(self.cfg.position_persist_interval))
             && pos != self.persisted_at;
         if !force && !position_moved && !self.set_pending && self.gtid_seed_hiw.is_none() {
-            self.last_persist = Instant::now();
+            // #853 round 3: only advance `last_persist` when the normal arm (`persist_needed`)
+            // was what we checked. When the skip is because the idle backstop is not due yet
+            // (`persist_needed` false, elapsed < idle_save_interval), leave `last_persist` alone:
+            // resetting it here would push the backstop out by another full interval on every
+            // flush that wakes for an unrelated reason, and the backstop would never fire.
+            if self.persist_needed {
+                self.last_persist = Instant::now();
+            }
             return Ok(());
         }
         // Attach the GTID state (ruling 6: the render lives here and at the fence, not on the

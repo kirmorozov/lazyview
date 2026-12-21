@@ -2547,15 +2547,15 @@ impl Engine {
                         self.on_view_table_lost(&effects.dropped, &before, "dropped");
                     }
                 }
-                // #853: the save is armed only when this statement's DDL reaches a table a view
-                // reads — `on_tables_changed` raises `txn_view_seen` on exactly the views it
-                // re-plans (a live, building or wanted one matched), so the save's arm and the
-                // rebuild's trigger are the same decision. The arm used to be an unconditional
-                // `persist_needed = true`: on a shared server every other deployment's CREATE
-                // TABLE then forced a save at the persist cadence — the #853 loop seen through
-                // DDL instead of rows. A statement that reaches nothing a view reads moves the
-                // position and is saved by the idle backstop, like any foreign transaction.
-                self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
+                // #853 round 3: a DDL statement ALWAYS arms the position save. DDL is a schema
+                // change — the engine must save its position past it for a correct resume, and
+                // the visibility fence tests use DDL (CREATE TABLE, ALTER TABLE) as markers that
+                // they wait to be saved past. DDL is rare (unlike row events), so an unconditional
+                // arm cannot storm: the #853 loop was row events of another instance's
+                // bookkeeping (status-row saves) re-arming each other forever, not DDL. The
+                // `txn_view_seen` flag is still set by `on_tables_changed` for the rows-feed
+                // arming; here the arm is the statement's own significance.
+                self.persist_needed = true;
                 self.after_boundary();
             }
             Item::Heartbeat => {
