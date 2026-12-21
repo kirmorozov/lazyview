@@ -1267,23 +1267,13 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" gr-tests.log || { echo "::error::$t did not run and pass on gr84-1"; exit 1; }
           done
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # `change the primary and resume the engine on the new one (gr84)` step. The scenario is
-      # honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-05T00:34Z): the
-      # dedup-route view v_join never lives on any member -- GR with gtid_mode=ON refuses its
-      # table (no PK; only the nullable-lineage _lv_row UNIQUE) with ERROR 3098 at every fill,
-      # measured per table shape in tmp/out/lv-worker-gtid-f/r2/gr84-probe.log -- issue #570. A
-      # resume asserted over a group where the view never existed would bless the defect; the step
-      # returns when #570 is ruled on. The scenario in tests/failover_source.rs stays and skips
-      # without the roles' DSNs, and its pre-switch baseline assert names the failing member.
-      # Restored below gated off with `if: false` (#570): the leg is blocked by that
-      # issue, not passing -- but the filter must stay visible in this job, because the
-      # manifest audit of 'build test binaries' reads the filters a job holds to decide
-      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
-      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
-      # those units selects them"). Uncommenting is one line when the issue lands.
+      # The primary change (PR #558): stop the group on the primary, resume the engine on the elected
+      # member by GTID, no rebuild. Its dedup-route view v_join is what #570 was: GR refused that
+      # table (no primary key, only the nullable-lineage _lv_row UNIQUE) with ERROR 3098 at every
+      # fill. Since #570 a table without a primary key of its own gets the engine's invisible
+      # `_lv_seq` key on a server with the group_replication plugin active, so the view lives on
+      # every member and this step asserts the resume over it.
       - name: change the primary and resume the engine on the new one (gr84)
-        if: false
         timeout-minutes: 15
         env:
           LAZYVIEW_TEST_DSNS: gr84=mysql://lv:lv@127.0.0.1:33711/lvtest

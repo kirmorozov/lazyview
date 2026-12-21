@@ -81,6 +81,14 @@ pub(crate) fn unit_filter(
 /// Index prefix of TEXT / BLOB unit columns, in characters (bytes for BLOB).
 const TEXT_PREFIX: u64 = 255;
 
+/// The engine's own primary key of a view table that has none of its own, on a server that requires
+/// one (#570, [`requires_primary_key`]): an invisible `BIGINT AUTO_INCREMENT`, the table's last
+/// column. It is the table's, not the rows': never in [`Layout::cols`], so no read, diff, upsert or
+/// delete names it, and the rows keep the identity they have everywhere else (`_lv_row`). It takes
+/// the place of the hidden row id InnoDB clusters such a table on anyway (no primary key, no unique
+/// key of `NOT NULL` columns), so a write does the same work it did without it.
+const SEQ_COLUMN: &str = "_lv_seq";
+
 /// `CREATE TABLE` with an optional ownership marker as the table comment (see
 /// [`crate::target::marker`]).
 pub(crate) fn create_sql_marked(
@@ -88,6 +96,32 @@ pub(crate) fn create_sql_marked(
     schema: &str,
     table: &str,
     marker: Option<&str>,
+) -> String {
+    create_sql_keyed(layout, schema, table, marker, false)
+}
+
+/// Whether the layout gives the table a primary key of its own: the unit, when [`unit_index`]
+/// makes it the PRIMARY KEY. Every other table (a dedup route's `_lv_row` over nullable lineage
+/// columns, a non-unique `_lv_unit`, no key at all) has none.
+fn unit_primary(layout: &Layout) -> bool {
+    matches!(
+        unit_index(layout, &KeyPlan::for_layout(layout, Kind::Mysql)),
+        Some((true, _))
+    )
+}
+
+/// [`create_sql_marked`], plus [`SEQ_COLUMN`] as the PRIMARY KEY when `require_pk` and the layout
+/// gives the table none (#570). Group Replication refuses every write into a table that has neither
+/// a primary key nor a unique key of `NOT NULL` columns (`ERROR 3098`), and a dedup route's
+/// `_lv_row` cannot be one: its lineage columns are NULL on an absent side's rows, and a sentinel
+/// in their place would merge rows the route keeps apart. Everything else is the same statement:
+/// the same columns, `_lv_row`, `_lv_unit` and lineage keys.
+fn create_sql_keyed(
+    layout: &Layout,
+    schema: &str,
+    table: &str,
+    marker: Option<&str>,
+    require_pk: bool,
 ) -> String {
     let plan = KeyPlan::for_layout(layout, Kind::Mysql);
     let index = unit_index(layout, &plan);
@@ -112,6 +146,11 @@ pub(crate) fn create_sql_marked(
             d
         })
         .collect();
+    if require_pk && !primary {
+        let seq = q(SEQ_COLUMN);
+        defs.push(format!("{seq} BIGINT NOT NULL AUTO_INCREMENT INVISIBLE"));
+        defs.push(format!("PRIMARY KEY ({seq})"));
+    }
     match (index, &row) {
         (Some((true, parts)), _) => defs.push(format!("PRIMARY KEY ({parts})")),
         // `_lv_row` starts with the unit columns: it serves unit filters too.
@@ -278,6 +317,11 @@ pub(crate) fn row_key_collision(layout: &Layout, e: &anyhow::Error) -> bool {
 /// Whether `table` has the unique index its rows are upserted by (see [`Layout::row_key`]);
 /// true when the layout has none. Tables created before upserts lack `_lv_row`.
 ///
+/// On a server that requires a primary key ([`requires_primary_key`]) the table must also have one,
+/// whatever its row index: a table built before #570 has none, and the server refuses every write
+/// into it — one built while its view was still empty even reached `ready`. Such a table is not
+/// resumed; its rebuild gets [`SEQ_COLUMN`]. A read at resume, never on the write path.
+///
 /// The columns are compared as a SET, not position by position: the index is the table's own key,
 /// which a declared PRIMARY KEY writes in the order the view declared, and a resume that compared
 /// against the unit order would call such a table broken and rebuild it for nothing.
@@ -287,6 +331,18 @@ pub(crate) async fn has_row_index(
     table: &str,
     layout: &Layout,
 ) -> Result<bool> {
+    if !unit_primary(layout) && requires_primary_key(conn).await? {
+        let primary: Option<i64> = conn
+            .exec_first(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY'",
+                (schema, table),
+            )
+            .await?;
+        if primary.unwrap_or(0) == 0 {
+            return Ok(false);
+        }
+    }
     let Some(index) = row_index_name(layout) else {
         return Ok(true);
     };
@@ -365,6 +421,18 @@ pub(crate) async fn table_columns(
 }
 
 pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> bool {
+    // #570: the primary key a table without one of its own gets on a server that requires one is
+    // the table's last column and no row column: the layout is the columns before it.
+    let existing = match existing.split_last() {
+        Some(((n, t), rest))
+            if n.eq_ignore_ascii_case(SEQ_COLUMN)
+                && t.eq_ignore_ascii_case("bigint")
+                && !unit_primary(layout) =>
+        {
+            rest
+        }
+        _ => existing,
+    };
     layout.cols.len() == existing.len()
         && layout.cols.iter().zip(existing).all(|(c, (n, t))| {
             c.name.eq_ignore_ascii_case(n) && c.column_type.eq_ignore_ascii_case(t)
@@ -421,9 +489,11 @@ pub(crate) async fn create_shadow_marked(
     metrics: &crate::metrics::Metrics,
 ) -> Result<String> {
     let shadow = shadow_name(name);
+    // Asked once per build, never on the write path (#570).
+    let require_pk = requires_primary_key(conn).await?;
     // The statements are identical on every try: render once, clone per try.
     let drop_sql = format!("DROP TABLE IF EXISTS {}.{}", q(schema), q(&shadow));
-    let create_sql = layout.create_sql_marked(Kind::Mysql, schema, &shadow, Some(marker));
+    let create_sql = create_sql_keyed(layout, schema, &shadow, Some(marker), require_pk);
     let known = crate::supervisor::retrying_mut(
         metrics,
         "creating the shadow table",
@@ -451,8 +521,14 @@ pub(crate) async fn create_shadow_marked(
         table = %name,
         "the source collations are unknown to this target; creating the table with the target's default collations instead"
     );
-    conn.query_drop(adapted.create_sql_marked(Kind::Mysql, schema, &shadow, Some(marker)))
-        .await?;
+    conn.query_drop(create_sql_keyed(
+        &adapted,
+        schema,
+        &shadow,
+        Some(marker),
+        require_pk,
+    ))
+    .await?;
     Ok(shadow)
 }
 
@@ -618,6 +694,22 @@ pub(crate) async fn server_version(conn: &mut Conn) -> Result<String> {
         .query_first::<String, _>("SELECT CAST(VERSION() AS CHAR)")
         .await?
         .unwrap_or_default())
+}
+
+/// Whether the server refuses writes into a table without a primary key (#570): Group
+/// Replication's rule (`ERROR 3098` unless the table has a primary key or a unique key of `NOT
+/// NULL` columns). The plugin being loaded and active decides, not the member's state: a server
+/// that loaded it can start or rejoin its group under a running engine, and the key costs a table
+/// nothing a group does not need. `information_schema.PLUGINS` is readable without privileges, on
+/// every product of the family; MariaDB has no such plugin and answers no.
+pub(crate) async fn requires_primary_key(conn: &mut Conn) -> Result<bool> {
+    let active: Option<i64> = conn
+        .query_first(
+            "SELECT COUNT(*) FROM information_schema.PLUGINS \
+             WHERE PLUGIN_NAME = 'group_replication' AND PLUGIN_STATUS = 'ACTIVE'",
+        )
+        .await?;
+    Ok(active.unwrap_or(0) > 0)
 }
 
 /// [`WriteOpts`] for the server `conn` is connected to, and the [`ServerInfo`] the same read of
@@ -826,6 +918,67 @@ mod tests {
             declared_unique: Vec::new(),
             decl_pk: None,
         }
+    }
+
+    /// #570: where the server requires a primary key, a table the layout gives none (a dedup
+    /// route's, keyed by `_lv_row` over a nullable lineage column; a keyless one) gets `_lv_seq` and
+    /// is otherwise the same statement; a table whose unit is its primary key is untouched. A resume
+    /// reads the trailing `_lv_seq` as the table's key, never as a row column of the layout.
+    #[test]
+    fn a_table_without_a_primary_key_gets_one_where_the_server_requires_it() {
+        let seq =
+            ",\n  `_lv_seq` BIGINT NOT NULL AUTO_INCREMENT INVISIBLE,\n  PRIMARY KEY (`_lv_seq`)";
+        let mut dedup = layout(
+            vec![
+                col("id", "int", "int"),
+                col("v", "int", "int"),
+                col("_lv_a1_pk0", "int", "int"),
+            ],
+            2,
+            vec![0],
+            false,
+        );
+        dedup.identity = vec![0, 2];
+        let plain = create_sql_marked(&dedup, "s", "t", None);
+        assert!(
+            plain.contains("UNIQUE KEY `_lv_row` (`id`, `_lv_a1_pk0`)")
+                && !plain.contains("PRIMARY"),
+            "{plain}"
+        );
+        let keyed = create_sql_keyed(&dedup, "s", "t", None, true);
+        assert!(keyed.contains(seq), "{keyed}");
+        assert_eq!(keyed.replacen(seq, "", 1), plain, "nothing else changes");
+
+        let keyless = layout(vec![col("doc", "json", "json")], 1, vec![0], false);
+        assert!(!create_sql_marked(&keyless, "s", "t", None).contains("KEY"));
+        assert!(create_sql_keyed(&keyless, "s", "t", None, true).contains(seq));
+
+        let unit_pk = layout(
+            vec![col("id", "int", "int"), col("v", "int", "int")],
+            2,
+            vec![0],
+            true,
+        );
+        assert_eq!(
+            create_sql_keyed(&unit_pk, "s", "t", None, true),
+            create_sql_marked(&unit_pk, "s", "t", None),
+            "the unit's own primary key is the key the server asks for"
+        );
+
+        let columns = |l: &Layout, seq: Option<&str>| {
+            l.cols
+                .iter()
+                .map(|c| (c.name.clone(), c.column_type.clone()))
+                .chain(seq.map(|t| (SEQ_COLUMN.to_string(), t.to_string())))
+                .collect::<Vec<_>>()
+        };
+        assert!(layout_matches(&dedup, &columns(&dedup, None)));
+        assert!(layout_matches(&dedup, &columns(&dedup, Some("bigint"))));
+        assert!(!layout_matches(&dedup, &columns(&dedup, Some("int"))));
+        assert!(
+            !layout_matches(&unit_pk, &columns(&unit_pk, Some("bigint"))),
+            "a table keyed by its unit never carries `_lv_seq`"
+        );
     }
 
     /// The row key a resume accepts is the key's COLUMNS, whichever order the table lists them in:
