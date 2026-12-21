@@ -3,7 +3,7 @@ use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
-use crate::engine::connect::{server_code, ReadTimedOut};
+use crate::engine::connect::{server_code, server_gone, ReadTimedOut};
 use crate::engine::indexes::without_collate;
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
@@ -17,7 +17,7 @@ use crate::target;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::{Conn, Value};
 use std::collections::BTreeMap;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 impl ReadRole {
     /// The bound in whole seconds, rounded up, floor 1: the wait's own timeout argument.
@@ -74,11 +74,25 @@ pub(super) fn bounded_set_text(t: &str) -> &str {
     &t[..end]
 }
 
+/// The read endpoint answered its wait without reaching the needed position. The marker is the
+/// source of the operator-facing lag error, so classification is by type without changing the
+/// exact message existing callers and tests already assert.
+#[derive(Debug)]
+pub(super) struct ReadPositionRefused(String);
+
+impl std::fmt::Display for ReadPositionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadPositionRefused {}
+
 /// The read error of PR G §5: the endpoint, the position (bounded), the bound, the operator's
 /// path; the view keeps its current state and the supervisor retries. Pure, so the table of
 /// these texts is unit-tested.
 pub(super) fn lag_error(endpoint: &str, target: &str, bound_ms: u64) -> anyhow::Error {
-    anyhow::anyhow!(
+    let message = format!(
         "the read endpoint {endpoint} did not reach the stream position within the {bound_ms} \
          ms bound (LAZYVIEW_READ_MAX_LAG_MS); needed: {}{} — the view keeps serving its current \
          state; check the applier (`SHOW REPLICA STATUS` on {endpoint}) or unset \
@@ -89,7 +103,45 @@ pub(super) fn lag_error(endpoint: &str, target: &str, bound_ms: u64) -> anyhow::
         } else {
             ""
         }
-    )
+    );
+    anyhow::Error::new(ReadPositionRefused(message))
+}
+
+/// Whether an error chain contains the read endpoint's typed position refusal.
+pub(super) fn is_read_position_refused(e: &anyhow::Error) -> bool {
+    !server_gone(e)
+        && e.chain()
+            .any(|c| c.downcast_ref::<ReadPositionRefused>().is_some())
+}
+
+/// The result of recording one completed position ask. `first_warn` is true only for the first
+/// refusal of a streak; `recovery` reports the previous streak after an answer.
+pub(super) struct ReadAsk {
+    pub(super) first_warn: bool,
+    pub(super) recovery: Option<(u64, std::time::Duration)>,
+}
+
+/// Records one completed position ask. A transient connection failure is left to the connection
+/// retry policy and does not move the gauge. The first refusal of a streak is its one WARN; later
+/// refusals are DEBUG; an answer is one recovery INFO.
+pub(super) fn note_read_ask<T>(
+    streak: &crate::metrics::ReadEndpointRefusals,
+    result: &Result<T>,
+) -> ReadAsk {
+    match result {
+        Ok(_) => ReadAsk {
+            first_warn: false,
+            recovery: streak.answered(),
+        },
+        Err(e) if is_read_position_refused(e) => ReadAsk {
+            first_warn: streak.refused(),
+            recovery: None,
+        },
+        Err(_) => ReadAsk {
+            first_warn: false,
+            recovery: None,
+        },
+    }
 }
 
 /// The one statement of a read batch: the flavor's timed GTID wait (server-side wait, never a
@@ -125,6 +177,7 @@ pub(super) async fn wait_for_read_position(
                  is caught up by its provider, not by a replica applier: check the member with \
                  `SHOW STATUS LIKE 'wsrep_last_committed'` and the writer's own binlog)",
             )),
+            Err(e) if binlog::is_transient(&e) => Err(e),
             Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
         };
     }
@@ -140,6 +193,7 @@ pub(super) async fn wait_for_read_position(
         ))),
         Ok(_) => Err(lag_error(endpoint, target, bound_ms)
             .context("the wait answered NULL (GTID state unreadable on the read endpoint)")),
+        Err(e) if binlog::is_transient(&e) => Err(e),
         Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
     }
 }
@@ -228,6 +282,29 @@ impl Engine {
                 Ok(c.id())
             })
             .await;
+        if let Some(rr) = self.read_role.as_ref() {
+            let asked = note_read_ask(&rr.refused, &r);
+            match &r {
+                Err(e) if asked.first_warn => {
+                    warn!(
+                        endpoint = %endpoint,
+                        "read endpoint not caught up; lazyview keeps serving its current state and retries the read instead of stopping or rebuilding: {e:#}"
+                    );
+                }
+                Err(e) => {
+                    debug!("read endpoint not caught up: {e:#}");
+                }
+                Ok(_) => {}
+            }
+            if let Some((count, elapsed)) = asked.recovery {
+                info!(
+                    endpoint = %endpoint,
+                    refused = count,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "the read endpoint answered again after a refusal streak; the view keeps serving its current state until the read can proceed"
+                );
+            }
+        }
         let id = match r {
             Ok(id) => {
                 self.read_hold = None;
@@ -1199,5 +1276,38 @@ pub(super) mod tests {
         assert_eq!(name_chunk_per(0, 2), 1);
         assert_eq!(name_chunk_per(0, 0), 1);
         assert_eq!(name_chunk_per(10, 0), 10);
+    }
+
+    /// #591: one streak has one first-WARN, every refusal moves the gauge, and the first answer
+    /// reports the streak once before resetting it. Connection failures never reach the gauge.
+    #[test]
+    fn read_refusal_streak_warns_once_and_recovers_once() {
+        let streak = crate::metrics::ReadEndpointRefusals::default();
+        let connection = anyhow!("connection refused");
+
+        for (index, first) in [true, false, false].into_iter().enumerate() {
+            let refused = lag_error("reader:3306", "0-1-2", 5000);
+            let asked = note_read_ask(&streak, &Err::<(), _>(refused));
+            assert_eq!(asked.first_warn, first, "refusal {}", index + 1);
+            assert!(asked.recovery.is_none());
+            assert_eq!(streak.count(), index as u64 + 1);
+        }
+
+        let connection = note_read_ask(&streak, &Err::<(), _>(connection));
+        assert!(!connection.first_warn);
+        assert!(connection.recovery.is_none());
+        assert_eq!(
+            streak.count(),
+            3,
+            "a connection failure is not a refused position"
+        );
+
+        let answered = note_read_ask(&streak, &Ok::<(), anyhow::Error>(()));
+        assert!(!answered.first_warn);
+        assert_eq!(answered.recovery.map(|(count, _)| count), Some(3));
+        assert_eq!(streak.count(), 0);
+        assert!(note_read_ask(&streak, &Ok::<(), anyhow::Error>(()))
+            .recovery
+            .is_none());
     }
 }

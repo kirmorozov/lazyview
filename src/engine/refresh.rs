@@ -788,7 +788,11 @@ impl Engine {
                 );
                 s.retry_at = Some(Instant::now() + delay);
                 Metrics::add(&self.metrics.refresh_errors, 1);
-                warn!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                if read::is_read_position_refused(&e) {
+                    debug!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                } else {
+                    warn!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                }
                 if n == REFRESH_ERROR_SHOWN_AFTER {
                     let msg = format!(
                         "refresh failed {n} times in a row, retrying with backoff (the table is stale \

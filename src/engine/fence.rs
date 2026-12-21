@@ -709,19 +709,12 @@ impl Engine {
                     if binlog::is_transient(&e) {
                         self.heal_src().await;
                     }
-                    // One WARN per position per batch window, not one per turn of the flush loop:
-                    // a wait the server refuses at once (no statement, no wait) would otherwise
-                    // fill the log and the loop with a question that cannot be answered sooner
-                    // (see [`Engine::read_wait_on`]).
+                    // The wait site owns the streak's one WARN (#591). The flush still counts every
+                    // real refused ask; a held turn sent no statement and asks nothing.
                     if self.read_asked {
-                        // §5: a refused read attempt is an error the operator sees, not a quiet
-                        // stall. Counted once per ask, never once per turn of the flush loop (a
-                        // held answer sent no statement and asked nothing).
                         Metrics::add(&self.metrics.refresh_errors, 1);
-                        warn!("read endpoint not caught up: {e:#}");
-                    } else {
-                        debug!("read endpoint not caught up: {e:#}");
                     }
+                    debug!("read endpoint not caught up: {e:#}");
                     // `Ok(false)`, not `Err`: the reader is a transaction behind (or the wait timed
                     // out), which is the flush's own "not visible yet, keep everything buffered"
                     // answer — the `Err` of this function is reserved for a source it cannot fence

@@ -1263,6 +1263,8 @@ struct ReadRole {
     ctrl: SourceConn,
     /// The writer's endpoint: a build task connects its own writer session from it.
     ctrl_opts: Opts,
+    /// The endpoint's consecutive position-refusal streak, shared with background builds.
+    refused: Arc<crate::metrics::ReadEndpointRefusals>,
 }
 
 /// What a build must do on the read endpoint (PR G §3.3; Q-O2: the build's one big SELECT
@@ -1279,6 +1281,9 @@ struct ReadBarrier {
     wsrep: bool,
     ctrl_opts: Opts,
     flavor: Flavor,
+    /// The same streak the refresh waits update; a build and the flush must not keep separate
+    /// gauges or separate first-WARN latches for one endpoint.
+    refused: Arc<crate::metrics::ReadEndpointRefusals>,
 }
 
 struct Engine {
