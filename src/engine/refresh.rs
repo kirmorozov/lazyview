@@ -622,6 +622,7 @@ impl Engine {
             for t in unread.drain(..) {
                 l.stands_alone(&t);
             }
+            l.left_unanswered(targets, lagging);
         }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
@@ -737,9 +738,11 @@ impl Engine {
         }
         // The kept keys change hands here, by the rule of [`hand_kept_keys`]: a target the bound
         // reported shed is handed nothing, and every other owed entry gets this refresh's sets both
-        // as its debt and as #214's re-fed marks.
-        hand_kept_keys(l, &r, lagging);
+        // as its debt and as #214's re-fed marks. One whose looked-up keys pass its own share is owed
+        // the whole view instead, before this call returns.
+        let over = hand_kept_keys(l, &r, lagging, self.cfg.mem.lag_target_bytes);
         s.stats.refreshed(r.units, r.partial, r.all, &r.work);
+        self.lag_shed_kept(i, name, over);
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.

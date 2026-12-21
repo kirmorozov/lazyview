@@ -218,7 +218,8 @@ struct OwnRead {
     /// read past it ends the entry ([`Engine::end_own_reads`]). `None` until a flush has asked.
     until: Option<Position>,
     /// The keys flushes looked up while the target was behind, so without asking it. They are looked
-    /// up again when it is back ([`Engine::lag_end`]).
+    /// up again when it is back ([`Engine::lag_end`]). Never more than the target's own share of the
+    /// lag budget ([`lag::hand_kept_keys`]).
     keys: ViewDirty,
 }
 
