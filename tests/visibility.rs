@@ -762,3 +762,144 @@ fn visibility_fence_per_flavor() {
         Ok(())
     });
 }
+
+/// The soak finding of 2026-12-20 (48 h run, mysql84): a source DDL drains the dedup core's queue
+/// before it re-plans the view it changed, and the drain runs the due jobs of EVERY view on the
+/// core. Run before the fence, it read the table of another view while a transaction the engine had
+/// already been sent was not visible yet: the group's mark was spent on a read without its rows and
+/// the group stayed missing. So: an INSERT held between the binlog and InnoDB, a DDL on a table its
+/// view does not read, and both views must equal their oracle.
+#[test]
+fn visibility_ddl_drain_is_fenced() {
+    let _serial = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+    scenario("visibility_ddl_drain_is_fenced", |ctx| async move {
+        if !opted_in(OPT_IN) {
+            ctx.skip(OPT_IN_SKIP);
+            return Ok(());
+        }
+        let db = ctx.new_db("vis_ddl").await?;
+        let mut admin = db.conn().await?;
+        let f = Fences::probe(&mut admin).await?;
+        if f.mariadb {
+            // Nothing there holds a commit between the binlog and the engine for a set time.
+            ctx.log("no binlog_group_commit_sync_delay on MariaDB: the window cannot be held open");
+            return Ok(());
+        }
+        exec(
+            &mut admin,
+            "CREATE TABLE ev (entity_id INT NULL, kind VARCHAR(20) NOT NULL, amount DECIMAL(10,2) NULL)",
+        )
+        .await?;
+        let specs = vec![
+            view(),
+            ViewSpec::new(
+                "v_ev",
+                Kind::Incremental,
+                "SELECT kind, entity_id, COUNT(*) AS n, SUM(amount) AS total
+                 FROM ev GROUP BY kind, entity_id",
+            ),
+        ];
+        // The longest delay the server takes: the DDL must reach the engine inside it.
+        let widen = [
+            ("sync_binlog", "0"),
+            ("binlog_group_commit_sync_delay", "1000000"),
+        ];
+        let mut globals = Globals::set(&mut admin, &db.dsn, &widen).await?;
+        let r = ddl_drain_run(&ctx, &db, &specs).await;
+        let restored = globals.restore(&mut admin).await;
+        let log_path = both(r, restored)?;
+        let log = std::fs::read_to_string(&log_path)?;
+        ensure!(
+            log.contains("new column positions, no rebuild"),
+            "the DDL was not answered by the in-place swap this test is about, see {}",
+            log_path.display()
+        );
+        ensure_exact(&log, &log_path, &f)?;
+        Ok(())
+    });
+}
+
+/// The load of [`visibility_ddl_drain_is_fenced`]. The batch window is longer than the commit
+/// delay, so no flush of its own takes the INSERT's marks before the DDL arrives. A try counts only
+/// if the DDL was in the binlog while the INSERT was still invisible; a loaded runner gets more.
+async fn ddl_drain_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path::PathBuf> {
+    const TRIES: usize = 5;
+    let (mut c, mut eng) =
+        start_with(ctx, db, specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "3000")]).await?;
+    exec(&mut c, "CREATE TABLE vis_mark (id INT PRIMARY KEY)").await?;
+    let mut w = db.conn().await?;
+    let mut held = false;
+    for i in 0..TRIES {
+        // Nothing of the engine's own in flight (as in `xa_tail_run`).
+        let mark = marker(&mut c, i).await?;
+        wait_until("the engine to save past the marker", t_catchup(), || {
+            let (db, mark) = (db, mark.clone());
+            async move { Ok(saved_position(db).await?.is_some_and(|p| p >= mark)) }
+        })
+        .await?;
+        let from = server_position(&mut c).await?;
+        // One group whose every amount is NULL, as in the soak, and one whose sum is not.
+        let insert = format!(
+            "INSERT INTO ev (entity_id, kind, amount) VALUES \
+             ({i}, 'sync', NULL), ({i}, 'sync', NULL), ({i}, 'open', 1.50)"
+        );
+        let alter = format!("ALTER TABLE t ADD COLUMN spare{i} INT NULL");
+        let ddl = async {
+            wait_logged(db, &from, "Table_map", ".ev)").await?;
+            let seen = async {
+                wait_logged(db, &from, "Query", &format!("ADD COLUMN spare{i} ")).await?;
+                let sql = format!("SELECT COUNT(*) FROM ev WHERE entity_id = {i}");
+                scalar_i64(&mut db.conn().await?, &sql).await
+            };
+            let (seen, ()) = tokio::try_join!(seen, exec(&mut c, &alter))?;
+            Ok::<_, anyhow::Error>(seen == 0)
+        };
+        let (open, ()) = tokio::try_join!(ddl, exec(&mut w, &insert))?;
+        ctx.log(format!(
+            "try {i}: the INSERT was {} when the DDL was logged",
+            if open { "invisible" } else { "visible" }
+        ));
+        verify(
+            ctx,
+            &mut eng,
+            db,
+            specs,
+            &format!("INSERT then DDL, try {i}"),
+        )
+        .await?;
+        if open {
+            held = true;
+            break;
+        }
+    }
+    ensure!(
+        held,
+        "the DDL never reached the binlog while the INSERT was invisible ({TRIES} tries)"
+    );
+    let log = eng.log_path.clone();
+    eng.stop().await?;
+    Ok(log)
+}
+
+/// Waits until the binlog holds an event of `kind` whose info contains `what`, after `from`.
+async fn wait_logged(
+    db: &Db,
+    from: &lazyview::source::Position,
+    kind: &str,
+    what: &str,
+) -> Result<()> {
+    let sql = format!("SHOW BINLOG EVENTS IN {} FROM {}", q(&from.file), from.pos);
+    let sql = sql.as_str();
+    wait_until(
+        &format!("`{what}` in the binlog"),
+        t_catchup(),
+        || async move {
+            let events = rows(&mut db.conn().await?, sql).await?;
+            Ok(events.iter().any(|e| {
+                let col = |i: usize| e.get(i).and_then(|v| v.as_deref()).unwrap_or_default();
+                col(2) == kind && col(5).contains(what)
+            }))
+        },
+    )
+    .await
+}
