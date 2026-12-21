@@ -404,6 +404,18 @@ impl Engine {
         }
         held.retain(|t, _| !touched.contains(t));
         let (def, targets) = (s.definition.clone(), s.targets.clone());
+        // The fence comes before the drain, and the one fence covers both reads below. The catalog
+        // read must see the DDL; and the drain runs the due jobs of EVERY view on the core, not only
+        // this one's, each a read of its own sources ([`Self::flush_dedup`]). Drained before the
+        // fence, a view this DDL does not touch read its table while a transaction the stream had
+        // already delivered was not visible yet: its mark was spent on a read without those rows,
+        // and the view stayed wrong for good (the 48 h soak of 0.2.0-rc.1: a group missing).
+        // `false` leaves every queued row where it is. A PostgreSQL source reaching the MySQL-family
+        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
+        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
+        if !self.fence().await? {
+            return Ok(false);
+        }
         // A core-owned version's queued rows predate this DDL: drain them here, between
         // transactions, while (a) is still the authority and `l.plan` is not swapped yet (a job
         // of a version the executor has taken over only drains the queue and answers empty, so
@@ -412,12 +424,6 @@ impl Engine {
         // `on_core` false and executor (b) takes the view over with a rebuild.
         if !self.in_txn && self.on_core(id) {
             self.flush_dedup().await;
-        }
-        // The catalog read below must see the DDL. A PostgreSQL source reaching the MySQL-family
-        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
-        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
-        if !self.fence().await? {
-            return Ok(false);
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,

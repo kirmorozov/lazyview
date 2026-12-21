@@ -1153,6 +1153,14 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
+            // Its GTID is read again with it, and no commit of this round proved it: kept, it
+            // would join the consumed set at the next boundary of any kind, and that need not be
+            // the transaction's own commit. #925: MariaDB's GTID dump sends an INCIDENT from
+            // earlier in the file, which has no GTID of its own, before it comes back to the
+            // transaction; the INCIDENT's boundary merged the stuck transaction's number, and the
+            // next dump, anchored on that set, started past a transaction that was never read.
+            self.pending_gtid = None;
+            self.in_xa_txn = false;
             // The same value the report above keyed on: the next round reads from here, so a
             // reader stuck on one event names one position, round after round.
             pos = resume;
@@ -1991,6 +1999,11 @@ impl Engine {
                                     }
                                 }
                             } else {
+                                // Never taken today: this arm sets `in_txn` first, and only
+                                // `end_txn` and a reconnect clear it, neither of which runs inside
+                                // it. Whoever makes it reachable must fence before the drain
+                                // (`flush_dedup`'s contract, as `swap_in_place` does).
+                                //
                                 // The registered reads would index moved columns: this map's
                                 // rows must not go to the core until the replace is delivered.
                                 // The queue holds only rows fed before the DDL - applicable
