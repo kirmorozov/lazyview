@@ -56,20 +56,17 @@ pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
     }
 }
 
-/// A function-catalog read that failed, logged exactly once per catalog per process: the
-/// least-privilege source user has no grant on `mysql.*` (`docker/initdb/01-lazyview.sql`), so
-/// the `mysql.func` read denies on every plan of every view that calls a function, and a warning
-/// per plan would bury the log (G8: the denial used to be swallowed by `unwrap_or_default()` and
-/// a loadable UDF read as "no UDFs exist"). Correctness does not depend on the read: the
-/// analyzer's deterministic allow-list (`crate::analyze::expr::scan_exprs`, advisor R8) treats
-/// any called name it does not know as non-deterministic, so an unreadable catalog costs only
-/// the sharper "loadable function" refusal wording, never a false-deterministic plan.
+/// A function-catalog read that failed, logged exactly once per catalog per process: a warning
+/// per plan would bury the log. Correctness does not depend on the read: the analyzer's
+/// deterministic allow-list (`crate::analyze::expr::scan_exprs`, advisor R8) treats any called
+/// name it does not know as non-deterministic, so an unreadable catalog costs only the sharper
+/// "stored function" refusal wording, never a false-deterministic plan.
 fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err: &anyhow::Error) {
     if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
         warn!(
             "function catalog `{catalog}` is not readable by the source user ({err:#}): a call to \
              a name that is not a built-in lazyview knows to be deterministic is planned as a \
-             full rebuild, not refused as a loadable function"
+             full rebuild, not refused as a stored function"
         );
     }
 }
@@ -201,22 +198,16 @@ impl Engine {
                 infos.insert(t, info);
             }
         }
-        // Stored / loadable functions read tables lazyview cannot see.
+        // Stored functions read tables lazyview cannot see.
         let calls = analyze::function_calls(&parsed.query);
         if !calls.is_empty() {
-            // G8: a failed catalog read is NOT an empty catalog. The engine's least-privilege
-            // source user has no grant on `mysql.*` (`docker/initdb/01-lazyview.sql`), so the
-            // `mysql.func` read denies for it on every plan: `unwrap_or_default()` here used to
-            // turn that denial into "no UDFs exist" and a loadable function was accepted as
-            // deterministic (advisor G8(c)). An unreadable catalog is now kept distinct from an
-            // empty one: names cannot be identified through it, and a call whose name is not a
-            // built-in lazyview knows to be deterministic is planned as a full rebuild by
-            // `analyze::expr::scan_exprs` (the allow-list, R8) — the safe side, never accepted.
-            // The reads only sharpen the refusal text ("loadable/stored function"), so a denial
+            // G8: a failed catalog read is NOT an empty catalog. An unreadable catalog is kept
+            // distinct from an empty one: names cannot be identified through it, and a call whose
+            // name is not a built-in lazyview knows to be deterministic is planned as a full
+            // rebuild by `analyze::expr::scan_exprs` (the allow-list, R8) — the safe side, never
+            // accepted. The read only sharpens the refusal text ("stored function"), so a denial
             // is logged once per process (`catalog_denied_once`), not swallowed.
             static ROUTINES_DENIED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            static FUNC_DENIED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             let routines: Option<Vec<(String, String)>> = match self
                 .src
@@ -229,24 +220,12 @@ impl Engine {
                     None
                 }
             };
-            let udfs: Option<Vec<String>> = match self
-                .src
-                .run(async |c| Ok(c.query("SELECT CAST(name AS CHAR) FROM mysql.func").await?))
-                .await
-            {
-                Ok(u) => Some(u),
-                Err(e) => {
-                    catalog_denied_once(&FUNC_DENIED, "mysql.func", &e);
-                    None
-                }
-            };
             for (sch, f) in &calls {
                 // A call named like the analyzer's own semi-join marker (`__lv_semi_{id}__`) must
                 // be the user's — the planner mints those only after this gate — and the scan
                 // exempts that shape (it is the planner's vocabulary), so refuse it as a reserved
-                // name here: an unreadable `mysql.func` (no grants, see `catalog_denied_once`)
-                // must never leave a loadable UDF of this shape accepted (G8, zero
-                // false-deterministic).
+                // name here: the allow-list must never leave a function of this shape accepted
+                // (G8, zero false-deterministic).
                 if crate::analyzer::is_semi_marker(f) {
                     bail!(
                         "view calls function `{f}`: that name is reserved for lazyview's \
@@ -258,13 +237,9 @@ impl Engine {
                     r.iter()
                         .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f))
                 });
-                let udf = udfs
-                    .as_ref()
-                    .is_some_and(|u| u.iter().any(|x| x.eq_ignore_ascii_case(f)));
-                if stored || udf {
+                if stored {
                     bail!(
-                        "view calls {} function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct",
-                        if udf { "loadable" } else { "stored" }
+                        "view calls stored function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct"
                     );
                 }
             }

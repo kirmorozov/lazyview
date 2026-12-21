@@ -1605,7 +1605,7 @@ pub(crate) fn marker_name(id: usize) -> String {
 /// server's, so G8's deterministic allow-list must not refuse it as an unknown function. The shape
 /// is exact (marker prefix, a decimal id, the `__` suffix): a user who writes such a call is
 /// refused as a reserved function name where the definition is gated (`crate::engine`'s
-/// stored/loadable-function check, beside the reads that name them), so a name of this shape
+/// stored-function check, beside the read that names it), so a name of this shape
 /// reaching a scan is the planner's own.
 pub(crate) fn is_semi_marker(name: &str) -> bool {
     let (pre, suf) = (SEMI_MARKER.as_bytes(), b"__");
