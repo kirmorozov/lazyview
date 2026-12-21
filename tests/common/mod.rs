@@ -1868,28 +1868,45 @@ pub fn target_env(targets: &[(&str, &str)]) -> Vec<(String, String)> {
 /// their upstream views are ready — so that one engine ordering problem does not mask every
 /// other check (`lifecycle_chained_definitions_together` covers the all-at-once case).
 /// Returns the engine and name → `_lazyview.id`.
+///
+/// The engine gets the suites' defaults ([`Ctx::start_engine`], [`Defaults::Test`]), the same
+/// ones an engine a test starts later gets (`Ctx::start_engine`, `start_engine_with_health`):
+/// a restart is the same instance and resumes where this one stopped, because the saved
+/// position is kept per `LAZYVIEW_INSTANCE_ID`.
 pub async fn start_with_views(
     ctx: &Ctx,
     db: &Db,
     specs: &[ViewSpec],
     overrides: &[(&str, &str)],
 ) -> Result<(Engine, HashMap<String, u64>)> {
-    start_engine_with_views(ctx, db, specs, overrides).await
+    with_views(db, specs, async { ctx.start_engine(db, overrides) }).await
 }
 
-/// [`start_with_views`] for an engine of either kind.
+/// [`start_with_views`] for an engine of either kind, started by [`soakengine::SoakEngine::start`]
+/// with what a deployment has ([`Defaults::Service`]): what the soak measures. A suite's test
+/// uses [`start_with_views`].
 pub async fn start_engine_with_views<E: soakengine::SoakEngine>(
     ctx: &Ctx,
     db: &Db,
     specs: &[ViewSpec],
     overrides: &[(&str, &str)],
 ) -> Result<(E, HashMap<String, u64>)> {
+    with_views(db, specs, E::start(ctx, db, overrides)).await
+}
+
+/// The body of both: `start` is awaited once the base definitions are in, and the chained ones
+/// follow when the base views are ready.
+async fn with_views<E: soakengine::SoakEngine>(
+    db: &Db,
+    specs: &[ViewSpec],
+    start: impl Future<Output = Result<E>>,
+) -> Result<(E, HashMap<String, u64>)> {
     let mut c = db.conn().await?;
     ensure_lazyview_table(&mut c).await?;
     let (chained, base): (Vec<ViewSpec>, Vec<ViewSpec>) =
         specs.iter().cloned().partition(|s| s.kind == Kind::Chained);
     let mut ids = add_views(&mut c, &base).await?;
-    let mut eng = E::start(ctx, db, overrides).await?;
+    let mut eng = start.await?;
     let base_names: Vec<&str> = base.iter().map(|s| s.name.as_str()).collect();
     wait_ready(&mut c, &mut eng, &base_names, t_ready()).await?;
     if !chained.is_empty() {
