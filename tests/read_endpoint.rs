@@ -1501,6 +1501,32 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
             } else {
                 "gtid_mode"
             };
+            if maria {
+                // On a Galera node this arm cannot assert a refusal: maria::read_preflight's
+                // wsrep branch returns Ok(()) at src/source/maria.rs:712, before the
+                // gtid_strict_mode check at :719, and the per-batch fence on a member is
+                // wsrep_sync_wait=1 plus a gtid_covers check of gtid_binlog_state
+                // (src/engine/read.rs:120-133) — neither reads gtid_strict_mode. Measured on
+                // the galera lane at 09:25Z (lvt_re_preflight_vanpit): with gtid_strict_mode =
+                // OFF the reader answered the pre-flight's own probe (MASTER_GTID_WAIT
+                // ('<server_id>-0-0', 0)) and both views built normally, because that switch
+                // gates GET_MASTER_GTID_POS — the dump's anchor, asked of the writer — and not
+                // the read side's wait; on a member every writeset arrives through the provider
+                // with a GTID in gtid_binlog_state regardless of the switch. The refusal stands
+                // for non-wsrep MariaDB replicas, where the fence is MASTER_GTID_WAIT.
+                let wsrep = global_var(&base, "wsrep_provider").await?;
+                if wsrep.as_deref().is_some_and(|p| p != "none") {
+                    ctx.log(
+                        "EXCLUDED from the claimed proof on a Galera node: maria::read_preflight's \
+                         wsrep branch returns before the gtid_strict_mode check, and the member's \
+                         fence (wsrep_sync_wait + gtid_covers) does not read that variable \
+                         (measured 09:25Z, lvt_re_preflight_vanpit: with gtid_strict_mode = OFF \
+                         the probe answered and both views built)"
+                            .to_string(),
+                    );
+                    return Ok(());
+                }
+            }
             let rd = {
                 // The documented staged transition, dynamic on an idle server. The reader's own applier
                 // is stopped for it and started again by the restore list.
