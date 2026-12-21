@@ -12,10 +12,6 @@
 //! is a loud error (CA1, the rule the MySQL loader follows), and a view is refused here, at
 //! the door, never streamed as a source table.
 
-// Staged like the target's T4/T5 items: S2f's `Relation` handler calls `load_table_pg` when
-// it lands; the tests here prove it now, and the `dead_code` lint cannot see that far ahead.
-#![allow(dead_code)]
-
 use anyhow::{anyhow, bail, Context, Result};
 use tokio_postgres::GenericClient;
 

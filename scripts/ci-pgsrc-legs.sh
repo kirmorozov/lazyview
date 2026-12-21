@@ -177,8 +177,10 @@ PGSRC_LEGS_PINNED=(
   row-image-layout
   slot
   slot-lost
+  slot-reopen
   smoke
   stream-admission
+  throttled-bytes
   transport
   transport-tls-pg17-tls
   truncation
