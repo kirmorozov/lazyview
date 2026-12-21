@@ -122,6 +122,10 @@ $(head -20 "$log")"
   build)
     tree=${2:?}
     target=${3:-$tree/target}   # omit it on CI so the rust-cache step owns the dir; pass one under tmp/out locally
+    # resolve to absolute paths before cd: the redirects below run inside ( cd "$tree" ), so a
+    # relative $target would resolve against the tree dir, not the original cwd
+    tree=$(cd "$tree" && pwd)
+    target=$(cd "$(dirname "$target")" && pwd)/$(basename "$target")
     [ -f "$tree/Cargo.toml" ] || die "build: $tree is not a cargo tree"
     mkdir -p "$target"
     t0=$(date +%s)
