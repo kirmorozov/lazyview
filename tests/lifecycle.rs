@@ -2463,10 +2463,6 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
             "fragmented the server's GTID stream with {groups} transactions: the row holds a \
              {saved}-byte cursor, and the server's own set text is {server_bytes} bytes"
         ));
-        // #901: a transaction no view reads only reaches the idle backstop; one read transaction
-        // arms the save of the grown cursor now. (The fragmentation stays on the unread table so
-        // the GTID set grows without view work; this single read write is what triggers the save.)
-        exec(&mut c, "INSERT INTO entities VALUES (99, 99, 'arm')").await?;
         eng.wait_caught_up(&mut c, t_catchup()).await?;
         // The row catches up with the last of them on the save cadence (200 ms here), so the read
         // waits for the cursor to pass the old limit instead of guessing how long that takes; the
