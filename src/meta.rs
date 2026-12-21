@@ -1670,27 +1670,26 @@ pub async fn touch_refreshed<'a>(
     instance: &str,
     epoch: u64,
 ) -> Result<()> {
-    let conn = match conn.into() {
-        MetaConn::Mysql(c) => c,
-        // No PostgreSQL statement yet, so a touch for a PostgreSQL store sends nothing and
-        // matches no row — the fence holds by absence. Whoever writes the twin must carry
-        // the same `instance_id`/`epoch` guard in that one statement, as the
-        // [`postgres::save_position`] twin carries its epoch.
-        MetaConn::Postgres { .. } => return no_twin("touch_refreshed"),
-    };
-    let marks = vec!["?"; names.len()].join(",");
-    let mut args: Vec<Value> = vec![instance.into(), epoch.into()];
-    args.extend(names.iter().map(|n| n.as_str().into()));
-    conn.exec_drop(
-        format!(
-            "UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) \
-             WHERE EXISTS (SELECT 1 FROM `_lazyview_status` WHERE `instance_id` = ? AND `epoch` = ?) \
-               AND `state` = 'ready' AND `name` IN ({marks})"
-        ),
-        args,
-    )
-    .await?;
-    Ok(())
+    match conn.into() {
+        MetaConn::Mysql(c) => {
+            let marks = vec!["?"; names.len()].join(",");
+            let mut args: Vec<Value> = vec![instance.into(), epoch.into()];
+            args.extend(names.iter().map(|n| n.as_str().into()));
+            c.exec_drop(
+                format!(
+                    "UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) \
+                     WHERE EXISTS (SELECT 1 FROM `_lazyview_status` WHERE `instance_id` = ? AND `epoch` = ?) \
+                       AND `state` = 'ready' AND `name` IN ({marks})"
+                ),
+                args,
+            )
+            .await?;
+            Ok(())
+        }
+        MetaConn::Postgres { client, schema } => {
+            postgres::touch_refreshed(client, schema, instance, epoch as i64, names).await
+        }
+    }
 }
 
 /// `(name, target)` of every state row.

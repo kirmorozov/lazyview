@@ -341,13 +341,18 @@ pub(crate) fn delete_stale_state_sql(schema: &str) -> String {
     )
 }
 
-/// [`touch_refreshed`]'s statement: `refreshed_at` for the `ready` rows whose name is listed (the
-/// `= ANY` twin of the MySQL `IN (…)`), with the `updated_at` bump.
+/// [`touch_refreshed`]'s statement: `refreshed_at` (with the `updated_at` bump) for the `ready`
+/// rows whose name is listed (the `= ANY` twin of the MySQL `IN (…)`), fenced on the status row
+/// the same way the MySQL arm fences it: the `EXISTS` subquery proves this `instance_id` still
+/// holds `epoch`, so a replaced instance's touch stamps nothing. The `$1`/`$2`/`$3` numbering is
+/// the fence pair first, the name list last.
 pub(crate) fn touch_refreshed_sql(schema: &str) -> String {
     format!(
         "UPDATE {} SET \"refreshed_at\" = pg_catalog.now(), \"updated_at\" = pg_catalog.now() \
-         WHERE \"state\" = 'ready' AND \"name\" = ANY($1::text[])",
-        qname(schema, STATE)
+         WHERE EXISTS (SELECT 1 FROM {} WHERE \"instance_id\" = $1 AND \"epoch\" = $2) \
+           AND \"state\" = 'ready' AND \"name\" = ANY($3::text[])",
+        qname(schema, STATE),
+        qname(schema, STATUS)
     )
 }
 
@@ -1048,10 +1053,21 @@ pub async fn delete_stale_state(
 
 /// Bumps `refreshed_at` (with `updated_at`) of the `ready` rows whose name is listed — the
 /// PostgreSQL arm of [`crate::meta::touch_refreshed`]. The caller (the flush loop) passes a
-/// non-empty list; an empty one simply matches no row here.
-pub async fn touch_refreshed(client: &Client, schema: &str, names: &[String]) -> Result<()> {
+/// non-empty list; an empty one simply matches no row here. The statement is fenced on the
+/// status row: `instance`/`epoch` must still be the pair `_lazyview_status` holds, or the
+/// touch writes nothing (a replaced instance's stale touch is the #854 fence).
+pub async fn touch_refreshed(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+    epoch: i64,
+    names: &[String],
+) -> Result<()> {
     client
-        .execute(&touch_refreshed_sql(schema), &[&names.to_vec()])
+        .execute(
+            &touch_refreshed_sql(schema),
+            &[&instance, &epoch, &names.to_vec()],
+        )
         .await?;
     Ok(())
 }
@@ -1501,8 +1517,15 @@ mod tests {
             touch.contains("\"refreshed_at\" = pg_catalog.now()"),
             "{touch}"
         );
-        assert!(touch.contains("\"name\" = ANY($1::text[])"), "{touch}");
+        assert!(touch.contains("\"name\" = ANY($3::text[])"), "{touch}");
         assert!(touch.contains("\"state\" = 'ready'"), "{touch}");
+        assert!(
+            touch.contains(
+                "WHERE EXISTS (SELECT 1 FROM \"app\".\"_lazyview_status\" \
+                            WHERE \"instance_id\" = $1 AND \"epoch\" = $2)"
+            ),
+            "the touch must carry the instance/epoch fence: {touch}"
+        );
     }
 
     /// `set_state` is a PostgreSQL upsert, not a MySQL `ON DUPLICATE KEY`: the conflict target is

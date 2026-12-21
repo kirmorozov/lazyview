@@ -280,9 +280,17 @@ impl Fam<'_> {
     }
 
     async fn touch_refreshed(&mut self, names: &[String]) -> Result<()> {
+        self.touch_refreshed_at(names, 0).await
+    }
+
+    async fn touch_refreshed_at(&mut self, names: &[String], epoch: u64) -> Result<()> {
         match self {
-            Fam::Mysql { conn, .. } => meta::touch_refreshed(MetaConn::Mysql(conn), names).await?,
-            Fam::Pg { client, schema } => postgres::touch_refreshed(client, schema, names).await?,
+            Fam::Mysql { conn, .. } => {
+                meta::touch_refreshed(MetaConn::Mysql(conn), names, INSTANCE, epoch).await?
+            }
+            Fam::Pg { client, schema } => {
+                postgres::touch_refreshed(client, schema, INSTANCE, epoch as i64, names).await?
+            }
         }
         Ok(())
     }
@@ -631,6 +639,173 @@ fn check_expected(snap: &str) -> Result<()> {
         "the empty pending write did not clear it, or the failed record was lost:\n{snap}"
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The epoch fence: a stale touch stamps nothing (the twin of #904's own regression leg)
+// ---------------------------------------------------------------------------------------------
+
+/// `touch_refreshed` carries the `instance_id`/`epoch` fence into its one statement: a touch
+/// from an instance whose epoch has moved writes nothing, on both families. The current owner's
+/// touch, on the other hand, stamps its `ready` rows — without this leg the fence would pass
+/// vacuously (a statement that never wrote anything looks like a perfect fence).
+#[tokio::test]
+async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let Some((mut mysql_conn, mysql_db, mysql_base)) = mysql_fam().await else {
+        eprintln!("SKIP {TEST}: no MySQL server (LAZYVIEW_TEST_DSNS unset)");
+        return;
+    };
+    let server = &servers[0];
+    let db = pg::new_pg_db(server, "pgmfence")
+        .await
+        .expect("a fresh PostgreSQL database on the target");
+    let client = db.client().await.expect("a client on the target schema");
+
+    // Claim the status row at epoch 5 on both families, with a `ready` state row to touch.
+    const EPOCH: u64 = 5;
+    async fn claim_status(fam: &mut Fam<'_>) -> Result<()> {
+        match fam {
+            Fam::Mysql { conn, .. } => {
+                conn.exec_drop(
+                    "INSERT INTO `_lazyview_state` (`name`, `target`, `definition_id`, `hash`, \
+                     `state`, `managed`) VALUES (?, ?, 1, '00', 'ready', FALSE)",
+                    (NAME, TARGET),
+                )
+                .await?;
+                conn.exec_drop(
+                    "INSERT INTO `_lazyview_status` (`instance_id`, `binlog_file`, `binlog_pos`, \
+                     `epoch`) VALUES (?, '', 0, ?)",
+                    (INSTANCE, EPOCH),
+                )
+                .await?;
+            }
+            Fam::Pg { client, schema } => {
+                client
+                    .execute(
+                        &format!(
+                            "INSERT INTO {}.{} (\"name\", \"target\", \"definition_id\", \"hash\", \
+                             \"state\", \"managed\") VALUES ($1, $2, 1, '00', 'ready', FALSE)",
+                            pg::qid(schema.as_str()),
+                            pg::qid(STATE)
+                        ),
+                        &[&NAME.to_string(), &TARGET.to_string()],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        &format!(
+                            "INSERT INTO {}.{} (\"instance_id\", \"epoch\") VALUES ($1, $2)",
+                            pg::qid(schema.as_str()),
+                            pg::qid(STATUS)
+                        ),
+                        &[&INSTANCE.to_string(), &(EPOCH as i64)],
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    // A `ready` row with `refreshed_at` NULL, read back as a boolean.
+    async fn refreshed_set(fam: &mut Fam<'_>) -> Result<bool> {
+        Ok(match fam {
+            Fam::Mysql { conn, .. } => conn
+                .exec_first(
+                    "SELECT `refreshed_at` IS NOT NULL FROM `_lazyview_state` \
+                     WHERE `name` = ? AND `target` = ?",
+                    (NAME, TARGET),
+                )
+                .await?
+                .map(|r: (i64,)| r.0 != 0)
+                .context("the fence row is missing on MySQL")?,
+            Fam::Pg { client, schema } => client
+                .query_opt(
+                    &format!(
+                        "SELECT \"refreshed_at\" IS NOT NULL FROM {}.{} \
+                         WHERE \"name\" = $1 AND \"target\" = $2",
+                        pg::qid(schema.as_str()),
+                        pg::qid(STATE)
+                    ),
+                    &[&NAME.to_string(), &TARGET.to_string()],
+                )
+                .await?
+                .map(|r| r.get::<_, bool>(0))
+                .context("the fence row is missing on PostgreSQL")?,
+        })
+    }
+
+    let mut mysql = {
+        let mut fam = Fam::Mysql {
+            conn: &mut mysql_conn,
+            db: mysql_db.clone(),
+        };
+        fam.ensure().await.expect("the MySQL meta schema");
+        claim_status(&mut fam)
+            .await
+            .expect("claiming the MySQL status row");
+        fam
+    };
+    let mut pg = {
+        let mut fam = Fam::Pg {
+            client: &client,
+            schema: db.schema.clone(),
+        };
+        fam.ensure().await.expect("the PostgreSQL meta schema");
+        claim_status(&mut fam)
+            .await
+            .expect("claiming the PostgreSQL status row");
+        fam
+    };
+
+    // 1. A stale epoch (3, while the row holds 5) stamps nothing on either family.
+    mysql
+        .touch_refreshed_at(&[NAME.to_string()], 3)
+        .await
+        .expect("a stale-epoch touch on MySQL");
+    pg.touch_refreshed_at(&[NAME.to_string()], 3)
+        .await
+        .expect("a stale-epoch touch on PostgreSQL");
+    assert!(
+        !refreshed_set(&mut mysql)
+            .await
+            .expect("probing the MySQL row"),
+        "a stale-epoch touch stamped the MySQL row"
+    );
+    assert!(
+        !refreshed_set(&mut pg)
+            .await
+            .expect("probing the PostgreSQL row"),
+        "a stale-epoch touch stamped the PostgreSQL row"
+    );
+
+    // 2. The current epoch (5) stamps the row on both families.
+    mysql
+        .touch_refreshed_at(&[NAME.to_string()], EPOCH)
+        .await
+        .expect("a current-epoch touch on MySQL");
+    pg.touch_refreshed_at(&[NAME.to_string()], EPOCH)
+        .await
+        .expect("a current-epoch touch on PostgreSQL");
+    assert!(
+        refreshed_set(&mut mysql)
+            .await
+            .expect("probing the MySQL row"),
+        "the current-epoch touch did not stamp the MySQL row"
+    );
+    assert!(
+        refreshed_set(&mut pg)
+            .await
+            .expect("probing the PostgreSQL row"),
+        "the current-epoch touch did not stamp the PostgreSQL row"
+    );
+
+    drop_mysql_db(&mysql_base, &mysql_db).await;
+    pg::drop_dbs(std::slice::from_ref(&db))
+        .await
+        .expect("the fence database goes away");
 }
 
 // ---------------------------------------------------------------------------------------------
