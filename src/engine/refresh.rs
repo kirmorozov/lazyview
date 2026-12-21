@@ -1672,6 +1672,17 @@ impl Engine {
             }
             return Err(e).with_context(|| format!("target {t}"));
         }
+        // #580: the flush asked the leadership gate once before this write (`Engine::flush`); every
+        // statement of it asks again (`mv::Gate`), through the predicate the supervisor's write ops
+        // use, which reads the lease's deadline from the clock. A flush frozen in its read of the view
+        // or between its statements wakes with the gate already closed, before the beat task has run.
+        // One receiver clone per chunk and target, then a `watch` borrow and a clock read per
+        // statement: no round trip.
+        let leader = super::LeaderWriteGate {
+            state: self.leader_state.clone(),
+        };
+        let check = || supervisor::LeaderGate::check(&leader, t);
+        let gate = mv::Gate::new(&check);
         let target = self.targets.get_mut(t).unwrap();
         // The connect just ran, and the one arm of it that hands out a connection hands out the
         // server's answers with it ([`Target::writing`]): the inline apply's session and its
@@ -1681,7 +1692,7 @@ impl Engine {
             .expect("target_conn filled the write settings with the connection");
         let r = match tokio::time::timeout(
             timeout,
-            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics),
+            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics, gate),
         )
         .await
         {
