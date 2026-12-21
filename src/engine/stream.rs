@@ -1682,7 +1682,11 @@ impl Engine {
     }
 
     /// The engine's answer to a pgoutput `Truncate` (PR S3e): every view that reads one of the
-    /// relations it names takes the whole-view ask of a **refresh**.
+    /// relations it names takes the whole-view ask of a **refresh** — every maintained version of
+    /// it, the live one and the version being built alike (#856: the build's read ran at the
+    /// build's snapshot and cannot have seen this record, so its swap would install rows the
+    /// source removed; the ask is what takes them away again, see
+    /// [`Engine::postgres_truncate_mark`]).
     ///
     /// This is deliberately NOT the MySQL `Statement` arm's answer to a `TRUNCATE` statement
     /// ([`Engine::on_view_table_lost`] → a replan from the catalog and a `Replace` build): that arm
@@ -1709,6 +1713,10 @@ impl Engine {
             relations: Vec::with_capacity(rel_ids.len()),
             unnamed: 0,
         };
+        // The record's position: the mark carries it into each version's `since` (#856), the one
+        // rule the rows arm's [`Engine::mark_any`] keeps — the saved position never passes a change
+        // a version still owes — and without which a crash before the owed read loses the record.
+        let at = self.boundary.to_position();
         for &id in rel_ids {
             match reader.relation(id) {
                 Ok(t) => truncated.relations.push((t.schema.clone(), t.name.clone())),
@@ -1725,7 +1733,7 @@ impl Engine {
                 }
             }
         }
-        let marked = Self::postgres_truncate_mark(&mut self.slots, &truncated);
+        let marked = Self::postgres_truncate_mark(&mut self.slots, &truncated, &at);
         if marked.is_empty() {
             debug!(
                 relations = ?truncated.relations,
@@ -1744,30 +1752,58 @@ impl Engine {
 
     /// [`Engine::on_postgres_truncate`]'s decision over the slots, plain over them so the routing is
     /// testable without a server or a stream, the way [`Engine::view_table_hits`] and
-    /// [`Engine::apply_build_report`] are. Marks the whole view of every live, maintained version
-    /// that reads one of the emptied relations — or of every one of them when a relation could not
-    /// be named, which is the safe side of "something was emptied and I cannot say what": an extra
-    /// refresh costs one read, a view that still believes the emptied rows are there is wrong until
-    /// something else notices. Answers the marked views' names for the log line.
-    fn postgres_truncate_mark(slots: &mut [Slot], truncated: &Truncated) -> Vec<String> {
+    /// [`Engine::apply_build_report`] are. Marks the whole view of every maintained version that
+    /// reads one of the emptied relations — the live version and the version being built alike
+    /// (#856) — or of every one of them when a relation could not be named, which is the safe side
+    /// of "something was emptied and I cannot say what": an extra refresh costs one read, a view
+    /// that still believes the emptied rows are there is wrong until something else notices.
+    /// `at`, the record's position, goes into each marked version's `since` the way
+    /// [`Engine::mark_any`] puts a row's position there: the saved position does not pass what a
+    /// version still owes, so a restart before the owed read replays the record instead of losing
+    /// it. Answers the marked views' names for the log line — one per slot, whichever of its
+    /// versions the record reached.
+    fn postgres_truncate_mark(
+        slots: &mut [Slot],
+        truncated: &Truncated,
+        at: &Position,
+    ) -> Vec<String> {
         let mut marked = Vec::new();
         for s in slots.iter_mut() {
+            let reads = |plan: &ViewPlan| {
+                truncated.unnamed > 0
+                    || plan
+                        .tables
+                        .iter()
+                        .any(|t| truncated.relations.iter().any(|r| r == t))
+            };
+            let mut name: Option<String> = None;
             // A frozen version is not maintained (its schema changed under it, and the replan that
             // freeze scheduled replaces it); the ask would sit on a buffer no flush ever reads.
-            let Some(l) = s.live.as_mut().filter(|l| !l.frozen) else {
-                continue;
-            };
-            if truncated.unnamed == 0
-                && !l
-                    .plan
-                    .tables
-                    .iter()
-                    .any(|t| truncated.relations.iter().any(|r| r == t))
-            {
-                continue;
+            // The replacement that freeze scheduled is the slot's `next` below, and it is marked
+            // like every other build.
+            if let Some(l) = s.live.as_mut().filter(|l| !l.frozen && reads(&l.plan)) {
+                l.dirty.mark_all(&l.plan);
+                l.since.get_or_insert_with(|| at.clone());
+                name = Some(l.name.clone());
             }
-            l.dirty.mark_all(&l.plan);
-            marked.push(l.name.clone());
+            // #856: the version being built takes the same ask, because the swap would otherwise
+            // install what its read saw and nothing would ask again: the build's read ran at the
+            // exported snapshot, where the emptied rows were still committed, and pgoutput gives a
+            // `TRUNCATE` no per-row deletes that the rows feed could have buffered for it. The ask
+            // is read — it is not like the frozen version's: the N-03 catch-up answers a whole
+            // buffer on the shadow table before the swap (the `all` arm of
+            // [`crate::engine::catchup::BufferedCtx::prepare`], the whole-view cursor run), and a
+            // mark that arrives after the catch-up took the buffer rides back in `Buffered::rest`,
+            // is merged by [`Engine::finish_next`], and becomes the first flush's sweep after the
+            // swap. Either way the removed rows are gone once the swap is through.
+            if let Some(n) = s.next.as_mut().filter(|n| reads(&n.plan)) {
+                n.dirty.mark_all(&n.plan);
+                n.since.get_or_insert_with(|| at.clone());
+                name.get_or_insert_with(|| n.name.clone());
+            }
+            if let Some(name) = name {
+                marked.push(name);
+            }
         }
         marked
     }
@@ -1955,6 +1991,11 @@ impl Engine {
                                     }
                                 }
                             } else {
+                                // Never taken today: this arm sets `in_txn` first, and only
+                                // `end_txn` and a reconnect clear it, neither of which runs inside
+                                // it. Whoever makes it reachable must fence before the drain
+                                // (`flush_dedup`'s contract, as `swap_in_place` does).
+                                //
                                 // The registered reads would index moved columns: this map's
                                 // rows must not go to the core until the replace is delivered.
                                 // The queue holds only rows fed before the DDL - applicable
@@ -4679,17 +4720,22 @@ pub(super) mod tests {
 
     /// S3e: the routing a pgoutput `Truncate` gets. lv-super's ruling (2026-12-11) is that it is a
     /// **refresh**, never a rebuild: the record names relations and never a change of shape, so the
-    /// plan its views were built against is still the plan. What each live view owes is therefore
-    /// `ViewDirty::all` (the flush's bounded whole-view sweep) and NOT `ViewDirty::rebuild` (the
-    /// catalog re-plan and `Replace` build a MySQL `TRUNCATE` statement costs, and the counter
-    /// `full_rebuilds` counts). An engine runs against no PostgreSQL source until S5d-2/S2h, so
-    /// this is where that flatness is pinned; S5d-2's live leg asserts the counter itself.
+    /// plan its views were built against is still the plan. What each maintained version owes is
+    /// therefore `ViewDirty::all` (the flush's bounded whole-view sweep for a live one, the
+    /// catch-up's whole-view cursor for a build — see
+    /// [`Engine::postgres_truncate_mark`]) and NOT `ViewDirty::rebuild` (the catalog re-plan and
+    /// `Replace` build a MySQL `TRUNCATE` statement costs, and the counter `full_rebuilds` counts).
+    /// An engine runs against no PostgreSQL source until S5d-2/S2h, so this is where that flatness
+    /// is pinned; S5d-2's live leg asserts the counter itself.
     ///
     /// The three cases are the ones the ruling leaves open: the views the record names, a view of
-    /// the same shape that reads nothing it names, and a version that is not maintained (frozen, or
-    /// still being built), which must not collect an ask no flush will ever read.
+    /// the same shape that reads nothing it names — in either of its versions, the build of a view
+    /// that reads none of them collects no ask either (#856 marks builds, it does not mark
+    /// strangers) — and a version that is not maintained (frozen), which must not collect an ask
+    /// no flush will ever read.
     #[test]
     fn a_truncate_marks_the_views_that_read_the_relation_and_no_other() {
+        let at = pos("binlog.000001", 900);
         let items = Arc::new(plan("CREATE VIEW v_items AS SELECT i.id FROM items i"));
         let kinds = Arc::new(plan("CREATE VIEW v_kinds AS SELECT k.id FROM kinds k"));
         let both = Arc::new(plan(
@@ -4702,8 +4748,9 @@ pub(super) mod tests {
             // it. An ask here would sit on a buffer no flush reads.
             slot(Some(live(&kinds, true, None)), None),
             slot(Some(live(&both, false, None)), None),
-            // Being built: no live version at all.
-            slot(None, Some(next(&items, pos("binlog.000001", 4), None))),
+            // Being built, of a view the record does not name: #856 marks builds, but only the
+            // ones that read an emptied relation.
+            slot(None, Some(next(&kinds, pos("binlog.000001", 4), None))),
         ];
 
         let marked = Engine::postgres_truncate_mark(
@@ -4712,12 +4759,13 @@ pub(super) mod tests {
                 relations: vec![("db".to_string(), "items".to_string())],
                 unnamed: 0,
             },
+            &at,
         );
         assert_eq!(
             marked,
             vec![items.name.clone(), both.name.clone()],
-            "the two views that read `items`, in slot order: the third reads only `kinds`, the \
-             frozen one is not maintained, the fourth has no live version"
+            "the two views that read `items`, in slot order: the frozen one is not maintained \
+             and the fourth slot's build reads only `kinds`"
         );
         for (i, want) in [(0usize, true), (1, false), (2, true)] {
             let l = slots[i].live.as_ref().expect("the test's live version");
@@ -4727,10 +4775,130 @@ pub(super) mod tests {
                 "slot {i} was handed a rebuild: a TRUNCATE is a refresh (S3e's ruling)"
             );
         }
+        let n = slots[3].next.as_ref().expect("the test's build");
         assert!(
-            slots[3].live.is_none(),
-            "the version being built has no live state to dirty"
+            !n.dirty.all && !n.dirty.rebuild && n.since.is_none(),
+            "the build of a view that reads none of the emptied relations was dirtied: {:?}",
+            n.dirty.all
         );
+    }
+
+    /// #856: the routing the issue says was missing — the version being built. Its read ran at the
+    /// build's exported snapshot, so the `TRUNCATE` it missed cannot be recovered from the rows
+    /// feed (pgoutput prints a `TRUNCATE` no per-row delete): the swap would install rows the
+    /// source removed and, without this mark, nothing would ever ask again. The build therefore
+    /// takes the same `mark_all` the live version takes — never a rebuild — carried with the
+    /// record's position, which is what keeps the saved position behind a record the build still
+    /// owes (the rule `Version::since`/`Next::since` and [`Engine::mark_any`] keep for rows): a
+    /// crash before the owed whole read replays the record instead of losing it.
+    #[test]
+    fn a_truncate_during_a_build_marks_the_build_with_the_truncate_position() {
+        let at = pos("binlog.000001", 900);
+        let items = Arc::new(plan("CREATE VIEW v_items AS SELECT i.id FROM items i"));
+        let named = Truncated {
+            relations: vec![("db".to_string(), "items".to_string())],
+            unnamed: 0,
+        };
+
+        // The rebuild of a live view: the live table is refreshed, and the build that read the
+        // source before the `TRUNCATE` would undo that refresh at its swap. Both versions take
+        // the ask, and the slot answers the log line once.
+        let mut slots = vec![slot(
+            Some(live(&items, false, Some(pos("binlog.000001", 100)))),
+            Some(next(
+                &items,
+                pos("binlog.000001", 500),
+                Some(pos("binlog.000001", 600)),
+            )),
+        )];
+        let marked = Engine::postgres_truncate_mark(&mut slots, &named, &at);
+        assert_eq!(
+            marked,
+            vec![items.name.clone()],
+            "one entry for the view, not one per version"
+        );
+        let s = &slots[0];
+        let l = s.live.as_ref().expect("the test's live version");
+        assert!(l.dirty.all && !l.dirty.rebuild, "the live refresh");
+        assert_eq!(
+            l.since,
+            Some(pos("binlog.000001", 100)),
+            "an older owed position stands: the mark lowers `since`, never raises it"
+        );
+        let n = s.next.as_ref().expect("the test's build");
+        assert!(
+            n.dirty.all,
+            "the build got no ask: its swap would replace the refreshed table with one that \
+             still has the removed rows"
+        );
+        assert!(
+            !n.dirty.rebuild,
+            "the build was handed a rebuild: a TRUNCATE is a refresh for it too"
+        );
+        assert_eq!(
+            n.since,
+            Some(pos("binlog.000001", 600)),
+            "an older owed position stands here too"
+        );
+
+        // The first build: no live version at all, which is the case the issue says marked
+        // nothing. The mark alone is the difference between a wrong view forever and a whole
+        // re-read the catch-up runs on the shadow before the swap.
+        let mut slots = vec![slot(
+            None,
+            Some(next(&items, pos("binlog.000001", 500), None)),
+        )];
+        let marked = Engine::postgres_truncate_mark(&mut slots, &named, &at);
+        assert_eq!(marked, vec![items.name.clone()]);
+        let n = slots[0].next.as_ref().expect("the test's first build");
+        assert!(n.dirty.all && !n.dirty.rebuild);
+        assert_eq!(
+            n.since,
+            Some(at.clone()),
+            "a build that owed no position is pinned at the TRUNCATE's own"
+        );
+
+        // A frozen live version stays unmarked — but the replacement build the freeze scheduled
+        // takes the ask, so the freeze cannot hide the `TRUNCATE` from the version that replaces
+        // the frozen table.
+        let mut slots = vec![slot(
+            Some(live(&items, true, None)),
+            Some(next(&items, pos("binlog.000001", 500), None)),
+        )];
+        let marked = Engine::postgres_truncate_mark(&mut slots, &named, &at);
+        assert_eq!(marked, vec![items.name.clone()]);
+        let s = &slots[0];
+        assert!(
+            !s.live.as_ref().expect("the frozen version").dirty.all,
+            "the frozen version collected an ask no flush reads"
+        );
+        assert!(s.next.as_ref().expect("the replanned build").dirty.all);
+
+        // The unnamed relation is the safe side for builds as it is for live versions: a first
+        // build of a view reading nothing the record could name still owes the whole read.
+        let kinds = Arc::new(plan("CREATE VIEW v_kinds AS SELECT k.id FROM kinds k"));
+        let mut slots = vec![
+            slot(None, Some(next(&items, pos("binlog.000001", 4), None))),
+            slot(None, Some(next(&kinds, pos("binlog.000001", 4), None))),
+        ];
+        let marked = Engine::postgres_truncate_mark(
+            &mut slots,
+            &Truncated {
+                relations: Vec::new(),
+                unnamed: 1,
+            },
+            &at,
+        );
+        assert_eq!(
+            marked.len(),
+            2,
+            "every maintained version owes the safe read"
+        );
+        for (s, name) in slots.iter().zip([&items, &kinds]) {
+            let n = s.next.as_ref().expect("the test's build");
+            assert!(n.dirty.all, "{} owes the whole read", name.name);
+            assert_eq!(n.since, Some(at.clone()), "{}'s position", name.name);
+        }
     }
 
     /// A relation the stream cannot name — pgoutput describes a relation with its first row change
@@ -4740,6 +4908,7 @@ pub(super) mod tests {
     /// believes emptied rows are there is the only asymmetry worth paying for.
     #[test]
     fn a_relation_the_stream_cannot_name_marks_every_live_view() {
+        let at = pos("binlog.000001", 900);
         let items = Arc::new(plan("CREATE VIEW v_items AS SELECT i.id FROM items i"));
         let kinds = Arc::new(plan("CREATE VIEW v_kinds AS SELECT k.id FROM kinds k"));
         let mut slots = vec![
@@ -4753,6 +4922,7 @@ pub(super) mod tests {
                 relations: Vec::new(),
                 unnamed: 1,
             },
+            &at,
         );
         assert_eq!(
             marked,
@@ -4778,6 +4948,7 @@ pub(super) mod tests {
                 relations: vec![("db".to_string(), "items".to_string())],
                 unnamed: 1,
             },
+            &at,
         );
         assert_eq!(
             marked.len(),
@@ -4792,9 +4963,13 @@ pub(super) mod tests {
     /// relations it emptied.
     #[test]
     fn a_truncate_of_a_table_no_view_reads_marks_nothing() {
+        let at = pos("binlog.000001", 900);
         let items = Arc::new(plan("CREATE VIEW v_items AS SELECT i.id FROM items i"));
         let mut slots = vec![
-            slot(Some(live(&items, false, None)), None),
+            slot(
+                Some(live(&items, false, None)),
+                Some(next(&items, pos("binlog.000001", 4), None)),
+            ),
             slot(Some(live(&items, false, None)), None),
         ];
         let marked = Engine::postgres_truncate_mark(
@@ -4803,6 +4978,7 @@ pub(super) mod tests {
                 relations: vec![("db".to_string(), "kinds".to_string())],
                 unnamed: 0,
             },
+            &at,
         );
         assert!(marked.is_empty(), "no view reads `kinds`: {marked:?}");
         for s in &slots {
@@ -4812,6 +4988,12 @@ pub(super) mod tests {
                 "an unrelated TRUNCATE dirtied the view: {:?}",
                 l.dirty.all
             );
+            if let Some(n) = s.next.as_ref() {
+                assert!(
+                    !n.dirty.all && !n.dirty.rebuild && n.since.is_none(),
+                    "an unrelated TRUNCATE dirtied the version being built"
+                );
+            }
         }
     }
 
@@ -4982,6 +5164,473 @@ pub(super) mod tests {
                 vec![SessionVar::new("net_write_timeout", secs).expect("the engine's own name")],
                 "LAZYVIEW_NET_WRITE_TIMEOUT_MS={ms}: {why}",
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// #856, live on pg17/pg18/pg19: the one thing the lib tests above cannot say.
+//
+// They prove the routing over hand-built slots. What only a server answers is the *fact* the
+// routing rests on — that a build really can miss a `TRUNCATE`, and that the record the build
+// missed is on the stream it resumes from and names the table it was reading:
+//
+//   1. `ExportSession` exports the snapshot with the slot (the build's moment), and the build's
+//      `BuildRead` fetches its rows — three, the state at `consistent_point`;
+//   2. while that read's cursor is still open — the build is in flight — another session commits
+//      a row (an INSERT: row locks only, so it does not wait behind the read's ACCESS SHARE, and
+//      the read's snapshot cannot see it; committing it before the `TRUNCATE` is what makes
+//      pgoutput describe the relation to the stream, which a `Truncate` record never does). The
+//      read then ends, CLOSE and COMMIT, which is where #856 lives: `TRUNCATE` needs ACCESS
+//      EXCLUSIVE, so the statement asked *during* the read waits for it (measured while writing
+//      this leg — holding the cursor open across it just stalls the writer until `lock_timeout`),
+//      and the record lands in the window every build of any length occupies: after its read,
+//      before its swap;
+//   3. the build's own content is still the three rows the snapshot had, while the source now has
+//      one row — what the swap would have installed is wrong against the source, which is the
+//      issue's symptom, shown here rather than argued;
+//   4. `PgReader` from `consistent_point` delivers `PgItem::Truncate` for that statement, and its
+//      OIDs name exactly the build's table (so the routing is the *named* one, not the unnamed
+//      safe side — the row change of (2) is what made pgoutput describe the relation, the fact
+//      `src/pgsrc/stream.rs`'s `Truncate` doc documents);
+//   5. the whole re-read that the mark owes — the plan's own rendered read, run now at the
+//      current state — is the source's content: one row, `7`. That is what the owed sweep restores.
+//
+// Then the engine's answer, over a slot holding just that build: `postgres_truncate_mark` with
+// the names the stream gave must set the build's whole-view ask and pin its `since` at the
+// record's position, and must not set a rebuild (S3e's ruling: a TRUNCATE is a refresh). Before
+// the mark the build owes nothing at all — that is #856: the rows feed cannot deliver what
+// pgoutput never printed (a `TRUNCATE` record has no per-row deletes), and nothing else asked.
+//
+// The publication is created `WITH (publish = 'insert,update,delete,truncate')`: `pubtruncate` is
+// a pre-flight fact (`src/pgsrc/preflight.rs`), and without it the server sends no `Truncate`
+// record at all (`tests/pgsrc_items.rs` proves that refusal).
+//
+// Gated like every in-crate live leg: `LAZYVIEW_TEST_PG_DSNS` names the servers, and
+// `LAZYVIEW_TEST_REQUIRE_PG=1` turns a missing one into a failure (`crate::livetest`). CI runs it
+// as the `build-truncate` leg of integration-pgsrc (scripts/pgsrc-legs.d/), which is also why
+// `src/engine/stream.rs` names `pgsrc` in scripts/ci-cells.sh's map: #856 lived in this file and
+// no job this file selected could see it.
+// ---------------------------------------------------------------------------------------------
+#[cfg(all(test, feature = "service"))]
+mod live {
+    use super::*;
+    use crate::analyze::parse_definition;
+    use crate::catalog::TableInfo;
+    use crate::engine::slots::tests::{next, pos, slot};
+    use crate::engine::*;
+    use crate::livetest::{servers, Db, Server};
+    use crate::mv::{layout_from, MvCol};
+    use crate::pgsrc::build::{BuildRead, ExportSession};
+    use crate::pgsrc::catalog::load_table_pg;
+    use crate::pgsrc::slot::{slot_name, Slot};
+    use crate::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
+    use crate::pgsrc::transport::Options;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    /// How long one `next_item` may take before the leg calls the stream dead (the bound
+    /// `tests/pgsrc_items.rs` and `tests/pgsrc_build.rs` use; keepalives keep it well inside).
+    const RECV_WAIT: Duration = Duration::from_secs(15);
+    /// How long the whole stream may take to deliver what the leg committed.
+    const STREAM_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// A session of the leg's server, with the leg's schema on its `search_path`: the plan names
+    /// its table the way its operator wrote it (unqualified), and the build read resolves that
+    /// name the way any session of this server does (`tests/pgsrc_build.rs`'s reason for the same
+    /// setting on its own read sessions).
+    async fn session(server: &Server, schema: &str) -> tokio_postgres::Client {
+        let (client, conn) = tokio_postgres::connect(&server.dsn, tokio_postgres::NoTls)
+            .await
+            .expect("a session of the leg's server");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .batch_execute(&format!("SET search_path TO {schema}"))
+            .await
+            .expect("the leg's schema on the search_path");
+        client
+    }
+
+    /// The leg, on one server. Teardown happens before the asserts: a red must leave no slot
+    /// holding WAL and no publication behind on a shared server (the pgsrc convention).
+    async fn leg(server: &Server) {
+        let db = Db::new(server, "eng_trunc").await.unwrap();
+        let s = db.schema.clone();
+        let tbl = "lv_trunc_orders";
+        let publication = format!(
+            "lv_trunc_pub_{}_{}",
+            std::process::id(),
+            std::thread::current().name().map(|n| n.len()).unwrap_or(0)
+        );
+        let instance = "lv856";
+        let wal_slot = slot_name(instance);
+        db.exec(&[
+            format!("CREATE TABLE {s}.{tbl}(id bigint PRIMARY KEY, v text)"),
+            format!("INSERT INTO {s}.{tbl}(id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')"),
+            format!(
+                "CREATE PUBLICATION {publication} FOR TABLE {s}.{tbl} \
+                 WITH (publish = 'insert,update,delete,truncate')"
+            ),
+        ])
+        .await
+        .unwrap();
+
+        // The plan and the layout the build would really run: the source's own loader, the
+        // analyzer's own planner, `mv::layout_from`'s own layout. Nothing hand-written.
+        let src = load_table_pg(&db.client, &s, tbl)
+            .await
+            .expect("the leg's table as the loader reads it");
+        let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
+        cat.insert(
+            (src.schema.clone(), src.name.clone()),
+            Arc::new(src.clone()),
+        );
+        let def = parse_definition(&format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"))
+            .expect("the leg's view definition");
+        let plan = Arc::new(crate::analyzer::plan(&def, &s, &cat).expect("the leg's plan"));
+        assert_eq!(
+            plan.tables,
+            vec![(s.clone(), tbl.to_string())],
+            "the plan reads the one table this leg truncates"
+        );
+        let cols: Vec<MvCol> = ["id", "v"]
+            .iter()
+            .map(|n| {
+                let c = src
+                    .columns
+                    .iter()
+                    .find(|c| c.name == *n)
+                    .unwrap_or_else(|| panic!("the loader read no column {n:?}"));
+                MvCol {
+                    name: c.name.clone(),
+                    src_name: c.name.clone(),
+                    column_type: c.column_type.clone(),
+                    data_type: c.data_type.clone(),
+                    charset: c.charset.clone(),
+                    collation: c.collation.clone(),
+                    nullable: c.nullable,
+                }
+            })
+            .collect();
+        let layout = layout_from(&plan, cols).expect("the leg's layout");
+
+        // (1) the build's moment: the slot and the snapshot it exported.
+        let export = ExportSession::open(
+            &server.dsn,
+            &wal_slot,
+            &publication,
+            &Options {
+                connect_timeout: Duration::from_secs(10),
+                status_interval: Duration::from_millis(500),
+            },
+        )
+        .await
+        .expect("the export session");
+        let exported = export.export().await.expect("the export");
+        assert!(
+            exported.consistent_point > 0,
+            "{}: the slot answered its position",
+            server.flavor
+        );
+
+        // (2) the build read, open across everything that follows. The export session sits idle
+        // for the read's whole life (its next command would retire the snapshot).
+        let read_client = session(server, &s).await;
+        let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
+            .await
+            .expect("the build read on the exported snapshot");
+        let build_rows = read.next_chunk(100).await.expect("the build's rows");
+        assert_eq!(
+            build_rows.len(),
+            3,
+            "{}: the read sees the committed state of its snapshot, the three rows before the \
+             build was interrupted",
+            server.flavor
+        );
+
+        // (3) the mid-build row, on its own session while the read's cursor is still open: an
+        // INSERT takes row locks only, so it neither waits behind the read's ACCESS SHARE nor is
+        // seen by the read's snapshot, and it is the change that makes pgoutput describe the
+        // relation to the stream.
+        let writer = session(server, &s).await;
+        writer
+            .batch_execute(&format!(
+                "INSERT INTO {s}.{tbl}(id, v) VALUES (4, 'during')"
+            ))
+            .await
+            .expect("the mid-build row, committed while the build read was open");
+        // The read ends here — CLOSE and COMMIT — and the `TRUNCATE` follows at once: the window
+        // a build actually races in, after its read and before its swap. (Asked *during* the read
+        // it would wait: ACCESS SHARE against ACCESS EXCLUSIVE. That is why this leg does not hold
+        // the cursor across the statement, and it is the same ordering a running engine meets,
+        // where the read is what the swap waits for.)
+        read.finish().await.expect("the build read's cursor closes");
+        drop(read_client);
+        writer
+            .batch_execute(&format!(
+                "TRUNCATE TABLE {s}.{tbl}; \
+                 INSERT INTO {s}.{tbl}(id, v) VALUES (7, 'after')"
+            ))
+            .await
+            .expect("the TRUNCATE and the post-TRUNCATE row, after the read ended");
+        let current: Vec<String> = writer
+            .query(&format!("SELECT id::text FROM {s}.{tbl} ORDER BY id"), &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<_, Option<String>>(0).unwrap().unwrap())
+            .collect();
+        assert_eq!(
+            current,
+            vec!["7".to_string()],
+            "{}: the source right now has the post-TRUNCATE row alone",
+            server.flavor
+        );
+        drop(writer);
+
+        // (4) the stream the build resumes from: the record, and the name it belongs to.
+        let mut reader = PgReader::connect(&StreamConfig {
+            dsn: &server.dsn,
+            instance_id: instance,
+            publication: &publication,
+            connect_timeout: Duration::from_secs(10),
+            status_interval: Duration::from_millis(500),
+            resume_from: ResumeFrom::FirstStream,
+        })
+        .await
+        .expect("the stream of the slot the build exported");
+        let deadline = Instant::now() + STREAM_DEADLINE;
+        let mut record: Option<(Vec<u32>, String)> = None;
+        let mut row_before = false;
+        let mut commit_end = 0u64;
+        while Instant::now() < deadline && commit_end == 0 {
+            let item = tokio::time::timeout(RECV_WAIT, reader.next_item())
+                .await
+                .expect("an item within the recv bound")
+                .expect("the stream stays readable")
+                .expect("the server does not end the stream");
+            match item {
+                PgItem::Row {
+                    op: PgOp::Insert, ..
+                } => {
+                    if record.is_none() {
+                        row_before = true;
+                    }
+                }
+                PgItem::Truncate { rel_ids } => record = Some((rel_ids, String::new())),
+                PgItem::Commit { end, cursor } if record.is_some() => {
+                    record.as_mut().expect("checked").1 = cursor;
+                    commit_end = end;
+                }
+                _ => {}
+            }
+        }
+        let (rel_ids, cursor) = record.expect(
+            "the TRUNCATE record reaches the stream the build resumes from: the build's read \
+             covered the slot's point and the stream above it is what carries the record",
+        );
+        assert!(
+            row_before,
+            "{}: the mid-build row arrived before the record (pgoutput describes a relation with \
+             its first row change, never inside a Truncate record)",
+            server.flavor
+        );
+        assert!(
+            commit_end >= exported.consistent_point,
+            "{}: the record's transaction is above the point the build read covered",
+            server.flavor
+        );
+        // The names, from the stream's own cache: this is what `on_postgres_truncate` asks the
+        // reader for, and what `postgres_truncate_mark` routes on.
+        let relations: Vec<(String, String)> = rel_ids
+            .iter()
+            .map(|oid| {
+                let t = reader.table(*oid).unwrap_or_else(|e| {
+                    panic!(
+                        "{}: the stream names the relation it emptied: {e:#}",
+                        server.flavor
+                    )
+                });
+                (t.schema.clone(), t.name.clone())
+            })
+            .collect();
+        drop(reader);
+
+        // (5) what the owed whole read restores: the plan's own rendered read, run now at the
+        // current state — the statement the flush's sweep runs for a whole-view ask — is the
+        // source's content. The build's rows came from the snapshot; this is what the mark buys.
+        // Read here, before the teardown drops the leg's schema out from under it.
+        let sweep_sql = layout
+            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
+            .expect("the plan's PostgreSQL read");
+        let sweep_client = session(server, &s).await;
+        let swept: Vec<String> = sweep_client
+            .query(&sweep_sql, &[])
+            .await
+            .expect("the whole-view read the owed sweep runs")
+            .iter()
+            .map(|r| {
+                r.try_get::<_, Option<String>>(0)
+                    .unwrap()
+                    .unwrap_or_default()
+            })
+            .collect();
+        drop(sweep_client);
+
+        // Teardown, before the asserts: the export session, then the slot (WAL) and the
+        // publication, each on its own session. (The read closed above, where its end is part of
+        // the sequence this leg walks.)
+        drop(export);
+        let admin = session(server, "public").await;
+        let handle =
+            Slot::named(admin, &wal_slot).expect("the slot the build exported, to drop it");
+        let _ = handle.drop().await;
+        let admin = handle.into_client();
+        let _ = admin
+            .batch_execute(&format!("DROP PUBLICATION IF EXISTS {publication}"))
+            .await;
+        drop(admin);
+        db.cleanup().await;
+
+        // The build's own content, still the snapshot's three rows (the `BuildRead` above was the
+        // whole read, so this is the table its swap would have installed), and the source's one
+        // row: wrong against the source, which is the issue's symptom, and the two are not equal.
+        assert_ne!(
+            build_rows.len(),
+            current.len(),
+            "{}: the built content and the source must not agree here — the leg's point is that \
+             the swap on its own installs rows the source removed",
+            server.flavor
+        );
+        assert_eq!(
+            relations,
+            vec![(s.clone(), tbl.to_string())],
+            "{}: the record names the build's own table",
+            server.flavor
+        );
+
+        assert_eq!(
+            swept,
+            vec!["7".to_string()],
+            "{}: the whole re-read the mark owes reads the source as it is now",
+            server.flavor
+        );
+
+        // The engine's answer over a slot holding just that build. Before it: the build owes
+        // nothing, which is #856 — pgoutput printed no per-row deletes for the rows feed to
+        // buffer, and the mark that would have asked for a whole read never reached `next`.
+        let at = pos(&cursor, 0);
+        // The slot state comes from a blocking thread: the engine's test helpers hand a `Next` a
+        // task handle built on its own current-thread runtime (`slots::tests::idle_task`), which
+        // the sync lib tests build on a plain thread — the same environment here.
+        let (plan_a, at_a) = (plan.clone(), at.clone());
+        let mut slots = tokio::task::spawn_blocking(move || {
+            vec![slot(None, Some(next(&plan_a, at_a.clone(), None)))]
+        })
+        .await
+        .expect("the blocking thread built the slot");
+        let n = slots[0].next.as_ref().expect("the test's build");
+        assert!(
+            !n.dirty.all && !n.dirty.rebuild && n.since.is_none(),
+            "{}: a build whose source was truncated arrives owing nothing (that is the bug's \
+             other half: nothing else ever asks)",
+            server.flavor
+        );
+        let marked = Engine::postgres_truncate_mark(
+            &mut slots,
+            &Truncated {
+                relations: relations.clone(),
+                unnamed: 0,
+            },
+            &at,
+        );
+        assert_eq!(
+            marked,
+            vec![plan.name.clone()],
+            "{}: the view of the build the record emptied",
+            server.flavor
+        );
+        let n = slots[0].next.as_ref().expect("the test's build");
+        assert!(
+            n.dirty.all,
+            "{}: the build got no whole-view ask: its swap would install the three rows its \
+             snapshot had, into a source with one row",
+            server.flavor
+        );
+        assert!(
+            !n.dirty.rebuild,
+            "{}: a TRUNCATE is a refresh, for a build as for a live view (S3e's ruling)",
+            server.flavor
+        );
+        assert_eq!(
+            n.since,
+            Some(at.clone()),
+            "{}: the saved position does not pass the record the build still owes",
+            server.flavor
+        );
+
+        // And the same record against a view that reads none of it costs that build nothing: the
+        // leg's routing is the named one, not the safe side.
+        let other = Arc::new(plan_of(server, "v_trunc_other", "lv_trunc_kinds").await);
+        let (other_a, at_a) = (other.clone(), at.clone());
+        let mut slots = tokio::task::spawn_blocking(move || {
+            vec![slot(None, Some(next(&other_a, at_a.clone(), None)))]
+        })
+        .await
+        .expect("the blocking thread built the second slot");
+        let marked = Engine::postgres_truncate_mark(
+            &mut slots,
+            &Truncated {
+                relations,
+                unnamed: 0,
+            },
+            &at,
+        );
+        assert!(
+            marked.is_empty() && !slots[0].next.as_ref().unwrap().dirty.all,
+            "{}: a build of a view that reads none of the emptied relations owes no sweep",
+            server.flavor
+        );
+    }
+
+    /// A second view, over a table this leg never touches (the routing's "no other" side needs a
+    /// real plan over a real catalog too, not a hand-built one).
+    async fn plan_of(server: &Server, view: &str, tbl: &str) -> ViewPlan {
+        let db = Db::new(server, "eng_trunc2").await.unwrap();
+        let s = db.schema.clone();
+        db.exec(&[format!("CREATE TABLE {s}.{tbl}(id bigint PRIMARY KEY)")])
+            .await
+            .unwrap();
+        let src = load_table_pg(&db.client, &s, tbl)
+            .await
+            .expect("the leg's second table");
+        let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
+        cat.insert(
+            (src.schema.clone(), src.name.clone()),
+            Arc::new(src.clone()),
+        );
+        let def = parse_definition(&format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"))
+            .expect("the leg's second definition");
+        let plan = crate::analyzer::plan(&def, &s, &cat).expect("the leg's second plan");
+        assert_eq!(plan.tables, vec![(s, tbl.to_string())]);
+        db.cleanup().await;
+        plan
+    }
+
+    /// #856 live: a `TRUNCATE` committed while the first build's read is open is invisible to that
+    /// read, is on the stream the build resumes from, names the build's table, and is what the
+    /// build's whole-view ask is for. See this module's header for the whole sequence.
+    #[tokio::test]
+    async fn a_truncate_during_a_build_reaches_the_build_and_its_whole_read_restores_the_source() {
+        const TEST: &str =
+            "a_truncate_during_a_build_reaches_the_build_and_its_whole_read_restores_the_source";
+        let Some(servers) = servers(TEST) else {
+            return;
+        };
+        for server in &servers {
+            leg(server).await;
         }
     }
 }
