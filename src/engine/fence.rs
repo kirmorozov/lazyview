@@ -38,7 +38,14 @@ impl LeaderState {
     /// Whether the lock answered its last beat: writes are allowed and no beat has gone unanswered
     /// since (#938).
     pub(super) fn confirmed(&self) -> bool {
-        self.allows_writes() && matches!(self, LeaderState::Active { confirmed: true, .. })
+        self.allows_writes()
+            && matches!(
+                self,
+                LeaderState::Active {
+                    confirmed: true,
+                    ..
+                }
+            )
     }
 }
 
@@ -1530,6 +1537,7 @@ pub(super) mod lock_task_tests {
         );
         let state = (*rx.borrow()).clone();
         let states = std::mem::take(&mut *published.lock().unwrap());
+        let at_rejoin = std::mem::take(&mut *at_rejoin.lock().unwrap());
         let released = released.lock().unwrap().take();
         Run {
             state,
@@ -1539,7 +1547,7 @@ pub(super) mod lock_task_tests {
             fences: stops.load(Ordering::Relaxed),
             published: states,
             released: released.expect("the task's end drops the session"),
-            at_rejoin: std::mem::take(&mut *at_rejoin.lock().unwrap()),
+            at_rejoin,
         }
     }
 
@@ -1946,7 +1954,15 @@ pub(super) mod lock_task_tests {
     /// confirm the lock, so a catch-up paid in between would be paid again.
     #[test]
     pub(crate) fn an_unanswered_beat_leaves_the_lock_unconfirmed_until_one_answers() {
-        let confirmed = |s: &LeaderState| matches!(s, LeaderState::Active { confirmed: true, .. });
+        let confirmed = |s: &LeaderState| {
+            matches!(
+                s,
+                LeaderState::Active {
+                    confirmed: true,
+                    ..
+                }
+            )
+        };
         // A blip: the rejoin answers at once.
         let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
         assert_eq!(
@@ -1955,7 +1971,11 @@ pub(super) mod lock_task_tests {
             "at the rejoin: writes allowed, the lock not confirmed"
         );
         assert_eq!(r.published, Vec::new(), "no gate's verdict changed");
-        assert!(confirmed(&r.state), "the rejoin confirmed it: {:?}", r.state);
+        assert!(
+            confirmed(&r.state),
+            "the rejoin confirmed it: {:?}",
+            r.state
+        );
         // A lock server that is away: unconfirmed with the gates open, then closed, then confirmed
         // by the beat that answers.
         let r = drive(
@@ -1968,7 +1988,11 @@ pub(super) mod lock_task_tests {
             "the first rejoin within the proof, the second after it"
         );
         assert_eq!(verdicts(&r.published), ["uncertain", "active"]);
-        assert!(confirmed(&r.state), "the answered beat confirmed it: {:?}", r.state);
+        assert!(
+            confirmed(&r.state),
+            "the answered beat confirmed it: {:?}",
+            r.state
+        );
     }
 
     /// A single unanswered beat is not two: one blip and a rejoin on the same epoch never closes a
