@@ -1521,8 +1521,7 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                          wsrep branch returns before the gtid_strict_mode check, and the member's \
                          fence (wsrep_sync_wait + gtid_covers) does not read that variable \
                          (measured 09:25Z, lvt_re_preflight_vanpit: with gtid_strict_mode = OFF \
-                         the probe answered and both views built)"
-                            .to_string(),
+                         the probe answered and both views built)",
                     );
                     return Ok(());
                 }
