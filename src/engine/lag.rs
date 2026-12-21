@@ -789,9 +789,10 @@ pub(super) fn a_refresh_slot_is_coming(
         return false;
     };
     slots.iter().find(|s| s.def_id == def_id).is_some_and(|s| {
-        s.live.as_ref().is_some_and(|l| {
-            !l.frozen && waits_for_refresh_slot(l)
-        }) && full_due_of(s, full_refresh_interval).is_some_and(|due| due > now)
+        s.live
+            .as_ref()
+            .is_some_and(|l| !l.frozen && waits_for_refresh_slot(l))
+            && full_due_of(s, full_refresh_interval).is_some_and(|due| due > now)
     })
 }
 
@@ -3869,7 +3870,10 @@ pub(super) mod tests {
 
         // (c) An incremental view with neither `all` nor `rebuild`: no slot holds it, its 30 s
         // run from the first look, unchanged.
-        let slots = [at_t0(slot(Some(live(&incremental, false, held_at())), None))];
+        let slots = [at_t0(slot(
+            Some(live(&incremental, false, held_at())),
+            None,
+        ))];
         assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
 
         // (d) An incremental view with `dirty.rebuild` inside its interval: the flush waits for
