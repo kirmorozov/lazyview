@@ -1024,9 +1024,10 @@ pub(crate) fn session_setup(
 
 /// Applies [`session_setup`] to a fresh connection — the pool's `setup` of PR T5 runs the same
 /// statements. The direct connection applies them inside [`PgConn`]::connect. Unreachable in
-/// this PR through the MySQL-typed dispatch of `crate::target::init_session`.
+/// this PR through the MySQL-typed dispatch of `crate::target::init_session`; the dispatch
+/// arms that name PostgreSQL go through [`PgConn`] directly instead.
 pub(crate) async fn init_session(_conn: &mut Conn, _lock_wait_s: u64) -> Result<()> {
-    unreachable!("the PostgreSQL pool lands in PR T5")
+    bail!("PostgreSQL session setup does not run on a MySQL connection; use PgConn::connect")
 }
 
 /// [`WriteOpts`] from `server_version_num` (no packet cap, `Upsert::OnConflict`). The engine's
@@ -1038,7 +1039,7 @@ pub(crate) async fn write_opts(
     _batch_rows: usize,
     _batch_bytes: usize,
 ) -> Result<WriteOpts> {
-    unreachable!("the engine reads PostgreSQL WriteOpts from the PgConn")
+    bail!("PostgreSQL write opts are read from PgConn, not from a MySQL connection")
 }
 
 // ---------------------------------------------------------------------------
