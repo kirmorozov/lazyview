@@ -1664,6 +1664,13 @@ pub async fn delete_stale_state<'a>(
 /// asks its leadership gate (`engine::fence::leader_holds`) before it issues this; the epoch is
 /// the backstop for the touch already on the wire when the gate closed, exactly as it is for a
 /// save.
+///
+/// Cost (guard R3): both arms are O(names) — the MySQL arm builds `vec!["?"; names.len()]` and
+/// maps over `names` for the placeholders and args, the Postgres arm clones `names.to_vec()` for
+/// the `= ANY($3::text[])` parameter; each call issues exactly one statement. The engine calls
+/// this at most once per 10s per flush when the drained `self.refreshed` list is non-empty
+/// (src/engine/flush.rs, gated by `last_touch.elapsed() >= 10s`), so the per-flush cost is
+/// bounded by the number of targets refreshed in that flush.
 pub async fn touch_refreshed<'a>(
     conn: impl Into<MetaConn<'a>>,
     names: &[String],
