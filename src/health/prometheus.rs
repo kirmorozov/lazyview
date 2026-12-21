@@ -420,6 +420,27 @@ mod tests {
         assert_eq!(m.build_writes_in_flight(), 0);
     }
 
+    /// #591: the read endpoint's consecutive-refusal gauge is labeled by endpoint, follows the
+    /// streak, and remains visible at zero after recovery.
+    #[test]
+    fn read_endpoint_refusals_render_and_reset() {
+        let m = Metrics::default();
+        let refused = m.read_endpoint("reader:3306");
+        assert!(refused.refused());
+        assert!(!refused.refused());
+        let text = prometheus(&m, &healthy(), &Settings::default());
+        assert!(
+            text.contains("lazyview_read_refused{endpoint=\"reader:3306\"} 2"),
+            "{text}"
+        );
+        assert!(refused.answered().is_some());
+        let text = prometheus(&m, &healthy(), &Settings::default());
+        assert!(
+            text.contains("lazyview_read_refused{endpoint=\"reader:3306\"} 0"),
+            "{text}"
+        );
+    }
+
     /// Every kind reaches the text an operator scrapes, and each on its own row (review R-7.2): a
     /// kind that counts but never renders is decoration, so this asserts the rows and the numbers of
     /// two kinds charged differently — and that the number is what the counter holds *now*, not a

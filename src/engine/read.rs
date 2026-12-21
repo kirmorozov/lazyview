@@ -177,8 +177,8 @@ pub(super) async fn wait_for_read_position(
                  is caught up by its provider, not by a replica applier: check the member with \
                  `SHOW STATUS LIKE 'wsrep_last_committed'` and the writer's own binlog)",
             )),
-            Err(e) if binlog::is_transient(&e) => Err(e),
-            Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
+            Err(e) if server_gone(&e) => Err(e),
+            Err(e) => Err(lag_error(endpoint, target, bound_ms).context(e)),
         };
     }
     // One question, asked of the flavor: `WAIT_FOR_EXECUTED_GTID_SET` with this operator cap on the
@@ -193,8 +193,8 @@ pub(super) async fn wait_for_read_position(
         ))),
         Ok(_) => Err(lag_error(endpoint, target, bound_ms)
             .context("the wait answered NULL (GTID state unreadable on the read endpoint)")),
-        Err(e) if binlog::is_transient(&e) => Err(e),
-        Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
+        Err(e) if server_gone(&e) => Err(e),
+        Err(e) => Err(lag_error(endpoint, target, bound_ms).context(e)),
     }
 }
 
@@ -220,6 +220,10 @@ impl Engine {
 
     /// One timed wait on the read connection for the given position. The transient heal rides
     /// the engine's policy (`heal_src`), as the writer fence's does.
+    ///
+    /// Cost: O(1) per completed ask — one lock of `ReadEndpointRefusals`, one counter update, and
+    /// conditional logging bounded to one WARN per streak; no allocation. Held turns return before
+    /// that update and send no statement. This runs at every item boundary through the flush fence.
     pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
         // One ask per position per batch window. A wait that comes back failed for this same
         // position cannot be answered sooner by asking again: the reader has not applied more in
