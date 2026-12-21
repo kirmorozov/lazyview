@@ -434,9 +434,9 @@ fn fetch_sql(cursor: &str, rows: usize) -> String {
 /// `FETCH FORWARD 0` and a cursor that has run out answer with the same thing — no rows — and the
 /// read has no other way to tell the two apart. A caller whose chunk size came from a configuration
 /// that permitted `0` would therefore watch a build finish having read nothing, with no error
-/// anywhere: the rows are not missing, they were never asked for. [`Self::new`] validates the
-/// count at the public API boundary, where the refusal can say what `0` would have been mistaken
-/// for.
+/// anywhere: the rows are not missing, they were never asked for. Carrying the count as a
+/// [`NonZeroUsize`] makes that state unrepresentable, and [`Self::new`] is the one place a number
+/// becomes a request, where the refusal can say what `0` would have been mistaken for.
 ///
 /// The engine's own chunk size cannot be `0` today either: `src/config.rs` refuses
 /// `LAZYVIEW_QUERY_CHUNK=0` when it reads the setting, so a service with that value never starts.
@@ -552,10 +552,9 @@ impl<'c> BuildRead<'c> {
     /// the layout's names for the operator's benefit, never the key anything is looked up by
     /// (two projection items may share a label).
     ///
-    /// A read that has run out says so, and stays said; asking for nothing is refused rather than
-    /// being mistaken for the end of the read.
-    pub async fn next_chunk(&mut self, rows: usize) -> Result<Vec<Vec<Value>>> {
-        let rows = ChunkRows::new(rows)?;
+    /// A read that has run out says so, and stays said; asking for nothing is not how that is
+    /// said, which is what [`ChunkRows`] is for.
+    pub async fn next_chunk(&mut self, rows: ChunkRows) -> Result<Vec<Vec<Value>>> {
         if self.exhausted {
             return Ok(Vec::new());
         }
@@ -630,7 +629,7 @@ mod tests {
     /// A chunk of `0` is refused where the count becomes a request, not where the cursor is asked.
     /// The two answers a read gives — "nothing this time" and "there is nothing left" — are the same
     /// bytes, so a caller that asked for 0 rows would have no way to tell that its build read
-    /// nothing; the constructor is the single validation point for the public API.
+    /// nothing; the type is what makes the question unaskable.
     #[test]
     fn a_chunk_of_zero_rows_is_refused_where_it_is_made() {
         assert_eq!(
