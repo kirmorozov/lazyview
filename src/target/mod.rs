@@ -643,6 +643,42 @@ pub(crate) fn create_table_sql(
     }
 }
 
+/// What a view's definition can do to give its table a key (owner ruling of 2026-12-22): the
+/// advice of the WARN every view without one gets, and of a refusal ([`KeyRefused`]).
+pub(crate) const HOW_TO_KEY: &str = "select the source key of a single keyed table, or GROUP BY \
+     / DISTINCT the columns its rows are unique by; it may then also declare that key (PRIMARY KEY)";
+
+/// Whether the layout gives the view's table a PRIMARY KEY of its own: the key the view derives (a
+/// unit made of its source keys, its GROUP BY, its DISTINCT) or declares, as [`unit_index`] renders
+/// it. The answer is the view's, not one target's: every target of a view shares the layout's key
+/// budget and with it the widths [`unit_index`] reads (`KeyPlan::part`).
+pub(crate) fn has_primary_key(layout: &Layout) -> bool {
+    let plan = KeyPlan::for_layout(layout, Kind::from_key_budget(layout.key_budget));
+    matches!(unit_index(layout, &plan), Some((true, _)))
+}
+
+/// A view whose table has no primary key of its own, refused on a target that requires one and
+/// cannot add its own (#570, #945, owner ruling of 2026-12-22): the message names the view, the
+/// setting and the fix. The view is not built on that target, and the engine does not try again
+/// until the definition changes or a rebuild is asked for: what is missing is the operator's to
+/// give, so a retry would only repeat the same refusal (owner 2026-12-04: a user mistake is one
+/// ERROR line, and lazyview carries on).
+#[derive(Debug)]
+pub(crate) struct KeyRefused(pub(crate) String);
+
+impl std::fmt::Display for KeyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeyRefused {}
+
+/// Whether `e` is (or carries, under context) a [`KeyRefused`].
+pub(crate) fn is_key_refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<KeyRefused>().is_some())
+}
+
 /// Whether an existing table's columns are the layout's.
 pub(crate) fn layout_matches(kind: Kind, layout: &Layout, existing: &[(String, String)]) -> bool {
     match kind {

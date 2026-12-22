@@ -565,6 +565,10 @@ struct Slot {
     rebuild_ack: Option<u64>,
     /// Hash of the definition whose planning timed out: not planned again until it changes.
     plan_timed_out: Option<String>,
+    /// Hash of the definition every target refused for want of a primary key
+    /// ([`crate::target::KeyRefused`], #570, #945): not built again until it changes or a rebuild
+    /// is asked for.
+    key_refused: Option<String>,
     /// Refresh results and builds since the last hand-over to `/stats` (see `publish_stats`).
     stats: crate::stats::Flush,
     /// The source clock (`BinlogReader::event_ts`) of the newest change this view has applied:

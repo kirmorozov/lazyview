@@ -1131,14 +1131,24 @@ impl Engine {
             n.targets.retain(|x| *x != t);
             if n.partial || !n.targets.is_empty() || n.swapped.contains(&t) {
                 let plan = n.plan.clone();
-                // A maintained Full-mode target that failed the build lags (its own
-                // whole-view refresh catches it up) instead of becoming a `Down` target
-                // that `retry_down` rebuilds onto through the fault (#214).
-                if !self.lag_after_build_fail(i, &t, &plan) {
+                if target::is_key_refused(&e) {
+                    // #570, #945: what is missing is the operator's to give; never retried.
+                    self.target_refused(i, &n.name, &t, Some(&plan), &e).await;
+                } else if !self.lag_after_build_fail(i, &t, &plan) {
+                    // A maintained Full-mode target that failed the build lags (its own
+                    // whole-view refresh catches it up) instead of becoming a `Down` target
+                    // that `retry_down` rebuilds onto through the fault (#214).
                     self.target_down(i, &n.name, &t, Some(&plan), &e).await;
                 }
             }
-            first_err.get_or_insert(e);
+            // The view's error is a refusal only when every target refused (#570, #945): any
+            // other failure keeps the retry it always had.
+            if first_err
+                .as_ref()
+                .is_none_or(|f| target::is_key_refused(f) && !target::is_key_refused(&e))
+            {
+                first_err = Some(e);
+            }
         }
         if n.targets.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to build on"));
@@ -2624,6 +2634,22 @@ fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()>
     Ok(())
 }
 
+/// The start of the WARN a view whose table gets no primary key earns ([`build_task`]); the soak's
+/// WARN rule expects it (`tests/common/soakcheck.rs`, `EXPECTED_WARNS`).
+pub(crate) const NO_KEY_WARN: &str = "the view's table gets no primary key";
+
+/// Whether this process says the line `key` names for the first time: the lines owed once per view
+/// per process, never once per build (owner ruling of 2026-12-22) — the no-key WARN and a target's
+/// [`target::KeyRefused`] ERROR. One insert into a small set per build of such a view, never on
+/// the event path.
+fn first_time(key: &str) -> bool {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    SAID.lock()
+        .map(|mut said| said.insert(key.to_string()))
+        .unwrap_or(true)
+}
+
 pub(super) async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -2720,6 +2746,15 @@ pub(super) async fn build_task(
             None => (None, None),
         };
         layout.decl_pk = decl_pk;
+        // Owner ruling of 2026-12-22: a view whose table gets no primary key (no key derived from
+        // its source keys, GROUP BY or DISTINCT, none declared) is told so, on every target and
+        // whatever the target requires, once per view per process (#570, #945).
+        if !target::has_primary_key(&layout) && first_time(&format!("no-key\0{name}")) {
+            warn!(view = %name, "{NO_KEY_WARN}: lazyview cannot derive one from the view and the \
+                view declares none. Give it one: {}. A target that requires a primary key gets the \
+                server's generated invisible one for the table where the server has it, and \
+                refuses the view where it has not", target::HOW_TO_KEY);
+        }
         if let Some(r) = pk_refused {
             for s in &targets {
                 refused.push((s.target.clone(), r.clone()));
@@ -3020,7 +3055,13 @@ pub(super) async fn build_task(
         Err(e) => warn!(view = %name, "build failed: {e:#}"),
         Ok(b) => {
             for (t, e) in &b.failed {
-                warn!(view = %name, target = %t, "build failed on this target: {e:#}");
+                if !target::is_key_refused(e) {
+                    warn!(view = %name, target = %t, "build failed on this target: {e:#}");
+                } else if first_time(&format!("key-refused\0{name}\0{t}")) {
+                    // The refusal's one line (#570, #945): the engine does not try it again
+                    // ([`Engine::next_failed`], [`Engine::target_refused`]).
+                    error!(view = %name, target = %t, "{e:#}");
+                }
             }
         }
     }

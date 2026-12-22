@@ -1796,6 +1796,7 @@ impl Engine {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            key_refused: None,
             stats: Default::default(),
             applied_ts: 0,
         });

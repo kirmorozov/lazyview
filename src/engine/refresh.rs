@@ -104,6 +104,25 @@ impl Engine {
             .await;
     }
 
+    /// A target that refuses the view's table for want of a primary key ([`target::KeyRefused`],
+    /// #570, #945): state `error` there with the reason, and no retry — the build said the one
+    /// ERROR, and what is missing is the operator's to give (a key in the definition, a grant, a
+    /// server setting). A new definition or a requested rebuild builds the view there again.
+    pub(super) async fn target_refused(
+        &mut self,
+        i: usize,
+        name: &str,
+        t: &str,
+        plan: Option<&ViewPlan>,
+        e: &anyhow::Error,
+    ) {
+        self.slots[i].down.remove(t);
+        let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
+        let msg = format!("{e:#}");
+        self.set_state(name, t, id, &hash, plan, "error", Some(&msg))
+            .await;
+    }
+
     /// Retries the targets a view could not be built on at all: each is asked first, and the one
     /// that answers gets its table by a partial build ([`Self::ask_target`], #789). A target that was
     /// maintained and went down keeps its keys in `Lag` and is caught up by `retry_lag` instead.
@@ -179,7 +198,9 @@ impl Engine {
             // Only some targets of an otherwise live view: those are retried on their own.
             let plan = n.plan.clone();
             for t in &n.targets {
-                if !self.lag_after_build_fail(i, t, &plan) {
+                if target::is_key_refused(&e) {
+                    self.target_refused(i, &n.name, t, Some(&plan), &e).await;
+                } else if !self.lag_after_build_fail(i, t, &plan) {
                     self.target_down(i, &n.name, t, Some(&plan), &e).await;
                 }
             }
@@ -192,6 +213,15 @@ impl Engine {
             .map(|l| l.frozen)
             .unwrap_or(false);
         self.rebuild_routes();
+        if target::is_key_refused(&e) {
+            // #570, #945: every target refused the view's table for want of a primary key. The
+            // build said the one ERROR (`build_task`); the view is in `error` on its targets and is
+            // not tried again until its definition changes or a rebuild is asked for
+            // (`replan_slot`): what is missing is the operator's to give.
+            self.slots[i].key_refused = Some(self.slots[i].hash.clone());
+            self.mark_slot_error(i, format!("{e:#}")).await;
+            return;
+        }
         if self.retry_is_enough(i, &e) {
             // The retry is what this view is still waiting for, so the floor the failed build held
             // at its read stays where it was until a build started at or after it swaps in

@@ -618,6 +618,12 @@ impl Engine {
             debug!(view = %self.slots[i].name, "not re-planned: planning timed out before");
             return Ok(());
         }
+        // Its targets refused its table for want of a primary key (#570, #945): not again until
+        // the definition changes or a rebuild is asked for.
+        if self.slots[i].key_refused.as_ref() == Some(&self.slots[i].hash) {
+            debug!(view = %self.slots[i].name, "not re-planned: its targets refused it for want of a primary key");
+            return Ok(());
+        }
         if !freeze {
             // Upstream data replaced / retry of a failed build: if a build is already running,
             // let it finish and re-plan once more afterwards instead of restarting it.
