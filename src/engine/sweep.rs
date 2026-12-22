@@ -657,10 +657,7 @@ impl Engine {
                     let fresh = self.caps.fresh_snapshot;
                     let rows = self
                         .src
-                        .run(async |c| {
-                            mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh)
-                                .await
-                        })
+                        .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                         .await?;
                     work.source_queries += 1;
                     sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
@@ -693,9 +690,7 @@ impl Engine {
                     let fresh = self.caps.fresh_snapshot;
                     let gone = match self
                         .src
-                        .run(async |c| {
-                            mv::vanished(c, plan, layout, &chunk, &self.metrics, fresh).await
-                        })
+                        .vanished(plan, layout, &chunk, &self.metrics, fresh)
                         .await?
                     {
                         mv::Vanished::Keys(k) => k,
@@ -706,17 +701,7 @@ impl Engine {
                             work.source_queries += 1;
                             let rows = self
                                 .src
-                                .run(async |c| {
-                                    mv::read_source(
-                                        c,
-                                        plan,
-                                        layout,
-                                        Some(&chunk),
-                                        &self.metrics,
-                                        fresh,
-                                    )
-                                    .await
-                                })
+                                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                                 .await?;
                             sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
                             let new = mv::prepare(layout, rows);

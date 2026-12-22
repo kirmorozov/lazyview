@@ -491,6 +491,7 @@ fn m1_crash_loop_each_kill_lands_during_the_previous_recovery() {
 
 #[test]
 fn m2_pull_the_plug_sigstop_takeover() {
+    let _one = toxi::exclusive();
     sigstop_takeover(false);
 }
 
@@ -1038,6 +1039,7 @@ fn m2_touch_refreshed_matches_no_row() {
 
 #[test]
 fn m2_lost_answer_ends_the_statement() {
+    let _one = toxi::exclusive();
     scenario("m2_lost_answer_ends_the_statement", |ctx| async move {
         let seed = ctx.sub_seed("m2la");
         let (db, views) = setup(&ctx, "rec_m2la", seed, true).await?;

@@ -61,11 +61,13 @@ use crate::engine::read::{
 };
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::MAX_FILTER_PARAMS;
-use crate::engine::{Buffered, BuildDone, BuildReport, Built, Engine, PendingRefresh, Refreshed};
+use crate::engine::{
+    Buffered, BuildDone, BuildReport, Built, Engine, PendingRefresh, Refreshed, ServerSettings,
+};
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
-use crate::mv::{self, Layout};
+use crate::mv::Layout;
 use crate::source::SourceCaps;
 use crate::supervisor::{self, Supervisor};
 use crate::target::{self, MvFilter};
@@ -79,19 +81,19 @@ use tracing::{debug, warn};
 /// One pending target of the catch-up: what it takes to dial its own session for the reads
 /// of the lookups (the materialized shadow rows), and what the supervisor's job needs.
 ///
-/// `write` and `sql_mode` are not the task's to guess at: they are answers of the target's
-/// server, read by `Engine::target_conn` while it connects, so `start_buffered` dials the
-/// target on the engine's own connect path before it copies this out of `Engine::targets`
-/// (a copy taken from a target the engine never dialled has neither, and
-/// the run failed it with "has no write settings" — the twin's drift the inline apply could
-/// not have, because it read them itself, after connecting).
+/// `settings` is not the task's to guess at: it is the answer of the target's server, read by
+/// `Engine::target_conn` while it connects, so `start_buffered` dials the target on the engine's
+/// own connect path and takes the answers from that connect ([`Engine::dial_settings`]) — a copy
+/// taken from a target the engine never dialled had neither, and the run failed it with "has no
+/// write settings" (the twin's drift the inline apply could not have, because it read them itself,
+/// after connecting). Being the connect's own return value, the field is no `Option`: this run has
+/// read them or it never came into being.
 struct BufferedTarget {
     name: String,
     kind: target::Kind,
     schema: String,
     opts: target::Opts,
-    write: Option<mv::WriteOpts>,
-    sql_mode: Option<String>,
+    settings: ServerSettings,
     /// The session, once dialled ([`BufferedCtx::dial`]): by the first materialized read that
     /// asks this target, or by the job's own dial when no read asked it. The engine's own write
     /// session is not used here: the task's reads outlive any single round trip of the loop, and
@@ -211,9 +213,9 @@ impl Engine {
     /// version of its own to read here -- and parks it with the handle this returns, which is
     /// what a round that finds the task over without a report acts on.
     ///
-    /// The pending targets are dialled here first, on [`Engine::target_conn`], before the task's
-    /// copy of them is taken: `Target::write` and `Target::sql_mode` come from the target's
-    /// server, and only the connect reads them. That is the one connect per target the inline
+    /// The pending targets are dialled here first, on [`Engine::dial_settings`], which also answers
+    /// with the two things the connect read from the target's server (`ServerSettings`): only a
+    /// connect reads them. That is the one connect per target the inline
     /// apply already paid inside `prepare_refresh(connect: true)` — and the engine's own write
     /// session, so it stays dialled for every later refresh of that target: a catch-up never
     /// pays it per event. A target this cannot dial goes to the run as one it failed on
@@ -238,22 +240,24 @@ impl Engine {
             // `target_conn` names the target the way every write path does; one the engine does
             // not have at all is not this run's to dial, and is reported like an unreachable one.
             let r = if self.targets.contains_key(t.as_str()) {
-                self.target_conn(t).await.map(|_| ())
+                self.dial_settings(t).await
             } else {
                 Err(anyhow!("unknown target"))
             };
-            if let Err(e) = r {
-                dial_failed.push((t.clone(), e));
-                continue;
-            }
+            let settings = match r {
+                Ok(s) => s,
+                Err(e) => {
+                    dial_failed.push((t.clone(), e));
+                    continue;
+                }
+            };
             let td = &self.targets[t.as_str()];
             targets.push(BufferedTarget {
                 name: t.clone(),
                 kind: td.kind,
                 schema: td.schema.clone(),
                 opts: td.opts.clone(),
-                write: td.write,
-                sql_mode: td.sql_mode.clone(),
+                settings,
                 conn: None,
                 unread: false,
             });
@@ -401,7 +405,12 @@ impl BufferedCtx {
         let (opts, wait) = (self.src_opts.clone(), self.lock_wait_s);
         let conn = connect_source(&opts, wait, &metrics).await?;
         let peer = target::Opts::Mysql(opts);
-        self.src = Some(SourceConn::new(conn, peer, self.target_timeout, &metrics));
+        self.src = Some(SourceConn::from_mysql(
+            conn,
+            peer,
+            self.target_timeout,
+            &metrics,
+        ));
         if self.transient {
             // The injected connection-class fault: a source session that goes away mid-run, the
             // one shape of `Buffered::err` a healthy run reaches only through a real outage. A
@@ -433,9 +442,7 @@ impl BufferedCtx {
             .src
             .as_mut()
             .ok_or_else(|| anyhow!("no source session"))?;
-        let rows = src
-            .run(async |c| mv::exec_source(c, sql, params, fresh).await)
-            .await?;
+        let rows = src.exec_source(sql, params, fresh).await?;
         Metrics::add(&self.metrics.lookup_queries, 1);
         // And the run's own tally, which is the only one its `Work` may be made of: the counter
         // above is the instance's, and since N-03 more than one run reads through it at a time
@@ -449,7 +456,7 @@ impl BufferedCtx {
             .src
             .as_mut()
             .ok_or_else(|| anyhow!("no source session"))?;
-        src.run(async |c| binlog::current_position(c).await).await
+        src.current_position().await
     }
 
     /// The unit branch of `Engine::prepare_refresh`, on the task's own sessions: derive the
@@ -526,18 +533,14 @@ impl BufferedCtx {
                 continue;
             }
             let t = &self.targets[k];
-            let (Some(write), Some(mode)) = (t.write, t.sql_mode.clone()) else {
-                p.failed.push((
-                    t.name.clone(),
-                    anyhow!("internal: target {} has no write settings", t.name),
-                ));
-                continue;
-            };
+            // The settings came out of the connect `start_buffered` made for exactly this target
+            // (`ServerSettings`), so the job's limits and its session's sql_mode need no second
+            // look and no target of the run can reach here without them.
             let endpoint = self.sup.write_endpoint(
                 &t.name,
                 t.kind,
                 &t.opts,
-                &mode,
+                &t.settings.sql_mode,
                 self.lock_wait_s,
                 self.target_lock_wait,
             );
@@ -545,7 +548,7 @@ impl BufferedCtx {
                 name: t.name.clone(),
                 kind: t.kind,
                 schema: t.schema.clone(),
-                write,
+                write: t.settings.write,
                 endpoint,
             });
         }

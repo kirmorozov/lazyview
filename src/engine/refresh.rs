@@ -21,7 +21,7 @@ use crate::otel;
 use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -1080,7 +1080,7 @@ impl Engine {
             self.read_barrier().await?;
             let rows = self
                 .src
-                .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
+                .read_source(plan, layout, None, &self.metrics, fresh)
                 .await?;
             // The one whole read not bounded by the shape that asked for it: a global aggregate is
             // one row and says nothing, a window whose windows share no PARTITION BY is the size of
@@ -1233,9 +1233,7 @@ impl Engine {
                 // the whole read is the sweep's fallback, so it pays the same liveness price.
                 let rows = self
                     .src
-                    .run(async |c| {
-                        mv::read_source(c, plan, layout, None, &self.metrics, fresh).await
-                    })
+                    .read_source(plan, layout, None, &self.metrics, fresh)
                     .await?;
                 work.source_queries += 1;
                 // Converted once for the chunk and shared by every target of it (`Prepared` is
@@ -1337,9 +1335,7 @@ impl Engine {
             let fresh = self.caps.fresh_snapshot;
             let rows = self
                 .src
-                .run(async |c| {
-                    mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh).await
-                })
+                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                 .await?;
             work.source_queries += 1;
             // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).
@@ -1468,20 +1464,28 @@ impl Engine {
                 continue;
             }
             let known = &self.targets[t.as_str()];
-            if !detached && (known.write.is_none() || known.sql_mode.is_none()) {
+            if !detached && known.settings.is_none() {
                 if let Err(e) = self.target_conn(t).await {
                     p.failed.push((t.clone(), e.context(format!("target {t}"))));
                     continue;
                 }
             }
             let target = &self.targets[t.as_str()];
-            let (Some(write), Some(mode)) = (target.write, target.sql_mode.clone()) else {
+            let Some(s) = target.settings.clone() else {
+                // Only a detached round can get here with nothing read: it dials nothing, and the
+                // answers belong to a connect. Its target is one the flush already wrote to or
+                // read from (both need the connect that read these), so there is no job to build
+                // for it this round: it fails the target the way an unreachable one fails, and the
+                // target's own backoff tries it again.
                 p.failed.push((
                     t.clone(),
-                    anyhow!("internal: target {t} has no write settings"),
+                    anyhow!(
+                        "target {t} has no write settings: no connect of this run has read them"
+                    ),
                 ));
                 continue;
             };
+            let (write, mode) = (s.write, s.sql_mode);
             let (opts, schema) = (target.opts.clone(), target.schema.clone());
             let endpoint = self
                 .sup
@@ -1666,12 +1670,12 @@ impl Engine {
             return Err(e).with_context(|| format!("target {t}"));
         }
         let target = self.targets.get_mut(t).unwrap();
-        let (Some(c), Some(w)) = (target.conn.as_mut(), target.write) else {
-            if let Some(s) = otel_write.as_mut() {
-                s.fail("target");
-            }
-            bail!("internal: target {t} has no connection");
-        };
+        // The connect just ran, and the one arm of it that hands out a connection hands out the
+        // server's answers with it ([`Target::writing`]): the inline apply's session and its
+        // statement limits are the same connect's, so nothing here asks for a second proof.
+        let (c, w) = target
+            .writing()
+            .expect("target_conn filled the write settings with the connection");
         let r = match tokio::time::timeout(
             timeout,
             mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics),
