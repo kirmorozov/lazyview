@@ -962,10 +962,10 @@ impl Derivation {
     /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
     /// placeholder takes them ([`crate::catalog::Column::bind`]). A single input row is bound
     /// twice, matching [`Template::write`]'s two emitted rows for one requested row.
-    pub(crate) fn params<'k>(
+    pub(crate) fn params(
         &self,
         t: &crate::catalog::TableInfo,
-        rows: &'k [Key],
+        rows: &[Key],
     ) -> Vec<mysql_async::Value> {
         let repeated = (rows.len() == 1).then_some(&rows[0]);
         rows.iter()
