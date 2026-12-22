@@ -2037,12 +2037,14 @@ async fn held_batch_case(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
     )
     .await?;
     o.far.let_go(read);
+    // No trailing space after the view's name: the live path's line ends with it (no `target=`
+    // field follows), and `o_total` is the only view of the case whose name starts so.
     wait_until("the pending aggregate write to be held", t_ready(), || {
         let log = log.clone();
         async move {
             Ok(lines_with(
                 &log,
-                &["write held by the leadership lock", "view=o_total "],
+                &["write held by the leadership lock", "view=o_total"],
             ) > 0)
         }
     })
