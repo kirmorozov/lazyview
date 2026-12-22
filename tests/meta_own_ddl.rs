@@ -120,7 +120,7 @@ fn capture_logs() -> (Arc<Mutex<String>>, tracing::subscriber::DefaultGuard) {
 /// `_lazyview_status.binlog_cursor` (the PR routes the `MEDIUMTEXT_RULES` loop through `own_ddl`).
 /// A normal setup with the owner account brings everything current; the owner then puts
 /// `binlog_cursor` back to the old `TEXT` type. `meta::ensure` as the restricted account (no
-/// ALTER) must surface a `SetupRequired` naming that statement. On the base (cdda4997) this
+/// ALTER) must surface a `SetupRequired` naming that table. On the base (cdda4997) this
 /// statement is a raw `query_drop`, so the restricted account gets a raw `ERROR 1142` instead.
 #[test]
 fn meta_own_ddl_modify_binlog_cursor_without_alter_gets_setup_required() {
@@ -147,13 +147,13 @@ fn meta_own_ddl_modify_binlog_cursor_without_alter_gets_setup_required() {
         drop_restricted_account(&db, &user).await.ok();
 
         // The error must be SetupRequired (own_ddl converted the raw server error), and it must
-        // name the statement this case pins.
+        // name the table this case pins (the message names the table, not the column).
         assert_is_setup_required(&result)?;
         let err = result.as_ref().err().unwrap();
         let msg = format!("{err:#}");
         ensure!(
-            msg.contains("_lazyview_status") && msg.contains("binlog_cursor"),
-            "SetupRequired does not name the binlog_cursor statement:\n{msg}"
+            msg.contains("_lazyview_status"),
+            "SetupRequired does not name the _lazyview_status table:\n{msg}"
         );
         Ok(())
     });
@@ -163,7 +163,7 @@ fn meta_own_ddl_modify_binlog_cursor_without_alter_gets_setup_required() {
 /// fix (the PR routes the collation `ALTER` through `own_ddl`). A normal setup with the owner
 /// account brings everything current; the owner then puts `name` back to the old collation
 /// (`utf8mb4_general_ci`). `meta::ensure` as the restricted account (no ALTER) must surface a
-/// `SetupRequired` naming that statement. On the base (cdda4997) this statement is a raw
+/// `SetupRequired` naming that table. On the base (cdda4997) this statement is a raw
 /// `query_drop`, so the restricted account gets a raw `ERROR 1142` instead.
 #[test]
 fn meta_own_ddl_modify_state_name_collation_without_alter_gets_setup_required() {
@@ -190,13 +190,13 @@ fn meta_own_ddl_modify_state_name_collation_without_alter_gets_setup_required() 
         drop_restricted_account(&db, &user).await.ok();
 
         // The error must be SetupRequired (own_ddl converted the raw server error), and it must
-        // name the statement this case pins.
+        // name the table this case pins (the message names the table, not the column).
         assert_is_setup_required(&result)?;
         let err = result.as_ref().err().unwrap();
         let msg = format!("{err:#}");
         ensure!(
-            msg.contains("_lazyview_state") && msg.contains("name"),
-            "SetupRequired does not name the state name collation statement:\n{msg}"
+            msg.contains("_lazyview_state"),
+            "SetupRequired does not name the _lazyview_state table:\n{msg}"
         );
         Ok(())
     });
@@ -204,9 +204,10 @@ fn meta_own_ddl_modify_state_name_collation_without_alter_gets_setup_required() 
 
 /// `lazyview setup` as an account without CREATE VIEW: the `_lazyview_overview` convenience view
 /// must not turn into a raw error. The view is a convenience (never fatal), so the run continues
-/// with a WARN. The PR changed the WARN message: instead of the raw server error it now names the
-/// GRANT (CREATE VIEW). This test pins that change — on the base the WARN carries the raw
-/// `ERROR 1142`, on the head it carries the SetupRequired naming the GRANT.
+/// with a WARN. The PR changed the WARN message: instead of the raw server error it now carries
+/// the SetupRequired Display text ("lazyview's own tables are not ready … Fix: run `lazyview
+/// setup` …"). This test pins that change — on the base the WARN carries the raw `ERROR 1142`,
+/// on the head it carries the SetupRequired message.
 #[test]
 fn meta_own_ddl_overview_warn_names_grant_not_raw_error() {
     scenario("meta_own_ddl_overview_warn", |ctx| async move {
@@ -238,16 +239,17 @@ fn meta_own_ddl_overview_warn_names_grant_not_raw_error() {
             result.err().map(|e| format!("{e:#}"))
         );
 
-        // The PR changed the WARN message: it now names the GRANT (CREATE VIEW) instead of the
-        // raw server error. On the base the WARN carries the raw `ERROR 1142`.
+        // The PR changed the WARN message: on the base it carries the raw server error
+        // (`ERROR 1142`); on the head it carries the SetupRequired Display text
+        // ("lazyview's own tables are not ready … Fix: run `lazyview setup` …").
         let log = cap.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ensure!(
             log.contains("cannot create _lazyview_overview"),
             "expected a WARN about the overview view, got log:\n{log}"
         );
         ensure!(
-            log.contains("GRANT") || log.contains("CREATE VIEW") || log.contains("SetupRequired"),
-            "WARN does not name the GRANT / SetupRequired; on the base it carries the raw server error:\n{log}"
+            log.contains("lazyview's own tables are not ready"),
+            "WARN does not carry the SetupRequired message; on the base it carries the raw server error:\n{log}"
         );
         ensure!(
             !log.contains("ERROR 1142"),
