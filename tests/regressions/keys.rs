@@ -128,7 +128,9 @@ async fn assert_refused(
         exec_all(
             c,
             &[
-                format!("INSERT INTO items (id, entity_id, qty, price) VALUES ({id}, 1, 20, '1.00')"),
+                format!(
+                    "INSERT INTO items (id, entity_id, qty, price) VALUES ({id}, 1, 20, '1.00')"
+                ),
                 format!("INSERT INTO links (id, item_id, tag) VALUES ({id}, {id}, 'tx')"),
             ],
         )
@@ -170,7 +172,9 @@ async fn refusal_leg(ctx: &Ctx, db: &Db, setting: &str) -> Result<()> {
     let mut eng = ctx.start_engine(db, &[])?;
     assert_refused(db, &mut eng, &mut c, setting, "forced key").await?;
     eng.stop().await?;
-    ctx.log(format!("{setting} = ON: v_join refused in one ERROR, the others exact"));
+    ctx.log(format!(
+        "{setting} = ON: v_join refused in one ERROR, the others exact"
+    ));
     Ok(())
 }
 
@@ -205,7 +209,14 @@ async fn server_key_legs(ctx: &Ctx, db: &Db, views: &[recovery::View]) -> Result
         // 1. An account that may not turn the server's key on: one ERROR naming the GRANT.
         let dsn = dsn_with_user(&db.dsn, &format!("{plain}:pw"));
         let mut eng = ctx.start_engine(db, &[("LAZYVIEW_DSN", dsn.as_str())])?;
-        assert_refused(db, &mut eng, &mut c, "GRANT SESSION_VARIABLES_ADMIN", "no grant").await?;
+        assert_refused(
+            db,
+            &mut eng,
+            &mut c,
+            "GRANT SESSION_VARIABLES_ADMIN",
+            "no grant",
+        )
+        .await?;
         eng.stop().await?;
 
         // 2. The account that may: the table gets the server's key, and the views are exact.

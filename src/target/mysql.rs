@@ -634,7 +634,10 @@ pub(crate) async fn create_shadow_marked(
         NoKey::Gipk { set: true } => {
             // The server's key for this table only: ON for its `CREATE`, OFF again after it, on
             // the session the build goes on writing through.
-            if let Err(e) = conn.query_drop(format!("SET SESSION {GIPK_VAR} = ON")).await {
+            if let Err(e) = conn
+                .query_drop(format!("SET SESSION {GIPK_VAR} = ON"))
+                .await
+            {
                 if !matches!(&e, mysql_async::Error::Server(s) if s.code == 1227) {
                     return Err(e.into());
                 }
@@ -1113,7 +1116,10 @@ mod tests {
         let maria = key_rule_of(false, &vars(&[("innodb_force_primary_key", "ON")]));
         assert_eq!(maria.required_by, Some("innodb_force_primary_key = ON"));
         assert_eq!(maria.gipk, None);
-        assert!(maria.gipk_shown, "nothing to hide where there is no such key");
+        assert!(
+            maria.gipk_shown,
+            "nothing to hide where there is no such key"
+        );
         assert!(
             !key_rule_of(false, &vars(&[(GIPK_SHOWN_VAR, "OFF")])).gipk_shown,
             "a server that hides its key from information_schema"
@@ -1196,7 +1202,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(layout_matches(&dedup, &columns(&dedup, None)));
-        assert!(layout_matches(&dedup, &columns(&dedup, Some("bigint unsigned"))));
+        assert!(layout_matches(
+            &dedup,
+            &columns(&dedup, Some("bigint unsigned"))
+        ));
         assert!(
             !layout_matches(&dedup, &columns(&dedup, Some("int"))),
             "not the server's key"
