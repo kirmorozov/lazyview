@@ -1,5 +1,5 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
-use crate::accumulate::{self, KeySet, ViewDirty};
+use crate::accumulate::{self, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::cascade;
