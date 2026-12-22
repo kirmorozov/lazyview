@@ -3,7 +3,7 @@ use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
-use crate::engine::connect::{server_code, ReadTimedOut, SourceConnection};
+use crate::engine::connect::{server_code, server_gone, ReadTimedOut, SourceConnection};
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
@@ -16,7 +16,7 @@ use crate::target;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::{Conn, Value};
 use std::collections::BTreeMap;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 impl ReadRole {
     /// The bound in whole seconds, rounded up, floor 1: the wait's own timeout argument.
@@ -73,11 +73,25 @@ pub(super) fn bounded_set_text(t: &str) -> &str {
     &t[..end]
 }
 
+/// The read endpoint answered its wait without reaching the needed position. The marker is the
+/// source of the operator-facing lag error, so classification is by type without changing the
+/// exact message existing callers and tests already assert.
+#[derive(Debug)]
+pub(super) struct ReadPositionRefused(String);
+
+impl std::fmt::Display for ReadPositionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadPositionRefused {}
+
 /// The read error of PR G §5: the endpoint, the position (bounded), the bound, the operator's
 /// path; the view keeps its current state and the supervisor retries. Pure, so the table of
 /// these texts is unit-tested.
 pub(super) fn lag_error(endpoint: &str, target: &str, bound_ms: u64) -> anyhow::Error {
-    anyhow::anyhow!(
+    let message = format!(
         "the read endpoint {endpoint} did not reach the stream position within the {bound_ms} \
          ms bound (LAZYVIEW_READ_MAX_LAG_MS); needed: {}{} — the view keeps serving its current \
          state; check the applier (`SHOW REPLICA STATUS` on {endpoint}) or unset \
@@ -88,7 +102,45 @@ pub(super) fn lag_error(endpoint: &str, target: &str, bound_ms: u64) -> anyhow::
         } else {
             ""
         }
-    )
+    );
+    anyhow::Error::new(ReadPositionRefused(message))
+}
+
+/// Whether an error chain contains the read endpoint's typed position refusal.
+pub(super) fn is_read_position_refused(e: &anyhow::Error) -> bool {
+    !server_gone(e)
+        && e.chain()
+            .any(|c| c.downcast_ref::<ReadPositionRefused>().is_some())
+}
+
+/// The result of recording one completed position ask. `first_warn` is true only for the first
+/// refusal of a streak; `recovery` reports the previous streak after an answer.
+pub(super) struct ReadAsk {
+    pub(super) first_warn: bool,
+    pub(super) recovery: Option<(u64, std::time::Duration)>,
+}
+
+/// Records one completed position ask. A transient connection failure is left to the connection
+/// retry policy and does not move the gauge. The first refusal of a streak is its one WARN; later
+/// refusals are DEBUG; an answer is one recovery INFO.
+pub(super) fn note_read_ask<T>(
+    streak: &crate::metrics::ReadEndpointRefusals,
+    result: &Result<T>,
+) -> ReadAsk {
+    match result {
+        Ok(_) => ReadAsk {
+            first_warn: false,
+            recovery: streak.answered(),
+        },
+        Err(e) if is_read_position_refused(e) => ReadAsk {
+            first_warn: streak.refused(),
+            recovery: None,
+        },
+        Err(_) => ReadAsk {
+            first_warn: false,
+            recovery: None,
+        },
+    }
 }
 
 /// The one statement of a read batch: the flavor's timed GTID wait (server-side wait, never a
@@ -124,7 +176,8 @@ pub(super) async fn wait_for_read_position(
                  is caught up by its provider, not by a replica applier: check the member with \
                  `SHOW STATUS LIKE 'wsrep_last_committed'` and the writer's own binlog)",
             )),
-            Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
+            Err(e) if server_gone(&e) => Err(e),
+            Err(e) => Err(lag_error(endpoint, target, bound_ms).context(e)),
         };
     }
     // One question, asked of the flavor: `WAIT_FOR_EXECUTED_GTID_SET` with this operator cap on the
@@ -139,7 +192,8 @@ pub(super) async fn wait_for_read_position(
         ))),
         Ok(_) => Err(lag_error(endpoint, target, bound_ms)
             .context("the wait answered NULL (GTID state unreadable on the read endpoint)")),
-        Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
+        Err(e) if server_gone(&e) => Err(e),
+        Err(e) => Err(lag_error(endpoint, target, bound_ms).context(e)),
     }
 }
 
@@ -165,6 +219,10 @@ impl Engine {
 
     /// One timed wait on the read connection for the given position. The transient heal rides
     /// the engine's policy (`heal_src`), as the writer fence's does.
+    ///
+    /// Cost: O(1) per completed ask — one lock of `ReadEndpointRefusals`, one counter update, and
+    /// conditional logging bounded to one WARN per streak; no allocation. Held turns return before
+    /// that update and send no statement. This runs at every item boundary through the flush fence.
     pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
         // One ask per position per batch window. A wait that comes back failed for this same
         // position cannot be answered sooner by asking again: the reader has not applied more in
@@ -223,6 +281,29 @@ impl Engine {
             .src
             .wait_for_read_position(flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
             .await;
+        if let Some(rr) = self.read_role.as_ref() {
+            let asked = note_read_ask(&rr.refused, &r);
+            match &r {
+                Err(e) if asked.first_warn => {
+                    warn!(
+                        endpoint = %endpoint,
+                        "read endpoint not caught up; lazyview keeps serving its current state and retries the read instead of stopping or rebuilding: {e:#}"
+                    );
+                }
+                Err(e) => {
+                    debug!("read endpoint not caught up: {e:#}");
+                }
+                Ok(_) => {}
+            }
+            if let Some((count, elapsed)) = asked.recovery {
+                info!(
+                    endpoint = %endpoint,
+                    refused = count,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "the read endpoint answered again after a refusal streak; the view keeps serving its current state until the read can proceed"
+                );
+            }
+        }
         let id = match r {
             Ok(id) => {
                 self.read_hold = None;
@@ -776,6 +857,13 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
 
 /// C-01 (#7) on any [`Reads`]: the same derivation statements, chunked the same way, on the
 /// caller's session (see [`Engine::derive_pending`] for what they are for).
+///
+/// Cost (guard R3): per flush, this walks the D dirty derivation sites and, for each nonempty
+/// site, its K dirty keys in chunks. It allocates the key vector, each chunk's SQL and bound
+/// parameter vector, and returned-row keys; a chunk has at most `per` rows, where `per` is
+/// clamped by `query_chunk` and MAX_FILTER_PARAMS / the plan-time derivation column count.
+/// It issues one source query per nonempty chunk (none for an empty site), and the walk is
+/// bounded by D, K, the chunk bound and the returned row width.
 pub(super) async fn derive_pending<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -812,7 +900,7 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
         while !rows.is_empty() {
             let from = rows.len() - rows.len().min(per);
             let chunk = &rows[from..];
-            let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
+            let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk));
             let out = match r.source(sql, params).await {
                 Ok(out) => out,
                 Err(e) => {
@@ -952,6 +1040,14 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
 
 /// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk
 /// of images per alias, from the shared [`LookupRun`] (see [`Engine::lookup`]).
+///
+/// Cost (guard R3): per flush/lookup run, setup walks P parts and their K input keys and the
+/// iterator emits one statement per combination of chunk indexes. It allocates the run's part,
+/// key and column vectors plus each statement's SQL/parameter vectors and each returned row key;
+/// it issues one source query per returned statement. P and the plan-time column counts bound the
+/// setup; each statement count is the product of ceil(K_i/per_i), with per_i clamped by
+/// query_chunk and MAX_FILTER_PARAMS/(P*columns_i), and each walk is bounded by those input-key
+/// counts and chunk/plan-time sizes.
 pub(super) async fn lookup<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -1041,6 +1137,12 @@ pub(super) struct LookupRun<'a> {
 impl<'a> LookupRun<'a> {
     /// One part per alias of `parts`. An alias whose image columns name no membership column
     /// cannot be looked up at all, which is the refusal both readers made identically.
+    ///
+    /// Cost (guard R3): once per lookup run, this walks P parts, K input keys and C plan-time
+    /// image columns, allocating the subs/key-reference/column-reference vectors and the counts
+    /// and at vectors (O(P + K + C) entries); it issues no query. P, K and C are bounded by the
+    /// plan aliases, changed KeySets and plan columns; per is computed from query_chunk and
+    /// MAX_FILTER_PARAMS/(P*C_i), so the subsequent walks are bounded by those sizes and chunks.
     pub(super) fn new(
         plan: &'a ViewPlan,
         parts: &[(usize, &'a KeySet)],
@@ -1079,6 +1181,14 @@ impl<'a> LookupRun<'a> {
 
     /// The statement of the odometer's current position and its parameters. Each value as its
     /// column's placeholder takes it (bytes as hex text, #394).
+    ///
+    /// Cost (guard R3): once per emitted chunk, this builds P slice/set entries and then does
+    /// `Lookup::fill`'s O(P*Q + S) work; P is the plan alias count, Q the changed set, and S the
+    /// fixed printed statement. Parameter binding visits each key/column in the chunk, repeating a
+    /// one-row chunk when `fill` repeated its derived row. The chunks/set/order vectors, SQL string
+    /// and params vector are bounded by P, the plan-time column count, query_chunk and
+    /// MAX_FILTER_PARAMS. It issues no query itself; the iterator caller executes one source query
+    /// for this statement.
     fn statement(&self) -> (String, Vec<Value>) {
         let chunks: Vec<&[&Key]> = self
             .parts
@@ -1125,6 +1235,11 @@ impl<'a> LookupRun<'a> {
 impl Iterator for LookupRun<'_> {
     type Item = (String, Vec<Value>);
 
+    /// Cost (guard R3): once per chunk/statement, `next` calls `statement` once (cost above) and
+    /// advances the odometer through at most P plan-alias entries. It adds no allocation beyond
+    /// `statement`'s vectors and strings and issues no query itself; the caller executes one source
+    /// query per returned item. P is plan-time, and each chunk is bounded by query_chunk and
+    /// MAX_FILTER_PARAMS.
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
@@ -1158,5 +1273,38 @@ pub(super) mod tests {
         assert_eq!(name_chunk_per(0, 2), 1);
         assert_eq!(name_chunk_per(0, 0), 1);
         assert_eq!(name_chunk_per(10, 0), 10);
+    }
+
+    /// #591: one streak has one first-WARN, every refusal moves the gauge, and the first answer
+    /// reports the streak once before resetting it. Connection failures never reach the gauge.
+    #[test]
+    fn read_refusal_streak_warns_once_and_recovers_once() {
+        let streak = crate::metrics::ReadEndpointRefusals::default();
+        let connection = anyhow!("connection refused");
+
+        for (index, first) in [true, false, false].into_iter().enumerate() {
+            let refused = lag_error("reader:3306", "0-1-2", 5000);
+            let asked = note_read_ask(&streak, &Err::<(), _>(refused));
+            assert_eq!(asked.first_warn, first, "refusal {}", index + 1);
+            assert!(asked.recovery.is_none());
+            assert_eq!(streak.count(), index as u64 + 1);
+        }
+
+        let connection = note_read_ask(&streak, &Err::<(), _>(connection));
+        assert!(!connection.first_warn);
+        assert!(connection.recovery.is_none());
+        assert_eq!(
+            streak.count(),
+            3,
+            "a connection failure is not a refused position"
+        );
+
+        let answered = note_read_ask(&streak, &Ok::<(), anyhow::Error>(()));
+        assert!(!answered.first_warn);
+        assert_eq!(answered.recovery.map(|(count, _)| count), Some(3));
+        assert_eq!(streak.count(), 0);
+        assert!(note_read_ask(&streak, &Ok::<(), anyhow::Error>(()))
+            .recovery
+            .is_none());
     }
 }

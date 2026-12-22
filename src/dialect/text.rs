@@ -261,7 +261,12 @@ impl Template {
                 Piece::Sql(s) => out.push_str(s),
                 Piece::Keys => out.push_str(keys),
                 Piece::Nth => out.push_str(&nth.to_string()),
-                Piece::More(at, row) => (1..n(*at)).for_each(|_| out.push_str(row)),
+                Piece::More(at, row) => {
+                    // A one-row derived table of parameters is refused by the measured server
+                    // quirk. Emit the first row twice when there is only one changed row.
+                    let rows = n(*at);
+                    (1..rows.max(2)).for_each(|_| out.push_str(row));
+                }
             }
         }
     }
@@ -298,8 +303,8 @@ mod tests {
         let params = [vec!["CAST(? AS DATE)".to_string(), "?".to_string()]];
         let t = template(&rows(0, cols, Ident::new("r")), &params);
         let one = "(SELECT CAST(? AS DATE) AS `a`, ? AS `b`";
-        assert_eq!(t.fill("", |_| 1), format!("{one}) AS r"));
         let more = " UNION ALL SELECT CAST(? AS DATE), ?";
+        assert_eq!(t.fill("", |_| 1), format!("{one}{more}) AS r"));
         assert_eq!(t.fill("", |_| 3), format!("{one}{more}{more}) AS r"));
     }
 }

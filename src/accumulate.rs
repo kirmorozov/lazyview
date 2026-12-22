@@ -960,13 +960,17 @@ pub(crate) fn derive_site(
 
 impl Derivation {
     /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
-    /// placeholder takes them ([`crate::catalog::Column::bind`]).
+    /// placeholder takes them ([`crate::catalog::Column::bind`]). A single input row is bound
+    /// twice, matching [`Template::write`]'s two emitted rows for one requested row.
     pub(crate) fn params<'k>(
         &self,
         t: &crate::catalog::TableInfo,
-        rows: impl Iterator<Item = &'k Key>,
+        rows: &'k [Key],
     ) -> Vec<mysql_async::Value> {
-        rows.flat_map(|k| k.iter().zip(&self.cols).map(|(d, &c)| t.columns[c].bind(d)))
+        let repeated = (rows.len() == 1).then_some(&rows[0]);
+        rows.iter()
+            .chain(repeated)
+            .flat_map(|k| k.iter().zip(&self.cols).map(|(d, &c)| t.columns[c].bind(d)))
             .collect()
     }
 }
@@ -7061,14 +7065,18 @@ mod tests {
         );
         let rows = [base(3), base(15)];
         assert_eq!(
-            dv.params(t, rows.iter()),
+            dv.params(t, &rows),
             vec![Value::Int(3), Value::Int(15)]
+        );
+        assert_eq!(
+            dv.params(t, &rows[..1]),
+            vec![Value::Int(3), Value::Int(3)]
         );
         // A composite target binds its base columns in catalog order, once each.
         let both = Derivation::of(t, &[6, 2], p.family).unwrap();
         assert_eq!(both.cols, vec![0, 2]);
         assert!(both.sql(1).ends_with(&format!(
-            " FROM (SELECT {ph} AS `a`, {ph} AS `k1`) AS `_lv_d`"
+            " FROM (SELECT {ph} AS `a`, {ph} AS `k1` UNION ALL SELECT {ph}, {ph}) AS `_lv_d`"
         )));
         assert_eq!(derive_site(&p, 0).map(|s| s.2), Some(DeriveSink::Units));
     }
@@ -7117,8 +7125,8 @@ mod tests {
             sql.starts_with("SELECT `_lv_d`.`a`, (CAST(")
                 && sql.contains("`_lv_d`.`a` + 2")
                 && sql.ends_with(&format!(
-                    "(SELECT {} AS `a`) AS `_lv_d`",
-                    a.table.columns[0].param
+                    "(SELECT {} AS `a` UNION ALL SELECT {}) AS `_lv_d`",
+                    a.table.columns[0].param, a.table.columns[0].param
                 )),
             "the image over (a, s): {sql}"
         );

@@ -15,6 +15,7 @@ mod catalog_formulations;
 mod cte_inlining;
 mod differential;
 mod expr_keys;
+mod golden_plans;
 mod group_scope;
 mod internal_views;
 mod json_units;
