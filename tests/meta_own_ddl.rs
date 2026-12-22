@@ -86,10 +86,9 @@ fn assert_is_setup_required(result: &Result<()>) -> Result<()> {
     Ok(())
 }
 
-/// Capture `tracing` output on the current thread. The `scenario` runner spawns each flavor on
-/// its own tokio task; `set_default` is thread-local, and the async block runs on whatever thread
-/// the runtime picks — so this captures only what this task's own thread emits. That is enough
-/// for `ensure`, which runs synchronously on the calling thread within one `block_on`.
+/// Capture `tracing` output on the current thread. `set_default` is thread-local, so the caller
+/// must keep the captured future on this thread: the overview case uses a dedicated current-thread
+/// runtime rather than a migratable `scenario` worker.
 fn capture_logs() -> (Arc<Mutex<String>>, tracing::subscriber::DefaultGuard) {
     #[derive(Clone, Default)]
     struct LogLines(Arc<Mutex<String>>);
@@ -223,14 +222,33 @@ fn meta_own_ddl_overview_warn_names_grant_not_raw_error() {
             c.disconnect().await.ok();
         }
 
-        let (user, mut rc) = restricted_account(&db).await?;
-
-        // Capture the WARN that `ensure` logs when the overview view cannot be created.
-        let (cap, _guard) = capture_logs();
-        let result = meta::ensure(&mut rc, &db.name, &db.name).await;
-        drop(_guard);
+        let (user, rc) = restricted_account(&db).await?;
+        let rdsn = dsn_with_user(&db.dsn, &format!("{user}:pw"));
         rc.disconnect().await.ok();
+
+        // `scenario` runs flavors on a multi-thread runtime.  A thread-local subscriber is lost
+        // if the async block migrates, so run this ensure on its own current-thread runtime and
+        // capture on that same thread.  Each flavor then has a private subscriber even when the
+        // flavors overlap.
+        let schema = db.name.clone();
+        let captured = tokio::task::spawn_blocking(move || -> Result<(Result<()>, String)> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("overview ensure runtime")?;
+            rt.block_on(async move {
+                let mut rc = connect(&rdsn).await?;
+                let (cap, _guard) = capture_logs();
+                let result = meta::ensure(&mut rc, &schema, &schema).await;
+                rc.disconnect().await.ok();
+                drop(_guard);
+                let log = cap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Ok((result, log))
+            })
+        })
+        .await;
         drop_restricted_account(&db, &user).await.ok();
+        let (result, log) = captured.context("overview ensure blocking task")??;
 
         // The overview is a convenience (never fatal), so `ensure` should succeed.
         ensure!(
@@ -242,7 +260,6 @@ fn meta_own_ddl_overview_warn_names_grant_not_raw_error() {
         // The PR changed the WARN message: on the base it carries the raw server error
         // (`ERROR 1142`); on the head it carries the SetupRequired Display text
         // ("lazyview's own tables are not ready … Fix: run `lazyview setup` …").
-        let log = cap.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ensure!(
             log.contains("cannot create _lazyview_overview"),
             "expected a WARN about the overview view, got log:\n{log}"
