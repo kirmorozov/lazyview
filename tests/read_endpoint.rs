@@ -2329,6 +2329,101 @@ fn read_endpoint_runtime_rebuild_anchors_at_the_stream_server() {
     });
 }
 
+// =========================================================================================== K
+//
+// The leftover-view-table reclaim at startup (PR #921, E1b) with a read endpoint configured: the
+// search for tables lazyview marked as its own runs on `stream_role()` — the writer session of the
+// read split, not the reader. This case pins that: a marked orphan table in the engine's schema is
+// dropped at startup even while `LAZYVIEW_READ_DSN` points at a second server, and a foreign table
+// (no marker) beside it survives.
+
+/// The marker prefix of lazyview's own tables (`lazyview::target::MARKER_PREFIX`). The test writes
+/// the literal so the comment it plants is the text the search looks for, not a constant that
+/// could drift with the search.
+const MARK: &str = "lazyview:v1 ";
+
+/// Plants a base table `items` and two tables in the engine's schema: `orphan_items`, carrying
+/// lazyview's ownership marker, and `foreign_items`, an ordinary table with no marker. Returns the
+/// connection.
+async fn plant_leftover(db: &Db) -> Result<mysql_async::Conn> {
+    let mut c = db.conn().await?;
+    exec_all(
+        &mut c,
+        &[
+            "CREATE TABLE items (id INT PRIMARY KEY, qty INT)",
+            &format!(
+                "CREATE TABLE orphan_items (id INT PRIMARY KEY) COMMENT '{MARK}view=orphan def=7'"
+            ),
+            "CREATE TABLE foreign_items (id INT PRIMARY KEY) COMMENT 'a foreign table'",
+        ],
+    )
+    .await?;
+    Ok(c)
+}
+
+/// The assertions after the reclaim: the foreign table (no marker) and the base table survive.
+async fn assert_leftover_survivors(c: &mut mysql_async::Conn) -> Result<()> {
+    ensure!(
+        table_exists(c, "foreign_items").await?,
+        "the foreign table foreign_items was dropped: the search is a marker search, not a name search"
+    );
+    ensure!(
+        table_exists(c, "items").await?,
+        "the base table items was dropped"
+    );
+    Ok(())
+}
+
+#[test]
+fn leftover_reclaim_with_read_endpoint() {
+    const TEST: &str = "leftover_reclaim_with_read_endpoint";
+    scenario(TEST, |ctx| async move {
+        let db = ctx.new_db("lv_orphan_read").await?;
+        let seat = db.server_idx;
+        let readers = match readers_or_skip(&ctx, TEST, seat) {
+            Some(r) => r,
+            None => return Ok(()),
+        };
+        let mut c = plant_leftover(&db).await?;
+        // The read DSN as the engine's own account, on the reader, for this schema.
+        let read_dsn = dsn_with_user(&dsn_with_db(&readers[seat], &db.name), &engine_user());
+        let mut eng = ctx.start_engine(
+            &db,
+            &[
+                ("LAZYVIEW_READ_DSN", &read_dsn),
+                ("LAZYVIEW_READ_MAX_LAG_MS", "5000"),
+            ],
+        )?;
+        // Bounded condition wait on the table's own absence (the engine logs the drop *before* the
+        // `DROP TABLE` runs, so the log line alone is not the fact).
+        let dsn = db.dsn.clone();
+        wait_until(
+            "the startup reclaim to drop the marked table orphan_items",
+            t_ready(),
+            move || {
+                let dsn = dsn.clone();
+                async move {
+                    let mut c = connect(&dsn).await?;
+                    let gone = !table_exists(&mut c, "orphan_items").await?;
+                    c.disconnect().await.ok();
+                    Ok(gone)
+                }
+            },
+        )
+        .await
+        .with_context(|| "the marked table orphan_items survived the startup reclaim")?;
+        let line = eng
+            .wait_log_line("removing a table lazyview created", Duration::from_secs(5))
+            .await
+            .unwrap_or_default();
+        ctx.log(format!("reclaim logged with a read endpoint: {line}"));
+        assert_leftover_survivors(&mut c).await?;
+        c.disconnect().await.ok();
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
 /// The flavor whose GTID grammar one of this file's servers uses.
 fn flavor_of(maria: bool) -> lazyview::source::Flavor {
     if maria {
