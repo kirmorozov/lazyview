@@ -1197,6 +1197,14 @@ fn m2_lost_answer_ends_the_statement() {
         let (db, views) = setup(&ctx, "rec_m2la", seed, true).await?;
         let meta_link = recovery::SilentLink::start(&db).await?;
         let meta_dsn = meta_link.dsn(&db)?;
+        // The lock gets its own path, not the meta link: with `LAZYVIEW_TEST_LOCK_DSN` unset the
+        // lock falls back to the meta DSN (src/config.rs test_lock_dsn), so its beats would ride
+        // the same SilentLink the quiet_for witness measures and the link would never fall quiet.
+        // The engine's direct DSN keeps the beats off the link entirely.
+        let lock_dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
+            Ok(u) if !u.trim().is_empty() => dsn_with_user(&db.dsn, u.trim()),
+            _ => db.dsn.clone(),
+        };
         // The statement bound is dialed to 5 s: it is the engine's own answer deadline for the
         // control store (#852), so the recovery below is measured against the bound that must
         // end the wait, not a guessed window. A healthy store answers these small statements in
@@ -1206,6 +1214,7 @@ fn m2_lost_answer_ends_the_statement() {
             &db,
             &engine_env(&[
                 ("LAZYVIEW_TEST_META_DSN", &meta_dsn),
+                ("LAZYVIEW_TEST_LOCK_DSN", &lock_dsn),
                 ("LAZYVIEW_TARGET_TIMEOUT_MS", "5000"),
             ]),
         )
