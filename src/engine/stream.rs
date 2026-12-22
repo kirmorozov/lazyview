@@ -1219,8 +1219,9 @@ impl Engine {
             }
         }
         // The loop is over: stop beating and close the lock session, so the named lock goes here
-        // and now rather than making whoever starts the next instance wait for our lease.
-        self.lock_task.stop();
+        // and now rather than making whoever starts the next instance wait for our lease. A lease
+        // row is given back by the task as it ends, so the process waits for it (bounded).
+        self.lock_task.stop_and_wait().await;
         info!("stopped");
         match switched {
             Some(e) => Err(e),

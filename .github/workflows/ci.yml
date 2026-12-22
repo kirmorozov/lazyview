@@ -1062,6 +1062,22 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" pxc-tests.log || { echo "::error::$t did not run and pass on pxc84-1"; exit 1; }
           done
+      # #569: PXC's default pxc_strict_mode=ENFORCING refuses GET_LOCK (ERROR 1105), and
+      # leadership is then a lease on the instance's _lazyview_status row (src/coord.rs). Two
+      # instances with one LAZYVIEW_INSTANCE_ID on pxc84-1: one leads, the other stands by
+      # without moving the epoch; a killed leader's lease runs out and a stopped one's is given
+      # back, and the standby takes over each time.
+      - name: one lease, two instances (pxc84)
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: pxc84=mysql://lv:lv@127.0.0.1:33611/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_pxc_lease_standby"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_pxc_lease_standby 2>&1 | tee lease-pxc-tests.log
+          grep -q "^test failover_pxc_lease_standby \.\.\. ok$" lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
       # The family runs PXC's default pxc_strict_mode=ENFORCING on purpose; do not relax it to
       # PERMISSIVE. ENFORCING refuses the leadership lock's GET_LOCK with ERROR 1105, and since
       # #569 the engine skips the named lock and holds leadership by the fencing epoch alone

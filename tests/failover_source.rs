@@ -1961,7 +1961,11 @@ fn failover_pxc_lease_standby() {
             .filter(|v| v.spec.name != "v_join")
             .collect();
         add_views(&mut c, &recovery::specs(&views)).await?;
-        exec_all(&mut c, &recovery::seed_statements(ctx.sub_seed("lease"), 50)).await?;
+        exec_all(
+            &mut c,
+            &recovery::seed_statements(ctx.sub_seed("lease"), 50),
+        )
+        .await?;
         c.disconnect().await.ok();
 
         let env = engine_env(&recovery::lease_env());
@@ -2069,9 +2073,11 @@ fn failover_pxc_lease_standby() {
             "the leader stopped cleanly without giving its lease back: {}",
             b.log_tail(15)
         );
-        c3.wait_scrape(beat + observe, "the standby to take over the released lease", |s| {
-            s.gauge("standby") == 0.0
-        })
+        c3.wait_scrape(
+            beat + observe,
+            "the standby to take over the released lease",
+            |s| s.gauge("standby") == 0.0,
+        )
         .await
         .with_context(|| format!("a released lease was not taken within a beat ({beat:?})"))?;
         let released = t_stop.elapsed();
@@ -2106,7 +2112,10 @@ async fn lease_row(db: &Db) -> Result<(i64, i64, i64)> {
     c.disconnect().await.ok();
     let f: Vec<i64> = row
         .split(',')
-        .map(|v| v.parse::<i64>().with_context(|| format!("lease row {row:?}")))
+        .map(|v| {
+            v.parse::<i64>()
+                .with_context(|| format!("lease row {row:?}"))
+        })
         .collect::<Result<_>>()?;
     ensure!(f.len() == 3, "lease row {row:?}");
     Ok((f[0], f[1], f[2]))

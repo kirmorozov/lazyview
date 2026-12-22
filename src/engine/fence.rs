@@ -135,6 +135,19 @@ impl LockTask {
     }
 }
 
+impl LockTask {
+    /// [`LockTask::stop`] at the end of a clean run, waiting until the beat task has ended, so what
+    /// it does as it ends — giving a lease row back (#569), closing the lock's session — is done
+    /// before the process leaves. Bounded by [`LockTask`]'s `wait`; the shutdown is never held by
+    /// a lock server that does not answer.
+    pub(super) async fn stop_and_wait(&mut self) {
+        self.stop();
+        if let Some(done) = self.done.take() {
+            let _ = tokio::time::timeout(self.wait, done).await;
+        }
+    }
+}
+
 impl Drop for LockTask {
     fn drop(&mut self) {
         self.stop();
