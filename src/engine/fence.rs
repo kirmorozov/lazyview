@@ -1994,6 +1994,28 @@ pub(super) mod lock_task_tests {
         let e = gate.check("items").unwrap_err().to_string();
         assert!(e.contains("epoch 3, ours 2"), "{e}");
     }
+
+    /// #580: the gate every write statement asks (`mv::Gate` over this engine's gate) closes on the
+    /// lease's own deadline, read from the clock. A process woken from a freeze still holds a watch
+    /// that says `Active`, because the beat task that would publish `Uncertain` has not run yet, and
+    /// its statements must be refused all the same. Nothing is sent on the watch here: only the
+    /// clock moves, by exactly the proof window.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_gate_closes_on_the_clock_before_the_beat_task_runs() {
+        let beat = Duration::from_secs(1);
+        let (_tx, rx) = watch::channel(LeaderState::active(tokio::time::Instant::now(), beat));
+        let gate = LeaderWriteGate { state: rx };
+        let check = || gate.check("items");
+        let statement = crate::mv::Gate::new(&check);
+        statement
+            .check()
+            .expect("inside the proof window the statement goes out");
+        tokio::time::advance(proof_window(beat)).await;
+        let e = statement.check().expect_err(
+            "past the proof window, with the watch untouched, the statement is refused",
+        );
+        assert!(is_leader_hold(&e), "our own gate's refusal, by type: {e:#}");
+    }
 }
 
 /// Pins the PostgreSQL guard of [`Engine::fence`] as a real refusal, compiled into every profile —
