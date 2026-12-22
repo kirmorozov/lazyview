@@ -1846,10 +1846,11 @@ impl PgConn {
                 &[&schema.to_string(), &name.to_string()],
             )
             .await?;
-        Ok(rows
-            .iter()
-            .map(|r| TableColumn::new(r.get::<_, String>(0), r.get::<_, String>(1)))
-            .collect())
+        rows.iter()
+            .map(|r| -> Result<TableColumn> {
+                Ok(TableColumn::new(r.try_get(0)?, r.try_get(1)?))
+            })
+            .collect()
     }
 
     /// Whether `table` has the unique index its rows are upserted by, found by its column list
