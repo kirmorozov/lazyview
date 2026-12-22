@@ -81,7 +81,7 @@ fn reg_required_primary_key_server_key_or_one_refusal() {
 /// retried while the engine carries on.
 #[test]
 fn reg_gipk_name_collision_is_one_server_refusal() {
-    scenario("reg_gipk_name_collision", |ctx| async move {
+    scenario("reg_gipk_name_collision_is_one_server_refusal", |ctx| async move {
         if !opted_in(OPT_IN) {
             ctx.skip(&format!(
                 "changes GLOBAL key requirements; set {OPT_IN}=1 to run it"
