@@ -853,7 +853,7 @@ impl Engine {
             }
             if together && !self.slots.is_empty() {
                 let t1 = Instant::now();
-                self.refresh_all_live().await;
+                on_heap(|| self.refresh_all_live()).await;
                 slow.push((t1.elapsed(), "refresh (all views, from)", 0));
             }
             let t1 = Instant::now();

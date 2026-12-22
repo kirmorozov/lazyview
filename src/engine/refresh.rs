@@ -22,7 +22,7 @@ use crate::otel;
 use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};

@@ -103,6 +103,8 @@ pub struct Layout {
     /// physical key, the upsert's conflict target and the resume check cannot disagree about which
     /// key the table has.
     pub decl_pk: Option<DeclPk>,
+    /// Structural metadata of a UNION ALL layout. `None` for an ordinary plan.
+    pub union: Option<UnionLayout>,
 }
 
 /// One declared UNIQUE index of a view as positions in [`Layout::cols`] (see
@@ -338,11 +340,11 @@ impl Layout {
     /// [`Layout::create_sql`]). Without one, unit DELETEs scan the table and concurrent writes of
     /// disjoint units would wait on each other's row locks.
     pub fn has_unit_index(&self) -> bool {
-        if union_branch_col(self).is_some() {
-            return self.cols.iter().skip(self.n_visible + 1).any(|c| {
-                parse_hidden_name(&c.name)
-                    .is_some_and(|(_, kind)| matches!(kind, HiddenKind::Unit(_)))
-            });
+        if let Some(union) = &self.union {
+            return union
+                .columns
+                .iter()
+                .any(|(_, kind)| matches!(kind, HiddenKind::Unit(_)));
         }
         let plan = crate::target::KeyPlan::for_layout(self, self.key_kind());
         crate::target::unit_index(self, &plan).is_some()
@@ -561,10 +563,19 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HiddenKind {
+pub enum HiddenKind {
     Unit(usize),
     Lineage { alias: usize, index: usize },
     Presence(usize),
+}
+
+/// Structural metadata of the hidden columns following `_lv_branch` in a common UNION layout.
+/// The vector order is the column order after `branch_col`; each entry carries its branch and
+/// kind, so no behavior is inferred by parsing a column name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionLayout {
+    pub branch_col: usize,
+    pub columns: Vec<(usize, HiddenKind)>,
 }
 
 fn hidden_name(branch: usize, kind: HiddenKind) -> String {
@@ -575,29 +586,6 @@ fn hidden_name(branch: usize, kind: HiddenKind) -> String {
         }
         HiddenKind::Presence(i) => format!("_lv_b{branch}_c{i}"),
     }
-}
-
-fn parse_hidden_name(name: &str) -> Option<(usize, HiddenKind)> {
-    let (branch, tail) = name.strip_prefix("_lv_b")?.split_once('_')?;
-    if branch.is_empty() || !branch.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let branch = branch.parse().ok()?;
-    if let Some(i) = tail.strip_prefix('u') {
-        return Some((branch, HiddenKind::Unit(i.parse().ok()?)));
-    }
-    if let Some(i) = tail.strip_prefix('c') {
-        return Some((branch, HiddenKind::Presence(i.parse().ok()?)));
-    }
-    let tail = tail.strip_prefix('a')?;
-    let (alias, index) = tail.split_once("_pk")?;
-    Some((
-        branch,
-        HiddenKind::Lineage {
-            alias: alias.parse().ok()?,
-            index: index.parse().ok()?,
-        },
-    ))
 }
 
 fn append_hidden_names(plan: &ViewPlan, branch: usize, out: &mut Vec<String>) {
@@ -620,6 +608,26 @@ fn hidden_names(plans: &[ViewPlan]) -> Vec<String> {
     let mut out = Vec::new();
     for (b, plan) in plans.iter().enumerate() {
         append_hidden_names(plan, b, &mut out);
+    }
+    out
+}
+
+fn hidden_metadata(plans: &[ViewPlan]) -> Vec<(usize, HiddenKind)> {
+    let mut out = Vec::new();
+    for (b, plan) in plans.iter().enumerate() {
+        out.extend((0..plan.unit_exprs.len()).map(|i| (b, HiddenKind::Unit(i))));
+        for key in &plan.lineage {
+            for j in 0..key.exprs.len() {
+                out.push((
+                    b,
+                    HiddenKind::Lineage {
+                        alias: key.alias,
+                        index: j,
+                    },
+                ));
+            }
+        }
+        out.extend((0..plan.presence.len()).map(|i| (b, HiddenKind::Presence(i))));
     }
     out
 }
@@ -659,10 +667,10 @@ fn branch_select(plan: &ViewPlan, hidden: &[String], branch: usize) -> String {
             .collect::<Vec<_>>()
     };
     if matches!(plan.mode, Mode::Full(_)) {
-        let items = hidden_items();
+        let mut items = vec!["*".to_string(), format!("{branch} AS {}", q("_lv_branch"))];
+        items.extend(hidden_items());
         return format!(
-            "SELECT *, {branch} AS {}, {} FROM ({}) AS {}",
-            q("_lv_branch"),
+            "SELECT {} FROM ({}) AS {}",
             items.join(", "),
             plan.full_select,
             q(&format!("_lv_branch_{branch}"))
@@ -744,12 +752,11 @@ fn union_layout_from(plan: &ViewPlan, visible: Vec<MvCol>, mut cols: Vec<MvCol>)
     branch.collation = None;
     branch.nullable = false;
     out.push(branch);
-    for (i, name) in hidden.into_iter().enumerate() {
+    for name in hidden {
         let mut c = cols.remove(0);
         c.name = name.clone();
         c.src_name = name;
         out.push(c);
-        let _ = i;
     }
     Ok(Layout {
         cols: out,
@@ -764,6 +771,10 @@ fn union_layout_from(plan: &ViewPlan, visible: Vec<MvCol>, mut cols: Vec<MvCol>)
         key_budget: crate::target::MY_KEY_BYTES,
         declared_unique: Vec::new(),
         decl_pk: None,
+        union: Some(UnionLayout {
+            branch_col: visible.len(),
+            columns: hidden_metadata(&branches.plans),
+        }),
     })
 }
 
@@ -795,17 +806,18 @@ pub(crate) fn branch_layout(layout: &Layout, plan: &ViewPlan, branch: usize) -> 
     let bp = &branches.plans[branch];
     let mut out = layout.clone();
     let start = layout.n_visible + 1;
+    let union = layout
+        .union
+        .as_ref()
+        .expect("branch layout without UNION metadata");
     let mut units = Vec::new();
     let mut lineage: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (i, c) in layout.cols[start..].iter().enumerate() {
-        let Some((b, kind)) = parse_hidden_name(&c.name) else {
-            continue;
-        };
-        if b != branch {
+    for (i, (b, kind)) in union.columns.iter().enumerate() {
+        if *b != branch {
             continue;
         }
         let p = start + i;
-        match kind {
+        match *kind {
             HiddenKind::Unit(_) => units.push(p),
             HiddenKind::Lineage { alias, index } => {
                 if lineage
@@ -835,21 +847,21 @@ pub(crate) fn branch_layout(layout: &Layout, plan: &ViewPlan, branch: usize) -> 
 /// Is this a common UNION ALL layout (the hidden branch column immediately follows the visible
 /// columns)?
 pub(crate) fn union_branch_col(layout: &Layout) -> Option<usize> {
-    (layout.n_visible < layout.cols.len() && layout.cols[layout.n_visible].name == "_lv_branch")
-        .then_some(layout.n_visible)
+    layout.union.as_ref().map(|u| u.branch_col)
 }
 
 /// Branch and unit positions of the hidden columns of one branch.
 pub(crate) fn union_unit_positions(layout: &Layout, branch: usize) -> Vec<usize> {
-    let Some(start) = union_branch_col(layout).map(|p| p + 1) else {
+    let Some(union) = &layout.union else {
         return Vec::new();
     };
-    layout.cols[start..]
+    union
+        .columns
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| match parse_hidden_name(&c.name) {
-            Some((b, HiddenKind::Unit(_))) if b == branch => Some(start + i),
-            _ => None,
+        .filter_map(|(i, (b, kind))| {
+            (*b == branch && matches!(kind, HiddenKind::Unit(_)))
+                .then_some(union.branch_col + 1 + i)
         })
         .collect()
 }
@@ -857,14 +869,12 @@ pub(crate) fn union_unit_positions(layout: &Layout, branch: usize) -> Vec<usize>
 /// Sorted branch numbers that have at least one hidden unit column.
 pub(crate) fn union_branches(layout: &Layout) -> Vec<usize> {
     let mut out = Vec::new();
-    if union_branch_col(layout).is_none() {
+    let Some(union) = &layout.union else {
         return out;
-    }
-    for c in layout.cols.iter().skip(layout.n_visible + 1) {
-        if let Some((b, HiddenKind::Unit(_))) = parse_hidden_name(&c.name) {
-            if !out.contains(&b) {
-                out.push(b);
-            }
+    };
+    for (b, kind) in &union.columns {
+        if matches!(kind, HiddenKind::Unit(_)) && !out.contains(b) {
+            out.push(*b);
         }
     }
     out.sort_unstable();
@@ -968,6 +978,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         key_budget: crate::target::MY_KEY_BYTES,
         declared_unique: Vec::new(),
         decl_pk: None,
+        union: None,
     })
 }
 
@@ -3849,6 +3860,7 @@ mod tests {
             key_budget: crate::target::MY_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         }
     }
 

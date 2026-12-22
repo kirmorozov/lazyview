@@ -1453,6 +1453,7 @@ mod tests {
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         };
         let plan = KeyPlan::for_layout(&layout, Kind::Mysql);
         assert_eq!(plan.widths, Kind::Postgres);
@@ -1508,6 +1509,7 @@ mod tests {
                 key_budget: budget,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             (KeyPlan::for_layout(&layout, Kind::Mysql), layout)
         };
@@ -1665,6 +1667,7 @@ mod tests {
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             let plan = KeyPlan::for_layout(&layout, Kind::Postgres);
             let parts: Vec<(&MvCol, KeyPart)> =

@@ -231,6 +231,7 @@ mod tests {
                 Vec::new()
             },
             decl_pk: None,
+            union: None,
         }
     }
 

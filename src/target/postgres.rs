@@ -3755,6 +3755,7 @@ mod tests {
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -4875,6 +4876,7 @@ mod live {
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -5322,6 +5324,7 @@ mod live {
                     pos: vec![1],
                 }],
                 decl_pk: None,
+                union: None,
             };
             for t in ["wd", "we"] {
                 db.exec(&[
@@ -5744,6 +5747,7 @@ mod live {
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             db.exec(&[&create_table_sql(&keyed, &s, "wk", None)])
                 .await
@@ -5906,6 +5910,7 @@ mod live {
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             db.exec(&[
                 &create_table_sql(&read, &s, "wr", None),

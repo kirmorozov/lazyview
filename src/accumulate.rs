@@ -5255,6 +5255,7 @@ mod tests {
             UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
             UnitChunk::Keys(v) => v.clone(),
             UnitChunk::Partial(_, c) => chunk_keys(c),
+            UnitChunk::Branch(_, inner) => inner.as_deref().map(chunk_keys).unwrap_or_default(),
         }
     }
 

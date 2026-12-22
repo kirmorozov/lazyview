@@ -38,8 +38,10 @@ impl Engine {
                 dirty.branch_mut(b, bp.aliases.len()).all = true;
             }
         }
-        let mut out = Refreshed::default();
-        out.all = whole;
+        let mut out = Refreshed {
+            all: whole,
+            ..Default::default()
+        };
         for b in 0..branches.plans.len() {
             let has_work = dirty.branches.get(b).is_some_and(|d| !d.is_empty());
             if !has_work {
@@ -65,7 +67,7 @@ impl Engine {
                 self.refresh_full_branch(&bp, &branch_layout, &mut bd, targets, table, since)
                     .await
             } else {
-                self.refresh(
+                Box::pin(self.refresh(
                     i,
                     &Arc::new(bp),
                     &branch_layout,
@@ -74,7 +76,7 @@ impl Engine {
                     table,
                     &mut branch_recent,
                     since,
-                )
+                ))
                 .await
             };
             match result {

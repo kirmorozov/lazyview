@@ -2395,6 +2395,7 @@ mod tests {
                 UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
                 UnitChunk::Keys(v) => v.clone(),
                 UnitChunk::Partial(..) => unreachable!("no partial keys here"),
+                UnitChunk::Branch(..) => unreachable!("no branch chunks here"),
             }
         };
         for round in 0..300 {

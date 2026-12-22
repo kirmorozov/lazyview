@@ -831,6 +831,7 @@ mod tests {
             key_budget: crate::target::MY_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         }
     }
 

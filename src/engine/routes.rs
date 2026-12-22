@@ -181,7 +181,7 @@ impl Engine {
                     // plan and its nested dirty buffer. A table read by two branches therefore
                     // produces two constant-time feeds and no whole-view fan-out.
                     for (b, bp) in branches.plans.iter().enumerate() {
-                        match bp.mode {
+                        match &bp.mode {
                             Mode::Spj | Mode::Grouped => {
                                 for (ai, a) in bp.aliases.iter().enumerate() {
                                     let t = (a.table.schema.clone(), a.table.name.clone());
