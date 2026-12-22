@@ -275,7 +275,7 @@ pub fn plan_access(
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> anyhow::Result<Planned> {
     let (def, marker) = parsed(sql, id)?;
-    let plan = crate::analyzer::plan(&def, default_schema, tables)?;
+    let plan = crate::analyze::plan(&def, default_schema, tables)?;
     let access = AccessPlan::of(&plan);
     let bad = marker
         .as_ref()

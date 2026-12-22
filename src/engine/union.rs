@@ -22,7 +22,7 @@ impl Engine {
         dirty: &mut ViewDirty,
         targets: &[String],
         table: &str,
-        _recent: &mut Lookback,
+        recent: &mut Lookback,
         since: Option<&Position>,
     ) -> Result<Refreshed> {
         // The synthetic rebuild flag is answered by the normal streamed build of the whole UNION.
@@ -62,7 +62,9 @@ impl Engine {
             bp.branches = None;
             bp.branch = Some(b);
             let branch_layout = mv::branch_layout(layout, plan, b);
-            let mut branch_recent = Lookback::default();
+            // Each branch has its own aliases and remembered images. Keep them in the synthetic
+            // version's Lookback handoff rather than combining them or dropping them at flush end.
+            let branch_recent = recent.branch_mut(b);
             let result = if matches!(bp.mode, Mode::Full(_)) {
                 self.refresh_full_branch(&bp, &branch_layout, &mut bd, targets, table, since)
                     .await
@@ -74,7 +76,7 @@ impl Engine {
                     &mut bd,
                     targets,
                     table,
-                    &mut branch_recent,
+                    branch_recent,
                     since,
                 ))
                 .await
@@ -109,7 +111,9 @@ impl Engine {
 
     fn add_union_refresh(out: &mut Refreshed, r: Refreshed) {
         out.failed.extend(r.failed);
-        out.all |= r.all;
+        // `r.all` belongs to this one branch (a Global recomputation or a whole-branch read).
+        // It is not a whole-UNION debt: propagating it would turn every Full/Global branch refresh
+        // into a streamed rebuild of all branches. `out.all` is set only by `whole` above.
         out.reached |= r.reached;
         out.work.ids_resolved += r.work.ids_resolved;
         out.work.source_queries += r.work.source_queries;

@@ -467,7 +467,18 @@ impl Next {
     /// in the new table before the table is swapped in, and from then on ([`Self::parked`]) the live
     /// version holds every change itself.
     fn images_floor(&self) -> Option<&Position> {
-        read::plain_lookups(&self.plan).nth(1)?;
+        // A synthetic UNION has no aliases of its own; its branches decide whether any lookup
+        // needs remembering. The ordinary path is unchanged.
+        let needs_lookback = read::plain_lookups(&self.plan).nth(1).is_some()
+            || self.plan.branches.as_ref().is_some_and(|union| {
+                union
+                    .plans
+                    .iter()
+                    .any(|p| read::plain_lookups(p).nth(1).is_some())
+            });
+        if !needs_lookback {
+            return None;
+        }
         let handed = self.catch.as_ref().and_then(|c| c.since.as_ref());
         let held = [self.since.as_ref(), handed, self.recent.floor()];
         held.into_iter().flatten().min()

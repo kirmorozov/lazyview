@@ -37,6 +37,9 @@ use crate::binlog::Position;
 #[derive(Default)]
 pub struct Lookback {
     held: Vec<Held>,
+    /// A UNION ALL branch's independent lookback. Ordinary plans leave this empty; the synthetic
+    /// plan keeps one entry per branch so aliases and remembered images are never mixed.
+    branches: Vec<Lookback>,
 }
 
 struct Held {
@@ -133,31 +136,59 @@ impl Lookback {
         }
     }
 
+    /// The independent lookback of UNION ALL branch `branch`, creating it on first use.
+    pub fn branch_mut(&mut self, branch: usize) -> &mut Lookback {
+        if self.branches.len() <= branch {
+            self.branches.resize_with(branch + 1, Lookback::default);
+        }
+        &mut self.branches[branch]
+    }
+
     /// Forgets the entries whose read-ahead window the binlog has been read past (`read`): every
-    /// change they could see has been combined with them.
+    /// change they could see has been combined with them. UNION branches prune independently;
+    /// their vector positions stay stable because they are branch numbers, not a heap of entries.
     pub fn prune(&mut self, read: &Position) {
         self.held.retain(|h| h.until > *read);
+        for branch in &mut self.branches {
+            branch.prune(read);
+        }
     }
 
     /// Replay position of the oldest remembered change (the saved position must not pass it).
+    /// A UNION's floor is the minimum over every branch, since any one can still owe a lookup.
     pub fn floor(&self) -> Option<&Position> {
-        self.held.iter().map(|h| &h.from).min()
+        self.held
+            .iter()
+            .map(|h| &h.from)
+            .chain(self.branches.iter().filter_map(Lookback::floor))
+            .min()
     }
 
     pub fn key_count(&self) -> usize {
         self.held
             .iter()
             .map(|h| h.images.iter().map(HashSet::len).sum::<usize>())
-            .sum()
+            .sum::<usize>()
+            + self.branches.iter().map(Lookback::key_count).sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty()
+        self.held.is_empty() && self.branches.iter().all(Lookback::is_empty)
     }
 
-    /// Adds `other`'s entries (a new target joined the live version).
+    /// Adds `other`'s entries (a new target joined the live version). Branch entries merge by
+    /// branch number: appending a second vector would make branch numbers ambiguous.
     pub fn extend(&mut self, other: Lookback) {
-        self.held.extend(other.held);
+        let Lookback { held, branches } = other;
+        self.held.extend(held);
+        if !branches.is_empty() {
+            if self.branches.len() < branches.len() {
+                self.branches.resize_with(branches.len(), Lookback::default);
+            }
+            for (mine, theirs) in self.branches.iter_mut().zip(branches) {
+                mine.extend(theirs);
+            }
+        }
     }
 }
 
@@ -229,5 +260,28 @@ mod tests {
             c.sets().collect::<Vec<_>>(),
             vec![vec![2], vec![0, 2], vec![1, 2], vec![0, 1, 2]]
         );
+    }
+
+    #[test]
+    fn union_branches_keep_independent_floors_and_merge_by_number() {
+        let mut lb = Lookback::default();
+        lb.branch_mut(0)
+            .remember(pos(500), pos(100), &[0], &imgs(&[&[10]]));
+        lb.branch_mut(1)
+            .remember(pos(900), pos(300), &[0], &imgs(&[&[20]]));
+        assert_eq!(lb.floor(), Some(&pos(100)));
+        assert_eq!(lb.key_count(), 2);
+        lb.prune(&pos(500));
+        assert_eq!(lb.floor(), Some(&pos(300)));
+
+        let mut incoming = Lookback::default();
+        incoming
+            .branch_mut(0)
+            .remember(pos(800), pos(50), &[0], &imgs(&[&[30]]));
+        lb.extend(incoming);
+        assert_eq!(lb.floor(), Some(&pos(50)));
+        assert_eq!(lb.key_count(), 3);
+        lb.prune(&pos(900));
+        assert!(lb.is_empty());
     }
 }

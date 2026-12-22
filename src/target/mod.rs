@@ -1204,9 +1204,6 @@ pub(crate) fn union_unit_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String
         .into_iter()
         .filter_map(|branch| {
             let units = crate::mv::union_unit_positions(layout, branch);
-            if units.is_empty() {
-                return None;
-            }
             let mut positions = vec![branch_col];
             positions.extend(units);
             let parts: Vec<(&MvCol, KeyPart)> = positions
@@ -1459,6 +1456,54 @@ mod tests {
         assert_eq!(plan.widths, Kind::Postgres);
         assert_eq!(plan.dialect, Kind::Mysql);
         assert_eq!(plan.budget, PG_KEY_BYTES);
+    }
+
+    #[test]
+    fn union_branches_have_scoped_indexes_and_a_non_null_branch_column() {
+        let col = |name: &str, column_type: &str| crate::mv::MvCol {
+            name: name.into(),
+            src_name: name.into(),
+            column_type: column_type.into(),
+            data_type: column_type.split('(').next().unwrap().into(),
+            charset: None,
+            collation: None,
+            nullable: false,
+        };
+        let mut branch = col("_lv_branch", "tinyint unsigned");
+        branch.data_type = "tinyint".into();
+        let layout = Layout {
+            cols: vec![col("id", "int"), branch],
+            n_visible: 1,
+            hidden: Vec::new(),
+            unit_pos: Vec::new(),
+            primary: false,
+            lineage: Vec::new(),
+            epoch: Vec::new(),
+            identity: Vec::new(),
+            partial: Vec::new(),
+            key_budget: MY_KEY_BYTES,
+            declared_unique: Vec::new(),
+            decl_pk: None,
+            union: Some(crate::mv::UnionLayout {
+                branch_col: 1,
+                branch_count: 2,
+                columns: Vec::new(),
+            }),
+        };
+        let indexes = union_unit_indexes(&layout, &KeyPlan::for_layout(&layout, Kind::Mysql));
+        assert_eq!(
+            indexes.len(),
+            2,
+            "every branch needs an index, even without units"
+        );
+        assert!(indexes.iter().all(|(_, parts)| parts == "`_lv_branch`"));
+        let mysql = layout.create_sql(Kind::Mysql, "db", "v");
+        assert!(
+            mysql.contains("`_lv_branch` tinyint unsigned NOT NULL"),
+            "{mysql}"
+        );
+        let pg = layout.create_sql(Kind::Postgres, "db", "v");
+        assert!(pg.contains("\"_lv_branch\" smallint NOT NULL"), "{pg}");
     }
 
     /// E11 (c): a declared key the engine's own key budget cannot hold is refused *before* anything is

@@ -1001,7 +1001,9 @@ fn efficiency_union_all_branch_exact() {
              UNION ALL \
              SELECT DISTINCT c.id AS id, c.id AS customer_id FROM customers c \
              UNION ALL \
-             SELECT o.customer_id, COUNT(*) FROM orders o GROUP BY o.customer_id",
+             SELECT o.customer_id, COUNT(*) FROM orders o GROUP BY o.customer_id \
+             UNION ALL \
+             SELECT COUNT(*), MAX(o.id) FROM orders o",
         )];
         both_families(
             &ctx,
@@ -1019,9 +1021,9 @@ fn efficiency_union_all_branch_exact() {
     });
 }
 
-/// One UNION ALL with an incremental, a Full and a grouped branch. The orders table feeds two
-/// branches, the customers table feeds the Full branch, and two paid orders with one customer
-/// deliberately produce duplicate output rows across branches.
+/// One UNION ALL with incremental, Full, grouped and Global branches. The orders table feeds
+/// three branches, the customers table feeds the Full branch, and two paid orders with one
+/// customer deliberately produce duplicate output rows across branches.
 async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
     leg.verify(&ctx, "initial UNION ALL build").await?;
     let mut c = leg.db.conn().await?;
@@ -1045,54 +1047,164 @@ async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> 
         "UNION ALL state detail does not name its branches: {detail:?}"
     );
 
-    exec_all(
-        &mut c,
+    union_all_step(
+        &mut leg,
+        &ctx,
         &[
             "INSERT INTO orders (id, customer_id, status, created_at) VALUES (990001, 1, 'paid', '2024-01-01 00:00:00')",
             "INSERT INTO customers (id, region_id, referrer_id, name) VALUES (990003, 1, 1, 'union full branch')",
         ],
+        "insert on incremental, Full, grouped and Global branches",
     )
     .await?;
-    leg.verify(&ctx, "insert on incremental and Full branches")
-        .await?;
 
-    exec_all(
-        &mut c,
+    union_all_step(
+        &mut leg,
+        &ctx,
         &[
             "UPDATE orders SET status = 'new', customer_id = 2 WHERE id = 990001",
             "UPDATE customers SET name = 'changed full branch' WHERE id = 990003",
         ],
+        "update keys on incremental, Full, grouped and Global branches",
     )
     .await?;
-    leg.verify(&ctx, "update keys on incremental and Full branches")
-        .await?;
 
-    exec_all(
-        &mut c,
+    union_all_step(
+        &mut leg,
+        &ctx,
         &[
             "UPDATE orders SET status = 'paid', customer_id = 1 WHERE id = 990001",
             "INSERT INTO orders (id, customer_id, status, created_at) VALUES (990002, 1, 'paid', '2024-01-01 00:00:00')",
             "UPDATE customers SET region_id = 2 WHERE id = 990003",
         ],
+        "duplicate rows across branches",
     )
     .await?;
-    leg.verify(&ctx, "duplicate rows across branches").await?;
 
-    exec_all(
-        &mut c,
+    union_all_step(
+        &mut leg,
+        &ctx,
         &[
             "DELETE FROM orders WHERE id = 990001",
             "DELETE FROM customers WHERE id = 990003",
         ],
+        "delete on incremental, Full, grouped and Global branches",
     )
     .await?;
-    leg.verify(&ctx, "delete on incremental and Full branches")
-        .await?;
 
-    exec(&mut c, "DELETE FROM orders WHERE id = 990002").await?;
-    leg.verify(&ctx, "delete the duplicate branch row").await?;
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &["DELETE FROM orders WHERE id = 990002"],
+        "delete the duplicate branch row",
+    )
+    .await?;
     assert_ready(&mut c, &["u_all"]).await?;
     leg.eng.stop().await?;
     c.disconnect().await.ok();
+    Ok(())
+}
+
+/// Apply one UNION ALL workload through the normal convergence wait and pin the one thing the
+/// branch refresh must never do: turn a branch-local Full or Global result into a whole-UNION
+/// streamed rebuild.
+async fn union_all_step(leg: &mut Leg, ctx: &Ctx, statements: &[&str], what: &str) -> Result<()> {
+    let statements: Vec<String> = statements.iter().map(|s| (*s).to_string()).collect();
+    let d = measure_writes(leg, &statements, false).await?;
+    ensure!(
+        d.full_rebuilds == 0,
+        "{what}: branch-local refresh caused a whole-UNION rebuild: {}",
+        fmt_snapshot(&d)
+    );
+    ctx.log(format!(
+        "{what} on the {}: {}",
+        leg.family.label(),
+        fmt_snapshot(&d)
+    ));
+    leg.verify(ctx, what).await
+}
+
+#[test]
+fn efficiency_union_all_branch_cost() {
+    scenario("efficiency_union_all_branch_cost", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "u_cost",
+            Kind::Incremental,
+            "SELECT id FROM orders WHERE status = 'paid' \
+             UNION ALL \
+             SELECT id FROM orders WHERE status = 'new' \
+             UNION ALL \
+             SELECT name FROM customers",
+        )];
+        both_families(
+            &ctx,
+            "union_all_cost",
+            &specs,
+            Sizes::tiny(),
+            &[],
+            &[
+                ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+            ],
+            union_all_branch_cost_body,
+        )
+        .await
+    });
+}
+
+/// Cost is O(1) per branch that reads the changed table, not O(branches) for every event and
+/// never a whole-UNION fallback. The three branches are paid, new, and customers respectively;
+/// the last branch also makes the union column a VARCHAR while the first two yield INTs.
+async fn union_all_branch_cost_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
+    leg.verify(&ctx, "initial UNION ALL cost build").await?;
+    let cases = [
+        (
+            "INSERT INTO orders (id, customer_id, status, created_at) VALUES (991001, 1, 'paid', '2024-01-01 00:00:00')",
+            "one paid branch",
+            1,
+        ),
+        (
+            "UPDATE orders SET status = 'new' WHERE id = 991001",
+            "two branches after the status move",
+            2,
+        ),
+        (
+            "INSERT INTO customers (id, region_id, referrer_id, name) VALUES (991003, 1, 1, 'cost branch')",
+            "one customer branch",
+            1,
+        ),
+    ];
+    for (sql, what, expected) in cases {
+        let statements = [sql.to_string()];
+        let d = measure_writes(&mut leg, &statements, false).await?;
+        ctx.log(format!(
+            "{what} on the {}: {}",
+            leg.family.label(),
+            fmt_snapshot(&d)
+        ));
+        ensure!(
+            d.units_refreshed == expected,
+            "{what}: units_refreshed = {} (expected {expected}), {}",
+            d.units_refreshed,
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            d.source_queries <= SOURCE_QUERIES_PER_VIEW_MAX * expected,
+            "{what}: source queries exceed the per-dirty-branch budget: {}",
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            d.mv_queries <= MV_QUERIES_PER_VIEW_MAX * expected,
+            "{what}: MV queries exceed the per-dirty-branch budget: {}",
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            d.full_rebuilds == 0,
+            "{what}: whole-UNION rebuild: {}",
+            fmt_snapshot(&d)
+        );
+        leg.verify(&ctx, what).await?;
+    }
+    leg.eng.stop().await?;
     Ok(())
 }

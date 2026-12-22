@@ -1618,7 +1618,9 @@ pub(crate) fn create_table_sql(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let null = if primary && layout.unit_pos.contains(&i) {
+            let null = if (primary && layout.unit_pos.contains(&i))
+                || crate::mv::union_branch_col(layout) == Some(i)
+            {
                 " NOT NULL"
             } else {
                 " NULL"

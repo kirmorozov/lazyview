@@ -1736,10 +1736,7 @@ impl Engine {
             info!(view = %n.name, targets = %swapped.join(","), "live");
         }
         // Changes that arrived after the buffered ones were applied (swap retries).
-        let mut live_dirty = ViewDirty {
-            images: vec![KeySet::default(); n.plan.aliases.len()],
-            ..Default::default()
-        };
+        let mut live_dirty = ViewDirty::for_plan(&n.plan);
         live_dirty.cache = std::mem::take(&mut n.dirty.cache);
         // The byte-budget bookkeeping belongs to the cache, so it moves with it (R-01);
         // `merge` below deliberately does not fold these (the `cache` rule).

@@ -3177,18 +3177,38 @@ impl Engine {
                             image,
                         )
                     }
-                    RouteKind::UnionFull(b, _) => {
-                        dirty.branch_mut(b, 0).all = true;
-                        Fed::Recorded
-                    }
-                    RouteKind::UnionGlobal(b, _) => {
+                    RouteKind::UnionFull(b, ti) => {
                         let bp = &plan
                             .branches
                             .as_ref()
                             .expect("UNION route without branches")
                             .plans[b];
-                        dirty.branch_mut(b, bp.aliases.len()).all = true;
-                        Fed::Recorded
+                        match (before, after, &bp.table_columns[ti]) {
+                            (Some(b), Some(a), Some(cols))
+                                if !columns_changed(b, a, cols, image) =>
+                            {
+                                Fed::Skipped
+                            }
+                            _ => {
+                                dirty.branch_mut(b, 0).all = true;
+                                Fed::Recorded
+                            }
+                        }
+                    }
+                    RouteKind::UnionGlobal(b, a) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        feed_with_image(
+                            bp,
+                            a,
+                            dirty.branch_mut(b, bp.aliases.len()),
+                            before,
+                            after,
+                            image,
+                        )
                     }
                     RouteKind::Any => continue,
                 };

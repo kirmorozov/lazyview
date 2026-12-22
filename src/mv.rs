@@ -575,6 +575,8 @@ pub enum HiddenKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnionLayout {
     pub branch_col: usize,
+    /// Number of analyzer branches, including branches with no hidden unit columns.
+    pub branch_count: usize,
     pub columns: Vec<(usize, HiddenKind)>,
 }
 
@@ -773,6 +775,7 @@ fn union_layout_from(plan: &ViewPlan, visible: Vec<MvCol>, mut cols: Vec<MvCol>)
         decl_pk: None,
         union: Some(UnionLayout {
             branch_col: visible.len(),
+            branch_count: branches.plans.len(),
             columns: hidden_metadata(&branches.plans),
         }),
     })
@@ -866,19 +869,13 @@ pub(crate) fn union_unit_positions(layout: &Layout, branch: usize) -> Vec<usize>
         .collect()
 }
 
-/// Sorted branch numbers that have at least one hidden unit column.
+/// Every analyzer branch, including a Full or Global branch with no hidden unit columns. Each
+/// one still needs its own `_lv_branch` index for branch-scoped reads and writes.
 pub(crate) fn union_branches(layout: &Layout) -> Vec<usize> {
-    let mut out = Vec::new();
     let Some(union) = &layout.union else {
-        return out;
+        return Vec::new();
     };
-    for (b, kind) in &union.columns {
-        if matches!(kind, HiddenKind::Unit(_)) && !out.contains(b) {
-            out.push(*b);
-        }
-    }
-    out.sort_unstable();
-    out
+    (0..union.branch_count).collect()
 }
 
 /// The pure layout computation of [`probe`]: derive the [`Layout`] from the columns

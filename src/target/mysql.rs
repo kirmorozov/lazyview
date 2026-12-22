@@ -105,7 +105,12 @@ pub(crate) fn create_sql_marked(
             // The key columns are NOT NULL (a PRIMARY KEY cannot hold one): the same set the inline
             // `PRIMARY KEY` below writes, whichever order it writes them in.
             let in_pk = primary && layout.key_cols().contains(&i);
-            d.push_str(if in_pk { " NOT NULL" } else { " NULL" });
+            let branch = crate::mv::union_branch_col(layout) == Some(i);
+            d.push_str(if in_pk || branch {
+                " NOT NULL"
+            } else {
+                " NULL"
+            });
             if i >= layout.n_visible {
                 d.push_str(" INVISIBLE");
             }
