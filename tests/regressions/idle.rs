@@ -156,11 +156,13 @@ async fn wait_saves_quiet(engines: &[&Engine]) -> Result<()> {
     .await
 }
 
-/// One schema, two instances of one lazyview deployment (different `LAZYVIEW_INSTANCE_ID`s, the
-/// issue's own shape): both keep the same view, each saves its own status row. An otherwise
-/// idle source must leave BOTH quiet: each real change is applied and saved by each instance
-/// (asserted below, so the fix cannot be "saves stopped"), and when the changes stop the saves
-/// stop with them.
+/// One schema, two instances of one lazyview deployment (different `LAZYVIEW_INSTANCE_ID`s).
+/// Green before the fix by design: same-schema bookkeeping was already exempt from `txn_foreign`
+/// (the exemption covers a transaction in the engine's own schema), so the save-storm loop of
+/// #853 never happened in this shape. What this test pins is the other half of the fix: when
+/// both instances DO have real work on a view-read table, each must still save its position
+/// (asserted below, so the fix cannot be "saves stopped" by over-suppressing). And when the
+/// changes stop, the saves stop with them.
 #[test]
 fn reg_two_instances_one_schema_quiet_when_idle() {
     scenario(
