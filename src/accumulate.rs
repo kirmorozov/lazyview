@@ -7064,14 +7064,8 @@ mod tests {
             "{sql}"
         );
         let rows = [base(3), base(15)];
-        assert_eq!(
-            dv.params(t, &rows),
-            vec![Value::Int(3), Value::Int(15)]
-        );
-        assert_eq!(
-            dv.params(t, &rows[..1]),
-            vec![Value::Int(3), Value::Int(3)]
-        );
+        assert_eq!(dv.params(t, &rows), vec![Value::Int(3), Value::Int(15)]);
+        assert_eq!(dv.params(t, &rows[..1]), vec![Value::Int(3), Value::Int(3)]);
         // A composite target binds its base columns in catalog order, once each.
         let both = Derivation::of(t, &[6, 2], p.family).unwrap();
         assert_eq!(both.cols, vec![0, 2]);
