@@ -1,10 +1,10 @@
 //! flushes: when the buffers go out, what a flush still owes, and the dedup job it hands work to.
 use crate::accumulate::{UnitSet, ViewDirty};
-use crate::analyze::Mode;
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
+use crate::engine::slots::waits_for_refresh_slot;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::*;
@@ -624,8 +624,8 @@ impl Engine {
                 due.extend(s.decl_due);
             }
             // Stale full-mode views (and rebuilds for unknown units) wake the loop when their
-            // next refresh slot opens.
-            let rebuild = l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)));
+            // next refresh slot opens (#923 round 2: the one predicate the watchdog shares).
+            let rebuild = waits_for_refresh_slot(l);
             if rebuild && s.next.is_none() && !self.replan.contains_key(&s.def_id) {
                 due.push(self.full_due(s).unwrap_or(now));
             }
