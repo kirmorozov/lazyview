@@ -49,6 +49,7 @@ mod reconcile;
 mod refresh;
 mod routes;
 mod slots;
+mod source_session;
 mod startup;
 mod state;
 #[cfg(test)]

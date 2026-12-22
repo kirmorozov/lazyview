@@ -85,15 +85,8 @@ impl<'a> From<&'a mut MetaStore> for MetaConn<'a> {
 }
 
 impl MetaStore {
-    /// The MySQL-family connection, for a question about the source's own tables that is asked on
-    /// this role. A PostgreSQL store cannot answer it, and the refusal names `what`.
-    pub(crate) fn mysql(&mut self, what: &str) -> Result<&mut mysql_async::Conn> {
-        match self {
-            MetaStore::Mysql(c) => Ok(c),
-            MetaStore::Postgres { .. } => {
-                anyhow::bail!("{what} is not asked on a PostgreSQL metadata connection")
-            }
-        }
+    pub(crate) fn is_postgres(&self) -> bool {
+        matches!(self, MetaStore::Postgres { .. })
     }
 }
 
@@ -2678,8 +2671,6 @@ mod tests {
             client,
             schema: "lv".into(),
         };
-        let e = store.mysql("the leftover tables").err().unwrap();
-        assert!(e.to_string().contains("the leftover tables"), "{e}");
         let e = set_last_error(&mut store, "v", "source", None)
             .await
             .unwrap_err();

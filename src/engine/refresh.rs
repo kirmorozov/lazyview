@@ -1076,7 +1076,7 @@ impl Engine {
             self.read_barrier().await?;
             let rows = self
                 .src
-                .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
+                .read_source(plan, layout, None, &self.metrics, fresh)
                 .await?;
             // The one whole read not bounded by the shape that asked for it: a global aggregate is
             // one row and says nothing, a window whose windows share no PARTITION BY is the size of
@@ -1229,9 +1229,7 @@ impl Engine {
                 // the whole read is the sweep's fallback, so it pays the same liveness price.
                 let rows = self
                     .src
-                    .run(async |c| {
-                        mv::read_source(c, plan, layout, None, &self.metrics, fresh).await
-                    })
+                    .read_source(plan, layout, None, &self.metrics, fresh)
                     .await?;
                 work.source_queries += 1;
                 // Converted once for the chunk and shared by every target of it (`Prepared` is
@@ -1333,9 +1331,7 @@ impl Engine {
             let fresh = self.caps.fresh_snapshot;
             let rows = self
                 .src
-                .run(async |c| {
-                    mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh).await
-                })
+                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                 .await?;
             work.source_queries += 1;
             // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).

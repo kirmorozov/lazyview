@@ -198,7 +198,7 @@ impl Engine {
             // ignores — their one WARN each, on the read that says something the slot has not
             // said yet.
             self.note_ignored(idx, ignored);
-            let Some(plan) = self.plan_slot(idx, d).await else {
+            let Some(plan) = self.plan_slot(idx, d).await? else {
                 continue;
             };
             let name = plan.name.clone();
