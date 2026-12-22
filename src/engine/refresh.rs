@@ -1807,9 +1807,8 @@ impl Engine {
 /// write of it was held by this instance's own leadership gate, which [`finish_refresh`] turns into
 /// a retry of the whole round. One pass over the run's failed targets, per round.
 fn answered(out: &Result<supervisor::Outcome>, hold_is_error: bool) -> bool {
-    out.as_ref().is_ok_and(|o| {
-        !(hold_is_error && o.failed.iter().any(|(_, e)| is_leader_hold(e)))
-    })
+    out.as_ref()
+        .is_ok_and(|o| !(hold_is_error && o.failed.iter().any(|(_, e)| is_leader_hold(e))))
 }
 
 /// Runs the chunk ops of a prepared refresh on the supervisor's pools.
