@@ -297,6 +297,18 @@ pub fn access_tables(
 
 /// One occurrence per source-table use of the view.
 fn occurrences(p: &ViewPlan) -> Vec<Occurrence> {
+    if let Some(branches) = &p.branches {
+        // A UNION has no single alias namespace. Keep the existing Occurrence shape and make the
+        // branch explicit in its diagnostic alias; each branch still uses its own trace paths.
+        let mut out = Vec::new();
+        for (branch, plan) in branches.plans.iter().enumerate() {
+            for mut occurrence in occurrences(plan) {
+                occurrence.alias = format!("b{branch}:{}", occurrence.alias);
+                out.push(occurrence);
+            }
+        }
+        return out;
+    }
     let alias_occurrence = |i: usize, a: &crate::analyze::AliasPlan| Occurrence {
         table: (a.table.schema.clone(), a.table.name.clone()),
         alias: a.name.clone(),
@@ -679,7 +691,13 @@ impl AccessPlan {
         };
         let occurrences = occurrences(p);
         let cascades = cascades(p);
-        let route = if let Mode::Full(reason) = &p.mode {
+        let route = if p.branches.is_some() {
+            // The synthetic plan has no single unit or dedup-core route. Its engine routes are
+            // branch-scoped; name that explicitly instead of reporting an empty Dedup plan.
+            Route::ViewPlan {
+                reason: "branch plans".into(),
+            }
+        } else if let Mode::Full(reason) = &p.mode {
             Route::Full {
                 reason: reason.clone(),
             }

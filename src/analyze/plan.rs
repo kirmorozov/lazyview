@@ -265,7 +265,7 @@ pub struct UnionBranches {
     pub plans: Vec<ViewPlan>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ViewPlan {
     /// The server family the statements of this plan are for: the definition's.
     pub family: crate::dialect::Family,
@@ -334,6 +334,53 @@ pub struct ViewPlan {
     /// The zero-based branch of a plan borrowed from [`Self::branches`]. Ordinary plans and the
     /// synthetic UNION plan have `None`; a branch clone has `Some(branch)`.
     pub branch: Option<usize>,
+}
+
+/// The plan's established debug shape. Ordinary plans omit the two fields added for UNION ALL,
+/// so their golden dumps stay byte-identical to the base planner. A synthetic UNION plan includes
+/// its branch metadata; a borrowed branch plan includes its branch number.
+impl std::fmt::Debug for ViewPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ViewPlan");
+        debug
+            .field("family", &self.family)
+            .field("schema", &self.schema)
+            .field("name", &self.name)
+            .field("hash", &self.hash)
+            .field("mode", &self.mode)
+            .field("tables", &self.tables)
+            .field("table_columns", &self.table_columns)
+            .field("aliases", &self.aliases)
+            .field("projection", &self.projection)
+            .field("from_sql", &self.from_sql)
+            .field("from_items", &self.from_items)
+            .field("where_sql", &self.where_sql)
+            .field("group_sql", &self.group_sql)
+            .field("having_sql", &self.having_sql)
+            .field("unit_exprs", &self.unit_exprs)
+            .field("unit_in_projection", &self.unit_in_projection)
+            .field("full_select", &self.full_select)
+            .field("unit_unique", &self.unit_unique)
+            .field("lineage", &self.lineage)
+            .field("cascades", &self.cascades)
+            .field("output_names", &self.output_names)
+            .field("order_limit_sql", &self.order_limit_sql)
+            .field("window_sql", &self.window_sql)
+            .field("lookup_where_sql", &self.lookup_where_sql)
+            .field("alias_filters", &self.alias_filters)
+            .field("partial", &self.partial)
+            .field("presence", &self.presence)
+            .field("edges", &self.edges)
+            .field("unit_refs", &self.unit_refs)
+            .field("has_explicit_collate", &self.has_explicit_collate);
+        if self.branches.is_some() {
+            debug.field("branches", &self.branches);
+        }
+        if self.branch.is_some() {
+            debug.field("branch", &self.branch);
+        }
+        debug.finish()
+    }
 }
 
 impl ViewPlan {
