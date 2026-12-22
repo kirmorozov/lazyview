@@ -2651,7 +2651,10 @@ pub(super) struct Said(Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>
 impl Said {
     /// Whether the line `key` names is said here for the first time.
     fn first_time(&self, key: String) -> bool {
-        self.0.lock().map(|mut said| said.insert(key)).unwrap_or(true)
+        self.0
+            .lock()
+            .map(|mut said| said.insert(key))
+            .unwrap_or(true)
     }
 }
 
