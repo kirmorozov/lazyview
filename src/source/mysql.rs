@@ -630,18 +630,9 @@ impl Payload {
 /// Decode twin of a table map: the layout every rows event of the table is decoded with, built
 /// once per TABLE_MAP.
 ///
-/// Names: mysql_common builds a whole `Column` for every column of every row it decodes, copying
-/// the schema name twice, the table name three times and the column name (measured: 71
-/// allocations per row of 8 INT columns). Nothing reads a decoded row's schema or table (they come
-/// from the table map itself), so in the twin both are empty and those five copies per column
-/// allocate nothing. Everything else is the table map's, the optional metadata included: the values
-/// decode exactly as from it, and every column keeps its name (`@<ordinal>` where the server logs
-/// none), which embedders pair image columns by.
-///
-/// The bare twin ([`decode_twin_bare`]) also has an empty name for every column, so a row decoded
-/// through it carries no name at all: the reader's positional path
-/// (`crate::binlog::BinlogReader::decoded_rows`), whose names live once per table map in its
-/// column map.
+/// The twin has an empty name for every column, so a row decoded through it carries no name at
+/// all: the reader's positional path (`crate::binlog::BinlogReader::decoded_rows`), whose names
+/// live once per table map in its column map.
 ///
 /// TIME(1) / TIME(2): mysql_common 0.37 decodes their negative values with a fraction wrongly
 /// (`frac -= 0x100` on a `u32` in `my_time_packed_from_binary`: an overflow panic in debug builds,
@@ -650,7 +641,7 @@ impl Payload {
 /// [`DecodeTwin::fix`] decodes as the server does. Applies to both flavors; the bug is in the
 /// decoder, not the server, so this is shared code, not a flavor branch.
 ///
-/// The type is `pub` and ungated while its two constructors are `testkit`-only (the
+/// The type is `pub` and ungated while its constructor is `testkit`-only (the
 /// `ColumnMap::for_test_table` shape: the type is nameable, the fixture builder is not):
 /// lazy-wire-fire's allocation-measurement test builds twins to run the row decode with
 /// (lwf-super's crate-switch report, lv-super's ruling of 2026-12-08), so a dependent that calls
@@ -686,40 +677,28 @@ impl DecodeTwin {
     }
 }
 
-/// The twin (see [`DecodeTwin`]) of `tme` from event `ev`. `None`: its body does not line up with
-/// the parsed layout and no column needs the TIME(1)/(2) fix, so the rows decode with `tme` itself
-/// (the same rows, at the cost of the name copies). A table with such TIME columns whose body does not
-/// line up is an error rather than a missing twin: reading it without one misreads negative values
-/// with a fraction, silently.
+/// The twin (see [`DecodeTwin`]) of `tme` from event `ev`, with an empty name for every column
+/// (its COLUMN_NAME optional metadata field rewritten): the twin of the reader's positional path,
+/// whose rows carry no name. `None`: its body does not line up with the parsed layout and no
+/// column needs the TIME(1)/(2) fix, so the rows decode with `tme` itself. A table with such
+/// TIME columns whose body does not line up is an error rather than a missing twin: reading it
+/// without one misreads negative values with a fraction, silently.
 ///
 /// The `testkit` seam (see [`DecodeTwin`]): `pub` only under `test`/`testkit`, the shape of
 /// `ColumnMap::for_test_table`. `ev` is the TABLE_MAP event itself — its raw body is what must
 /// line up with `tme`, and what the twin is cut from.
 #[cfg(any(test, feature = "testkit"))]
-pub fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
-    twin_of(ev, tme, false)
-}
-
-/// The same call, internal-only in a build without `testkit` (see [`decode_twin`]).
-#[cfg(not(any(test, feature = "testkit")))]
-pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
-    twin_of(ev, tme, false)
-}
-
-/// As [`decode_twin`], with an empty name for every column too (its COLUMN_NAME optional metadata
-/// field rewritten): the twin of the reader's positional path, whose rows carry no name.
-#[cfg(any(test, feature = "testkit"))]
 pub fn decode_twin_bare(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
-    twin_of(ev, tme, true)
+    twin_of(ev, tme)
 }
 
 /// The same call, internal-only in a build without `testkit` (see [`decode_twin_bare`]).
 #[cfg(not(any(test, feature = "testkit")))]
 pub(crate) fn decode_twin_bare(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
-    twin_of(ev, tme, true)
+    twin_of(ev, tme)
 }
 
-fn twin_of(ev: &Event, tme: &TableMapEvent<'_>, bare: bool) -> Result<Option<DecodeTwin>> {
+fn twin_of(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
     let Ok(n) = usize::try_from(tme.columns_count()) else {
         bail!(
             "the column count of {} does not fit this platform; its TIME(1)/TIME(2) columns \
@@ -735,7 +714,7 @@ fn twin_of(ev: &Event, tme: &TableMapEvent<'_>, bare: bool) -> Result<Option<Dec
             ) && matches!(tme.get_column_metadata(i), Some([1 | 2]))
         })
         .collect();
-    match decode_twin_body(ev, tme, &cols, bare) {
+    match decode_twin_body(ev, tme, &cols) {
         Some(twin) => Ok(Some(DecodeTwin { tme: twin, cols })),
         None if cols.is_empty() => Ok(None),
         None => bail!(
@@ -753,7 +732,6 @@ fn decode_twin_body(
     ev: &Event,
     tme: &TableMapEvent<'_>,
     cols: &[usize],
-    bare: bool,
 ) -> Option<TableMapEvent<'static>> {
     // Body: table id + flags (post-header), schema and table name (length byte, name, NUL),
     // column count, column types, metadata block, NULL bitmap, optional metadata (per field: type
@@ -814,26 +792,22 @@ fn decode_twin_body(
     );
     put_lenenc(&mut twin, new_meta.len() as u64);
     twin.extend_from_slice(&new_meta);
-    if bare {
-        // The NULL bitmap, then every optional metadata field but the names and one empty name
-        // per column.
-        let opt_at = meta_end.checked_add(n.div_ceil(8))?;
-        twin.extend_from_slice(body.get(meta_end..opt_at)?);
-        let mut opt = body.get(opt_at..)?;
-        while let Some(&ty) = opt.first() {
-            let (len, w) = lenenc(opt.get(1..)?)?;
-            let end = (1 + w).checked_add(usize::try_from(len).ok()?)?;
-            if ty != COLUMN_NAME {
-                twin.extend_from_slice(opt.get(..end)?);
-            }
-            opt = opt.get(end..)?;
+    // The NULL bitmap, then every optional metadata field but the names and one empty name
+    // per column.
+    let opt_at = meta_end.checked_add(n.div_ceil(8))?;
+    twin.extend_from_slice(body.get(meta_end..opt_at)?);
+    let mut opt = body.get(opt_at..)?;
+    while let Some(&ty) = opt.first() {
+        let (len, w) = lenenc(opt.get(1..)?)?;
+        let end = (1 + w).checked_add(usize::try_from(len).ok()?)?;
+        if ty != COLUMN_NAME {
+            twin.extend_from_slice(opt.get(..end)?);
         }
-        twin.push(COLUMN_NAME);
-        put_lenenc(&mut twin, n as u64);
-        twin.resize(twin.len() + n, 0);
-    } else {
-        twin.extend_from_slice(&body[meta_end..]);
+        opt = opt.get(end..)?;
     }
+    twin.push(COLUMN_NAME);
+    put_lenenc(&mut twin, n as u64);
+    twin.resize(twin.len() + n, 0);
     let size = u32::try_from(twin.len()).ok()?;
     twin[9..13].copy_from_slice(&size.to_le_bytes());
     let fde = FormatDescriptionEvent::new(BinlogVersion::Version4);

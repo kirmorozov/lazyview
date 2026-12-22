@@ -43,11 +43,11 @@
 //! the same day): the tenth is [`lazyview::binlog::gtid_state`], the network edge lazywf's engine
 //! calls for its GTID resume and consumed-set decision (`GtidState`, its answer's type, was
 //! already `pub`) — pinned ungated, in both shapes, by
-//! [`the_gtid_state_edge_is_public_at_the_binlog_edge`]. The eleventh is the pair
-//! `source::mysql::{decode_twin, decode_twin_bare}`: only lazywf's `#[ignore]`d
-//! allocation-measurement test uses them, so they are `pub` behind `testkit` only — the
+//! [`the_gtid_state_edge_is_public_at_the_binlog_edge`]. The eleventh is
+//! `source::mysql::decode_twin_bare`: only lazywf's `#[ignore]`d
+//! allocation-measurement test uses it, so it is `pub` behind `testkit` only — the
 //! `ColumnMap::for_test_table` shape, not the default surface — and
-//! [`the_decode_twin_constructors_are_public_under_testkit`] pins them, together with what
+//! [`the_decode_twin_constructor_is_public_under_testkit`] pins it, together with what
 //! [`lazyview::source::mysql::DecodeTwin`] hands back (`tme()` to decode with, `fix()` to apply).
 //!
 //! A twelfth item joined the surface on 2026-12-15, at lwf-super's request: the dead-stream
@@ -402,7 +402,7 @@ fn the_gtid_state_edge_is_public_at_the_binlog_edge() {
 /// The event builder the twin pin below needs, the crate's own fixtures' shape: a 19-byte common
 /// header and the body, read by the same parser the reader uses. The plain `Version4` format
 /// description answers `get_event_type_header_length(TABLE_MAP_EVENT)` with the real post-header
-/// length (8), which is what `decode_twin` parses the body at — the same FDE the reader holds for
+/// length (8), which is what `decode_twin_bare` parses the body at — the same FDE the reader holds for
 /// a v4 stream.
 #[cfg(feature = "testkit")]
 fn read_event(et: u8, body: &[u8]) -> mysql_async::binlog::events::Event {
@@ -424,20 +424,19 @@ fn read_event(et: u8, body: &[u8]) -> mysql_async::binlog::events::Event {
 }
 
 /// The eleventh item (lwf-super's crate-switch report, lv-super's ruling of 2026-12-08): the
-/// decode-twin constructors, `pub` behind `testkit` only — the `ColumnMap::for_test_table` shape,
-/// since only lazy-wire-fire's `#[ignore]`d allocation-measurement test uses them. It reaches
-/// them exactly the way that test must: hand one a TABLE_MAP event and its parsed layout, decode
-/// rows through what comes back. This table's body lines up with its layout, so neither call
-/// answers `None` (`None` is the reader's own contract: the rows decode with the table map
-/// itself). What is asserted is the twins' promise (see `src/source/mysql.rs`): no schema or
-/// table name to copy per column, the plain twin keeping every column's name and the bare twin
-/// carrying no name at all — and both decoding every value exactly as the table map does. The
-/// `fix()` calls are no-ops here (no TIME(1)/(2) column on this table), but the host must be
-/// able to make them.
+/// decode-twin constructor, `pub` behind `testkit` only — the `ColumnMap::for_test_table` shape,
+/// since only lazy-wire-fire's `#[ignore]`d allocation-measurement test uses it. It reaches
+/// it exactly the way that test must: hand one a TABLE_MAP event and its parsed layout, decode
+/// rows through what comes back. This table's body lines up with its layout, so the call
+/// does not answer `None` (`None` is the reader's own contract: the rows decode with the table map
+/// itself). What is asserted is the twin's promise (see `src/source/mysql.rs`): no schema or
+/// table name to copy per column, no column name at all — and the values decode exactly as the
+/// table map does. The `fix()` call is a no-op here (no TIME(1)/(2) column on this table), but the
+/// host must be able to make it.
 #[cfg(feature = "testkit")]
 #[test]
-fn the_decode_twin_constructors_are_public_under_testkit() {
-    use lazyview::source::mysql::{decode_twin, decode_twin_bare};
+fn the_decode_twin_constructor_is_public_under_testkit() {
+    use lazyview::source::mysql::decode_twin_bare;
     use mysql_async::binlog::events::EventData;
     use mysql_async::binlog::EventType;
 
@@ -461,27 +460,18 @@ fn the_decode_twin_constructors_are_public_under_testkit() {
     let tme: mysql_async::binlog::events::TableMapEvent<'_> =
         ev.read_event().expect("the TABLE_MAP parses");
 
-    let twin = decode_twin(&ev, &tme)
+    let bare = decode_twin_bare(&ev, &tme)
         .expect("the body lines up with the parsed layout")
         .expect("a body that lines up has a twin");
-    let bare = decode_twin_bare(&ev, &tme)
-        .expect("and so does the bare one")
-        .expect("a body that lines up has a twin");
-    assert_eq!(
-        twin.tme().database_name(),
-        "",
-        "the twin copies no schema name per row"
-    );
-    assert_eq!(twin.tme().table_name(), "", "nor a table name");
     assert_eq!(bare.tme().database_name(), "");
     assert_eq!(bare.tme().table_name(), "");
     assert_eq!(
-        twin.tme().columns_count(),
+        bare.tme().columns_count(),
         tme.columns_count(),
         "the same layout, cheaper columns"
     );
 
-    // The row decode goes through both twins, the way the host's measurement test does: one row
+    // The row decode goes through the twin, the way the host's measurement test does: one row
     // `(7, 'xy')`. Each decoded row is the `(before, after)` pair the row path hands the applier.
     let mut body = 9u64.to_le_bytes()[..6].to_vec();
     body.extend_from_slice(&1u16.to_le_bytes()); // STMT_END
@@ -500,64 +490,27 @@ fn the_decode_twin_constructors_are_public_under_testkit() {
     assert!(plain[0].0.is_none(), "a WRITE_ROWS image has no before row");
     let plain_after = plain[0].1.as_ref().expect("the after image");
 
-    let mut twin_rows: Vec<(Option<mysql_async::binlog::row::BinlogRow>, _)> = re
-        .rows(twin.tme())
-        .collect::<std::io::Result<_>>()
-        .expect("the twin decodes the same row");
-    assert_eq!(twin_rows.len(), 1);
-    assert!(twin_rows[0].0.is_none());
-    let mut ta = twin_rows[0].1.take().expect("the after image");
-    twin.fix(&mut ta); // no TIME(1)/(2) columns: the fix runs and changes nothing
-
     let mut bare_rows: Vec<(Option<mysql_async::binlog::row::BinlogRow>, _)> = re
         .rows(bare.tme())
         .collect::<std::io::Result<_>>()
-        .expect("and so does the bare twin");
+        .expect("the twin decodes the same row");
     assert_eq!(bare_rows.len(), 1);
     assert!(bare_rows[0].0.is_none());
     let mut ba = bare_rows[0].1.take().expect("the after image");
-    bare.fix(&mut ba);
+    bare.fix(&mut ba); // no TIME(1)/(2) columns: the fix runs and changes nothing
 
-    assert_eq!(
-        ta.as_ref(0),
-        plain_after.as_ref(0),
-        "the INT reads the same through the twin"
-    );
-    assert_eq!(
-        ta.as_ref(1),
-        plain_after.as_ref(1),
-        "the VARCHAR reads the same through the twin"
-    );
     assert_eq!(ba.as_ref(0), plain_after.as_ref(0));
     assert_eq!(ba.as_ref(1), plain_after.as_ref(1));
     assert_eq!(
-        ta.as_ref(0),
+        ba.as_ref(0),
         Some(&mysql_async::binlog::value::BinlogValue::Value(
             mysql_async::Value::Int(7)
         )),
         "the value the host measures its allocations on"
     );
 
-    // Where the twins differ, which is the whole reason there are two: the plain one keeps every
-    // column's name (embedders pair image columns by them) with no schema or table copy, and the
-    // bare one carries no name at all — the reader's positional path, whose names live once per
-    // table map in its column map.
-    let names: Vec<_> = ta
-        .columns_ref()
-        .iter()
-        .map(|c| c.name_ref().to_vec())
-        .collect();
-    assert_eq!(
-        names,
-        vec![b"a".to_vec(), b"b".to_vec()],
-        "the plain twin keeps the names"
-    );
-    for c in ta.columns_ref() {
-        assert!(
-            c.schema_ref().is_empty() && c.table_ref().is_empty(),
-            "and copies neither schema nor table"
-        );
-    }
+    // The bare twin carries no name at all — the reader's positional path, whose names live once
+    // per table map in its column map.
     for c in ba.columns_ref() {
         assert!(
             c.name_ref().is_empty() && c.schema_ref().is_empty() && c.table_ref().is_empty(),
