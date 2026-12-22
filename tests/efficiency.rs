@@ -999,7 +999,7 @@ fn efficiency_union_all_branch_exact() {
             Kind::Incremental,
             "SELECT o.id, o.customer_id FROM orders o WHERE o.status = 'paid' \
              UNION ALL \
-             SELECT DISTINCT c.id AS id, c.id AS customer_id FROM customers c \
+             SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY ROLLUP(c.id) \
              UNION ALL \
              SELECT o.customer_id, COUNT(*) FROM orders o GROUP BY o.customer_id \
              UNION ALL \
@@ -1014,6 +1014,7 @@ fn efficiency_union_all_branch_exact() {
             &[
                 ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
                 ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+                ("LAZYVIEW_FULL_REFRESH_MS", "0"),
             ],
             union_all_branch_exact_body,
         )
