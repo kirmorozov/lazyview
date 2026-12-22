@@ -1515,6 +1515,16 @@ struct Engine {
     in_txn: bool,
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,
+    /// #853: the current transaction touched a table any view reads (a routed row, the core's
+    /// consumer, a chained view's upstream table) or is a statement/PostgreSQL change item.
+    /// `txn_foreign` alone says only "not my own bookkeeping named in MY schema", and with
+    /// several instances on one server that is the other instance's bookkeeping too: every save
+    /// it wrote re-armed this engine's own save, and each save made the source busy for the
+    /// other, once per persist interval and instance, forever. Only what a view can see is
+    /// worth a save of the position (the arm is `Item::Commit`'s); a position that moved over
+    /// nothing a view reads still gets saved, at the longer idle cadence of
+    /// [`crate::engine::lag::idle_save_interval`].
+    txn_view_seen: bool,
     persist_needed: bool,
     first_dirty: Option<Instant>,
     /// A version was marked `Dedup::mark_shape_stale` while draining: executor (b) takes its
