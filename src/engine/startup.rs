@@ -479,6 +479,7 @@ impl Engine {
                 read_id: Some(read_id),
                 ctrl,
                 ctrl_opts,
+                refused: metrics.read_endpoint(&endpoint),
             });
         } else {
             src.startup_checks(&schema, &defs_schema, query_opts.db_name())
@@ -846,6 +847,7 @@ impl Engine {
             set_waits_abandoned: 0,
             in_txn: false,
             txn_foreign: false,
+            txn_view_seen: false,
             persist_needed: false,
             first_dirty: None,
             core_shape_routes: false,
@@ -1581,6 +1583,9 @@ impl Engine {
             } else if resume {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
+                    Err(e) if read::is_read_position_refused(&e) => {
+                        debug!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
+                    }
                     Err(e) => warn!(view = %plan.name, "cannot resume, rebuilding: {e:#}"),
                 }
             }
