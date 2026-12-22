@@ -221,11 +221,11 @@ impl Engine {
     /// One timed wait on the read connection for the given position. The transient heal rides
     /// the engine's policy (`heal_src`), as the writer fence's does.
     ///
-    /// Cost at an item boundary while a read endpoint is configured: one bounded server wait (the
-    /// read-position wait statement, at most `bound_ms`), one lock + counter update, and no
-    /// allocation in the successful ask. The endpoint is borrowed from `ReadRole`, never cloned.
-    /// Held turns return before that update and send no statement; error formatting and the hold's
-    /// position `String` are confined to error paths. This runs through the flush fence.
+    /// Cost per item boundary while a read endpoint is configured: one bounded server wait (at
+    /// most `bound_ms`) and one `String` for its GTID parameter; one lock + counter update. The
+    /// endpoint itself is borrowed from `ReadRole`, never cloned. Held turns return before that
+    /// update and send no statement; error formatting and the hold's position `String` are confined
+    /// to error paths. This runs through the flush fence.
     pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
         // One ask per position per batch window. A wait that comes back failed for this same
         // position cannot be answered sooner by asking again: the reader has not applied more in
@@ -270,12 +270,7 @@ impl Engine {
                 .read_role
                 .as_ref()
                 .expect("read barrier asked without a read endpoint");
-            (
-                &rr.bound.endpoint,
-                rr.ceil_s(),
-                rr.bound_ms,
-                rr.wsrep,
-            )
+            (&rr.bound.endpoint, rr.ceil_s(), rr.bound_ms, rr.wsrep)
         };
         self.metrics.beat();
         let flavor = self.flavor;

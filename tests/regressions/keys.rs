@@ -81,36 +81,38 @@ fn reg_required_primary_key_server_key_or_one_refusal() {
 /// retried while the engine carries on.
 #[test]
 fn reg_gipk_name_collision_is_one_server_refusal() {
-    scenario("reg_gipk_name_collision_is_one_server_refusal", |ctx| async move {
-        if !opted_in(OPT_IN) {
-            ctx.skip(&format!(
-                "changes GLOBAL key requirements; set {OPT_IN}=1 to run it"
-            ));
-            return Ok(());
-        }
-        let db = ctx.new_db("reg_gipk_collision").await?;
-        let mut admin = db.conn().await?;
-        let vars: Vec<(String, String)> = typed_rows(
-            &mut admin,
-            "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('sql_require_primary_key', \
+    scenario(
+        "reg_gipk_name_collision_is_one_server_refusal",
+        |ctx| async move {
+            if !opted_in(OPT_IN) {
+                ctx.skip(&format!(
+                    "changes GLOBAL key requirements; set {OPT_IN}=1 to run it"
+                ));
+                return Ok(());
+            }
+            let db = ctx.new_db("reg_gipk_collision").await?;
+            let mut admin = db.conn().await?;
+            let vars: Vec<(String, String)> = typed_rows(
+                &mut admin,
+                "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('sql_require_primary_key', \
              'sql_generate_invisible_primary_key')",
-        )
-        .await?;
-        let has = |n: &str| vars.iter().any(|(v, _)| v.eq_ignore_ascii_case(n));
-        if !has("sql_require_primary_key") || !has("sql_generate_invisible_primary_key") {
-            ctx.skip("this collision leg needs MySQL's GIPK and sql_require_primary_key");
-            return Ok(());
-        }
-        let mut globals = Globals::set(
-            &mut admin,
-            &db.dsn,
-            &[
-                ("sql_require_primary_key", "ON"),
-                ("sql_generate_invisible_primary_key", "ON"),
-            ],
-        )
-        .await?;
-        let outcome = async {
+            )
+            .await?;
+            let has = |n: &str| vars.iter().any(|(v, _)| v.eq_ignore_ascii_case(n));
+            if !has("sql_require_primary_key") || !has("sql_generate_invisible_primary_key") {
+                ctx.skip("this collision leg needs MySQL's GIPK and sql_require_primary_key");
+                return Ok(());
+            }
+            let mut globals = Globals::set(
+                &mut admin,
+                &db.dsn,
+                &[
+                    ("sql_require_primary_key", "ON"),
+                    ("sql_generate_invisible_primary_key", "ON"),
+                ],
+            )
+            .await?;
+            let outcome = async {
             exec_all(&mut admin, &recovery::neutral_ddl()).await?;
             let seed = recovery::seed_statements(ctx.sub_seed("seed"), 8);
             exec_all(&mut admin, &seed).await?;
@@ -192,9 +194,10 @@ fn reg_gipk_name_collision_is_one_server_refusal() {
             Ok(())
         }
         .await;
-        let restored = globals.restore(&mut admin).await;
-        outcome.and(restored)
-    });
+            let restored = globals.restore(&mut admin).await;
+            outcome.and(restored)
+        },
+    );
 }
 
 /// An existing keyless table is not a reason to rebuild an incremental view at startup. Build the
