@@ -510,3 +510,46 @@ fn union_all_branch_plans() {
         })
     ));
 }
+
+#[test]
+fn union_all_keeps_a_deterministic_full_branch() {
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let d = parse_definition(
+        "CREATE VIEW v AS SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id \
+         UNION ALL SELECT customer_id, COUNT(*) FROM orders GROUP BY ROLLUP(customer_id)",
+    )
+    .unwrap();
+    let super::Outcome::Branches(b) = super::analyze(&d, "db", &wide_catalog(), &opts).unwrap()
+    else {
+        panic!("expected branch plans, including a deterministic Full branch")
+    };
+    assert_eq!(b.plans.len(), 2);
+    assert!(matches!(b.plans[0].mode, Mode::Grouped));
+    assert!(matches!(
+        &b.plans[1].mode,
+        Mode::Full(reason) if reason.contains("ROLLUP")
+    ));
+    assert!(!b.plans[1].full_select.contains("UNION ALL"));
+}
+
+#[test]
+fn union_all_does_not_make_a_nondeterministic_branch_incremental() {
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let d = parse_definition(
+        "CREATE VIEW v AS SELECT id FROM orders UNION ALL SELECT RAND() AS id FROM customers",
+    )
+    .unwrap();
+    assert!(matches!(
+        super::analyze(&d, "db", &wide_catalog(), &opts).unwrap(),
+        super::Outcome::Plan(ViewPlan {
+            mode: Mode::Full(_),
+            ..
+        })
+    ));
+}
