@@ -5524,6 +5524,287 @@ async fn case_rekey_kept(eng: &mut Engine, sc: &mut Conn) -> Result<()> {
     Ok(())
 }
 
+/// Pins `Actual::matches()` on mysql84 and a pg17 target: when only the declaration's letter case
+/// changes, the built index is carried, not dropped and rebuilt. The name and column cases are
+/// separate so each comparison has its own red mutation. The declaration is changed while the
+/// engine is stopped; the assertions run only after the restarted planner has folded a live round.
+#[test]
+fn idx_case_only_name_change_keeps_the_built_index() {
+    scenario(
+        "idx_case_only_name_change_keeps_the_built_index",
+        |ctx| async move {
+            case_only_declaration_mysql(
+                &ctx,
+                "idx_case_name",
+                "CREATE INDEX I_TOTAL ON item_totals (total)",
+            )
+            .await?;
+            case_only_declaration_pg(&ctx, "CREATE INDEX I_TOTAL ON item_totals (total)").await
+        },
+    );
+}
+
+#[test]
+fn idx_case_only_column_change_keeps_the_built_index() {
+    scenario(
+        "idx_case_only_column_change_keeps_the_built_index",
+        |ctx| async move {
+            case_only_declaration_mysql(
+                &ctx,
+                "idx_case_column",
+                "CREATE INDEX i_total ON item_totals (Total)",
+            )
+            .await?;
+            case_only_declaration_pg(&ctx, "CREATE INDEX i_total ON item_totals (Total)").await
+        },
+    );
+}
+
+/// Replace the declaration without changing the view body, and clear the companion statements so
+/// the old declaration cannot be read back through the other metadata column.
+async fn case_only_declaration_update(sc: &mut Conn, declaration: &str) -> Result<()> {
+    let id = def_id(sc, CASE_H1.view).await?;
+    let definition = script(CASE_H1.view, CASE_H1.select, &[declaration]);
+    exec(
+        sc,
+        &format!(
+            "UPDATE _lazyview SET definition = {}, statements = NULL WHERE id = {id}",
+            q(&definition)
+        ),
+    )
+    .await?;
+    let stored: Option<String> = typed_first(
+        sc,
+        format!("SELECT `definition` FROM `_lazyview` WHERE `id` = {id}"),
+    )
+    .await?
+    .flatten();
+    ensure!(
+        stored.as_deref() == Some(definition.as_str()),
+        "the metadata update did not store the case-only declaration"
+    );
+    Ok(())
+}
+
+/// Wait for the engine's published built-index record, rather than stopping after the catalog
+/// happens to contain the index. This makes the restart read the record written by the first build.
+async fn wait_built_record(
+    eng: &mut Engine,
+    schema: &str,
+    view: &str,
+    target: &str,
+    want: &[&str],
+) -> Result<()> {
+    let metrics = eng.metrics.clone();
+    let key = format!("{schema}.{view}");
+    let target = target.to_string();
+    let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+    wait_until("the built-index record to be published", t_ready(), || {
+        let metrics = metrics.clone();
+        let key = key.clone();
+        let target = target.clone();
+        let want = want.clone();
+        async move {
+            let got = metrics
+                .view_stats
+                .view(&key)
+                .map(|s| {
+                    s.built_indexes
+                        .into_iter()
+                        .filter(|b| b.target.as_str() == target.as_str())
+                        .map(|b| b.index)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok(got == want)
+        }
+    })
+    .await
+    .with_context(|| format!("{key}: the built-index record never became {want:?}"))?;
+    eng.check_alive()
+}
+
+/// Wait for the restart's resume read and the following live reconcile rounds. A fresh engine has
+/// no reads yet: read one is the resume's `record_owed_at_start`, read two is the first live round,
+/// and read three cannot be dispatched until that round has folded. Thus a drop/create planned by
+/// that first live round is already visible when the assertions read the target. This is a bounded
+/// condition wait, not a fixed observation window.
+async fn wait_index_pass_after_restart(eng: &mut Engine) -> Result<()> {
+    let metrics = eng.metrics.clone();
+    wait_until("the post-restart index planner to fold a live round", t_ready(), || {
+        let metrics = metrics.clone();
+        async move { Ok(metrics.snapshot().index_catalog_reads >= 3) }
+    })
+    .await
+    .with_context(|| "the restarted engine never completed the index planner rounds")?;
+    eng.check_alive()
+}
+
+/// One mysql84 leg: build once, stop, change only the declaration's case, restart, and prove that
+/// neither the original index nor the binlog was replaced.
+async fn case_only_declaration_mysql(ctx: &Arc<Ctx>, tag: &str, declaration: &str) -> Result<()> {
+    let (db, mut eng, mut sc) = open(ctx, tag, CASE_H1.ddl, &spec_of(&CASE_H1, None), &[]).await?;
+    settle(
+        &mut eng,
+        &mut sc,
+        tag,
+        CASE_H1.view,
+        "source",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    myf_wait_idx(
+        &mut eng,
+        &mut sc,
+        tag,
+        CASE_H1.view,
+        &["i_total"],
+        t_ready(),
+    )
+    .await?;
+    let schema = scalar(&mut sc, "SELECT DATABASE()")
+        .await?
+        .unwrap_or_default();
+    wait_built_record(&mut eng, &schema, CASE_H1.view, "source", &["i_total"]).await?;
+    eng.stop().await?;
+    case_only_declaration_update(&mut sc, declaration).await?;
+    // The marker is after the metadata UPDATE, so its definition text cannot be mistaken for DDL.
+    let since = myf_binlog_pos(&mut sc).await?;
+    let mut eng = ctx.start_engine(&db, &[])?;
+    settle(
+        &mut eng,
+        &mut sc,
+        tag,
+        CASE_H1.view,
+        "source",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    wait_index_pass_after_restart(&mut eng).await?;
+    let got = myf_idx(&mut sc, CASE_H1.view).await?;
+    ensure!(
+        got.iter().any(|(n, ..)| n == "i_total"),
+        "{tag}: the original index was dropped: {got:?}"
+    );
+    ensure!(
+        !got.iter().any(|(n, ..)| n != "i_total" && !engine_key(n)),
+        "{tag}: a case-only declaration created another index: {got:?}"
+    );
+    let evs = myf_binlog_statements(&mut sc, &since, &schema).await?;
+    let quoted = format!("`{schema}`.`item_totals`").to_ascii_lowercase();
+    let ddl = evs
+        .iter()
+        .filter(|s| {
+            let s = s.to_ascii_lowercase();
+            let index_ddl = (s.contains("create") && s.contains("index"))
+                || (s.contains("drop") && s.contains("index"));
+            index_ddl && s.contains(&quoted) && !s.contains("_lazyview")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    ensure!(
+        ddl.is_empty(),
+        "{tag}: the case-only declaration sent index DDL after the restart: {ddl:?}; \
+         binlog events: {evs:?}"
+    );
+    eng.stop().await
+}
+
+/// The pg17 leg: the same stopped declaration-only change against a PostgreSQL target. The
+/// relation OID proves that the original index was kept, not dropped and re-created under its name.
+async fn case_only_declaration_pg(ctx: &Arc<Ctx>, declaration: &str) -> Result<()> {
+    let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+        return Ok(());
+    };
+    let pgdb = pg::new_pg_db(&server, "idx_case_pg").await?;
+    pg::leg_ran(ctx.test.as_str(), "case-only declaration", &server);
+    let spec = spec_of(&CASE_H1, Some("pg"));
+    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let ov = ov_refs(&env);
+    let (db, mut eng, mut sc) = open(ctx, "idx_case_pg", CASE_H1.ddl, &spec, &ov).await?;
+    settle(
+        &mut eng,
+        &mut sc,
+        "case-only declaration",
+        CASE_H1.view,
+        "pg",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    let client = pg::connect(&pgdb.dsn).await?;
+    let schema = pgdb.schema.clone();
+    pg_wait_idx(
+        &mut eng,
+        &client,
+        "case-only declaration",
+        &schema,
+        CASE_H1.view,
+        &["i_total"],
+        t_ready(),
+    )
+    .await?;
+    let index_oid = pg_index_oid(&client, &schema, "i_total").await?;
+    let source_schema = scalar(&mut sc, "SELECT DATABASE()")
+        .await?
+        .unwrap_or_default();
+    wait_built_record(&mut eng, &source_schema, CASE_H1.view, "pg", &["i_total"]).await?;
+    eng.stop().await?;
+    case_only_declaration_update(&mut sc, declaration).await?;
+    let mut eng = ctx.start_engine(&db, &ov)?;
+    settle(
+        &mut eng,
+        &mut sc,
+        "case-only declaration",
+        CASE_H1.view,
+        "pg",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    wait_index_pass_after_restart(&mut eng).await?;
+    let got = pg_idx(&client, &schema, CASE_H1.view).await?;
+    ensure!(
+        got.iter().any(|(n, ..)| n == "i_total"),
+        "PG: the original index was dropped: {got:?}"
+    );
+    ensure!(
+        !got.iter().any(|(n, ..)| n != "i_total" && !engine_key(n)),
+        "PG: a case-only declaration created another index: {got:?}"
+    );
+    ensure!(
+        pg_index_oid(&client, &schema, "i_total").await? == index_oid,
+        "PG: the original index was dropped and re-created"
+    );
+    eng.stop().await?;
+    drop(client);
+    let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+    Ok(())
+}
+
+/// The relation OID of one PostgreSQL index, used to prove the original index was kept rather than
+/// dropped and re-created under the same name.
+async fn pg_index_oid(client: &Client, schema: &str, index: &str) -> Result<i64> {
+    let oid: Option<i64> = client
+        .query(
+            "SELECT c.oid::int8 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &index],
+        )
+        .await
+        .with_context(|| format!("the oid of index {schema}.{index}"))?
+        .into_iter()
+        .next()
+        .map(|r| r.get(0));
+    ensure!(
+        oid.is_some(),
+        "index `{schema}.{index}` does not exist on the target"
+    );
+    Ok(oid.unwrap())
+}
+
 // ---------------------------------------------------------------------------------------------
 // #652 r5 (guard R4, findings 1 and 2): a view that declares TWO UNIQUEs, and the value shapes the
 // order plan does not order.
