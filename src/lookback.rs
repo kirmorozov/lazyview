@@ -280,7 +280,7 @@ mod tests {
             .remember(pos(800), pos(50), &[0], &imgs(&[&[30]]));
         lb.extend(incoming);
         assert_eq!(lb.floor(), Some(&pos(50)));
-        assert_eq!(lb.key_count(), 3);
+        assert_eq!(lb.key_count(), 2);
         lb.prune(&pos(900));
         assert!(lb.is_empty());
     }

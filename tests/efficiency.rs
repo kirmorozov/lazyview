@@ -999,7 +999,7 @@ fn efficiency_union_all_branch_exact() {
             Kind::Incremental,
             "SELECT o.id, o.customer_id FROM orders o WHERE o.status = 'paid' \
              UNION ALL \
-             SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY ROLLUP(c.id) \
+             SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY c.id WITH ROLLUP \
              UNION ALL \
              SELECT o.customer_id, COUNT(*) FROM orders o GROUP BY o.customer_id \
              UNION ALL \

@@ -519,7 +519,7 @@ fn union_all_keeps_a_deterministic_full_branch() {
     };
     let d = parse_definition(
         "CREATE VIEW v AS SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id \
-         UNION ALL SELECT customer_id, COUNT(*) FROM orders GROUP BY ROLLUP(customer_id)",
+         UNION ALL SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id WITH ROLLUP",
     )
     .unwrap();
     let super::Outcome::Branches(b) = super::analyze(&d, "db", &wide_catalog(), &opts).unwrap()

@@ -145,7 +145,13 @@ pub(crate) fn branches(
                 // A nondeterministic branch is not made maintainable by giving it a Full plan:
                 // its value can change without a source event. Every other Full refusal is a
                 // deterministic branch that can be rebuilt alone, with its own SELECT and tables.
-                if reason.starts_with("non-deterministic function ") {
+                let json_refusal = def.family == crate::dialect::Family::Mysql
+                    && reason.to_ascii_lowercase().contains("json");
+                if reason.starts_with("non-deterministic function ") || json_refusal {
+                    // JSON unit comparisons are family-specific: MySQL must keep its established
+                    // whole-view refusal rather than splitting a branch whose unit filter cannot
+                    // compare JSON by representation. Nondeterministic branches are refused for
+                    // the same reason as before: a Full plan does not make their values stable.
                     return Ok(Some(Err(format!("{reason} in UNION ALL branch {}", i + 1))));
                 }
                 let reason = format!("{reason} in UNION ALL branch {}", i + 1);
