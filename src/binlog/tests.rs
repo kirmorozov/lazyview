@@ -446,6 +446,53 @@ fn rows_of(t: &mut Tracker, e: Event, table_id: u64) -> DecodedRows {
     }
 }
 
+/// The decode twin (empty schema and table names, built once per TABLE_MAP) reads every value as
+/// the table map itself does: a signed and an unsigned integer, a string, NULLs. Every column keeps
+/// its name from the server's COLUMN_NAME field (embedders pair image columns by them), and the
+/// reader's own names stay the table map's.
+#[test]
+fn decode_twin_reads_what_the_table_map_reads() {
+    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    let tm_event = table_map_named(100, 9, true);
+    t.map_event(tm_event.clone()).unwrap();
+    let e = match t.map_event(write_rows_named(200, 9)).unwrap() {
+        Item::Rows { event, .. } => event,
+        other => panic!("{other:?}"),
+    };
+    let tme = t.table_map(9).unwrap();
+    assert_eq!(tme.database_name(), "db");
+    assert_eq!(tme.table_name(), "tn");
+    let twin = decode_twin(&tm_event, tme)
+        .unwrap()
+        .expect("a body that lines up has a twin");
+    let Some(mysql_async::binlog::events::EventData::RowsEvent(re)) = e.read_data().unwrap() else {
+        panic!("a rows event");
+    };
+    let plain: Vec<_> = re.rows(tme).collect::<std::io::Result<_>>().unwrap();
+    let twin_rows: Vec<_> = re
+        .rows(twin.tme())
+        .collect::<std::io::Result<_>>()
+        .unwrap();
+    assert_eq!(twin_rows.len(), 2);
+    for ((tb, ta), (pb, pa)) in twin_rows.iter().zip(&plain) {
+        assert!(tb.is_none() && pb.is_none());
+        let (ta, pa) = (ta.as_ref().unwrap(), pa.as_ref().unwrap());
+        assert_eq!(ta.len(), pa.len());
+        for i in 0..pa.len() {
+            assert_eq!(ta.as_ref(i), pa.as_ref(i), "column {i}");
+            let (tc, pc) = (&ta.columns_ref()[i], &pa.columns_ref()[i]);
+            assert_eq!(tc.name_ref(), pc.name_ref(), "column {i}");
+            assert_eq!(tc.schema_ref(), b"", "column {i}");
+        }
+    }
+    let first = twin_rows[0].1.as_ref().unwrap();
+    assert_ne!(
+        first.as_ref(1),
+        Some(&BinlogValue::Value(Value::Int(-1))),
+        "the SIGNEDNESS field reached the twin"
+    );
+}
+
 /// The bare decode twin (no names, built once per table map) reads every value as the table map itself
 /// does — a signed and an unsigned integer, a string, NULLs — while the decoded rows carry no name
 /// at all: the names are the column map's, the server's own here.
