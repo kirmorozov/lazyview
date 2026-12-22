@@ -1,4 +1,5 @@
 use super::*;
+use crate::source::mysql::decode_twin;
 
 use mysql_async::binlog::value::BinlogValue;
 

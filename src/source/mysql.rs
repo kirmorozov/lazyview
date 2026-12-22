@@ -700,12 +700,6 @@ pub fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeT
     twin_of(ev, tme, false)
 }
 
-/// The same call, internal-only in a build without `testkit` (see [`decode_twin`]).
-#[cfg(not(any(test, feature = "testkit")))]
-pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
-    twin_of(ev, tme, false)
-}
-
 /// As [`decode_twin`], with an empty name for every column too (its COLUMN_NAME optional metadata
 /// field rewritten): the twin of the reader's positional path, whose rows carry no name.
 #[cfg(any(test, feature = "testkit"))]

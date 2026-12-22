@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crate::binlog::connect::product;
 use crate::otel;
 use crate::source::mysql::{
-    classify_query, decode_twin, decode_twin_bare, dump_sids, mysql_gtid, tme_name,
-    xa_prepare_event, DecodeTwin, Payload, QueryKind,
+    classify_query, decode_twin_bare, dump_sids, mysql_gtid, tme_name, xa_prepare_event,
+    DecodeTwin, Payload, QueryKind,
 };
 use crate::source::{
     is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, server_identity,
