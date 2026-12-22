@@ -1156,13 +1156,15 @@ fn efficiency_union_all_branch_cost() {
 /// Cost is O(1) per branch that reads the changed table, not O(branches) for every event and
 /// never a whole-UNION fallback. The three branches are paid, new, and customers respectively;
 /// the last branch also makes the union column a VARCHAR while the first two yield INTs.
+/// String constant filters are not in the planner's integer-only optimization, so an orders
+/// event dirties both order branches; a customers event dirties only its one branch.
 async fn union_all_branch_cost_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
     leg.verify(&ctx, "initial UNION ALL cost build").await?;
     let cases = [
         (
             "INSERT INTO orders (id, customer_id, status, created_at) VALUES (991001, 1, 'paid', '2024-01-01 00:00:00')",
-            "one paid branch",
-            1,
+            "both order branches (string filters are not optimized)",
+            2,
         ),
         (
             "UPDATE orders SET status = 'new' WHERE id = 991001",
