@@ -1901,6 +1901,12 @@ impl Engine {
                 .on_target(&t, async |conn, srv| {
                     match conn.table_columns(&ts, &name).await {
                         Ok(c) if target::layout_matches(kind, &layout, &c) => {
+                            // The three-kind model of 2026-12-04: a table carrying an index lazyview
+                            // never created is STILL the table this definition describes — a hand-made
+                            // index is normal, and rebuilding the view to erase the operator's own
+                            // index is not an answer. `shape_matches` below retains that model; only
+                            // a key refusal is propagated as an operator action, never collapsed to
+                            // `false` and sent to the build path.
                             match conn.has_row_index(&ts, &name, &layout).await {
                                 Ok(true) => Ok(target::decls::shape_matches(
                                     conn,
