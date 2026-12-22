@@ -1749,10 +1749,11 @@ impl Tracker {
     }
 
     /// The TABLE_MAP arm of [`Tracker::map_event`]: remember the layout behind a table id.
-    // Cost (guard R3): on_table_map compares the TABLE_MAP body and, only when it changes, builds
-    // the bare decode twin and column map in O(table columns + body length). That changed-map path
-    // allocates the twin and map; the column count and body length bound every walk. Identical
-    // bodies return before the twin and map allocations.
+    // Cost (guard R3): on_table_map runs once per changed TABLE_MAP (an identical body returns
+    // before the twin and map allocations). The work is O(body length + N*K), where N is the table
+    // column count and K is the number of TIME(1)/(2) columns kept for the fix (K <= N, usually
+    // 0-2), because cols.contains(&i) is inside the per-column loops in decode_twin_body. This is
+    // base code this PR does not change.
     fn on_table_map(&mut self, ev: &Event) -> Result<Item> {
         let tme: TableMapEvent<'_> = ev.read_event().context("parsing TABLE_MAP event")?;
         let item = Item::TableMap {
