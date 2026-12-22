@@ -1083,6 +1083,21 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
                     "the view was written during the writer fence's own delay: mv_rows_inserted                      moved from {rows0} to {}, so a refresh answered from somewhere other than the                      fenced read endpoint (drive {k})",
                     eng.snapshot().mv_rows_inserted
                 );
+                let expected = k as u64 + 1;
+                let refused = converge(
+                    "#591: the consecutive-refusal gauge to advance after each drive",
+                    Duration::from_secs(60),
+                    || async { Ok(eng.read_refused(&endpoint).is_some_and(|count| count >= expected)) },
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "#591: drive {k} did not advance the consecutive-refusal gauge for {endpoint}"
+                    )
+                })?;
+                ctx.log(format!(
+                    "#591: drive {k} left consecutive refusals >= {expected} in {refused:?}"
+                ));
             }
             eng.check_alive()?;
             ensure!(
@@ -1096,6 +1111,15 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
             wait_reader_has(&base, &set, maria, t_catchup()).await?;
             add_rows(&db, 61, 61).await?;
             verify(&ctx, &mut eng, &db, &specs(), "after the applier restarted").await?;
+            let recovered = converge(
+                "#591: the read endpoint gauge to return to zero",
+                t_catchup(),
+                || async { Ok(eng.read_refused(&endpoint) == Some(0)) },
+            )
+            .await?;
+            ctx.log(format!(
+                "the read endpoint recovered in {recovered:?}; gauge reset to zero"
+            ));
             eng.stop().await?;
             Ok(())
         },
@@ -1788,15 +1812,14 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 // The signature of "waited for, refused, never read", asserted once at the bound:
                 // the wait was asked repeatedly, every ask was refused at the bound, the operator
                 // was told (refresh_errors), and no row was served (no target table at all).
-                let mut refusals = 0usize;
-                let mut from = 0u64;
+                let refusals = eng.read_refused(&authority_of(&rd)).unwrap_or(0);
                 let mut needed: Option<String> = None;
+                let mut from = 0u64;
                 while let Some(l) = engineproc::first_line_with(
                     &eng.log_path,
                     "read endpoint not caught up",
                     &mut from,
                 ) {
-                    refusals += 1;
                     needed = needed_from(&l);
                 }
                 let errs = eng.snapshot().refresh_errors;
@@ -1821,7 +1844,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                     ));
                 }
                 engineproc::measured(format!(
-                    "galera: over 6 batch bounds the run asked its reader {} times and every ask                      was refused at the bound; refresh_errors moved to {}; no target table was                      built ({}); needed {}{}",
+                    "galera: over 6 batch bounds the run's lazyview_read_refused gauge reached {} consecutive refused asks; refresh_errors moved to {}; no target table was                      built ({}); needed {}{}",
                     refusals,
                     errs,
                     if built { "built" } else { "absent" },
@@ -1830,7 +1853,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 ));
                 ensure!(
                     refusals >= 3,
-                    "the run refused its reader only {refusals} times in 6 batch bounds: it is                      neither waiting for it nor refusing it"
+                    "#591: the run's consecutive-refusal gauge stayed at {refusals} after 6 batch bounds: it is neither waiting for it nor refusing it"
                 );
                 ensure!(
                     errs > 0,
@@ -1854,7 +1877,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                     ));
                 }
                 ctx.log(format!(
-                    "EXCLUDED from the claimed proof: the causal rounds ask the member to hold                      {needed:?} and its own gtid_binlog_state does not cover {gap:?} — a member                      cannot answer a wait for what it has not received, so the exactness leg is                      the family's and the provider's, not the engine's. What this lane did prove                      is the contract of the PR: {refusals} asks, {refusals} refusals at the bound,                      refresh_errors at {errs}, and no row served. Filed as the never-answering-                         reader issue."
+                    "EXCLUDED from the claimed proof: the causal rounds ask the member to hold                      {needed:?} and its own gtid_binlog_state does not cover {gap:?} — a member                      cannot answer a wait for what it has not received, so the exactness leg is                      the family's and the provider's, not the engine's. What this lane did prove                      is the contract of the PR: {refusals} asks, {refusals} refusals at the bound,                      refresh_errors at {errs}, and no row served. Filed as the never-answering-                         reader issue; the refusal count is the gauge, not a count of WARN lines."
                 ));
                 return Ok(());
             }

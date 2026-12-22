@@ -227,6 +227,7 @@ impl Engine {
             wsrep: rr.wsrep,
             ctrl_opts: rr.ctrl_opts.clone(),
             flavor: self.flavor,
+            refused: rr.refused.clone(),
         });
         let task = tokio::spawn(build_task(
             self.query_opts.clone(),
@@ -2792,9 +2793,29 @@ pub(super) async fn build_task(
                     &rb.endpoint,
                     bound_ms,
                 );
-                on_source(&src_peer, every, m, wait)
-                    .await
-                    .with_context(|| format!("the build of `{name}` cannot read its source"))?;
+                let waited = on_source(&src_peer, every, m, wait).await;
+                let asked = crate::engine::read::note_read_ask(&rb.refused, &waited);
+                match &waited {
+                    Err(e) if asked.first_warn => {
+                        warn!(
+                            endpoint = %rb.endpoint,
+                            "read endpoint not caught up; lazyview keeps serving its current state and retries the read instead of stopping or rebuilding: {e:#}"
+                        );
+                    }
+                    Err(e) => {
+                        debug!("read endpoint not caught up: {e:#}");
+                    }
+                    Ok(()) => {}
+                }
+                if let Some((count, elapsed)) = asked.recovery {
+                    info!(
+                        endpoint = %rb.endpoint,
+                        refused = count,
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "the read endpoint answered again after a refusal streak; the view keeps serving its current state until the read can proceed"
+                    );
+                }
+                waited.with_context(|| format!("the build of `{name}` cannot read its source"))?;
             }
         }
         let mut seed_gap = Vec::new();
@@ -3066,6 +3087,9 @@ pub(super) async fn build_task(
     }
     .await;
     match &result {
+        Err(e) if crate::engine::read::is_read_position_refused(e) => {
+            debug!(view = %name, "build failed: {e:#}")
+        }
         Err(e) => warn!(view = %name, "build failed: {e:#}"),
         Ok(b) => {
             for (t, e) in &b.failed {

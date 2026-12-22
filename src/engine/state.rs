@@ -295,7 +295,11 @@ impl Engine {
     /// plan); it no longer holds back the saved position.
     pub(super) async fn slot_error(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
-        error!(view = %self.slots[idx].name, "{msg}");
+        if read::is_read_position_refused(err) {
+            debug!(view = %self.slots[idx].name, "{msg}");
+        } else {
+            error!(view = %self.slots[idx].name, "{msg}");
+        }
         self.mark_slot_error(idx, msg).await;
     }
 
@@ -347,7 +351,11 @@ impl Engine {
     /// slot's holds on the saved position alone: the work is still owed from there.
     pub(super) async fn slot_building(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
-        warn!(view = %self.slots[idx].name, "{msg}");
+        if read::is_read_position_refused(err) {
+            debug!(view = %self.slots[idx].name, "{msg}");
+        } else {
+            warn!(view = %self.slots[idx].name, "{msg}");
+        }
         let (name, id, hash, targets, plan) = (
             self.slots[idx].name.clone(),
             self.slots[idx].def_id,
