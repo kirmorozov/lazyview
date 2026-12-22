@@ -858,9 +858,12 @@ async fn ensure_mysql(conn: &mut Conn, schema: &str, defs_schema: &str) -> Resul
         if ty.flatten().as_deref() == Some("mediumtext") {
             continue;
         }
-        conn.query_drop(format!(
-            "ALTER TABLE `{table}` MODIFY `{col}` MEDIUMTEXT NULL"
-        ))
+        own_ddl(
+            conn,
+            schema,
+            table,
+            &format!("ALTER TABLE `{table}` MODIFY `{col}` MEDIUMTEXT NULL"),
+        )
         .await?;
     }
     // State rows are keyed by the view's table name, which the server compares case-sensitively
@@ -872,7 +875,10 @@ async fn ensure_mysql(conn: &mut Conn, schema: &str, defs_schema: &str) -> Resul
         )
         .await?;
     if collation.flatten().as_deref() != Some("utf8mb4_bin") {
-        conn.query_drop(
+        own_ddl(
+            conn,
+            schema,
+            STATE,
             "ALTER TABLE `_lazyview_state` MODIFY `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL",
         )
         .await?;
@@ -917,8 +923,16 @@ async fn ensure_mysql(conn: &mut Conn, schema: &str, defs_schema: &str) -> Resul
         })
         .unwrap_or(false);
     if !up_to_date {
-        // A convenience only: never fatal.
-        if let Err(e) = conn.query_drop(create_overview(defs_schema)).await {
+        // A convenience only: never fatal. An access_denied error becomes a SetupRequired
+        // naming the GRANT, but the run continues without the view.
+        if let Err(e) = own_ddl(
+            conn,
+            schema,
+            "_lazyview_overview",
+            &create_overview(defs_schema),
+        )
+        .await
+        {
             tracing::warn!("cannot create _lazyview_overview: {e}");
         }
     }

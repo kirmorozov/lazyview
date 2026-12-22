@@ -309,7 +309,7 @@ pub(crate) async fn commit_order(
                 }
                 state.commit_order = Some(false);
                 report.fence_warn = Some(format!(
-                    "commit fence unavailable ({e:#}); {fallback}, which is not exact under load"
+                    "commit fence unavailable ({e:#}); {fallback}, which is not exact under load. Fix: run `lazyview setup` with the setup account"
                 ));
             }
         }
@@ -329,7 +329,8 @@ pub(crate) async fn commit_order(
             }
             state.commit_order = Some(false);
             report.fence_warn = Some(format!(
-                "commit fence write to {} failed ({e:#}); {fallback}, which is not exact under load",
+                "commit fence write to {} failed ({e:#}); {fallback}, which is not exact under load. Fix: run `lazyview setup` with the setup account, or GRANT INSERT, UPDATE on `{}` to the service account",
+                table(),
                 table()
             ));
             Ok(CommitStep::RuledOut)
