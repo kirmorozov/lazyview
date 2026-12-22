@@ -851,26 +851,6 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" galera-tests.log || { echo "::error::$t did not run and pass on galera114-1"; exit 1; }
           done
-      # The plan's §3.3 blocking proof. Gated off with `if: false` from PR #558 round 2 until #568:
-      # node 2's GTID state carried a `domain-server` pair node 1's saved set never saw, the
-      # stream's fourth condition (src/engine/stream.rs) held the GTID anchor back to node 1's
-      # file/pos, and the dump died with ERROR 1236 "log event entry exceeded max_allowed_packet"
-      # at a position that names nothing on node 2. An adopted cursor is now asked for by its set
-      # alone (a refusal is a clean stop naming the pair), and the scenario's wait for node 2 to
-      # catch up reads node 2's gtid_binlog_state: MASTER_GTID_WAIT never answers 0 on a Galera
-      # member, whose gtid_slave_pos stays empty (measured 2026-12-22, #568).
-      - name: lose node 1 and resume the engine on node 2 (galera114)
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
-          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: read one member's rows on another (the read endpoint on Galera)
         timeout-minutes: 25
         env:
@@ -906,6 +886,23 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # The plan's §3.3 blocking proof, deliberately LAST in this job. The scenario shuts node 1
+      # down with SQL SHUTDOWN and the compose service has restart: "no"; it is not a temporary
+      # stop. The read-endpoint step above therefore runs while all three members can answer, and
+      # no later test step depends on node 1. This avoids restoring a member that the scenario
+      # intentionally leaves down; the family is torn down immediately afterwards.
+      - name: lose node 1 and resume the engine on node 2 (galera114)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
+          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |

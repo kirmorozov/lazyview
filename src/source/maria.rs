@@ -587,6 +587,60 @@ pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
     dump_state_unnamed(node_state, saved).is_none()
 }
 
+/// Stack-only work counters for the counted two-size test. The public entry point supplies a dummy
+/// counter; production has no test-only branch and no counter allocation.
+#[derive(Default)]
+struct DumpStateWork {
+    tokens_parsed: usize,
+    set_inserts: usize,
+    lookups: usize,
+    saved_pairs: usize,
+}
+
+/// The implementation behind [`dump_state_unnamed`].
+fn dump_state_unnamed_counted(
+    node_state: &str,
+    saved: &str,
+    work: &mut DumpStateWork,
+) -> Option<String> {
+    let mut saved_pairs: HashSet<String, foldhash::fast::RandomState> = HashSet::default();
+
+    for tok in saved.split(',') {
+        work.tokens_parsed += 1;
+        let Some((pair, lo, hi)) = parse_gtid_token(tok) else {
+            continue;
+        };
+        // `merge_interval` drops a reversed window; only a positive high end names a pair.
+        if lo > hi || hi == 0 {
+            continue;
+        }
+        work.set_inserts += 1;
+        saved_pairs.insert(pair);
+    }
+    work.saved_pairs = saved_pairs.len();
+
+    let mut missing: Option<String> = None;
+    for tok in node_state.split(',') {
+        work.tokens_parsed += 1;
+        let Some((pair, lo, hi)) = parse_gtid_token(tok) else {
+            continue;
+        };
+        if lo > hi || hi == 0 {
+            continue;
+        }
+        work.lookups += 1;
+        if saved_pairs.contains(&pair)
+            || missing
+                .as_ref()
+                .is_some_and(|current| pair.as_str() >= current.as_str())
+        {
+            continue;
+        }
+        missing = Some(pair);
+    }
+    missing
+}
+
 /// The pair [`dump_state_covers`] would refuse a dump over: the first `domain-server` pair this
 /// node's state carries that `saved` does not name, or `None` when the state can anchor a dump.
 ///
@@ -597,26 +651,13 @@ pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
 /// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
 ///
 /// Cost when called by `Engine::set_refused` (guard R3): once per refused dump on the error path,
-/// with the caller's reconnect backoff. The saved scan collects one foldhash `HashSet` of pair keys
-/// (at most one per domain-server pair), and the node scan takes `.min()`; both scan their tokens
-/// once, O(T_saved + T_node), with no interval merging, vector, or sort. Neither collection is sized
-/// by events or rows.
+/// with the caller's reconnect backoff. `saved_pairs` is bounded by the distinct `(domain, server)`
+/// pairs of the saved GTID state — the servers that ever wrote in those domains — so it is
+/// topology-sized, never sized by events or rows. Both inputs are scanned once, O(T_saved + T_node),
+/// with no interval merging, vector, or sort.
 pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
-    let saved_pairs: HashSet<String, foldhash::fast::RandomState> = saved
-        .split(',')
-        .filter_map(parse_gtid_token)
-        // `merge_interval` drops a reversed window; only a positive high end names a pair.
-        .filter(|(_, lo, hi)| *lo <= *hi && *hi > 0)
-        .map(|(pair, _, _)| pair)
-        .collect();
-
-    node_state
-        .split(',')
-        .filter_map(parse_gtid_token)
-        .filter(|(_, lo, hi)| *lo <= *hi && *hi > 0)
-        .filter(|(pair, _, _)| !saved_pairs.contains(pair))
-        .map(|(pair, _, _)| pair)
-        .min()
+    let mut work = DumpStateWork::default();
+    dump_state_unnamed_counted(node_state, saved, &mut work)
 }
 
 /// MariaDB's answer to `Flavor::dump_anchor_gap`: the pair its server would refuse a dump over, or
@@ -819,4 +860,69 @@ pub(crate) async fn can_resume(
     at: &crate::source::Position,
 ) -> anyhow::Result<bool> {
     crate::source::mysql::can_resume(conn, at).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dump_state_unnamed, dump_state_unnamed_counted, DumpStateWork};
+
+    /// Two saved tokens per distinct pair make the distinction between insert attempts and the
+    /// topology-sized set visible; node tokens are distinct and missing from the saved set.
+    fn states(pairs: usize) -> (String, String) {
+        let mut saved = String::new();
+        let mut node = String::new();
+        for i in 0..pairs {
+            for _ in 0..2 {
+                if !saved.is_empty() {
+                    saved.push(',');
+                }
+                saved.push_str(&format!("{}-1-1", i + 1));
+            }
+            if !node.is_empty() {
+                node.push(',');
+            }
+            node.push_str(&format!("{}-1-1", pairs + i + 1));
+        }
+        (node, saved)
+    }
+
+    #[test]
+    fn dump_state_unnamed_work_is_linear_at_two_sizes() {
+        let small_pairs = 4;
+        let large_pairs = small_pairs * 10;
+        let (small_node, small_saved) = states(small_pairs);
+        let (large_node, large_saved) = states(large_pairs);
+
+        let mut small_work = DumpStateWork::default();
+        let small = dump_state_unnamed_counted(&small_node, &small_saved, &mut small_work);
+        let mut large_work = DumpStateWork::default();
+        let large = dump_state_unnamed_counted(&large_node, &large_saved, &mut large_work);
+        assert!(small.is_some(), "the small input must find a missing pair");
+        assert!(large.is_some(), "the large input must find a missing pair");
+        assert_eq!(
+            dump_state_unnamed(&small_node, &small_saved).as_deref(),
+            small.as_deref(),
+            "the public dummy-counter path must run the same implementation"
+        );
+
+        // The counts are deliberately non-zero and include duplicate saved tokens: the set has
+        // only `pairs` entries while the work still scans every token and attempts every insert.
+        let small_counts = [
+            small_work.tokens_parsed,
+            small_work.set_inserts,
+            small_work.lookups,
+            small_work.saved_pairs,
+        ];
+        let large_counts = [
+            large_work.tokens_parsed,
+            large_work.set_inserts,
+            large_work.lookups,
+            large_work.saved_pairs,
+        ];
+        assert_eq!(small_counts, [12, 8, 4, 4]);
+        assert_eq!(large_counts, [120, 80, 40, 40]);
+        for (small, large) in small_counts.into_iter().zip(large_counts) {
+            assert_eq!(large, small * 10, "work did not scale linearly at 1x/10x");
+        }
+    }
 }
