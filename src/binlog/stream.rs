@@ -1582,6 +1582,10 @@ impl Tracker {
         })
     }
 
+    // Cost (guard R3): rows_inner walks the event's rows and, when present, each image's TIME
+    // columns through DecodeTwin::fix; ImageColumns::new walks image width once per event. The
+    // decoded row vector is collected per event and optional image metadata is built once per event;
+    // the event row count, fixed table column count, and image width bound those walks.
     fn rows_inner(&self, table_id: u64, event: &Event, bare: bool) -> Result<DecodedRows> {
         let TableEntry { map, bare: b, .. } = self.tables.get(&table_id).ok_or_else(|| {
             anyhow!("cannot decode rows event: no TABLE_MAP seen for table id {table_id}")
@@ -1745,6 +1749,10 @@ impl Tracker {
     }
 
     /// The TABLE_MAP arm of [`Tracker::map_event`]: remember the layout behind a table id.
+    // Cost (guard R3): on_table_map compares the TABLE_MAP body and, only when it changes, builds
+    // the bare decode twin and column map in O(table columns + body length). That changed-map path
+    // allocates the twin and map; the column count and body length bound every walk. Identical
+    // bodies return before the twin and map allocations.
     fn on_table_map(&mut self, ev: &Event) -> Result<Item> {
         let tme: TableMapEvent<'_> = ev.read_event().context("parsing TABLE_MAP event")?;
         let item = Item::TableMap {
