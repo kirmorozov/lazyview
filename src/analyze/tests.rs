@@ -2174,7 +2174,7 @@ fn multi_alias_lookup_sql() {
         "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id \
          JOIN (R) AS `r` ON r.id = c.region_id"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     // One alias: the same statement as the single-table lookup.
     let (one, _) = v.lookup_sql_multi(&[(r, "(R)".into())]);
     assert_eq!(one, v.lookup_sql(r, "(R)"));

@@ -128,7 +128,7 @@ fn semi_join_lookups() {
         "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id WHERE (true) AND \
          (EXISTS (SELECT 1 FROM (R) AS `r` WHERE (`r`.id = c.region_id)))"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     // NOT IN: a NULL key or a NULL operand relates every row.
     let n = v("SELECT id FROM orders WHERE customer_id NOT IN (SELECT id FROM customers)");
     assert!(
@@ -186,7 +186,7 @@ fn semi_joins_over_joined_subqueries() {
         "SELECT DISTINCT c.region_id FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, (I) AS `i` \
          WHERE (`i`.order_id = `o`.id) AND (`o`.customer_id = c.id) AND (`i`.qty > 4)))"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     assert!(
         g.lookup_sql(1, "(O)")
             .contains("FROM (O) AS `o`, `db`.`order_items` AS `i` WHERE"),
@@ -199,7 +199,7 @@ fn semi_joins_over_joined_subqueries() {
         sql.starts_with("SELECT DISTINCT c.region_id FROM (C) AS `c` WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, `db`.`order_items` AS `i` "),
         "{sql}"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     // NOT EXISTS: the correlated table's changes are direct units too.
     let n = v("SELECT c.id FROM customers c WHERE NOT EXISTS \
                (SELECT 1 FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.customer_id = c.id)");

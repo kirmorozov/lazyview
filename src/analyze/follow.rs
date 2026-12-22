@@ -353,16 +353,31 @@ impl Lookup {
     }
 
     /// The statement for `set`, (alias, number of changed rows) each, and the order in which
-    /// those rows stand in it: the order of their parameters.
+    /// those rows stand in it: the order of their parameters. A one-row key set occurs twice in
+    /// `order`, matching the two identical derived rows emitted by `Template::write`.
+    ///
+    /// Cost (guard R3): per chunk/statement, O(P*Q + S) template work, where P is the plan's
+    /// table/join/semi-join count, Q is this statement's changed-alias set (Q <= P), and S is the
+    /// fixed printed plan statement. The walks are bounded by those plan-time sizes; emitted rows
+    /// are bounded by the caller's query_chunk/MAX_FILTER_PARAMS chunk bound. It allocates the SQL
+    /// string and parameter-order vector (O(P + Q) entries plus emitted row text), and issues no
+    /// query itself; its caller executes one source query per returned statement.
     pub(crate) fn fill(&self, set: &[(usize, usize)]) -> (String, Vec<usize>) {
         let (mut sql, mut order) = (self.head.clone(), Vec::with_capacity(set.len()));
         let given = |p: &Part| set.iter().position(|(a, _)| *a == p.alias);
         let mut weak = false;
         let mut put = |sql: &mut String, p: &Part| match given(p) {
             Some(k) => {
-                p.rows.write(sql, "", |_| set[k].1);
+                let rows = set[k].1;
+                p.rows.write(sql, "", |_| rows);
                 weak |= p.weak;
                 order.push(k);
+                if rows == 1 {
+                    // rows() emits two identical rows for one changed row. Keep the parameter
+                    // order aligned with those two rows; lookup keys are a set, so repeating the
+                    // key does not change the lookup's result.
+                    order.push(k);
+                }
             }
             None => sql.push_str(&p.table),
         };

@@ -1075,6 +1075,14 @@ impl<'a> LookupRun<'a> {
 
     /// The statement of the odometer's current position and its parameters. Each value as its
     /// column's placeholder takes it (bytes as hex text, #394).
+    ///
+    /// Cost (guard R3): once per emitted chunk, this builds P slice/set entries and then does
+    /// `Lookup::fill`'s O(P*Q + S) work; P is the plan alias count, Q the changed set, and S the
+    /// fixed printed statement. Parameter binding visits each key/column in the chunk, repeating a
+    /// one-row chunk when `fill` repeated its derived row. The chunks/set/order vectors, SQL string
+    /// and params vector are bounded by P, the plan-time column count, query_chunk and
+    /// MAX_FILTER_PARAMS. It issues no query itself; the iterator caller executes one source query
+    /// for this statement.
     fn statement(&self) -> (String, Vec<Value>) {
         let chunks: Vec<&[&Key]> = self
             .parts
@@ -1121,6 +1129,11 @@ impl<'a> LookupRun<'a> {
 impl Iterator for LookupRun<'_> {
     type Item = (String, Vec<Value>);
 
+    /// Cost (guard R3): once per chunk/statement, `next` calls `statement` once (cost above) and
+    /// advances the odometer through at most P plan-alias entries. It adds no allocation beyond
+    /// `statement`'s vectors and strings and issues no query itself; the caller executes one source
+    /// query per returned item. P is plan-time, and each chunk is bounded by query_chunk and
+    /// MAX_FILTER_PARAMS.
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
