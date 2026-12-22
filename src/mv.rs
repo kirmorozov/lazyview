@@ -232,6 +232,21 @@ impl Layout {
     /// with the epoch columns of [`crate::dialect::mysql::source_select`] in front of its select
     /// list.
     pub fn source_sql(&self, plan: &ViewPlan, filter: Option<&str>) -> String {
+        if let Some(branch) = plan.branch {
+            let hidden: Vec<String> = self
+                .cols
+                .iter()
+                .skip(self.n_visible + 1)
+                .map(|c| c.name.clone())
+                .collect();
+            let select = branch_select(plan, &hidden, branch);
+            return match filter {
+                Some(filter) => {
+                    format!("SELECT * FROM ({select}) AS _lv_branch_scope WHERE {filter}")
+                }
+                None => select,
+            };
+        }
         let sql = plan.select_sql(&self.hidden, filter);
         crate::dialect::mysql::source_select(&sql, &self.epoch)
     }
@@ -256,6 +271,12 @@ impl Layout {
         plan: &ViewPlan,
         filter: Option<&str>,
     ) -> Result<String> {
+        if plan.branch.is_some() {
+            if family == crate::dialect::Family::Mysql {
+                return Ok(self.source_sql(plan, filter));
+            }
+            bail!("a UNION ALL branch read on a PostgreSQL source is not supported")
+        }
         let sql = plan.select_sql(&self.hidden, filter);
         match family {
             crate::dialect::Family::Mysql => {
@@ -317,6 +338,12 @@ impl Layout {
     /// [`Layout::create_sql`]). Without one, unit DELETEs scan the table and concurrent writes of
     /// disjoint units would wait on each other's row locks.
     pub fn has_unit_index(&self) -> bool {
+        if union_branch_col(self).is_some() {
+            return self.cols.iter().skip(self.n_visible + 1).any(|c| {
+                parse_hidden_name(&c.name)
+                    .is_some_and(|(_, kind)| matches!(kind, HiddenKind::Unit(_)))
+            });
+        }
         let plan = crate::target::KeyPlan::for_layout(self, self.key_kind());
         crate::target::unit_index(self, &plan).is_some()
     }
@@ -336,7 +363,11 @@ impl Layout {
     }
 
     pub fn unit_key(&self, row: &[Datum]) -> Key {
-        self.unit_pos.iter().map(|&p| row[p].clone()).collect()
+        union_branch_col(self)
+            .into_iter()
+            .map(|p| row[p].clone())
+            .chain(self.unit_pos.iter().map(|&p| row[p].clone()))
+            .collect()
     }
 }
 
@@ -553,16 +584,10 @@ fn parse_hidden_name(name: &str) -> Option<(usize, HiddenKind)> {
     }
     let branch = branch.parse().ok()?;
     if let Some(i) = tail.strip_prefix('u') {
-        return Some((
-            branch,
-            HiddenKind::Unit(i.parse().ok()?),
-        ));
+        return Some((branch, HiddenKind::Unit(i.parse().ok()?)));
     }
     if let Some(i) = tail.strip_prefix('c') {
-        return Some((
-            branch,
-            HiddenKind::Presence(i.parse().ok()?),
-        ));
+        return Some((branch, HiddenKind::Presence(i.parse().ok()?)));
     }
     let tail = tail.strip_prefix('a')?;
     let (alias, index) = tail.split_once("_pk")?;
@@ -685,11 +710,7 @@ fn union_select(plan: &ViewPlan) -> String {
 /// The common physical layout of a UNION ALL view. `unit_pos` is deliberately empty here: each
 /// branch layout made by [`branch_layout`] carries its own unit positions. The branch column is
 /// recognised by its position/name, so no second layout shape is needed by the target writers.
-fn union_layout_from(
-    plan: &ViewPlan,
-    visible: Vec<MvCol>,
-    mut cols: Vec<MvCol>,
-) -> Result<Layout> {
+fn union_layout_from(plan: &ViewPlan, visible: Vec<MvCol>, mut cols: Vec<MvCol>) -> Result<Layout> {
     let branches = plan.branches.as_ref().expect("UNION plan without branches");
     let hidden = hidden_names(&branches.plans);
     let expected = visible.len() + 1 + hidden.len();
@@ -814,9 +835,8 @@ pub(crate) fn branch_layout(layout: &Layout, plan: &ViewPlan, branch: usize) -> 
 /// Is this a common UNION ALL layout (the hidden branch column immediately follows the visible
 /// columns)?
 pub(crate) fn union_branch_col(layout: &Layout) -> Option<usize> {
-    (layout.n_visible < layout.cols.len()
-        && layout.cols[layout.n_visible].name == "_lv_branch")
-    .then_some(layout.n_visible)
+    (layout.n_visible < layout.cols.len() && layout.cols[layout.n_visible].name == "_lv_branch")
+        .then_some(layout.n_visible)
 }
 
 /// Branch and unit positions of the hidden columns of one branch.
@@ -832,6 +852,23 @@ pub(crate) fn union_unit_positions(layout: &Layout, branch: usize) -> Vec<usize>
             _ => None,
         })
         .collect()
+}
+
+/// Sorted branch numbers that have at least one hidden unit column.
+pub(crate) fn union_branches(layout: &Layout) -> Vec<usize> {
+    let mut out = Vec::new();
+    if union_branch_col(layout).is_none() {
+        return out;
+    }
+    for c in layout.cols.iter().skip(layout.n_visible + 1) {
+        if let Some((b, HiddenKind::Unit(_))) = parse_hidden_name(&c.name) {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// The pure layout computation of [`probe`]: derive the [`Layout`] from the columns
@@ -1556,6 +1593,7 @@ pub(crate) fn fill_hold(name: &str, at: &str) -> anyhow::Error {
 /// their index in the `targets` it was given, with the error. Each of those is that target's
 /// failure alone, exactly like a target the build task could not prepare: the build reports it,
 /// and the view goes live on the rest (issue #439).
+#[derive(Default)]
 pub struct Filled {
     pub rows: u64,
     pub failed: Vec<(usize, anyhow::Error)>,
@@ -1614,6 +1652,36 @@ pub async fn fill(
     metrics: &Metrics,
     hold: &(dyn Fn() -> bool + Sync),
 ) -> Result<Filled> {
+    fill_inner(
+        src,
+        src_opts,
+        plan,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        &HashSet::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fill_inner(
+    src: &mut Conn,
+    src_opts: &crate::target::Opts,
+    plan: &ViewPlan,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+    skip: &HashSet<usize>,
+) -> Result<Filled> {
     if hold() {
         return Err(fill_hold(
             name,
@@ -1659,8 +1727,9 @@ pub async fn fill(
         }
     }
     let n = targets.len();
-    if n > 0 && failed.len() == n {
-        return Err(failed.remove(0).1);
+    let active = (0..n).filter(|k| !skip.contains(k)).count();
+    if active == 0 {
+        return Ok(Filled::default());
     }
     // The source's half (#531), under the rule of the targets' half below: the statement, then
     // each chunk of its rows, runs while the source answers a connect of its own.
@@ -1696,7 +1765,7 @@ pub async fn fill(
                 return Err(fill_hold(name, &format!("stopped after {total} row(s)")));
             }
             for (k, t) in targets.iter_mut().enumerate() {
-                if failed.iter().any(|(f, _)| *f == k) {
+                if failed.iter().any(|(f, _)| *f == k) || skip.contains(&k) {
                     continue;
                 }
                 // Plain INSERTs into the shadow, in the target's own dialect (T4.7): MySQL's
@@ -1726,7 +1795,7 @@ pub async fn fill(
                     ));
                 }
             }
-            if n > 0 && failed.len() == n {
+            if failed.len() == active {
                 // No target is left to take a row: the rest of the read would be thrown away.
                 return Err(failed.remove(0).1);
             }
@@ -1747,6 +1816,52 @@ pub async fn fill(
     })
 }
 
+/// Fill every branch of a UNION ALL into the one shadow table. Each branch uses the common column
+/// layout with its own unit positions; a target that failed one branch is skipped for the others.
+#[allow(clippy::too_many_arguments)]
+pub async fn fill_union(
+    src: &mut Conn,
+    src_opts: &crate::target::Opts,
+    plan: &ViewPlan,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+) -> Result<Filled> {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let mut out = Filled::default();
+    let mut skip = HashSet::new();
+    for b in 0..branches.plans.len() {
+        let mut bp = branches.plans[b].clone();
+        bp.branches = None;
+        bp.branch = Some(b);
+        let branch_layout = branch_layout(layout, plan, b);
+        let filled = fill_inner(
+            src,
+            src_opts,
+            &bp,
+            &branch_layout,
+            targets,
+            name,
+            batch_rows,
+            bound,
+            metrics,
+            hold,
+            &skip,
+        )
+        .await?;
+        out.rows += filled.rows;
+        for (k, e) in filled.failed {
+            skip.insert(k);
+            out.failed.push((k, e));
+        }
+    }
+    Ok(out)
+}
+
 /// Current source rows for a chunk of units, grouped by unit (`None` = whole view). `fresh`:
 /// see [`exec_source`].
 pub async fn read_source(
@@ -1757,9 +1872,19 @@ pub async fn read_source(
     metrics: &Metrics,
     fresh: bool,
 ) -> Result<Vec<Vec<Value>>> {
+    let scoped = UnitChunk::scoped(plan, chunk.cloned());
+    let chunk = scoped.as_ref();
     match chunk {
         Some(c) => {
-            let (f, p) = c.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
+            // A branch SELECT is wrapped in a subquery so its hidden columns and `_lv_branch`
+            // can be filtered from the outside. The unit expressions therefore name the hidden
+            // columns, not the source tables of the branch.
+            let exprs = if plan.branch.is_some() {
+                layout.unit_cols()
+            } else {
+                plan.unit_exprs.clone()
+            };
+            let (f, p) = c.filter_typed(&exprs, &layout.unit_kinds());
             read_source_filtered(src, plan, layout, Some(&f), p, metrics, fresh).await
         }
         None => read_source_filtered(src, plan, layout, None, Vec::new(), metrics, fresh).await,
@@ -1846,6 +1971,9 @@ pub(crate) enum UnitRead {
 /// `Mode::Global` (one unit, its read the whole statement) and a top-N is one too: neither
 /// reaches this guard as a sweep candidate.
 pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
+    if plan.branches.is_some() || plan.branch.is_some() {
+        bail!("UNION ALL plans use branch-scoped refreshes, not unit cursors")
+    }
     if !plan.is_incremental() {
         bail!(
             "view `{}`: the unit cursor reads an incremental plan's FROM clause",
@@ -2330,17 +2458,11 @@ pub async fn vanished(
             MAX_PARAMS
         );
     }
-    let keys: Vec<Key> = match chunk {
-        UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
-        UnitChunk::Keys(k) => k.to_vec(),
-        // (A partial chunk constrains only some unit columns: it cannot say which *units* are
-        // there, which is the one question this read answers.)
-        UnitChunk::Partial(..) => {
-            bail!(
-                "view `{}`: the vanished-unit read needs a whole unit chunk, not a partial one",
-                plan.name
-            )
-        }
+    let Some(keys) = chunk.whole_keys() else {
+        bail!(
+            "view `{}`: the vanished-unit read needs a whole unit chunk, not a partial one",
+            plan.name
+        )
     };
     let (sql, params, read) = chunk_units_sql(plan, layout, chunk);
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
@@ -3635,12 +3757,15 @@ pub async fn apply_prepared_on(
     schema: &str,
     table: &str,
     layout: &Layout,
+    plan: &ViewPlan,
     chunk: Option<&UnitChunk>,
     new: &Prepared,
     w: &WriteOpts,
     metrics: &Metrics,
     gate: Gate<'_>,
 ) -> Result<Applied> {
+    let scoped = UnitChunk::scoped(plan, chunk.cloned());
+    let chunk = scoped.as_ref();
     match conn {
         crate::target::Conn::Mysql(c) => {
             apply_prepared(c, schema, table, layout, chunk, new, w, metrics, gate).await

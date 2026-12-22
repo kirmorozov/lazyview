@@ -1194,6 +1194,30 @@ pub(crate) fn fit_key_prefixed(cols: &[(&MvCol, KeyPart)], plan: &KeyPlan) -> Op
     Some(parts.join(", "))
 }
 
+/// One non-unique `(_lv_branch, branch-unit...)` index per UNION ALL branch. The common layout
+/// has no single unit list, so the ordinary `unit_index` is not used for this shape.
+pub(crate) fn union_unit_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, String)> {
+    let Some(branch_col) = crate::mv::union_branch_col(layout) else {
+        return Vec::new();
+    };
+    crate::mv::union_branches(layout)
+        .into_iter()
+        .filter_map(|branch| {
+            let units = crate::mv::union_unit_positions(layout, branch);
+            if units.is_empty() {
+                return None;
+            }
+            let mut positions = vec![branch_col];
+            positions.extend(units);
+            let parts: Vec<(&MvCol, KeyPart)> = positions
+                .into_iter()
+                .map(|p| (&layout.cols[p], plan.part(&layout.cols[p])))
+                .collect();
+            fit_key_prefixed(&parts, plan).map(|parts| (format!("_lv_unit_b{branch}"), parts))
+        })
+        .collect()
+}
+
 /// The unit index as `(primary, key parts)`: the PRIMARY KEY when the unit is unique and its
 /// columns fit the plan, otherwise a non-unique index over as many leading unit columns as fit
 /// (long strings as prefixes, which only the MySQL family has). None when not even the first unit
@@ -1205,6 +1229,9 @@ pub(crate) fn fit_key_prefixed(cols: &[(&MvCol, KeyPart)], plan: &KeyPlan) -> Op
 /// everything that renders the key — [`row_index`] here, `row_index_name` and the inline
 /// `PRIMARY KEY (...)` of both families' `create_table_sql` — follows it.
 pub(crate) fn unit_index(layout: &Layout, plan: &KeyPlan) -> Option<(bool, String)> {
+    if crate::mv::union_branch_col(layout).is_some() {
+        return None;
+    }
     let parts: Vec<(&MvCol, KeyPart)> = layout
         .unit_pos
         .iter()

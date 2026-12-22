@@ -3121,7 +3121,11 @@ impl Engine {
                         }
                     },
                     RouteKind::UnionAlias(b, a) => {
-                        let bp = &plan.branches.as_ref().expect("UNION route without branches").plans[b];
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
                         feed_with_image(
                             bp,
                             a,
@@ -3136,7 +3140,11 @@ impl Engine {
                         Fed::Recorded
                     }
                     RouteKind::UnionGlobal(b, _) => {
-                        let bp = &plan.branches.as_ref().expect("UNION route without branches").plans[b];
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
                         dirty.branch_mut(b, bp.aliases.len()).all = true;
                         Fed::Recorded
                     }
@@ -3280,10 +3288,9 @@ impl Engine {
     ) -> Result<()> {
         Self::count_short_image(&self.metrics, key, kind, since);
         if let Some(route) = route {
-            let is_union = route.iter().any(|r| {
-                self.plan_of(*r)
-                    .is_some_and(|p| p.branches.is_some())
-            });
+            let is_union = route
+                .iter()
+                .any(|r| self.plan_of(*r).is_some_and(|p| p.branches.is_some()));
             if is_union {
                 // A short image cannot be decoded positionally for a branch plan. Refresh the
                 // affected branch whole (or rebuild the synthetic plan for an Any/cascade route);

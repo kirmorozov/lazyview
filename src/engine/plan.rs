@@ -43,11 +43,33 @@ pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
 /// row.
 pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
+    if let Some(branches) = &plan.branches {
+        return d
+            .branches
+            .iter()
+            .zip(&branches.plans)
+            .map(|(d, p)| pending_ids(d, p))
+            .sum();
+    }
     (d.units.len() + d.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
 }
 
 pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
+    if let Some(branches) = &plan.branches {
+        let detail = branches
+            .plans
+            .iter()
+            .map(|p| match &p.mode {
+                Mode::Spj => "spj".to_string(),
+                Mode::Grouped => "grouped".to_string(),
+                Mode::Global => "global".to_string(),
+                Mode::Full(reason) => format!("full({reason})"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return ("incremental", Some(format!("union all: {detail}")));
+    }
     match &plan.mode {
         Mode::Spj => ("incremental", Some("spj".into())),
         Mode::Grouped => ("incremental", Some("grouped".into())),
@@ -338,6 +360,12 @@ impl Engine {
     /// #7): the reader maps an image of any logged width by name and the planner inlines the
     /// VIRTUAL column to its exact declared form, so such a plan is maintained like any other.
     pub(super) fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
+        if let Some(branches) = &plan.branches {
+            for branch in &branches.plans {
+                self.refuse_for_source(branch)?;
+            }
+            return Ok(());
+        }
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
         }

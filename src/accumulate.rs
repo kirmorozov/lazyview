@@ -239,6 +239,16 @@ impl UnitChunk {
         !matches!(self, UnitChunk::Branch(_, None)) && self.len() == 0
     }
 
+    /// Whole-unit keys, or `None` for a partial or branch-all chunk.
+    pub fn whole_keys(&self) -> Option<Vec<Key>> {
+        match self {
+            UnitChunk::Ints(v) => Some(v.iter().map(|&i| Key::from([Datum::Int(i)])).collect()),
+            UnitChunk::Keys(k) => Some(k.to_vec()),
+            UnitChunk::Partial(..) | UnitChunk::Branch(_, None) => None,
+            UnitChunk::Branch(_, Some(inner)) => inner.whole_keys(),
+        }
+    }
+
     /// Predicate over `exprs` matching exactly the chunk's keys, plus its parameters.
     /// Integer runs become `BETWEEN` ranges and inline literals (no parameters), NULL key
     /// components `IS NULL` literals. Every expression is parenthesized: a unit can be `NOT a`,
@@ -270,10 +280,7 @@ impl UnitChunk {
                 Some(inner) => inner.filter_typed(exprs, kinds),
                 None => ("TRUE".to_string(), Vec::new()),
             };
-            return (
-                format!("({filter}) AND (_lv_branch = {branch})"),
-                params,
-            );
+            return (format!("({filter}) AND (_lv_branch = {branch})"), params);
         }
         if let UnitChunk::Partial(at, c) = self {
             let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
@@ -487,8 +494,7 @@ impl ViewDirty {
     /// The dirty buffer of one UNION ALL branch, growing it if this is the first event for it.
     pub fn branch_mut(&mut self, branch: usize, aliases: usize) -> &mut ViewDirty {
         if self.branches.len() <= branch {
-            self.branches
-                .resize_with(branch + 1, ViewDirty::default);
+            self.branches.resize_with(branch + 1, ViewDirty::default);
         }
         let d = &mut self.branches[branch];
         if d.images.len() < aliases {
@@ -518,7 +524,11 @@ impl ViewDirty {
             + self.marks.len()
             + self.holds.len()
             + self.name_pending.len()
-            + self.branches.iter().map(ViewDirty::key_count).sum::<usize>()
+            + self
+                .branches
+                .iter()
+                .map(ViewDirty::key_count)
+                .sum::<usize>()
     }
 
     /// Adds everything buffered in `other` (e.g. to retry after a failed refresh).

@@ -288,16 +288,12 @@ impl Engine {
         // Building again: views waiting for this one no longer show its error.
         let unblocked =
             self.slots[idx].error.take().is_some() | self.slots[idx].blocked.take().is_some();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        if plan.branches.is_none() && plan.cascades.iter().any(|c| c.map.is_some()) {
+            dirty.cache = cascade::Cache::seeding();
+        }
         self.slots[idx].next = Some(Next {
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache: if plan.cascades.iter().any(|c| c.map.is_some()) {
-                    cascade::Cache::seeding()
-                } else {
-                    cascade::Cache::default()
-                },
-                ..Default::default()
-            },
+            dirty,
             plan,
             name,
             targets,
@@ -1166,7 +1162,7 @@ impl Engine {
         let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
         if catch_up {
             let pending: Vec<String> = n.targets.clone();
-            if self.sup.is_some() {
+            if self.sup.is_some() && n.plan.branches.is_none() {
                 // N-03 (review work list #9): the apply goes to a task of its own, the way the
                 // build and the swap already did. It owns the buffer, the lookback and the
                 // layout, dials its own source and target sessions, and reports on the build
@@ -2770,13 +2766,17 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = on_source(
-            &src_peer,
-            every,
-            m,
-            seed_cache(&mut src, &plan, &mut seed_gap),
-        )
-        .await?;
+        let cache = if plan.branches.is_some() {
+            cascade::Cache::default()
+        } else {
+            on_source(
+                &src_peer,
+                every,
+                m,
+                seed_cache(&mut src, &plan, &mut seed_gap),
+            )
+            .await?
+        };
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -2817,19 +2817,35 @@ pub(super) async fn build_task(
                     kind: spec.kind,
                 });
             }
-            let filled = mv::fill(
-                &mut src,
-                &src_peer,
-                &plan,
-                &layout,
-                &mut bt,
-                &name,
-                batch.0,
-                target_timeout,
-                &metrics,
-                &hold,
-            )
-            .await?;
+            let filled = if plan.branches.is_some() {
+                mv::fill_union(
+                    &mut src,
+                    &src_peer,
+                    &plan,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            } else {
+                mv::fill(
+                    &mut src,
+                    &src_peer,
+                    &plan,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            };
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
             // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow

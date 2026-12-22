@@ -2044,6 +2044,8 @@ async fn write_once(
     prepared: &Arc<Prepared>,
 ) -> Result<Applied> {
     let job = &run.job;
+    let scoped = UnitChunk::scoped(&job.plan, chunk.clone());
+    let chunk = &scoped;
     // The write gate (review A-06 condition 3, lv-super ruling 1): leadership first, then the
     // zombies of earlier writes. A refused op issues no statement at all, so a replaced instance
     // writes nothing to a target, and an older write of ours never overtakes a newer one.

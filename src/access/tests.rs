@@ -287,6 +287,8 @@ fn partial_plan() -> ViewPlan {
         ],
         unit_refs: vec![vec![(0, 0)], vec![(2, 0)]],
         has_explicit_collate: false,
+        branches: None,
+        branch: None,
     }
 }
 
@@ -455,6 +457,8 @@ fn three_alias_plan(
         edges,
         unit_refs,
         has_explicit_collate: false,
+        branches: None,
+        branch: None,
     }
 }
 

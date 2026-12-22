@@ -617,6 +617,14 @@ impl Engine {
             return;
         };
         self.flush_wrote.push((i, targets.to_vec()));
+        if l.plan.branches.is_some() && (!r.failed.is_empty() || !lagging.is_empty() || r.all) {
+            // Ordinary Lag units have no branch number. A failed, excluded, or whole-branch
+            // UNION refresh therefore becomes a whole-UNION streamed rebuild on the next round;
+            // it can never be mistyped as another branch's key debt.
+            l.dirty.rebuild = true;
+            l.since.get_or_insert_with(|| floor.clone());
+            return;
+        }
         // Outside the replay window a target that did not answer is owed the keys it was asked for
         // (#811), which [`hand_kept_keys`] keeps for a target that answers for itself.
         if !replayed {
@@ -1028,6 +1036,11 @@ impl Engine {
         recent: &mut Lookback,
         since: Option<&Position>,
     ) -> Result<Refreshed> {
+        if plan.branches.is_some() {
+            return self
+                .refresh_union(i, plan, layout, dirty, targets, table, recent, since)
+                .await;
+        }
         // The feed (accumulate) decided a gap window's vanished children could not be named and
         // reported the whole-view fallback on the buffer. It is not consumed here: the two
         // consumers that fold the view's facts — [`Self::live_end`] (which also charges the
@@ -1106,7 +1119,7 @@ impl Engine {
             let new = mv::prepare(layout, rows);
             Metrics::add(&self.metrics.units_refreshed, 1);
             for t in targets {
-                match self.apply_target(t, table, layout, None, &new).await {
+                match self.apply_target(t, table, layout, plan, None, &new).await {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => failed.push((t.clone(), e)),
                 }
@@ -1249,7 +1262,7 @@ impl Engine {
                 let new = mv::prepare(layout, rows);
                 Metrics::add(&self.metrics.units_refreshed, 1);
                 for t in targets {
-                    match self.apply_target(t, table, layout, None, &new).await {
+                    match self.apply_target(t, table, layout, plan, None, &new).await {
                         Ok(a) => work.rows.applied(&a),
                         Err(e) => failed.push((t.clone(), e)),
                     }
@@ -1353,7 +1366,7 @@ impl Engine {
                     continue;
                 }
                 match self
-                    .apply_target(t, table, layout, Some(&chunk), &new)
+                    .apply_target(t, table, layout, plan, Some(&chunk), &new)
                     .await
                 {
                     Ok(a) => work.rows.applied(&a),
@@ -1399,6 +1412,9 @@ impl Engine {
         since: Option<&Position>,
         detached: bool,
     ) -> Result<PendingRefresh> {
+        if plan.branches.is_some() {
+            bail!("internal: a UNION ALL refresh must go through refresh_union")
+        }
         let mut p = PendingRefresh {
             global: matches!(plan.mode, Mode::Global),
             rebuild: dirty.rebuild,
@@ -1561,6 +1577,33 @@ impl Engine {
             let Some(mut st) = self.live_begin(i).await else {
                 continue;
             };
+            if st.plan.branches.is_some() {
+                // UNION branches are run by refresh_union, which prepares and runs each branch
+                // with its own plan and layout. Do not hand the synthetic plan to the ordinary
+                // supervisor job builder.
+                let mut span = self.otel_refresh_span(i, &st);
+                let r = self
+                    .refresh(
+                        i,
+                        &st.plan,
+                        &st.layout,
+                        &mut st.dirty,
+                        &st.targets,
+                        &st.name,
+                        &mut st.recent,
+                        st.since.as_ref(),
+                    )
+                    .await;
+                if let Some(s) = span.as_mut() {
+                    match &r {
+                        Ok(x) if x.failed.is_empty() => s.ok(),
+                        Ok(_) => s.fail("target"),
+                        Err(_) => s.fail("refresh"),
+                    }
+                }
+                self.live_end(i, st, r).await;
+                continue;
+            }
             let p = self
                 .prepare_refresh(
                     &st.plan,
@@ -1648,6 +1691,7 @@ impl Engine {
         t: &str,
         table: &str,
         layout: &Layout,
+        plan: &ViewPlan,
         chunk: Option<&UnitChunk>,
         new: &mv::Prepared,
     ) -> Result<mv::Applied> {
@@ -1706,7 +1750,7 @@ impl Engine {
             .expect("target_conn filled the write settings with the connection");
         let r = match tokio::time::timeout(
             timeout,
-            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics, gate),
+            mv::apply_prepared_on(c, &ts, table, layout, plan, chunk, new, &w, &metrics, gate),
         )
         .await
         {

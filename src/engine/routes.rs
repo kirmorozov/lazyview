@@ -42,11 +42,10 @@ pub(super) fn unit_cols(plan: &ViewPlan, ai: usize) -> Option<Box<[u16]>> {
 /// view loses a change when the rows events of one table stop being applied to it.
 pub(super) fn plan_reads_table(plan: &ViewPlan, t: &TableRef) -> bool {
     plan.tables.contains(t)
-        || plan.branches.as_ref().is_some_and(|u| {
-            u.plans
-                .iter()
-                .any(|p| plan_reads_table(p, t))
-        })
+        || plan
+            .branches
+            .as_ref()
+            .is_some_and(|u| u.plans.iter().any(|p| plan_reads_table(p, t)))
         || plan.cascades.iter().any(|c| {
             (c.parent.schema.as_str(), c.parent.name.as_str()) == (t.0.as_str(), t.1.as_str())
         })
@@ -193,7 +192,11 @@ impl Engine {
                                     });
                                     let nd = needs.entry(t).or_default();
                                     nd.read_alias(bp, ai);
-                                    nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
+                                    nd.omits(
+                                        &a.table.columns,
+                                        self.image_layouts,
+                                        self.refused_layout,
+                                    );
                                     nd.units.push(unit_cols(bp, ai));
                                 }
                             }
@@ -207,7 +210,11 @@ impl Engine {
                                     });
                                     let nd = needs.entry(t).or_default();
                                     nd.read_alias(bp, ai);
-                                    nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
+                                    nd.omits(
+                                        &a.table.columns,
+                                        self.image_layouts,
+                                        self.refused_layout,
+                                    );
                                     nd.units.push(None);
                                 }
                             }
