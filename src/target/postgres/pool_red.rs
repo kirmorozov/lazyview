@@ -95,6 +95,7 @@ async fn fifty_writes_run_on_the_backends_the_pool_holds() {
                 &w,
                 false,
                 &m,
+                crate::mv::Gate::OPEN,
             )
             .await
             .unwrap();
@@ -173,6 +174,7 @@ async fn two_writes_never_stand_on_the_same_backend() {
             &w,
             false,
             &m,
+            crate::mv::Gate::OPEN,
         )
         .await
         .unwrap();
@@ -184,6 +186,7 @@ async fn two_writes_never_stand_on_the_same_backend() {
             &w,
             false,
             &m,
+            crate::mv::Gate::OPEN,
         )
         .await
         .unwrap();

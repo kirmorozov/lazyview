@@ -174,18 +174,22 @@ current_need() {
 
 # ---- the base jobs another run's SUCCESS can stand in for (#647) ------------------------------------
 # The six cheap, self-contained base jobs: what `--jobs base` lists (the ONE definition, so the names
-# cannot drift from ci.yml) minus the four checks every run executes for itself --
+# cannot drift from ci.yml) minus the five checks every run executes for itself --
 #   `run scope` and `ci ok`  the gate and the verdict: they report on every run, covered or not,
 #   `build test binaries`   every cell and `unit tests` download THIS run's `test-bins` artifact
 #                           (actions/download-artifact carries no run-id), so a run that runs a cell has
 #                           to build the binaries itself -- skipping the build would fail the cell,
-#   `unit tests`            same artifact, same reason (and it is a required check of every PR).
+#   `unit tests`            same artifact, same reason (and it is a required check of every PR),
+#   `golden plans`          same artifact, same reason: its head side runs THIS run's lib test
+#                           binary from the `test-bins` artifact (scripts/golden-plans.sh dump),
+#                           so a run that builds has to run it -- skipping it on another run's
+#                           SUCCESS would not save the build, only lose the verdict.
 # So a run that must execute its cells still skips the six: the whole point of #647, because the ready
 # run of a head whose `ci:selected` proof already went green was paying 15-25 min for lint, helm,
 # supply-chain, library shape and the two feature builds a green run of the SAME sha had already proven.
 base_names() {
   comm -23 <(printf '%s\n' "$("$CELLS" --jobs base)" | grep -v '^$' | sort -u) \
-           <(printf '%s\n' "$("$CELLS" --names scope ci-ok unit build-tests)" | grep -v '^$' | sort -u)
+           <(printf '%s\n' "$("$CELLS" --names scope ci-ok unit build-tests golden-plans)" | grep -v '^$' | sort -u)
 }
 
 # the six names THIS run would run and no other job of this run needs an artifact from: the base group

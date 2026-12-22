@@ -27,9 +27,9 @@
 #                                               manifest it also lists every test and finds its job
 #
 # THE UNITS (what a path selects; a run is the union over its paths):
-#   none    prose only: lint and `unit tests` report, nothing is built
-#   base    build test binaries, unit tests, lint, helm, deny, features, library shape (every code
-#           change). `library shape` is the same cargo runs with --no-default-features, the shape
+#   none    prose only: lint, `unit tests` and `golden plans` report, nothing is built
+#   base    build test binaries, unit tests, golden plans, lint, helm, deny, features, library shape
+#           (every code change). `library shape` is the same cargo runs with --no-default-features, the shape
 #           lazy-wire-fire builds when it takes this crate as a git dependency (Cargo.toml's
 #           `default = ["service"]`): every job above passes the default features, so it is the one
 #           place a shared module reaching into a service module fails
@@ -478,6 +478,14 @@ src/datum.rs                             base groups pg
 # than the set here and would also hand a PR the heavy set), and rule 8 pins a diff of the old path
 # as the cheap WIP scope (an apostrophe in these blocks would end the single-quoted MAP assignment,
 # so they keep none).
+# #856: the engine half of the PostgreSQL source lives in this one file -- the PgItem arms of
+# on_item, on_postgres_rows, on_postgres_truncate -- and so does the live leg of the record it
+# routes: scripts/pgsrc-legs.d/25-build-truncate-vs-swap.sh, whose map row is
+# `lib engine::stream::live::` with unit pgsrc alone. The line below cannot carry that unit, and
+# the gap is what the bug cost: a change here selected no job with a PostgreSQL source, so no
+# job could see a TRUNCATE during a build. Rule 2 of the self-test asks a file to route the units
+# of the legs its own tests are, and the cells lose the filter to --skips by that row.
+src/engine/stream.rs                     base lts slow chaos2 supoff cluster soak pg pgsrc
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
 src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
@@ -888,6 +896,8 @@ soak                soak_smoke_30m                                  soak soak30
 soak                soak_source_pause                               soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
+pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
+pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
@@ -950,7 +960,7 @@ UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc 
 # under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
 unit_job_ids() {
   case $1 in
-    base) echo "unit features nodefault lint";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
+    base) echo "unit features nodefault lint golden-plans";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
     multi) echo integration-multi;; pg) echo integration-pg;; pgall) echo "integration-pg integration-pg-multi";;
     pgsrc) echo integration-pgsrc;; soak) echo soak-pr;; soak30) echo soak-smoke;;
     cluster) echo "failover-async galera114 pxc84 gr84 gr84-mp galera114-rsu";; *) echo "";;
@@ -1178,9 +1188,9 @@ soak30_names() { for f in $SOAK_FLAVORS; do echo "soak smoke ($f)"; done; }
 jobs_of() { # units... -> check names, one per line (advisory ones included, marked by their name)
   local u="$*" f
   if [ "$u" = none ] || [ -z "$u" ]; then
-    printf '%s\n' "$(job_name scope)" "$(job_name lint)" "$(job_name unit)" "$(job_name ci-ok)"; return
+    printf '%s\n' "$(job_name scope)" "$(job_name lint)" "$(job_name unit)" "$(job_name golden-plans)" "$(job_name ci-ok)"; return
   fi
-  for j in scope lint helm unit deny nodefault build-tests ci-ok; do job_name "$j"; done
+  for j in scope lint helm unit golden-plans deny nodefault build-tests ci-ok; do job_name "$j"; done
   for f in $(features_of); do echo "optional features ($f)"; done
   cells_json $u | jq -r '.[] | "integration (\(.group) group, shard \(.shard)\(if .supervisor then ", supervisor \(.supervisor)" else "" end)\(if .advisory then ", advisory" else "" end))"'
   has "$u" multi && job_name integration-multi
@@ -1729,7 +1739,7 @@ self_test() {
   done < <(grep -rhoE '"/(deploy|docker|scripts|examples|docs|src|\.github)/[^" ]+"' tests | tr -d '"' | sed 's|^/||' | sort -u)
   # 4. the names --required prints are the workflows': every job id named here exists (the nightly's
   #    three in soak.yml, #327), the matrix templates match
-  for j in scope lint helm unit deny nodefault build-tests ci-ok integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84 soak-pr soak-smoke gr84-mp galera114-rsu; do
+  for j in scope lint helm unit deny nodefault build-tests ci-ok golden-plans integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84 soak-pr soak-smoke gr84-mp galera114-rsu; do
     [ -n "$(job_name "$j")" ] || err "$(yml_of_job "$j") has no job '$j' with a name: (--required would print an empty name)"
   done
   local want
@@ -2190,7 +2200,7 @@ src/otel/config.rs                        | base lts                            
 src/dedup/mod.rs src/intset.rs            | base lts slow pg                             | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 src/analyze/build.rs src/dialect/mysql.rs | base groups pg multi                         | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E
 tests/common/mod.rs                       | base groups chaos2 soak pg multi             | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql84 mysql:D mysql:E
-src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E mariadb:CHAOS-mariadb1011 mysql:CHAOS-mysql84 supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D
+src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster pgsrc  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E mariadb:CHAOS-mariadb1011 mysql:CHAOS-mysql84 supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D
 src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E
 tests/soak.rs                             | base lts slow soak soak30                    | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_slot.rs                       | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E

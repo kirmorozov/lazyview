@@ -149,6 +149,7 @@ CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 PGSRC_LEGS_PINNED=(
   boundaries
   build-read
+  build-truncate-vs-swap
   cursor
   ddl-check
   export-snapshot
@@ -159,6 +160,7 @@ PGSRC_LEGS_PINNED=(
   generic
   harness-selftest
   items
+  meta-twin
   metrics
   pg-source-tests
   pgsrc-catalog
@@ -176,8 +178,10 @@ PGSRC_LEGS_PINNED=(
   row-image-layout
   slot
   slot-lost
+  slot-reopen
   smoke
   stream-admission
+  throttled-bytes
   transport
   transport-tls-pg17-tls
   truncation

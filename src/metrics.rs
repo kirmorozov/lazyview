@@ -27,6 +27,9 @@ macro_rules! counters {
             /// the `lazyview_target_down` gauge. Entries are kept after a target answers again
             /// (then 0), so the endpoint distinguishes "never down" from "was down".
             pub targets: Mutex<std::collections::BTreeMap<String, TargetGauge>>,
+            /// One consecutive position-refusal streak per configured read endpoint (#591).
+            read_endpoints:
+                Mutex<std::collections::BTreeMap<String, Arc<ReadEndpointRefusals>>>,
             /// Per-view update statistics (`/stats`, see src/stats.rs), shared with the
             /// aggregator task the engine starts.
             pub view_stats: Arc<crate::stats::Registry>,
@@ -248,6 +251,13 @@ counters!(
     // oracle of `tests/indexes.rs` reads to prove the bound: a view added to the same target must
     // not move it. Counted per round trip, never per view and never per index.
     index_catalog_reads,
+    // #853: Position statements that landed on the source — a whole `binlog_cursor` rewrite
+    // (`meta::save_position`) or the fixed-size `binlog_file`/`binlog_pos` pair
+    // (`meta::save_position_pair`, which the price probe of `Engine::price_set_write` also
+    // sends). Each is a small transaction on the source, so this is the counter that says
+    // whether idle instances on one server are still answering each other's saves with saves of
+    // their own: engines with nothing to apply must show a flat line here.
+    position_saves,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.
@@ -301,6 +311,20 @@ pub struct Gauges {
     /// with nothing acknowledged there is no resume point to be behind, and publishing the server's
     /// whole WAL end as "lag" would have every fresh instance alarm at startup on any real server.
     pub pg_slot_lag_bytes: AtomicU64,
+    /// Unix **milliseconds** of the instant this instance anchored its declared-index recheck grid
+    /// (the engine's `idx_epoch`, whose step is [`crate::engine::RECHECK`]), written once where the
+    /// engine is built. It is the witness of a RATE that the counter alone cannot give:
+    /// `index_catalog_reads` counts one read per answered round trip of the reconcile, and the
+    /// owner's bound of 2026-12-04 — one catalog read per target per period, whatever number of
+    /// views the target carries — is a number of reads per PERIOD, which needs the boundaries the
+    /// engine rounds a round's due time onto. Milliseconds, not the seconds the other `*_unix`
+    /// gauges use: an anchor rounded to a second would move every period's boundary by up to a
+    /// second, which is as much slack as a read's worth. `0` before the engine constructed itself.
+    ///
+    /// It is not on `/metrics`, deliberately rather than by omission: two scrapes of the counter
+    /// already answer an operator's question, while the boundaries are of use to no one but the leg
+    /// that bounds the pass — the company of [`Self::leader_last_beat_ok`].
+    pub index_recheck_epoch_ms: AtomicU64,
 }
 
 /// The ONE shape of "a buffer the engine bounds by bytes, and what its byte budget decided"
@@ -792,6 +816,52 @@ impl PoolGauges {
     }
 }
 
+/// One read endpoint's consecutive position refusals (#591). Connection failures never reach this
+/// record: the connection retry policy owns them. The first refusal of a streak is its one WARN;
+/// a later answer reports the streak's count and duration once and resets it for the next outage.
+#[derive(Debug, Default)]
+pub struct ReadEndpointRefusals {
+    inner: Mutex<ReadEndpointRefusalsInner>,
+}
+
+#[derive(Debug, Default)]
+struct ReadEndpointRefusalsInner {
+    count: u64,
+    since: Option<std::time::Instant>,
+    warned: bool,
+}
+
+impl ReadEndpointRefusals {
+    /// Records one refused position ask, returning whether this is the streak's first WARN.
+    pub fn refused(&self) -> bool {
+        let mut streak = lock(&self.inner);
+        if streak.count == 0 {
+            streak.since = Some(std::time::Instant::now());
+        }
+        streak.count = streak.count.saturating_add(1);
+        if streak.warned {
+            false
+        } else {
+            streak.warned = true;
+            true
+        }
+    }
+
+    /// Records an answered position ask and returns the streak that just ended, if there was one.
+    pub fn answered(&self) -> Option<(u64, std::time::Duration)> {
+        let mut streak = lock(&self.inner);
+        let count = streak.count;
+        let elapsed = streak.since.map(|since| since.elapsed());
+        *streak = ReadEndpointRefusalsInner::default();
+        (count > 0).then(|| (count, elapsed.unwrap_or_default()))
+    }
+
+    /// The current consecutive-refusal count, read by `/metrics` and by tests.
+    pub fn count(&self) -> u64 {
+        lock(&self.inner).count
+    }
+}
+
 /// The `lazyview_target_down` gauge of one target (Part B, pg target down-observability): 1 from
 /// the moment the engine's writes to it have failed LAG_MAX_FAILURES times in a row until the
 /// catch-up that proves it answers again. Kept per target, never per view: an operator's question
@@ -814,6 +884,17 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// [`unix_now`] in milliseconds, for the few places that measure a span of the engine's own
+/// schedule rather than an age an operator reads: the declared-index recheck publishes its grid
+/// anchor with this precision ([`Gauges::index_recheck_epoch_ms`]), because its period is seconds
+/// and an anchor rounded to a second would move every period's boundary by up to a second.
+pub fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Locks `m`, recovering a poisoned mutex (a thread panicked while holding it): the mutexes this
 /// is used for hold metrics and per-refresh bookkeeping, where the value a panicking thread left
 /// is still usable, so one panic does not turn into a panic in every later caller.
@@ -822,6 +903,24 @@ pub fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Metrics {
+    /// Registers one read endpoint's streak. The engine and its background builds share the same
+    /// record, so they also share the streak's one WARN latch.
+    pub fn read_endpoint(&self, endpoint: &str) -> Arc<ReadEndpointRefusals> {
+        let mut endpoints = lock(&self.read_endpoints);
+        endpoints
+            .entry(endpoint.to_string())
+            .or_insert_with(|| Arc::new(ReadEndpointRefusals::default()))
+            .clone()
+    }
+
+    /// Every registered read endpoint and its current consecutive-refusal count.
+    pub fn read_endpoints(&self) -> Vec<(String, u64)> {
+        lock(&self.read_endpoints)
+            .iter()
+            .map(|(endpoint, refused)| (endpoint.clone(), refused.count()))
+            .collect()
+    }
+
     /// Marks the engine as making progress (liveness).
     pub fn beat(&self) {
         Metrics::set(&self.gauges.heartbeat_unix, unix_now());
