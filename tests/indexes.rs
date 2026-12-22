@@ -5631,10 +5631,14 @@ async fn wait_built_record(
 /// condition wait, not a fixed observation window.
 async fn wait_index_pass_after_restart(eng: &mut Engine) -> Result<()> {
     let metrics = eng.metrics.clone();
-    wait_until("the post-restart index planner to fold a live round", t_ready(), || {
-        let metrics = metrics.clone();
-        async move { Ok(metrics.snapshot().index_catalog_reads >= 3) }
-    })
+    wait_until(
+        "the post-restart index planner to fold a live round",
+        t_ready(),
+        || {
+            let metrics = metrics.clone();
+            async move { Ok(metrics.snapshot().index_catalog_reads >= 3) }
+        },
+    )
     .await
     .with_context(|| "the restarted engine never completed the index planner rounds")?;
     eng.check_alive()
