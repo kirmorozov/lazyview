@@ -1793,6 +1793,8 @@ struct SourceClock {
     /// reader take it away again. The engine's own writes (position saves, state rows,
     /// commit-fence rows, the views' own tables), rows of tables no view reads and rotations
     /// are not changes a view is behind on, whether they arrive while a flush runs or not.
+    /// This position proof does not replace the per-view settled predicate: `SourceClock::lag`
+    /// keeps the zero branch closed while that view still owes work (#561).
     at_head: bool,
     /// When the server last said its dump was empty (a heartbeat arrived), on the source's
     /// clock — whether or not that heartbeat proved the stream at the head. A view that has
