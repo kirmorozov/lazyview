@@ -845,23 +845,15 @@ impl Tracker {
     }
 
     /// The map for one layout: slot `i` names the i-th catalog column the image
-    /// keeps, so a skipped column has no entry at all.
+    /// keeps, so a skipped column has no entry at all. `Skip::omits` is the single
+    /// generated-column predicate; cascade's positional fallback uses the same
+    /// predicate through `Skip::NonVirtual` rather than a second catalog match.
     fn build_image_map(info: &crate::catalog::TableInfo, skip: Skip) -> ImageMap {
         let column_of_slot: Vec<u16> = info
             .columns
             .iter()
             .enumerate()
-            .filter_map(|(ordinal, c)| match skip {
-                Skip::None => Some(ordinal as u16),
-                Skip::NonVirtual
-                    if c.generated.is_some() && !c.generated.as_ref().unwrap().stored =>
-                {
-                    None
-                }
-                Skip::NonVirtual => Some(ordinal as u16),
-                Skip::Base if c.generated.is_some() => None,
-                Skip::Base => Some(ordinal as u16),
-            })
+            .filter_map(|(ordinal, c)| (!skip.omits(c)).then_some(ordinal as u16))
             .collect();
         ImageMap::new(column_of_slot)
     }
