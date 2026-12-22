@@ -181,7 +181,7 @@ enum NoKey {
     Refused(String),
 }
 
-fn no_key(view: &str, layout: &Layout, rule: &KeyRule) -> NoKey {
+fn no_key(view: &str, rule: &KeyRule) -> NoKey {
     let Some(setting) = rule.required_by else {
         return NoKey::Plain;
     };
@@ -193,26 +193,37 @@ fn no_key(view: &str, layout: &Layout, rule: &KeyRule) -> NoKey {
     // https://dev.mysql.com/doc/refman/8.4/en/create-table-gipks.html): while GIPK is enabled a
     // table cannot have a column named `my_row_id` without an explicit primary key; with
     // `sql_require_primary_key=ON` the server gives ERROR 3750 (HY000), "Unable to create or change
-    // a table without a primary key". The fixed-name refusal below is therefore the server's rule,
-    // not a layout heuristic: the server decides this collision by that fixed name.
+    // a table without a primary key". lazyview does not decide that collision from the layout: it
+    // sends the CREATE and reports the server's refusal as this view's one ERROR.
     match rule.gipk {
         None => NoKey::Refused(format!(
             "{lead}, and this server cannot add its own (it has no {GIPK_VAR}, MySQL 8.0.30 and \
              later): the view is not built on this target; give it a key: {HOW_TO_KEY}"
         )),
-        Some(_)
-            if layout
-                .cols
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(GIPK_COLUMN)) =>
-        {
-            NoKey::Refused(format!(
-                "{lead}; the server's generated invisible primary key would give it one, but the \
-                 view has a column named `{GIPK_COLUMN}`, the name of that key: the view is not \
-                 built on this target; rename the column, or give the view a key: {HOW_TO_KEY}"
-            ))
-        }
         Some(on) => NoKey::Gipk { set: !on },
+    }
+}
+
+/// Keep the server's `ERROR 3750` refusal of a key-requiring `CREATE` in the engine's one-ERROR
+/// refusal path. The server, not a layout name check, made that decision; other errors retain
+/// their existing retry behaviour.
+fn server_key_refusal(view: &str, rule: &KeyRule, e: anyhow::Error) -> anyhow::Error {
+    let refused = rule.required_by.is_some()
+        && e.chain().any(|c| {
+            matches!(
+                c.downcast_ref::<mysql_async::Error>(),
+                Some(mysql_async::Error::Server(s)) if s.code == 3750
+            )
+        });
+    if refused {
+        KeyRefused(format!(
+            "the view `{view}` has no primary key of its own, and this target requires one \
+             ({}); the server refused the CREATE: {e:#}",
+            rule.required_by.unwrap_or("a primary key is required")
+        ))
+        .into()
+    } else {
+        e
     }
 }
 
@@ -446,8 +457,8 @@ pub(crate) fn row_key_collision(layout: &Layout, e: &anyhow::Error) -> bool {
 /// index. The statement is deliberately one explicit migration: startup must never answer this
 /// condition by starting a build of an incremental view.
 fn missing_primary_key(schema: &str, table: &str, rule: &KeyRule) -> KeyRefused {
-    // Keep the common case copyable exactly as the owner stated it; quote unusual identifiers so
-    // the advice remains valid for a view whose name is not a bare SQL identifier.
+    // The ALTER text is lv-super's ruling of 2026-12-22; quote unusual identifiers so the advice
+    // remains valid for a view whose name is not a bare SQL identifier.
     let ident = |name: &str| {
         if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             name.to_string()
@@ -636,16 +647,7 @@ pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> 
     // the table's FIRST column and no column of the layout: the layout is the columns after it.
     // Identify it by COLUMNS.EXTRA plus STATISTICS, never by name + type alone.
     let existing = match existing.split_first() {
-        Some((first, rest))
-            if is_server_gipk(first)
-                && !unit_primary(layout)
-                && layout
-                    .cols
-                    .first()
-                    .is_none_or(|c| !c.name.eq_ignore_ascii_case(GIPK_COLUMN)) =>
-        {
-            rest
-        }
+        Some((first, rest)) if is_server_gipk(first) && !unit_primary(layout) => rest,
         _ => existing,
     };
     layout.cols.len() == existing.len()
@@ -710,10 +712,11 @@ pub(crate) async fn create_shadow_marked(
         return create_shadow(conn, schema, name, layout, marker, metrics).await;
     }
     let rule = key_rule(conn).await?;
-    match no_key(name, layout, &rule) {
-        NoKey::Plain | NoKey::Gipk { set: false } => {
-            create_shadow(conn, schema, name, layout, marker, metrics).await
-        }
+    match no_key(name, &rule) {
+        NoKey::Plain => create_shadow(conn, schema, name, layout, marker, metrics).await,
+        NoKey::Gipk { set: false } => create_shadow(conn, schema, name, layout, marker, metrics)
+            .await
+            .map_err(|e| server_key_refusal(name, &rule, e)),
         NoKey::Refused(why) => Err(KeyRefused(why).into()),
         NoKey::Gipk { set: true } => {
             // The server's key for this table only: ON for its `CREATE`, OFF again after it, on
@@ -736,7 +739,7 @@ pub(crate) async fn create_shadow_marked(
             let off = conn
                 .query_drop(format!("SET SESSION {GIPK_VAR} = OFF"))
                 .await;
-            let shadow = created?;
+            let shadow = created.map_err(|e| server_key_refusal(name, &rule, e))?;
             off?;
             Ok(shadow)
         }
@@ -1209,11 +1212,10 @@ mod tests {
             "a server that hides its key from information_schema"
         );
 
-        let keyless = layout(vec![col("doc", "json", "json")], 1, vec![0], false);
-        assert_eq!(no_key("v", &keyless, &plain), NoKey::Plain);
-        assert_eq!(no_key("v", &keyless, &required), NoKey::Gipk { set: true });
-        assert_eq!(no_key("v", &keyless, &on), NoKey::Gipk { set: false });
-        let NoKey::Refused(why) = no_key("v_join", &keyless, &maria) else {
+        assert_eq!(no_key("v", &plain), NoKey::Plain);
+        assert_eq!(no_key("v", &required), NoKey::Gipk { set: true });
+        assert_eq!(no_key("v", &on), NoKey::Gipk { set: false });
+        let NoKey::Refused(why) = no_key("v_join", &maria) else {
             panic!("a server without its own key refuses the view")
         };
         assert!(
@@ -1222,11 +1224,16 @@ mod tests {
                 && why.contains(HOW_TO_KEY),
             "{why}"
         );
+        // The layout's names are opaque here: the server gets to decide a collision.
         let clash = layout(vec![col(GIPK_COLUMN, "int", "int")], 1, vec![0], false);
-        let NoKey::Refused(why) = no_key("v", &clash, &required) else {
-            panic!("a column named like the server's key cannot take it")
-        };
-        assert!(why.contains("`my_row_id`"), "{why}");
+        assert_eq!(no_key("v", &required), NoKey::Gipk { set: true });
+        assert!(!unit_primary(&clash));
+
+        let refused = server_key_refusal("v", &required, server_err(3750).into());
+        assert!(crate::target::is_key_refused(&refused));
+        assert!(format!("{refused:#}").contains("`v`"));
+        let retry = server_key_refusal("v", &required, server_err(1205).into());
+        assert!(!crate::target::is_key_refused(&retry));
 
         let denied = gipk_denied(
             "v_join",

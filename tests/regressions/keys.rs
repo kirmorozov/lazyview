@@ -75,6 +75,128 @@ fn reg_required_primary_key_server_key_or_one_refusal() {
     });
 }
 
+/// On MySQL 8.4, a keyless view whose own column is aliased `my_row_id` is refused by the
+/// server's GIPK rule, not by a name check in lazyview. The other keyless view in the same
+/// configuration gets the server key and converges; the refused view says one ERROR and is not
+/// retried while the engine carries on.
+#[test]
+fn reg_gipk_name_collision_is_one_server_refusal() {
+    scenario("reg_gipk_name_collision", |ctx| async move {
+        if !opted_in(OPT_IN) {
+            ctx.skip(&format!(
+                "changes GLOBAL key requirements; set {OPT_IN}=1 to run it"
+            ));
+            return Ok(());
+        }
+        let db = ctx.new_db("reg_gipk_collision").await?;
+        let mut admin = db.conn().await?;
+        let vars: Vec<(String, String)> = typed_rows(
+            &mut admin,
+            "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('sql_require_primary_key', \
+             'sql_generate_invisible_primary_key')",
+        )
+        .await?;
+        let has = |n: &str| vars.iter().any(|(v, _)| v.eq_ignore_ascii_case(n));
+        if !has("sql_require_primary_key") || !has("sql_generate_invisible_primary_key") {
+            ctx.skip("this collision leg needs MySQL's GIPK and sql_require_primary_key");
+            return Ok(());
+        }
+        let mut globals = Globals::set(
+            &mut admin,
+            &db.dsn,
+            &[
+                ("sql_require_primary_key", "ON"),
+                ("sql_generate_invisible_primary_key", "ON"),
+            ],
+        )
+        .await?;
+        let outcome = async {
+            exec_all(&mut admin, &recovery::neutral_ddl()).await?;
+            let seed = recovery::seed_statements(ctx.sub_seed("seed"), 8);
+            exec_all(&mut admin, &seed).await?;
+            ensure_lazyview_table(&mut admin).await?;
+            let collision = recovery::View {
+                spec: ViewSpec::new(
+                    "v_gipk_name",
+                    Kind::Incremental,
+                    "SELECT i.id AS my_row_id, e.name AS name, l.tag AS tag, i.price AS price \
+                     FROM items i JOIN entities e ON e.id = i.entity_id \
+                     JOIN links l ON l.item_id = i.id",
+                ),
+                cols: vec!["my_row_id", "name", "tag", "price"],
+            };
+            let other = recovery::View {
+                spec: ViewSpec::new(
+                    "v_join",
+                    Kind::Incremental,
+                    "SELECT i.id AS id, e.name AS name, l.tag AS tag, i.price AS price \
+                     FROM items i JOIN entities e ON e.id = i.entity_id \
+                     JOIN links l ON l.item_id = i.id",
+                ),
+                cols: vec!["id", "name", "tag", "price"],
+            };
+            let specs = recovery::specs(&[collision.clone(), other.clone()]);
+            add_views(&mut admin, &specs).await?;
+
+            let mut eng = ctx.start_engine(&db, &[])?;
+            let mut c = db.conn().await?;
+            let row = wait_state(&mut c, &mut eng, "v_gipk_name", "error", t_ready()).await?;
+            wait_ready(&mut c, &mut eng, &["v_join"], t_ready()).await?;
+            let why = row.last_error.unwrap_or_default();
+            ensure!(
+                why.contains("`v_gipk_name`"),
+                "the server refusal does not name the view: {why}"
+            );
+            ensure!(
+                carries_server_error(&why, "3750"),
+                "the refusal is not the server's key-requirement error: {why}"
+            );
+            let said = lines(&eng.log_path, "ERROR", "v_gipk_name", "3750")?;
+            ensure!(
+                said.len() == 1,
+                "want one server refusal ERROR for v_gipk_name, got {said:#?}"
+            );
+
+            // A later write must not cause another build or another ERROR; the healthy view still
+            // catches up and remains exact.
+            let mut sc = db.conn().await?;
+            exec_all(
+                &mut sc,
+                &[
+                    "INSERT INTO items (id, entity_id, qty, price) VALUES (11000, 1, 20, '1.00')",
+                    "INSERT INTO links (id, item_id, tag) VALUES (11000, 11000, 'tx')",
+                ],
+            )
+            .await?;
+            eng.wait_caught_up(&mut sc, t_catchup()).await?;
+            recovery::assert_views_exact(&db, std::slice::from_ref(&other)).await?;
+            let said = lines(&eng.log_path, "ERROR", "v_gipk_name", "3750")?;
+            ensure!(
+                said.len() == 1,
+                "the refused view was retried: {said:#?}"
+            );
+            let states: Vec<(String, String)> = typed_rows(
+                &mut c,
+                "SELECT CAST(`name` AS CHAR), CAST(`state` AS CHAR) FROM _lazyview_state ORDER BY 1",
+            )
+            .await?;
+            ensure!(
+                states
+                    == [
+                        ("v_gipk_name".to_string(), "error".to_string()),
+                        ("v_join".to_string(), "ready".to_string()),
+                    ],
+                "the collision did not stay isolated: {states:?}"
+            );
+            eng.stop().await?;
+            Ok(())
+        }
+        .await;
+        let restored = globals.restore(&mut admin).await;
+        outcome.and(restored)
+    });
+}
+
 /// An existing keyless table is not a reason to rebuild an incremental view at startup. Build the
 /// neutral set with the key requirement off, then turn it on and restart: v_join must be refused
 /// with the operator's explicit migration, the keyed views must resume, and no build may start.
