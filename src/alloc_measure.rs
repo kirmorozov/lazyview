@@ -128,12 +128,14 @@ const BASELINE_TAKE_TUPLES: usize = 135; // measured on origin/main a9f03c1: the
                                          // plus a `Box<[Datum]>` and a `Bytes` payload per id
 const AFTER_TAKE_TUPLES: usize = 0;
 
-/// The partial paths (`n` below the space's size) keep their copies: the `pop_smallest` `Vec`,
-/// and the intermediate `Vec<Tuple>` the set forces (dropping the latter needs mutation while
-/// iterating, which would change when the ids leave the set). Both still measure what they measured
-/// before the change, 7 and 70: pinned here so that stays true.
+/// The partial paths (`n` below the space's size): the integer one keeps its `pop_smallest` `Vec`
+/// (7 allocations); the tuple one moved to `extract_if`, which drains the ids out without cloning
+/// them — an `ExtractIf` dropped before it is exhausted retains the rest, so the set loses exactly
+/// the taken ids. The tuple partial path now costs 1 allocation (the `out.keys.reserve(k)`), down
+/// from 70: the intermediate `Vec<Tuple>` and the per-id clone + re-insert are gone. Pinned here
+/// so that stays true.
 const BASELINE_TAKE_PARTIAL_INTS: usize = 7; // measured on origin/main a9f03c1
-const BASELINE_TAKE_PARTIAL_TUPLES: usize = 70; // measured on origin/main a9f03c1
+const BASELINE_TAKE_PARTIAL_TUPLES: usize = 1; // extract_if: the reserve(k) only, was 70 (clone + re-insert per id)
 
 // The reductions themselves, checked at compile time: a change that stops these paths from being
 // cheaper than the unmodified code fails to build, not just to run.
@@ -251,17 +253,17 @@ fn take_partial_tuples_keeps_its_cost() {
     let mut set = tuples(N);
     let (out, n) = count(|| black_box(set.take(N / 2)));
     assert!(
-        n >= N / 2,
-        "the partial tuple path still clones each id out and back in, got {n}"
-    );
-    assert!(
         n <= BASELINE_TAKE_PARTIAL_TUPLES,
         "IdSet::take {}/{} tuples: {n} allocations regressed against the baseline {}",
         N / 2,
         N,
         BASELINE_TAKE_PARTIAL_TUPLES,
     );
-    report("IdSet::take half of the tuples", n, "70");
+    report(
+        "IdSet::take half of the tuples",
+        n,
+        "1 (the reserve, was 70: clone + re-insert per id)",
+    );
     assert_eq!(out.keys.len(), N / 2);
     assert_eq!(set.keys.len(), N / 2);
     let mut left = out.keys.clone();

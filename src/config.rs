@@ -503,7 +503,11 @@ pub struct Config {
     /// Wait before reading sources when no GTID fence is available (binlog events can arrive
     /// before their transaction is visible to readers).
     pub visibility_delay: Duration,
-    /// How often the binlog position is persisted when nothing else is written.
+    /// How often the binlog position is persisted while changes that a view reads are flowing
+    /// (and while the status row owes a set rewrite). A stream that touches no table any view
+    /// reads does not arm a save at all (#853: two instances on one server must not answer each
+    /// other's saves with saves of their own); the backstop save for such a position move runs
+    /// on the longer idle cadence of `crate::engine::lag::idle_save_interval`.
     pub position_persist_interval: Duration,
     /// HTTP health/metrics endpoint (`/healthz`, `/readyz`, `/metrics`); None = disabled.
     pub health_addr: Option<std::net::SocketAddr>,

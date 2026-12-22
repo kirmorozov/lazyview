@@ -599,6 +599,17 @@ impl Engine {
                 todo.push((s.def_id, !upstream));
             }
         }
+        // #853: a DDL over a table some view reads is a change a view reads — the one place the
+        // statement (QUERY) event's meaning for the position save is decided, reusing the very
+        // `todo` the re-plan itself turns on (a live, building or wanted view matched), so the
+        // save's arm and the rebuild's trigger cannot drift. A DDL over nothing a view reads
+        // (another deployment's schema on a shared server is the common case) arms nothing: the
+        // `Item::Statement` arm's old unconditional `persist_needed = true` made every such
+        // statement — every neighbor's CREATE TABLE — force a save at the persist cadence, which
+        // is the same loop as #853 seen through DDL instead of rows.
+        if !todo.is_empty() {
+            self.txn_view_seen = true;
+        }
         for (id, freeze) in todo {
             // A schema change that keeps every row: the same reads swap in place. Anything else
             // (a table swapped in or rows removed) rebuilds online. The `?` on `swap_in_place`

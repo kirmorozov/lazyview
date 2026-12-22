@@ -10,6 +10,8 @@ mod catchup;
 mod common;
 #[path = "regressions/full_mode.rs"]
 mod full_mode;
+#[path = "regressions/idle.rs"]
+mod idle;
 #[path = "regressions/joins.rs"]
 mod joins;
 #[path = "regressions/json.rs"]
