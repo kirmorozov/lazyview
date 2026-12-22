@@ -1197,10 +1197,13 @@ fn m2_lost_answer_ends_the_statement() {
         let (db, views) = setup(&ctx, "rec_m2la", seed, true).await?;
         let meta_link = recovery::SilentLink::start(&db).await?;
         let meta_dsn = meta_link.dsn(&db)?;
-        // The lock gets its own link, not the meta link: with `LAZYVIEW_TEST_LOCK_DSN` unset the
-        // lock falls back to the meta DSN (src/config.rs test_lock_dsn), so its beats would ride
-        // the same SilentLink the quiet_for witness measures and the link would never fall quiet.
-        // A lock_link of its own (the sigstop_takeover shape) keeps the beats off the meta link.
+        // The lock rides a link of its own (the sigstop_takeover shape). With
+        // `LAZYVIEW_TEST_LOCK_DSN` unset it falls back to the meta DSN (src/config.rs
+        // test_lock_dsn), and its beats, one per `LAZYVIEW_LOCK_HEARTBEAT_MS` (1 s), left the meta
+        // link silent for `2 * T_SAVE` only in timer slack: the quiet_for below was a geometric
+        // wait (#953). The meta link now carries the control-store statements alone, and the lock
+        // stays healthy through the silence, so the #852 deadline is the only thing that ends the
+        // hold.
         let lock_link = recovery::SilentLink::start(&db).await?;
         let lock_dsn = lock_link.dsn(&db)?;
         // The statement bound is dialed to 5 s: it is the engine's own answer deadline for the
@@ -1328,10 +1331,11 @@ fn m2_lost_answer_ends_the_statement() {
         // second backlog (the saved position proves it read past it, and the save follows the
         // refreshes), so the comparison is exact — no lost and no duplicated row.
         recovery::assert_views_exact(&db, &views).await?;
-        // Both links silent before the stop: the engine's last save cannot hang on a link that
-        // still forwards, and the lock's beats fail at once so the lease is not waited out.
-        lock_link.silence();
-        e.stop()?;
+        // The links are tasks of this runtime and carry the engine's shutdown (its last save, the
+        // lock's release). `stop` blocks its thread until the exit; on a runtime worker that
+        // stalled the links (the last save went unanswered to its 5 s deadline), so it runs under
+        // `block_in_place`.
+        tokio::task::block_in_place(|| e.stop())?;
         Ok(())
     });
 }
