@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 /// [`Engine::full_due`] over one slot and the configured `interval`, without the rest of the
 /// engine: the one formula of the refresh slot, which the flush waits for and the position
-/// watchdog excuses ([`crate::engine::lag::a_refresh_slot_is_coming`], #920).
+/// watchdog excuses ([`crate::engine::lag::refresh_slot_coming_of_slot`], #920).
 pub(super) fn full_due_of(s: &Slot, interval: Duration) -> Option<Instant> {
     s.last_full.map(|t| t + interval)
 }
@@ -24,7 +24,7 @@ pub(super) fn full_due_of(s: &Slot, interval: Duration) -> Option<Instant> {
 /// (#923 round 2): a full-mode view whose whole read is owed (`dirty.all`), or any view whose
 /// affected rows are unknown after a source DDL (`dirty.rebuild`). ONE predicate, read by the
 /// flush when it schedules the wake (`flush_due`) and by the position watchdog when it excuses
-/// the still position ([`crate::engine::lag::a_refresh_slot_is_coming`]), so the two can never
+/// the still position ([`crate::engine::lag::refresh_slot_coming_of_slot`]), so the two can never
 /// disagree about which views the slot defers.
 pub(super) fn waits_for_refresh_slot(l: &Version) -> bool {
     l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)))
