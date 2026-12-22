@@ -3,6 +3,7 @@ use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
+use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
     kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
@@ -625,14 +626,21 @@ impl Engine {
         }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
-            note_target_write_err(&self.targets, &self.metrics, t, e);
-            if supervisor::is_target_lost(e) {
+            if is_leader_hold(e) {
+                // #580: this instance's own leadership gate refused the write, so the target failed
+                // nothing: it is owed the units ([`first_failure`] starts no failure for it), and
+                // neither the target's error counters nor its outage hear of it.
+                debug!(view = %name, target = %t,
+                       "write held by the leadership lock: {e:#}; the target is owed it");
+            } else if supervisor::is_target_lost(e) {
+                note_target_write_err(&self.targets, &self.metrics, t, e);
                 // Said once for the target when this flush ends ([`Engine::report_outages`]).
                 debug!(view = %name, target = %t, "write failed: {e:#}; retrying");
                 if let Some(x) = self.targets.get_mut(t) {
                     x.outage.lost(s.def_id, e);
                 }
             } else {
+                note_target_write_err(&self.targets, &self.metrics, t, e);
                 warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
             }
             l.behind.remove(t.as_str());
@@ -788,7 +796,11 @@ impl Engine {
                 );
                 s.retry_at = Some(Instant::now() + delay);
                 Metrics::add(&self.metrics.refresh_errors, 1);
-                warn!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                if read::is_read_position_refused(&e) {
+                    debug!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                } else {
+                    warn!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                }
                 if n == REFRESH_ERROR_SHOWN_AFTER {
                     let msg = format!(
                         "refresh failed {n} times in a row, retrying with backoff (the table is stale \
@@ -1076,7 +1088,7 @@ impl Engine {
             self.read_barrier().await?;
             let rows = self
                 .src
-                .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
+                .read_source(plan, layout, None, &self.metrics, fresh)
                 .await?;
             // The one whole read not bounded by the shape that asked for it: a global aggregate is
             // one row and says nothing, a window whose windows share no PARTITION BY is the size of
@@ -1229,9 +1241,7 @@ impl Engine {
                 // the whole read is the sweep's fallback, so it pays the same liveness price.
                 let rows = self
                     .src
-                    .run(async |c| {
-                        mv::read_source(c, plan, layout, None, &self.metrics, fresh).await
-                    })
+                    .read_source(plan, layout, None, &self.metrics, fresh)
                     .await?;
                 work.source_queries += 1;
                 // Converted once for the chunk and shared by every target of it (`Prepared` is
@@ -1333,9 +1343,7 @@ impl Engine {
             let fresh = self.caps.fresh_snapshot;
             let rows = self
                 .src
-                .run(async |c| {
-                    mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh).await
-                })
+                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                 .await?;
             work.source_queries += 1;
             // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).
@@ -1663,6 +1671,26 @@ impl Engine {
         } else {
             None
         };
+        // #580: the flush asked the leadership gate once before this write (`Engine::flush`); this
+        // write asks it again before it connects and reads the target's old rows, and every
+        // statement of it asks once more (`mv::Gate`), through the predicate the supervisor's write
+        // ops use, which reads the lease's deadline from the clock. The first ask is the supervised
+        // op's `admit_write`: a write the gate refuses issues no statement at all, read or write, and
+        // its refusal is a `LeaderHold`, never the target's failure (`lag::first_failure`). The others
+        // stop a flush frozen in its read of the view or between its statements, which wakes with
+        // the gate already closed, before the beat task has run. One receiver clone per chunk and
+        // target, then a `watch` borrow and a clock read per ask: no round trip.
+        let leader = super::LeaderWriteGate {
+            state: self.leader_state.clone(),
+        };
+        let check = || supervisor::LeaderGate::check(&leader, t);
+        if let Err(e) = check() {
+            if let Some(s) = otel_write.as_mut() {
+                s.fail("held");
+            }
+            return Err(e.context(format!("target {t}")));
+        }
+        let gate = mv::Gate::new(&check);
         if let Err(e) = self.target_conn(t).await.map(|_| ()) {
             if let Some(s) = otel_write.as_mut() {
                 s.fail("connect");
@@ -1678,7 +1706,7 @@ impl Engine {
             .expect("target_conn filled the write settings with the connection");
         let r = match tokio::time::timeout(
             timeout,
-            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics),
+            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics, gate),
         )
         .await
         {

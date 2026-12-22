@@ -1018,6 +1018,158 @@ fn m2_touch_refreshed_matches_no_row() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// M2c — the freeze INSIDE an admitted write op (#580). A write op asks the write gate twice before
+// its first statement (`Endpoint::admit_write`, then again once its connection is known), reads the
+// view's rows of its chunk (`mv::read_old`), diffs them against the source's and writes the
+// difference. A freeze that falls between that gate and the statements wakes the op with its read
+// answered and its writes still to issue, after the replacement took the lease and before the woken
+// beat can say so: with the lock link silent (as in M2) the beat waits out its whole bound, and the
+// zombie fence only runs after it. A gate asked per statement, on the lease's own clock, is the only
+// thing that can stop that op.
+//
+// The shape is placed, not raced (the gate-tests style). The test holds the view table
+// (`LOCK TABLES … WRITE`). One source change sends the flush's op for `v_items` into `read_old`,
+// where it waits for that lock, and the process list shows when it does. Then: the freeze; the
+// release, which answers the read into the frozen process's socket; a newer change of the same row,
+// which the replacement applies once it holds the lease; and the wake. Before #580's fix the woken op
+// upserts the row it read before the freeze over the replacement's newer one, and the view keeps
+// that stale row: nothing the replacement reads afterwards changes it back.
+// ---------------------------------------------------------------------------------------------
+
+/// The `qty` of `v_items` row `id`, as the view holds it (`None`: no such row).
+async fn m2c_qty(c: &mut mysql_async::Conn, id: i64) -> Result<Option<String>> {
+    scalar(c, &format!("SELECT qty FROM v_items WHERE id = {id}")).await
+}
+
+#[test]
+fn m2_sigstop_inside_an_admitted_write_op() {
+    scenario("m2_sigstop_inside_an_admitted_write_op", |ctx| async move {
+        let seed = ctx.sub_seed("m2c");
+        let (db, views) = setup(&ctx, "rec_m2c", seed, true).await?;
+        // The one row the scenario moves, from the bursts' id space: no seeded row and no burst
+        // shares it.
+        let id = BURST_SEQ.fetch_add(1, Ordering::SeqCst);
+        // Only the lock session runs over a link. Once the link is silent, the woken beat hears
+        // nothing for its whole bound, so the zombie fence, which runs when the beat gives up,
+        // cannot be what stops the woken op.
+        let lock_link = recovery::SilentLink::start(&db).await?;
+        let lock_dsn = lock_link.dsn(&db)?;
+        // The held op must not end on its own: it waits for the test's lock and then sleeps through
+        // the freeze and the takeover, so its statement bound has to outlast both (gate-tests rule).
+        let mut old = EngineProc::start(
+            &ctx,
+            &db,
+            &engine_env(&[
+                ("LAZYVIEW_TEST_LOCK_DSN", &lock_dsn),
+                ("LAZYVIEW_TARGET_TIMEOUT_MS", "300000"),
+            ]),
+        )
+        .await?;
+        old.wait_streaming(T_STREAM).await?;
+        old.wait_ready(T_BOOT).await?;
+        let mut c = db.conn().await?;
+        // The row is live in `v_items` (qty > 10) before anything is held.
+        exec(
+            &mut c,
+            &format!("INSERT INTO items (id, entity_id, qty, price) VALUES ({id}, 1, 20, '1.00')"),
+        )
+        .await?;
+        let at = server_position(&mut c).await?;
+        recovery::wait_kill_point(&old, KillPoint::Steady, &at, &None, T_STREAM).await?;
+        ensure!(
+            m2c_qty(&mut c, id).await?.as_deref() == Some("20"),
+            "the old instance did not apply the row before the hold"
+        );
+
+        // The op, admitted and held inside its read of the view.
+        let held = recovery::hold_writer_lock(&db, "v_items").await?;
+        exec(
+            &mut c,
+            &format!("UPDATE items SET qty = 21 WHERE id = {id}"),
+        )
+        .await?;
+        let reading = format!(
+            "INFO LIKE 'SELECT %' AND INFO LIKE '%`{}`.`v_items`%' AND STATE LIKE '%metadata lock%'",
+            db.name
+        );
+        wait_until(
+            "the flush's op for v_items to wait inside its read of the view",
+            T_STREAM,
+            || {
+                let (db, reading) = (&db, &reading);
+                async move {
+                    let mut w = db.conn().await?;
+                    let ids = session_ids(&mut w, reading).await?;
+                    w.disconnect().await.ok();
+                    Ok(!ids.is_empty())
+                }
+            },
+        )
+        .await?;
+        // The beat is between two answers: the link has carried nothing for a while, so the freeze
+        // does not cut a beat in two (a beat cut in two could fail at once on the wake).
+        lock_link
+            .quiet_for(Duration::from_millis(200), T_STREAM)
+            .await?;
+        old.freeze()?;
+        recovery::wait_frozen(old.pid(), Duration::from_secs(5)).await?;
+        lock_link.silence();
+        // The read is answered now, into a process that cannot read it.
+        recovery::release(held).await;
+        // The newest value of the row: the replacement's to apply once it holds the lease.
+        exec(
+            &mut c,
+            &format!("UPDATE items SET qty = 22 WHERE id = {id}"),
+        )
+        .await?;
+        let mut next = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+        next.wait_scrape(T_BOOT, "the replacement to stand by", |s| {
+            s.gauge("standby") == 1.0
+        })
+        .await?;
+        recovery::recover(&mut next, &db, T_STREAM).await?;
+        ensure!(
+            m2c_qty(&mut c, id).await?.as_deref() == Some("22"),
+            "the replacement did not apply the newest value before the wake"
+        );
+        recovery::assert_views_exact(&db, &views).await?;
+
+        // The wake. The op's read is answered, its diff (21 over 20) is due, and the replacement's
+        // 22 is the row the view must keep.
+        let woken_at = Instant::now();
+        old.resume()?;
+        let pid = old.pid();
+        let left = wait_until("the woken instance to leave", T_LEAVE, || {
+            let gone = !engineproc::pid_alive(pid);
+            async move { Ok(gone) }
+        })
+        .await
+        .is_ok();
+        kill_or_gone(&mut old);
+        old.wait_exit(Duration::from_secs(5))?;
+        let now = m2c_qty(&mut c, id).await?;
+        recovery::measured(format!(
+            "M2c woken instance: {} {:.2?} after the wake; v_items row {id} holds qty {now:?} \
+             (the replacement wrote 22, the frozen op had read the row before it and owed 21)",
+            if left { "left on its own" } else { "killed" },
+            woken_at.elapsed()
+        ));
+        ensure!(
+            now.as_deref() == Some("22"),
+            "#580: the woken instance wrote its frozen op's row over the replacement's after the \
+             lease moved: v_items row {id} holds qty {now:?}, the source and the replacement say 22; \
+             the op was admitted before the freeze and its write statement was issued on the wake, \
+             before its beat (silent for a whole bound) could fence it; old log tail:\n{}",
+            old.log_tail(40)
+        );
+        recovery::assert_views_exact(&db, &views).await?;
+        c.disconnect().await.ok();
+        next.stop()?;
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
 // M2b — the lost answer (#852): a control-store statement whose own answer is lost must not hold
 // the engine while the server answers everyone else. The liveness rule of #542 asks the endpoint
 // whether **it** answers — a fresh connect every `LAZYVIEW_TARGET_TIMEOUT_MS` — and never whether
@@ -1045,6 +1197,15 @@ fn m2_lost_answer_ends_the_statement() {
         let (db, views) = setup(&ctx, "rec_m2la", seed, true).await?;
         let meta_link = recovery::SilentLink::start(&db).await?;
         let meta_dsn = meta_link.dsn(&db)?;
+        // The lock rides a link of its own (the sigstop_takeover shape). With
+        // `LAZYVIEW_TEST_LOCK_DSN` unset it falls back to the meta DSN (src/config.rs
+        // test_lock_dsn), and its beats, one per `LAZYVIEW_LOCK_HEARTBEAT_MS` (1 s), left the meta
+        // link silent for `2 * T_SAVE` only in timer slack: the quiet_for below was a geometric
+        // wait (#953). The meta link now carries the control-store statements alone, and the lock
+        // stays healthy through the silence, so the #852 deadline is the only thing that ends the
+        // hold.
+        let lock_link = recovery::SilentLink::start(&db).await?;
+        let lock_dsn = lock_link.dsn(&db)?;
         // The statement bound is dialed to 5 s: it is the engine's own answer deadline for the
         // control store (#852), so the recovery below is measured against the bound that must
         // end the wait, not a guessed window. A healthy store answers these small statements in
@@ -1054,6 +1215,7 @@ fn m2_lost_answer_ends_the_statement() {
             &db,
             &engine_env(&[
                 ("LAZYVIEW_TEST_META_DSN", &meta_dsn),
+                ("LAZYVIEW_TEST_LOCK_DSN", &lock_dsn),
                 ("LAZYVIEW_TARGET_TIMEOUT_MS", "5000"),
             ]),
         )
@@ -1169,7 +1331,11 @@ fn m2_lost_answer_ends_the_statement() {
         // second backlog (the saved position proves it read past it, and the save follows the
         // refreshes), so the comparison is exact — no lost and no duplicated row.
         recovery::assert_views_exact(&db, &views).await?;
-        e.stop()?;
+        // The links are tasks of this runtime and carry the engine's shutdown (its last save, the
+        // lock's release). `stop` blocks its thread until the exit; on a runtime worker that
+        // stalled the links (the last save went unanswered to its 5 s deadline), so it runs under
+        // `block_in_place`.
+        tokio::task::block_in_place(|| e.stop())?;
         Ok(())
     });
 }

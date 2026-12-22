@@ -152,6 +152,16 @@ impl Engine {
         self.metrics.snapshot()
     }
 
+    /// Consecutive position refusals of one registered read endpoint, for #591's gauge assertion.
+    /// `None` means this engine has no read endpoint with that `host:port` label.
+    pub fn read_refused(&self, endpoint: &str) -> Option<u64> {
+        self.metrics
+            .read_endpoints()
+            .into_iter()
+            .find(|(registered, _)| registered == endpoint)
+            .map(|(_, count)| count)
+    }
+
     pub fn applied(&self) -> Option<Position> {
         self.metrics.applied()
     }

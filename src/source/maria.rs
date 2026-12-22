@@ -711,6 +711,20 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
         // plan supports.
         return Ok(());
     }
+    // Strict mode on: with `gtid_strict_mode = OFF` MariaDB lets the node take direct
+    // non-transactional writes that carry no GTID, so a satisfied `MASTER_GTID_WAIT` can still
+    // miss rows — a silent-divergence hazard. The MySQL family's pre-flight refuses `gtid_mode
+    // != ON` with the same consequence (one ERROR line, the run stops); this is its MariaDB
+    // sibling, in the wait refusals' own words.
+    let strict = mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.gtid_strict_mode AS CHAR)").await?;
+    if strict.as_deref() != Some("ON") {
+        bail!(
+            "the read endpoint is refused: gtid_strict_mode is {} (must be ON) — a replica \
+             without strict GTID mode cannot be fenced exactly; unset {setting} or enable \
+             gtid_strict_mode on the reader",
+            strict.as_deref().unwrap_or("<absent>")
+        );
+    }
     // The wait itself, with timeout 0 (§6.3): function existence, grants and the GTID state all
     // answer through it in the server's own words. `0-0-0` in the node's own domain id is
     // trivially executed, so a healthy node answers 0.

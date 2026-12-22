@@ -2457,8 +2457,15 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
             "the engine saved no position to measure"
         );
 
-        let (groups, saved, server_bytes) =
-            fragment_gtid_stream(&mut c, &instance, maria, "lc_noise", 70_000).await?;
+        let (groups, saved, server_bytes) = fragment_gtid_stream(
+            &mut c,
+            &instance,
+            maria,
+            "lc_noise",
+            70_000,
+            Some("UPDATE entities SET status = IF(status = 'arm', 'disarm', 'arm') WHERE id = 10"),
+        )
+        .await?;
         ctx.log(format!(
             "fragmented the server's GTID stream with {groups} transactions: the row holds a \
              {saved}-byte cursor, and the server's own set text is {server_bytes} bytes"

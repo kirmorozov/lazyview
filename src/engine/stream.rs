@@ -630,18 +630,20 @@ impl Engine {
                 };
             }
             if gtid.is_some() && !self.xa_gap_no_gtid_dump && self.flavor.is_mysql_family() {
-                let read = self.on_stream(async |c| binlog::gtid_state(c).await).await;
-                let purged_ok = match &read {
+                let read = self.stream_role().gtid_state().await;
+                let read_ok = read.is_ok();
+                let purged_ok = match read {
                     Ok(st) => {
                         let purged =
                             source::parse_set(self.flavor, st.purged.as_deref().unwrap_or(""));
                         mysql::gtid_subset(&purged, &self.executed)
                     }
+                    Err(e) if self.stream_is_postgres() => return Err(e),
                     // Cannot ask, cannot anchor: a set checked against nothing is no check.
                     Err(_) => false,
                 };
                 if !purged_ok {
-                    let why = if read.is_ok() {
+                    let why = if read_ok {
                         "the server has purged a transaction the set does not name"
                     } else {
                         "the server's purged set could not be read"
@@ -649,7 +651,7 @@ impl Engine {
                     held_back = Some(why);
                     gtid = None;
                     // Known, not guessed: the same end as a refused dump, reached without asking.
-                    if read.is_ok() && !self.foreign_start {
+                    if read_ok && !self.foreign_start {
                         if let Err(e) = self.leave_set_for_position(why).await {
                             debug!("the consumed set could not be read again yet: {e:#}");
                         }
@@ -673,11 +675,12 @@ impl Engine {
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only, and only for the flavor whose answer needs it.)
             if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
-                let unnamed = match self.on_stream(async |c| binlog::gtid_state(c).await).await {
+                let unnamed = match self.stream_role().gtid_state().await {
                     Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
                     ),
+                    Err(e) if self.stream_is_postgres() => return Err(e),
                     // Cannot ask, cannot anchor: a state checked against nothing is no check.
                     Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
                 };
@@ -1150,6 +1153,7 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
+            self.txn_view_seen = false;
             // Its GTID is read again with it, and no commit of this round proved it: kept, it
             // would join the consumed set at the next boundary of any kind, and that need not be
             // the transaction's own commit. #925: MariaDB's GTID dump sends an INCIDENT from
@@ -1235,20 +1239,24 @@ impl Engine {
 
     /// Whether the saved cursor (where the next start resumes) is verifiably no longer served
     /// by the source: a lost slot. A failed question counts as not lost.
-    pub(super) async fn saved_cursor_gone(&mut self) -> bool {
+    pub(super) async fn saved_cursor_gone(&mut self) -> Result<bool> {
         let (instance, flavor) = (&self.cfg.instance_id, self.flavor);
-        let Ok(Some(saved)) = self
+        let saved = match self
             .meta
             .run(async |c| meta::load_position(c, instance, flavor).await)
             .await
-        else {
-            return false;
+        {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return Ok(false),
+            Err(e) if self.meta.is_postgres() => return Err(e),
+            Err(_) => return Ok(false),
         };
-        matches!(
-            self.on_stream(async |c| source::can_resume(c, &saved).await)
-                .await,
-            Ok(false)
-        )
+        match self.stream_role().can_resume(&saved).await {
+            Ok(false) => Ok(true),
+            Ok(true) => Ok(false),
+            Err(e) if self.stream_is_postgres() => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// The set a re-anchor at the snapshot seeds the consumed state from: this server's **consumed**
@@ -1274,15 +1282,10 @@ impl Engine {
     /// high-water mark until the stream has caught up with it. Read first, replaced after: a server
     /// that does not answer leaves the run as it was.
     async fn reseed_executed(&mut self) -> Result<()> {
-        let st = self
-            .on_stream(async |c| binlog::gtid_state(c).await)
-            .await?;
+        let st = self.stream_role().gtid_state().await?;
         let seed = Self::rebuild_seed(self.flavor, &st);
         let hiw = match seed {
-            Some(_) => Some(
-                self.on_stream(async |c| binlog::current_position(c).await)
-                    .await?,
-            ),
+            Some(_) => Some(self.stream_role().current_position().await?),
             None => None,
         };
         self.executed = seed.unwrap_or_else(source::mysql::GtidSet::new);
@@ -1338,7 +1341,7 @@ impl Engine {
                 );
                 // 1236 also carries dump errors that leave the position readable: only a saved
                 // file that is verifiably gone marks the views; otherwise the next start resumes.
-                if self.saved_cursor_gone().await {
+                if self.saved_cursor_gone().await? {
                     self.mark_unusable(&msg).await;
                 }
                 Err(anyhow!(msg))
@@ -1358,9 +1361,7 @@ impl Engine {
                 // survive, through the rebuild instead of through the start.
                 self.boundary = Cursor::from_position(
                     self.flavor,
-                    &self
-                        .on_stream(async |c| binlog::current_position(c).await)
-                        .await?,
+                    &self.stream_role().current_position().await?,
                 );
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
@@ -1425,7 +1426,13 @@ impl Engine {
         item: PgItem,
     ) -> Result<()> {
         match item {
-            PgItem::Row { .. } => self.postgres_row_feed(reader, item).await,
+            PgItem::Row { .. } => {
+                // #853: every change a publication carries is a table the views of this stream
+                // were subscribed for, so a transaction with a row of it is one the position save
+                // is owed (see the arm of `PgItem::Commit` and `Engine::txn_view_seen`).
+                self.txn_view_seen = true;
+                self.postgres_row_feed(reader, item).await
+            }
             PgItem::Begin { xid, final_lsn } => {
                 // Opens the transaction exactly as `Item::Gtid` does, with the two differences this
                 // family's facts ask for: there is no server id to compare (so nothing to reset in
@@ -1434,6 +1441,7 @@ impl Engine {
                 // table) because another server wrote all of them.
                 self.in_txn = true;
                 self.txn_foreign = true;
+                self.txn_view_seen = false;
                 // One clock read per transaction, which every row of it stamps the head with. A
                 // pgoutput record carries no timestamp (`SourceClock::lag` says so), and `Begin`
                 // gives no time either, so the engine's clock is the only honest source of "when the
@@ -1459,7 +1467,11 @@ impl Engine {
                 // The transaction's stamp is spent: a row of the next one reads the clock afresh at
                 // its `Begin`, and a row that somehow arrives with no `Begin` asks per row (0).
                 self.pg_txn_ts = 0;
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
                 Ok(())
             }
@@ -1615,7 +1627,7 @@ impl Engine {
                 // The borrow of the reader above ended with its answer, owned; nothing spans the
                 // `await` below (#492), which is why the record is decoded after it.
                 let routes = match self.routes.get(&key).cloned() {
-                    Some(r) => Some(self.check_shapes(&key, r, width).await),
+                    Some(r) => Some(self.check_shapes(&key, r, width).await?),
                     None => None,
                 };
                 // `Some(width)`: an occurrence planned for another column count re-plans its view, as
@@ -1909,7 +1921,7 @@ impl Engine {
                     return Ok(());
                 }
                 let route = match self.routes.get(&key).cloned() {
-                    Some(r) => Some(self.check_shapes(&key, r, columns).await),
+                    Some(r) => Some(self.check_shapes(&key, r, columns).await?),
                     None => None,
                 };
                 // What a row image of this table must carry for its feeds (review C-02), fixed
@@ -1960,7 +1972,7 @@ impl Engine {
                                     .position(|t| *t == key)
                                     .and_then(|ti| p.table_columns[ti].as_ref().map(Vec::len))
                             });
-                        let current = self.current_columns(&key, columns).await;
+                        let current = self.current_columns(&key, columns).await?;
                         if want.is_some_and(|n| Some(n) != current)
                             && !self.replan.contains_key(&id)
                         {
@@ -2222,6 +2234,12 @@ impl Engine {
                 // table. This is the newest change handed to the views and (once) the oldest
                 // this connection has read; the non-zero branch of `lag` ages both against the
                 // source's clock, and only a heartbeat may call the stream at the head again.
+                // #853: this is the one place that knows a transaction carries a change a view
+                // reads (the two unrouted arms above returned every other table), so it is the
+                // one place that arms the position save's `txn_view_seen`. Cost: one bool store
+                // per rows event of a table a view reads — strictly fewer than the flag reads
+                // the old `txn_foreign`-only arm paid per commit.
+                self.txn_view_seen = true;
                 let ts = u64::from(event.header().timestamp());
                 if ts != 0 {
                     if self.clock.fed_ts == 0 {
@@ -2382,7 +2400,11 @@ impl Engine {
                     xa.prepared_at = Instant::now();
                     self.xa_pending.insert(key, xa);
                 }
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
             }
             Item::XaEnd { xid, commit, pos } => {
@@ -2481,14 +2503,25 @@ impl Engine {
                         self.consume_gtid(&g);
                     }
                 }
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                // #853: the save is armed by a transaction that carries something a view can
+                // see, not by every transaction that is not our own bookkeeping: with several
+                // instances on one server the other's status-row save is foreign to us (its
+                // schema is not ours), and arming on it alone made each instance answer the
+                // other's save with a save of its own, one transaction per interval and
+                // instance, forever. A transaction that moved the position over nothing a view
+                // reads is saved by the idle cadence of `Engine::idle_save_interval` instead.
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
             }
             Item::Statement { schema, query, pos } => {
                 self.note_statement_dml(&schema, &query, &pos);
                 let before = self.end_txn(pos).to_position();
                 self.txn_foreign = false;
-                self.persist_needed = true;
+                self.txn_view_seen = false;
                 let effects = crate::ddl::statement_effects(&query, &schema);
                 let tables = effects.tables;
                 // Two of the six flags decide what a statement means here. A source that logs no
@@ -2527,6 +2560,15 @@ impl Engine {
                         self.on_view_table_lost(&effects.dropped, &before, "dropped");
                     }
                 }
+                // #853 round 3: a DDL statement ALWAYS arms the position save. DDL is a schema
+                // change — the engine must save its position past it for a correct resume, and
+                // the visibility fence tests use DDL (CREATE TABLE, ALTER TABLE) as markers that
+                // they wait to be saved past. DDL is rare (unlike row events), so an unconditional
+                // arm cannot storm: the #853 loop was row events of another instance's
+                // bookkeeping (status-row saves) re-arming each other forever, not DDL. The
+                // `txn_view_seen` flag is still set by `on_tables_changed` for the rows-feed
+                // arming; here the arm is the statement's own significance.
+                self.persist_needed = true;
                 self.after_boundary();
             }
             Item::Heartbeat => {
@@ -2772,11 +2814,7 @@ impl Engine {
     /// the next tick, which is what an idle source (lag 0 by construction) and a brief source
     /// hiccup both allow.
     pub(super) async fn refresh_source_clock(&mut self) {
-        match self
-            .src
-            .run(async |c| Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?))
-            .await
-        {
+        match self.src.source_clock().await {
             Ok(Some(src_now)) if src_now > 0 => {
                 self.clock.offset = src_now - crate::metrics::unix_now() as i64;
                 self.last_clock = Instant::now();
