@@ -167,6 +167,14 @@ impl HopStatement {
     }
 }
 
+/// The shape of one definition's job retry ([`Dedup::backoff`]): the supervisor's one backoff
+/// formula with these two numbers. The base is the shortest wait that still keeps a failing job
+/// off the flush's tail, and the bound is every other retry shape's ceiling; the formula caps the
+/// exponent, so the bound is reached at the 8th consecutive failure (16 s).
+const JOB_BASE: Duration = Duration::from_millis(250);
+/// The ceiling of [`JOB_BASE`]'s doubling, and the wait a job that keeps failing never passes.
+const JOB_CAP: Duration = Duration::from_secs(30);
+
 /// The core and its targets, by definition id.
 pub struct Dedup {
     pub core: Core<Position>,
@@ -1146,16 +1154,21 @@ impl Dedup {
         added
     }
 
-    /// The retry delay of `def_id`'s next job: after a failure `250 ms << n` (n consecutive failures,
-    /// at most 30 s); a success resets it and gives zero. Executor (a) never re-plans for failures.
+    /// The retry delay of `def_id`'s next job: the one backoff formula of the codebase
+    /// ([`crate::supervisor::backoff`]) with executor (a)'s own numbers — 250 ms doubling to its
+    /// 30 s bound, unjittered, so the schedule is the same every time
+    /// (`backoff_doubles_and_resets` pins it). The helper caps the exponent at 6, so the delay
+    /// reaches its ceiling of 16 s at the 8th consecutive failure and stays there; while this was a
+    /// formula of its own (`250 ms << min(n, 7)` capped at 30 s) the 8th failure waited 30 s. A
+    /// success resets the counter and gives zero. Executor (a) never re-plans for failures.
     pub fn backoff(&mut self, def_id: u64, failed: bool) -> std::time::Duration {
         if !failed {
             self.failures.remove(&def_id);
             return std::time::Duration::ZERO;
         }
         let n = self.failures.entry(def_id).or_insert(0);
-        let delay = std::time::Duration::from_millis(250 << (*n).min(7))
-            .min(std::time::Duration::from_secs(30));
+        // The helper counts its tries from 1; this counter is the failures BEFORE this one.
+        let delay = crate::supervisor::backoff(n.saturating_add(1), JOB_BASE, JOB_CAP, false);
         *n += 1;
         delay
     }
@@ -2460,6 +2473,11 @@ mod tests {
         assert_eq!(d.tally(1), Tally::default(), "taken since the last call");
     }
 
+    /// The one formula's schedule for executor (a)'s job retry (see [`Dedup::backoff`]). Pinned on
+    /// purpose, and re-pinned by the PR that moved this off its own formula: the 8th consecutive
+    /// failure and every one after it now wait 16 s (`base · 2^6`, the helper's exponent cap) where
+    /// the hand-rolled `250 ms << min(n, 7)` capped at 30 s waited 30 s. The before/after table of
+    /// that change is in the PR body; a delay that no number measures never goes in.
     #[test]
     fn backoff_doubles_and_resets() {
         let mut d = dedup();
@@ -2471,7 +2489,7 @@ mod tests {
         assert_eq!(d.backoff(1, true), std::time::Duration::from_secs(8));
         assert_eq!(d.backoff(1, true), std::time::Duration::from_secs(16));
         for _ in 0..10 {
-            assert_eq!(d.backoff(1, true), std::time::Duration::from_secs(30));
+            assert_eq!(d.backoff(1, true), std::time::Duration::from_secs(16));
         }
         assert_eq!(d.backoff(1, false), std::time::Duration::ZERO);
         assert_eq!(

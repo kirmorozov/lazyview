@@ -80,6 +80,8 @@
 //!   2026-12-06, "we dont need to support <17 target").
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -100,6 +102,11 @@ const SQLSTATE_CRASH: &str = "SQLSTATE 57P02";
 /// The connection-exception class (`08xxx`, of which `08006` connection_failure is the common one):
 /// the peer is gone, reported as a server error rather than as an IO one.
 const SQLSTATE_CONN_CLASS: &str = "SQLSTATE 08";
+/// "replication slot is active": the server releases a slot a moment AFTER the walsender that held
+/// it was told to stop, so a stream re-opened right after `close` can meet the previous session
+/// still holding the slot. Waiting is the whole answer, which is what makes it transient; a slot
+/// that does not exist at all (42704) is the opposite and stays permanent.
+const SQLSTATE_SLOT_ACTIVE: &str = "SQLSTATE 55006";
 
 /// How a stream is opened. Both bounds are this layer's, never the DSN's: the address is resolved
 /// and the session's task is ours, so no parameter of the connection string can bound them.
@@ -201,6 +208,36 @@ pub struct Pending {
     /// The bound `bytes` is held to ([`crate::pgsrc::walsender::QueueBudget::max_queued_bytes`]):
     /// this layer's own number, never the DSN's.
     pub bound: u64,
+}
+
+/// What the walsender session's socket has received, as a handle the consumer can keep.
+///
+/// The reader's own API answers in whole messages, and a message is visible only when its last byte
+/// has arrived: a server sends no heartbeat while it is sending one, so the message layer cannot
+/// tell "one large message is arriving slowly" from "the wire is dead" — both look like silence.
+/// This counter answers the question one level below: every read the session's task makes from the
+/// socket adds what the socket handed it, so bytes move while a message is still mid-flight. That is
+/// the same signal [`crate::source::liveness::Liveness`] counts for a MySQL source from the driver's
+/// read wakes; here the socket lives in another task, so the task forwards its own progress instead.
+///
+/// Handed out as a handle rather than as a number because the point of it is to be read while a read
+/// is in flight: a caller that watches one message arrive holds the stream, and the watching is the
+/// whole test of a slow large event.
+#[derive(Debug, Clone)]
+pub struct ByteProgress {
+    received: Arc<AtomicU64>,
+}
+
+impl ByteProgress {
+    pub(crate) fn new(received: Arc<AtomicU64>) -> Self {
+        Self { received }
+    }
+
+    /// Bytes the session's socket has received since it opened. One relaxed load; nothing here
+    /// waits, and nothing here decides for the caller.
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
 }
 
 /// A live walsender session that streams one logical slot.
@@ -461,6 +498,14 @@ impl ReplicationStream {
         self.ws.pending()
     }
 
+    /// The session's own byte progress: a handle on the counter its socket bumps on every read
+    /// ([`ByteProgress`]). [`Self::next`] answers in whole messages, so this is the only way to see
+    /// a large message arriving — the number the engine's silence arm needs before it calls a
+    /// stream dead in the middle of one.
+    pub fn bytes_progress(&self) -> ByteProgress {
+        self.ws.bytes_progress()
+    }
+
     /// Ends the session: `CopyDone`, then the session's task finishes and the socket closes.
     ///
     /// The slot outlives the session (a logical slot is persistent, which is the point of one), so
@@ -507,10 +552,13 @@ impl Drop for ReplicationStream {
 /// (`error.rs:104`), and the live proof of this client found that a walsender killed by the server
 /// arrives as `Server` instead (see `tmp/out/lvs-pgsrc/client/report.md`), so those arms are added
 /// here — the crate's type is the only one that can recognise them, which is why they live in this
-/// module and not in `supervisor`. A slot that no longer exists (`SQLSTATE 42704`) is *not*
-/// transient: the name is gone, so a fresh connect to it fails the same way and the caller has to
-/// make a new slot or stop. The same holds for a TLS failure (`PgWireError::Tls`): a certificate
-/// the operator has not fixed is not fixed by redialling.
+/// module and not in `supervisor`. Re-opening a stream at once is one of them: the server lets go of
+/// the slot a moment after the old session closed, so `SQLSTATE 55006` ("replication slot is
+/// active") is a refusal that a second attempt clears — the live test of it is
+/// `pgsrc_transport_reopens_a_slot_the_server_still_holds_active`. A slot that no longer exists
+/// (`SQLSTATE 42704`) is *not* transient: the name is gone, so a fresh connect to it fails the same
+/// way and the caller has to make a new slot or stop. The same holds for a TLS failure
+/// (`PgWireError::Tls`): a certificate the operator has not fixed is not fixed by redialling.
 pub fn is_transient(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         let Some(err) = c.downcast_ref::<PgWireError>() else {
@@ -523,7 +571,8 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
             || matches!(err, PgWireError::Server(m)
                 if m.contains(SQLSTATE_ADMIN_KILL)
                     || m.contains(SQLSTATE_CRASH)
-                    || m.contains(SQLSTATE_CONN_CLASS))
+                    || m.contains(SQLSTATE_CONN_CLASS)
+                    || m.contains(SQLSTATE_SLOT_ACTIVE))
     })
 }
 
@@ -938,6 +987,13 @@ mod tests {
                 true,
             ),
             ("connection failure (SQLSTATE 08006)", true),
+            (
+                // What a stream re-opened right after `close` meets: the server has not let go of
+                // the slot yet, and the next attempt is the answer (the live test of the refusal is
+                // `pgsrc_transport_reopens_a_slot_the_server_still_holds_active`).
+                "replication slot \"lv_s\" is active for PID 4243 (SQLSTATE 55006)",
+                true,
+            ),
             (
                 "replication slot \"lv_s\" does not exist (SQLSTATE 42704)",
                 false,

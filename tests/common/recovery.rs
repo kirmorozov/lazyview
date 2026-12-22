@@ -835,8 +835,40 @@ pub struct SilentLink {
 #[derive(Debug, Clone)]
 pub struct Finished {
     pub sql: String,
-    /// What the server answered, once it has: `Rows matched: 0  Changed: 0  Warnings: 0`.
+    /// What the server answered, once it has. The families differ in shape and both are kept as
+    /// they arrived: MySQL puts an info string in the OK packet of an `UPDATE`
+    /// (`Rows matched: 0  Changed: 0  Warnings: 0`) and the link keeps that text, MariaDB sends no
+    /// info string at all and the link keeps the OK body itself, whose first field is the affected
+    /// row count as a length-encoded integer. [`Finished::matched_rows`] reads the one number both
+    /// shapes carry.
     pub answer: Option<String>,
+}
+
+impl Finished {
+    /// The rows the statement matched, from the two shapes of [`Finished::answer`]: the first run of
+    /// digits after `Rows matched` where the server sent the info string, the OK body's length-encoded
+    /// affected-row count where it did not. `None` when the answer has not come back, is an error
+    /// packet, or is a count too large to have survived the link's lossy read of the packet as text
+    /// (only the low bytes are exact) — a shape it cannot read is the caller's loud failure, never a
+    /// pass. A result set would read as its column count, so this asks about a statement the caller
+    /// knows is a write, as [`SilentLink::finished`] guarantees.
+    pub fn matched_rows(&self) -> Option<u64> {
+        let answer = self.answer.as_deref()?;
+        if let Some(at) = answer.find("Rows matched") {
+            return answer[at + "Rows matched".len()..]
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .ok();
+        }
+        // No info string: the OK body is `affected_rows`, `last_insert_id`, status (2), warnings (2).
+        // A length-encoded integer below 251 is one byte, and only bytes below 0x80 are certain to
+        // have survived being carried as text.
+        let first = *answer.as_bytes().first()?;
+        (first < 0x80).then_some(first as u64)
+    }
 }
 
 /// The answer to one prepare, kept back on purpose ([`SilentLink::hold_prepare`]).

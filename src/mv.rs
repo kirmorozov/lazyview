@@ -757,9 +757,68 @@ impl std::fmt::Display for LockConflict {
     }
 }
 
+/// The leadership gate a write statement asks right before it is issued (#580, lv-super's ruling
+/// on its option 2): a statement that writes view rows goes out only while this instance can still
+/// prove it holds the lock. The gate a write op passed at its admission says nothing about its later
+/// statements: a freeze between them (`SIGSTOP`, a paused VM, a starved host) wakes the op with its
+/// read answered and its writes still to issue, after the replacement took the lease, and the beat
+/// task that would end it is only just rescheduled itself. So every statement asks again, and the
+/// engine's predicate behind it reads the lease's own deadline from the clock (`Active { until }`
+/// against now, `LeaderState::allows_writes`), not only the verdict the beat task published, which a
+/// woken process has not had the chance to update.
+///
+/// What it guarantees is exactly this: no write statement is issued after the instance can know its
+/// gate is closed. What is left, a statement between this check and the server receiving it, or one
+/// already on the wire when the freeze came, is the zombie fence's (`Endpoint::fence`, which kills
+/// the session and waits until the server no longer lists it).
+///
+/// Cost: one call through this reference per write statement, behind which the engine's gate is one
+/// `watch` borrow and one monotonic clock read: no allocation and no round trip, never per row or per
+/// event. A refusal is an error, the op's statements stop there, and the chunk is left half written,
+/// which `write_tx_mysql` already makes safe (the position is saved only after a whole chunk).
+#[derive(Clone, Copy)]
+pub struct Gate<'a>(&'a (dyn Fn() -> Result<()> + Sync));
+
+impl<'a> Gate<'a> {
+    /// The gate `check` keeps: `Ok(())` while a write may go out, the refusal otherwise.
+    pub fn new(check: &'a (dyn Fn() -> Result<()> + Sync)) -> Gate<'a> {
+        Gate(check)
+    }
+
+    /// The gate of a writer that holds no leadership lock at all: the tests and tools that drive
+    /// the writes directly. Every write path of the engine hands over the engine's own gate.
+    pub const OPEN: Gate<'static> = Gate(&open_gate);
+
+    /// Asks the gate: `Err` is the refusal, and the statement must not be issued.
+    pub fn check(self) -> Result<()> {
+        (self.0)()
+    }
+}
+
+/// [`Gate::OPEN`]'s answer.
+fn open_gate() -> Result<()> {
+    Ok(())
+}
+
 /// One write statement of a chunk; a lock conflict it ends with names it ([`LockConflict`]).
-async fn exec_write<C: Queryable>(conn: &mut C, sql: String, params: Vec<Value>) -> Result<()> {
-    conn.exec_drop(sql.as_str(), params)
+///
+/// The gate is asked between the prepare and the execute (#580): the prepare is a round trip of its
+/// own whenever the connection's statement cache does not hold the text yet, and a freeze in it would
+/// otherwise send the execute out on the wake unasked. The two steps are the ones `exec_drop` took on
+/// a text: the cached statement, prepared and cached if it was not, then its execute. Split, they
+/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row.
+async fn exec_write<C: Queryable>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    gate: Gate<'_>,
+) -> Result<()> {
+    let stmt = conn
+        .prep(sql.as_str())
+        .await
+        .map_err(|e| LockConflict::attach(&sql, e.into()))?;
+    gate.check()?;
+    conn.exec_drop(&stmt, params)
         .await
         .map_err(|e| LockConflict::attach(&sql, e.into()))
 }
@@ -775,8 +834,12 @@ pub async fn insert_rows<C: Queryable>(
     w: &WriteOpts,
     upsert: bool,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
-    insert_rows_each(conn, schema, table, layout, rows, w, upsert, metrics, None).await
+    insert_rows_each(
+        conn, schema, table, layout, rows, w, upsert, metrics, None, gate,
+    )
+    .await
 }
 
 /// [`insert_rows`], with the writes a refused statement answers to (#661, see [`defer`]). The
@@ -797,9 +860,11 @@ async fn insert_rows_each<C: Queryable>(
     upsert: bool,
     metrics: &Metrics,
     mut park: Option<&mut defer::Parked<'_>>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
-        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics).await
+        let Err(e) =
+            insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics, gate).await
         else {
             continue;
         };
@@ -819,6 +884,7 @@ async fn insert_rows_each<C: Queryable>(
                 w,
                 upsert,
                 metrics,
+                gate,
             )
             .await
             {
@@ -859,6 +925,7 @@ async fn insert_batch<C: Queryable>(
     w: &WriteOpts,
     upsert: bool,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let sql = crate::target::insert_sql(
         w.kind,
@@ -870,7 +937,7 @@ async fn insert_batch<C: Queryable>(
         upsert.then(|| layout.row_key_for(w.kind)).flatten(),
     );
     let params: Vec<Value> = chunk.iter().flatten().cloned().collect();
-    exec_write(conn, sql, params).await?;
+    exec_write(conn, sql, params, gate).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
     if upsert {
@@ -905,9 +972,11 @@ async fn insert_new_rows<C: Queryable>(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
-        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, false, metrics).await
+        let Err(e) =
+            insert_batch(conn, schema, table, layout, chunk, w, false, metrics, gate).await
         else {
             continue;
         };
@@ -927,6 +996,7 @@ async fn insert_new_rows<C: Queryable>(
                 w,
                 false,
                 metrics,
+                gate,
             )
             .await
             {
@@ -957,6 +1027,7 @@ async fn insert_new_rows<C: Queryable>(
             true,
             metrics,
             Some(park),
+            gate,
         )
         .await?;
     }
@@ -975,6 +1046,7 @@ async fn delete_keys<C: Queryable>(
     kind: Kind,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let cols: Vec<String> = key.iter().map(|&p| q(&layout.cols[p].name)).collect();
     let kinds = layout.write_kinds(key);
@@ -987,6 +1059,7 @@ async fn delete_keys<C: Queryable>(
             conn,
             format!("DELETE FROM {}.{} WHERE {f}", q(schema), q(table)),
             p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1069,6 +1142,7 @@ async fn delete_vanished_keys<C: Queryable>(
     kind: Kind,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -1097,6 +1171,7 @@ async fn delete_vanished_keys<C: Queryable>(
                 exact.join(" OR ")
             ),
             p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1117,6 +1192,7 @@ async fn delete_rows_exact<C: Queryable>(
     layout: &Layout,
     plan: &[RowDelete<'_>],
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let all: Vec<usize> = (0..layout.cols.len()).collect();
     for step in plan {
@@ -1145,6 +1221,7 @@ async fn delete_rows_exact<C: Queryable>(
                 exact.join(" OR ")
             ),
             p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1246,6 +1323,23 @@ pub async fn fill(
         ));
     }
     let shadow = crate::target::shadow_name(name);
+    // #580: the per-chunk ask below is the fill's; this one is every INSERT's own, asked by the
+    // statement itself between its prepare and its execute ([`exec_write`] and its PostgreSQL twin).
+    // A freeze inside a target's write of a chunk (a statement on the wire, its prepare, or between
+    // two targets) otherwise wakes with that chunk's remaining statements unasked. A refusal is that
+    // target's failure, a typed [`crate::engine::LeaderHold`], and the next ask of the chunk loop ends
+    // the fill for every target.
+    let refused = || {
+        if hold() {
+            Err(fill_hold(
+                name,
+                "stopped before a statement it may no longer issue",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let gate = Gate::new(&refused);
     let sql = layout.source_sql(None);
     // Read in pieces of a batch; each target splits them by its own limits.
     let per = rows_per_insert(layout, batch_rows);
@@ -1314,13 +1408,13 @@ pub async fn fill(
                     match &mut t.conn {
                         crate::target::Conn::Mysql(c) => {
                             insert_rows(
-                                c, &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
+                                c, &t.schema, &shadow, layout, &buf, &t.write, false, metrics, gate,
                             )
                             .await
                         }
                         crate::target::Conn::Postgres(c) => {
                             c.insert_rows(
-                                &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
+                                &t.schema, &shadow, layout, &buf, &t.write, false, metrics, gate,
                             )
                             .await
                         }
@@ -2543,6 +2637,7 @@ pub async fn write_diff(
     w: &WriteOpts,
     metrics: &Metrics,
     began: &AtomicBool,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     if d.changed.is_empty() {
         return Ok(Applied {
@@ -2563,7 +2658,7 @@ pub async fn write_diff(
     // transaction; this arm is unreachable because the connection here is a MySQL one and the
     // pool that hands a write a `PgConn` is PR T5.
     let r = match w.kind {
-        Kind::Mysql => write_tx_mysql(conn, schema, table, layout, d, w, metrics).await,
+        Kind::Mysql => write_tx_mysql(conn, schema, table, layout, d, w, metrics, gate).await,
         Kind::Postgres => unreachable!(
             "the PostgreSQL write transaction runs on the target's own connection (PgConn::write_tx)"
         ),
@@ -2587,6 +2682,7 @@ async fn write_tx_mysql(
     d: &Diff,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let out = Applied {
         units_changed: d.changed.len() as u64,
@@ -2619,9 +2715,11 @@ async fn write_tx_mysql(
         // that keeps a unique value is moved in place between the two, and a value one unit gives
         // up is taken in a later group; without one there is one group and no moves.
         for g in d.groups() {
-            write_rows_mysql(tx, schema, table, layout, d, &g, w, metrics, &mut park)
-                .await
-                .map_err(|e| d.explain(e))?;
+            write_rows_mysql(
+                tx, schema, table, layout, d, &g, w, metrics, &mut park, gate,
+            )
+            .await
+            .map_err(|e| d.explain(e))?;
         }
     } else {
         // Keyed, one group after the other (a table without a declared UNIQUE has one group and
@@ -2638,9 +2736,11 @@ async fn write_tx_mysql(
             .row_key_for(w.kind)
             .expect("internal: rows of a by-row diff have no row key");
         for g in d.groups() {
-            write_group_mysql(tx, schema, table, layout, key, &g, w, metrics, &mut park)
-                .await
-                .map_err(|e| d.explain(e))?;
+            write_group_mysql(
+                tx, schema, table, layout, key, &g, w, metrics, &mut park, gate,
+            )
+            .await
+            .map_err(|e| d.explain(e))?;
         }
     }
     // #661 (see [`defer`]): the writes the target refused for a value another row of this chunk
@@ -2650,7 +2750,7 @@ async fn write_tx_mysql(
     // the write met before #661, with the cycle the plan named attached to it (#650).
     if !park.empty() {
         let key = (!d.by_unit).then(|| layout.row_key_for(w.kind)).flatten();
-        flush_parked_mysql(tx, schema, table, layout, key, w, metrics, &mut park)
+        flush_parked_mysql(tx, schema, table, layout, key, w, metrics, &mut park, gate)
             .await
             .map_err(|e| d.explain(e))?;
     }
@@ -2671,6 +2771,7 @@ async fn write_rows_mysql(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     insert_rows_each(
         tx,
@@ -2682,9 +2783,10 @@ async fn write_rows_mysql(
         false,
         metrics,
         Some(park),
+        gate,
     )
     .await?;
-    move_rows_exact(tx, schema, table, layout, g.moves, metrics, park).await?;
+    move_rows_exact(tx, schema, table, layout, g.moves, metrics, park, gate).await?;
     if !g.delete_rows.is_empty() {
         let plan = row_deletes(layout, w, g.delete_rows);
         // The cost line per chunk: the row-value deletes are the price of the order, and
@@ -2697,7 +2799,7 @@ async fn write_rows_mysql(
             rows = d.deleted_rows,
             "keyless chunk: row-value deletes after the inserts"
         );
-        delete_rows_exact(tx, schema, table, layout, &plan, metrics).await?;
+        delete_rows_exact(tx, schema, table, layout, &plan, metrics, gate).await?;
     }
     Ok(())
 }
@@ -2719,6 +2821,7 @@ async fn move_rows_exact(
     moves: &[Move],
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -2752,6 +2855,7 @@ async fn move_rows_exact(
                 q(table)
             ),
             params,
+            gate,
         )
         .await;
         Metrics::add(&metrics.mv_queries, 1);
@@ -2779,6 +2883,7 @@ async fn write_group_mysql(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     delete_keys(
         tx,
@@ -2790,6 +2895,7 @@ async fn write_group_mysql(
         w.kind,
         w,
         metrics,
+        gate,
     )
     .await?;
     insert_rows_each(
@@ -2802,6 +2908,7 @@ async fn write_group_mysql(
         true,
         metrics,
         Some(park),
+        gate,
     )
     .await?;
     // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): a row whose key the
@@ -2815,9 +2922,23 @@ async fn write_group_mysql(
     // was freed by an earlier group ([`order`], #650). A key new only by its bytes, which the
     // table holds under a collation-equal spelling, is refused on the row's own key and goes back
     // to the upsert ([`insert_new_rows`], #469).
-    insert_new_rows(tx, schema, table, layout, g.inserts_new, w, metrics, park).await?;
+    insert_new_rows(
+        tx,
+        schema,
+        table,
+        layout,
+        g.inserts_new,
+        w,
+        metrics,
+        park,
+        gate,
+    )
+    .await?;
     // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
-    move_rows(tx, schema, table, layout, key, g.moves, w, metrics, park).await?;
+    move_rows(
+        tx, schema, table, layout, key, g.moves, w, metrics, park, gate,
+    )
+    .await?;
     delete_vanished_keys(
         tx,
         schema,
@@ -2828,6 +2949,7 @@ async fn write_group_mysql(
         w.kind,
         w,
         metrics,
+        gate,
     )
     .await
 }
@@ -2856,6 +2978,7 @@ async fn move_rows(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -2888,6 +3011,7 @@ async fn move_rows(
                 q(table)
             ),
             params,
+            gate,
         )
         .await;
         Metrics::add(&metrics.mv_queries, 1);
@@ -2908,6 +3032,7 @@ async fn move_rows(
                     true,
                     metrics,
                     Some(park),
+                    gate,
                 )
                 .await?;
                 delete_vanished_keys(
@@ -2920,6 +3045,7 @@ async fn move_rows(
                     w.kind,
                     w,
                     metrics,
+                    gate,
                 )
                 .await?;
                 wrote += 1;
@@ -2949,6 +3075,7 @@ async fn flush_parked_mysql(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     while !park.empty() {
         let mut wrote = 0usize;
@@ -2965,6 +3092,7 @@ async fn flush_parked_mysql(
                     w,
                     true,
                     metrics,
+                    gate,
                 )
                 .await
                 .map(|()| true),
@@ -2978,6 +3106,7 @@ async fn flush_parked_mysql(
                         w,
                         false,
                         metrics,
+                        gate,
                     )
                     .await
                     {
@@ -2995,6 +3124,7 @@ async fn flush_parked_mysql(
                                 true,
                                 metrics,
                                 Some(park),
+                                gate,
                             )
                             .await
                             .map(|()| true)
@@ -3013,6 +3143,7 @@ async fn flush_parked_mysql(
                         w,
                         metrics,
                         park,
+                        gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -3024,6 +3155,7 @@ async fn flush_parked_mysql(
                         std::slice::from_ref(m),
                         metrics,
                         park,
+                        gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -3060,6 +3192,7 @@ pub async fn apply_prepared(
     new: &Prepared,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let old = read_old(conn, schema, table, layout, w.kind, chunk, metrics).await?;
     let d = diff(layout, old, new);
@@ -3072,6 +3205,7 @@ pub async fn apply_prepared(
         w,
         metrics,
         &AtomicBool::new(false),
+        gate,
     )
     .await
 }
@@ -3088,9 +3222,10 @@ pub async fn apply(
     new_rows: &[Vec<Value>],
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let new = prepare(layout, new_rows.to_vec());
-    apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics).await
+    apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics, gate).await
 }
 
 /// [`apply_prepared`] on a target connection of either family (the unsupervised refresh, M-02):
@@ -3108,10 +3243,11 @@ pub async fn apply_prepared_on(
     new: &Prepared,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     match conn {
         crate::target::Conn::Mysql(c) => {
-            apply_prepared(c, schema, table, layout, chunk, new, w, metrics).await
+            apply_prepared(c, schema, table, layout, chunk, new, w, metrics, gate).await
         }
         crate::target::Conn::Postgres(c) => {
             let old = c.read_old(schema, table, layout, chunk, metrics).await?;
@@ -3131,6 +3267,7 @@ pub async fn apply_prepared_on(
                 w,
                 metrics,
                 &AtomicBool::new(false),
+                gate,
             )
             .await
         }
