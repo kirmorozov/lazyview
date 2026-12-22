@@ -913,7 +913,13 @@ impl Engine {
             };
             for d in defs.iter().filter(|d| d.enabled) {
                 match e
-                    .parse_and_plan(&d.effective_definition(), &d.targets, None, &HashMap::new())
+                    .parse_and_plan(
+                        &d.effective_definition(),
+                        &d.targets,
+                        None,
+                        &HashMap::new(),
+                        false,
+                    )
                     .await
                 {
                     Ok(p) => {

@@ -4,7 +4,9 @@ use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{ImageMap, Position};
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::*;
-use crate::engine::{BuildKind, CaseClash, PlanTimedOut, RouteKind, RouteT, Version, WaitingFor};
+use crate::engine::{
+    BuildKind, CaseClash, PlanTimedOut, ReadDiffers, RouteKind, RouteT, Version, WaitingFor,
+};
 use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::source;
@@ -72,13 +74,17 @@ impl Engine {
 
     /// Parses and plans a definition against the current catalog, except for the tables in
     /// `pinned` (their definitions as given). `own_def` excludes the slot itself from the
-    /// chained-view check.
+    /// chained-view check. `read_check`: the server's reading of the statement is compared with
+    /// the analyzer's once the plan stands ([`Self::check_reading`]) — the planning of a slot
+    /// and its re-plans; not the in-place re-plan of a live version under a source DDL (its
+    /// statement was checked when the slot was planned), nor the definitions-only validation run.
     pub(super) async fn parse_and_plan(
         &mut self,
         definition: &str,
         targets: &[String],
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
+        read_check: bool,
     ) -> Result<ViewPlan> {
         let parsed = analyze::parse_definition(definition)?;
         if let Some(sch) = &parsed.schema {
@@ -250,11 +256,11 @@ impl Engine {
                 infos.insert(t, info);
             }
         }
-        // The server's reading of the statement is compared with the analyzer's once the plan
-        // stands (`check_reading`): the tables it read are kept for that check.
-        let read = infos.clone();
+        let read = read_check.then(|| infos.clone());
         let plan = self.plan_bounded(definition, &parsed, infos).await?;
-        self.check_reading(&parsed, &read).await?;
+        if let Some(tables) = read {
+            self.check_reading(&parsed, &tables).await?;
+        }
         // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
         let mut reasons: Vec<String> = plan
             .cascades
@@ -288,9 +294,11 @@ impl Engine {
 
     /// The server's reading of definition `parsed` against the analyzer's
     /// ([`crate::analyzer::validate`]): the same base tables and as many output columns. A misread
-    /// would otherwise build a silently wrong view. One catalog read per plan, at setup, never per
-    /// event; on the writer session like the probe, its DDL being a `CREATE VIEW` read back.
-    /// A text the server shows that the parser cannot read is not compared.
+    /// would build a silently wrong view, so a difference refuses the definition ([`ReadDiffers`]:
+    /// one ERROR naming it, nothing built). One catalog read per plan, at setup, never per event;
+    /// on the writer session like the probe, its DDL being a `CREATE VIEW` read back. Not
+    /// compared: a text the server shows that the parser cannot read (its printing differs per
+    /// flavor and version), and a statement the server answered with an error (a WARN says why).
     pub(super) async fn check_reading(
         &mut self,
         parsed: &analyze::ParsedDef,
@@ -300,32 +308,26 @@ impl Engine {
             return Ok(());
         }
         let schema = self.schema.clone();
-        let text = match self.stream_role().server_reading(&schema, parsed).await? {
+        let lock_wait_s = self.cfg.lock_wait_s;
+        let text = match self
+            .stream_role()
+            .server_reading(&schema, parsed, lock_wait_s)
+            .await?
+        {
             Ok(text) => text,
             Err(why) => {
-                let version = &self.server_version;
-                warn!(view = %parsed.name, %version, "definition read check not run: {why}");
+                warn!(view = %parsed.name, "the definition read check did not run: {why}");
                 return Ok(());
             }
         };
-        let version = &self.server_version;
         match crate::analyzer::validate(parsed, &text, &schema, tables) {
-            Ok(true) => info!(view = %parsed.name, %version, "definition read check: same reading"),
-            Ok(false) => warn!(
-                view = %parsed.name,
-                %version,
-                server = %text,
-                "definition read check: the server's text is not readable"
-            ),
-            Err(e) => warn!(
-                view = %parsed.name,
-                %version,
-                server = %text,
-                written = %parsed.query_sql,
-                "definition read check: {e:#}"
-            ),
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                debug!(view = %parsed.name, server = %text, "the definition read check did not compare: the server's text is not one the parser reads");
+                Ok(())
+            }
+            Err(e) => Err(ReadDiffers(format!("{e:#}")).into()),
         }
-        Ok(())
     }
 
     /// Plans off the loop's thread, within `LAZYVIEW_PLAN_TIMEOUT_MS`: a definition that plans
@@ -501,6 +503,7 @@ impl Engine {
                 &d.targets,
                 Some(id),
                 &HashMap::new(),
+                true,
             )
             .await
         {
@@ -682,7 +685,7 @@ impl Engine {
         self.slots[i].replan_after = false;
         self.rebuild_routes();
         match self
-            .parse_and_plan(&def, &targets, Some(id), &HashMap::new())
+            .parse_and_plan(&def, &targets, Some(id), &HashMap::new(), true)
             .await
         {
             Ok(plan) => {
@@ -697,9 +700,12 @@ impl Engine {
                 self.start_next(i, plan, name, targets, BuildKind::Replace)
                     .await;
             }
+            // Neither heals on a backoff: an upstream view still to be built, a plan that timed
+            // out, a definition the server reads differently.
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()
-                    || e.downcast_ref::<PlanTimedOut>().is_some() =>
+                    || e.downcast_ref::<PlanTimedOut>().is_some()
+                    || e.downcast_ref::<ReadDiffers>().is_some() =>
             {
                 self.plan_failed(i, &e).await
             }

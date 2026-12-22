@@ -298,9 +298,10 @@ impl SourceConnection {
         &mut self,
         schema: &str,
         def: &ParsedDef,
+        lock_wait_s: u64,
     ) -> Result<std::result::Result<String, String>> {
         self.mysql("definition read check", async move |c| {
-            mv::server_reading(c, schema, def).await
+            mv::server_reading(c, schema, def, lock_wait_s).await
         })
         .await
     }
@@ -437,6 +438,7 @@ impl RoleConn<SourceConnection> {
         server_reading(
             schema: &str,
             def: &ParsedDef,
+            lock_wait_s: u64,
         ) -> Result<std::result::Result<String, String>>
     );
     role_operation!(seed_cache(plan: &ViewPlan, skipped: &mut Vec<bool>) -> Result<cascade::Cache>);

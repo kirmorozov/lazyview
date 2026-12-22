@@ -258,4 +258,25 @@ fn validate_against_the_canonical_definition() {
         check("SELECT id FROM orders", "select ??? garbage"),
         Ok(false)
     ));
+    // A CTE named like a base table but for the letter case, as the servers stored it (measured,
+    // lower_case_table_names = 0): MariaDB resolves `orders` to the CTE, as the analyzer does; the
+    // MySQL family to the base table, and drops the unused CTE.
+    let cased = "WITH Orders AS (SELECT id FROM customers) SELECT id FROM orders";
+    assert!(matches!(
+        check(
+            cased,
+            "with Orders as (select `db`.`customers`.`id` AS `id` from `db`.`customers`)select `orders`.`id` AS `id` from `orders`"
+        ),
+        Ok(true)
+    ));
+    let e = check(
+        cased,
+        "select `db`.`orders`.`id` AS `id` from `db`.`orders`",
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        e,
+        "the server reads tables `db`.`orders` where lazyview reads `db`.`customers`: the definition is not read the same way"
+    );
 }

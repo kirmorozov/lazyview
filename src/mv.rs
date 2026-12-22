@@ -516,16 +516,26 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
     Ok(cols)
 }
 
+/// How long the [`server_reading`] of a definition waits for a table lock, in seconds (the
+/// server's minimum): it runs on the engine's loop, so a source table under `LOCK TABLES` or an
+/// `ALTER` waiting for its lock costs the loop this, not the session's `lock_wait_s`; the check
+/// then does not run (the build, off the loop, waits for the lock as before).
+pub const READ_CHECK_LOCK_WAIT_S: u64 = 1;
+
 /// The server's own reading of a definition, for [`crate::analyzer::validate`]: a view created
 /// from the statement as written (its column list included), its `VIEW_DEFINITION` read back, the
 /// view dropped. One catalog read per plan of a definition, at setup, never per event. The view's
 /// name is not the [`probe`]'s, so a build's probe and this read never take each other's view.
-/// `Ok(Err(why))`: the server answered without a text to compare (it refused the statement or
-/// a grant, or it showed no text); a connection that failed is an `Err` like any other read.
+/// The `CREATE VIEW` waits at most [`READ_CHECK_LOCK_WAIT_S`] for the tables it opens; the
+/// session's own wait, `lock_wait_s`, is set back right after it.
+/// `Ok(Err(why))`: the server answered without a text to compare (it refused the statement or a
+/// grant, a lock outlasted the wait, or it showed no text); a connection that failed is an `Err`
+/// like any other read.
 pub async fn server_reading(
     src: &mut Conn,
     src_schema: &str,
     def: &ParsedDef,
+    lock_wait_s: u64,
 ) -> Result<std::result::Result<String, String>> {
     let view = format!("_lv_probe_{}_def", def.hash);
     let columns = if def.columns.is_empty() {
@@ -540,11 +550,18 @@ pub async fn server_reading(
         q(&view),
         def.query_sql
     );
-    match src.query_drop(create).await {
+    src.query_drop(format!(
+        "SET SESSION lock_wait_timeout = {READ_CHECK_LOCK_WAIT_S}"
+    ))
+    .await?;
+    let created = src.query_drop(create).await;
+    src.query_drop(format!("SET SESSION lock_wait_timeout = {lock_wait_s}"))
+        .await?;
+    match created {
         Ok(()) => {}
         Err(mysql_async::Error::Server(e)) => {
             return Ok(Err(format!(
-                "the server refuses `CREATE VIEW {view}` from the statement as written: {e}"
+                "the server answered `CREATE VIEW {view}` from the statement as written with: {e}"
             )))
         }
         Err(e) => return Err(e.into()),

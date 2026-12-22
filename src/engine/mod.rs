@@ -1132,6 +1132,20 @@ impl std::fmt::Display for PlanTimedOut {
 
 impl std::error::Error for PlanTimedOut {}
 
+/// The server reads a definition differently from the analyzer ([`Engine::check_reading`]): the
+/// view is refused — one ERROR naming the difference, nothing built — and not retried on a
+/// backoff. A change of the definition, or a DDL on a table it reads, plans it again.
+#[derive(Debug)]
+struct ReadDiffers(String);
+
+impl std::fmt::Display for ReadDiffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadDiffers {}
+
 /// A state row as last written (see [`Engine::restore_state_rows`]).
 #[derive(Debug, Clone)]
 struct ShownState {

@@ -426,7 +426,10 @@ impl Engine {
         if !self.in_txn && self.on_core(id) {
             self.flush_dedup().await;
         }
-        let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
+        let plan = match self
+            .parse_and_plan(&def, &targets, Some(id), &held, false)
+            .await
+        {
             Ok(p) => p,
             Err(e) => {
                 debug!(view = %self.slots[i].name, "re-plan after a source DDL failed: {e:#}");
