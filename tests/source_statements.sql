@@ -289,7 +289,7 @@ CREATE VIEW v AS SELECT id, v FROM gen_t WHERE v > 3
 -- > units: SELECT DISTINCT UNIX_TIMESTAMP(id) FROM gen_t WHERE (CAST(LEAST(GREATEST(CAST((`gen_t`.`a` * 2) AS DECIMAL(65,0)), -32768), 32767) AS SIGNED)) > 3 ORDER BY UNIX_TIMESTAMP(id)
 -- > units: SELECT DISTINCT CAST(`gen_t`.`id` AS CHAR) FROM gen_t WHERE (CAST(LEAST(GREATEST(CAST((`gen_t`.`a` * 2) AS DECIMAL(65,0)), -32768), 32767) AS SIGNED)) > 3 ORDER BY CAST(`gen_t`.`id` AS CHAR)
 CREATE VIEW v AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.s = o.note GROUP BY o.status
--- = Grouped build=a828744c0c5aa078 refresh=c3d98e82be4d3d17 chunk-units=e234473ff0eb6521 units=b82b8f1c8446332d lookup=43611d0c70869bb2 derive=0c40cbe00adfe5d7 hop=8ad96af4f9163826
+-- = Grouped build=a828744c0c5aa078 refresh=c3d98e82be4d3d17 chunk-units=e234473ff0eb6521 units=b82b8f1c8446332d lookup=43611d0c70869bb2 derive=429116a994b02116 hop=8ad96af4f9163826
 -- > build: SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.s = o.note GROUP BY o.status
 -- > refresh: SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.s = o.note WHERE (o.status) IN (?) GROUP BY o.status [Int(0)]
 -- > chunk-units: SELECT o.status, o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.s = o.note WHERE (o.status) IN (?) GROUP BY o.status ORDER BY o.status [Int(0)]
@@ -305,7 +305,7 @@ CREATE VIEW v AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.
 -- > units: SELECT CAST(o.status AS CHAR), o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.s = o.note GROUP BY o.status ORDER BY CAST(o.status AS CHAR)
 -- > lookup: ("SELECT DISTINCT o.status FROM orders o JOIN (SELECT CAST(? AS SIGNED) AS `a`, CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin AS `s`, CAST(? AS SIGNED) AS `st`) AS `g` ON g.st = o.customer_id AND g.s = o.note", [Int(100), Int(101), Int(102)])
 -- > lookup: SELECT DISTINCT o.status FROM orders o JOIN (SELECT CAST(? AS SIGNED) AS `a`, CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin AS `s`, CAST(? AS SIGNED) AS `st` UNION ALL SELECT CAST(? AS SIGNED), CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin, CAST(? AS SIGNED) UNION ALL SELECT CAST(? AS SIGNED), CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin, CAST(? AS SIGNED)) AS `g` ON g.st = o.customer_id AND g.s = o.note
--- > derive: SELECT `_lv_d`.`a`, `_lv_d`.`s`, (CAST(LEAST(GREATEST(CAST((`_lv_d`.`a` % 10) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED)) FROM (SELECT CAST(? AS SIGNED) AS `a`, CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin AS `s`) AS `_lv_d` / SELECT `_lv_d`.`a`, `_lv_d`.`s`, (CAST(LEAST(GREATEST(CAST((`_lv_d`.`a` % 10) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED)) FROM (SELECT CAST(? AS SIGNED) AS `a`, CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin AS `s` UNION ALL SELECT CAST(? AS SIGNED), CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin UNION ALL SELECT CAST(? AS SIGNED), CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin) AS `_lv_d`
+-- > derive: SELECT `_lv_d`.`a`, `_lv_d`.`s`, (CAST(LEAST(GREATEST(CAST((`_lv_d`.`a` % 10) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED)) FROM (SELECT CAST(? AS SIGNED) AS `a`, CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin AS `s` UNION ALL SELECT CAST(? AS SIGNED), CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin) AS `_lv_d` / SELECT `_lv_d`.`a`, `_lv_d`.`s`, (CAST(LEAST(GREATEST(CAST((`_lv_d`.`a` % 10) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED)) FROM (SELECT CAST(? AS SIGNED) AS `a`, CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin AS `s` UNION ALL SELECT CAST(? AS SIGNED), CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin UNION ALL SELECT CAST(? AS SIGNED), CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_bin) AS `_lv_d`
 -- > hop: SELECT DISTINCT `o`.`customer_id`, o.status FROM `db`.`orders` AS `o` WHERE TRUE AND (`o`.`customer_id`) IN (0,1) []
 -- > hop: SELECT 0 AS `__lnk`, `t0`.* FROM (SELECT DISTINCT `o`.`customer_id`, o.status FROM `db`.`orders` AS `o` WHERE TRUE AND ((`o`.`customer_id`) IN (?))) AS `t0` UNION ALL SELECT 1 AS `__lnk`, `t1`.* FROM (SELECT DISTINCT `o`.`customer_id`, o.status FROM `db`.`orders` AS `o` WHERE TRUE AND ((`o`.`customer_id`) IN (?))) AS `t1` [Bytes("0"), Bytes("1")]
 -- five tables looked up together
@@ -3285,11 +3285,11 @@ CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, g INT AS (a + 1) VIRTUAL, s 
 CREATE VIEW v AS SELECT id, a, s FROM t
 -- = Spj build=016271402347a135 refresh=2f2df082c3f4f4e0 chunk-units=757b1bcc08b56208 units=7be5af64387a45a5
 CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s
--- = Grouped build=101d0c8a49396f54 refresh=89308a207a28bbcc chunk-units=76e6428f0fe4966f units=318e1cb4209e2984 derive=1e16c329326e7ffb
+-- = Grouped build=101d0c8a49396f54 refresh=89308a207a28bbcc chunk-units=76e6428f0fe4966f units=318e1cb4209e2984 derive=3cd2eb263b1b602d
 CREATE TABLE u (id INT PRIMARY KEY, k INT NOT NULL)
 CREATE TABLE w (a INT NOT NULL, s INT AS (a + 1) STORED, v INT NOT NULL)
 CREATE VIEW v AS SELECT u.id, w.v, w.s FROM u JOIN w ON w.v = u.k
--- = Spj build=cc7e319ec172f3d9 refresh=7127fba37e8407d1 chunk-units=11b0ebc90fb51a8d units=b3c54f893e20df1d keys=cd7ffc5aa28039f7 derive=38b373d18c659bda hop=c5086d30bb2f44b5
+-- = Spj build=cc7e319ec172f3d9 refresh=7127fba37e8407d1 chunk-units=11b0ebc90fb51a8d units=b3c54f893e20df1d keys=cd7ffc5aa28039f7 derive=d44a6559bc7946d7 hop=c5086d30bb2f44b5
 CREATE TABLE p (id INT PRIMARY KEY, a INT NULL, g INT AS (a + 1) VIRTUAL, c INT NULL)
 CREATE VIEW v AS SELECT id, g, c FROM p
 -- = Spj build=66f5fe1996473d38 refresh=160d58e31d4a1a80 chunk-units=48e7853a378af3db units=0d4b50234043be06
@@ -3309,7 +3309,7 @@ CREATE VIEW v AS SELECT i.id AS iid, i.entity_id, i.extra, e.id AS eid, e.name F
 -- = Spj build=17d74effdd454d8d refresh=95cc37b21e19984c chunk-units=98bdca8bbf70507a units=4ad8b9be414b8402 keys=90f7d8b6499c02a7 hop=daa268590dbbe77b
 CREATE TABLE parts (id INT PRIMARY KEY, eid INT NOT NULL, qty INT NOT NULL, s INT AS (qty * 2) STORED, KEY (eid), KEY (s), FOREIGN KEY (eid) REFERENCES entities (id) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM parts GROUP BY s
--- = Grouped build=3c9cf5c536142aa3 refresh=e36816cafcf2594b chunk-units=bce10f4cd44f0ea8 units=0a44f95807822384 derive=8c2c454382e09845 seed=0128749b6bc41e64
+-- = Grouped build=3c9cf5c536142aa3 refresh=e36816cafcf2594b chunk-units=bce10f4cd44f0ea8 units=0a44f95807822384 derive=e15eaf9c44576a6d seed=0128749b6bc41e64
 -- tests/visibility.rs
 CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)
 CREATE VIEW v AS SELECT id, v FROM t WHERE v % 2 = 0
@@ -3389,11 +3389,11 @@ CREATE VIEW v AS SELECT id, v8, v16, v24, v64, u64, vd, vbd, vdec, vdecu, vdbl, 
 CREATE VIEW v AS SELECT vn + 1 AS k, COUNT(*) AS n FROM gen_t WHERE vs <> 'a\\b' GROUP BY vn + 1
 -- = Grouped build=b202330636bbddc7 refresh=0adc1e01b8c2a4d2 chunk-units=4e6dfe5be1a386c2 units=872d79491aa4c570 lookup=7c86dee4744999f8
 CREATE VIEW v AS SELECT st, sts, COUNT(*) AS n FROM gen_t GROUP BY st, sts
--- = Grouped build=02493aa675369ac8 refresh=5acf4f8e2a41ea40 chunk-units=1dff6626d3d0e314 units=30272a8f9c53dc5f derive=0cea0a62c65d72e8
+-- = Grouped build=02493aa675369ac8 refresh=5acf4f8e2a41ea40 chunk-units=1dff6626d3d0e314 units=30272a8f9c53dc5f derive=58a35cc2316e6530
 CREATE VIEW v AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.sts = o.status AND g.c10 = o.note GROUP BY o.status
--- = Grouped build=a1a5b2f3ed49f282 refresh=8d7dbc71eec7c7b8 chunk-units=27351d079a3ebd30 units=b6e1c7d40c6391cc derive=89d6987590d78f52
+-- = Grouped build=a1a5b2f3ed49f282 refresh=8d7dbc71eec7c7b8 chunk-units=27351d079a3ebd30 units=b6e1c7d40c6391cc derive=424005eed8c3373a
 CREATE VIEW v AS SELECT o.status COLLATE utf8mb4_bin AS k, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.c10 = o.note GROUP BY o.status COLLATE utf8mb4_bin
--- = Grouped build=97be486de4fff457 refresh=4988b5774fadd67f chunk-units=7f3516424585fd8d units=64d391f4acaf5fec lookup=440eee4fbe7b20b1 combination=f493127438287b36 derive=d3b6a62cf9633c53 hop=f36deb085b839c21
+-- = Grouped build=97be486de4fff457 refresh=4988b5774fadd67f chunk-units=7f3516424585fd8d units=64d391f4acaf5fec lookup=440eee4fbe7b20b1 combination=f493127438287b36 derive=1c9f22c88c8dcc76 hop=f36deb085b839c21
 -- by hand: a chain of link tables and a cascade map
 CREATE TABLE item_values (item_id INT NOT NULL, key_id INT NOT NULL, val VARCHAR(20), PRIMARY KEY (item_id, key_id), FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE)
 CREATE TABLE items (id INT PRIMARY KEY, kind_id INT, owner_id INT)
