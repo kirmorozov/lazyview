@@ -52,6 +52,7 @@ use crate::accumulate::{UnitChunk, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::datum::Key;
 use crate::engine::connect::{connect_source, connect_target};
+use crate::engine::read;
 use crate::engine::Engine;
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout};
@@ -61,7 +62,7 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// How many chunks one round of a sweep applies before it hands the loop back to the binlog reader
 /// and the other views. The bound is what makes the sweep interleaved; its size is a round's worth
@@ -221,8 +222,13 @@ impl Sweep {
             if let Err(e) = r {
                 let e = e.context(format!("the whole-view sweep of `{name}`"));
                 // A sweep whose cursors died is retried from the start, never answered by the
-                // single whole read the sweep replaced: say what failed on the way.
-                warn!("{e:#}");
+                // single whole read the sweep replaced: say what failed on the way. The read
+                // endpoint's streak already owns the one WARN of a refused position (#591).
+                if read::is_read_position_refused(&e) {
+                    debug!("{e:#}");
+                } else {
+                    warn!("{e:#}");
+                }
                 let _ = tx.send(Err(e)).await;
             }
         });
@@ -651,10 +657,7 @@ impl Engine {
                     let fresh = self.caps.fresh_snapshot;
                     let rows = self
                         .src
-                        .run(async |c| {
-                            mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh)
-                                .await
-                        })
+                        .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                         .await?;
                     work.source_queries += 1;
                     sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
@@ -687,9 +690,7 @@ impl Engine {
                     let fresh = self.caps.fresh_snapshot;
                     let gone = match self
                         .src
-                        .run(async |c| {
-                            mv::vanished(c, plan, layout, &chunk, &self.metrics, fresh).await
-                        })
+                        .vanished(plan, layout, &chunk, &self.metrics, fresh)
                         .await?
                     {
                         mv::Vanished::Keys(k) => k,
@@ -700,17 +701,7 @@ impl Engine {
                             work.source_queries += 1;
                             let rows = self
                                 .src
-                                .run(async |c| {
-                                    mv::read_source(
-                                        c,
-                                        plan,
-                                        layout,
-                                        Some(&chunk),
-                                        &self.metrics,
-                                        fresh,
-                                    )
-                                    .await
-                                })
+                                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                                 .await?;
                             sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
                             let new = mv::prepare(layout, rows);

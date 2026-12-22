@@ -1083,6 +1083,21 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
                     "the view was written during the writer fence's own delay: mv_rows_inserted                      moved from {rows0} to {}, so a refresh answered from somewhere other than the                      fenced read endpoint (drive {k})",
                     eng.snapshot().mv_rows_inserted
                 );
+                let expected = k as u64 + 1;
+                let refused = converge(
+                    "#591: the consecutive-refusal gauge to advance after each drive",
+                    Duration::from_secs(60),
+                    || async { Ok(eng.read_refused(&endpoint).is_some_and(|count| count >= expected)) },
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "#591: drive {k} did not advance the consecutive-refusal gauge for {endpoint}"
+                    )
+                })?;
+                ctx.log(format!(
+                    "#591: drive {k} left consecutive refusals >= {expected} in {refused:?}"
+                ));
             }
             eng.check_alive()?;
             ensure!(
@@ -1096,6 +1111,15 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
             wait_reader_has(&base, &set, maria, t_catchup()).await?;
             add_rows(&db, 61, 61).await?;
             verify(&ctx, &mut eng, &db, &specs(), "after the applier restarted").await?;
+            let recovered = converge(
+                "#591: the read endpoint gauge to return to zero",
+                t_catchup(),
+                || async { Ok(eng.read_refused(&endpoint) == Some(0)) },
+            )
+            .await?;
+            ctx.log(format!(
+                "the read endpoint recovered in {recovered:?}; gauge reset to zero"
+            ));
             eng.stop().await?;
             Ok(())
         },
@@ -1496,22 +1520,35 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
 
             // The condition, per flavor, restored on every path out of the case.
             let mut restore: Vec<String> = Vec::new();
+            let gtparam = if maria {
+                "gtid_strict_mode"
+            } else {
+                "gtid_mode"
+            };
             if maria {
-                // Measured on the galera lane at 09:25Z (`lvt_re_preflight_vanpit`): with
-                // `gtid_strict_mode = OFF` the reader answered the pre-flight's own probe
-                // (`MASTER_GTID_WAIT('<server_id>-0-0', 0)`) and the run built both views normally,
-                // because that switch gates `GET_MASTER_GTID_POS` — the dump's anchor, which is
-                // asked of the *writer* — and not the read side's wait. So this flavor has no
-                // runtime lever that makes a reader unfenceable without damaging the family, and
-                // the engine offers no refusal for the case to assert. Asserting one anyway would
-                // be a test that passes only while nobody reads it; adding the refusal to
-                // `maria::read_preflight` is a rule about who may run a read endpoint, which is
-                // lv-super's and the owner's call (ruling of 10:44Z), and it is filed as an issue
-                // with that measurement. The MySQL family's arm below is what this lane proves.
-                ctx.log(format!(
-                    "EXCLUDED from the claimed proof: the MariaDB arm needs a reader the flavor                      cannot fence, and no runtime condition on {base} does that —                      gtid_strict_mode=OFF gates the dump's anchor on the writer, not the read                      side's wait (measured 09:25Z, lvt_re_preflight_vanpit: the wait answered 0 and                      both views built); the hazard is filed as an issue, the refusal is not ours to                      add"
-                ));
-                return Ok(());
+                // On a Galera node this arm cannot assert a refusal: maria::read_preflight's
+                // wsrep branch returns Ok(()) at src/source/maria.rs:712, before the
+                // gtid_strict_mode check at :719, and the per-batch fence on a member is
+                // wsrep_sync_wait=1 plus a gtid_covers check of gtid_binlog_state
+                // (src/engine/read.rs:120-133) — neither reads gtid_strict_mode. Measured on
+                // the galera lane at 09:25Z (lvt_re_preflight_vanpit): with gtid_strict_mode =
+                // OFF the reader answered the pre-flight's own probe (MASTER_GTID_WAIT
+                // ('<server_id>-0-0', 0)) and both views built normally, because that switch
+                // gates GET_MASTER_GTID_POS — the dump's anchor, asked of the writer — and not
+                // the read side's wait; on a member every writeset arrives through the provider
+                // with a GTID in gtid_binlog_state regardless of the switch. The refusal stands
+                // for non-wsrep MariaDB replicas, where the fence is MASTER_GTID_WAIT.
+                let wsrep = global_var(&base, "wsrep_provider").await?;
+                if wsrep.as_deref().is_some_and(|p| p != "none") {
+                    ctx.log(
+                        "EXCLUDED from the claimed proof on a Galera node: maria::read_preflight's \
+                         wsrep branch returns before the gtid_strict_mode check, and the member's \
+                         fence (wsrep_sync_wait + gtid_covers) does not read that variable \
+                         (measured 09:25Z, lvt_re_preflight_vanpit: with gtid_strict_mode = OFF \
+                         the probe answered and both views built)",
+                    );
+                    return Ok(());
+                }
             }
             let rd = {
                 // The documented staged transition, dynamic on an idle server. The reader's own applier
@@ -1522,36 +1559,49 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                     .context("stopping the reader's applier")?;
                 r.disconnect().await.ok();
                 restore.push("START REPLICA".to_string());
-                // Staged, dynamic, and stopped at OFF_PERMISSIVE: that is already "not ON", which
-                // is all the pre-flight needs to refuse. The last step to OFF is MySQL's to refuse
-                // (3111 on a server with GTID history, and 8.4 keeps enforce_gtid_consistency from
-                // going OFF at all), and the fence treats OFF_PERMISSIVE exactly as OFF — so the
-                // case asks the server for the condition the endpoint actually sees, not for a
-                // harder one it gains nothing from.
-                for (s, back) in [
-                    (
-                        "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
-                        "SET GLOBAL gtid_mode = 'ON'",
-                    ),
-                    (
-                        "SET GLOBAL gtid_mode = 'OFF_PERMISSIVE'",
-                        "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
-                    ),
-                ] {
+                if maria {
+                    // MariaDB: `gtid_strict_mode = OFF` lets the node take direct non-transactional
+                    // writes that carry no GTID, so a satisfied `MASTER_GTID_WAIT` can still miss
+                    // rows — a silent-divergence hazard. The pre-flight refuses it (issue #586).
                     let mut r = connect(&base).await?;
-                    let e = exec(&mut r, s)
+                    let e = exec(&mut r, "SET GLOBAL gtid_strict_mode = OFF")
                         .await
-                        .with_context(|| format!("the reader refused {s}"));
+                        .with_context(|| "the reader refused SET GLOBAL gtid_strict_mode = OFF");
                     r.disconnect().await.ok();
                     e?;
-                    restore.push(back.to_string());
+                    restore.push("SET GLOBAL gtid_strict_mode = ON".to_string());
+                } else {
+                    // Staged, dynamic, and stopped at OFF_PERMISSIVE: that is already "not ON", which
+                    // is all the pre-flight needs to refuse. The last step to OFF is MySQL's to refuse
+                    // (3111 on a server with GTID history, and 8.4 keeps enforce_gtid_consistency from
+                    // going OFF at all), and the fence treats OFF_PERMISSIVE exactly as OFF — so the
+                    // case asks the server for the condition the endpoint actually sees, not for a
+                    // harder one it gains nothing from.
+                    for (s, back) in [
+                        (
+                            "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
+                            "SET GLOBAL gtid_mode = 'ON'",
+                        ),
+                        (
+                            "SET GLOBAL gtid_mode = 'OFF_PERMISSIVE'",
+                            "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
+                        ),
+                    ] {
+                        let mut r = connect(&base).await?;
+                        let e = exec(&mut r, s)
+                            .await
+                            .with_context(|| format!("the reader refused {s}"));
+                        r.disconnect().await.ok();
+                        e?;
+                        restore.push(back.to_string());
+                    }
                 }
                 let mut r = connect(&base).await?;
-                let mode = scalar(&mut r, "SELECT @@GLOBAL.gtid_mode").await?;
+                let mode = scalar(&mut r, &format!("SELECT @@GLOBAL.{gtparam}")).await?;
                 r.disconnect().await.ok();
                 ensure!(
                     mode.as_deref() != Some("ON"),
-                    "the reader's gtid_mode is still {mode:?}: the pre-flight would accept it"
+                    "the reader's {gtparam} is still {mode:?}: the pre-flight would accept it"
                 );
                 reader_dsn(&readers, seat, &db.name)
             };
@@ -1586,7 +1636,7 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                 "the refusal does not name the operator's path: {msg}"
             );
             ensure!(
-                msg.contains("gtid_mode") && msg.contains("must be ON"),
+                msg.contains(gtparam) && msg.contains("must be ON"),
                 "the refusal does not name the GTID condition: {msg}"
             );
             let mut c = db.conn().await?;
@@ -1762,15 +1812,14 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 // The signature of "waited for, refused, never read", asserted once at the bound:
                 // the wait was asked repeatedly, every ask was refused at the bound, the operator
                 // was told (refresh_errors), and no row was served (no target table at all).
-                let mut refusals = 0usize;
-                let mut from = 0u64;
+                let refusals = eng.read_refused(&authority_of(&rd)).unwrap_or(0);
                 let mut needed: Option<String> = None;
+                let mut from = 0u64;
                 while let Some(l) = engineproc::first_line_with(
                     &eng.log_path,
                     "read endpoint not caught up",
                     &mut from,
                 ) {
-                    refusals += 1;
                     needed = needed_from(&l);
                 }
                 let errs = eng.snapshot().refresh_errors;
@@ -1795,7 +1844,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                     ));
                 }
                 engineproc::measured(format!(
-                    "galera: over 6 batch bounds the run asked its reader {} times and every ask                      was refused at the bound; refresh_errors moved to {}; no target table was                      built ({}); needed {}{}",
+                    "galera: over 6 batch bounds the run's lazyview_read_refused gauge reached {} consecutive refused asks; refresh_errors moved to {}; no target table was                      built ({}); needed {}{}",
                     refusals,
                     errs,
                     if built { "built" } else { "absent" },
@@ -1804,7 +1853,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 ));
                 ensure!(
                     refusals >= 3,
-                    "the run refused its reader only {refusals} times in 6 batch bounds: it is                      neither waiting for it nor refusing it"
+                    "#591: the run's consecutive-refusal gauge stayed at {refusals} after 6 batch bounds: it is neither waiting for it nor refusing it"
                 );
                 ensure!(
                     errs > 0,
@@ -1828,7 +1877,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                     ));
                 }
                 ctx.log(format!(
-                    "EXCLUDED from the claimed proof: the causal rounds ask the member to hold                      {needed:?} and its own gtid_binlog_state does not cover {gap:?} — a member                      cannot answer a wait for what it has not received, so the exactness leg is                      the family's and the provider's, not the engine's. What this lane did prove                      is the contract of the PR: {refusals} asks, {refusals} refusals at the bound,                      refresh_errors at {errs}, and no row served. Filed as the never-answering-                         reader issue."
+                    "EXCLUDED from the claimed proof: the causal rounds ask the member to hold                      {needed:?} and its own gtid_binlog_state does not cover {gap:?} — a member                      cannot answer a wait for what it has not received, so the exactness leg is                      the family's and the provider's, not the engine's. What this lane did prove                      is the contract of the PR: {refusals} asks, {refusals} refusals at the bound,                      refresh_errors at {errs}, and no row served. Filed as the never-answering-                         reader issue; the refusal count is the gauge, not a count of WARN lines."
                 ));
                 return Ok(());
             }
@@ -2298,6 +2347,101 @@ fn read_endpoint_runtime_rebuild_anchors_at_the_stream_server() {
             builds(&eng) > builds0,
             "the runtime rebuild rebuilt nothing: full_rebuilds stayed at {builds0}"
         );
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
+// =========================================================================================== K
+//
+// The leftover-view-table reclaim at startup (PR #921, E1b) with a read endpoint configured: the
+// search for tables lazyview marked as its own runs on `stream_role()` — the writer session of the
+// read split, not the reader. This case pins that: a marked orphan table in the engine's schema is
+// dropped at startup even while `LAZYVIEW_READ_DSN` points at a second server, and a foreign table
+// (no marker) beside it survives.
+
+/// The marker prefix of lazyview's own tables (`lazyview::target::MARKER_PREFIX`). The test writes
+/// the literal so the comment it plants is the text the search looks for, not a constant that
+/// could drift with the search.
+const MARK: &str = "lazyview:v1 ";
+
+/// Plants a base table `items` and two tables in the engine's schema: `orphan_items`, carrying
+/// lazyview's ownership marker, and `foreign_items`, an ordinary table with no marker. Returns the
+/// connection.
+async fn plant_leftover(db: &Db) -> Result<mysql_async::Conn> {
+    let mut c = db.conn().await?;
+    exec_all(
+        &mut c,
+        &[
+            "CREATE TABLE items (id INT PRIMARY KEY, qty INT)",
+            &format!(
+                "CREATE TABLE orphan_items (id INT PRIMARY KEY) COMMENT '{MARK}view=orphan def=7'"
+            ),
+            "CREATE TABLE foreign_items (id INT PRIMARY KEY) COMMENT 'a foreign table'",
+        ],
+    )
+    .await?;
+    Ok(c)
+}
+
+/// The assertions after the reclaim: the foreign table (no marker) and the base table survive.
+async fn assert_leftover_survivors(c: &mut mysql_async::Conn) -> Result<()> {
+    ensure!(
+        table_exists(c, "foreign_items").await?,
+        "the foreign table foreign_items was dropped: the search is a marker search, not a name search"
+    );
+    ensure!(
+        table_exists(c, "items").await?,
+        "the base table items was dropped"
+    );
+    Ok(())
+}
+
+#[test]
+fn leftover_reclaim_with_read_endpoint() {
+    const TEST: &str = "leftover_reclaim_with_read_endpoint";
+    scenario(TEST, |ctx| async move {
+        let db = ctx.new_db("lv_orphan_read").await?;
+        let seat = db.server_idx;
+        let readers = match readers_or_skip(&ctx, TEST, seat) {
+            Some(r) => r,
+            None => return Ok(()),
+        };
+        let mut c = plant_leftover(&db).await?;
+        // The read DSN as the engine's own account, on the reader, for this schema.
+        let read_dsn = dsn_with_user(&dsn_with_db(&readers[seat], &db.name), &engine_user());
+        let mut eng = ctx.start_engine(
+            &db,
+            &[
+                ("LAZYVIEW_READ_DSN", &read_dsn),
+                ("LAZYVIEW_READ_MAX_LAG_MS", "5000"),
+            ],
+        )?;
+        // Bounded condition wait on the table's own absence (the engine logs the drop *before* the
+        // `DROP TABLE` runs, so the log line alone is not the fact).
+        let dsn = db.dsn.clone();
+        wait_until(
+            "the startup reclaim to drop the marked table orphan_items",
+            t_ready(),
+            move || {
+                let dsn = dsn.clone();
+                async move {
+                    let mut c = connect(&dsn).await?;
+                    let gone = !table_exists(&mut c, "orphan_items").await?;
+                    c.disconnect().await.ok();
+                    Ok(gone)
+                }
+            },
+        )
+        .await
+        .with_context(|| "the marked table orphan_items survived the startup reclaim")?;
+        let line = eng
+            .wait_log_line("removing a table lazyview created", Duration::from_secs(5))
+            .await
+            .unwrap_or_default();
+        ctx.log(format!("reclaim logged with a read endpoint: {line}"));
+        assert_leftover_survivors(&mut c).await?;
+        c.disconnect().await.ok();
         eng.stop().await?;
         Ok(())
     });

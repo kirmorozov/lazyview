@@ -26,6 +26,7 @@ use anyhow::{Context, Result};
 use mysql_async::prelude::*;
 use mysql_async::Conn;
 use mysql_async::Params;
+use mysql_async::Value;
 
 use crate::source::{Cursor, Flavor};
 use crate::stats::BuiltIndex;
@@ -84,15 +85,8 @@ impl<'a> From<&'a mut MetaStore> for MetaConn<'a> {
 }
 
 impl MetaStore {
-    /// The MySQL-family connection, for a question about the source's own tables that is asked on
-    /// this role. A PostgreSQL store cannot answer it, and the refusal names `what`.
-    pub(crate) fn mysql(&mut self, what: &str) -> Result<&mut mysql_async::Conn> {
-        match self {
-            MetaStore::Mysql(c) => Ok(c),
-            MetaStore::Postgres { .. } => {
-                anyhow::bail!("{what} is not asked on a PostgreSQL metadata connection")
-            }
-        }
+    pub(crate) fn is_postgres(&self) -> bool {
+        matches!(self, MetaStore::Postgres { .. })
     }
 }
 
@@ -1644,18 +1638,58 @@ pub async fn delete_stale_state<'a>(
 
 /// Bumps `refreshed_at` of views that were refreshed incrementally. `names` is never empty:
 /// the only caller (the engine's flush loop) skips the batch when nothing was refreshed.
-pub async fn touch_refreshed<'a>(conn: impl Into<MetaConn<'a>>, names: &[String]) -> Result<()> {
-    let conn = match conn.into() {
-        MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("touch_refreshed"),
-    };
-    let marks = vec!["?"; names.len()].join(",");
-    conn.exec_drop(
-        format!("UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) WHERE `state` = 'ready' AND `name` IN ({marks})"),
-        names.to_vec(),
-    )
-    .await?;
-    Ok(())
+///
+/// The write carries the fencing condition every other writer of the control store carries
+/// (#854). A state row says what the *leader* saw, so a replaced instance has no more right to
+/// advance `refreshed_at` than to save a position: an instance frozen mid-flush (a paused VM) and
+/// replaced meanwhile wakes and sends exactly one such touch, and before this it wrote rows the
+/// new leader owns with no check at all. `refreshed_at` is the one column a wrong value of is not
+/// caught by a later read — no view row and no position moves with it — so it was the one write
+/// that could drift ahead of the truth without ever being noticed.
+///
+/// `_lazyview_state` has no epoch column of its own (it is per view and target, not per instance),
+/// so the guard borrows the coordination store's: the statement stamps a row only while
+/// `_lazyview_status` still holds *this* instance at *this* epoch, the same `instance_id`/`epoch`
+/// pair that [`save_position`] and [`save_position_pair`] put in their `WHERE`. It is one statement, so
+/// there is no read-then-write window for a replaced instance to slip through, and the guard is a
+/// plain consistent read, so a stale touch never takes a lock on the row the new leader is saving.
+/// A status row that is gone matches nothing either: no row, no proof of leadership. The engine
+/// asks its leadership gate (`engine::fence::leader_holds`) before it issues this; the epoch is
+/// the backstop for the touch already on the wire when the gate closed, exactly as it is for a
+/// save.
+///
+/// Cost (guard R3): both arms are O(names) — the MySQL arm builds `vec!["?"; names.len()]` and
+/// maps over `names` for the placeholders and args, the Postgres arm clones `names.to_vec()` for
+/// the `= ANY($3::text[])` parameter; each call issues exactly one statement. The engine calls
+/// this at most once per 10s per flush when the drained `self.refreshed` list is non-empty
+/// (src/engine/flush.rs, gated by `last_touch.elapsed() >= 10s`), so the per-flush cost is
+/// bounded by the number of targets refreshed in that flush.
+pub async fn touch_refreshed<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    names: &[String],
+    instance: &str,
+    epoch: u64,
+) -> Result<()> {
+    match conn.into() {
+        MetaConn::Mysql(c) => {
+            let marks = vec!["?"; names.len()].join(",");
+            let mut args: Vec<Value> = vec![instance.into(), epoch.into()];
+            args.extend(names.iter().map(|n| n.as_str().into()));
+            c.exec_drop(
+                format!(
+                    "UPDATE `_lazyview_state` SET `refreshed_at` = CURRENT_TIMESTAMP(3) \
+                     WHERE EXISTS (SELECT 1 FROM `_lazyview_status` WHERE `instance_id` = ? AND `epoch` = ?) \
+                       AND `state` = 'ready' AND `name` IN ({marks})"
+                ),
+                args,
+            )
+            .await?;
+            Ok(())
+        }
+        MetaConn::Postgres { client, schema } => {
+            postgres::touch_refreshed(client, schema, instance, epoch as i64, names).await
+        }
+    }
 }
 
 /// `(name, target)` of every state row.
@@ -2637,8 +2671,6 @@ mod tests {
             client,
             schema: "lv".into(),
         };
-        let e = store.mysql("the leftover tables").err().unwrap();
-        assert!(e.to_string().contains("the leftover tables"), "{e}");
         let e = set_last_error(&mut store, "v", "source", None)
             .await
             .unwrap_err();

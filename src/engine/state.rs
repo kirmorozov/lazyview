@@ -2,7 +2,7 @@
 use crate::accumulate::{KeySet, UnitSet};
 use crate::analyze::ViewPlan;
 use crate::binlog::Position;
-use crate::engine::connect::server_gone;
+use crate::engine::connect::{server_gone, RoleConn};
 use crate::engine::fence::{is_leader_hold, XA_PIN_MAX};
 use crate::engine::lag::{
     pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
@@ -11,19 +11,23 @@ use crate::engine::lag::{
 use crate::engine::plan::{mode_name, pending_ids};
 use crate::engine::*;
 use crate::engine::{LiveRefresh, ShownState, Slot, WaitingFor};
-use crate::meta::{self, StateUpdate};
+use crate::meta::{self, MetaStore, StateUpdate};
 use crate::metrics::Metrics;
 use crate::otel;
 use crate::source::Cursor;
 use crate::target;
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// The once-a-minute clocks of the `Engine::core_events` warnings (guard R1 c; one per warning).
 pub(super) static LAST_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// The clock behind the owed-row refusal ERROR in [`write_owed_pass`]: one line a minute for the
+/// row the position save is waiting on, not one per flush while the server keeps refusing it.
+static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// The batch-wide bucket of [`Engine::otel_links`]: the source transactions that came through the
 /// dedup core, which the engine cannot attribute to a view without a lookup the event path does not
@@ -47,6 +51,73 @@ const OUTAGE_FAILURES: u32 = 9;
 /// failed in a row before this one.
 fn outage_is_short(err: &anyhow::Error, live: bool, failed: u32) -> bool {
     live && failed + 1 < OUTAGE_FAILURES && server_gone(err)
+}
+
+/// The answer of one owed-row write attempt in [`write_owed_pass`]. Split from the async write so
+/// the decision — keep the debt and hold the position save back, or pay it and move on — is
+/// unit-testable without a connection. The caller classifies the write into one of these.
+enum OwedWrite {
+    /// The row is written (or the view/target it belonged to is gone): the debt is paid.
+    Paid,
+    /// Connection-class failure: keep every debt and abort the pass, so the caller heals the link
+    /// and the next save retries. The position does not pass them.
+    Reconnect(anyhow::Error),
+    /// The server refused the write (a privilege revoked mid-run, a statement it answers no to, a
+    /// deadlock past its bound): keep THIS debt and stop the pass here, so the position save that
+    /// waits for the row does not pass a view in `error` whose row was never written (#840, #899).
+    /// The next save tries again; there is no retry loop of its own.
+    Refused(anyhow::Error),
+}
+
+/// Writes the state rows owed to the position save that waits ([`Engine::write_owed_rows`]),
+/// taking the keys from the front of `owed`. `slots`/`shown` say which rows are still owed (a row
+/// whose view or target is gone goes with it, unpaid); `attempt` writes one row and classifies the
+/// outcome. A connection failure aborts the pass with `Err` (the caller heals the link). A refusal
+/// keeps the front key in `owed` and returns `Ok` here — the caller's `!owed.is_empty()` check then
+/// holds the save back, the same way a connection failure does, so the position never gets past a
+/// row the server refused. `warn_throttled` keeps the refusal ERROR line to one a minute.
+async fn write_owed_pass<A>(
+    owed: &mut BTreeSet<(String, String)>,
+    slots: &[Slot],
+    shown: &HashMap<(String, String), ShownState>,
+    mut attempt: A,
+) -> Result<()>
+where
+    A: AsyncFnMut((String, String), ShownState) -> OwedWrite,
+{
+    while let Some(key) = owed.first().cloned() {
+        // The rows of a view or a target that is gone went with it.
+        let current = slots
+            .iter()
+            .any(|s| s.name == key.0 && s.targets.contains(&key.1));
+        if let Some(row) = shown.get(&key).filter(|_| current).cloned() {
+            match attempt(key.clone(), row.clone()).await {
+                OwedWrite::Paid => info!(view = %key.0, target = %key.1, state = %row.state,
+                    "the state row that could not be written is written now"),
+                OwedWrite::Reconnect(e) => {
+                    return Err(e.context(format!(
+                        "writing the owed _lazyview_state row of {}@{}",
+                        key.0, key.1
+                    )))
+                }
+                OwedWrite::Refused(e) => {
+                    crate::accumulate::warn_throttled(&LAST_REFUSED, || {
+                        error!(view = %key.0, target = %key.1,
+                            "the _lazyview_state row of {}@{} is refused by the server: {e:#}; \
+                             the binlog position is not saved until it is written \
+                             (check the engine user's write right on _lazyview_state); \
+                             the next save tries again",
+                            key.0, key.1)
+                    });
+                    // Keep the debt: do NOT remove the key, and stop the pass here. The save that
+                    // waits sees a still-owed front row and holds itself back.
+                    return Ok(());
+                }
+            }
+        }
+        owed.remove(&key);
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -84,7 +155,8 @@ impl Engine {
             self.owe_row(key);
             return;
         }
-        let written = self.write_row(&key, &row, state == "ready").await;
+        let written =
+            Self::write_row(&mut self.meta, &self.slots, &key, &row, state == "ready").await;
         if state == "ready" {
             self.owned.insert(key.clone(), hash.to_string());
         }
@@ -106,7 +178,8 @@ impl Engine {
     /// names once the new one says more than an error. `managed`: our table is in place under the
     /// name (a row that says so already keeps it).
     async fn write_row(
-        &mut self,
+        meta_conn: &mut RoleConn<MetaStore>,
+        slots: &[Slot],
         key: &(String, String),
         row: &ShownState,
         managed: bool,
@@ -127,15 +200,14 @@ impl Engine {
             // target, a row deleted by hand) is written at the request value the view is built at,
             // so it does not ask for a rebuild at the next start; an existing row keeps the value
             // `serve_rebuild` gave it (the column is not in the UPDATE list).
-            rebuild_served: self
-                .slots
+            rebuild_served: slots
                 .iter()
                 .find(|s| s.def_id == row.definition_id)
                 .map_or(0, |s| s.rebuild_served),
         };
-        self.meta.run(async |c| meta::set_state(c, u).await).await?;
+        meta_conn.run(async |c| meta::set_state(c, u).await).await?;
         if row.state != "error" {
-            self.meta
+            meta_conn
                 .run(async |c| meta::delete_stale_state(c, row.definition_id, &key.0).await)
                 .await
                 .context("deleting the stale state rows of the view")?;
@@ -150,33 +222,31 @@ impl Engine {
     }
 
     /// Writes the state rows that are owed ([`Engine::owed_rows`]), for the position save that waits
-    /// for them. The row may be all that makes a restart rebuild its view: a view in `error` does not
-    /// hold the position ([`crate::engine::lag::floor_pins_of`]), so a save that passed a lost
-    /// `error` row left a `ready` view without the change it was owed, for good and without a word.
-    /// The row goes as last shown, so a view that recovered meanwhile owes its `ready`.
+    /// for them (see [`write_owed_pass`]). The row may be all that makes a restart rebuild its view:
+    /// a view in `error` does not hold the position ([`crate::engine::lag::floor_pins_of`]), so a
+    /// save that passed a lost `error` row left a `ready` view without the change it was owed, for
+    /// good and without a word. The row goes as last shown, so a view that recovered meanwhile owes
+    /// its `ready`. The write and its classification live here; the decision is [`write_owed_pass`].
     async fn write_owed_rows(&mut self) -> Result<()> {
-        while let Some(key) = self.owed_rows.first().cloned() {
-            // The rows of a view or a target that is gone went with it.
-            let current = self
-                .slots
-                .iter()
-                .any(|s| s.name == key.0 && s.targets.contains(&key.1));
-            if let Some(row) = self.shown.get(&key).filter(|_| current).cloned() {
-                match self.write_row(&key, &row, row.state == "ready").await {
-                    Ok(()) => info!(view = %key.0, target = %key.1, state = %row.state,
-                        "the state row that could not be written is written now"),
-                    Err(e) if self.meta.gone(&e) => {
-                        return Err(e.context(format!(
-                            "writing the owed _lazyview_state row of {}@{}",
-                            key.0, key.1
-                        )))
-                    }
-                    Err(e) => warn!("writing _lazyview_state for {}@{}: {e:#}", key.0, key.1),
-                }
-            }
-            self.owed_rows.remove(&key);
-        }
-        Ok(())
+        write_owed_pass(
+            &mut self.owed_rows,
+            &self.slots,
+            &self.shown,
+            async |key, row| match Self::write_row(
+                &mut self.meta,
+                &self.slots,
+                &key,
+                &row,
+                row.state == "ready",
+            )
+            .await
+            {
+                Ok(()) => OwedWrite::Paid,
+                Err(e) if self.meta.gone(&e) => OwedWrite::Reconnect(e),
+                Err(e) => OwedWrite::Refused(e),
+            },
+        )
+        .await
     }
 
     /// A failed metadata statement: connection-class errors heal the connection and are retried
@@ -225,7 +295,11 @@ impl Engine {
     /// plan); it no longer holds back the saved position.
     pub(super) async fn slot_error(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
-        error!(view = %self.slots[idx].name, "{msg}");
+        if read::is_read_position_refused(err) {
+            debug!(view = %self.slots[idx].name, "{msg}");
+        } else {
+            error!(view = %self.slots[idx].name, "{msg}");
+        }
         let s = &mut self.slots[idx];
         s.error = Some(msg.clone());
         s.waiting = None;
@@ -271,7 +345,11 @@ impl Engine {
     /// slot's holds on the saved position alone: the work is still owed from there.
     pub(super) async fn slot_building(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
-        warn!(view = %self.slots[idx].name, "{msg}");
+        if read::is_read_position_refused(err) {
+            debug!(view = %self.slots[idx].name, "{msg}");
+        } else {
+            warn!(view = %self.slots[idx].name, "{msg}");
+        }
         let (name, id, hash, targets, plan) = (
             self.slots[idx].name.clone(),
             self.slots[idx].def_id,
@@ -382,7 +460,7 @@ impl Engine {
             info!(view = %name, %target, "state row was deleted; writing it again");
             let key = (name, target);
             let managed = self.owned.contains_key(&key);
-            self.write_row(&key, &v, managed).await?;
+            Self::write_row(&mut self.meta, &self.slots, &key, &v, managed).await?;
         }
         Ok(())
     }
@@ -724,6 +802,17 @@ impl Engine {
         }
         if !self.owed_rows.is_empty() {
             self.write_owed_rows().await?;
+            // A row the server refused (not a connection failure) is still owed: the position must
+            // not get past it. A view in `error` does not hold the position
+            // ([`crate::engine::lag::floor_pins_of`]), so a save that passed a state row the server
+            // never let us write left a `ready` view without the change it owed — the exact door
+            // #840 closed (#899). The save is held back the way a connection failure holds it: it
+            // simply does not go ahead. `persist_needed` stays armed and `last_persist` moves up,
+            // so the next flush — not this hot loop — tries the write again (no retry loop here).
+            if !self.owed_rows.is_empty() {
+                self.last_persist = Instant::now();
+                return Ok(());
+            }
         }
         // The holds of the XA transactions still open or prepared (see [`save_floor_of`]): their
         // rows sit in memory and a source read cannot see them, so the save waits for the cursor
@@ -1168,6 +1257,98 @@ pub(super) mod tests {
         assert!(!outage_is_short(&gone, false, 0), "nothing serves the view");
         let refused = crate::engine::slots::tests::server(1146);
         assert!(!outage_is_short(&refused, true, 0), "the server answered");
+    }
+
+    /// The debt of a state row the server REFUSED (a non-connection error, e.g. the engine user's
+    /// write right on `_lazyview_state` revoked mid-run) must survive the owed-row pass: `write_owed_pass`
+    /// keeps the key and stops there, so `persist_position`'s `!owed_rows.is_empty()` check holds the
+    /// save back and the position never passes a view in `error` whose row was never written (#840,
+    /// #899). Red on origin/main, where any non-connection error fell through to `owed_rows.remove`
+    /// and let the save pass the lost `error` row. The write is refused with 1045 (access denied);
+    /// `binlog::is_transient` (the classifier `meta.gone` uses) says it is not a connection error.
+    #[tokio::test]
+    async fn a_refused_owed_row_keeps_the_debt_and_holds_the_save_back() {
+        use crate::engine::slots::tests::{server, slot};
+        let key = ("db.v".to_string(), "t1".to_string());
+        let mut owed = BTreeSet::new();
+        owed.insert(key.clone());
+        let mut shown = HashMap::new();
+        shown.insert(
+            key.clone(),
+            ShownState {
+                definition_id: 7,
+                hash: "h".into(),
+                mode: "incremental".into(),
+                detail: None,
+                route: None,
+                access: None,
+                state: "error".into(),
+                error: Some("writing is denied".into()),
+            },
+        );
+        let slots = vec![slot(None, None)];
+        let r = write_owed_pass(&mut owed, &slots, &shown, async |_key, _row| {
+            let e = server(1045);
+            if crate::binlog::is_transient(&e) {
+                OwedWrite::Reconnect(e)
+            } else {
+                OwedWrite::Refused(e)
+            }
+        })
+        .await;
+        assert!(
+            r.is_ok(),
+            "a refused write is not fatal to the flush; the save just waits"
+        );
+        assert!(
+            owed.contains(&key),
+            "the debt must stay so the position save does not pass an unwritten error row (#899)"
+        );
+    }
+
+    /// The two arms the refused case is held against: a connection failure still aborts the whole
+    /// pass with the debt kept (the save retries after the heal), and a write that goes pays it.
+    #[tokio::test]
+    async fn owed_pass_reconnects_on_a_connection_failure_and_pays_on_a_write() {
+        use crate::engine::slots::tests::{server, slot};
+        let key = ("db.v".to_string(), "t1".to_string());
+        let mut shown = HashMap::new();
+        shown.insert(
+            key.clone(),
+            ShownState {
+                definition_id: 7,
+                hash: "h".into(),
+                mode: "incremental".into(),
+                detail: None,
+                route: None,
+                access: None,
+                state: "error".into(),
+                error: Some("the server went away".into()),
+            },
+        );
+        let slots = vec![slot(None, None)];
+        // Connection-class (1053: the server is shutting down): the pass aborts with the debt kept,
+        // so `persist_position` fails the save and the caller heals the link before the next one.
+        let mut owed = BTreeSet::new();
+        owed.insert(key.clone());
+        let r = write_owed_pass(&mut owed, &slots, &shown, async |_key, _row| {
+            OwedWrite::Reconnect(server(1053))
+        })
+        .await;
+        assert!(r.is_err(), "a connection failure aborts the save");
+        assert!(
+            owed.contains(&key),
+            "a connection failure keeps the debt (unchanged)"
+        );
+        // A write that goes pays the debt and the set drains.
+        let mut owed = BTreeSet::new();
+        owed.insert(key.clone());
+        let r = write_owed_pass(&mut owed, &slots, &shown, async |_key, _row| {
+            OwedWrite::Paid
+        })
+        .await;
+        assert!(r.is_ok());
+        assert!(owed.is_empty(), "the row is written: the debt is paid");
     }
 
     /// The served-rebuild floor a restart keeps covers exactly the rows `meta::serve_rebuild`

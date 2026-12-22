@@ -135,10 +135,14 @@ impl Engine {
         let state = if routine {
             HashMap::new()
         } else {
-            self.meta
-                .run(async |c| meta::load_state(c).await)
-                .await
-                .unwrap_or_default()
+            match self.meta.run(async |c| meta::load_state(c).await).await {
+                Ok(rows) => rows,
+                Err(e) if self.meta.is_postgres() => {
+                    self.slot_error(idx, &e).await;
+                    return;
+                }
+                Err(_) => HashMap::new(),
+            }
         };
         let specs: Vec<BuildSpec> = targets
             .iter()
@@ -223,6 +227,7 @@ impl Engine {
             wsrep: rr.wsrep,
             ctrl_opts: rr.ctrl_opts.clone(),
             flavor: self.flavor,
+            refused: rr.refused.clone(),
         });
         let task = tokio::spawn(build_task(
             self.query_opts.clone(),
@@ -400,6 +405,18 @@ impl Engine {
         }
         held.retain(|t, _| !touched.contains(t));
         let (def, targets) = (s.definition.clone(), s.targets.clone());
+        // The fence comes before the drain, and the one fence covers both reads below. The catalog
+        // read must see the DDL; and the drain runs the due jobs of EVERY view on the core, not only
+        // this one's, each a read of its own sources ([`Self::flush_dedup`]). Drained before the
+        // fence, a view this DDL does not touch read its table while a transaction the stream had
+        // already delivered was not visible yet: its mark was spent on a read without those rows,
+        // and the view stayed wrong for good (the 48 h soak of 0.2.0-rc.1: a group missing).
+        // `false` leaves every queued row where it is. A PostgreSQL source reaching the MySQL-family
+        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
+        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
+        if !self.fence().await? {
+            return Ok(false);
+        }
         // A core-owned version's queued rows predate this DDL: drain them here, between
         // transactions, while (a) is still the authority and `l.plan` is not swapped yet (a job
         // of a version the executor has taken over only drains the queue and answers empty, so
@@ -409,12 +426,6 @@ impl Engine {
         if !self.in_txn && self.on_core(id) {
             self.flush_dedup().await;
         }
-        // The catalog read below must see the DDL. A PostgreSQL source reaching the MySQL-family
-        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
-        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
-        if !self.fence().await? {
-            return Ok(false);
-        }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
             Err(e) => {
@@ -422,7 +433,7 @@ impl Engine {
                 return Ok(false);
             }
         };
-        let Some(head) = self.catalog_head().await else {
+        let Some(head) = self.catalog_head().await? else {
             return Ok(false);
         };
         let Some(l) = self.slots[i].live.as_mut() else {
@@ -2733,9 +2744,29 @@ pub(super) async fn build_task(
                     &rb.endpoint,
                     bound_ms,
                 );
-                on_source(&src_peer, every, m, wait)
-                    .await
-                    .with_context(|| format!("the build of `{name}` cannot read its source"))?;
+                let waited = on_source(&src_peer, every, m, wait).await;
+                let asked = crate::engine::read::note_read_ask(&rb.refused, &waited);
+                match &waited {
+                    Err(e) if asked.first_warn => {
+                        warn!(
+                            endpoint = %rb.endpoint,
+                            "read endpoint not caught up; lazyview keeps serving its current state and retries the read instead of stopping or rebuilding: {e:#}"
+                        );
+                    }
+                    Err(e) => {
+                        debug!("read endpoint not caught up: {e:#}");
+                    }
+                    Ok(()) => {}
+                }
+                if let Some((count, elapsed)) = asked.recovery {
+                    info!(
+                        endpoint = %rb.endpoint,
+                        refused = count,
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "the read endpoint answered again after a refusal streak; the view keeps serving its current state until the read can proceed"
+                    );
+                }
+                waited.with_context(|| format!("the build of `{name}` cannot read its source"))?;
             }
         }
         let mut seed_gap = Vec::new();
@@ -3007,6 +3038,9 @@ pub(super) async fn build_task(
     }
     .await;
     match &result {
+        Err(e) if crate::engine::read::is_read_position_refused(e) => {
+            debug!(view = %name, "build failed: {e:#}")
+        }
         Err(e) => warn!(view = %name, "build failed: {e:#}"),
         Ok(b) => {
             for (t, e) in &b.failed {
