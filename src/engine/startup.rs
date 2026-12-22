@@ -1870,6 +1870,7 @@ impl Engine {
         // A declaration the layout refuses resolves to `None` — the view runs on the key the engine
         // derived, and the pass that records the refusal is the online one.
         layout.decl_pk = self.slots[idx].plan_decl_pk(&layout).0;
+        crate::engine::build::note_no_key(&name, &layout);
         let mut resumed = Vec::new();
         for t in candidates {
             let ts = self.targets[&t].schema.clone();

@@ -222,6 +222,7 @@ jobs:
       LAZYVIEW_TEST_GLOBAL_BINLOG_COMPRESS: "1"
       LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT: "1"
       LAZYVIEW_TEST_GLOBAL_SQL_MODE: "1"
+      LAZYVIEW_TEST_GLOBAL_REQUIRE_PK: "1"
       LAZYVIEW_TEST_PURGE_BINLOGS: "1"
       LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
       # A chaos cell arms ONE flavor through the daemon; the groups with no shard E loop `exclusive` in D.

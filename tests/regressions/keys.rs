@@ -1,0 +1,277 @@
+use super::*;
+use common::recovery;
+use rand::RngExt as _;
+
+/// The switch that lets the scenario below change the servers' GLOBAL key rules: CI sets it where it
+/// runs one test binary at a time (any other suite's keyless table would be refused meanwhile).
+const OPT_IN: &str = "LAZYVIEW_TEST_GLOBAL_REQUIRE_PK";
+
+/// The start of the engine's WARN about a view without a key (`src/engine/build.rs`, `NO_KEY_WARN`).
+const NO_KEY_WARN: &str = "the view's table gets no primary key";
+
+/// #570, #945 (owner ruling of 2026-12-22): a target that requires a primary key, and a view whose
+/// table has none of its own (`v_join`: items × entities × links, its rows kept apart by `_lv_row`
+/// over nullable lineage columns), beside two that have one (`v_items` keyed by its source key,
+/// `v_agg` by its GROUP BY).
+///
+/// * MySQL family (`sql_require_primary_key = ON`, what Percona XtraDB Cluster's ENFORCING mode
+///   sets and many managed services do): the server refused the `CREATE` with ERROR 3750 and the
+///   view went to `error`, retried for ever. Now the table gets the server's generated invisible
+///   primary key (`my_row_id`): an engine account that may not turn it on for its session is told
+///   the GRANT in ONE ERROR line and the view is refused, the others carry on; with the grant the
+///   view is built, kept exact, and resumed after a restart without a rebuild.
+/// * MariaDB (`innodb_force_primary_key = ON`, which refused the `CREATE` with ERROR 1173): the
+///   server has no key of its own to give, so the view is refused in ONE ERROR line naming the
+///   setting, and the others carry on.
+///
+/// Every view without a key says so in ONE WARN per engine process, whatever the target requires.
+#[test]
+fn reg_required_primary_key_server_key_or_one_refusal() {
+    scenario("reg_required_pk", |ctx| async move {
+        if !opted_in(OPT_IN) {
+            ctx.skip(&format!(
+                "changes GLOBAL sql_require_primary_key / innodb_force_primary_key; set {OPT_IN}=1 \
+                 to run it"
+            ));
+            return Ok(());
+        }
+        let db = ctx.new_db("reg_req_pk").await?;
+        let mut admin = db.conn().await?;
+        let vars: Vec<(String, String)> = typed_rows(
+            &mut admin,
+            "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('sql_require_primary_key', \
+             'sql_generate_invisible_primary_key', 'innodb_force_primary_key')",
+        )
+        .await?;
+        let has = |n: &str| vars.iter().any(|(v, _)| v.eq_ignore_ascii_case(n));
+        let setting = if has("sql_require_primary_key") && has("sql_generate_invisible_primary_key")
+        {
+            "sql_require_primary_key"
+        } else if has("innodb_force_primary_key") && !has("sql_generate_invisible_primary_key") {
+            "innodb_force_primary_key"
+        } else {
+            ctx.skip(
+                "the server has neither sql_require_primary_key with \
+                 sql_generate_invisible_primary_key (MySQL 8.0.30+) nor MariaDB's \
+                 innodb_force_primary_key",
+            );
+            return Ok(());
+        };
+        let views = recovery::neutral_views();
+        let specs = recovery::specs(&views);
+        exec_all(&mut admin, &recovery::neutral_ddl()).await?;
+        let seed = recovery::seed_statements(ctx.sub_seed("seed"), 40);
+        exec_all(&mut admin, &seed).await?;
+        ensure_lazyview_table(&mut admin).await?;
+        add_views(&mut admin, &specs).await?;
+        let mut globals = Globals::set(&mut admin, &db.dsn, &[(setting, "ON")]).await?;
+        let r = if setting == "sql_require_primary_key" {
+            server_key_legs(&ctx, &db, &views).await
+        } else {
+            refusal_leg(&ctx, &db, setting).await
+        };
+        let restored = globals.restore(&mut admin).await;
+        r.and(restored)
+    });
+}
+
+/// The lines of an engine log at `level` that name `view` and contain `needle`.
+fn lines(log: &std::path::Path, level: &str, view: &str, needle: &str) -> Result<Vec<String>> {
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            common::soakcheck::word(head, level)
+                && l.contains(&format!("view={view}"))
+                && l.contains(needle)
+        })
+        .map(str::to_string)
+        .collect())
+}
+
+/// The no-key WARN: once for `v_join`, never for the two views that have a key.
+fn assert_one_no_key_warn(log: &std::path::Path, who: &str) -> Result<()> {
+    let warned = lines(log, "WARN", "v_join", NO_KEY_WARN)?;
+    ensure!(
+        warned.len() == 1,
+        "{who}: want ONE WARN that v_join has no primary key, got {}: {warned:#?}",
+        warned.len()
+    );
+    for keyed in ["v_items", "v_agg"] {
+        let w = lines(log, "WARN", keyed, NO_KEY_WARN)?;
+        ensure!(w.is_empty(), "{who}: {keyed} has a key, yet: {w:#?}");
+    }
+    Ok(())
+}
+
+/// The refusal: `v_join` in `error` naming `needle`, the other views ready and exact, and ONE ERROR
+/// line for it — still one after the engine applied two rounds of writes (a retry would have said
+/// it again: the backoff of a failed build is 1 s, then 2 s).
+async fn assert_refused(
+    db: &Db,
+    eng: &mut Engine,
+    c: &mut mysql_async::Conn,
+    needle: &str,
+    who: &str,
+) -> Result<()> {
+    let keyed = ["v_items", "v_agg"];
+    wait_ready(c, eng, &keyed, t_ready()).await?;
+    let row = wait_state(c, eng, "v_join", "error", t_ready()).await?;
+    let why = row.last_error.unwrap_or_default();
+    ensure!(
+        why.contains(needle) && why.contains("`v_join`"),
+        "{who}: v_join's error does not name `{needle}`: {why}"
+    );
+    let mut sc = db.conn().await?;
+    for round in 0..2i64 {
+        let id = 10_000 + round;
+        exec_all(
+            c,
+            &[
+                format!("INSERT INTO items (id, entity_id, qty, price) VALUES ({id}, 1, 20, '1.00')"),
+                format!("INSERT INTO links (id, item_id, tag) VALUES ({id}, {id}, 'tx')"),
+            ],
+        )
+        .await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+    }
+    let views: Vec<recovery::View> = recovery::neutral_views()
+        .into_iter()
+        .filter(|v| keyed.contains(&v.spec.name.as_str()))
+        .collect();
+    recovery::assert_views_exact(db, &views).await?;
+    let said = lines(&eng.log_path, "ERROR", "v_join", needle)?;
+    ensure!(
+        said.len() == 1,
+        "{who}: want ONE ERROR line refusing v_join, got {}: {said:#?}",
+        said.len()
+    );
+    assert_one_no_key_warn(&eng.log_path, who)?;
+    let state: Vec<(String, String)> = typed_rows(
+        c,
+        "SELECT CAST(`name` AS CHAR), CAST(`state` AS CHAR) FROM _lazyview_state ORDER BY 1",
+    )
+    .await?;
+    ensure!(
+        state
+            == [
+                ("v_agg".to_string(), "ready".to_string()),
+                ("v_items".to_string(), "ready".to_string()),
+                ("v_join".to_string(), "error".to_string()),
+            ],
+        "{who}: state rows {state:?}"
+    );
+    Ok(())
+}
+
+/// MariaDB: no key of the server's own, so the view is refused.
+async fn refusal_leg(ctx: &Ctx, db: &Db, setting: &str) -> Result<()> {
+    let mut c = db.conn().await?;
+    let mut eng = ctx.start_engine(db, &[])?;
+    assert_refused(db, &mut eng, &mut c, setting, "forced key").await?;
+    eng.stop().await?;
+    ctx.log(format!("{setting} = ON: v_join refused in one ERROR, the others exact"));
+    Ok(())
+}
+
+/// MySQL: the server's generated invisible key where the account may turn it on, one refusal
+/// naming the GRANT where it may not, and a resume of the keyed table without a rebuild.
+async fn server_key_legs(ctx: &Ctx, db: &Db, views: &[recovery::View]) -> Result<()> {
+    let mut c = db.conn().await?;
+    // Two engine accounts of this run (neutral names, dropped below on every path): the same rights
+    // on this schema and the binlog, and one of them may also set restricted session variables.
+    let tag = rand::rng().random_range(0..0xFFFF_FFFF_u32);
+    let plain = format!("lvpk{tag:x}");
+    let admin = format!("lvpka{tag:x}");
+    let d = format!("`{}`", db.name);
+    let mut acct = account_conn(db).await?;
+    let outcome = async {
+        for user in [&plain, &admin] {
+            for sql in [
+                format!("DROP USER IF EXISTS '{user}'@'%'"),
+                format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'"),
+                format!("GRANT ALL PRIVILEGES ON {d}.* TO '{user}'@'%'"),
+                format!("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '{user}'@'%'"),
+            ] {
+                account_stmt(&mut acct, &sql).await?;
+            }
+        }
+        account_stmt(
+            &mut acct,
+            &format!("GRANT SESSION_VARIABLES_ADMIN ON *.* TO '{admin}'@'%'"),
+        )
+        .await?;
+
+        // 1. An account that may not turn the server's key on: one ERROR naming the GRANT.
+        let dsn = dsn_with_user(&db.dsn, &format!("{plain}:pw"));
+        let mut eng = ctx.start_engine(db, &[("LAZYVIEW_DSN", dsn.as_str())])?;
+        assert_refused(db, &mut eng, &mut c, "GRANT SESSION_VARIABLES_ADMIN", "no grant").await?;
+        eng.stop().await?;
+
+        // 2. The account that may: the table gets the server's key, and the views are exact.
+        let dsn = dsn_with_user(&db.dsn, &format!("{admin}:pw"));
+        let mut eng = ctx.start_engine(db, &[("LAZYVIEW_DSN", dsn.as_str())])?;
+        // Tolerant: v_join's row reads `error` from the run before until this engine builds it.
+        wait_ready_tolerant(&mut c, &mut eng, &names(&recovery::specs(views)), t_ready()).await?;
+        let key: Vec<(String, String)> = typed_rows(
+            &mut c,
+            "SELECT CAST(INDEX_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR) \
+             FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = 'v_join' AND INDEX_NAME = 'PRIMARY'",
+        )
+        .await?;
+        ensure!(
+            key == [("PRIMARY".to_string(), "my_row_id".to_string())],
+            "v_join's primary key is not the server's generated one: {key:?}"
+        );
+        recovery::assert_views_exact(db, views).await?;
+        let mut sc = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "INSERT INTO items (id, entity_id, qty, price) VALUES (20000, 2, 30, '2.50')",
+                "INSERT INTO links (id, item_id, tag) VALUES (20000, 20000, 'ty')",
+                "INSERT INTO links (id, item_id, tag) VALUES (20001, 20000, 'tz')",
+                "UPDATE entities SET name = 'renamed' WHERE id = 2",
+                "DELETE FROM links WHERE id = 20001",
+            ],
+        )
+        .await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        recovery::assert_views_exact(db, views).await?;
+        assert_one_no_key_warn(&eng.log_path, "server key")?;
+        eng.stop().await?;
+
+        // 3. A restart resumes the table with the server's key: no build of any view.
+        let mut eng = ctx.start_engine(db, &[("LAZYVIEW_DSN", dsn.as_str())])?;
+        wait_ready(&mut c, &mut eng, &names(&recovery::specs(views)), t_ready()).await?;
+        exec(
+            &mut c,
+            "INSERT INTO links (id, item_id, tag) VALUES (20002, 20000, 'tw')",
+        )
+        .await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        recovery::assert_views_exact(db, views).await?;
+        let built = recovery::build_log(&eng.log_path)?;
+        ensure!(
+            built.builds.is_empty(),
+            "the restart rebuilt instead of resuming: {:?}",
+            built.builds
+        );
+        // The resume knows the view's layout too: its process says the WARN once as well.
+        assert_one_no_key_warn(&eng.log_path, "resume")?;
+        eng.stop().await
+    }
+    .await;
+    let mut cleanup = account_conn(db).await?;
+    for user in [&plain, &admin] {
+        account_stmt(&mut cleanup, &format!("DROP USER IF EXISTS '{user}'@'%'"))
+            .await
+            .ok();
+    }
+    cleanup.disconnect().await.ok();
+    acct.disconnect().await.ok();
+    outcome?;
+    ctx.log("sql_require_primary_key = ON: one refusal without the grant; with it the server's key, exact, resumed");
+    Ok(())
+}

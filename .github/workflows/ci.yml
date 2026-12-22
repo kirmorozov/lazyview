@@ -2427,6 +2427,8 @@ jobs:
           LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT: "1"
           # One binary at a time here too, so the SQL_MODE regression may change GLOBAL sql_mode (S12).
           LAZYVIEW_TEST_GLOBAL_SQL_MODE: "1"
+          # ...and the key regression GLOBAL sql_require_primary_key / innodb_force_primary_key (#570, #945).
+          LAZYVIEW_TEST_GLOBAL_REQUIRE_PK: "1"
           # The group's servers are this cell's own disposable ones: the purge regression may purge their binlogs.
           LAZYVIEW_TEST_PURGE_BINLOGS: "1"
           # The group lists every server of its product family, so the multi-server scenarios must

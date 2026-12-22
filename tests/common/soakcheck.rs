@@ -2078,6 +2078,9 @@ pub const EXPECTED_WARNS: &[&str] = &[
     CASCADE_GAP_WARN,
     // The source-pause event took the server away (`scan_warn_text` puts the prefix there).
     SOURCE_OUTAGE,
+    // A view whose table gets no primary key is told so, once per view per process
+    // (`src/engine/build.rs`, `NO_KEY_WARN`; owner ruling of 2026-12-22, #570, #945).
+    "the view's table gets no primary key",
 ];
 
 /// The prefix of the bucket of a source outage the run caused ([`Attribution::source_outage_began`]),

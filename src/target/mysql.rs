@@ -1073,6 +1073,146 @@ mod tests {
         }
     }
 
+    /// #570, #945 (owner ruling of 2026-12-22): what a target says about a table without a primary
+    /// key, read from its answers alone. Group Replication, `sql_require_primary_key` and
+    /// `innodb_force_primary_key` each require one; the server's generated invisible key is the
+    /// fallback where the server has it, and a refusal naming the view and the setting where it has
+    /// not. A target that requires nothing gets main's statements, whatever else it has.
+    #[test]
+    fn a_target_that_requires_a_primary_key_gets_the_servers_or_refuses_the_view() {
+        let vars = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let mysql84 = vars(&[
+            ("sql_require_primary_key", "OFF"),
+            (GIPK_VAR, "OFF"),
+            (GIPK_SHOWN_VAR, "ON"),
+        ]);
+        let plain = key_rule_of(false, &mysql84);
+        assert_eq!(plain.required_by, None);
+        assert_eq!(plain.gipk, Some(false));
+        assert!(plain.gipk_shown);
+        assert_eq!(
+            key_rule_of(true, &mysql84).required_by,
+            Some("the group_replication plugin is active")
+        );
+        let required = key_rule_of(
+            false,
+            &vars(&[("sql_require_primary_key", "ON"), (GIPK_VAR, "OFF")]),
+        );
+        assert_eq!(required.required_by, Some("sql_require_primary_key = ON"));
+        let on = key_rule_of(
+            false,
+            &vars(&[("sql_require_primary_key", "ON"), (GIPK_VAR, "ON")]),
+        );
+        assert_eq!(on.gipk, Some(true));
+        // MariaDB: no GIPK, no `sql_require_primary_key`, its own switch.
+        let maria = key_rule_of(false, &vars(&[("innodb_force_primary_key", "ON")]));
+        assert_eq!(maria.required_by, Some("innodb_force_primary_key = ON"));
+        assert_eq!(maria.gipk, None);
+        assert!(maria.gipk_shown, "nothing to hide where there is no such key");
+        assert!(
+            !key_rule_of(false, &vars(&[(GIPK_SHOWN_VAR, "OFF")])).gipk_shown,
+            "a server that hides its key from information_schema"
+        );
+
+        let keyless = layout(vec![col("doc", "json", "json")], 1, vec![0], false);
+        assert_eq!(no_key("v", &keyless, &plain), NoKey::Plain);
+        assert_eq!(no_key("v", &keyless, &required), NoKey::Gipk { set: true });
+        assert_eq!(no_key("v", &keyless, &on), NoKey::Gipk { set: false });
+        let NoKey::Refused(why) = no_key("v_join", &keyless, &maria) else {
+            panic!("a server without its own key refuses the view")
+        };
+        assert!(
+            why.contains("`v_join`")
+                && why.contains("innodb_force_primary_key = ON")
+                && why.contains(HOW_TO_KEY),
+            "{why}"
+        );
+        let clash = layout(vec![col(GIPK_COLUMN, "int", "int")], 1, vec![0], false);
+        let NoKey::Refused(why) = no_key("v", &clash, &required) else {
+            panic!("a column named like the server's key cannot take it")
+        };
+        assert!(why.contains("`my_row_id`"), "{why}");
+
+        let denied = gipk_denied(
+            "v_join",
+            "sql_require_primary_key = ON",
+            &account_literal("lvop@%"),
+            &server_err(1227),
+        );
+        assert!(
+            denied.contains("GRANT SESSION_VARIABLES_ADMIN ON *.* TO 'lvop'@'%'")
+                && denied.contains("SET PERSIST sql_generate_invisible_primary_key = ON")
+                && denied.contains("`v_join`"),
+            "{denied}"
+        );
+    }
+
+    /// #570, #945: the statement a table without a key of its own is created by is main's on every
+    /// target (the server adds its own key where it must); a resume reads the server's
+    /// [`GIPK_COLUMN`], the table's first column, as the table's key and never as a column of the
+    /// layout. A table whose unit is its primary key never carries one.
+    #[test]
+    fn a_resume_reads_the_servers_invisible_key_as_no_column_of_the_layout() {
+        let mut dedup = layout(
+            vec![
+                col("id", "int", "int"),
+                col("v", "int", "int"),
+                col("_lv_a1_pk0", "int", "int"),
+            ],
+            2,
+            vec![0],
+            false,
+        );
+        dedup.identity = vec![0, 2];
+        let ddl = create_sql_marked(&dedup, "s", "t", None);
+        assert!(
+            ddl.contains("UNIQUE KEY `_lv_row` (`id`, `_lv_a1_pk0`)")
+                && !ddl.contains("PRIMARY")
+                && !ddl.contains(GIPK_COLUMN),
+            "{ddl}"
+        );
+        assert!(!unit_primary(&dedup) && !crate::target::has_primary_key(&dedup));
+        let unit_pk = layout(
+            vec![col("id", "int", "int"), col("v", "int", "int")],
+            2,
+            vec![0],
+            true,
+        );
+        assert!(unit_primary(&unit_pk) && crate::target::has_primary_key(&unit_pk));
+
+        let columns = |l: &Layout, gipk: Option<&str>| {
+            gipk.map(|t| (GIPK_COLUMN.to_string(), t.to_string()))
+                .into_iter()
+                .chain(
+                    l.cols
+                        .iter()
+                        .map(|c| (c.name.clone(), c.column_type.clone())),
+                )
+                .collect::<Vec<_>>()
+        };
+        assert!(layout_matches(&dedup, &columns(&dedup, None)));
+        assert!(layout_matches(&dedup, &columns(&dedup, Some("bigint unsigned"))));
+        assert!(
+            !layout_matches(&dedup, &columns(&dedup, Some("int"))),
+            "not the server's key"
+        );
+        assert!(
+            !layout_matches(&unit_pk, &columns(&unit_pk, Some("bigint unsigned"))),
+            "a table keyed by its unit never carries the server's key"
+        );
+        let mut trailing = columns(&dedup, None);
+        trailing.push((GIPK_COLUMN.to_string(), GIPK_TYPE.to_string()));
+        assert!(
+            !layout_matches(&dedup, &trailing),
+            "the server's key is the FIRST column"
+        );
+    }
+
     /// The row key a resume accepts is the key's COLUMNS, whichever order the table lists them in:
     /// a view that declares `PRIMARY KEY (grp, id)` builds a table whose `PRIMARY` reads `grp, id`
     /// while its unit is `id, grp`, and a comparison by position would call that table broken and

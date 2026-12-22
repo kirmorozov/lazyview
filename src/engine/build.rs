@@ -2650,6 +2650,19 @@ fn first_time(key: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Owner ruling of 2026-12-22 (#570, #945): a view whose table gets no primary key — none derived
+/// from its source keys, GROUP BY or DISTINCT, none declared — is told so, on every target and
+/// whatever the target requires, once per view per process: where its layout is first known, by
+/// the build ([`build_task`]) or by the resume that reads it (`Engine::try_resume`).
+pub(super) fn note_no_key(name: &str, layout: &Layout) {
+    if !target::has_primary_key(layout) && first_time(&format!("no-key\0{name}")) {
+        warn!(view = %name, "{NO_KEY_WARN}: lazyview cannot derive one from the view and the \
+            view declares none. Give it one: {}. A target that requires a primary key gets the \
+            server's generated invisible one for the table where the server has it, and refuses \
+            the view where it has not", target::HOW_TO_KEY);
+    }
+}
+
 pub(super) async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -2746,15 +2759,7 @@ pub(super) async fn build_task(
             None => (None, None),
         };
         layout.decl_pk = decl_pk;
-        // Owner ruling of 2026-12-22: a view whose table gets no primary key (no key derived from
-        // its source keys, GROUP BY or DISTINCT, none declared) is told so, on every target and
-        // whatever the target requires, once per view per process (#570, #945).
-        if !target::has_primary_key(&layout) && first_time(&format!("no-key\0{name}")) {
-            warn!(view = %name, "{NO_KEY_WARN}: lazyview cannot derive one from the view and the \
-                view declares none. Give it one: {}. A target that requires a primary key gets the \
-                server's generated invisible one for the table where the server has it, and \
-                refuses the view where it has not", target::HOW_TO_KEY);
-        }
+        note_no_key(&name, &layout);
         if let Some(r) = pk_refused {
             for s in &targets {
                 refused.push((s.target.clone(), r.clone()));
