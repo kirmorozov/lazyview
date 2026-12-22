@@ -2542,6 +2542,22 @@ mod tests {
         assert!(maria::dump_state_covers("0-33114-999999", saved));
     }
 
+    /// The previous map/interval/sort implementation, kept as the test oracle for the linear scan.
+    fn reference_dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
+        let want = maria::parse_gtid_set(saved);
+        let named = |pair: &str| {
+            want.get(pair)
+                .is_some_and(|ivals| ivals.iter().any(|&(_, hi)| hi > 0))
+        };
+        let mut missing: Vec<String> = maria::parse_gtid_set(node_state)
+            .into_iter()
+            .filter(|(pair, ivals)| ivals.iter().any(|&(_, hi)| hi > 0) && !named(pair))
+            .map(|(pair, _)| pair)
+            .collect();
+        missing.sort();
+        missing.into_iter().next()
+    }
+
     /// The refusal says which pair it refused over: the engine logs this, and a test that expects
     /// one anchor rather than the other reads the same answer. Naming the pair is the difference
     /// between `set_bytes=0` and an operator being able to tell a foreign `gtid_domain_id` from a
@@ -2567,6 +2583,40 @@ mod tests {
             maria::dump_state_unnamed("0-33114-486924,7-9-3", "0-33114-486924,7-9-0").as_deref(),
             Some("7-9")
         );
+    }
+
+    #[test]
+    fn maria_dump_state_unnamed_linear_matches_reference() {
+        let cases = [
+            ("", "", None),
+            ("", "0-1-1", None),
+            ("0-1-1", "", Some("0-1")),
+            ("0-1-1", "0-1-1", None),
+            ("0-1-1,0-2-1", "0-1-1", Some("0-2")),
+            ("2-1-1,10-1-1,0-1-1", "", Some("0-1")),
+            ("2-1-1,10-1-1", "", Some("10-1")),
+            ("0-1-15,1-1-2", "0-1-10-20", Some("1-1")),
+            ("0-1-15", "0-1-10-20", None),
+            ("0-1-100,1-1-1", "0-1-10-20,0-1-1-2,0-1-5-6", Some("1-1")),
+            ("0-1-1", "0-1-20-10", Some("0-1")),
+            ("0-1-20-10", "", None),
+            ("0-1-1,bad,2-1-nope,3-1,4-1-2-x,5-1-0", "", Some("0-1")),
+            ("0-1-1", "0-1-nope,0-1,0-1-2-x", Some("0-1")),
+        ];
+        for (node_state, saved, expected) in cases {
+            let actual = maria::dump_state_unnamed(node_state, saved);
+            let reference = reference_dump_state_unnamed(node_state, saved);
+            assert_eq!(
+                actual.as_deref(),
+                reference.as_deref(),
+                "linear scan differs from the old implementation for node_state={node_state:?}, saved={saved:?}"
+            );
+            assert_eq!(
+                actual.as_deref(),
+                expected,
+                "wrong pair for node_state={node_state:?}, saved={saved:?}"
+            );
+        }
     }
 
     /// The same cursor the failing legs stored reads back through the flavor's own grammar

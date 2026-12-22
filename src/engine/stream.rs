@@ -1329,9 +1329,10 @@ impl Engine {
     /// Cost (guard R3), adopted-cursor arm: only after the stream's dump was refused, once for that
     /// final refusal under the existing reconnect handling (including its round-end pause where
     /// applicable), never per event or row. `executed_gtid_text` obtains/clones the cached set text
-    /// in O(its text) (a dirty cache renders once per set change); `set_refused` then does the
-    /// MariaDB saved/node-state parse and `missing` sort described in `startup.rs`. No collection
-    /// grows per event or row.
+    /// in O(its text) (a dirty cache renders once per set change); `set_refused` then calls
+    /// `dump_state_unnamed`, which scans saved and node-state tokens once each, O(T_saved + T_node),
+    /// with one saved-pair `HashSet` and no interval merging or sort. No collection grows per event
+    /// or row.
     pub(super) async fn on_missing_binlog(&mut self, e: &anyhow::Error) -> Result<()> {
         if !self.caps.cursor_purgeable {
             bail!(

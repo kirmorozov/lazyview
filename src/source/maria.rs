@@ -8,7 +8,7 @@
 //! deliberately stay generic (they self-detect, no flavor branch).
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Context, Result};
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
@@ -401,6 +401,36 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
     crate::source::mysql::parse(text)
 }
 
+/// One token of the MariaDB GTID-list grammar as `(domain-server, lo, hi)`.
+///
+/// `parse_gtid_set` and the linear `dump_state_unnamed` scan both use this
+/// parser, so whitespace, malformed tokens and window handling cannot drift
+/// apart. The interval itself is not merged here.
+fn parse_gtid_token(tok: &str) -> Option<(String, u64, u64)> {
+    let tok = tok.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let mut f = tok.split('-');
+    let (Some(dom), Some(server), Some(seq)) = (f.next(), f.next(), f.next()) else {
+        return None;
+    };
+    let (Ok(d), Ok(s)) = (dom.trim().parse::<u32>(), server.trim().parse::<u32>()) else {
+        return None;
+    };
+    let (lo, hi) = match (
+        seq.trim().parse::<u64>(),
+        f.next().map(|r| r.trim().parse::<u64>()),
+    ) {
+        // a single `seq` is the high-water mark: transactions 1..=seq.
+        (Ok(a), None) => (1, a),
+        // `seq1-seq2` is the explicit window seq1..=seq2.
+        (Ok(a), Some(Ok(b))) => (a, b),
+        _ => return None,
+    };
+    Some((format!("{d}-{s}"), lo, hi))
+}
+
 /// MariaDB's gtid-list grammar: comma-separated `domain-server-seq` (a high-water mark: every
 /// transaction `1..=seq` for that `domain-server` pair, because MariaDB numbers them sequentially
 /// per pair and `gtid_binlog_state` reports the last one written) or `domain-server-seq1-seq2` (an
@@ -411,28 +441,10 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
 pub(crate) fn parse_gtid_set(text: &str) -> mysql::GtidSet {
     let mut set = mysql::GtidSet::new();
     for tok in text.split(',') {
-        let tok = tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        let mut f = tok.split('-');
-        let (Some(dom), Some(server), Some(seq)) = (f.next(), f.next(), f.next()) else {
+        let Some((pair, lo, hi)) = parse_gtid_token(tok) else {
             continue;
         };
-        let (Ok(d), Ok(s)) = (dom.trim().parse::<u32>(), server.trim().parse::<u32>()) else {
-            continue;
-        };
-        let (lo, hi) = match (
-            seq.trim().parse::<u64>(),
-            f.next().map(|r| r.trim().parse::<u64>()),
-        ) {
-            // a single `seq` is the high-water mark: transactions 1..=seq.
-            (Ok(a), None) => (1, a),
-            // `seq1-seq2` is the explicit window seq1..=seq2.
-            (Ok(a), Some(Ok(b))) => (a, b),
-            _ => continue,
-        };
-        let entry = set.entry(format!("{d}-{s}")).or_default();
+        let entry = set.entry(pair).or_default();
         mysql::merge_interval(entry, lo, hi);
     }
     set
@@ -584,25 +596,27 @@ pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
 /// domain. Public because the rule is the engine's own: a test that expects one anchor or the other
 /// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
 ///
-/// Cost when called by `Engine::set_refused` (guard R3): the saved parse is the same
-/// `parse_gtid_set`/`merge_interval` path as `gtid_covers`; `missing` has at most one entry per
-/// domain-server key in `node_state`, and `missing.sort()` is O(K log K) for those K keys. Neither
-/// temporary collection is sized by events or rows.
+/// Cost when called by `Engine::set_refused` (guard R3): once per refused dump on the error path,
+/// with the caller's reconnect backoff. The saved scan collects one foldhash `HashSet` of pair keys
+/// (at most one per domain-server pair), and the node scan takes `.min()`; both scan their tokens
+/// once, O(T_saved + T_node), with no interval merging, vector, or sort. Neither collection is sized
+/// by events or rows.
 pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
-    let want = parse_gtid_set(saved);
-    let named = |pair: &str| {
-        want.get(pair)
-            .is_some_and(|ivals| ivals.iter().any(|&(_, hi)| hi > 0))
-    };
-    // Sorted, so the line an operator reads (and a test asserts on) names the same pair every time
-    // the same two states are compared: the map the parse yields has no order of its own.
-    let mut missing: Vec<String> = parse_gtid_set(node_state)
-        .into_iter()
-        .filter(|(pair, ivals)| ivals.iter().any(|&(_, hi)| hi > 0) && !named(pair))
-        .map(|(pair, _)| pair)
+    let saved_pairs: HashSet<String, foldhash::fast::RandomState> = saved
+        .split(',')
+        .filter_map(parse_gtid_token)
+        // `merge_interval` drops a reversed window; only a positive high end names a pair.
+        .filter(|(_, lo, hi)| *lo <= *hi && *hi > 0)
+        .map(|(pair, _, _)| pair)
         .collect();
-    missing.sort();
-    missing.into_iter().next()
+
+    node_state
+        .split(',')
+        .filter_map(parse_gtid_token)
+        .filter(|(_, lo, hi)| *lo <= *hi && *hi > 0)
+        .filter(|(pair, _, _)| !saved_pairs.contains(pair))
+        .map(|(pair, _, _)| pair)
+        .min()
 }
 
 /// MariaDB's answer to `Flavor::dump_anchor_gap`: the pair its server would refuse a dump over, or
