@@ -1341,7 +1341,7 @@ Workflows in `.github/workflows/`:
     `soak-smoke`, `scripts/ci-cells.sh` rule 6), so the two differ only in their event, and a completed
     successful pull request run of the same head covers a manual run like any other tier (the cover
     bullet below). Only `ci:full` and `ci:selected` have label-dispatch workflows; any other label,
-    including `plans-change`, does not dispatch a run by itself.
+    including `plans-change`, starts both workflows but skips their jobs without dispatching `ci.yml`.
   * the label **`ci:selected`** on a pull request runs the PATH-SELECTED required set — the
     units a *ready* pull request of the same diff runs — on the **draft** (owner, 2026-12-06:
     "will it speed up ci/cd?"). It is not the cheap draft base set and not the comprehensive
@@ -1373,9 +1373,10 @@ Workflows in `.github/workflows/`:
     cells must actually execute.
   * the label **`plans-change`** tells the `golden plans` job that moved plans are intentional. When
     the comparison finds differences, the label makes the job report the diff and pass instead of
-    failing; the diff count and first 40 lines per family stay in the job summary. It has no
-    label-dispatch workflow and is read from the pull request's event payload, so adding it does not
-    itself start a run. A later `pull_request` run must read the label in its event payload.
+    failing; the diff count and first 40 lines per family stay in the job summary. Adding it starts
+    workflow runs of `ci-full-label.yml` and `ci-selected-label.yml`, but both `dispatch` jobs are
+    skipped for `plans-change` because their conditions require `ci:full` or `ci:selected`; it does
+    not start a `ci.yml` run. A later `pull_request` run reads the label from its event payload.
   * a **push to `main` or a `v*` tag** gets the COMPREHENSIVE set (`full`): every supported
     flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
     multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the
