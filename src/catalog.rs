@@ -412,6 +412,25 @@ impl Catalog {
         self.tables.insert(key, t.clone());
         Ok(Some(t))
     }
+
+    /// The PostgreSQL source loader. A missing or unsupported shape is a named error, never an
+    /// empty catalog entry. Both the connection and the loader live behind `service`.
+    #[cfg(feature = "service")]
+    pub(crate) async fn get_postgres(
+        &mut self,
+        conn: &crate::target::postgres::PgConn,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<Arc<TableInfo>>> {
+        let key = (schema.to_string(), name.to_string());
+        if let Some(t) = self.tables.get(&key) {
+            return Ok(Some(t.clone()));
+        }
+        let loaded = crate::pgsrc::catalog::load_table_pg(&conn.client, schema, name).await?;
+        let t = Arc::new(loaded);
+        self.tables.insert(key, t.clone());
+        Ok(Some(t))
+    }
 }
 
 pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {

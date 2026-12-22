@@ -5,10 +5,9 @@ use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
-use crate::engine::build::seed_cache;
 use crate::engine::connect::{
-    connect_meta, connect_source, connect_wait, retry_src, role_opts, same_endpoint,
-    server_identity, session_sql_mode, with_access_hint, HealBackoff, RoleConn, SourceConn,
+    connect_meta, connect_source, connect_source_role, connect_wait, retry_src, role_opts,
+    same_endpoint, server_identity, with_access_hint, HealBackoff, RoleConn, SourceConn,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
@@ -20,7 +19,6 @@ use crate::engine::{
 use crate::lookback::Lookback;
 use crate::meta::{self, MetaStore, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::mv;
 use crate::otel;
 use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};
@@ -363,8 +361,8 @@ impl Engine {
         };
         // From here on, every round trip on the query role runs while the source answers (#542).
         let peer = target::Opts::Mysql(query_opts.clone());
-        let mut src = SourceConn::new(src, peer, cfg.target_timeout, &metrics);
-        let info = src.run(async |c| binlog::server_info(c).await).await?;
+        let mut src = SourceConn::from_mysql(src, peer, cfg.target_timeout, &metrics);
+        let info = src.server_info().await?;
         info!(
             "connected to {} at {}:{}, schema `{schema}`",
             info.version,
@@ -414,8 +412,8 @@ impl Engine {
                         .to_string()
                 })?;
             let peer = target::Opts::Mysql(ctrl_opts.clone());
-            let mut ctrl = SourceConn::new(ctrl, peer, cfg.target_timeout, &metrics);
-            let winfo = ctrl.run(async |c| binlog::server_info(c).await).await?;
+            let mut ctrl = SourceConn::from_mysql(ctrl, peer, cfg.target_timeout, &metrics);
+            let winfo = ctrl.server_info().await?;
             if winfo.flavor != info.flavor {
                 bail!(
                     "the read endpoint runs {}, the source runs {}: the stream is read on the \
@@ -424,30 +422,32 @@ impl Engine {
                     winfo.version
                 );
             }
-            ctrl.run(async |c| {
-                managed_service_checks(c).await;
-                binlog_filter_checks(c, &schema, &defs_schema, ctrl_opts.db_name()).await;
-                Ok(())
-            })
-            .await?;
-            let reader_id = src
-                .run(async |c| server_identity(c, info.flavor, None, 1).await)
+            ctrl.startup_checks(&schema, &defs_schema, ctrl_opts.db_name())
                 .await?;
-            let meta_id = meta_conn
-                .run(async |c| {
-                    let c = c.mysql("the source server's identity")?;
-                    server_identity(c, info.flavor, None, 1).await
-                })
-                .await?;
-            if reader_id == meta_id {
-                bail!(
-                    "LAZYVIEW_READ_DSN points at the metadata server (same server identity): \
-                     the read endpoint must be a different server (PR G §2)"
-                );
+            let reader_id = src.server_identity(info.flavor, None, 1).await?;
+            let meta_id = if src.is_postgres() == meta_conn.is_postgres() {
+                Some(
+                    meta_conn
+                        .run(async |c| match c {
+                            MetaStore::Mysql(c) => server_identity(c, info.flavor, None, 1).await,
+                            MetaStore::Postgres { .. } => bail!(
+                                "server identity on a PostgreSQL metadata connection is not written"
+                            ),
+                        })
+                        .await?,
+                )
+            } else {
+                None
+            };
+            if let Some(meta_id) = meta_id {
+                if reader_id == meta_id {
+                    bail!(
+                        "LAZYVIEW_READ_DSN points at the metadata server (same server identity): \
+                         the read endpoint must be a different server (PR G §2)"
+                    );
+                }
             }
-            let writer_id = ctrl
-                .run(async |c| server_identity(c, info.flavor, None, 1).await)
-                .await?;
+            let writer_id = ctrl.server_identity(info.flavor, None, 1).await?;
             if reader_id == writer_id {
                 bail!(
                     "LAZYVIEW_READ_DSN points at the source server under another name (same \
@@ -456,12 +456,7 @@ impl Engine {
             }
             let ceil_s = cfg.read_max_lag_ms.div_ceil(1000).max(1);
             let (wsrep, read_id) = src
-                .run(async |c| {
-                    source::read_preflight(c, info.flavor, ceil_s, super::read::READ_SETTING)
-                        .await?;
-                    let wsrep = source::init_read_session(c, info.flavor, ceil_s).await?;
-                    Ok((wsrep, c.id()))
-                })
+                .read_session(info.flavor, ceil_s, super::read::READ_SETTING)
                 .await?;
             let endpoint = read_label;
             info!(
@@ -486,12 +481,8 @@ impl Engine {
                 ctrl_opts,
             });
         } else {
-            src.run(async |c| {
-                managed_service_checks(c).await;
-                binlog_filter_checks(c, &schema, &defs_schema, query_opts.db_name()).await;
-                Ok(())
-            })
-            .await?;
+            src.startup_checks(&schema, &defs_schema, query_opts.db_name())
+                .await?;
         }
         // Two runs (owner 2026-11-16): the operations run (the default) never issues DDL on
         // lazyview's own tables — it checks them through information_schema with SELECT rights
@@ -520,7 +511,7 @@ impl Engine {
         let mut sup = Supervisor::new(
             &cfg.supervisor,
             &query_opts,
-            &src.run(async |c| session_sql_mode(c).await).await?,
+            &src.session_sql_mode().await?,
             cfg.lock_wait_s,
             metrics.clone(),
             // The read endpoint's statement bound for the supervisor's chunked reads and its
@@ -913,11 +904,11 @@ impl Engine {
             // Validate definitions only (usable in CI: non-zero exit on any problem).
             let mut bad = 0;
             let mut names: HashMap<String, u64> = HashMap::new();
-            let stored = e
-                .meta
-                .run(async |c| meta::load_state(c).await)
-                .await
-                .unwrap_or_default();
+            let stored = match e.meta.run(async |c| meta::load_state(c).await).await {
+                Ok(rows) => rows,
+                Err(err) if e.meta.is_postgres() => return Err(err),
+                Err(_) => Default::default(),
+            };
             for d in defs.iter().filter(|d| d.enabled) {
                 match e
                     .parse_and_plan(&d.effective_definition(), &d.targets, None, &HashMap::new())
@@ -991,11 +982,7 @@ impl Engine {
             // The stream's own start position, from the server the stream is read on
             // ([`Engine::on_stream`]): the reader's `SHOW MASTER STATUS` names its own copy of the
             // writer's transactions, and a dump opened at those coordinates is a 1236.
-            _ => Cursor::from_position(
-                e.flavor,
-                &e.on_stream(async |c| binlog::current_position(c).await)
-                    .await?,
-            ),
+            _ => Cursor::from_position(e.flavor, &e.stream_role().current_position().await?),
         };
         // A position saved on another server (failover, restore, RESET MASTER) may name a file
         // that exists here too, with other contents.
@@ -1005,14 +992,12 @@ impl Engine {
         let id_fail = e.cfg.test_fail_identity;
         let identity = match e
             .retry_stream("reading the server identity", |try_no, src| {
-                Box::pin(
-                    src.run(async move |c| server_identity(c, id_flavor, id_fail, try_no).await),
-                )
+                Box::pin(src.server_identity(id_flavor, id_fail, try_no))
             })
             .await
         {
             Ok(id) => id,
-            Err(_) if stored.is_none() => String::new(), // nothing to check against: fresh start
+            Err(_) if stored.is_none() && !e.stream_is_postgres() => String::new(),
             Err(e) => return Err(e).context("cannot read the source server identity"),
         };
         // #684: every binlog connection of this run must reach this server (`stream_server`).
@@ -1033,7 +1018,7 @@ impl Engine {
             // adoption rules of the resume-by-GTID plan (and lv-super's ruling 4: resume ONLY
             // when the saved set is a subset of this server's executed set, never otherwise).
             // A failed question is an error, never a silent verdict either way.
-            let st = e.on_stream(async |c| binlog::gtid_state(c).await).await?;
+            let st = e.stream_role().gtid_state().await?;
             match adopt_decision(e.flavor, start.gtid(), &st) {
                 Adopt::Resume => {
                     info!(
@@ -1054,10 +1039,7 @@ impl Engine {
                     false,
                 )),
             }
-        } else if !e
-            .on_stream(async |c| source::can_resume(c, &start).await)
-            .await?
-        {
+        } else if !e.stream_role().can_resume(&start).await? {
             Some((
                 format!("saved binlog position {start} is no longer available on the server"),
                 true,
@@ -1081,11 +1063,8 @@ impl Engine {
                 MissingBinlog::Rebuild => {
                     warn!("{why}; rebuilding all views");
                     rebuild_all = true;
-                    start = Cursor::from_position(
-                        e.flavor,
-                        &e.on_stream(async |c| binlog::current_position(c).await)
-                            .await?,
-                    );
+                    start =
+                        Cursor::from_position(e.flavor, &e.stream_role().current_position().await?);
                 }
             }
         }
@@ -1118,9 +1097,7 @@ impl Engine {
         if !rebuild_all {
             // #577: this asks the *stream's* server — with a read endpoint the source's own
             // position, never the reader's copy of it — and #601's log names the window it opens.
-            let until = e
-                .on_stream(async |c| binlog::current_position(c).await)
-                .await?;
+            let until = e.stream_role().current_position().await?;
             // Named in the log, once per start: a reader of an engine's log (and the test that
             // proves a catch-up ran inside the window) must be able to tell where #393's window
             // opened, the same way the save that passes its mark says where it closed.
@@ -1156,7 +1133,7 @@ impl Engine {
                 None
             }
             None => {
-                let st = e.on_stream(async |c| binlog::gtid_state(c).await).await?;
+                let st = e.stream_role().gtid_state().await?;
                 // The flavor's own field ([`source::consumed_state`]): an empty seed here is not
                 // a harmless nothing-to-do, it is no wait at all for the first build — the reader
                 // answers from whatever it happens to hold.
@@ -1165,9 +1142,7 @@ impl Engine {
                         let seed = source::parse_set(e.flavor, g);
                         // The high-water read comes last: every transaction the seed claims
                         // was committed by now, hence is logged at or before this position.
-                        let hiw = e
-                            .on_stream(async |c| binlog::current_position(c).await)
-                            .await?;
+                        let hiw = e.stream_role().current_position().await?;
                         e.executed = seed;
                         // A start ahead of that mark is a position this server never wrote (a
                         // hand-edited or salvaged status row, a source rolled back behind its
@@ -1268,10 +1243,11 @@ impl Engine {
             return Ok(None);
         };
         if self.flavor.dump_anchor_needs_state() {
-            let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
+            let unnamed = match self.src.gtid_state().await {
                 Ok(st) => self
                     .flavor
                     .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), &set),
+                Err(e) if self.src.is_postgres() => return Err(e),
                 Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
             };
             if unnamed.is_some() {
@@ -1345,14 +1321,19 @@ impl Engine {
     /// catalog, the seed reads of a build (past [`Engine::read_barrier`]), the reader's own GTID
     /// wait, the health ping. (Found red by `tests/read_endpoint.rs` on the async-replica, Galera
     /// and Group Replication lanes of #556.)
-    pub(super) async fn on_stream<T>(
-        &mut self,
-        f: impl AsyncFnOnce(&mut Conn) -> Result<T>,
-    ) -> Result<T> {
+    pub(super) fn stream_role(&mut self) -> &mut SourceConn {
         match &mut self.read_role {
-            Some(rr) => rr.ctrl.run(f).await,
-            None => self.src.run(f).await,
+            Some(rr) => &mut rr.ctrl,
+            None => &mut self.src,
         }
+    }
+
+    pub(super) fn stream_is_postgres(&self) -> bool {
+        self.src.is_postgres()
+            || self
+                .read_role
+                .as_ref()
+                .is_some_and(|rr| rr.ctrl.is_postgres())
     }
 
     /// [`retry_src`] for the stream server ([`Engine::on_stream`]): the same policy and the same
@@ -1373,11 +1354,11 @@ impl Engine {
             // The read split's writer connection is its own endpoint: the query role's hold says
             // nothing about it, so it keeps the ladder of `retry_src` itself.
             Some(rr) => {
-                let dial = || connect_source(&rr.ctrl_opts, lock_wait_s, metrics);
+                let dial = || connect_source_role(&rr.ctrl_opts, lock_wait_s, metrics);
                 retry_src(metrics, what, &mut rr.ctrl, dial, None, f).await
             }
             None => {
-                let dial = || connect_source(query_opts, lock_wait_s, metrics);
+                let dial = || connect_source_role(query_opts, lock_wait_s, metrics);
                 let heal = Some(&mut self.src_heal);
                 retry_src(metrics, what, &mut self.src, dial, heal, f).await
             }
@@ -1405,7 +1386,7 @@ impl Engine {
             self.metrics.beat();
             return;
         }
-        match connect_source(&self.query_opts, self.cfg.lock_wait_s, &self.metrics).await {
+        match connect_source_role(&self.query_opts, self.cfg.lock_wait_s, &self.metrics).await {
             Ok(c) => {
                 self.src_heal.healed();
                 Metrics::add(&self.metrics.src_heals, 1);
@@ -1429,14 +1410,7 @@ impl Engine {
                 // DDL needs it, and a failover may have moved the endpoint under us.
                 if let Some(rr) = self.read_role.as_mut() {
                     let (ceil_s, flavor) = (rr.ceil_s(), self.flavor);
-                    match self
-                        .src
-                        .run(async |c| {
-                            let wsrep = source::init_read_session(c, flavor, ceil_s).await?;
-                            Ok((wsrep, c.id()))
-                        })
-                        .await
-                    {
+                    match self.src.init_read_session(flavor, ceil_s).await {
                         // The wsrep verdict is re-read with the guard: a heal may connect to
                         // another node of the endpoint, and the fence's shape follows it.
                         Ok((wsrep, id)) => {
@@ -1453,10 +1427,13 @@ impl Engine {
                     }
                     // A probe of the writer connection (rare path: heals only): a dead one is
                     // replaced, the probe DDL needs it alive.
-                    let alive = rr.ctrl.run(async |c| Ok(c.query_drop("SELECT 1").await?));
-                    if alive.await.is_err() {
-                        match connect_source(&rr.ctrl_opts, self.cfg.lock_wait_s, &self.metrics)
-                            .await
+                    if rr.ctrl.ping().await.is_err() {
+                        match connect_source_role(
+                            &rr.ctrl_opts,
+                            self.cfg.lock_wait_s,
+                            &self.metrics,
+                        )
+                        .await
                         {
                             Ok(c) => rr.ctrl.replace(c),
                             Err(e) => warn!(
@@ -1573,7 +1550,7 @@ impl Engine {
             let idx = self.new_slot(d);
             // #278: what the last run recorded as failed is known before anything is tried again.
             self.load_idx_records(idx, &states);
-            let Some(plan) = self.plan_slot(idx, d).await else {
+            let Some(plan) = self.plan_slot(idx, d).await? else {
                 continue;
             };
             self.slots[idx].name = plan.name.clone();
@@ -1657,7 +1634,12 @@ impl Engine {
         }
         // State rows without a table of definitions deleted or disabled while lazyview was
         // stopped (views in error, waiting or never built): nothing else removes them.
-        if let Ok(rows) = self.meta.run(async |c| meta::load_state(c).await).await {
+        let rows = match self.meta.run(async |c| meta::load_state(c).await).await {
+            Ok(rows) => Some(rows),
+            Err(err) if self.meta.is_postgres() => return Err(err),
+            Err(_) => None,
+        };
+        if let Some(rows) = rows {
             for ((name, t), r) in rows {
                 if !r.managed && !used.contains(&(name.clone(), t.clone())) {
                     let gone = self
@@ -1673,19 +1655,11 @@ impl Engine {
         // Tables marked as lazyview's in its own schema that no state row records (a crash
         // between creating or swapping a table and recording it).
         if self.cfg.drop_removed {
-            let marked: Vec<String> = self
-                .meta
-                .run(async |c| {
-                    let c = c.mysql("the source's leftover view tables")?;
-                    Ok(c.exec(
-                        "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES \
-                         WHERE TABLE_SCHEMA = ? AND TABLE_COMMENT LIKE ?",
-                        (&self.schema, format!("{}%", target::MARKER_PREFIX)),
-                    )
-                    .await?)
-                })
-                .await
-                .unwrap_or_default();
+            let schema = self.schema.clone();
+            let marked = self
+                .stream_role()
+                .leftover_tables(&schema, target::MARKER_PREFIX)
+                .await?;
             for table in marked {
                 let base = target::base_name(&table).to_string();
                 if used.contains(&(base, SOURCE_TARGET.to_string()))
@@ -1702,12 +1676,10 @@ impl Engine {
                     continue;
                 }
                 info!(table = %table, "removing a table lazyview created for a definition that no longer exists");
-                let (schema, metrics) = (&self.schema, &self.metrics);
+                let schema = self.schema.clone();
                 let dropped = self
-                    .meta
-                    .run(async |c| {
-                        let c = c.mysql("dropping a leftover view table")?;
-                        target::mysql::drop_table(c, schema, &table, metrics).await
+                    .on_target(SOURCE_TARGET, async |c, _| {
+                        c.drop_table(&schema, &table, &Metrics::default()).await
                     })
                     .await;
                 if let Err(e) = dropped {
@@ -1876,18 +1848,8 @@ impl Engine {
         }
         // The probe is DDL (a `CREATE OR REPLACE VIEW` read back): it stays on the writer
         // connection, where a read-only replica cannot refuse it (PR G §2, R-03).
-        let mut layout = match &mut self.read_role {
-            Some(rr) => {
-                rr.ctrl
-                    .run(async |c| mv::probe(c, &self.schema, plan).await)
-                    .await?
-            }
-            None => {
-                self.src
-                    .run(async |c| mv::probe(c, &self.schema, plan).await)
-                    .await?
-            }
-        };
+        let schema = self.schema.clone();
+        let mut layout = self.stream_role().probe(&schema, plan).await?;
         // #278: the declarations this view's definition carries, for the index checks below. The
         // resume gate takes all of them: an index recorded failed that is still on the table (a
         // stop between the record and the pass that drops it) is not a hand-made one, and the
@@ -1977,22 +1939,8 @@ impl Engine {
         // so under the read split the position is read on the writer connection.
         self.read_barrier().await?;
         let mut seed_gap = Vec::new();
-        let mut cache = self
-            .src
-            .run(async |c| seed_cache(c, plan, &mut seed_gap).await)
-            .await?;
-        cache.gap_until = Some(match &mut self.read_role {
-            Some(rr) => {
-                rr.ctrl
-                    .run(async |c| binlog::current_position(c).await)
-                    .await?
-            }
-            None => {
-                self.src
-                    .run(async |c| binlog::current_position(c).await)
-                    .await?
-            }
-        });
+        let mut cache = self.src.seed_cache(plan, &mut seed_gap).await?;
+        cache.gap_until = Some(self.stream_role().current_position().await?);
         let rest: Vec<String> = targets
             .iter()
             .filter(|t| !resumed.contains(t))
