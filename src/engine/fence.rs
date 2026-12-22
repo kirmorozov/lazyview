@@ -738,7 +738,7 @@ impl Engine {
         if self.flavor.is_mysql_family() {
             let target = self.executed_gtid_text().or_else(|| self.last_gtid.clone());
             if let Some(g) = target {
-                let r = self.src.run(async |c| mysql::gtid_wait(c, &g).await).await;
+                let r = self.src.gtid_wait(&g).await;
                 self.metrics.beat();
                 match r {
                     // 0: executed; 1: timed out.
@@ -817,10 +817,7 @@ impl Engine {
                 // Asked of the stream server: the reader is read-only by definition, and a
                 // read-only answer from it would rule this fence out for the whole connection
                 // ([`Engine::on_stream`]).
-                self.read_node = self
-                    .on_stream(async |c| mysql::read_node(c).await)
-                    .await
-                    .ok();
+                self.read_node = self.stream_role().read_node().await?;
             }
             if self.read_node != Some(true) {
                 let mut state = FenceState {
@@ -837,18 +834,15 @@ impl Engine {
                 let metrics = self.metrics.clone();
                 let instance_id = self.cfg.instance_id.clone();
                 match self
-                    .on_stream(async |c| {
-                        mysql::commit_order(
-                            c,
-                            &at,
-                            &instance_id,
-                            &fallback,
-                            &mut state,
-                            &mut report,
-                            &mut || metrics.beat(),
-                        )
-                        .await
-                    })
+                    .stream_role()
+                    .commit_order(
+                        &at,
+                        &instance_id,
+                        &fallback,
+                        &mut state,
+                        &mut report,
+                        &metrics,
+                    )
                     .await
                 {
                     Ok(mysql::CommitStep::Written) => {
@@ -890,11 +884,7 @@ impl Engine {
         // The stream server's consistent-snapshot position ([`Engine::on_stream`]): it is a
         // position in the stream, and the reader's answer would be a position in its own copy.
         self.retry_stream("reading the binlog snapshot position", |try_no, src| {
-            Box::pin(
-                src.run(async move |c| {
-                    crate::source::maria::snapshot_position(c, fail, try_no).await
-                }),
-            )
+            Box::pin(src.snapshot_position(fail, try_no))
         })
         .await
     }
@@ -1972,6 +1962,28 @@ pub(super) mod lock_task_tests {
         tx.send_replace(LeaderState::Fenced("epoch 3, ours 2".to_string()));
         let e = gate.check("items").unwrap_err().to_string();
         assert!(e.contains("epoch 3, ours 2"), "{e}");
+    }
+
+    /// #580: the gate every write statement asks (`mv::Gate` over this engine's gate) closes on the
+    /// lease's own deadline, read from the clock. A process woken from a freeze still holds a watch
+    /// that says `Active`, because the beat task that would publish `Uncertain` has not run yet, and
+    /// its statements must be refused all the same. Nothing is sent on the watch here: only the
+    /// clock moves, by exactly the proof window.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_gate_closes_on_the_clock_before_the_beat_task_runs() {
+        let beat = Duration::from_secs(1);
+        let (_tx, rx) = watch::channel(LeaderState::active(tokio::time::Instant::now(), beat));
+        let gate = LeaderWriteGate { state: rx };
+        let check = || gate.check("items");
+        let statement = crate::mv::Gate::new(&check);
+        statement
+            .check()
+            .expect("inside the proof window the statement goes out");
+        tokio::time::advance(proof_window(beat)).await;
+        let e = statement.check().expect_err(
+            "past the proof window, with the watch untouched, the statement is refused",
+        );
+        assert!(is_leader_hold(&e), "our own gate's refusal, by type: {e:#}");
     }
 }
 
