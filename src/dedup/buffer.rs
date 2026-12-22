@@ -103,14 +103,11 @@ impl IdSet {
             // Likewise for the tuples: taking all of them is a swap, not a clone per id.
             out.keys = std::mem::take(&mut self.keys);
         } else {
-            // A `HashSet` cannot be mutated while it is iterated, so these `k` ids are cloned out
-            // first and only then removed one by one. Their payloads, not the `Vec`, are the cost
-            // here (measured: the same as before this change).
-            let tuples: Vec<Tuple> = self.keys.iter().take(k).cloned().collect();
-            for t in tuples {
-                self.keys.remove(&t);
-                out.keys.insert(t);
-            }
+            // `extract_if` moves the ids out without cloning: an `ExtractIf` dropped before it
+            // is exhausted retains the rest, so the set keeps its remaining ids and loses
+            // exactly the `k` taken ones. Their payloads move into `out.keys`, not clone.
+            out.keys.reserve(k);
+            out.keys.extend(self.keys.extract_if(|_| true).take(k));
         }
         out
     }

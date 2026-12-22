@@ -1014,6 +1014,25 @@ and it stays gated and tries again on the next beat. A merely slow instance is n
 beats are answered by their own task, so a busy binlog loop, a long catch-up or a swap waiting its
 `lock_wait_timeout` never loses the lock.
 
+The gate is asked before every statement that writes view rows, not only when a refresh starts
+(#919): a refresh's deletes, inserts and moves on both target families, and every INSERT that fills
+a shadow table during a build. Each check reads the lease's own deadline from the clock — two beat
+periods after the last answered beat — so an instance frozen in the middle of a refresh (`SIGSTOP`,
+a paused VM, a starved host) issues none of that refresh's remaining statements when it wakes, even
+before its beat task has run again. What the gate cannot take back is a statement already on the
+wire when the freeze came: the server runs that one at once, before any lease can run out, and the
+zombie fence ends anything still running. A refused statement leaves its chunk half written — the
+same safe state a crash leaves, since the position is saved only after a whole chunk and the
+instance that holds the lock writes the rest.
+
+A target that is behind is not caught up while the gates are closed, with or without the
+supervisor. A catch-up that comes due is not started: nothing is read from the source or the
+target, the keys it owes stay owed, and it is tried again one backoff step later. A write that the
+instance's own gate refused is never counted as the target's failure. So `failures=` in the lagged
+target WARN, `lazyview_target_down` and the target error counters describe the target only, and a
+healthy target is never reported down because this instance lost its lock. Once the lock is
+confirmed again, the owed keys are caught up as usual.
+
 Every takeover increments `_lazyview_status.epoch`, and every position write checks it. An
 instance that lost the lock without noticing stops at its next flush with `another lazyview
 instance took over …; stopping`.

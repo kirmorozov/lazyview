@@ -1,5 +1,6 @@
 //! slots: the definition rows the engine keeps, and what arrives, retires or is dropped from them.
 use crate::analyze;
+use crate::analyze::Mode;
 use crate::engine::fence::leader_holds;
 use crate::engine::indexes::index_decls;
 use crate::engine::*;
@@ -9,15 +10,32 @@ use crate::metrics::Metrics;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// [`Engine::full_due`] over one slot and the configured `interval`, without the rest of the
+/// engine: the one formula of the refresh slot, which the flush waits for and the position
+/// watchdog excuses ([`crate::engine::lag::refresh_slot_coming_of_slot`], #920).
+pub(super) fn full_due_of(s: &Slot, interval: Duration) -> Option<Instant> {
+    s.last_full.map(|t| t + interval)
+}
+
+/// Whether the live version `l` waits for its next refresh slot, by the flush's own condition
+/// (#923 round 2): a full-mode view whose whole read is owed (`dirty.all`), or any view whose
+/// affected rows are unknown after a source DDL (`dirty.rebuild`). ONE predicate, read by the
+/// flush when it schedules the wake (`flush_due`) and by the position watchdog when it excuses
+/// the still position ([`crate::engine::lag::refresh_slot_coming_of_slot`]), so the two can never
+/// disagree about which views the slot defers.
+pub(super) fn waits_for_refresh_slot(l: &Version) -> bool {
+    l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)))
+}
 
 impl Engine {
     /// Earliest time a routine full rebuild of this slot may start (rebuilds of full-mode views,
     /// or of incremental views whose affected rows are unknown, run at most once per interval).
     /// `None`: right away (no rebuild in this run yet, e.g. a resumed view).
     pub(super) fn full_due(&self, s: &Slot) -> Option<Instant> {
-        s.last_full.map(|t| t + self.cfg.full_refresh_interval)
+        full_due_of(s, self.cfg.full_refresh_interval)
     }
 
     /// Re-reads `_lazyview` and reconciles slots: new, changed, renamed, retargeted, removed.
