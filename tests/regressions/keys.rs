@@ -75,6 +75,121 @@ fn reg_required_primary_key_server_key_or_one_refusal() {
     });
 }
 
+/// An existing keyless table is not a reason to rebuild an incremental view at startup. Build the
+/// neutral set with the key requirement off, then turn it on and restart: v_join must be refused
+/// with the operator's explicit migration, the keyed views must resume, and no build may start.
+#[test]
+fn reg_existing_keyless_table_is_refused_without_rebuild() {
+    scenario("reg_existing_keyless", |ctx| async move {
+        if !opted_in(OPT_IN) {
+            ctx.skip(&format!(
+                "changes GLOBAL key requirements; set {OPT_IN}=1 to run it"
+            ));
+            return Ok(());
+        }
+        let db = ctx.new_db("reg_keyless_resume").await?;
+        let mut admin = db.conn().await?;
+        let vars: Vec<(String, String)> = typed_rows(
+            &mut admin,
+            "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('sql_require_primary_key', \
+             'sql_generate_invisible_primary_key', 'innodb_force_primary_key')",
+        )
+        .await?;
+        let has = |n: &str| vars.iter().any(|(v, _)| v.eq_ignore_ascii_case(n));
+        let setting = if has("sql_require_primary_key") && has("sql_generate_invisible_primary_key")
+        {
+            "sql_require_primary_key"
+        } else if has("innodb_force_primary_key") && !has("sql_generate_invisible_primary_key") {
+            "innodb_force_primary_key"
+        } else {
+            ctx.skip("the server has no supported key requirement to test");
+            return Ok(());
+        };
+        // Make the first build genuinely keyless on MySQL as well as MariaDB. The guard restores
+        // every changed global on both the normal and the early-error paths.
+        let mut changes = vec![(setting, "OFF")];
+        if setting == "sql_require_primary_key" {
+            changes.push(("sql_generate_invisible_primary_key", "OFF"));
+        }
+        let mut globals = Globals::set(&mut admin, &db.dsn, &changes).await?;
+        let outcome = async {
+            let views = recovery::neutral_views();
+            let specs = recovery::specs(&views);
+            exec_all(&mut admin, &recovery::neutral_ddl()).await?;
+            let seed = recovery::seed_statements(ctx.sub_seed("seed"), 20);
+            exec_all(&mut admin, &seed).await?;
+            ensure_lazyview_table(&mut admin).await?;
+            add_views(&mut admin, &specs).await?;
+
+            let mut first = ctx.start_engine(&db, &[])?;
+            let mut c = db.conn().await?;
+            wait_ready(&mut c, &mut first, &names(&specs), t_ready()).await?;
+            first.stop().await?;
+
+            exec(&mut admin, &format!("SET GLOBAL {setting} = ON")).await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            let row = wait_state(&mut c, &mut eng, "v_join", "error", t_ready()).await?;
+            let keyed = ["v_items", "v_agg"];
+            wait_ready(&mut c, &mut eng, &keyed, t_ready()).await?;
+            let why = row.last_error.unwrap_or_default();
+            let fix = if setting == "sql_require_primary_key" {
+                "ALTER TABLE v_join ADD COLUMN my_row_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT INVISIBLE PRIMARY KEY FIRST"
+            } else {
+                setting
+            };
+            ensure!(
+                why.contains(fix) && why.contains("`v_join`"),
+                "the existing keyless table was not refused with its operator fix: {why}"
+            );
+            if setting != "sql_require_primary_key" {
+                ensure!(
+                    why.contains("DROP TABLE v_join"),
+                    "the MariaDB refusal does not name the explicit alternative: {why}"
+                );
+            }
+            let said = lines(&eng.log_path, "ERROR", "v_join", fix)?;
+            ensure!(said.len() == 1, "want one refusal ERROR, got {said:#?}");
+            assert_one_no_key_warn(&eng.log_path, "existing keyless resume")?;
+
+            // The restart must not announce even a failed build of v_join. The other incremental
+            // views are expected to resume as well, so the whole build list is empty.
+            let built = recovery::build_log(&eng.log_path)?;
+            ensure!(
+                built.builds.is_empty(),
+                "startup started a build instead of refusing the existing table: {:?}",
+                built.builds
+            );
+            ensure!(
+                !built
+                    .rebuilt
+                    .iter()
+                    .any(|line| line.contains("view=v_join")),
+                "startup took the rebuild path for v_join: {:?}",
+                built.rebuilt
+            );
+            let states: Vec<(String, String)> = typed_rows(
+                &mut c,
+                "SELECT CAST(`name` AS CHAR), CAST(`state` AS CHAR) FROM _lazyview_state ORDER BY 1",
+            )
+            .await?;
+            ensure!(
+                states
+                    == [
+                        ("v_agg".to_string(), "ready".to_string()),
+                        ("v_items".to_string(), "ready".to_string()),
+                        ("v_join".to_string(), "error".to_string()),
+                    ],
+                "the other views did not carry on: {states:?}"
+            );
+            eng.stop().await?;
+            Ok(())
+        }
+        .await;
+        let restored = globals.restore(&mut admin).await;
+        outcome.and(restored)
+    });
+}
+
 /// The lines of an engine log at `level` that name `view` and contain `needle`.
 fn lines(log: &std::path::Path, level: &str, view: &str, needle: &str) -> Result<Vec<String>> {
     Ok(std::fs::read_to_string(log)?

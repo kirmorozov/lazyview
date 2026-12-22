@@ -393,6 +393,85 @@ pub(crate) async fn while_answering<T>(
     crate::supervisor::while_answering(every, CONNECT_TIMEOUT, probe, fut).await
 }
 
+/// One column read back from a target catalog during resume. MySQL also carries the metadata that
+/// distinguishes the server's generated invisible primary key from a user column with the same name
+/// and type; PostgreSQL leaves those fields empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableColumn {
+    pub(crate) name: String,
+    pub(crate) column_type: String,
+    pub(crate) extra: String,
+    pub(crate) primary: bool,
+    /// The number of columns in the table's PRIMARY index. A generated key is the only part.
+    pub(crate) primary_parts: i64,
+}
+
+impl TableColumn {
+    pub(crate) fn new(name: String, column_type: String) -> Self {
+        Self {
+            name,
+            column_type,
+            extra: String::new(),
+            primary: false,
+            primary_parts: 0,
+        }
+    }
+}
+
+/// The column facts used by the family resume checks. The tuple implementation keeps the pure
+/// comparison tests independent of MySQL's catalog-only metadata.
+pub(crate) trait ColumnInfo {
+    fn name(&self) -> &str;
+    fn column_type(&self) -> &str;
+    fn extra(&self) -> &str {
+        ""
+    }
+    fn primary(&self) -> bool {
+        false
+    }
+    fn primary_parts(&self) -> i64 {
+        0
+    }
+}
+
+impl ColumnInfo for TableColumn {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn column_type(&self) -> &str {
+        &self.column_type
+    }
+
+    fn extra(&self) -> &str {
+        &self.extra
+    }
+
+    fn primary(&self) -> bool {
+        self.primary
+    }
+
+    fn primary_parts(&self) -> i64 {
+        self.primary_parts
+    }
+}
+
+impl ColumnInfo for (String, String) {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn column_type(&self) -> &str {
+        &self.1
+    }
+}
+
+impl PartialEq<(String, String)> for TableColumn {
+    fn eq(&self, other: &(String, String)) -> bool {
+        self.name == other.0 && self.column_type == other.1
+    }
+}
+
 /// A target connection. One variant per family: no trait object, no allocation, and the
 /// family is chosen here, once, not per statement below this point.
 pub enum Conn {
@@ -422,13 +501,14 @@ impl Conn {
         }
     }
 
-    /// Visible + invisible column names and types of an existing table (the resume check),
-    /// dispatched by family: a PostgreSQL target reads its own catalog on its own connection.
+    /// Visible + invisible column names, types and MySQL key metadata of an existing table (the
+    /// resume check), dispatched by family: a PostgreSQL target reads its own catalog on its own
+    /// connection.
     pub(crate) async fn table_columns(
         &mut self,
         schema: &str,
         name: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<TableColumn>> {
         match self {
             Conn::Mysql(c) => mysql::table_columns(c, schema, name).await,
             Conn::Postgres(c) => c.table_columns(schema, name).await,
@@ -679,8 +759,9 @@ pub(crate) fn is_key_refused(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<KeyRefused>().is_some())
 }
 
-/// Whether an existing table's columns are the layout's.
-pub(crate) fn layout_matches(kind: Kind, layout: &Layout, existing: &[(String, String)]) -> bool {
+/// Whether an existing table's columns are the layout's. MySQL's catalog rows carry the metadata
+/// needed to recognize its generated invisible key; the tuple form is useful to the pure tests.
+pub(crate) fn layout_matches<C: ColumnInfo>(kind: Kind, layout: &Layout, existing: &[C]) -> bool {
     match kind {
         Kind::Mysql => mysql::layout_matches(layout, existing),
         Kind::Postgres => postgres::layout_matches(layout, existing),

@@ -13,8 +13,9 @@ use crate::analyze::quote_ident as q;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts, ROW_INDEX};
 use crate::supervisor::{Timeout, CONNECT_TIMEOUT, FENCE_WAIT};
 use crate::target::{
-    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, KeyPart,
-    KeyPlan, KeyRefused, Kind, MvFilter, Product, RowIndex, ServerInfo, HOW_TO_KEY, MARKER_PREFIX,
+    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, ColumnInfo,
+    KeyPart, KeyPlan, KeyRefused, Kind, MvFilter, Product, RowIndex, ServerInfo, TableColumn,
+    HOW_TO_KEY, MARKER_PREFIX,
 };
 
 /// Row alias of upserts (`INSERT ... AS <alias> ON DUPLICATE KEY UPDATE`).
@@ -188,6 +189,12 @@ fn no_key(view: &str, layout: &Layout, rule: &KeyRule) -> NoKey {
         "the view `{view}` has no primary key of its own, and this target requires one \
          ({setting})"
     );
+    // MySQL manual, "Generated Invisible Primary Keys" (15.1.20.11,
+    // https://dev.mysql.com/doc/refman/8.4/en/create-table-gipks.html): while GIPK is enabled a
+    // table cannot have a column named `my_row_id` without an explicit primary key; with
+    // `sql_require_primary_key=ON` the server gives ERROR 3750 (HY000), "Unable to create or change
+    // a table without a primary key". The fixed-name refusal below is therefore the server's rule,
+    // not a layout heuristic: the server decides this collision by that fixed name.
     match rule.gipk {
         None => NoKey::Refused(format!(
             "{lead}, and this server cannot add its own (it has no {GIPK_VAR}, MySQL 8.0.30 and \
@@ -435,11 +442,45 @@ pub(crate) fn row_key_collision(layout: &Layout, e: &anyhow::Error) -> bool {
     }
 }
 
+/// The operator fix for an existing table that should have the server's key but has no PRIMARY
+/// index. The statement is deliberately one explicit migration: startup must never answer this
+/// condition by starting a build of an incremental view.
+fn missing_primary_key(schema: &str, table: &str, rule: &KeyRule) -> KeyRefused {
+    // Keep the common case copyable exactly as the owner stated it; quote unusual identifiers so
+    // the advice remains valid for a view whose name is not a bare SQL identifier.
+    let ident = |name: &str| {
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            name.to_string()
+        } else {
+            q(name)
+        }
+    };
+    let table = ident(table);
+    let fix = if rule.gipk.is_some() {
+        format!(
+            "ALTER TABLE {table} ADD COLUMN {GIPK_COLUMN} BIGINT UNSIGNED NOT NULL AUTO_INCREMENT \
+             INVISIBLE PRIMARY KEY FIRST; or DROP TABLE {table} so lazyview creates it with the \
+             server key"
+        )
+    } else {
+        format!(
+            "give the view a key: {HOW_TO_KEY}; or DROP TABLE {table} so lazyview can create it \
+             with that key"
+        )
+    };
+    KeyRefused(format!(
+        "the view's table `{table}` in schema `{schema}` has no PRIMARY key, and this target \
+         requires one ({}); Fix: {fix}. The view is refused and is not rebuilt implicitly",
+        rule.required_by.unwrap_or("a primary key is required")
+    ))
+}
+
 /// Whether `table` has the unique index its rows are upserted by (see [`Layout::row_key`]);
 /// true when the layout has none. Tables created before upserts lack `_lv_row`.
 ///
 /// A table the layout gives no primary key must carry the server's ([`GIPK_COLUMN`]) on a target
-/// that requires one ([`KeyRule::required_by`]): one built before #570 has none and is rebuilt.
+/// that requires one ([`KeyRule::required_by`]): one built before #570 has none and is refused with
+/// an explicit operator fix, never an implicit full rebuild.
 ///
 /// The columns are compared as a SET, not position by position: the index is the table's own key,
 /// which a declared PRIMARY KEY writes in the order the view declared, and a resume that compared
@@ -452,11 +493,10 @@ pub(crate) async fn has_row_index(
 ) -> Result<bool> {
     if !unit_primary(layout) {
         // #570, #945: where the target requires a primary key, a table the layout gives none must
-        // carry the server's ([`GIPK_COLUMN`]). One built before has none, and the server refuses
-        // every write into it (Group Replication) — one built while its view was still empty even
-        // reached `ready`. It is not resumed: its rebuild gets the key, or refuses the view where
-        // none can be had. A read at resume, never on the write path. A server that hides its key
-        // from `information_schema` cannot be asked, and its table is taken as it is.
+        // carry the server's ([`GIPK_COLUMN`]). One built before has none: resume refuses that view
+        // with the operator's explicit migration instead of sending an incremental view through a
+        // full rebuild. A server that hides its key from `information_schema` cannot be asked, and
+        // its table is taken as it is. A read at resume, never on the write path.
         let rule = key_rule(conn).await?;
         if rule.required_by.is_some() && rule.gipk_shown {
             let primary: Option<i64> = conn
@@ -467,7 +507,7 @@ pub(crate) async fn has_row_index(
                 )
                 .await?;
             if primary.unwrap_or(0) == 0 {
-                return Ok(false);
+                return Err(missing_primary_key(schema, table, &rule).into());
             }
         }
     }
@@ -533,28 +573,71 @@ pub(crate) async fn table_kind(
         .await?)
 }
 
-/// Visible + invisible column names and types of an existing table, to validate a layout on resume.
+/// Visible + invisible columns of an existing table, with the MySQL catalog facts needed to
+/// recognize the server's generated invisible primary key. `STATISTICS` is joined by column name:
+/// a user column called `my_row_id` is not the server's key merely because its name and type match.
 pub(crate) async fn table_columns(
     conn: &mut Conn,
     schema: &str,
     name: &str,
-) -> Result<Vec<(String, String)>> {
-    Ok(conn
+) -> Result<Vec<TableColumn>> {
+    let rows: Vec<(String, String, String, Option<String>, i64)> = conn
         .exec(
-            "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR) FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+            "SELECT CAST(c.COLUMN_NAME AS CHAR), CAST(c.COLUMN_TYPE AS CHAR), \
+             CAST(c.EXTRA AS CHAR), CAST(s.INDEX_NAME AS CHAR), \
+             CAST((SELECT COUNT(*) FROM information_schema.STATISTICS p \
+              WHERE p.TABLE_SCHEMA = c.TABLE_SCHEMA AND p.TABLE_NAME = c.TABLE_NAME \
+              AND p.INDEX_NAME = 'PRIMARY') AS SIGNED) \
+             FROM information_schema.COLUMNS c \
+             LEFT JOIN information_schema.STATISTICS s \
+             ON s.TABLE_SCHEMA = c.TABLE_SCHEMA AND s.TABLE_NAME = c.TABLE_NAME \
+             AND s.COLUMN_NAME = c.COLUMN_NAME AND s.INDEX_NAME = 'PRIMARY' \
+             WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION",
             (schema, name),
         )
-        .await?)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(name, column_type, extra, primary, primary_parts)| TableColumn {
+                name,
+                column_type,
+                extra,
+                primary: primary.is_some(),
+                primary_parts,
+            },
+        )
+        .collect())
 }
 
-pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> bool {
+/// Whether `extra` contains one of the server's column keywords, rather than a substring of a
+/// different keyword. MySQL spells these in `COLUMNS.EXTRA` as space-separated uppercase words.
+fn extra_has(extra: &str, word: &str) -> bool {
+    extra
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .any(|part| part.eq_ignore_ascii_case(word))
+}
+
+/// The catalog identity of MySQL's generated invisible primary key: the fixed name and type are
+/// necessary but not sufficient. The column must also be invisible and auto-increment, and it must
+/// be the sole column of the table's PRIMARY index. Thus a user column with the same name and type
+/// but without that metadata remains an ordinary column.
+fn is_server_gipk<C: ColumnInfo>(column: &C) -> bool {
+    column.name().eq_ignore_ascii_case(GIPK_COLUMN)
+        && column.column_type().eq_ignore_ascii_case(GIPK_TYPE)
+        && extra_has(column.extra(), "INVISIBLE")
+        && extra_has(column.extra(), "auto_increment")
+        && column.primary()
+        && column.primary_parts() == 1
+}
+
+pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> bool {
     // #570, #945: the server's generated invisible primary key of a table the layout gives none is
     // the table's FIRST column and no column of the layout: the layout is the columns after it.
+    // Identify it by COLUMNS.EXTRA plus STATISTICS, never by name + type alone.
     let existing = match existing.split_first() {
-        Some(((n, t), rest))
-            if n.eq_ignore_ascii_case(GIPK_COLUMN)
-                && t.eq_ignore_ascii_case(GIPK_TYPE)
+        Some((first, rest))
+            if is_server_gipk(first)
                 && !unit_primary(layout)
                 && layout
                     .cols
@@ -566,8 +649,9 @@ pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> 
         _ => existing,
     };
     layout.cols.len() == existing.len()
-        && layout.cols.iter().zip(existing).all(|(c, (n, t))| {
-            c.name.eq_ignore_ascii_case(n) && c.column_type.eq_ignore_ascii_case(t)
+        && layout.cols.iter().zip(existing).all(|(c, existing)| {
+            c.name.eq_ignore_ascii_case(existing.name())
+                && c.column_type.eq_ignore_ascii_case(existing.column_type())
         })
 }
 
@@ -1192,14 +1276,20 @@ mod tests {
         assert!(unit_primary(&unit_pk) && crate::target::has_primary_key(&unit_pk));
 
         let columns = |l: &Layout, gipk: Option<&str>| {
-            gipk.map(|t| (GIPK_COLUMN.to_string(), t.to_string()))
-                .into_iter()
-                .chain(
-                    l.cols
-                        .iter()
-                        .map(|c| (c.name.clone(), c.column_type.clone())),
-                )
-                .collect::<Vec<_>>()
+            gipk.map(|t| TableColumn {
+                name: GIPK_COLUMN.to_string(),
+                column_type: t.to_string(),
+                extra: "NOT NULL AUTO_INCREMENT INVISIBLE".to_string(),
+                primary: true,
+                primary_parts: 1,
+            })
+            .into_iter()
+            .chain(
+                l.cols
+                    .iter()
+                    .map(|c| TableColumn::new(c.name.clone(), c.column_type.clone())),
+            )
+            .collect::<Vec<_>>()
         };
         assert!(layout_matches(&dedup, &columns(&dedup, None)));
         assert!(layout_matches(
@@ -1215,10 +1305,29 @@ mod tests {
             "a table keyed by its unit never carries the server's key"
         );
         let mut trailing = columns(&dedup, None);
-        trailing.push((GIPK_COLUMN.to_string(), GIPK_TYPE.to_string()));
+        trailing.push(TableColumn::new(
+            GIPK_COLUMN.to_string(),
+            GIPK_TYPE.to_string(),
+        ));
         assert!(
             !layout_matches(&dedup, &trailing),
             "the server's key is the FIRST column"
+        );
+    }
+
+    /// A user column with the server's fixed name and type is not the server's key. This test uses
+    /// the tuple catalog form deliberately: on the old name+type implementation it is red, and on
+    /// the metadata implementation it remains an ordinary column and is not skipped.
+    #[test]
+    fn a_user_column_with_the_gipk_name_and_type_is_not_skipped() {
+        let l = layout(vec![col("id", "int", "int")], 1, vec![], false);
+        let existing = vec![
+            (GIPK_COLUMN.to_string(), GIPK_TYPE.to_string()),
+            ("id".to_string(), "int".to_string()),
+        ];
+        assert!(
+            !layout_matches(&l, &existing),
+            "a visible, non-PK user column must not be discarded"
         );
     }
 
