@@ -2050,6 +2050,14 @@ async fn write_once(
     let ep = &target.endpoint;
     ep.admit_write(&*run.gate, job.detached, &run.metrics)
         .await?;
+    // #580: the same gate again before EVERY write statement of this op, not only before its first
+    // (`mv::Gate`): an op frozen in its read or between its statements wakes after the replacement
+    // took the lease, with its writes still to issue and the beat task not yet rescheduled. The
+    // engine's gate reads the lease's deadline from the clock, so it is closed at the wake whatever
+    // the beat task has had the chance to publish. One `watch` borrow and one clock read per
+    // statement, no round trip.
+    let check = || run.gate.check(&target.name);
+    let gate = mv::Gate::new(&check);
     let began = AtomicBool::new(false);
     // The one match (T5.2): it picks the statement arm and the id the fence must kill
     // (`conn.id()` for MySQL, `PgConn::pid` for PostgreSQL).
@@ -2098,6 +2106,7 @@ async fn write_once(
                     &target.write,
                     &run.metrics,
                     &began,
+                    gate,
                 )
                 .await
             })
@@ -2139,6 +2148,7 @@ async fn write_once(
                     &target.write,
                     &run.metrics,
                     &began,
+                    gate,
                 )
                 .await
             })
