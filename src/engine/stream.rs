@@ -630,18 +630,20 @@ impl Engine {
                 };
             }
             if gtid.is_some() && !self.xa_gap_no_gtid_dump && self.flavor.is_mysql_family() {
-                let read = self.on_stream(async |c| binlog::gtid_state(c).await).await;
-                let purged_ok = match &read {
+                let read = self.stream_role().gtid_state().await;
+                let read_ok = read.is_ok();
+                let purged_ok = match read {
                     Ok(st) => {
                         let purged =
                             source::parse_set(self.flavor, st.purged.as_deref().unwrap_or(""));
                         mysql::gtid_subset(&purged, &self.executed)
                     }
+                    Err(e) if self.stream_is_postgres() => return Err(e),
                     // Cannot ask, cannot anchor: a set checked against nothing is no check.
                     Err(_) => false,
                 };
                 if !purged_ok {
-                    let why = if read.is_ok() {
+                    let why = if read_ok {
                         "the server has purged a transaction the set does not name"
                     } else {
                         "the server's purged set could not be read"
@@ -649,7 +651,7 @@ impl Engine {
                     held_back = Some(why);
                     gtid = None;
                     // Known, not guessed: the same end as a refused dump, reached without asking.
-                    if read.is_ok() && !self.foreign_start {
+                    if read_ok && !self.foreign_start {
                         if let Err(e) = self.leave_set_for_position(why).await {
                             debug!("the consumed set could not be read again yet: {e:#}");
                         }
@@ -673,11 +675,12 @@ impl Engine {
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only, and only for the flavor whose answer needs it.)
             if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
-                let unnamed = match self.on_stream(async |c| binlog::gtid_state(c).await).await {
+                let unnamed = match self.stream_role().gtid_state().await {
                     Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
                     ),
+                    Err(e) if self.stream_is_postgres() => return Err(e),
                     // Cannot ask, cannot anchor: a state checked against nothing is no check.
                     Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
                 };
@@ -1150,6 +1153,14 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
+            // Its GTID is read again with it, and no commit of this round proved it: kept, it
+            // would join the consumed set at the next boundary of any kind, and that need not be
+            // the transaction's own commit. #925: MariaDB's GTID dump sends an INCIDENT from
+            // earlier in the file, which has no GTID of its own, before it comes back to the
+            // transaction; the INCIDENT's boundary merged the stuck transaction's number, and the
+            // next dump, anchored on that set, started past a transaction that was never read.
+            self.pending_gtid = None;
+            self.in_xa_txn = false;
             // The same value the report above keyed on: the next round reads from here, so a
             // reader stuck on one event names one position, round after round.
             pos = resume;
@@ -1227,20 +1238,24 @@ impl Engine {
 
     /// Whether the saved cursor (where the next start resumes) is verifiably no longer served
     /// by the source: a lost slot. A failed question counts as not lost.
-    pub(super) async fn saved_cursor_gone(&mut self) -> bool {
+    pub(super) async fn saved_cursor_gone(&mut self) -> Result<bool> {
         let (instance, flavor) = (&self.cfg.instance_id, self.flavor);
-        let Ok(Some(saved)) = self
+        let saved = match self
             .meta
             .run(async |c| meta::load_position(c, instance, flavor).await)
             .await
-        else {
-            return false;
+        {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return Ok(false),
+            Err(e) if self.meta.is_postgres() => return Err(e),
+            Err(_) => return Ok(false),
         };
-        matches!(
-            self.on_stream(async |c| source::can_resume(c, &saved).await)
-                .await,
-            Ok(false)
-        )
+        match self.stream_role().can_resume(&saved).await {
+            Ok(false) => Ok(true),
+            Ok(true) => Ok(false),
+            Err(e) if self.stream_is_postgres() => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// The set a re-anchor at the snapshot seeds the consumed state from: this server's **consumed**
@@ -1266,15 +1281,10 @@ impl Engine {
     /// high-water mark until the stream has caught up with it. Read first, replaced after: a server
     /// that does not answer leaves the run as it was.
     async fn reseed_executed(&mut self) -> Result<()> {
-        let st = self
-            .on_stream(async |c| binlog::gtid_state(c).await)
-            .await?;
+        let st = self.stream_role().gtid_state().await?;
         let seed = Self::rebuild_seed(self.flavor, &st);
         let hiw = match seed {
-            Some(_) => Some(
-                self.on_stream(async |c| binlog::current_position(c).await)
-                    .await?,
-            ),
+            Some(_) => Some(self.stream_role().current_position().await?),
             None => None,
         };
         self.executed = seed.unwrap_or_else(source::mysql::GtidSet::new);
@@ -1330,7 +1340,7 @@ impl Engine {
                 );
                 // 1236 also carries dump errors that leave the position readable: only a saved
                 // file that is verifiably gone marks the views; otherwise the next start resumes.
-                if self.saved_cursor_gone().await {
+                if self.saved_cursor_gone().await? {
                     self.mark_unusable(&msg).await;
                 }
                 Err(anyhow!(msg))
@@ -1350,9 +1360,7 @@ impl Engine {
                 // survive, through the rebuild instead of through the start.
                 self.boundary = Cursor::from_position(
                     self.flavor,
-                    &self
-                        .on_stream(async |c| binlog::current_position(c).await)
-                        .await?,
+                    &self.stream_role().current_position().await?,
                 );
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
@@ -1607,7 +1615,7 @@ impl Engine {
                 // The borrow of the reader above ended with its answer, owned; nothing spans the
                 // `await` below (#492), which is why the record is decoded after it.
                 let routes = match self.routes.get(&key).cloned() {
-                    Some(r) => Some(self.check_shapes(&key, r, width).await),
+                    Some(r) => Some(self.check_shapes(&key, r, width).await?),
                     None => None,
                 };
                 // `Some(width)`: an occurrence planned for another column count re-plans its view, as
@@ -1901,7 +1909,7 @@ impl Engine {
                     return Ok(());
                 }
                 let route = match self.routes.get(&key).cloned() {
-                    Some(r) => Some(self.check_shapes(&key, r, columns).await),
+                    Some(r) => Some(self.check_shapes(&key, r, columns).await?),
                     None => None,
                 };
                 // What a row image of this table must carry for its feeds (review C-02), fixed
@@ -1952,7 +1960,7 @@ impl Engine {
                                     .position(|t| *t == key)
                                     .and_then(|ti| p.table_columns[ti].as_ref().map(Vec::len))
                             });
-                        let current = self.current_columns(&key, columns).await;
+                        let current = self.current_columns(&key, columns).await?;
                         if want.is_some_and(|n| Some(n) != current)
                             && !self.replan.contains_key(&id)
                         {
@@ -1991,6 +1999,11 @@ impl Engine {
                                     }
                                 }
                             } else {
+                                // Never taken today: this arm sets `in_txn` first, and only
+                                // `end_txn` and a reconnect clear it, neither of which runs inside
+                                // it. Whoever makes it reachable must fence before the drain
+                                // (`flush_dedup`'s contract, as `swap_in_place` does).
+                                //
                                 // The registered reads would index moved columns: this map's
                                 // rows must not go to the core until the replace is delivered.
                                 // The queue holds only rows fed before the DDL - applicable
@@ -2759,11 +2772,7 @@ impl Engine {
     /// the next tick, which is what an idle source (lag 0 by construction) and a brief source
     /// hiccup both allow.
     pub(super) async fn refresh_source_clock(&mut self) {
-        match self
-            .src
-            .run(async |c| Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?))
-            .await
-        {
+        match self.src.source_clock().await {
             Ok(Some(src_now)) if src_now > 0 => {
                 self.clock.offset = src_now - crate::metrics::unix_now() as i64;
                 self.last_clock = Instant::now();
@@ -5336,7 +5345,10 @@ mod live {
         let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
             .await
             .expect("the build read on the exported snapshot");
-        let build_rows = read.next_chunk(100).await.expect("the build's rows");
+        let build_rows = read
+            .next_chunk(crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"))
+            .await
+            .expect("the build's rows");
         assert_eq!(
             build_rows.len(),
             3,

@@ -3316,6 +3316,10 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_PG: "1"
           # No pgsrc_meta_ddl_ test may report SKIP here (the rule the targets_pg_ legs use).
           LAZYVIEW_TEST_STRICT: "pgsrc_meta_ddl_"
+          # The cross-family twin test (below) needs a MySQL server too, to run the SAME accessor
+          # sequence through the MySQL twins; mysql84 is this job's baseline source (the target step
+          # above already runs against it), so the comparison needs no server the job does not boot.
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
@@ -3327,6 +3331,23 @@ jobs:
               | tee "$log"
             grep -q "^test pgsrc_meta_ddl_full_schema_migrations_and_position_converge \.\.\. ok$" "$log" \
               || { echo "::error::$name: pgsrc_meta_ddl_full_schema_migrations_and_position_converge did not run and pass"; exit 1; }
+            # Both cross-family twins need MySQL and PostgreSQL: the field-by-field sequence and
+            # the epoch-fence leg run the same accessor sequence through both families. The exact
+            # list and the count gate make a filtered-out or skipped case red instead of green.
+            local tlog="$LV_TEST_LOGS/pg-meta-twin-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_meta_twin -- \
+              --test-threads=1 --color never --exact \
+              pgsrc_meta_twin_matches_mysql_field_by_field \
+              pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence 2>&1 \
+              | tee "$tlog"
+            grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored' "$tlog" \
+              || { echo "::error::$name: the PostgreSQL/MySQL twin tests did not both run and pass"; exit 1; }
+            for t in pgsrc_meta_twin_matches_mysql_field_by_field \
+                     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence; do
+              grep -q "^test $t \.\.\." "$tlog" \
+                || { echo "::error::$name: $t never started"; exit 1; }
+            done
           }
           if [ "$FULL" = true ]; then
             pgmeta pg17 35433

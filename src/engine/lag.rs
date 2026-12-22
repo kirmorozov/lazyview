@@ -1,9 +1,10 @@
 //! lag and floors: what each target still owes, what the saved position may not pass, and what a set write costs.
 use crate::accumulate::{extend_partial, KeySet, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::config::LagOverBudget;
 use crate::engine::connect::connect_retry_delay;
+use crate::engine::fence::{is_leader_hold, leader_holds};
 use crate::engine::flush::{buffer_bytes, units_bytes};
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::INT_KEY_BYTES;
@@ -1352,6 +1353,9 @@ impl Engine {
     /// view goes to [`Self::lag_build`] (the streamed build) instead, in either maintenance mode
     /// — a lag catch-up is never the whole-view read of `prepare_refresh` (guard R1).
     pub(super) async fn retry_lag(&mut self, i: usize) {
+        if self.lag_retries_held(i) {
+            return;
+        }
         for mut g in self.lag_due(i, true) {
             // The same rule as on the supervised path: what the target owes is the WHOLE view, so
             // its catch-up is the slot's streamed build and never a refresh that reads the view
@@ -1381,6 +1385,39 @@ impl Engine {
                 .await;
             self.lag_end(g, r).await;
         }
+    }
+
+    /// #580: a due catch-up of slot `i` is not started at all while this instance cannot prove its
+    /// leadership lock (`true`: held). Both maintenance modes ask it before they take a due entry:
+    /// the sequential `retry_lag`, which the stream's tick drives with no flush and so with no gate
+    /// in front of it, and the supervised `lag_service`. A retry is a write: it reads the source and
+    /// the target's old rows only to write the difference, and the gate it would meet at its first
+    /// statement (`mv::Gate`) is a backstop, not the decision. Started anyway, it read both, charged
+    /// the counters of a write, and its refusal came back as the target's failure, so a fenced
+    /// instance reported every target it was catching up down (train C, `failures=7 down=true`).
+    /// What `lag_build` already does for a whole-view debt, for every due entry: nothing read and
+    /// nothing counted against the target, `failures` unchanged, the entry kept with its keys, and
+    /// its retry one backoff step on, so the catch-up runs on the first due tick after the lock is
+    /// confirmed again. Cost: one `watch` borrow and one clock read per due slot; the entries are
+    /// walked only while held, never per event.
+    fn lag_retries_held(&mut self, i: usize) -> bool {
+        if !leader_holds(&self.leader_state) {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(l) = self.slots[i].live.as_mut() {
+            let name = &l.name;
+            for (t, g) in l.lag.iter_mut().filter(|(_, g)| g.retry_at <= now) {
+                debug!(view = %name, target = %t,
+                       "the target's catch-up is held by the leadership lock: no retry started, \
+                        nothing counted against the target");
+                g.retry_at = now + connect_retry_delay(g.failures.max(1));
+                // As in `lag_build`: the lock lives on a server too, and while it does not answer,
+                // the attempt before this one may have failed of the same outage.
+                g.last_try = false;
+            }
+        }
+        true
     }
 
     /// The lagging targets of slot `i` whose `retry_at` has come due, each with the catch-up it
@@ -1939,6 +1976,22 @@ impl Engine {
                 if let Some(x) = self.targets.get_mut(&t) {
                     x.outage.settles(def_id); // no blip: its catch-up gets its own line
                 }
+                // #580: this instance's own leadership gate refused the retry's write (it was started
+                // while the lock was proven and the proof ran out under it). That says nothing about
+                // the target: no failure and no row-lock wait is counted, no down report follows, and
+                // the entry keeps its keys and is retried one backoff step on, as `lag_retries_held`
+                // keeps the retries that never start.
+                if is_leader_hold(&e) {
+                    debug!(view = %name, target = %t,
+                           "lag retry held by the leadership lock: nothing counted against the \
+                            target: {e:#}");
+                    g.retry_at = Instant::now() + connect_retry_delay(g.failures.max(1));
+                    g.last_try = false;
+                    if let Some(l) = self.slots[i].live.as_mut() {
+                        l.lag.insert(t, g);
+                    }
+                    return;
+                }
                 // #278 (owner 2026-12-01, lv-super ruling on #463): a declared UNIQUE that refused
                 // this target's write before, and refuses the retry that runs after the whole
                 // flush, is refused by the data itself: recorded as failed and forgotten, the pass
@@ -2166,6 +2219,9 @@ impl Engine {
             None => return,
         };
         for i in 0..self.slots.len() {
+            if self.lag_retries_held(i) {
+                continue;
+            }
             for mut g in self.lag_due(i, false) {
                 if self
                     .lag_retries
@@ -2266,10 +2322,7 @@ impl Engine {
         }
         let end = match asks {
             false => None,
-            true => match self
-                .on_stream(async |c| binlog::current_position(c).await)
-                .await
-            {
+            true => match self.stream_role().current_position().await {
                 Ok(p) => Some(p),
                 Err(e) => {
                     debug!("the end of a target's own source read is not known yet: {e:#}");
@@ -2588,7 +2641,11 @@ pub(super) fn target_takes_writes(targets: &mut BTreeMap<String, Target>, t: &st
 /// the retry that fails is the first failure, and the backoff and the down report after it run on
 /// the same clock as before.
 pub(super) fn first_failure(e: &anyhow::Error) -> (u32, u32, Duration) {
-    if supervisor::is_target_lost(e) {
+    if is_leader_hold(e) {
+        // #580: this instance's own gate refused the write; the target is owed the units and has
+        // failed nothing. Retried one step on, when `lag_retries_held` lets it start.
+        (0, 0, connect_retry_delay(1))
+    } else if supervisor::is_target_lost(e) {
         (0, 0, Duration::ZERO)
     } else if target::is_lock_wait_timeout(e) {
         (0, 1, connect_retry_delay(1))
@@ -2786,6 +2843,16 @@ pub(super) mod tests {
         assert!(wait > Duration::ZERO);
         let (failures, lock_waits, wait) = first_failure(&collided);
         assert_eq!((failures, lock_waits), (1, 0));
+        assert!(wait > Duration::ZERO);
+        // #580: a write this instance's own leadership gate refused is owed to the target and is
+        // none of its failures, also under the context the write paths add.
+        let ours = anyhow::Error::new(crate::engine::fence::LeaderHold::said(format!(
+            "t1: {}: it has not answered a beat",
+            crate::engine::fence::LEADER_HOLD_WORDS
+        )))
+        .context("target t1");
+        let (failures, lock_waits, wait) = first_failure(&ours);
+        assert_eq!((failures, lock_waits), (0, 0));
         assert!(wait > Duration::ZERO);
     }
 

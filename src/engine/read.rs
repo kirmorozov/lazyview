@@ -3,14 +3,14 @@ use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
-use crate::engine::connect::{server_code, ReadTimedOut};
+use crate::engine::connect::{server_code, ReadTimedOut, SourceConnection};
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
-use crate::mv::{self, Layout};
+use crate::mv::Layout;
 use crate::source;
 use crate::target;
 use anyhow::{anyhow, bail, Result};
@@ -221,11 +221,7 @@ impl Engine {
         self.read_asked = true;
         let r = self
             .src
-            .run(async |c| {
-                wait_for_read_position(c, flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
-                    .await?;
-                Ok(c.id())
-            })
+            .wait_for_read_position(flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
             .await;
         let id = match r {
             Ok(id) => {
@@ -273,7 +269,7 @@ impl Engine {
     /// path that already builds the statement and its parameters; nothing per binlog event.
     pub(super) async fn read_statement<T>(
         &mut self,
-        what: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+        what: impl AsyncFnOnce(&mut SourceConnection) -> Result<T>,
     ) -> Result<T> {
         let Some(rr) = self.read_role.as_ref() else {
             // The writer, exactly as before this PR: one round trip, no timer built, nothing
@@ -302,7 +298,7 @@ impl Engine {
         params: Vec<Value>,
     ) -> Result<Vec<mysql_async::Row>> {
         let fresh = self.caps.fresh_snapshot;
-        self.read_statement(async |c| mv::exec_source(c, sql, params, fresh).await)
+        self.read_statement(async |c| c.exec_source(sql, params, fresh).await)
             .await
     }
 
@@ -710,11 +706,7 @@ impl Reads for Engine {
     }
 
     fn snapshot(&mut self) -> PosFut<'_> {
-        Box::pin(async move {
-            self.src
-                .run(async |c| binlog::current_position(c).await)
-                .await
-        })
+        Box::pin(async move { self.src.current_position().await })
     }
 
     fn query_chunk(&self) -> usize {

@@ -229,8 +229,11 @@ line naming what was ignored (`src/config.rs`).
   events other sessions write meanwhile would stop every engine reading them.
 * `LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT=1` enables `tests/visibility.rs`, which changes the servers'
   GLOBAL `sync_binlog`, `binlog_group_commit_sync_delay` and `binlog_order_commits` while each test
-  runs (restored afterwards). It only runs against Oracle MySQL with `gtid_mode=OFF`; every other
-  server skips it. Same rule: no other suite on the same server at the same time (CI sets it).
+  runs (restored afterwards); the killed-session test also changes MariaDB's `binlog_commit_wait_count`
+  and `binlog_commit_wait_usec`. Each test runs where its fence applies:
+  `visibility_fence_per_flavor` and `visibility_killed_session_is_listed_until_its_commit_ends` run on
+  every server, the others only on the flavor their fence covers. Same rule: no other suite on the same
+  server at the same time (CI sets it).
 * `LAZYVIEW_TEST_PURGE_BINLOGS=1` enables `reg_saved_position_purged_while_down`, which purges the
   server's binlogs up to the newest file; only on a server no other binlog reader uses (CI sets it).
 * `LAZYVIEW_TEST_SKIP_VIEWS` and `LAZYVIEW_TEST_ONLY_VIEWS` (comma-separated view names) drop or
