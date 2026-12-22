@@ -469,10 +469,7 @@ fn decode_twin_reads_what_the_table_map_reads() {
         panic!("a rows event");
     };
     let plain: Vec<_> = re.rows(tme).collect::<std::io::Result<_>>().unwrap();
-    let twin_rows: Vec<_> = re
-        .rows(twin.tme())
-        .collect::<std::io::Result<_>>()
-        .unwrap();
+    let twin_rows: Vec<_> = re.rows(twin.tme()).collect::<std::io::Result<_>>().unwrap();
     assert_eq!(twin_rows.len(), 2);
     for ((tb, ta), (pb, pa)) in twin_rows.iter().zip(&plain) {
         assert!(tb.is_none() && pb.is_none());
