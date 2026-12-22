@@ -6,6 +6,10 @@
 //! lacks the DDL privileges, and assert that the error is a `SetupRequired`, not a raw server
 //! error. The fence probe (`src/fence.rs::probe`) is also covered: when the fence table is
 //! missing and the account cannot CREATE it, the error names the fix.
+//!
+//! Red-before: on the base (cdda4997) the three statements this PR routes through `own_ddl`
+//! are raw `conn.query_drop()` calls, so a restricted account gets a raw `ERROR 1142` instead of
+//! a `SetupRequired`. Each case below pins exactly ONE of the PR's statements.
 
 mod common;
 
@@ -14,6 +18,7 @@ use common::*;
 use lazyview::meta::{self, SetupRequired};
 use mysql_async::prelude::Queryable;
 use rand::RngExt;
+use std::sync::{Arc, Mutex};
 
 /// A restricted account (neutral name, created and dropped by the test) with SELECT on whatever
 /// lazyview tables exist but NO DDL privileges (no ALTER, no CREATE, no CREATE VIEW).
@@ -81,39 +86,56 @@ fn assert_is_setup_required(result: &Result<()>) -> Result<()> {
     Ok(())
 }
 
-/// `lazyview setup` as an account without ALTER: `ensure` must surface a `SetupRequired`
-/// error (naming the GRANT or the setup run), not a raw server privilege error.
-/// The test pre-creates tables in an old shape so `ensure` has DDL to issue; the restricted
-/// account's lack of ALTER triggers `own_ddl`'s SetupRequired conversion.
-#[test]
-fn meta_own_ddl_setup_without_alter_gets_setup_required() {
-    scenario("meta_own_ddl_no_alter", |ctx| async move {
-        let db = ctx.new_db("md_no_alter").await?;
+/// Capture `tracing` output on the current thread. The `scenario` runner spawns each flavor on
+/// its own tokio task; `set_default` is thread-local, and the async block runs on whatever thread
+/// the runtime picks — so this captures only what this task's own thread emits. That is enough
+/// for `ensure`, which runs synchronously on the calling thread within one `block_on`.
+fn capture_logs() -> (Arc<Mutex<String>>, tracing::subscriber::DefaultGuard) {
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<Mutex<String>>);
+    impl std::io::Write for LogLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let cap = LogLines::default();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_ansi(false)
+        .with_writer({
+            let cap = cap.clone();
+            move || cap.clone()
+        })
+        .finish();
+    (cap.0, tracing::subscriber::set_default(subscriber))
+}
 
-        // Pre-create the tables in an old shape (TEXT instead of MEDIUMTEXT, wrong collation,
-        // missing columns) so `ensure` has DDL to issue. The setup account (schema owner) does
-        // this. The restricted account lacks ALTER, so `own_ddl` converts the server's
-        // privilege error into SetupRequired.
+/// `lazyview setup` as an account without ALTER, pinning the MEDIUMTEXT widening of
+/// `_lazyview_status.binlog_cursor` (the PR routes the `MEDIUMTEXT_RULES` loop through `own_ddl`).
+/// A normal setup with the owner account brings everything current; the owner then puts
+/// `binlog_cursor` back to the old `TEXT` type. `meta::ensure` as the restricted account (no
+/// ALTER) must surface a `SetupRequired` naming that statement. On the base (cdda4997) this
+/// statement is a raw `query_drop`, so the restricted account gets a raw `ERROR 1142` instead.
+#[test]
+fn meta_own_ddl_modify_binlog_cursor_without_alter_gets_setup_required() {
+    scenario("meta_own_ddl_binlog_cursor", |ctx| async move {
+        let db = ctx.new_db("md_binlog_cursor").await?;
+
+        // A normal setup with the owner account: everything current.
+        setup_run(&db).await?;
+
+        // Put `binlog_cursor` back to the old TEXT type. The owner (schema owner) can ALTER.
         {
             let mut c = db.conn().await?;
             exec_all(
                 &mut c,
-                &[
-                    "CREATE TABLE `_lazyview` (\
-                         `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY\
-                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-                    "CREATE TABLE `_lazyview_state` (\
-                         `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
-                         `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL\
-                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-                    "CREATE TABLE `_lazyview_status` (\
-                         `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY\
-                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-                    "CREATE TABLE `_lazyview_fence` (\
-                         `id` VARCHAR(64) NOT NULL PRIMARY KEY, \
-                         `n` BIGINT UNSIGNED NOT NULL\
-                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-                ],
+                &["ALTER TABLE `_lazyview_status` MODIFY `binlog_cursor` TEXT NULL"],
             )
             .await?;
             c.disconnect().await.ok();
@@ -124,18 +146,70 @@ fn meta_own_ddl_setup_without_alter_gets_setup_required() {
         rc.disconnect().await.ok();
         drop_restricted_account(&db, &user).await.ok();
 
-        // The error must be SetupRequired (own_ddl converted the raw server error).
+        // The error must be SetupRequired (own_ddl converted the raw server error), and it must
+        // name the statement this case pins.
         assert_is_setup_required(&result)?;
+        let err = result.as_ref().err().unwrap();
+        let msg = format!("{err:#}");
+        ensure!(
+            msg.contains("_lazyview_status") && msg.contains("binlog_cursor"),
+            "SetupRequired does not name the binlog_cursor statement:\n{msg}"
+        );
+        Ok(())
+    });
+}
+
+/// `lazyview setup` as an account without ALTER, pinning the `_lazyview_state.name` collation
+/// fix (the PR routes the collation `ALTER` through `own_ddl`). A normal setup with the owner
+/// account brings everything current; the owner then puts `name` back to the old collation
+/// (`utf8mb4_general_ci`). `meta::ensure` as the restricted account (no ALTER) must surface a
+/// `SetupRequired` naming that statement. On the base (cdda4997) this statement is a raw
+/// `query_drop`, so the restricted account gets a raw `ERROR 1142` instead.
+#[test]
+fn meta_own_ddl_modify_state_name_collation_without_alter_gets_setup_required() {
+    scenario("meta_own_ddl_state_collation", |ctx| async move {
+        let db = ctx.new_db("md_state_collation").await?;
+
+        // A normal setup with the owner account: everything current.
+        setup_run(&db).await?;
+
+        // Put `_lazyview_state.name` back to the old collation. The owner can ALTER.
+        {
+            let mut c = db.conn().await?;
+            exec_all(
+                &mut c,
+                &["ALTER TABLE `_lazyview_state` MODIFY `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL"],
+            )
+            .await?;
+            c.disconnect().await.ok();
+        }
+
+        let (user, mut rc) = restricted_account(&db).await?;
+        let result = meta::ensure(&mut rc, &db.name, &db.name).await;
+        rc.disconnect().await.ok();
+        drop_restricted_account(&db, &user).await.ok();
+
+        // The error must be SetupRequired (own_ddl converted the raw server error), and it must
+        // name the statement this case pins.
+        assert_is_setup_required(&result)?;
+        let err = result.as_ref().err().unwrap();
+        let msg = format!("{err:#}");
+        ensure!(
+            msg.contains("_lazyview_state") && msg.contains("name"),
+            "SetupRequired does not name the state name collation statement:\n{msg}"
+        );
         Ok(())
     });
 }
 
 /// `lazyview setup` as an account without CREATE VIEW: the `_lazyview_overview` convenience view
 /// must not turn into a raw error. The view is a convenience (never fatal), so the run continues
-/// with a WARN — the key assertion is that `ensure` does NOT fail with a raw server error.
+/// with a WARN. The PR changed the WARN message: instead of the raw server error it now names the
+/// GRANT (CREATE VIEW). This test pins that change — on the base the WARN carries the raw
+/// `ERROR 1142`, on the head it carries the SetupRequired naming the GRANT.
 #[test]
-fn meta_own_ddl_setup_without_create_view_gets_setup_required() {
-    scenario("meta_own_ddl_no_create_view", |ctx| async move {
+fn meta_own_ddl_overview_warn_names_grant_not_raw_error() {
+    scenario("meta_own_ddl_overview_warn", |ctx| async move {
         let db = ctx.new_db("md_no_view").await?;
 
         // The setup account creates the tables (so `ensure` gets past table creation).
@@ -149,16 +223,35 @@ fn meta_own_ddl_setup_without_create_view_gets_setup_required() {
         }
 
         let (user, mut rc) = restricted_account(&db).await?;
+
+        // Capture the WARN that `ensure` logs when the overview view cannot be created.
+        let (cap, _guard) = capture_logs();
         let result = meta::ensure(&mut rc, &db.name, &db.name).await;
+        drop(_guard);
         rc.disconnect().await.ok();
         drop_restricted_account(&db, &user).await.ok();
 
         // The overview is a convenience (never fatal), so `ensure` should succeed.
-        // The key assertion: it does NOT fail with a raw server error.
         ensure!(
             result.is_ok(),
             "ensure with a missing overview view should be non-fatal, got: {:?}",
             result.err().map(|e| format!("{e:#}"))
+        );
+
+        // The PR changed the WARN message: it now names the GRANT (CREATE VIEW) instead of the
+        // raw server error. On the base the WARN carries the raw `ERROR 1142`.
+        let log = cap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ensure!(
+            log.contains("cannot create _lazyview_overview"),
+            "expected a WARN about the overview view, got log:\n{log}"
+        );
+        ensure!(
+            log.contains("GRANT") || log.contains("CREATE VIEW") || log.contains("SetupRequired"),
+            "WARN does not name the GRANT / SetupRequired; on the base it carries the raw server error:\n{log}"
+        );
+        ensure!(
+            !log.contains("ERROR 1142"),
+            "WARN still carries the raw server error (base behaviour), not the PR's message:\n{log}"
         );
         Ok(())
     });
