@@ -45,8 +45,9 @@ const LOCK_OWNED: &str = "SELECT IS_USED_LOCK(?) = CONNECTION_ID()";
 const EPOCH_OF: &str = "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?";
 /// The lock session's own clock: UTC. The lease compares `updated_at` (a `TIMESTAMP`, stored as
 /// UTC) with `NOW(3)`, and both are read in the session's time zone, so a zone with daylight saving
-/// would put a repeated or a missing hour between them; `'+00:00'` has neither, and it makes
-/// [`LEASE_RELEASED`] a valid `TIMESTAMP`. Nothing else the lock session runs reads a time.
+/// would put a repeated or a missing hour between them; `'+00:00'` has neither, and it makes the
+/// released value of [`LEASE_RELEASE`] and [`LEASE_SEED`] (`1970-01-01 00:00:01`, the smallest
+/// `TIMESTAMP`) a valid one. Nothing else the lock session runs reads a time.
 const LOCK_SESSION_UTC: &str = "SET SESSION time_zone = '+00:00'";
 
 // The lease on a server that refuses named locks (#569, lv-super's design of 2026-12-22): no new
@@ -57,9 +58,6 @@ const LOCK_SESSION_UTC: &str = "SET SESSION time_zone = '+00:00'";
 // fences whatever the old holder still tries to write (every position write and every target write
 // already checks it). Every statement is one autocommit row write, keyed by the primary key.
 
-/// The `updated_at` of a released lease (and of a row no one ever held): the smallest `TIMESTAMP`,
-/// so the next [`LEASE_TAKE`] finds it run out at once.
-const LEASE_RELEASED: &str = "1970-01-01 00:00:01";
 /// The row the lease lives on, made once if the instance has none yet, already run out and at
 /// epoch 0, so that taking it is the one [`LEASE_TAKE`] path a later start takes too (the first
 /// holder gets epoch 1, as the named lock's first start does). `IGNORE` = the row is there.
@@ -1488,13 +1486,14 @@ mod tests {
         );
         // A released row and a new row are run out at once: the smallest TIMESTAMP, in the UTC the
         // lock session reads times in.
+        const RELEASED: &str = "1970-01-01 00:00:01";
         assert!(
-            LEASE_RELEASE.contains(&format!("`updated_at` = '{LEASE_RELEASED}'")),
+            LEASE_RELEASE.contains(&format!("`updated_at` = '{RELEASED}'")),
             "{LEASE_RELEASE}"
         );
         assert!(
             LEASE_SEED.starts_with("INSERT IGNORE INTO `_lazyview_status`")
-                && LEASE_SEED.ends_with(&format!("VALUES (?, '', 0, 0, '{LEASE_RELEASED}')")),
+                && LEASE_SEED.ends_with(&format!("VALUES (?, '', 0, 0, '{RELEASED}')")),
             "{LEASE_SEED}"
         );
         assert_eq!(LOCK_SESSION_UTC, "SET SESSION time_zone = '+00:00'");
