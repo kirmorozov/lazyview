@@ -990,3 +990,109 @@ async fn full_refresh_cadence(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
     leg.eng.stop().await?;
     Ok(())
 }
+
+#[test]
+fn efficiency_union_all_branch_exact() {
+    scenario("efficiency_union_all_branch_exact", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "u_all",
+            Kind::Incremental,
+            "SELECT o.id, o.customer_id FROM orders o WHERE o.status = 'paid' \
+             UNION ALL \
+             SELECT DISTINCT c.id AS id, c.id AS customer_id FROM customers c \
+             UNION ALL \
+             SELECT o.customer_id, COUNT(*) FROM orders o GROUP BY o.customer_id",
+        )];
+        both_families(
+            &ctx,
+            "union_all_branches",
+            &specs,
+            Sizes::tiny(),
+            &[],
+            &[
+                ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+            ],
+            union_all_branch_exact_body,
+        )
+        .await
+    });
+}
+
+/// One UNION ALL with an incremental, a Full and a grouped branch. The orders table feeds two
+/// branches, the customers table feeds the Full branch, and two paid orders with one customer
+/// deliberately produce duplicate output rows across branches.
+async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
+    leg.verify(&ctx, "initial UNION ALL build").await?;
+    let mut c = leg.db.conn().await?;
+    let states = view_state(&mut c, "u_all").await?;
+    ensure!(
+        !states.is_empty()
+            && states
+                .iter()
+                .all(|s| s.mode.as_deref() == Some("incremental")),
+        "UNION ALL did not become incremental: {states:?}"
+    );
+    let detail: Option<String> = scalar(
+        &mut c,
+        "SELECT detail FROM _lazyview_state WHERE name = 'u_all' LIMIT 1",
+    )
+    .await?;
+    ensure!(
+        detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("union all:")),
+        "UNION ALL state detail does not name its branches: {detail:?}"
+    );
+
+    exec_all(
+        &mut c,
+        &[
+            "INSERT INTO orders (id, customer_id, status, created_at) VALUES (990001, 1, 'paid', '2024-01-01 00:00:00')",
+            "INSERT INTO customers (id, region_id, referrer_id, name) VALUES (990003, 1, 1, 'union full branch')",
+        ],
+    )
+    .await?;
+    leg.verify(&ctx, "insert on incremental and Full branches")
+        .await?;
+
+    exec_all(
+        &mut c,
+        &[
+            "UPDATE orders SET status = 'new', customer_id = 2 WHERE id = 990001",
+            "UPDATE customers SET name = 'changed full branch' WHERE id = 990003",
+        ],
+    )
+    .await?;
+    leg.verify(&ctx, "update keys on incremental and Full branches")
+        .await?;
+
+    exec_all(
+        &mut c,
+        &[
+            "UPDATE orders SET status = 'paid', customer_id = 1 WHERE id = 990001",
+            "INSERT INTO orders (id, customer_id, status, created_at) VALUES (990002, 1, 'paid', '2024-01-01 00:00:00')",
+            "UPDATE customers SET region_id = 2 WHERE id = 990003",
+        ],
+    )
+    .await?;
+    leg.verify(&ctx, "duplicate rows across branches").await?;
+
+    exec_all(
+        &mut c,
+        &[
+            "DELETE FROM orders WHERE id = 990001",
+            "DELETE FROM customers WHERE id = 990003",
+        ],
+    )
+    .await?;
+    leg.verify(&ctx, "delete on incremental and Full branches")
+        .await?;
+
+    exec(&mut c, "DELETE FROM orders WHERE id = 990002").await?;
+    leg.verify(&ctx, "delete the duplicate branch row").await?;
+    assert_ready(&mut c, &["u_all"]).await?;
+    leg.eng.stop().await?;
+    c.disconnect().await.ok();
+    Ok(())
+}
