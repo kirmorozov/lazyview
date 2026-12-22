@@ -109,6 +109,10 @@ pub const OFFLOAD_ROWS: usize = 4096;
 pub const OFFLOAD_DATUMS: usize = 65_536;
 /// Idle pooled connections close after this long.
 pub const INACTIVE_TTL: Duration = Duration::from_secs(30);
+/// How often a MySQL pool's close is sent again while it has not returned ([`Endpoint::disconnect`]).
+/// This is how late a pool with nothing left in it is seen closed. It is not a wait for any server:
+/// each send is one message to the pool's own task, with no round trip.
+const CLOSE_RESEND: Duration = Duration::from_millis(100);
 /// How long a killed connection may take to leave the server's process list (the fence of
 /// `target::mysql::kill_and_wait`).
 pub(crate) const FENCE_WAIT: Duration = Duration::from_secs(5);
@@ -820,10 +824,38 @@ impl Endpoint {
         self.lost.store(false, Ordering::SeqCst);
     }
 
+    /// Closes the pool, and returns once it is closed: every connection it handed out is back and
+    /// closed (the stop runs this before it gives up the lock, so a write of ours in flight ends
+    /// first).
+    ///
+    /// The MySQL arm sends the close again every [`CLOSE_RESEND`] until it returns (#952).
+    /// `mysql_async` (0.37) closes a pool from its recycler task, which checks "no connection
+    /// left" only when something polls it. Two of the crate's own paths take a connection off
+    /// the count without polling it: the idle sweep, which closes an expired connection on a
+    /// task of its own, and a connect that is cancelled or fails while the pool closes. When
+    /// either lands after the recycler's last check, the pool holds nothing but nobody checks
+    /// again, and a close awaited once never returns. CI hit this in the engine's stop: its
+    /// pools had been idle for [`INACTIVE_TTL`] right at the stop. Each `disconnect` call is a
+    /// message to the recycler, and that message is what makes it check again. What the wait
+    /// waits for is unchanged.
     pub async fn disconnect(&self) {
         match &self.pool {
             Pool::Mysql(p) => {
-                let _ = p.clone().disconnect().await;
+                let mut resent = false;
+                while tokio::time::timeout(CLOSE_RESEND, p.clone().disconnect())
+                    .await
+                    .is_err()
+                {
+                    if !resent {
+                        resent = true;
+                        debug!(
+                            endpoint = %self.name,
+                            connections = p.metrics().connection_count.load(Ordering::Relaxed),
+                            "the pool's close has not returned: sent again every {CLOSE_RESEND:?} \
+                             until every connection it counts is back and closed"
+                        );
+                    }
+                }
             }
             Pool::Postgres(p) => p.disconnect(),
         }
@@ -2824,6 +2856,73 @@ mod tests {
     /// The writes `ep` waits to see gone.
     fn parked(ep: &Endpoint) -> Vec<u32> {
         metrics::lock(&ep.zombies).iter().map(|z| z.id).collect()
+    }
+
+    /// #952, on a paused clock. The stop closes every pool and waits for that close to return.
+    /// `mysql_async` closes a pool from its recycler task, which checks for "no connection left"
+    /// only when something polls it, and a connect that is cancelled while the pool closes takes
+    /// its connection off the count without polling it. The count is then zero, but no one
+    /// checks it again: a close awaited once never returns, and the engine's stop with it
+    /// (`engine mysql84#0 did not exit within 60s`).
+    ///
+    /// The connect goes to a listener that accepts and never answers, so the pool counts a
+    /// connection until the connect is cancelled. No server is involved. The test waits on no wall
+    /// clock: the paused clock moves only once every task is idle, so the one tick below hands the
+    /// runtime to the close and the recycler, and the bound at the end is virtual time.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_pool_closes_when_a_connect_is_cancelled_while_it_closes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local listener");
+        let addr = listener.local_addr().expect("its address");
+        let (_, opts) = crate::target::opts(&format!("mysql://root@{addr}/lazyview"))
+            .expect("a MySQL target DSN");
+        let metrics = Arc::new(Metrics::default());
+        let ep = Endpoint::new(
+            "write",
+            "items",
+            crate::target::Kind::Mysql,
+            &opts,
+            2,
+            "ANSI",
+            1,
+            None,
+            &metrics,
+        );
+        let Pool::Mysql(pool) = &ep.pool else {
+            unreachable!("a MySQL endpoint has a MySQL pool")
+        };
+        let counted = |p: &mysql_async::Pool| p.metrics().connection_count.load(Ordering::SeqCst);
+        // The connect is counted from the moment it starts, and the peer never says a word.
+        let connect = tokio::spawn(pool.get_conn());
+        let (_silent, _) = listener
+            .accept()
+            .await
+            .expect("the pool dials the listener");
+        assert_eq!(counted(pool), 1, "the connect in progress is the pool's");
+        let close = tokio::spawn({
+            let ep = ep.clone();
+            async move { ep.disconnect().await }
+        });
+        // Every task runs until it waits: the close has asked the recycler, and the recycler has
+        // looked while the connect still counted.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(
+            !close.is_finished(),
+            "a connect in progress keeps the pool open"
+        );
+        connect.abort();
+        assert!(
+            connect.await.expect_err("aborted").is_cancelled(),
+            "the connect ends by its cancel, not by an answer"
+        );
+        assert_eq!(counted(pool), 0, "the cancelled connect left the count");
+        tokio::time::timeout(Duration::from_secs(60), close)
+            .await
+            .expect(
+                "the close of a pool with no connection left returns: the stop waited for nothing",
+            )
+            .expect("the close task ends");
     }
 
     /// What a write op's statements came back with when the connection went away under them.
