@@ -583,6 +583,11 @@ pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
 /// of guessing from `set_bytes=0`. It is what `SHOW BINLOG EVENTS`' `Gtid_list` row names for that
 /// domain. Public because the rule is the engine's own: a test that expects one anchor or the other
 /// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
+///
+/// Cost when called by `Engine::set_refused` (guard R3): the saved parse is the same
+/// `parse_gtid_set`/`merge_interval` path as `gtid_covers`; `missing` has at most one entry per
+/// domain-server key in `node_state`, and `missing.sort()` is O(K log K) for those K keys. Neither
+/// temporary collection is sized by events or rows.
 pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
     let want = parse_gtid_set(saved);
     let named = |pair: &str| {

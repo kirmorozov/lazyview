@@ -1273,6 +1273,12 @@ impl Engine {
     ///
     /// Cost: one dump connection, opened and closed once per adopted start, on the start path (and
     /// one state read after a refusal, to name the pair).
+    ///
+    /// Cost (guard R3): only on the error path, once for the final dump the server refused for an
+    /// adopted cursor under the start's connect policy; never per event or row. The saved-set parse
+    /// and node-state `missing` vector/sort are accounted for in `set_refused` below: the same
+    /// `parse_gtid_set` as `gtid_covers`, O(T) tokens/O(1) in-order/up to O(T*I) fragmented, and
+    /// O(K log K) for K node-state keys. No collection grows per event or row.
     pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Adopted> {
         let Some(set) = start.gtid().map(str::to_string) else {
             return Ok(Adopted::Unknown);
@@ -1337,6 +1343,17 @@ impl Engine {
     /// server's binlog, so there is no other anchor to fall back to.
     ///
     /// Cost: at most one state read, after a refused dump, on the stop's path.
+    ///
+    /// Cost (guard R3): only on the error path, once per final adopted-dump refusal (with the
+    /// caller's start/reconnect handling), never per event or row. `parse_gtid_set(saved)` is the
+    /// same MariaDB parser used by `gtid_covers`; the adoption check already parses the same saved
+    /// text via `source::parse_set`. It walks O(T) tokens, is O(1) for a range in or next to the
+    /// key's last range, and can be O(T*I) for a fragmented set because `merge_interval` rebuilds
+    /// a key's list for an out-of-place range. `missing` has at most one entry per domain-server
+    /// key of the node state; sorting those K keys is O(K log K). The stream arm's
+    /// `executed_gtid_text` returns/clones its cached rendering in O(its text) (a dirty cache renders
+    /// once per set change); the startup arm uses the saved cursor text directly. All are bounded
+    /// by the saved cursor and node GTID state already read, not by events or rows.
     pub(super) async fn set_refused(&mut self, set: &str, err: &anyhow::Error) -> String {
         let pair = if self.flavor.dump_anchor_needs_state() {
             match self.stream_role().gtid_state().await {
