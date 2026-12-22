@@ -568,7 +568,7 @@ impl Engine {
             );
         } else {
             info!(
-                "leadership held by fencing epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
+                "leadership held by the lease on `_lazyview_status` at epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
                 leader.epoch,
                 cfg.lock_heartbeat.as_secs_f64(),
                 cfg.lock_lease.as_secs_f64()

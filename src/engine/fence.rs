@@ -53,6 +53,13 @@ pub(super) trait LockBeat: Send {
     /// server is simply away — try again on the next beat; any other `Err` means this instance
     /// was replaced.
     fn rejoin(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Gives leadership back at the engine's `stop` (never at the shutdown signal, #438): a lock
+    /// that dies with its session needs nothing, a lease row is released so a standby takes over
+    /// at its next beat ([`coord::LockSession::release`]).
+    fn release(&mut self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
@@ -66,7 +73,7 @@ impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
             )))
         } else {
             Ok(Beat::Taken(format!(
-                "another instance moved the fencing epoch past ours ({}); the server refuses named locks, so the epoch is the lock (#569)",
+                "another instance took the leadership lease on `_lazyview_status` after ours ran out: the epoch moved past ours ({}) (#569)",
                 self.epoch
             )))
         }
@@ -74,6 +81,10 @@ impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
 
     async fn rejoin(&mut self) -> Result<()> {
         self.session.rejoin(&self.instance_id).await
+    }
+
+    async fn release(&mut self) {
+        self.session.release().await
     }
 }
 
@@ -441,9 +452,11 @@ pub(super) async fn beat_until_stop<D: LockBeat, F: WriteFence>(
                 Err(_) => watch_shutdown = false,
             },
             // The engine's loop is over (or the engine went): release the lock now rather than
-            // hold it until the lease does.
+            // hold it until the lease does. A lease row is given back here, on the session that
+            // still holds it; a named lock goes with the session, after this returns.
             _ = stop.changed() => {
                 stop_fencing(&mut fencing);
+                d.release().await;
                 return
             },
         }
