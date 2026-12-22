@@ -1203,14 +1203,26 @@ pub(crate) fn union_unit_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String
     crate::mv::union_branches(layout)
         .into_iter()
         .filter_map(|branch| {
-            let units = crate::mv::union_unit_positions(layout, branch);
-            let mut positions = vec![branch_col];
-            positions.extend(units);
-            let parts: Vec<(&MvCol, KeyPart)> = positions
-                .into_iter()
-                .map(|p| (&layout.cols[p], plan.part(&layout.cols[p])))
-                .collect();
-            fit_key_prefixed(&parts, plan).map(|parts| (format!("_lv_unit_b{branch}"), parts))
+            let mut parts = vec![(
+                &layout.cols[branch_col],
+                plan.part(&layout.cols[branch_col]),
+            )];
+            for p in crate::mv::union_unit_positions(layout, branch) {
+                if parts.len() >= MAX_KEY_PARTS {
+                    break;
+                }
+                let part = plan.part(&layout.cols[p]);
+                if part == KeyPart::None {
+                    break;
+                }
+                parts.push((&layout.cols[p], part));
+            }
+            // A JSON or over-wide unit must not remove the branch index itself. Try the longest
+            // indexable prefix first, then the `_lv_branch`-only fallback.
+            (1..=parts.len()).rev().find_map(|n| {
+                fit_key_prefixed(&parts[..n], plan)
+                    .map(|parts| (format!("_lv_unit_b{branch}"), parts))
+            })
         })
         .collect()
 }
