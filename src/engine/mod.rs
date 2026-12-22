@@ -1649,6 +1649,9 @@ struct Engine {
     build_tx: mpsc::UnboundedSender<BuildReport>,
     build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
     build_slots: Arc<tokio::sync::Semaphore>,
+    /// The lines owed once per view, never once per build, this engine has said
+    /// ([`build::Said`]: the no-key WARN, a target's key refusal).
+    said: build::Said,
     leader: coord::Leadership,
     /// What the leadership lock's own task publishes (review A-06): `Fenced` means another
     /// instance has the lock and this one is the replaced one. Checking it costs a `watch` borrow —

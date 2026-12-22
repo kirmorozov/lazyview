@@ -248,6 +248,7 @@ impl Engine {
             rb,
             self.leader_state.clone(),
             self.cfg.source_family,
+            self.said.clone(),
         ));
         if routine {
             debug!(view = %name, "rebuilding");
@@ -2638,24 +2639,28 @@ fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()>
 /// WARN rule expects it (`tests/common/soakcheck.rs`, `EXPECTED_WARNS`).
 pub(crate) const NO_KEY_WARN: &str = "the view's table gets no primary key";
 
-/// Whether this process says the line `key` names for the first time: the lines owed once per view
-/// per process, never once per build (owner ruling of 2026-12-22) — the no-key WARN and a target's
-/// [`target::KeyRefused`] ERROR. One insert into a small set per build of such a view, never on
-/// the event path.
-fn first_time(key: &str) -> bool {
-    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    SAID.lock()
-        .map(|mut said| said.insert(key.to_string()))
-        .unwrap_or(true)
+/// What this engine has already said of the lines it owes once per view, never once per build
+/// (owner ruling of 2026-12-22): the no-key WARN ([`note_no_key`]) and a target's
+/// [`target::KeyRefused`] ERROR. The engine's own set, not a static: a process runs one engine, so
+/// this is once per process, and a process that embeds more than one engine (the test harness runs
+/// each as a thread) still hears each of them say it. One insert into a small set per build of such
+/// a view, never on the event path.
+#[derive(Clone, Default)]
+pub(super) struct Said(Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>);
+
+impl Said {
+    /// Whether the line `key` names is said here for the first time.
+    fn first_time(&self, key: String) -> bool {
+        self.0.lock().map(|mut said| said.insert(key)).unwrap_or(true)
+    }
 }
 
 /// Owner ruling of 2026-12-22 (#570, #945): a view whose table gets no primary key — none derived
 /// from its source keys, GROUP BY or DISTINCT, none declared — is told so, on every target and
 /// whatever the target requires, once per view per process: where its layout is first known, by
 /// the build ([`build_task`]) or by the resume that reads it (`Engine::try_resume`).
-pub(super) fn note_no_key(name: &str, layout: &Layout) {
-    if !target::has_primary_key(layout) && first_time(&format!("no-key\0{name}")) {
+pub(super) fn note_no_key(said: &Said, name: &str, layout: &Layout) {
+    if !target::has_primary_key(layout) && said.first_time(format!("no-key\0{name}")) {
         warn!(view = %name, "{NO_KEY_WARN}: lazyview cannot derive one from the view and the \
             view declares none. Give it one: {}. A target that requires a primary key gets the \
             server's generated invisible one for the table where the server has it, and refuses \
@@ -2684,6 +2689,7 @@ pub(super) async fn build_task(
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
+    said: Said,
 ) {
     let result = async {
         // A PostgreSQL source does not reach the MySQL read (see [`refuse_postgres_at_build`]:
@@ -2759,7 +2765,7 @@ pub(super) async fn build_task(
             None => (None, None),
         };
         layout.decl_pk = decl_pk;
-        note_no_key(&name, &layout);
+        note_no_key(&said, &name, &layout);
         if let Some(r) = pk_refused {
             for s in &targets {
                 refused.push((s.target.clone(), r.clone()));
@@ -3062,7 +3068,7 @@ pub(super) async fn build_task(
             for (t, e) in &b.failed {
                 if !target::is_key_refused(e) {
                     warn!(view = %name, target = %t, "build failed on this target: {e:#}");
-                } else if first_time(&format!("key-refused\0{name}\0{t}")) {
+                } else if said.first_time(format!("key-refused\0{name}\0{t}")) {
                     // The refusal's one line (#570, #945): the engine does not try it again
                     // ([`Engine::next_failed`], [`Engine::target_refused`]).
                     error!(view = %name, target = %t, "{e:#}");

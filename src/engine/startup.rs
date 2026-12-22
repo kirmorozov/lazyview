@@ -867,6 +867,7 @@ impl Engine {
             build_tx,
             build_rx: Some(build_rx),
             build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
+            said: Default::default(),
             leader,
             leader_state: leader_rx,
             leader_hold: None,
@@ -1870,7 +1871,7 @@ impl Engine {
         // A declaration the layout refuses resolves to `None` — the view runs on the key the engine
         // derived, and the pass that records the refusal is the online one.
         layout.decl_pk = self.slots[idx].plan_decl_pk(&layout).0;
-        crate::engine::build::note_no_key(&name, &layout);
+        crate::engine::build::note_no_key(&self.said, &name, &layout);
         let mut resumed = Vec::new();
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
