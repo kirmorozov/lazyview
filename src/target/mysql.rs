@@ -192,9 +192,10 @@ fn no_key(view: &str, rule: &KeyRule) -> NoKey {
     // MySQL manual, "Generated Invisible Primary Keys" (15.1.20.11,
     // https://dev.mysql.com/doc/refman/8.4/en/create-table-gipks.html): while GIPK is enabled a
     // table cannot have a column named `my_row_id` without an explicit primary key; with
-    // `sql_require_primary_key=ON` the server gives ERROR 3750 (HY000), "Unable to create or change
-    // a table without a primary key". lazyview does not decide that collision from the layout: it
-    // sends the CREATE and reports the server's refusal as this view's one ERROR.
+    // With `sql_require_primary_key=ON` a keyless CREATE can give ERROR 3750 (HY000), "Unable to
+    // create or change a table without a primary key"; MySQL 8.4 reports this GIPK collision as
+    // ERROR 4108. lazyview does not decide that collision from the layout: it sends the CREATE and
+    // reports the server's refusal as this view's one ERROR.
     match rule.gipk {
         None => NoKey::Refused(format!(
             "{lead}, and this server cannot add its own (it has no {GIPK_VAR}, MySQL 8.0.30 and \
@@ -204,15 +205,15 @@ fn no_key(view: &str, rule: &KeyRule) -> NoKey {
     }
 }
 
-/// Keep the server's `ERROR 3750` refusal of a key-requiring `CREATE` in the engine's one-ERROR
-/// refusal path. The server, not a layout name check, made that decision; other errors retain
-/// their existing retry behaviour.
+/// Keep the server's key refusal of a key-requiring `CREATE` (`ERROR 3750`, or MySQL 8.4's GIPK
+/// collision `ERROR 4108`) in the engine's one-ERROR refusal path. The server, not a layout name
+/// check, made that decision; other errors retain their existing retry behaviour.
 fn server_key_refusal(view: &str, rule: &KeyRule, e: anyhow::Error) -> anyhow::Error {
     let refused = rule.required_by.is_some()
         && e.chain().any(|c| {
             matches!(
                 c.downcast_ref::<mysql_async::Error>(),
-                Some(mysql_async::Error::Server(s)) if s.code == 3750
+                Some(mysql_async::Error::Server(s)) if matches!(s.code, 3750 | 4108)
             )
         });
     if refused {
@@ -1229,9 +1230,11 @@ mod tests {
         assert_eq!(no_key("v", &required), NoKey::Gipk { set: true });
         assert!(!unit_primary(&clash));
 
-        let refused = server_key_refusal("v", &required, server_err(3750).into());
-        assert!(crate::target::is_key_refused(&refused));
-        assert!(format!("{refused:#}").contains("`v`"));
+        for code in [3750, 4108] {
+            let refused = server_key_refusal("v", &required, server_err(code).into());
+            assert!(crate::target::is_key_refused(&refused));
+            assert!(format!("{refused:#}").contains("`v`"));
+        }
         let retry = server_key_refusal("v", &required, server_err(1205).into());
         assert!(!crate::target::is_key_refused(&retry));
 

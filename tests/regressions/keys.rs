@@ -148,10 +148,10 @@ fn reg_gipk_name_collision_is_one_server_refusal() {
                 "the server refusal does not name the view: {why}"
             );
             ensure!(
-                carries_server_error(&why, "3750"),
+                carries_server_error(&why, "3750") || carries_server_error(&why, "4108"),
                 "the refusal is not the server's key-requirement error: {why}"
             );
-            let said = lines(&eng.log_path, "ERROR", "v_gipk_name", "3750")?;
+            let said = lines(&eng.log_path, "ERROR", "v_gipk_name", "")?;
             ensure!(
                 said.len() == 1,
                 "want one server refusal ERROR for v_gipk_name, got {said:#?}"
@@ -170,7 +170,7 @@ fn reg_gipk_name_collision_is_one_server_refusal() {
             .await?;
             eng.wait_caught_up(&mut sc, t_catchup()).await?;
             recovery::assert_views_exact(&db, std::slice::from_ref(&other)).await?;
-            let said = lines(&eng.log_path, "ERROR", "v_gipk_name", "3750")?;
+            let said = lines(&eng.log_path, "ERROR", "v_gipk_name", "")?;
             ensure!(
                 said.len() == 1,
                 "the refused view was retried: {said:#?}"
