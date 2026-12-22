@@ -674,7 +674,12 @@ impl Engine {
             // asks the two questions and holds no product test of its own. (Cost note:
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only, and only for the flavor whose answer needs it.)
-            if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
+            // Not for an adopted cursor (`foreign_start`, #568): its file and position name a place
+            // in another server's binlog, so here the file/pos dump is no resume at all (a file
+            // this server lacks, or an offset that is no event boundary in its own: `ERROR 1236`).
+            // The set is the only anchor such a cursor has; a refusal of it is the clean stop of
+            // `on_missing_binlog`, naming the pair.
+            if gtid.is_some() && !self.foreign_start && self.flavor.dump_anchor_needs_state() {
                 let unnamed = match self.stream_role().gtid_state().await {
                     Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
@@ -1332,8 +1337,26 @@ impl Engine {
         if self.stream_by_gtid && !self.foreign_start {
             return self.leave_set_for_position(&format!("{e:#}")).await;
         }
+        // #568: an adopted cursor's dump was anchored on its set, the only anchor it has here (its
+        // file and position name a place in another server's binlog), and this server refused it.
+        // The stop names the pair the server's state carries and the set never saw. Nothing is
+        // marked unusable: the saved file was never this server's to lose, and the right server
+        // back resumes — the start's own refusal (`Adopted::Refused`), met by the stream.
+        let refused = if self.stream_by_gtid && self.foreign_start {
+            let set = self.executed_gtid_text().unwrap_or_default();
+            Some(self.set_refused(&set, e).await)
+        } else {
+            None
+        };
         match self.cfg.on_missing_binlog {
             MissingBinlog::Fail => {
+                if let Some(refused) = refused {
+                    bail!(
+                        "binlog position {} was written by another server: {refused}; set \
+                         LAZYVIEW_ON_MISSING_BINLOG=rebuild or LAZYVIEW_START_MODE=rebuild",
+                        self.boundary
+                    );
+                }
                 let msg = format!(
                     "binlog position {} is no longer available: {e:#}",
                     self.boundary
@@ -1346,10 +1369,17 @@ impl Engine {
                 Err(anyhow!(msg))
             }
             MissingBinlog::Rebuild => {
-                warn!(
-                    "binlog position {} purged; rebuilding all views",
-                    self.boundary
-                );
+                match &refused {
+                    Some(refused) => warn!(
+                        "binlog position {} was written by another server: {refused}; rebuilding \
+                         all views",
+                        self.boundary
+                    ),
+                    None => warn!(
+                        "binlog position {} purged; rebuilding all views",
+                        self.boundary
+                    ),
+                }
                 // #577, the runtime twin of the start arm (`startup.rs`'s `MissingBinlog::Rebuild`):
                 // the boundary is the coordinate the dump is opened at, so it belongs to the server
                 // the dump runs on and is asked there. `src` is the query role, which
@@ -1362,6 +1392,8 @@ impl Engine {
                     self.flavor,
                     &self.stream_role().current_position().await?,
                 );
+                // The boundary is this server's own position now: nothing adopted is left (#568).
+                self.foreign_start = false;
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
                 // seed is the state this server reports now — read after the new boundary —

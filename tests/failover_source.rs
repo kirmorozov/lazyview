@@ -13,7 +13,7 @@
 //! | `failover_crash_resume_gtid_anchor` | one server | SIGKILL mid-load, restart on the same server: the views are exact (nothing lost, nothing doubled), the saved position advanced past the backlog, and the cursor text round-trips `file:pos[g=…]` through `_lazyview_status` (101 scenario 3, §7.4) |
 //! | `failover_adopted_cursor_moves_into_this_servers_coordinates` | one server | #576 without the pair: a cursor another server wrote (its file beyond this server's, its set covered here) is adopted by GTID, and from then on the applied position `/metrics` publishes and the status row are this server's coordinates; a SIGKILL right after the adoption resumes; writes after it converge exact. GTIDs off: the set-less cursor is refused and the row left alone |
 //! | `failover_async_promote_and_resume` | `failover-async` pair (§3.1/§3.2), one run per writer flavor | promote-and-resume on a promoted async replica (the RDS Multi-AZ analogue): the new `@@server_uuid` and its own binlog series are adopted by GTID with zero rebuilds, and the resumed engine publishes and saves the promoted node's own coordinates (#576); an older restore of that node stops cleanly naming the missing ranges (§7.2); a source whose binlogs moved past the saved resume point stops with the §7.3 pre-check; the rebuild knob is the only rebuild path; and the pair is put back at the end (re-paired to the writer's executed state, applier running, canary-proven), because the older-restore leg is what takes the reader out of it |
-//! | `failover_endpoint_switch_mid_run` | `failover-async` pair behind one endpoint name the test moves | #684: the server behind the same name changes under a running engine (a VIP or DNS failover, no restart): the run ends by itself before it asks the new server anything (exit 3, one WARN naming both servers, nothing written there), and the restart through the same name adopts the cursor by the set, in the new server's coordinates, exact at convergence; the failback to the old writer the same way. MariaDB stops after the run ends (the resume there is #568's) |
+//! | `failover_endpoint_switch_mid_run` | `failover-async` pair behind one endpoint name the test moves | #684: the server behind the same name changes under a running engine (a VIP or DNS failover, no restart): the run ends by itself before it asks the new server anything (exit 3, one WARN naming both servers, nothing written there), and the restart through the same name adopts the cursor by the set, in the new server's coordinates, exact at convergence; the failback to the old writer the same way, on both flavors |
 //! | `failover_galera_member_switch` | `galera114` (§3.3) | node 1 streams, node 1 is shut down for good, the engine resumes on node 2 (`wsrep_gtid_mode` continuity): by GTID, no rebuild, views exact, writes flow on node 2 |
 //! | `failover_pxc_member_switch` | `pxc84` (§3.4) | the same member switch on Percona XtraDB Cluster 8.4 with the MySQL GTID text |
 //! | `failover_gr_primary_change` | `gr84` (§3.5) | primary change in Group Replication single-primary: members stamp with the group uuid, so the change is a non-event for the cursor — resume on the new primary, no rebuild |
@@ -424,11 +424,20 @@ async fn executed_state(base_dsn: &str, maria: bool) -> Result<String> {
 /// that proves nothing. The same convergence rule `promote` already applies to the async pair,
 /// now on the member switch and the primary change too. A refused connection (an election under
 /// way, a member still joining) simply means "not yet".
+///
+/// On MariaDB the question goes to the member's own `@@GLOBAL.gtid_binlog_state`, not to
+/// `MASTER_GTID_WAIT`: a Galera member applies the group's writesets without an async applier, so
+/// its `@@gtid_slave_pos` stays empty and `MASTER_GTID_WAIT` never answers 0 there. Measured on
+/// galera114 (run of 2026-12-22T05:01Z, `tmp/out/lv-worker-ha-maria-resume/probe1`): node 2's
+/// binlog state equal to node 1's (`0-33511-9,42-33511-6`), an empty slave position, and
+/// `MASTER_GTID_WAIT` answering -1 for the whole state and for each pair. `wsrep_gtid_mode` with
+/// `log_slave_updates` keeps the origin's `domain-server` pair in every member's binlog state, so
+/// that state is where "applied" shows.
 async fn wait_covers(node_dsn: &str, want: &str, maria: bool) -> Result<()> {
     let dsn = node_dsn.to_string();
     let want = want.to_string();
     wait_until(
-        "the new node to have applied everything the old node committed",
+        &format!("the new node to have applied everything the old node committed ({want})"),
         T_NODE,
         || {
             let dsn = dsn.clone();
@@ -437,21 +446,49 @@ async fn wait_covers(node_dsn: &str, want: &str, maria: bool) -> Result<()> {
                 let Ok(mut c) = connect(&dsn).await else {
                     return Ok(false);
                 };
-                let (q, yes) = if maria {
-                    (format!("SELECT MASTER_GTID_WAIT('{want}', 1)"), "0")
+                let done = if maria {
+                    scalar(&mut c, "SELECT @@GLOBAL.gtid_binlog_state")
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|have| maria_state_covers(&have, &want))
                 } else {
-                    (
-                        format!("SELECT GTID_SUBSET('{want}', @@GLOBAL.gtid_executed)"),
-                        "1",
-                    )
+                    let q = format!("SELECT GTID_SUBSET('{want}', @@GLOBAL.gtid_executed)");
+                    scalar(&mut c, &q).await.ok().flatten().as_deref() == Some("1")
                 };
-                let done = scalar(&mut c, &q).await.ok().flatten().as_deref() == Some(yes);
                 c.disconnect().await.ok();
                 Ok(done)
             }
         },
     )
     .await
+}
+
+/// `@@GLOBAL.gtid_purged`, or `None` where the server has no such variable: MariaDB answers
+/// `ERROR 1193 (HY000): Unknown system variable 'gtid_purged'` (run of 2026-12-22T04:50Z,
+/// mariadb114b), and the purged-past leg proves its pre-check only where the variable exists.
+async fn purged_set(base_dsn: &str) -> Result<Option<String>> {
+    let mut c = connect(base_dsn).await?;
+    let r = scalar(&mut c, "SELECT @@GLOBAL.gtid_purged").await;
+    c.disconnect().await.ok();
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) if server_code(&e) == Some(1193) => Ok(None),
+        Err(e) => Err(e).context("reading @@GLOBAL.gtid_purged"),
+    }
+}
+
+/// Whether the MariaDB GTID state `have` (`domain-server-seq` per pair, the form
+/// `@@gtid_binlog_state` lists) holds every pair of `want` at or past `want`'s sequence number.
+fn maria_state_covers(have: &str, want: &str) -> bool {
+    let entry = |g: &str| -> Option<(String, u64)> {
+        let (pair, seq) = g.trim().rsplit_once('-')?;
+        Some((pair.to_string(), seq.parse::<u64>().ok()?))
+    };
+    let have: Vec<(String, u64)> = have.split(',').filter_map(entry).collect();
+    want.split(',').filter(|g| !g.trim().is_empty()).all(|g| {
+        entry(g).is_some_and(|(pair, seq)| have.iter().any(|(p, s)| *p == pair && *s >= seq))
+    })
 }
 
 /// Start an engine on a node whose views are already live and prove it resumed without rebuilding
@@ -1289,28 +1326,21 @@ async fn status_said(c: &mut mysql_async::Conn, maria: bool) -> Option<String> {
 ///   `lvdoc:doc` is the lane's business (the CI step and `tmp/lvs-cluster.sh` each hardcode it) and a
 ///   test that dropped the channel would have to hardcode it a third time to rebuild it, then fail on
 ///   any lane that wires the pair with another account.
-/// * the MariaDB arm rewrites no state at all. That flavor positions its applier from
+/// * the MariaDB arm declares no position: that flavor positions its applier from
 ///   `@@gtid_slave_pos`, and `RESET MASTER` moves only the flavor's own binlog state, not that
-///   position — so restarting that applier resumes where the cutover left it instead of replaying the
-///   writer's history: the landmine is the MySQL family's, and this arm claims nothing it has not
-///   seen. `@@gtid_binlog_state`, which the leg *does* empty, is the one thing this arm deliberately
-///   does not touch, and the lane measured that this is a choice and not a limitation (phase C:
-///   `SET GLOBAL gtid_binlog_state` on the running reader returns rc=0, so the variable is reachable);
-///   what a restart of that applier reads is `gtid_slave_pos`, and that is what stays intact and
-///   proven here. The lane proves the premise and
-///   the outcome together (`tmp/lv-worker-promote-cleanup-pair.sh`, phase C): it runs the leg's
-///   `RESET MASTER` on the pair's reader, reads both GTID variables across it (`@@gtid_slave_pos`
-///   `0-33414-12` -> `0-33414-12`, so the applier's position survives it; `@@gtid_binlog_state`
-///   `0-33414-12` -> ``), starts the applier and makes the writer write — and the leg fails if that
-///   applier does not carry. `@@gtid_binlog_state` is left alone on purpose: phase C also measured
-///   that `SET GLOBAL gtid_binlog_state` is ACCEPTED on a running server (rc=0, no error text), so
-///   the variable is reachable — but it is that server's own binlog state, it is #568's subject, and a
-///   test that wrote it would be declaring the answer to an open issue instead of leaving the server's
-///   state as the leg left it. Say plainly what all of that leaves: this arm is never executed by the
-///   scenario itself, because CI runs this scenario on the mysql84 pair only — the mariadb114 promote
-///   step is #568-red and gated out (`.github/workflows/
-///   ci.yml`, the comment above that step) — so on this flavor the arm is proven where the lane can
-///   reach it and is not claimed beyond that.
+///   position, so restarting that applier resumes where the cutover left it instead of replaying
+///   the writer's history. The lane proves that premise and the outcome together
+///   (`tmp/lv-worker-promote-cleanup-pair.sh`, phase C): `RESET MASTER` on the pair's reader,
+///   `@@gtid_slave_pos` `0-33414-12` -> `0-33414-12`, `@@gtid_binlog_state` `0-33414-12` -> ``, then
+///   the applier carries the writer's next write. The arm runs that `RESET MASTER` itself, right
+///   before the applier starts, so the reader is in exactly the state the lane measured: since the
+///   leg's own reset the promoted reader has written domain-0 transactions of its own (steps 2 and
+///   3: the rebuild, the rows, the purge), and under `gtid_strict_mode` the reader's binlog refuses
+///   a writer transaction whose sequence number is not past them (code reading of the strict-mode
+///   check, not measured here). Clearing the promoted node's own binlog series is what the MySQL
+///   arm does too, and it leaves the endpoint switch that runs next on the pair a reader whose
+///   state holds only the writer's pair. The arm runs in CI since #568 (the mariadb114 promote
+///   step of `.github/workflows/ci.yml`).
 async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool) -> Result<()> {
     // What the writer holds now is what the reader's data is declared to be.
     let want = executed_state(writer_dsn, maria).await?;
@@ -1320,7 +1350,11 @@ async fn repair_pair(ctx: &Ctx, writer_dsn: &str, reader_dsn: &str, maria: bool)
         exec(&mut cr, if maria { "STOP SLAVE" } else { "STOP REPLICA" })
             .await
             .context("the re-pair: stopping the reader's applier")?;
-        if !maria {
+        if maria {
+            exec(&mut cr, "RESET MASTER")
+                .await
+                .context("the re-pair: clearing the promoted node's own binlog series")?;
+        } else {
             exec(&mut cr, "RESET REPLICA")
                 .await
                 .context("the re-pair: clearing the reader's saved applier position")?;
@@ -1590,20 +1624,10 @@ fn failover_async_promote_and_resume() {
         // state is attributed to another server, so the cursor goes through the adoption rules,
         // where the pre-check stops it cleanly — before the server's own dump error, and before
         // any view is touched.
-        let purged_before = {
-            let mut cb = connect(&b_base).await?;
-            let p = scalar(&mut cb, "SELECT @@GLOBAL.gtid_purged").await?;
-            cb.disconnect().await.ok();
-            p
-        };
+        let purged_before = purged_set(&b_base).await?;
         insert_rows(&db_b, 43_000, 10).await?;
         purge_to_newest(&db_b).await?;
-        let purged_after = {
-            let mut cb = connect(&b_base).await?;
-            let p = scalar(&mut cb, "SELECT @@GLOBAL.gtid_purged").await?;
-            cb.disconnect().await.ok();
-            p
-        };
+        let purged_after = purged_set(&b_base).await?;
         if purged_before.is_none() || purged_before == purged_after {
             // Nothing for the pre-check to read on this server (`@@gtid_purged` absent, or it
             // does not move when binlogs are purged): the engine's answer here is the server's
@@ -1720,9 +1744,10 @@ async fn expect_server_change(
 ///    same way, and the restart on A resumes from A's own row, the pair A's views and data make,
 ///    exact at convergence.
 ///
-/// MariaDB stops after step 2: every start on the promoted node writes there before it adopts
-/// (the leadership epoch), and that pair of its own holds the GTID anchor back — #568 (open), whose
-/// CI step is gated for the same reason. The server change itself is this test's subject on both
+/// On MariaDB every start on the promoted node writes there before it adopts (the leadership
+/// epoch), so B's state carries a `domain-server` pair of its own that A's set never saw. Before
+/// #568 that pair held the GTID anchor back to A's file and position, which name nothing on B, and
+/// the restart died there; the restart now asks B by the set, and steps 3 and 4 hold on both
 /// flavors.
 #[test]
 fn failover_endpoint_switch_mid_run() {
@@ -1797,14 +1822,6 @@ fn failover_endpoint_switch_mid_run() {
             "views not live on B after the run that met it ended: {owed:?}; state rows [{}]",
             state_rows_dump(&db_b).await?
         );
-        if kind.maria {
-            ctx.log(
-                "MariaDB: the server change ended the run cleanly; the resume on the promoted \
-                 node is #568's (open): the start's own write there holds the GTID anchor back",
-            );
-            return Ok(());
-        }
-
         // ---- 3. the restart, through the same name: adopted by the set, B's coordinates ---
         let who = "the restart behind the moved name";
         let mut e2 = EngineProc::start(&ctx, &db_b, &env).await?;

@@ -545,16 +545,9 @@ jobs:
           cargo test --locked --test failover_source -- --test-threads=1 --color never \
             failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
           grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # mariadb114a/mariadb114b promote step, same scenario as the mysql84 step above it but on
-      # the MariaDB pair.
-      # The scenario is honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-04T21:45Z):
-      # the promoted replica's own domain-0 bootstrap leaves a `0-33415` pair in its
-      # gtid_binlog_state that the saved set never saw, the stream's fourth condition holds the
-      # GTID anchor back to the old writer's file/pos, and the dump dies with ERROR 1236 "Could not
-      # find first log file name in binary log index file" -- issue #568. The step returns when
-      # #568 is fixed; the scenario in tests/failover_source.rs stays and simply skips without the
-      # pair's roles, so nothing here hides a regression the fix should re-prove.
+      # The same scenario on the mariadb114 pair runs further down, right before the endpoint-switch
+      # step (#568): it promotes mariadb114b, and the read-endpoint step on that pair needs it
+      # still a replica.
       - name: read the mysql84a writer's rows on the mysql84b replica
         timeout-minutes: 25
         env:
@@ -679,11 +672,32 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # The promote scenario of the mysql84 step above, on the MariaDB pair. Out of the lane from
+      # PR #558 round 2 until #568: the promoted node's GTID state carries a `domain-server` pair
+      # of its own (`held_back_pair="0-33415"` in the engine's log, run of 2026-12-22T04:37Z) that
+      # the writer's saved set never saw, the stream's fourth condition held the GTID anchor back to the
+      # writer's file/pos, and the dump died with ERROR 1236 "Could not find first log file name in
+      # binary log index file". An adopted cursor is now asked for by its set alone (a refusal is a
+      # clean stop naming the pair). Here, not beside the mysql84 step: the pair's read-endpoint
+      # step above needs mariadb114b still a replica, and the scenario's last leg re-pairs the
+      # family (`repair_pair`) for the endpoint-switch step below.
+      - name: promote the reader and resume the engine on it (mariadb114 pair)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mariadb114a=mysql://lv:lv@127.0.0.1:33414/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: mariadb114b=mysql://lv:lv@127.0.0.1:33415/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_async_promote_and_resume 2>&1 | tee failover-promote-mariadb114a.log
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" failover-promote-mariadb114a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mariadb114a/mariadb114b pair"; exit 1; }
       # #684: the server behind ONE endpoint name changes under a running engine (a VIP or DNS
       # failover, no restart). The scenario puts its own name in front of each pair (a loopback
       # relay inside the test process) and moves it from the writer to the promoted reader: the run
-      # must end before it asks the new server anything, and on mysql84 the restart through the same
-      # name resumes there by the set, exact (on mariadb114 the resume is #568's, gated above). Last
+      # must end before it asks the new server anything, and the restart through the same name
+      # resumes there by the set, exact, on both pairs (on mariadb114 since #568). Last
       # in the lane on purpose: it promotes both readers and writes on both nodes of the mysql84
       # pair, which no re-pair to the writer's state can undo, so nothing may run on the pairs after it.
       - name: move one endpoint name from the writer to the promoted reader mid-run (both pairs)
@@ -837,23 +851,15 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" galera-tests.log || { echo "::error::$t did not run and pass on galera114-1"; exit 1; }
           done
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # `lose node 1 and resume the engine on node 2 (galera114)` step, the plan's §3.3 blocking
-      # proof. The scenario is honest-red on the host (tmp/out/lvs-gtid/tests-failover-clusters,
-      # run 2026-12-04T21:35Z): node 2's own domain-0 bootstrap leaves a `0-33511` pair in its
-      # gtid_binlog_state that node 1's saved set never saw, the stream's fourth condition
-      # (src/engine/stream.rs) holds the GTID anchor back to node 1's file/pos, and the dump dies
-      # with ERROR 1236 "log event entry exceeded max_allowed_packet" at
-      # mariadb-bin.000004:171599 -- issue #568. The step returns when #568 is fixed; the
-      # scenario in tests/failover_source.rs stays and simply skips without the role's DSN.
-      # Restored below gated off with `if: false` (#568): the leg is blocked by that
-      # issue, not passing -- but the filter must stay visible in this job, because the
-      # manifest audit of 'build test binaries' reads the filters a job holds to decide
-      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
-      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
-      # those units selects them"). Uncommenting is one line when the issue lands.
+      # The plan's §3.3 blocking proof. Gated off with `if: false` from PR #558 round 2 until #568:
+      # node 2's GTID state carried a `domain-server` pair node 1's saved set never saw, the
+      # stream's fourth condition (src/engine/stream.rs) held the GTID anchor back to node 1's
+      # file/pos, and the dump died with ERROR 1236 "log event entry exceeded max_allowed_packet"
+      # at a position that names nothing on node 2. An adopted cursor is now asked for by its set
+      # alone (a refusal is a clean stop naming the pair), and the scenario's wait for node 2 to
+      # catch up reads node 2's gtid_binlog_state: MASTER_GTID_WAIT never answers 0 on a Galera
+      # member, whose gtid_slave_pos stays empty (measured 2026-12-22, #568).
       - name: lose node 1 and resume the engine on node 2 (galera114)
-        if: false
         timeout-minutes: 15
         env:
           LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest

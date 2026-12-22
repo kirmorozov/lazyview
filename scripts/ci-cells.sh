@@ -634,10 +634,11 @@ src/lib.rs                               base lts
 # 47493182175's mariadb D, advisory D and supervisor-off D). All four are cluster legs, pairing
 # each test with the topology job that filters it -- the manifest audit of 'build test binaries'
 # reads the filters a job holds, so a leg nobody's job selects is an error (run 47493182175:
-# "3 test(s) belong to [cluster], but no job of those units selects them"). Three of the four
-# steps are gated off with `if: false` while their issues block them (#568 galera, #569 pxc,
-# #570 gr; the mysql84 promote leg runs again since the #576 fix) -- blocked legs, recorded as
-# such in ci.yml, not passing ones; one line each re-arms them when the issues land.
+# "3 test(s) belong to [cluster], but no job of those units selects them"). Two of the four
+# steps are gated off with `if: false` while their issues block them (#569 pxc, #570 gr; the
+# mysql84 promote leg runs again since the #576 fix, the galera leg and the mariadb114 promote leg
+# since #568) -- blocked legs, recorded as such in ci.yml, not passing ones; one line each re-arms
+# them when the issues land.
 # failover_endpoint_ (#684) is a fifth cluster leg of the same kind: it moves one endpoint name from
 # the async pair's writer to its promoted reader under a running engine, so it needs the pair too.
 #
