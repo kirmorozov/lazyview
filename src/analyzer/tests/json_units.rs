@@ -258,6 +258,27 @@ fn validate_against_the_canonical_definition() {
         check("SELECT id FROM orders", "select ??? garbage"),
         Ok(false)
     ));
+    // MariaDB's printing of NOT (`!`) and of the modulo operator (`MOD`), as the servers stored it.
+    for (sql, canonical) in [
+        (
+            "SELECT o.id FROM orders o WHERE o.customer_id NOT IN (SELECT c.id FROM customers c)",
+            "select `o`.`id` AS `id` from `db`.`orders` `o` where !(`o`.`customer_id` in (select `c`.`id` from `db`.`customers` `c`))",
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer_id)",
+            "select `o`.`id` AS `id` from `db`.`orders` `o` where !exists(select 1 from `db`.`customers` `c` where `c`.`id` = `o`.`customer_id` limit 1)",
+        ),
+        (
+            "SELECT id % 7 AS k, COUNT(*) AS n FROM orders GROUP BY id % 7",
+            "select `db`.`orders`.`id` MOD 7 AS `k`,count(0) AS `n` from `db`.`orders` group by `db`.`orders`.`id` MOD 7",
+        ),
+    ] {
+        assert!(
+            matches!(check(sql, canonical), Ok(true)),
+            "{sql}: {:?}",
+            check(sql, canonical)
+        );
+    }
     // A CTE named like a base table but for the letter case, as the servers stored it (measured,
     // lower_case_table_names = 0): MariaDB resolves `orders` to the CTE, as the analyzer does; the
     // MySQL family to the base table, and drops the unused CTE.

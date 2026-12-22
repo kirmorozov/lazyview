@@ -297,7 +297,7 @@ pub fn validate(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<bool> {
-    let Some((server, _)) = source::parse_query(canonical) else {
+    let Some(server) = source::parse_server_text(canonical) else {
         return Ok(false);
     };
     let ours = referenced_tables(&def.query, default_schema);

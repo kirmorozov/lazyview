@@ -316,14 +316,19 @@ impl Engine {
         {
             Ok(text) => text,
             Err(why) => {
-                warn!(view = %parsed.name, "the definition read check did not run: {why}");
+                let version = &self.server_version;
+                warn!(view = %parsed.name, %version, "the definition read check did not run: {why}");
                 return Ok(());
             }
         };
+        let version = &self.server_version;
         match crate::analyzer::validate(parsed, &text, &schema, tables) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                debug!(view = %parsed.name, %version, "the definition read check found the same reading");
+                Ok(())
+            }
             Ok(false) => {
-                debug!(view = %parsed.name, server = %text, "the definition read check did not compare: the server's text is not one the parser reads");
+                debug!(view = %parsed.name, %version, server = %text, "the definition read check did not compare: the server's text is not one the parser reads");
                 Ok(())
             }
             Err(e) => Err(ReadDiffers(format!("{e:#}")).into()),
