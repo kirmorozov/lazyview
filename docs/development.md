@@ -657,6 +657,27 @@ subject — the `integration-pg` step `throughput (postgres target)` runs it wit
 The nightly runs the suite in release and publishes its table —
 [the nightly throughput report](#the-nightly-throughput-report).
 
+### Golden plan corpus
+
+The analyzer's golden plan check covers the static view definitions used by the test suites.
+`scripts/extract-golden-corpus.py <output-dir>` writes `corpus.tsv` (the definitions) and
+`catalog.tsv` (the static tables they resolve against) into the directory you choose. Runtime-built
+definitions are recorded as `# skipped:` notes. The lib test in
+`src/analyzer/tests/golden_plans.rs` reads that directory through `LAZYVIEW_GOLDEN_CORPUS_DIR` and
+renders MySQL and PostgreSQL plans; parse errors, plan errors and Full reasons are included in the
+dumps. The corpus and its catalog are generated output, not files to commit.
+
+`scripts/golden-plans.sh dump` wraps the lib test's `golden_plan_corpus_dump` command and sets
+`LAZYVIEW_GOLDEN_DUMP`, `LAZYVIEW_GOLDEN_OUT` and `LAZYVIEW_GOLDEN_CORPUS_DIR`. For a local
+comparison with a base ref (default `origin/main`), run:
+
+```sh
+scripts/golden-plans-local-diff.sh [origin/main]
+```
+
+The script keeps its trees, extracted corpora, plan dumps and binaries under
+`tmp/out/golden-plans/`; it prints the comparison and exits nonzero when the plans differ.
+
 ### Chaos tests
 
 The network-chaos suite (`cargo test --test chaos`) runs the engine against the same test servers
@@ -1246,8 +1267,8 @@ Workflows in `.github/workflows/`:
   the routes rule 7 pins, or a pull-request step that would pay for the nightly's benchmark of the
   dedup core (rule 6b, under `src/scale_check.rs` below).
   * a **draft pull request** runs the `base` jobs and nothing that needs a server or a container:
-    `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `deny` and `features` —
-    minutes, which is what makes pushing work in progress cheap. Marking the PR ready
+    `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `golden plans`, `deny` and
+    `features` — minutes, which is what makes pushing work in progress cheap. Marking the PR ready
     (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts the heavy set.
     `ci.yml` is the only workflow that **runs checks** on a pull request: the other two that
     trigger on `pull_request` are `ci-full-label.yml` and `ci-selected-label.yml`, both only for
@@ -1265,9 +1286,9 @@ Workflows in `.github/workflows/`:
     guesses smaller than its diff.
   * a **prose-only pull request** — every one of its paths routes to `none`: a file under `docs/`,
     a `*.md` outside `.github/` and `.claude/` (the map sends those two directories to `base`),
-    or `LICENSE` — runs `lint` and `unit tests` and nothing else: minutes, and no test binary is
-    built. `.github/workflows/ci.yml`, the CI scripts (`scripts/ci-*.sh`), the known-red files the
-    gate reads (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files,
+    or `LICENSE` — runs `lint` and `unit tests`, and the `golden plans` job reports a docs-only
+    no-op: minutes, and no test binary is built. `.github/workflows/ci.yml`, the CI scripts
+    (`scripts/ci-*.sh`), the known-red files the gate reads (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files,
     and the manifest and lockfile are not prose: the map routes each of them to the full set. The
     other workflow files are not on that list: `publish-image.yml` routes to `base e2e`, and
     `nightly.yml`, `soak.yml` (the graph it calls, #327) and `ci-full-label.yml` to `base` under
@@ -1297,11 +1318,17 @@ Workflows in `.github/workflows/`:
     benchmark, because a rule that guards a run it can no longer read guards nothing. There is no
     workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
+  * the **`golden plans`** job generates the MySQL and PostgreSQL plan dumps at run time and compares
+    plans at the pull request's merge base with `origin/main` and at the PR head. Identical plans
+    pass; moved plans report the diff count and first 40 lines per family in the job summary and fail
+    unless the PR carries `plans-change`. A push to `main` generates and caches the pushed commit's
+    plans for later pull requests instead of comparing them. The corpus and dumps are generated,
+    never committed.
   * the label **`ci:full`** on a pull request runs the COMPREHENSIVE set on the pull request's own
     run, **draft included** (lv-super, 2026-12-03): the author gets the full proof from the PR's own
     run, with no second run of the same head sha. Before it the draft flag won, so a labelled draft
-    ran only the fast set (`lint`, `helm`, `unit tests`, `deny`, `features`) while the author paid
-    for a manual full run of the same commit; an unlabelled draft still runs just that fast `base`
+    ran only the fast base set while the author paid for a manual full run of the same commit; an
+    unlabelled draft still runs just that fast `base`
     set. `ci-full-label.yml` still dispatches `ci.yml` when the label is *added* — a trigger cannot
     be filtered by label (`labeled` inside `ci.yml` would start a run for every label, and a run that
     skips its jobs leaves skipped check-runs on the head), so that is the only moment the label
@@ -1313,7 +1340,8 @@ Workflows in `.github/workflows/`:
     own `ci:full` run runs: the 30-minute smoke is no check of `ci.yml` at all (it is `soak.yml`'s
     `soak-smoke`, `scripts/ci-cells.sh` rule 6), so the two differ only in their event, and a completed
     successful pull request run of the same head covers a manual run like any other tier (the cover
-    bullet below). Any other label starts only `ci-full-label.yml`, whose one job is skipped.
+    bullet below). Only `ci:full` and `ci:selected` have label-dispatch workflows; any other label,
+    including `plans-change`, does not dispatch a run by itself.
   * the label **`ci:selected`** on a pull request runs the PATH-SELECTED required set — the
     units a *ready* pull request of the same diff runs — on the **draft** (owner, 2026-12-06:
     "will it speed up ci/cd?"). It is not the cheap draft base set and not the comprehensive
@@ -1343,6 +1371,11 @@ Workflows in `.github/workflows/`:
     draft run covers the ready run; the same proof missing one integration cell, FAILED, or on
     another sha does not; and a base-only (fast) run never covers a `ci:selected` run, whose
     cells must actually execute.
+  * the label **`plans-change`** tells the `golden plans` job that moved plans are intentional. When
+    the comparison finds differences, the label makes the job report the diff and pass instead of
+    failing; the diff count and first 40 lines per family stay in the job summary. It has no
+    label-dispatch workflow and is read from the pull request's event payload, so adding it does not
+    itself start a run. A later `pull_request` run must read the label in its event payload.
   * a **push to `main` or a `v*` tag** gets the COMPREHENSIVE set (`full`): every supported
     flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
     multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the
