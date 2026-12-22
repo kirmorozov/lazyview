@@ -27,9 +27,9 @@
 #                                               manifest it also lists every test and finds its job
 #
 # THE UNITS (what a path selects; a run is the union over its paths):
-#   none    prose only: lint and `unit tests` report, nothing is built
-#   base    build test binaries, unit tests, lint, helm, deny, features, library shape (every code
-#           change). `library shape` is the same cargo runs with --no-default-features, the shape
+#   none    prose only: lint, `unit tests` and `golden plans` report, nothing is built
+#   base    build test binaries, unit tests, golden plans, lint, helm, deny, features, library shape
+#           (every code change). `library shape` is the same cargo runs with --no-default-features, the shape
 #           lazy-wire-fire builds when it takes this crate as a git dependency (Cargo.toml's
 #           `default = ["service"]`): every job above passes the default features, so it is the one
 #           place a shared module reaching into a service module fails
@@ -960,7 +960,7 @@ UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc 
 # under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
 unit_job_ids() {
   case $1 in
-    base) echo "unit features nodefault lint";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
+    base) echo "unit features nodefault lint golden-plans";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
     multi) echo integration-multi;; pg) echo integration-pg;; pgall) echo "integration-pg integration-pg-multi";;
     pgsrc) echo integration-pgsrc;; soak) echo soak-pr;; soak30) echo soak-smoke;;
     cluster) echo "failover-async galera114 pxc84 gr84 gr84-mp galera114-rsu";; *) echo "";;
@@ -1188,9 +1188,9 @@ soak30_names() { for f in $SOAK_FLAVORS; do echo "soak smoke ($f)"; done; }
 jobs_of() { # units... -> check names, one per line (advisory ones included, marked by their name)
   local u="$*" f
   if [ "$u" = none ] || [ -z "$u" ]; then
-    printf '%s\n' "$(job_name scope)" "$(job_name lint)" "$(job_name unit)" "$(job_name ci-ok)"; return
+    printf '%s\n' "$(job_name scope)" "$(job_name lint)" "$(job_name unit)" "$(job_name golden-plans)" "$(job_name ci-ok)"; return
   fi
-  for j in scope lint helm unit deny nodefault build-tests ci-ok; do job_name "$j"; done
+  for j in scope lint helm unit golden-plans deny nodefault build-tests ci-ok; do job_name "$j"; done
   for f in $(features_of); do echo "optional features ($f)"; done
   cells_json $u | jq -r '.[] | "integration (\(.group) group, shard \(.shard)\(if .supervisor then ", supervisor \(.supervisor)" else "" end)\(if .advisory then ", advisory" else "" end))"'
   has "$u" multi && job_name integration-multi
@@ -1739,7 +1739,7 @@ self_test() {
   done < <(grep -rhoE '"/(deploy|docker|scripts|examples|docs|src|\.github)/[^" ]+"' tests | tr -d '"' | sed 's|^/||' | sort -u)
   # 4. the names --required prints are the workflows': every job id named here exists (the nightly's
   #    three in soak.yml, #327), the matrix templates match
-  for j in scope lint helm unit deny nodefault build-tests ci-ok integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84 soak-pr soak-smoke gr84-mp galera114-rsu; do
+  for j in scope lint helm unit deny nodefault build-tests ci-ok golden-plans integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84 soak-pr soak-smoke gr84-mp galera114-rsu; do
     [ -n "$(job_name "$j")" ] || err "$(yml_of_job "$j") has no job '$j' with a name: (--required would print an empty name)"
   done
   local want
