@@ -33,7 +33,7 @@ mod routes;
 mod vocab;
 
 pub(crate) use self::build::expand_star_over_using;
-pub use self::build::{plan, plan_block};
+pub use self::build::{plan, plan_block, plan_engine};
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
 pub(crate) use self::expr::null_propagating;
@@ -46,7 +46,7 @@ pub use self::parse::{
 pub(crate) use self::plan::int_sql;
 pub use self::plan::{
     AliasPlan, CascadeRoute, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits, Pinned,
-    Presence, ViewPlan,
+    Presence, UnionBranches, ViewPlan,
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
 pub(crate) use self::vocab::{ident_name, qident, semi_table_marker, STAR_USING, SUBST_MARKER};

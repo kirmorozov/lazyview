@@ -172,6 +172,10 @@ pub enum UnitChunk {
     Keys(Vec<Key>),
     /// Keys of some unit positions only (ascending): the chunk is every unit matching one.
     Partial(Vec<usize>, Box<UnitChunk>),
+    /// A UNION ALL branch scope. `None` means every row of that branch; `Some` scopes the inner
+    /// unit chunk as well. The predicate is rendered as a literal branch number, so it needs no
+    /// parameter and works unchanged on MySQL and PostgreSQL targets.
+    Branch(usize, Option<Box<UnitChunk>>),
 }
 
 /// How a unit column's keys must be bound in a filter (see [`UnitChunk::filter_typed`]).
@@ -187,9 +191,26 @@ pub enum UnitKind {
 }
 
 impl UnitChunk {
+    /// Scope a chunk to the branch of `plan`, if it is a branch plan. Already scoped chunks are
+    /// returned unchanged, which makes the source and target sides safe to share.
+    pub fn scoped(plan: &ViewPlan, chunk: Option<UnitChunk>) -> Option<UnitChunk> {
+        let Some(branch) = plan.branch else {
+            return chunk;
+        };
+        if matches!(chunk, Some(UnitChunk::Branch(..))) {
+            return chunk;
+        }
+        Some(UnitChunk::Branch(branch, chunk.map(Box::new)))
+    }
+
     /// Adds the chunk's keys to `set` (carry-over of a failed chunk).
     pub fn insert_into(&self, set: &mut UnitSet) {
         match self {
+            UnitChunk::Branch(_, inner) => {
+                if let Some(inner) = inner {
+                    inner.insert_into(set);
+                }
+            }
             UnitChunk::Ints(v) => {
                 for &i in v {
                     set.insert_int(i);
@@ -209,11 +230,13 @@ impl UnitChunk {
             UnitChunk::Ints(v) => v.len(),
             UnitChunk::Keys(v) => v.len(),
             UnitChunk::Partial(_, c) => c.len(),
+            UnitChunk::Branch(_, None) => 1,
+            UnitChunk::Branch(_, Some(c)) => c.len(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        !matches!(self, UnitChunk::Branch(_, None)) && self.len() == 0
     }
 
     /// Predicate over `exprs` matching exactly the chunk's keys, plus its parameters.
@@ -242,6 +265,16 @@ impl UnitChunk {
         exprs: &[String],
         kinds: &[UnitKind],
     ) -> (String, Vec<mysql_async::Value>) {
+        if let UnitChunk::Branch(branch, inner) = self {
+            let (filter, params) = match inner {
+                Some(inner) => inner.filter_typed(exprs, kinds),
+                None => ("TRUE".to_string(), Vec::new()),
+            };
+            return (
+                format!("({filter}) AND (_lv_branch = {branch})"),
+                params,
+            );
+        }
         if let UnitChunk::Partial(at, c) = self {
             let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
             let kinds: Vec<UnitKind> = at
@@ -335,7 +368,7 @@ impl UnitChunk {
                 }
                 (or_join(parts), params)
             }
-            UnitChunk::Partial(..) => unreachable!("rendered above"),
+            UnitChunk::Partial(..) | UnitChunk::Branch(..) => unreachable!("rendered above"),
         }
     }
 }
@@ -423,6 +456,10 @@ pub struct ViewDirty {
     /// `crate::metrics::HeldGauge` in `publish_stats`, never counted in accumulate itself (the
     /// `gap_mark_all` pattern). Kept with `tally` by `take`; not carried by `merge`.
     pub cascade_budget_events: u64,
+    /// Per-branch dirty buffers of a UNION ALL view. Empty for an ordinary plan; a synthetic
+    /// UNION plan keeps one buffer per analyzer branch so a table event can feed only the branches
+    /// that read it.
+    pub branches: Vec<ViewDirty>,
 }
 
 impl ViewDirty {
@@ -432,6 +469,32 @@ impl ViewDirty {
             images: vec![KeySet::default(); aliases],
             ..Default::default()
         }
+    }
+
+    /// A buffer for a plan, including one nested buffer per UNION ALL branch.
+    pub fn for_plan(plan: &ViewPlan) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(plan.aliases.len());
+        if let Some(branches) = &plan.branches {
+            out.branches = branches
+                .plans
+                .iter()
+                .map(|p| ViewDirty::for_aliases(p.aliases.len()))
+                .collect();
+        }
+        out
+    }
+
+    /// The dirty buffer of one UNION ALL branch, growing it if this is the first event for it.
+    pub fn branch_mut(&mut self, branch: usize, aliases: usize) -> &mut ViewDirty {
+        if self.branches.len() <= branch {
+            self.branches
+                .resize_with(branch + 1, ViewDirty::default);
+        }
+        let d = &mut self.branches[branch];
+        if d.images.len() < aliases {
+            d.images.resize_with(aliases, KeySet::default);
+        }
+        d
     }
 
     pub fn is_empty(&self) -> bool {
@@ -444,6 +507,7 @@ impl ViewDirty {
             && self.marks.is_empty()
             && self.holds.is_empty()
             && self.name_pending.is_empty()
+            && self.branches.iter().all(ViewDirty::is_empty)
     }
 
     pub fn key_count(&self) -> usize {
@@ -454,6 +518,7 @@ impl ViewDirty {
             + self.marks.len()
             + self.holds.len()
             + self.name_pending.len()
+            + self.branches.iter().map(ViewDirty::key_count).sum::<usize>()
     }
 
     /// Adds everything buffered in `other` (e.g. to retry after a failed refresh).
@@ -495,6 +560,15 @@ impl ViewDirty {
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.tally.merge_round(&other.tally);
+        if !other.branches.is_empty() {
+            if self.branches.len() < other.branches.len() {
+                self.branches
+                    .resize_with(other.branches.len(), ViewDirty::default);
+            }
+            for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
+                mine.merge(theirs);
+            }
+        }
     }
 
     /// Marks the target id `key`.

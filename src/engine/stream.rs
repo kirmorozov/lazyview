@@ -3038,7 +3038,11 @@ impl Engine {
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
         for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
             if let Some((plan, d, s)) = self.version_of(*r) {
-                if plan.is_incremental() {
+                if plan.branches.is_some() {
+                    // Any route of a UNION is its cascade/unknown-image fallback: rebuild the
+                    // synthetic plan, whose build fills every branch from one source read.
+                    d.rebuild = true;
+                } else if plan.is_incremental() {
                     d.rebuild = true;
                 } else {
                     d.all = true;
@@ -3116,6 +3120,26 @@ impl Engine {
                             Fed::Recorded
                         }
                     },
+                    RouteKind::UnionAlias(b, a) => {
+                        let bp = &plan.branches.as_ref().expect("UNION route without branches").plans[b];
+                        feed_with_image(
+                            bp,
+                            a,
+                            dirty.branch_mut(b, bp.aliases.len()),
+                            before,
+                            after,
+                            image,
+                        )
+                    }
+                    RouteKind::UnionFull(b, _) => {
+                        dirty.branch_mut(b, 0).all = true;
+                        Fed::Recorded
+                    }
+                    RouteKind::UnionGlobal(b, _) => {
+                        let bp = &plan.branches.as_ref().expect("UNION route without branches").plans[b];
+                        dirty.branch_mut(b, bp.aliases.len()).all = true;
+                        Fed::Recorded
+                    }
                     RouteKind::Any => continue,
                 };
                 dirty.tally.row(fed == Fed::Skipped);
@@ -3255,6 +3279,38 @@ impl Engine {
         since: &Position,
     ) -> Result<()> {
         Self::count_short_image(&self.metrics, key, kind, since);
+        if let Some(route) = route {
+            let is_union = route.iter().any(|r| {
+                self.plan_of(*r)
+                    .is_some_and(|p| p.branches.is_some())
+            });
+            if is_union {
+                // A short image cannot be decoded positionally for a branch plan. Refresh the
+                // affected branch whole (or rebuild the synthetic plan for an Any/cascade route);
+                // never guess which unit the missing columns belonged to.
+                for r in route {
+                    let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
+                        continue;
+                    };
+                    if plan.branches.is_none() {
+                        continue;
+                    }
+                    match r.kind {
+                        RouteKind::UnionAlias(b, _) | RouteKind::UnionGlobal(b, _) => {
+                            let bp = &plan.branches.as_ref().expect("UNION route").plans[b];
+                            dirty.branch_mut(b, bp.aliases.len()).mark_all(bp);
+                        }
+                        RouteKind::UnionFull(b, _) => {
+                            dirty.branch_mut(b, 0).all = true;
+                        }
+                        _ => dirty.rebuild = true,
+                    }
+                    ver_since.get_or_insert_with(|| since.clone());
+                }
+                self.first_dirty.get_or_insert_with(Instant::now);
+                return Ok(());
+            }
+        }
         // The event's own present-column bitmaps, copied out (the parse of the event does not
         // outlive the arm that reads it) with whether it writes that side at all. Rare path: an
         // image short of FULL only.
@@ -3473,7 +3529,11 @@ impl Engine {
             return false;
         };
         match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
-            Some(l) => !self.dedup.is_refused(def_id) && self.dedup.plan_matches(def_id, &l.plan),
+            Some(l) => {
+                l.plan.branches.is_none()
+                    && !self.dedup.is_refused(def_id)
+                    && self.dedup.plan_matches(def_id, &l.plan)
+            }
             None => false,
         }
     }

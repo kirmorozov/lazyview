@@ -465,22 +465,26 @@ fn epoch_exprs(
 /// Derives the materialized layout by creating a temporary view on the source and reading its
 /// column types from `information_schema`.
 pub async fn probe(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Layout> {
+    if plan.branches.is_some() {
+        return probe_union(src, src_schema, plan).await;
+    }
     let cols = probe_columns(src, src_schema, plan).await?;
     layout_from(plan, cols)
 }
 
-/// The server round trip of [`probe`]: create the temporary probe view, read its columns back
-/// from `information_schema`, drop the view.
-async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Vec<MvCol>> {
-    let hidden: Vec<usize> = (0..plan.unit_exprs.len())
-        .filter(|&u| plan.unit_in_projection[u].is_none())
-        .collect();
-    let probe = format!("_lv_probe_{}", plan.hash);
-    let select = plan.select_sql(&hidden, None);
+/// The server round trip of [`probe_select`]: create a temporary view, read its columns from
+/// `information_schema`, and drop it. Keeping this SQL-text entry point separate lets the UNION
+/// probe use the same server facts as an ordinary plan.
+async fn probe_select(
+    src: &mut Conn,
+    src_schema: &str,
+    select: &str,
+    probe: &str,
+) -> Result<Vec<MvCol>> {
     src.query_drop(format!(
         "CREATE OR REPLACE VIEW {}.{} AS {select}",
         q(src_schema),
-        q(&probe)
+        q(probe)
     ))
     .await
     .with_context(|| format!("view SELECT is invalid: {select}"))?;
@@ -489,17 +493,17 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
             "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR), \
              CAST(CHARACTER_SET_NAME AS CHAR), CAST(COLLATION_NAME AS CHAR) \
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
-            (src_schema, &probe),
+            (src_schema, probe),
         )
         .await
         .map_err(Into::into);
     src.query_drop(format!(
         "DROP VIEW IF EXISTS {}.{}",
         q(src_schema),
-        q(&probe)
+        q(probe)
     ))
     .await?;
-    let cols: Vec<MvCol> = rows?
+    Ok(rows?
         .into_iter()
         .map(
             |(name, column_type, data_type, nullable, charset, collation)| MvCol {
@@ -512,8 +516,322 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
                 nullable: nullable.eq_ignore_ascii_case("YES"),
             },
         )
+        .collect())
+}
+
+/// The server round trip of [`probe`].
+async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Vec<MvCol>> {
+    let hidden: Vec<usize> = (0..plan.unit_exprs.len())
+        .filter(|&u| plan.unit_in_projection[u].is_none())
         .collect();
-    Ok(cols)
+    let probe = format!("_lv_probe_{}", plan.hash);
+    let select = plan.select_sql(&hidden, None);
+    probe_select(src, src_schema, &select, &probe).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiddenKind {
+    Unit(usize),
+    Lineage { alias: usize, index: usize },
+    Presence(usize),
+}
+
+fn hidden_name(branch: usize, kind: HiddenKind) -> String {
+    match kind {
+        HiddenKind::Unit(i) => format!("_lv_b{branch}_u{i}"),
+        HiddenKind::Lineage { alias, index } => {
+            format!("_lv_b{branch}_a{alias}_pk{index}")
+        }
+        HiddenKind::Presence(i) => format!("_lv_b{branch}_c{i}"),
+    }
+}
+
+fn parse_hidden_name(name: &str) -> Option<(usize, HiddenKind)> {
+    let (branch, tail) = name.strip_prefix("_lv_b")?.split_once('_')?;
+    if branch.is_empty() || !branch.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let branch = branch.parse().ok()?;
+    if let Some(i) = tail.strip_prefix('u') {
+        return Some((
+            branch,
+            HiddenKind::Unit(i.parse().ok()?),
+        ));
+    }
+    if let Some(i) = tail.strip_prefix('c') {
+        return Some((
+            branch,
+            HiddenKind::Presence(i.parse().ok()?),
+        ));
+    }
+    let tail = tail.strip_prefix('a')?;
+    let (alias, index) = tail.split_once("_pk")?;
+    Some((
+        branch,
+        HiddenKind::Lineage {
+            alias: alias.parse().ok()?,
+            index: index.parse().ok()?,
+        },
+    ))
+}
+
+fn append_hidden_names(plan: &ViewPlan, branch: usize, out: &mut Vec<String>) {
+    out.extend((0..plan.unit_exprs.len()).map(|i| hidden_name(branch, HiddenKind::Unit(i))));
+    for key in &plan.lineage {
+        for j in 0..key.exprs.len() {
+            out.push(hidden_name(
+                branch,
+                HiddenKind::Lineage {
+                    alias: key.alias,
+                    index: j,
+                },
+            ));
+        }
+    }
+    out.extend((0..plan.presence.len()).map(|i| hidden_name(branch, HiddenKind::Presence(i))));
+}
+
+fn hidden_names(plans: &[ViewPlan]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (b, plan) in plans.iter().enumerate() {
+        append_hidden_names(plan, b, &mut out);
+    }
+    out
+}
+
+/// One branch SELECT with the visible columns, `_lv_branch`, and every branch's hidden columns
+/// in the same order. Other branches' hidden columns are NULL, which preserves bag multiplicity
+/// and lets one physical table serve all branches.
+fn branch_select(plan: &ViewPlan, hidden: &[String], branch: usize) -> String {
+    let mut own: HashMap<String, String> = HashMap::new();
+    for (i, expr) in plan.unit_exprs.iter().enumerate() {
+        own.insert(hidden_name(branch, HiddenKind::Unit(i)), expr.clone());
+    }
+    for key in &plan.lineage {
+        for (j, expr) in key.exprs.iter().enumerate() {
+            own.insert(
+                hidden_name(
+                    branch,
+                    HiddenKind::Lineage {
+                        alias: key.alias,
+                        index: j,
+                    },
+                ),
+                expr.clone(),
+            );
+        }
+    }
+    for (i, p) in plan.presence.iter().enumerate() {
+        own.insert(hidden_name(branch, HiddenKind::Presence(i)), p.expr.clone());
+    }
+    let hidden_items = || {
+        hidden
+            .iter()
+            .map(|name| {
+                let expr = own.get(name).map(String::as_str).unwrap_or("NULL");
+                format!("{expr} AS {}", q(name))
+            })
+            .collect::<Vec<_>>()
+    };
+    if matches!(plan.mode, Mode::Full(_)) {
+        let items = hidden_items();
+        return format!(
+            "SELECT *, {branch} AS {}, {} FROM ({}) AS {}",
+            q("_lv_branch"),
+            items.join(", "),
+            plan.full_select,
+            q(&format!("_lv_branch_{branch}"))
+        );
+    }
+    let mut items = plan.projection.clone();
+    items.push(format!("{branch} AS {}", q("_lv_branch")));
+    items.extend(hidden_items());
+    let mut sql = format!("SELECT {} FROM {}", items.join(", "), plan.from_sql);
+    if let Some(w) = &plan.where_sql {
+        sql.push_str(" WHERE ");
+        sql.push_str(w);
+    }
+    if let Some(g) = &plan.group_sql {
+        sql.push_str(" GROUP BY ");
+        sql.push_str(g);
+    }
+    if let Some(h) = &plan.having_sql {
+        sql.push_str(" HAVING ");
+        sql.push_str(h);
+    }
+    if let Some(w) = &plan.window_sql {
+        sql.push(' ');
+        sql.push_str(w);
+    }
+    if let Some(o) = &plan.order_limit_sql {
+        sql.push(' ');
+        sql.push_str(o);
+    }
+    sql
+}
+
+fn union_select(plan: &ViewPlan) -> String {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let hidden = hidden_names(&branches.plans);
+    branches
+        .plans
+        .iter()
+        .enumerate()
+        .map(|(b, p)| branch_select(p, &hidden, b))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
+}
+
+/// The common physical layout of a UNION ALL view. `unit_pos` is deliberately empty here: each
+/// branch layout made by [`branch_layout`] carries its own unit positions. The branch column is
+/// recognised by its position/name, so no second layout shape is needed by the target writers.
+fn union_layout_from(
+    plan: &ViewPlan,
+    visible: Vec<MvCol>,
+    mut cols: Vec<MvCol>,
+) -> Result<Layout> {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let hidden = hidden_names(&branches.plans);
+    let expected = visible.len() + 1 + hidden.len();
+    if cols.len() != expected {
+        bail!(
+            "UNION ALL probe of view `{}` has {} columns, expected {expected}",
+            plan.name,
+            cols.len()
+        );
+    }
+    let mut out = Vec::with_capacity(expected);
+    for (i, mut c) in cols.drain(..visible.len()).enumerate() {
+        // The whole-union probe owns the visible names and types; the generated branch probe
+        // owns the source names used by the branch SELECT renderer.
+        let source_name = c.src_name.clone();
+        c.name = visible[i].name.clone();
+        c.src_name = source_name;
+        c.column_type = visible[i].column_type.clone();
+        c.data_type = visible[i].data_type.clone();
+        c.charset = visible[i].charset.clone();
+        c.collation = visible[i].collation.clone();
+        c.nullable = visible[i].nullable;
+        out.push(c);
+    }
+    let mut branch = cols.remove(0);
+    branch.name = "_lv_branch".into();
+    branch.src_name = "_lv_branch".into();
+    branch.column_type = "tinyint unsigned".into();
+    branch.data_type = "tinyint".into();
+    branch.charset = None;
+    branch.collation = None;
+    branch.nullable = false;
+    out.push(branch);
+    for (i, name) in hidden.into_iter().enumerate() {
+        let mut c = cols.remove(0);
+        c.name = name.clone();
+        c.src_name = name;
+        out.push(c);
+        let _ = i;
+    }
+    Ok(Layout {
+        cols: out,
+        n_visible: visible.len(),
+        hidden: Vec::new(),
+        unit_pos: Vec::new(),
+        primary: false,
+        lineage: Vec::new(),
+        epoch: Vec::new(),
+        identity: Vec::new(),
+        partial: Vec::new(),
+        key_budget: crate::target::MY_KEY_BYTES,
+        declared_unique: Vec::new(),
+        decl_pk: None,
+    })
+}
+
+async fn probe_union(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Layout> {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let visible = probe_select(
+        src,
+        src_schema,
+        &branches.probe_sql,
+        &format!("_lv_probe_v_{}", plan.hash),
+    )
+    .await?;
+    let select = union_select(plan);
+    let cols = probe_select(
+        src,
+        src_schema,
+        &select,
+        &format!("_lv_probe_u_{}", plan.hash),
+    )
+    .await?;
+    union_layout_from(plan, visible, cols)
+}
+
+/// A branch's view of the common layout: its unit and lineage positions, with no row key. The
+/// keyless diff is intentional: equal rows from different branches, and duplicate rows within a
+/// branch, remain distinct multiplicities.
+pub(crate) fn branch_layout(layout: &Layout, plan: &ViewPlan, branch: usize) -> Layout {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let bp = &branches.plans[branch];
+    let mut out = layout.clone();
+    let start = layout.n_visible + 1;
+    let mut units = Vec::new();
+    let mut lineage: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, c) in layout.cols[start..].iter().enumerate() {
+        let Some((b, kind)) = parse_hidden_name(&c.name) else {
+            continue;
+        };
+        if b != branch {
+            continue;
+        }
+        let p = start + i;
+        match kind {
+            HiddenKind::Unit(_) => units.push(p),
+            HiddenKind::Lineage { alias, index } => {
+                if lineage
+                    .last()
+                    .is_some_and(|(a, key)| *a == alias && key.len() == index)
+                {
+                    lineage.last_mut().expect("lineage key").1.push(p);
+                } else {
+                    lineage.push((alias, vec![p]));
+                }
+            }
+            HiddenKind::Presence(_) => {}
+        }
+    }
+    out.hidden = units.clone();
+    out.unit_pos = units;
+    out.lineage = lineage.into_iter().map(|(_, key)| key).collect();
+    out.partial = bp.partial.sets.clone();
+    out.primary = false;
+    out.identity = Vec::new();
+    out.epoch = Vec::new();
+    out.declared_unique = Vec::new();
+    out.decl_pk = None;
+    out
+}
+
+/// Is this a common UNION ALL layout (the hidden branch column immediately follows the visible
+/// columns)?
+pub(crate) fn union_branch_col(layout: &Layout) -> Option<usize> {
+    (layout.n_visible < layout.cols.len()
+        && layout.cols[layout.n_visible].name == "_lv_branch")
+    .then_some(layout.n_visible)
+}
+
+/// Branch and unit positions of the hidden columns of one branch.
+pub(crate) fn union_unit_positions(layout: &Layout, branch: usize) -> Vec<usize> {
+    let Some(start) = union_branch_col(layout).map(|p| p + 1) else {
+        return Vec::new();
+    };
+    layout.cols[start..]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match parse_hidden_name(&c.name) {
+            Some((b, HiddenKind::Unit(_))) if b == branch => Some(start + i),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The pure layout computation of [`probe`]: derive the [`Layout`] from the columns

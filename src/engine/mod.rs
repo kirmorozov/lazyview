@@ -705,6 +705,12 @@ enum RouteKind {
     Cascade(usize),
     /// Child of a cascade whose rows the cascade map keeps (plan cascade index).
     MapChild(usize),
+    /// One alias of UNION ALL branch `0`, alias `1`.
+    UnionAlias(usize, usize),
+    /// A Full branch `0`, reading table `1`: refresh just that branch.
+    UnionFull(usize, usize),
+    /// A Global branch `0`, alias `1`: recompute just that branch.
+    UnionGlobal(usize, usize),
 }
 
 /// A table's short-image guard (review C-02), built with its `RouteT`s and aligned with them.

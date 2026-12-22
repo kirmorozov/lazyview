@@ -112,6 +112,7 @@ pub(super) fn buffer_bytes(d: &ViewDirty) -> usize {
             + d.holds.len()
             + d.name_pending.len())
             * KEY_BYTES
+        + d.branches.iter().map(buffer_bytes).sum::<usize>()
 }
 
 impl Engine {

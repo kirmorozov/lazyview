@@ -42,6 +42,11 @@ pub(super) fn unit_cols(plan: &ViewPlan, ai: usize) -> Option<Box<[u16]>> {
 /// view loses a change when the rows events of one table stop being applied to it.
 pub(super) fn plan_reads_table(plan: &ViewPlan, t: &TableRef) -> bool {
     plan.tables.contains(t)
+        || plan.branches.as_ref().is_some_and(|u| {
+            u.plans
+                .iter()
+                .any(|p| plan_reads_table(p, t))
+        })
         || plan.cascades.iter().any(|c| {
             (c.parent.schema.as_str(), c.parent.name.as_str()) == (t.0.as_str(), t.1.as_str())
         })
@@ -67,7 +72,10 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
         {
             if plan_reads_table(p, key) {
                 d.rebuild = true;
-                d.all = true;
+                // A synthetic UNION plan rebuilds all of its branches together. Ordinary
+                // incremental plans use the whole-view flag here; a UNION uses the streamed
+                // rebuild so an unreadable image cannot leave one branch behind.
+                d.all = p.branches.is_none();
                 v.get_or_insert_with(|| since.clone());
                 marked += 1;
             }
@@ -121,7 +129,7 @@ impl Engine {
             .filter_map(|s| {
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && l.plan.branches.is_none())
                     .map(|l| (s.def_id, l.plan.clone()))
             })
             .collect();
@@ -164,9 +172,95 @@ impl Engine {
                 s.next.as_ref().map(|n| (true, &n.plan)),
             ];
             for (next, plan) in versions.into_iter().flatten() {
-                let on_core = !next
+                let on_core = plan.branches.is_none()
+                    && !next
                     && self.dedup.plan_matches(s.def_id, plan)
                     && !self.dedup.is_refused(s.def_id);
+                if let Some(branches) = &plan.branches {
+                    // A UNION ALL has one route per (branch, alias), not one route per view.
+                    // The route kind carries the branch so feed_rows can select both the branch
+                    // plan and its nested dirty buffer. A table read by two branches therefore
+                    // produces two constant-time feeds and no whole-view fan-out.
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        match bp.mode {
+                            Mode::Spj | Mode::Grouped => {
+                                for (ai, a) in bp.aliases.iter().enumerate() {
+                                    let t = (a.table.schema.clone(), a.table.name.clone());
+                                    routes.entry(t.clone()).or_default().push(RouteT {
+                                        slot: si,
+                                        next,
+                                        kind: RouteKind::UnionAlias(b, ai),
+                                    });
+                                    let nd = needs.entry(t).or_default();
+                                    nd.read_alias(bp, ai);
+                                    nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
+                                    nd.units.push(unit_cols(bp, ai));
+                                }
+                            }
+                            Mode::Global => {
+                                for (ai, a) in bp.aliases.iter().enumerate() {
+                                    let t = (a.table.schema.clone(), a.table.name.clone());
+                                    routes.entry(t.clone()).or_default().push(RouteT {
+                                        slot: si,
+                                        next,
+                                        kind: RouteKind::UnionGlobal(b, ai),
+                                    });
+                                    let nd = needs.entry(t).or_default();
+                                    nd.read_alias(bp, ai);
+                                    nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
+                                    nd.units.push(None);
+                                }
+                            }
+                            Mode::Full(_) => {
+                                for (ti, t) in bp.tables.iter().enumerate() {
+                                    let nd = needs.entry(t.clone()).or_default();
+                                    let kind = match bp.table_columns.get(ti) {
+                                        Some(Some(m)) => {
+                                            nd.read_mask(m);
+                                            RouteKind::UnionFull(b, ti)
+                                        }
+                                        _ => RouteKind::UnionFull(b, ti),
+                                    };
+                                    routes.entry(t.clone()).or_default().push(RouteT {
+                                        slot: si,
+                                        next,
+                                        kind,
+                                    });
+                                    nd.units.push(None);
+                                }
+                            }
+                        }
+                        // Cascades are a safe whole-UNION rebuild fallback for now. They use the
+                        // existing Any route: mark_any marks the synthetic plan for a rebuild,
+                        // while ordinary branch aliases above stay branch-scoped.
+                        for c in &bp.cascades {
+                            let parent = (c.parent.schema.clone(), c.parent.name.clone());
+                            let nd = needs.entry(parent.clone()).or_default();
+                            nd.read_shape(&c.parent.columns);
+                            nd.omits(&c.parent.columns, self.image_layouts, self.refused_layout);
+                            nd.units.push(None);
+                            routes.entry(parent).or_default().push(RouteT {
+                                slot: si,
+                                next,
+                                kind: RouteKind::Any,
+                            });
+                            let nd = needs.entry(c.child.clone()).or_default();
+                            nd.read_shape(&c.child_table.columns);
+                            nd.omits(
+                                &c.child_table.columns,
+                                self.image_layouts,
+                                self.refused_layout,
+                            );
+                            nd.units.push(None);
+                            routes.entry(c.child.clone()).or_default().push(RouteT {
+                                slot: si,
+                                next,
+                                kind: RouteKind::Any,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if on_core {
                     // A live version on the core: its rows go to the core's consumer, not to a
                     // `RouteT` fan-out (a refused plan keeps its routes, draining entry or not).

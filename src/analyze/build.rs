@@ -12,6 +12,43 @@ pub fn plan(
     crate::analyzer::plan(def, default_schema, tables)
 }
 
+/// The engine's planning entry point. Ordinary definitions keep the existing analyzer path;
+/// a UNION ALL chain asks the analyzer for its branch plans and wraps them in one synthetic
+/// plan. The synthetic plan's ordinary fields come from the old Full plan so catalog dependence,
+/// naming and state reporting keep their existing shape.
+pub fn plan_engine(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    if !matches!(def.query.body.as_ref(), SetExpr::SetOperation { .. }) {
+        return plan(def, default_schema, tables);
+    }
+    let outcome = crate::analyzer::analyze(
+        def,
+        default_schema,
+        tables,
+        &crate::analyzer::Options {
+            branch_plans: true,
+            ..Default::default()
+        },
+    )?;
+    match outcome {
+        crate::analyzer::Outcome::Branches(branches) => {
+            let mut base = plan(def, default_schema, tables)?;
+            base.mode = Mode::Spj;
+            base.branches = Some(crate::analyze::UnionBranches {
+                probe_sql: branches.probe_sql,
+                plans: branches.plans,
+            });
+            base.branch = None;
+            Ok(base)
+        }
+        crate::analyzer::Outcome::Plan(plan) => Ok(plan),
+        crate::analyzer::Outcome::NeedsInternal(_) => plan(def, default_schema, tables),
+    }
+}
+
 /// The block planner: plans one flat block (no CTE references or derived tables left).
 /// `tables` must contain metadata for every table the query reads.
 pub fn plan_block(
@@ -94,6 +131,8 @@ pub fn plan_block(
         edges: Vec::new(),
         unit_refs: Vec::new(),
         has_explicit_collate,
+        branches: None,
+        branch: None,
     };
     let full = |reason: &str| {
         let columns = read_columns(&def.query, &all_tables, tables);
@@ -1168,6 +1207,8 @@ pub fn plan_block(
         edges,
         unit_refs: unit_refs_cols,
         has_explicit_collate,
+        branches: None,
+        branch: None,
     })
 }
 

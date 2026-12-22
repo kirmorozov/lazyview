@@ -256,6 +256,15 @@ pub struct Edge {
     pub only_with: Option<usize>,
 }
 
+/// The branch plans of one UNION ALL view. A synthetic [`ViewPlan`] carries this value; each
+/// branch plan used by the engine also carries its zero-based `branch` number.
+#[derive(Debug, Clone)]
+pub struct UnionBranches {
+    /// The statement used to probe the visible columns of the whole UNION.
+    pub probe_sql: String,
+    pub plans: Vec<ViewPlan>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewPlan {
     /// The server family the statements of this plan are for: the definition's.
@@ -320,11 +329,16 @@ pub struct ViewPlan {
     /// would meet the parameter's in an error ("Illegal mix of collations", 1267). See the lookup
     /// in `engine`.
     pub has_explicit_collate: bool,
+    /// `Some` on the synthetic plan of a UNION ALL maintained as branch plans.
+    pub branches: Option<UnionBranches>,
+    /// The zero-based branch of a plan borrowed from [`Self::branches`]. Ordinary plans and the
+    /// synthetic UNION plan have `None`; a branch clone has `Some(branch)`.
+    pub branch: Option<usize>,
 }
 
 impl ViewPlan {
     pub fn is_incremental(&self) -> bool {
-        matches!(self.mode, Mode::Spj | Mode::Grouped)
+        self.branches.is_some() || matches!(self.mode, Mode::Spj | Mode::Grouped)
     }
 
     /// SELECT producing materialized rows (projection, hidden unit columns, then the lineage

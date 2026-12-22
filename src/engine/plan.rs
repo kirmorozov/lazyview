@@ -308,7 +308,7 @@ impl Engine {
                 if let Some(d) = delay {
                     std::thread::sleep(d);
                 }
-                let _ = tx.send(analyze::plan(&parsed, &schema, &infos));
+                let _ = tx.send(analyze::plan_engine(&parsed, &schema, &infos));
             })
             .context("starting the planner thread")?;
         self.metrics.beat();
@@ -528,6 +528,19 @@ impl Engine {
             RouteKind::Cascade(c) => Some(plan.cascades[c].parent.columns.len()),
             RouteKind::MapChild(c) => Some(plan.cascades[c].child_table.columns.len()),
             RouteKind::All(ti) => plan.table_columns[ti].as_ref().map(Vec::len),
+            RouteKind::UnionAlias(b, a) | RouteKind::UnionGlobal(b, a) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.aliases.get(a))
+                .map(|a| a.table.columns.len()),
+            RouteKind::UnionFull(b, ti) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.table_columns.get(ti))
+                .and_then(|c| c.as_ref())
+                .map(Vec::len),
             RouteKind::Any => None,
         };
         let mismatch =
