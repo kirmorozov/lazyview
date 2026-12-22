@@ -1215,6 +1215,7 @@ impl Engine {
                     &shadow,
                     &mut n.recent,
                     since.as_ref(),
+                    false,
                 )
                 .await
             {

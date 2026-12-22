@@ -1989,6 +1989,94 @@ async fn owed_under_a_late_lock(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
     o.not_given_up("the engine refused the build itself").await
 }
 
+/// A leadership hold during a live aggregate refresh must retry the batch, not turn it into a
+/// whole-view catch-up. The endpoint gates make the order deterministic: the source read is parked
+/// first, then the lock beat is parked until its proof expires, and only then is the read released.
+async fn held_batch_case(ctx: &Arc<Ctx>, tag: &str) -> Result<()> {
+    let ov = [
+        ("LAZYVIEW_LOCK_HEARTBEAT_MS", "1000"),
+        ("LAZYVIEW_LOCK_LEASE_MS", "4000"),
+        // This case exercises the supervised live-refresh path. The unsupervised path has the same
+        // hold-is-an-aborted-refresh rule in `Engine::refresh`.
+        ("LAZYVIEW_SUPERVISOR", "fixed"),
+    ];
+    let Some(mut o) = Owed::start(ctx, tag, None, &ov).await? else {
+        return Ok(());
+    };
+    let log = o.eng.log_path.clone();
+    let builds_before = lines_with(&log, &["live view=o_total"]);
+    let read = "FROM ow";
+    let lock = lock_name(&o.src.name, "test");
+    let parked_before = o.far.parked().len();
+
+    // Park the aggregate's source read before the lock loses a beat. The insert is the batch that
+    // must remain owed until the lock is confirmed again.
+    o.far.hold(read);
+    let at = o.write().await?;
+    wait_until(
+        "the aggregate read to be parked with its batch",
+        t_ready(),
+        || {
+            let parked = o.far.parked();
+            let found = parked.iter().skip(parked_before).any(|s| s.contains(read));
+            async move { Ok(found) }
+        },
+    )
+    .await?;
+
+    // Now park the lock's own statements. The read stays parked while the beat fails and the gate
+    // closes; releasing it afterwards makes the write meet the closed gate, not a target outage.
+    o.far.hold_also(&lock);
+    wait_until(
+        "the leadership gate to close while the batch is pending",
+        t_ready(),
+        || {
+            let log = log.clone();
+            async move { Ok(lines_with(&log, &["holding every write gate"]) > 0) }
+        },
+    )
+    .await?;
+    o.far.let_go(read);
+    wait_until("the pending aggregate write to be held", t_ready(), || {
+        let log = log.clone();
+        async move {
+            Ok(lines_with(
+                &log,
+                &["write held by the leadership lock", "view=o_total "],
+            ) > 0)
+        }
+    })
+    .await?;
+
+    // Re-confirm the lock, then require the held batch to land without another streamed build.
+    o.far.let_go(&lock);
+    wait_until("the lock to be confirmed again", t_ready(), || {
+        let log = log.clone();
+        async move {
+            Ok(lines_with(
+                &log,
+                &["session re-opened, the lock and epoch confirmed"],
+            ) > 0)
+        }
+    })
+    .await?;
+    o.eng.wait_applied(&at, t_catchup()).await?;
+    o.verify("after the leadership-held batch").await?;
+    let n = scalar_i64(&mut o.c, "SELECT n FROM o_total").await?;
+    let s = scalar_i64(&mut o.c, "SELECT s FROM o_total").await?;
+    ensure!(
+        (n, s) == (3, 15),
+        "the held batch did not land exactly: o_total has n={n}, s={s}, expected 3 and 15"
+    );
+    let builds_after = lines_with(&log, &["live view=o_total"]);
+    ensure!(
+        builds_after == builds_before,
+        "a leadership-held batch became a whole-view catch-up: live view=o_total {builds_before} -> {builds_after}"
+    );
+    o.c.disconnect().await.ok();
+    o.eng.stop().await
+}
+
 /// Whether the last word of the engine on its leadership lock is that it waits for it.
 fn lock_in_doubt(log: &std::path::Path) -> bool {
     let text = std::fs::read_to_string(log).unwrap_or_default();
@@ -2160,6 +2248,16 @@ fn sup_an_attempt_the_engine_refused_gives_no_view_up() {
     let name = "sup_an_attempt_the_engine_refused_gives_no_view_up";
     scenario(name, |ctx| async move {
         owed_under_a_late_lock(&ctx, "sup_owed_lock").await
+    });
+}
+
+/// A write held by the leadership lock stays a buffered batch and is written after re-confirmation;
+/// it must not become a second whole-view catch-up of the single-row view.
+#[test]
+fn sup_a_held_batch_retries_without_a_catch_up_build() {
+    let name = "sup_a_held_batch_retries_without_a_catch_up_build";
+    scenario(name, |ctx| async move {
+        held_batch_case(&ctx, "sup_held_batch").await
     });
 }
 
