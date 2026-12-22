@@ -250,7 +250,11 @@ impl Engine {
                 infos.insert(t, info);
             }
         }
+        // The server's reading of the statement is compared with the analyzer's once the plan
+        // stands (`check_reading`): the tables it read are kept for that check.
+        let read = infos.clone();
         let plan = self.plan_bounded(definition, &parsed, infos).await?;
+        self.check_reading(&parsed, &read).await?;
         // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
         let mut reasons: Vec<String> = plan
             .cascades
@@ -280,6 +284,48 @@ impl Engine {
             warn!(view = %plan.name, reasons = %reasons.join("; "), "reads a child of a cascading foreign key whose units cannot be derived from the parent; parent deletes/updates trigger an online rebuild");
         }
         Ok(plan)
+    }
+
+    /// The server's reading of definition `parsed` against the analyzer's
+    /// ([`crate::analyzer::validate`]): the same base tables and as many output columns. A misread
+    /// would otherwise build a silently wrong view. One catalog read per plan, at setup, never per
+    /// event; on the writer session like the probe, its DDL being a `CREATE VIEW` read back.
+    /// A text the server shows that the parser cannot read is not compared.
+    pub(super) async fn check_reading(
+        &mut self,
+        parsed: &analyze::ParsedDef,
+        tables: &HashMap<TableRef, Arc<TableInfo>>,
+    ) -> Result<()> {
+        if self.stream_is_postgres() {
+            return Ok(());
+        }
+        let schema = self.schema.clone();
+        let text = match self.stream_role().server_reading(&schema, parsed).await? {
+            Ok(text) => text,
+            Err(why) => {
+                let version = &self.server_version;
+                warn!(view = %parsed.name, %version, "definition read check not run: {why}");
+                return Ok(());
+            }
+        };
+        let version = &self.server_version;
+        match crate::analyzer::validate(parsed, &text, &schema, tables) {
+            Ok(true) => info!(view = %parsed.name, %version, "definition read check: same reading"),
+            Ok(false) => warn!(
+                view = %parsed.name,
+                %version,
+                server = %text,
+                "definition read check: the server's text is not readable"
+            ),
+            Err(e) => warn!(
+                view = %parsed.name,
+                %version,
+                server = %text,
+                written = %parsed.query_sql,
+                "definition read check: {e:#}"
+            ),
+        }
+        Ok(())
     }
 
     /// Plans off the loop's thread, within `LAZYVIEW_PLAN_TIMEOUT_MS`: a definition that plans

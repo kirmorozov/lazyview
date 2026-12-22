@@ -12,7 +12,7 @@ use mysql_async::prelude::*;
 use mysql_async::{BinaryProtocol, Conn, QueryResult, Row, Value};
 
 use crate::accumulate::{UnitChunk, UnitKind};
-use crate::analyze::{quote_ident as q, Mode, ViewPlan};
+use crate::analyze::{quote_ident as q, Mode, ParsedDef, ViewPlan};
 use crate::datum::{Datum, Key};
 use crate::metrics::Metrics;
 use crate::target::Kind;
@@ -514,6 +514,59 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
         )
         .collect();
     Ok(cols)
+}
+
+/// The server's own reading of a definition, for [`crate::analyzer::validate`]: a view created
+/// from the statement as written (its column list included), its `VIEW_DEFINITION` read back, the
+/// view dropped. One catalog read per plan of a definition, at setup, never per event. The view's
+/// name is not the [`probe`]'s, so a build's probe and this read never take each other's view.
+/// `Ok(Err(why))`: the server answered without a text to compare (it refused the statement or
+/// a grant, or it showed no text); a connection that failed is an `Err` like any other read.
+pub async fn server_reading(
+    src: &mut Conn,
+    src_schema: &str,
+    def: &ParsedDef,
+) -> Result<std::result::Result<String, String>> {
+    let view = format!("_lv_probe_{}_def", def.hash);
+    let columns = if def.columns.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = def.columns.iter().map(|c| q(c)).collect();
+        format!(" ({})", names.join(", "))
+    };
+    let create = format!(
+        "CREATE OR REPLACE VIEW {}.{}{columns} AS {}",
+        q(src_schema),
+        q(&view),
+        def.query_sql
+    );
+    match src.query_drop(create).await {
+        Ok(()) => {}
+        Err(mysql_async::Error::Server(e)) => {
+            return Ok(Err(format!(
+                "the server refuses `CREATE VIEW {view}` from the statement as written: {e}"
+            )))
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let text: Result<Option<Option<String>>> = src
+        .exec_first(
+            "SELECT CAST(VIEW_DEFINITION AS CHAR) FROM information_schema.VIEWS \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (src_schema, &view),
+        )
+        .await
+        .map_err(Into::into);
+    src.query_drop(format!(
+        "DROP VIEW IF EXISTS {}.{}",
+        q(src_schema),
+        q(&view)
+    ))
+    .await?;
+    Ok(text?
+        .flatten()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| format!("the server shows no `VIEW_DEFINITION` for `{view}`")))
 }
 
 /// The pure layout computation of [`probe`]: derive the [`Layout`] from the columns

@@ -230,7 +230,11 @@ fn validate_against_the_canonical_definition() {
             "select `d`.`id` AS `id` from (select `db`.`orders`.`id` AS `id` from `db`.`orders`) `d` where exists(select 1 from `db`.`customers` `c` where (`c`.`id` = `d`.`id`))",
         ),
     ] {
-        assert!(check(sql, canonical).is_ok(), "{sql}: {:?}", check(sql, canonical));
+        assert!(
+            matches!(check(sql, canonical), Ok(true)),
+            "{sql}: {:?}",
+            check(sql, canonical)
+        );
     }
     let e = check(
         "SELECT id FROM orders",
@@ -250,5 +254,8 @@ fn validate_against_the_canonical_definition() {
     .to_string();
     assert!(e.contains("1 columns where lazyview reads 2"), "{e}");
     // Unreadable printing: not checked.
-    assert!(check("SELECT id FROM orders", "select ??? garbage").is_ok());
+    assert!(matches!(
+        check("SELECT id FROM orders", "select ??? garbage"),
+        Ok(false)
+    ));
 }
