@@ -188,7 +188,7 @@ struct OwnRead {
     /// The keys flushes looked up while the target was behind, so without asking it. They are looked
     /// up again when it is back ([`Engine::lag_end`]). Never more than the target's own share of the
     /// lag budget ([`lag::hand_kept_keys`]).
-    keys: ViewDirty,
+    keys: lag::KeptKeys,
 }
 
 struct Lag {
@@ -255,6 +255,10 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// The refreshes this entry was handed by reference since its sets were last read
+    /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
+    /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
+    fed: lag::Unfolded,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by

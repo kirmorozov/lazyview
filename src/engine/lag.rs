@@ -1,10 +1,11 @@
 //! lag and floors: what each target still owes, what the saved position may not pass, and what a set write costs.
-use crate::accumulate::{extend_partial, KeySet, UnitSet, ViewDirty};
+use crate::accumulate::{extend_partial, extend_partial_from, KeySet, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::config::LagOverBudget;
+use crate::datum::{Datum, Key};
 use crate::engine::connect::connect_retry_delay;
-use crate::engine::flush::{buffer_bytes, units_bytes};
+use crate::engine::flush::units_bytes;
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::{
@@ -101,7 +102,7 @@ impl Version {
     /// The estimated bytes of the keys kept for target `t` beside its [`Lag`] entry
     /// ([`OwnRead::keys`]).
     pub(super) fn own_key_bytes(&self, t: &str) -> usize {
-        self.own_reads.get(t).map_or(0, |o| buffer_bytes(&o.keys))
+        self.own_reads.get(t).map_or(0, |o| o.keys.bytes())
     }
 
     /// A position right after every catalog read its plan's table definitions come from (the
@@ -118,9 +119,80 @@ impl Version {
 }
 
 impl Lag {
+    /// Hands this entry one refresh it was not written by, by reference ([`hand_kept_keys`]): as #214's
+    /// re-fed marks, and where `owed` as its debt too. Cost: an `Arc` clone, a push and two adds.
+    fn feed(&mut self, f: &Arc<Fed>, owed: bool) {
+        self.fed.posted_bytes += f.bytes;
+        if owed {
+            self.fed.owed_bytes += f.bytes;
+        }
+        self.fed.refreshes.push((Arc::clone(f), owed));
+    }
+
+    /// Copies the refreshes this entry was handed by reference ([`Lag::fed`]) into its own sets, so
+    /// `units`, `partial`, `posted` and `posted_partial` hold all it is owed. Called before any of them
+    /// is read, or changed other than by a union, so the entry means what it would if each refresh had
+    /// been copied in when it was handed over.
+    ///
+    /// Cost: per refresh held, its keys copied into each of the two sets it counts for, and for the
+    /// last holder of a refresh one of the two copies is a move. Paid where the sets are read: by
+    /// the claim of the target's retry, which writes those keys anyway, by the bound's decision, by
+    /// the fold of a retry, or early by [`hand_kept_keys`] once a share is passed. Nothing when the
+    /// entry holds none.
+    pub(super) fn settle(&mut self) {
+        self.fold(true);
+    }
+
+    /// [`Self::settle`]; with `posted` false, only into the debt: the re-fed marks are about to be
+    /// cleared ([`Self::clear_posted`]), and copying into them would be thrown away.
+    fn fold(&mut self, posted: bool) {
+        for (f, owed) in std::mem::take(&mut self.fed).refreshes {
+            if !(owed || posted) {
+                continue;
+            }
+            match Arc::try_unwrap(f) {
+                // The last holder: one of the sets it counts for takes the keys themselves.
+                Ok(Fed { units, partial, .. }) => {
+                    if owed && posted {
+                        copy_units(&mut self.posted, &mut self.posted_partial, &units, &partial);
+                    }
+                    let (u, p) = if owed {
+                        (&mut self.units, &mut self.partial)
+                    } else {
+                        (&mut self.posted, &mut self.posted_partial)
+                    };
+                    u.extend(units);
+                    extend_partial(p, partial);
+                }
+                Err(f) => {
+                    if posted {
+                        copy_units(
+                            &mut self.posted,
+                            &mut self.posted_partial,
+                            &f.units,
+                            &f.partial,
+                        );
+                    }
+                    if owed {
+                        copy_units(&mut self.units, &mut self.partial, &f.units, &f.partial);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The ids this entry is owed, from the sizes of its sets and of the refreshes it holds by
+    /// reference (so, until [`Self::settle`], an id in two of them counts twice). For the state line.
+    pub(super) fn owed_len(&self) -> usize {
+        let ids = |u: &UnitSet, p: &[UnitSet]| u.len() + p.iter().map(UnitSet::len).sum::<usize>();
+        let fed = self.fed.refreshes.iter().filter(|(_, owed)| *owed);
+        ids(&self.units, &self.partial) + fed.map(|(f, _)| ids(&f.units, &f.partial)).sum::<usize>()
+    }
+
     /// Forgets the re-fed-since-claim marks: the retry starting now reads the sources from
     /// here on, so it writes everything fed until now; later feeds post again (`note_refresh`).
     pub(super) fn clear_posted(&mut self) {
+        self.fold(false);
         self.posted = UnitSet::default();
         self.posted_partial = Vec::new();
         self.posted_all = false;
@@ -129,6 +201,7 @@ impl Lag {
     /// What this target is owed is the whole view from here on, and no list of keys beside it: the
     /// streamed build that pays it ([`Engine::lag_build`]) writes every row.
     pub(super) fn owe_whole_view(&mut self) {
+        self.fed = Unfolded::default();
         self.units = UnitSet::default();
         self.partial.clear();
         self.clear_posted();
@@ -157,6 +230,7 @@ impl Lag {
         if !self.all {
             return None;
         }
+        self.settle();
         // The fill covered the whole view, so the key-side shed is no longer a live decision: if this
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
@@ -202,6 +276,7 @@ impl Lag {
     /// A whole-view debt recorded meanwhile is a build's to pay, and a retry that wrote nothing has not
     /// shown that the target answers.
     fn wants_a_retry_after(&self, units: &UnitSet, partial: &[UnitSet]) -> bool {
+        debug_assert!(self.fed.refreshes.is_empty(), "settled by `lag_subtract`");
         let wrote = units_bytes(units, partial);
         self.all || wrote == 0 || units_bytes(&self.units, &self.partial) < wrote
     }
@@ -306,6 +381,50 @@ pub(super) fn lag_retry_due(now: Instant, slots: &[Slot]) -> Vec<usize> {
         .collect()
 }
 
+/// The keys [`keep_looked_up`] keeps for one target ([`OwnRead::keys`]): the three kinds a refresh
+/// looks up in the materialized rows, each in a hashed set, so a key is compared with those kept in
+/// one lookup however many there are (guard R3). They become a change buffer again only when the
+/// target is back and they are looked up with it asked ([`Self::into_dirty`], [`Engine::lag_end`]).
+#[derive(Default)]
+pub(super) struct KeptKeys {
+    /// Per alias: the old keys of an alias with a lineage key ([`ViewDirty::images`]).
+    images: Vec<KeySet>,
+    /// [`ViewDirty::marks`].
+    marks: HashSet<(usize, Datum), foldhash::fast::RandomState>,
+    /// [`ViewDirty::name_pending`].
+    name_pending: HashSet<(usize, Key), foldhash::fast::RandomState>,
+}
+
+impl KeptKeys {
+    /// How many keys are kept, from the sizes of the sets: one read per alias, no walk.
+    pub(super) fn key_count(&self) -> usize {
+        self.images.iter().map(HashSet::len).sum::<usize>()
+            + self.marks.len()
+            + self.name_pending.len()
+    }
+
+    /// Their estimated bytes, at [`KEY_BYTES`] a key as `buffer_bytes` counts those of a buffer.
+    pub(super) fn bytes(&self) -> usize {
+        self.key_count() * KEY_BYTES
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.key_count() == 0
+    }
+
+    /// The keys as a change buffer, to be looked up again: once per retry that brings the target
+    /// back, the sets moved and the marks and named keys pushed into their lists, one push each.
+    pub(super) fn into_dirty(self) -> ViewDirty {
+        ViewDirty {
+            images: self.images,
+            marks: self.marks.into_iter().collect(),
+            name_pending: self.name_pending.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Keeps what a refresh looked up without asking a target that answers for its own rows
 /// ([`OwnRead::keys`]): the old keys of the aliases with a lineage key, and the two other kinds that
 /// are looked up in the materialized rows. A key of any other alias is joined with the source.
@@ -314,17 +433,19 @@ pub(super) fn lag_retry_due(now: Instant, slots: &[Slot]) -> Vec<usize> {
 /// ([`crate::mem::MemoryBudget::lag_target_bytes`]). `false`: the next key would pass it. Nothing more
 /// is copied, and the caller owes the target the whole view instead ([`Engine::lag_shed_to_build`]).
 ///
-/// Cost (guard R3), per refresh: one lookup in the kept set per key looked up, and a copy of a key only
-/// the first time it is kept. What is held is known from the sizes of the sets, without a walk. A mark
-/// or a named parent key is compared with the kept ones one by one, as in every [`ViewDirty`].
+/// Cost (guard R3), per refresh and per target it keeps keys for: one lookup in a hashed set of the
+/// kept ones per key looked up, for each of the three kinds ([`KeptKeys`]), and a copy of a key only
+/// the first time it is kept. What is held is read from the sizes of the sets, one per alias of the
+/// plan, with no walk. The keys looked up are the refresh's own, each one it looked up on the targets
+/// it asked; what is kept, and so copied, stops at the share.
 fn keep_looked_up(o: &mut OwnRead, plan: &ViewPlan, looked_up: &ViewDirty, budget: usize) -> bool {
-    let mut room = budget.saturating_sub(buffer_bytes(&o.keys)) / KEY_BYTES;
+    let keys = &mut o.keys;
+    let mut room = budget.saturating_sub(keys.bytes()) / KEY_BYTES;
     let mut fits = || {
         let fits = room > 0;
         room = room.saturating_sub(1);
         fits
     };
-    let keys = &mut o.keys;
     if keys.images.len() < plan.aliases.len() {
         keys.images.resize(plan.aliases.len(), KeySet::default());
     }
@@ -341,22 +462,74 @@ fn keep_looked_up(o: &mut OwnRead, plan: &ViewPlan, looked_up: &ViewDirty, budge
         }
     }
     for m in &looked_up.marks {
+        #[cfg(test)]
+        crate::metrics::work::kept_ask();
         if !keys.marks.contains(m) {
             if !fits() {
                 return false;
             }
-            keys.marks.push(m.clone());
+            keys.marks.insert(m.clone());
         }
     }
     for n in &looked_up.name_pending {
+        #[cfg(test)]
+        crate::metrics::work::kept_ask();
         if !keys.name_pending.contains(n) {
             if !fits() {
                 return false;
             }
-            keys.name_pending.push(n.clone());
+            keys.name_pending.insert(n.clone());
         }
     }
     true
+}
+
+/// One refresh's unit sets, kept ONCE for every behind target it went past ([`hand_kept_keys`], #910
+/// guard R3): each holds an `Arc` of them ([`Lag::fed`]) until it reads its sets ([`Lag::settle`]).
+pub(super) struct Fed {
+    units: UnitSet,
+    partial: Vec<UnitSet>,
+    /// [`units_bytes`] of the two, taken once when they are moved in.
+    bytes: usize,
+}
+
+impl Fed {
+    /// Moves a refresh's sets into one to share: no copy, and the size from the lengths of the sets.
+    fn moved(units: &mut UnitSet, partial: &mut Vec<UnitSet>) -> Arc<Fed> {
+        let (units, partial) = (std::mem::take(units), std::mem::take(partial));
+        let bytes = units_bytes(&units, &partial);
+        Arc::new(Fed {
+            units,
+            partial,
+            bytes,
+        })
+    }
+}
+
+/// The refreshes a behind target was handed by reference and has not copied into its own sets yet
+/// ([`Lag::fed`]), each with whether it counts for the debt as well as for #214's marks.
+#[derive(Default)]
+pub(super) struct Unfolded {
+    refreshes: Vec<(Arc<Fed>, bool)>,
+    /// What they count for at their sizes, summed: as the debt, and as the marks.
+    owed_bytes: usize,
+    posted_bytes: usize,
+}
+
+/// Adds `units` and `partial`, which stay where they are, to a behind target's own sets: a copy of
+/// each key they did not hold.
+fn copy_units(
+    into: &mut UnitSet,
+    into_partial: &mut Vec<UnitSet>,
+    units: &UnitSet,
+    partial: &[UnitSet],
+) {
+    #[cfg(test)]
+    crate::metrics::work::unit_copies(
+        units.len() + partial.iter().map(UnitSet::len).sum::<usize>(),
+    );
+    into.extend_from(units);
+    extend_partial_from(into_partial, partial);
 }
 
 /// Hands the units of a refresh to the targets of that view that were not written to: the ones the
@@ -378,15 +551,29 @@ fn keep_looked_up(o: &mut OwnRead, plan: &ViewPlan, looked_up: &ViewDirty, budge
 /// Returns the targets whose looked-up keys no longer fit `budget` ([`keep_looked_up`]): the caller
 /// sheds them in this same call, so no target ever holds more of these keys than its own share.
 ///
-/// Cost (guard R3), per refresh and per target it did not write: a copy of the refresh's units, and for
-/// a target that answers for its own rows what [`keep_looked_up`] costs. Nothing per event.
+/// The refresh's units are not copied per target (#910, guard R3): they are moved out of `r`, once,
+/// into one shared [`Fed`], and each entry is handed a reference to it ([`Lag::feed`]), for its debt
+/// and its re-fed marks alike. An entry copies them into its own sets where those are read
+/// ([`Lag::settle`]), so the caller counts them before this call (the view's statistics do).
+///
+/// Cost (guard R3), per refresh: the refresh's unit sets moved into one shared [`Fed`], no copy, and
+/// their size read from the lengths of the sets (two per set of the plan's partial units). Then per
+/// target it did not write (targets of the view, fixed by its definition): two map lookups, an `Arc`
+/// clone, a push and three adds, and for a target that answers for its own rows what
+/// [`keep_looked_up`] costs. None of that grows with the refresh's sets. One step keeps the measure
+/// honest: a target whose refreshes held by reference count for more than `budget`, its own share,
+/// copies them in at once ([`Lag::settle`]): at most one share and one refresh, once per share's worth
+/// handed, so what the bound and the gauge read ([`lag_entry_held`]) never runs ahead of what the
+/// target holds by more than that.
 pub(super) fn hand_kept_keys(
     l: &mut Version,
-    r: &Refreshed,
+    r: &mut Refreshed,
     lagging: &[String],
     budget: usize,
 ) -> Vec<String> {
     let mut over = Vec::new();
+    let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty);
+    let mut fed: Option<Arc<Fed>> = None;
     for t in r.failed.iter().map(|(t, _)| t).chain(lagging) {
         let Some(g) = l.lag.get_mut(t) else {
             continue;
@@ -399,24 +586,28 @@ pub(super) fn hand_kept_keys(
         // from its sources and that is what pays it, so the debt stays empty and the byte share it
         // passed is not re-decided every flush. The #214 marks below still go in — a feed that lands
         // after the fill's read started must stay owed, or the swap loses the row.
-        if !(g.keys_shed || g.all) {
+        let owed = !(g.keys_shed || g.all);
+        if owed {
             if let Some(o) = l.own_reads.get_mut(t) {
                 if !keep_looked_up(o, &l.plan, &r.looked_up, budget) {
                     over.push(t.clone());
                     continue;
                 }
             }
-            g.units.extend(r.units.clone());
-            extend_partial(&mut g.partial, r.partial.clone());
             g.all |= r.all;
         }
         // #214: this target's retry may be claimed and running detached, and its write can predate
         // this refresh; post the same sets so the fold of that claim keeps them owed. The marks
         // OVERLAP the debt by construction, which is why [`Engine::lag_held_bytes`] takes the larger
         // of the two per entry and never their sum.
-        g.posted.extend(r.units.clone());
-        extend_partial(&mut g.posted_partial, r.partial.clone());
         g.posted_all |= r.all;
+        if carried {
+            let f = fed.get_or_insert_with(|| Fed::moved(&mut r.units, &mut r.partial));
+            g.feed(f, owed);
+            if g.fed.posted_bytes > budget {
+                g.settle();
+            }
+        }
     }
     over
 }
@@ -469,6 +660,7 @@ pub(super) fn owe_excluded_target(
         posted: UnitSet::default(),
         posted_partial: Vec::new(),
         posted_all: false,
+        fed: Default::default(),
         held_since: now,
         last_try: false,
         shed: false,
@@ -510,8 +702,14 @@ pub(super) fn owe_excluded_target(
 /// issue #335 measured: four key-set entries were put to the bound and drained while `w_union_kinds`'
 /// `all` entry held the reported position at `binlog.000003:817443` for the life of the process.
 /// A whole-view debt is never *free*: it costs at least one key set's worth of estimate.
+///
+/// The refreshes it holds by reference ([`Lag::fed`]) count at their sizes, so a key in two of them
+/// counts twice until [`Lag::settle`]: [`hand_kept_keys`] keeps that within one share and one refresh,
+/// and the bound's decisions settle the entry before they ask. Cost: the lengths of the sets, two per
+/// set of the plan's partial units, and two adds; no walk.
 pub(super) fn lag_entry_held(g: &Lag) -> usize {
-    units_bytes(&g.units, &g.partial).max(units_bytes(&g.posted, &g.posted_partial))
+    (units_bytes(&g.units, &g.partial) + g.fed.owed_bytes)
+        .max(units_bytes(&g.posted, &g.posted_partial) + g.fed.posted_bytes)
         + (g.all as usize + g.posted_all as usize) * INT_KEY_BYTES
 }
 
@@ -1545,6 +1743,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    fed: Default::default(),
                 };
                 l.lag.entry(t).or_insert(seed);
             }
@@ -1588,6 +1787,12 @@ impl Engine {
             } else {
                 None
             };
+            // The snapshot below copies the sets, so what was handed by reference goes in first.
+            if kept.is_none() {
+                if let Some(g) = l.lag.get_mut(&t) {
+                    g.settle();
+                }
+            }
             let Some(g) = kept.as_ref().or_else(|| l.lag.get(&t)) else {
                 continue;
             };
@@ -1660,6 +1865,18 @@ impl Engine {
     /// ([`hand_kept_keys`]). Decided there, not when a retry ends as for the owed units: until a retry
     /// ends nothing else bounds what every flush adds. A retry under way is not disturbed: its fold
     /// leaves a whole-view debt owed ([`Self::lag_subtract`]).
+    ///
+    /// Cost (guard R3), per refresh, nothing per event, and only for the targets in `over`: none in the
+    /// usual case, at most the view's targets (fixed by its definition), and each once per hold — the
+    /// shed sets `keys_shed`, after which [`hand_kept_keys`] keeps nothing for the target and never
+    /// names it again until its build lands. Per such target: one removal from and one insertion into
+    /// the version's lag map (the name moves back, no allocation); the bytes it held, for the WARN
+    /// line, from the sizes of its sets ([`lag_entry_held`]: two lengths per set of the plan's partial
+    /// units and two running sums; [`Version::own_key_bytes`]: one length per alias), with no walk
+    /// over a key; and [`Self::lag_shed_to_build`]: one removal from `own_reads`, the drop of the keys
+    /// kept there and of the entry's own sets and references ([`Lag::owe_whole_view`]), which frees
+    /// what the target alone held and nothing else, one counter add and one WARN line. No query, no
+    /// copy of a key.
     pub(super) fn lag_shed_kept(&mut self, i: usize, name: &str, over: Vec<String>) {
         for t in over {
             let Some(l) = self.slots[i].live.as_mut() else {
@@ -1702,6 +1919,7 @@ impl Engine {
         g.posted = UnitSet::default();
         g.posted_partial = Vec::new();
         g.posted_all = false;
+        g.fed = Unfolded::default();
         g.shed = true;
         if held > 0 {
             Metrics::add(&self.metrics.lag_targets_released, 1);
@@ -1753,6 +1971,7 @@ impl Engine {
         claimed_partial: &[UnitSet],
         claimed_all: bool,
     ) -> bool {
+        g.settle();
         for v in claimed_units.ints.to_sorted_vec() {
             g.units.ints.remove(v);
         }
@@ -1828,6 +2047,7 @@ impl Engine {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            fed: Default::default(),
             held_since: Instant::now(),
             last_try: false,
             shed: false,
@@ -1992,8 +2212,12 @@ impl Engine {
                 if let Some(l) = self.slots[i].live.as_mut() {
                     // #811: the flushes it missed looked their keys up without it. Looked up again
                     // now that it is asked, they name what only its own read brought in.
+                    // Into the kept keys and not the other way round: `merge` adds marks one at a
+                    // time after a scan of those it holds, and `back` holds units only.
                     if let Some(o) = l.own_reads.get_mut(&t) {
-                        back.merge(std::mem::take(&mut o.keys));
+                        let mut kept = std::mem::take(&mut o.keys).into_dirty();
+                        kept.merge(back);
+                        back = kept;
                     }
                     if !back.is_empty() {
                         l.take_back(back, Some(g.since.clone()));
@@ -2084,6 +2308,7 @@ impl Engine {
                 // decide, and asking again per retry would log the same shed once per flush while
                 // `note_refresh` refills the sets behind us.
                 if !g.shed && !g.keys_shed && !g.all && !g.posted_all {
+                    g.settle();
                     let live = self.slots[i].live.as_ref();
                     let held = lag_entry_held(&g) + live.map_or(0, |l| l.own_key_bytes(&t));
                     let action = self.dedup.lag_overflow(
@@ -3090,6 +3315,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            fed: Default::default(),
         }
     }
 
@@ -3758,6 +3984,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all,
+            fed: Default::default(),
         };
         assert_eq!(
             lag_entry_held(&entry(false, false)),
@@ -3826,6 +4053,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                fed: Default::default(),
             },
         );
         l.lag.insert(
@@ -3849,6 +4077,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: true,
+                fed: Default::default(),
             },
         );
         // And one that was emptied: it pins nothing, holds nothing, and must not appear.
@@ -3873,6 +4102,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                fed: Default::default(),
             },
         );
         let slots = [slot(Some(l), None)];
@@ -3954,6 +4184,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            fed: Default::default(),
         };
         l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its debt
         l.lag.insert("t2".to_string(), entry(false)); // still owed its catch-up
@@ -4073,10 +4304,11 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            fed: Default::default(),
         };
         l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its keys
         l.lag.insert("t2".to_string(), entry(false)); // still owed what it missed
-        let r = Refreshed {
+        let mut r = Refreshed {
             units: units.clone(),
             partial: vec![units.clone()],
             all: true,
@@ -4085,7 +4317,7 @@ pub(super) mod tests {
         };
         hand_kept_keys(
             &mut l,
-            &r,
+            &mut r,
             &["t2".to_string(), "t9".to_string()],
             usize::MAX,
         );
@@ -4098,7 +4330,8 @@ pub(super) mod tests {
             g.partial.len(),
             g.all
         );
-        let g = &l.lag["t2"];
+        let g = l.lag.get_mut("t2").expect("still owed");
+        g.settle();
         assert_eq!(
             units_bytes(&g.units, &g.partial),
             units_bytes(&units, &[units.clone()]),
@@ -4142,12 +4375,12 @@ pub(super) mod tests {
         for set in &mut looked_up.images {
             set.insert(vec![crate::datum::Datum::Int(900)].into());
         }
-        let r = Refreshed {
+        let mut r = Refreshed {
             looked_up,
             ..Default::default()
         };
         let lagging = ["own", "flushed", "whole"].map(String::from);
-        let over = hand_kept_keys(&mut l, &r, &lagging, KEY_BYTES);
+        let over = hand_kept_keys(&mut l, &mut r, &lagging, KEY_BYTES);
         assert!(over.is_empty(), "one key fits a share of one key");
         let keys = &l.own_reads["own"].keys;
         assert_eq!(keys.images[k].len(), 1, "the key its own rows may answer");
@@ -4193,11 +4426,11 @@ pub(super) mod tests {
             l.left_unanswered(&asked, &out);
             let mut looked_up = ViewDirty::for_aliases(p.aliases.len());
             looked_up.images[k].insert(vec![crate::datum::Datum::Int(900)].into());
-            let r = Refreshed {
+            let mut r = Refreshed {
                 looked_up,
                 ..Default::default()
             };
-            hand_kept_keys(&mut l, &r, &out, usize::MAX);
+            hand_kept_keys(&mut l, &mut r, &out, usize::MAX);
             let o = l.own_reads.get("out");
             o.map(|o| (o.landed, o.keys.images[k].len()))
         };
@@ -4207,8 +4440,10 @@ pub(super) mod tests {
     }
 
     /// #910, guard R3: what a refresh looked up is copied for every target it left out, so the copies
-    /// are bounded by each target's own share and not by the refresh. The same run at 1 000 and 10 000
-    /// keys, the keys compared and the bytes held counted:
+    /// are bounded by each target's own share and not by the refresh, and each key costs one lookup in
+    /// what is kept, for each of the three kinds kept (a lineage key's old keys, the marks, the named
+    /// parent keys). The same run at 1 000 and 10 000 keys of each kind, the keys compared with those
+    /// kept and the bytes held counted:
     ///
     /// * inside the share every key is compared once per refresh, at both sizes, and kept once: the
     ///   second refresh with the same keys adds nothing;
@@ -4222,8 +4457,22 @@ pub(super) mod tests {
         let p = Arc::new(plan(join));
         let k = p.lineage[0].alias;
         let out = ["a", "b", "c"].map(String::from);
+        // `size` looked-up keys of one kind: 0 the lineage key's old keys, 1 marks, 2 named keys.
+        let looked_up = |kind: usize, size: usize| {
+            let mut d = ViewDirty::for_aliases(p.aliases.len());
+            for i in 0..size as i64 {
+                match kind {
+                    0 => {
+                        d.images[k].insert(vec![Datum::Int(i)].into());
+                    }
+                    1 => d.marks.push((0, Datum::Int(i))),
+                    _ => d.name_pending.push((0, vec![Datum::Int(i)].into())),
+                }
+            }
+            d
+        };
         // (keys compared, bytes held per target, targets past their share) after two equal refreshes.
-        let run = |size: usize, budget: usize| {
+        let run = |kind: usize, size: usize, budget: usize| {
             let mut l = live(&p, false, None);
             let nothing = RoundDebt::Units {
                 units: &UnitSet::default(),
@@ -4236,38 +4485,140 @@ pub(super) mod tests {
             }
             l.reads_alone("own");
             l.left_unanswered(&["own".to_string()], &out);
-            let mut looked_up = ViewDirty::for_aliases(p.aliases.len());
-            for i in 0..size {
-                looked_up.images[k].insert(vec![crate::datum::Datum::Int(i as i64)].into());
-            }
-            let r = Refreshed {
-                looked_up,
+            let mut r = Refreshed {
+                looked_up: looked_up(kind, size),
                 ..Default::default()
             };
             crate::metrics::work::take_kept_asks();
-            hand_kept_keys(&mut l, &r, &out, budget);
-            let over = hand_kept_keys(&mut l, &r, &out, budget);
+            hand_kept_keys(&mut l, &mut r, &out, budget);
+            let over = hand_kept_keys(&mut l, &mut r, &out, budget);
             let asks = crate::metrics::work::take_kept_asks() as usize;
             let held = out.each_ref().map(|t| l.own_key_bytes(t));
             (asks, held, over.len())
         };
+        for kind in 0..3 {
+            for size in [1_000, 10_000] {
+                assert_eq!(
+                    run(kind, size, size * KEY_BYTES),
+                    (2 * 3 * size, [size * KEY_BYTES; 3], 0),
+                    "kind {kind}: {size} keys inside the share"
+                );
+            }
+            // Each refresh of each target compares the keys kept and the first one that does not fit.
+            for size in [1_000, 10_000] {
+                assert_eq!(
+                    run(kind, size, SHARE * KEY_BYTES),
+                    (2 * 3 * (SHARE + 1), [SHARE * KEY_BYTES; 3], 3),
+                    "kind {kind}: {size} keys past the share"
+                );
+            }
+        }
+    }
+
+    /// #910, guard R3: a refresh hands its units to the targets it went past as ONE shared set, not
+    /// a copy per target. Three behind targets and one owed the whole view, at 1 000 and 10 000 units
+    /// (and as many partial keys), the unit keys copied counted:
+    ///
+    /// * the hand-off copies none, at both sizes: the refresh's sets are moved once and every target
+    ///   is handed a reference;
+    /// * each target is still owed all of them, as its debt and as #214's re-fed marks, and the one
+    ///   owed the whole view only as the marks;
+    /// * the copy into a target's own sets is made where they are read ([`Lag::settle`], its claim):
+    ///   one per target, and none for the last holder, whose sets move.
+    #[test]
+    pub(crate) fn a_refresh_hands_its_units_to_the_targets_it_went_past_without_a_copy_at_any_size()
+    {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let out = ["a", "b", "c", "whole"].map(String::from);
+        // (keys copied at the hand-off, (owed, re-fed) per target, keys copied as they are read).
+        let run = |size: usize| {
+            let mut l = live(&p, false, None);
+            let nothing = RoundDebt::Units {
+                units: &UnitSet::default(),
+                partial: &[],
+                all: false,
+            };
+            let at = pos("binlog.000003", 42);
+            for t in &out {
+                owe_excluded_target(&mut l, t, &nothing, &at, Instant::now());
+            }
+            l.lag.get_mut("whole").expect("just made").owe_whole_view();
+            let mut units = UnitSet::default();
+            for i in 0..size as i64 {
+                units.insert_int(i);
+            }
+            let mut r = Refreshed {
+                units: units.clone(),
+                partial: vec![units],
+                ..Default::default()
+            };
+            crate::metrics::work::take_unit_copies();
+            hand_kept_keys(&mut l, &mut r, &out, usize::MAX);
+            let handed = crate::metrics::work::take_unit_copies() as usize;
+            let ids =
+                |u: &UnitSet, p: &[UnitSet]| u.len() + p.iter().map(UnitSet::len).sum::<usize>();
+            let owed = out.each_ref().map(|t| {
+                let g = l.lag.get_mut(t).expect("still owed");
+                g.settle();
+                (ids(&g.units, &g.partial), ids(&g.posted, &g.posted_partial))
+            });
+            let read = crate::metrics::work::take_unit_copies() as usize;
+            (handed, owed, read)
+        };
         for size in [1_000, 10_000] {
-            let fits = run(size, size * KEY_BYTES);
+            let all = 2 * size;
             assert_eq!(
-                fits,
-                (2 * 3 * size, [size * KEY_BYTES; 3], 0),
-                "{size} keys inside the share"
+                run(size),
+                (
+                    0,
+                    [(all, all), (all, all), (all, all), (0, all)],
+                    3 * 2 * all
+                ),
+                "{size} units"
             );
         }
-        // Each refresh of each target compares the keys kept and the first one that does not fit.
-        for size in [1_000, 10_000] {
-            let past = run(size, SHARE * KEY_BYTES);
-            assert_eq!(
-                past,
-                (2 * 3 * (SHARE + 1), [SHARE * KEY_BYTES; 3], 3),
-                "{size} keys past the share"
-            );
+    }
+
+    /// #910, guard R3: what a behind target holds of refreshes it was handed by reference is counted
+    /// at their size, and the same keys refreshed again count again until they are folded into its
+    /// own sets. A target whose unfolded refreshes pass its share has them folded at the hand-off, so
+    /// the measure the bound and the gauge read ([`lag_entry_held`]) stays within one share and one
+    /// refresh of what it holds: two equal refreshes of one share each measure one share, not two.
+    #[test]
+    pub(crate) fn refreshes_handed_by_reference_are_folded_once_they_pass_the_share() {
+        const SIZE: usize = 100;
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut l = live(&p, false, None);
+        let nothing = RoundDebt::Units {
+            units: &UnitSet::default(),
+            partial: &[],
+            all: false,
+        };
+        owe_excluded_target(
+            &mut l,
+            "a",
+            &nothing,
+            &pos("binlog.000003", 42),
+            Instant::now(),
+        );
+        let out = ["a".to_string()];
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut units = UnitSet::default();
+            for i in 0..SIZE as i64 {
+                units.insert_int(i);
+            }
+            let mut r = Refreshed {
+                units,
+                ..Default::default()
+            };
+            hand_kept_keys(&mut l, &mut r, &out, SIZE * INT_KEY_BYTES);
+            held.push(lag_entry_held(&l.lag["a"]));
         }
+        assert_eq!(held, [SIZE * INT_KEY_BYTES; 2]);
+        let g = l.lag.get_mut("a").expect("still owed");
+        g.settle();
+        assert_eq!((g.units.len(), g.posted.len()), (SIZE, SIZE));
     }
 
     /// The cadence of the bound (R-01): what makes `housekeeping` ask `retry_lag` about a slot. It
@@ -4298,6 +4649,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            fed: Default::default(),
         };
         // A target owed a retry, and one whose retry is still backing off.
         let mut owed = live(&p, false, None);
