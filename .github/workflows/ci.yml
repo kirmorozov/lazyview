@@ -1077,7 +1077,8 @@ jobs:
         run: |
           cargo test --locked --test failover_source -- --test-threads=1 --color never \
             failover_pxc_lease_standby 2>&1 | tee lease-pxc-tests.log
-          grep -q "^test failover_pxc_lease_standby \.\.\. ok$" lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
+          grep -q "^test failover_pxc_lease_standby \.\.\." lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
       # The family runs PXC's default pxc_strict_mode=ENFORCING on purpose; do not relax it to
       # PERMISSIVE. ENFORCING refuses the leadership lock's GET_LOCK with ERROR 1105, and since
       # #569 the engine skips the named lock and holds leadership by the fencing epoch alone
