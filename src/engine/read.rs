@@ -221,9 +221,11 @@ impl Engine {
     /// One timed wait on the read connection for the given position. The transient heal rides
     /// the engine's policy (`heal_src`), as the writer fence's does.
     ///
-    /// Cost: O(1) per completed ask — one lock of `ReadEndpointRefusals`, one counter update, and
-    /// conditional logging bounded to one WARN per streak; no allocation. Held turns return before
-    /// that update and send no statement. This runs at every item boundary through the flush fence.
+    /// Cost at an item boundary while a read endpoint is configured: one bounded server wait (the
+    /// read-position wait statement, at most `bound_ms`), one lock + counter update, and no
+    /// allocation in the successful ask. The endpoint is borrowed from `ReadRole`, never cloned.
+    /// Held turns return before that update and send no statement; error formatting and the hold's
+    /// position `String` are confined to error paths. This runs through the flush fence.
     pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
         // One ask per position per batch window. A wait that comes back failed for this same
         // position cannot be answered sooner by asking again: the reader has not applied more in
@@ -269,7 +271,7 @@ impl Engine {
                 .as_ref()
                 .expect("read barrier asked without a read endpoint");
             (
-                rr.bound.endpoint.clone(),
+                &rr.bound.endpoint,
                 rr.ceil_s(),
                 rr.bound_ms,
                 rr.wsrep,
@@ -280,7 +282,7 @@ impl Engine {
         self.read_asked = true;
         let r = self
             .src
-            .wait_for_read_position(flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
+            .wait_for_read_position(flavor, wsrep, target, ceil_s, endpoint, bound_ms)
             .await;
         if let Some(rr) = self.read_role.as_ref() {
             let asked = note_read_ask(&rr.refused, &r);
