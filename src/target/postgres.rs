@@ -1847,9 +1847,7 @@ impl PgConn {
             )
             .await?;
         rows.iter()
-            .map(|r| -> Result<TableColumn> {
-                Ok(TableColumn::new(r.try_get(0)?, r.try_get(1)?))
-            })
+            .map(|r| -> Result<TableColumn> { Ok(TableColumn::new(r.try_get(0)?, r.try_get(1)?)) })
             .collect()
     }
 
