@@ -483,15 +483,9 @@ impl ViewDirty {
             mine.extend(theirs);
         }
         extend_partial(&mut self.partial, other.partial);
-        for m in other.marks {
-            push_once(&mut self.marks, m);
-        }
-        for h in other.holds {
-            push_once(&mut self.holds, h);
-        }
-        for n in other.name_pending {
-            push_once(&mut self.name_pending, n);
-        }
+        extend_once(&mut self.marks, other.marks);
+        extend_once(&mut self.holds, other.holds);
+        extend_once(&mut self.name_pending, other.name_pending);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.tally.merge_round(&other.tally);
@@ -578,9 +572,63 @@ impl ViewDirty {
     }
 }
 
+#[cfg(test)]
+mod merge_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn visit(n: usize) {
+        VISITED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    pub(super) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
+    }
+}
+
 fn push_once<T: PartialEq>(v: &mut Vec<T>, x: T) {
+    #[cfg(test)]
+    merge_work::visit(v.len());
     if !v.contains(&x) {
         v.push(x);
+    }
+}
+
+/// Appends the values of `other` that are not already in `into`, preserving both orders and
+/// removing duplicates within `other` just as repeated `push_once` calls did.
+///
+/// The membership sets borrow their values, so this moves no key and clones no datum. The linear
+/// passes are expected O(into + other), rather than the quadratic `Vec::contains` scan of a large
+/// held batch; the sets and the keep flags are the merge's only temporary allocations. It runs once
+/// per restored round, never per incoming event.
+fn extend_once<T: Eq + std::hash::Hash>(into: &mut Vec<T>, other: Vec<T>) {
+    if other.is_empty() {
+        return;
+    }
+    let mut existing: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
+    for x in into.iter() {
+        #[cfg(test)]
+        merge_work::visit(1);
+        existing.insert(x);
+    }
+    let mut seen: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
+    let mut keep = Vec::with_capacity(other.len());
+    for x in &other {
+        #[cfg(test)]
+        merge_work::visit(1);
+        keep.push(!existing.contains(x) && seen.insert(x));
+    }
+    drop(existing);
+    drop(seen);
+    for (x, keep) in other.into_iter().zip(keep) {
+        #[cfg(test)]
+        merge_work::visit(1);
+        if keep {
+            into.push(x);
+        }
     }
 }
 
@@ -5538,6 +5586,37 @@ mod tests {
         assert_eq!(c.images.len(), 4);
         assert!(c.images[3].contains(&k88));
         assert_eq!(c.marks.len(), 1);
+
+        let mut a = ViewDirty::for_aliases(1);
+        let mut b = ViewDirty::for_aliases(1);
+        a.marks.push((0, Datum::Int(5)));
+        b.marks
+            .extend([(0, Datum::Int(5)), (0, Datum::Int(6)), (0, Datum::Int(6))]);
+        a.merge(b);
+        assert_eq!(a.marks, vec![(0, Datum::Int(5)), (0, Datum::Int(6))]);
+    }
+
+    /// The held-round merge is counted, not timed: at 1k and 10k distinct marks, each destination
+    /// and incoming element is visited once per pass (3n visits), with no growing `contains` scan.
+    #[test]
+    fn merge_work_is_linear_at_two_sizes() {
+        for n in [1_000usize, 10_000] {
+            let mut a = ViewDirty::for_aliases(1);
+            let mut b = ViewDirty::for_aliases(1);
+            for i in 0..n {
+                a.marks.push((0, Datum::Int(i as i64)));
+                b.marks.push((0, Datum::Int((i + n) as i64)));
+            }
+            merge_work::take();
+            a.merge(b);
+            let visited = merge_work::take();
+            assert_eq!(a.marks.len(), 2 * n, "both rounds survive at {n}");
+            assert_eq!(
+                visited,
+                3 * n as u64,
+                "merge work per incoming mark must stay constant at {n}"
+            );
+        }
     }
 
     /// A global view's one row counts as an id: the first mark_all records it, a repeat

@@ -2040,9 +2040,10 @@ async fn seed_reads(conn: &mut mysql_async::Conn, db: &Db) -> Result<usize> {
 /// 1152 MiB fallback total) the first flavor to seed takes the room, and the others are refused and
 /// run gap-repaired, a correct arm (the whole-view refresh) but not the one this test is about:
 /// CI run 47889134930 kept 0 rows on mysql84 and percona84 and 262147 on mysql80. 1 GiB holds 15
-/// flavors' caches, and it is a ceiling, not an allocation. Every engine of the test passes it,
-/// because the last engine to start sets the pot for every engine of the process.
-const SEED_POS_POT: &[(&str, &str)] = &[("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1073741824")];
+/// flavors' caches, and it is a ceiling, not an allocation. `CASCADE_POT` is the default for every
+/// engine in this binary (`tests/regressions.rs`); this explicit override is the same value, so a
+/// restart cannot change the process-wide budget.
+const SEED_POS_POT: &[(&str, &str)] = CASCADE_POT;
 
 /// Restart gap, where the window ENDS (issue #167; owner 2026-11-26: no source transaction for
 /// the seed): the startup seed of the cascade cache is plain reads and the position that closes
