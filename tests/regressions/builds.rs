@@ -961,3 +961,90 @@ fn reg_failed_first_build_holds_applied() {
         eng.stop().await
     });
 }
+
+/// The definition read check: the engine compares its analyzer's reading of a definition with the
+/// server's own (`analyzer::validate`: the base tables, the output column count) once per plan. A
+/// definition the server reads differently is refused with ONE ERROR naming the difference, nothing
+/// is built for it, and the other views go on. The difference is constructed from a measured rule:
+/// a CTE named like a base table but for the letter case. With `lower_case_table_names = 0` the
+/// MySQL family resolves `orders` to the BASE table, MariaDB to the CTE — and the analyzer reads the
+/// CTE on every flavor. On MariaDB the two readings agree, and the view is built like any other,
+/// with the server's own rows.
+#[test]
+fn reg_definition_read_differently_is_refused() {
+    scenario("reg_read_check", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "r_plain",
+            Kind::Incremental,
+            "SELECT id, status FROM orders",
+        )];
+        let (db, mut eng) = setup(&ctx, "reg_read_check", &[], &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        let cased = "WITH Orders AS (SELECT id FROM customers) SELECT id FROM orders";
+        exec(
+            &mut c,
+            &format!("INSERT INTO _lazyview (name, definition) VALUES ('r_cased', '{cased}')"),
+        )
+        .await?;
+        let mut server: Vec<Vec<Option<String>>> = common::rows(&mut c, cased).await?;
+        server.sort();
+        if ctx.server().is_mariadb() {
+            wait_state(&mut c, &mut eng, "r_cased", "ready", t_ready()).await?;
+            let mut built = common::rows(&mut c, "SELECT id FROM r_cased").await?;
+            built.sort();
+            ensure!(
+                built == server,
+                "r_cased: built {built:?}, the server reads {server:?}"
+            );
+        } else {
+            let want = format!(
+                "the server reads tables `{0}`.`orders` where lazyview reads `{0}`.`customers`: \
+                 the definition is not read the same way",
+                db.name
+            );
+            let row = wait_state(&mut c, &mut eng, "r_cased", "error", t_ready()).await?;
+            ensure!(
+                row.last_error.as_deref() == Some(want.as_str()),
+                "r_cased: {row:?}"
+            );
+            // The other view goes on: an update reaches it.
+            exec(&mut c, "UPDATE orders SET status = 'held' WHERE id = 11").await?;
+            let deadline = std::time::Instant::now() + t_catchup();
+            loop {
+                let s: Option<String> =
+                    typed_first(&mut c, "SELECT status FROM r_plain WHERE id = 11").await?;
+                if s.as_deref() == Some("held") {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "r_plain did not follow its source while r_cased was refused"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // Nothing was built for it, and no view of the check is left behind.
+            let left = common::rows(
+                &mut c,
+                &format!(
+                    "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{}' \
+                     AND (TABLE_NAME LIKE 'r\\_cased%' OR TABLE_NAME LIKE '\\_lv\\_probe\\_%')",
+                    db.name
+                ),
+            )
+            .await?;
+            ensure!(left.is_empty(), "left on the source: {left:?}");
+            // One ERROR names it.
+            let log = std::fs::read_to_string(&eng.log_path)?;
+            let errors = log
+                .lines()
+                .filter(|l| l.contains("ERROR") && l.contains("is not read the same way"))
+                .count();
+            ensure!(
+                errors == 1,
+                "{errors} ERROR lines name the difference; log {}",
+                eng.log_path.display()
+            );
+        }
+        Ok(())
+    })
+}
