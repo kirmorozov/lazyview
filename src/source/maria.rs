@@ -514,7 +514,7 @@ pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::Render
 /// is over `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected
 /// before a render or a cache clone.
 pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Option<usize> {
-    let mut len = 0;
+    let mut len: usize = 0;
     let mut first = true;
     for (pair, ivals) in set {
         for &(lo, hi) in ivals {

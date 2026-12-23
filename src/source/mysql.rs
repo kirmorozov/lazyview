@@ -1605,7 +1605,7 @@ pub(crate) fn decimal_len(mut n: u64) -> usize {
 /// `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected before a
 /// render or a cache clone.
 pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usize> {
-    let mut len = 0;
+    let mut len: usize = 0;
     let mut first = true;
     for (sid, ivals) in set {
         for &(lo, hi) in ivals {
