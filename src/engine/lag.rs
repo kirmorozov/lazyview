@@ -2489,18 +2489,17 @@ impl Engine {
                     // branch-scoped refresh through the same executor as the sequential retry,
                     // then fold the result through `lag_end`. The claim above has already cleared
                     // the overlapping posted marks, just as it does for an ordinary retry.
-                    let result = self
-                        .refresh(
-                            i,
-                            &g.plan,
-                            &g.layout,
-                            &mut g.dirty,
-                            std::slice::from_ref(&g.t),
-                            &g.name,
-                            &mut g.look,
-                            None,
-                        )
-                        .await;
+                    let result = Box::pin(self.refresh(
+                        i,
+                        &g.plan,
+                        &g.layout,
+                        &mut g.dirty,
+                        std::slice::from_ref(&g.t),
+                        &g.name,
+                        &mut g.look,
+                        None,
+                    ))
+                    .await;
                     self.lag_end(g, result).await;
                     continue;
                 }
