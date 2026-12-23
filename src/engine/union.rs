@@ -60,8 +60,9 @@ impl Engine {
             let mut bp = branches.plans[b].clone();
             bp.branches = None;
             bp.branch = Some(b);
+            let bp = Arc::new(bp);
             let aliases = bp.aliases.len();
-            let full_mode = matches!(bp.mode, Mode::Full(_));
+            let full_mode = matches!(&bp.mode, Mode::Full(_));
             // Only a pre-existing whole-branch cause (or a Full branch) may use the delete/copy
             // executor. A target failure below does not participate in this decision.
             let whole_branch = bd.all || full_mode;
@@ -73,7 +74,7 @@ impl Engine {
             } else {
                 Box::pin(self.refresh(
                     i,
-                    &Arc::new(bp),
+                    &bp,
                     &branch_layout,
                     &mut bd,
                     targets,

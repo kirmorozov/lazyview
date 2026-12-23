@@ -292,7 +292,7 @@ impl Lookback {
     pub fn take(&mut self) -> Lookback {
         let parent = self.totals.parent();
         let count = self.totals.value();
-        let mut out = std::mem::take(self);
+        let out = std::mem::take(self);
         if let Some(parent) = &parent {
             parent.adjust(-(count as isize));
         }
