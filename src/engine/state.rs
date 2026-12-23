@@ -646,7 +646,7 @@ impl Engine {
                 // The view's `since`: its own pins of the reported position, the walk
                 // `after_boundary` makes over every view once per flush, and the time it was first
                 // shown (see [`published_since`] for the cost).
-                let floor = view_floor_of(s, |id| self.dedup.pinned(id));
+                let floor = view_floor_of(s, |id| self.dedup.pinned_ref(id));
                 published_since(&mut s.shown_since, floor, now_unix);
                 let (tally, pending, cached, kept_bytes, budget_events) = match s.live.as_mut() {
                     Some(l) => {
@@ -868,7 +868,7 @@ impl Engine {
         let pos = save_floor_of(
             &boundary,
             &self.slots,
-            |id| self.dedup.pinned(id),
+            |id| self.dedup.pinned_ref(id),
             unresolved.as_ref(),
         );
         // #393: the replay window closes once nothing before its mark is pending anywhere — every

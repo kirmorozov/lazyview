@@ -7,6 +7,7 @@
 //! Cost: nothing per binlog row here (the engine calls the core itself); per flush, one hop query per hop
 //! and chunk of missed link values, then the refresh their ids need.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -972,10 +973,16 @@ impl Dedup {
         self.core.commit(at, true, now);
     }
 
-    pub fn pinned(&self, def_id: u64) -> Option<Position> {
+    /// The oldest position this definition pins, borrowed from the core for stats hand-overs.
+    pub fn pinned_ref(&self, def_id: u64) -> Option<Cow<'_, Position>> {
         self.entries
             .get(&def_id)
-            .and_then(|e| self.core.pinned(e.target))
+            .and_then(|e| self.core.pinned_ref(e.target))
+            .map(Cow::Borrowed)
+    }
+
+    pub fn pinned(&self, def_id: u64) -> Option<Position> {
+        self.pinned_ref(def_id).map(Cow::into_owned)
     }
 
     pub fn pending(&self, def_id: u64) -> u64 {

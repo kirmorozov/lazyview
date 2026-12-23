@@ -18,6 +18,7 @@ use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
 use anyhow::Result;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -547,7 +548,7 @@ impl FloorPin<'_> {
 /// the position back.
 pub(super) fn floor_pins_of<'a>(
     slots: &'a [Slot],
-    mut pinned: impl FnMut(u64) -> Option<Position>,
+    mut pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
     mut visit: impl FnMut(FloorPin<'a>, &Position),
 ) {
@@ -566,7 +567,7 @@ pub(super) fn floor_pins_of<'a>(
                 visit(FloorPin::LiveSince { def_id: s.def_id }, p);
             }
             if let Some(p) = pinned(s.def_id) {
-                visit(FloorPin::Dedup { def_id: s.def_id }, &p);
+                visit(FloorPin::Dedup { def_id: s.def_id }, p.as_ref());
             }
             // The images remembered for later lookups are held only for a version that will still
             // run them: a frozen one refreshes no more, and `after_boundary` stops pruning its
@@ -679,7 +680,7 @@ pub(super) fn kept_after_no_target_round(taken: ViewDirty, full_mode: bool) -> V
 pub(super) fn floor_pin_of<'a>(
     boundary: &Position,
     slots: &'a [Slot],
-    pinned: impl FnMut(u64) -> Option<Position>,
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
 ) -> Option<(FloorPin<'a>, Position)> {
     let mut best: Option<(FloorPin<'_>, Position)> = None;
@@ -694,10 +695,10 @@ pub(super) fn floor_pin_of<'a>(
 /// [`Engine::pending_floor`] over `slots` at `boundary`, without the rest of the engine (the
 /// method says what it means). `pinned` answers the dedup core's oldest buffered id of a
 /// definition.
-pub(super) fn pending_floor_of(
+pub(super) fn pending_floor_of<'a>(
     boundary: &Position,
-    slots: &[Slot],
-    pinned: impl FnMut(u64) -> Option<Position>,
+    slots: &'a [Slot],
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
 ) -> Position {
     let mut floor = boundary.clone();
@@ -714,9 +715,9 @@ pub(super) fn pending_floor_of(
 /// More than `Version::since`: a build in flight, a stale table, a lagging target and the dedup
 /// core's buffer keep a change out of the view's table as well, and a reader of `/stats` who took
 /// a view with none of them as up to date would be told the truth only about the live buffer.
-pub(super) fn view_floor_of(
-    s: &Slot,
-    pinned: impl FnMut(u64) -> Option<Position>,
+pub(super) fn view_floor_of<'a>(
+    s: &'a Slot,
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
 ) -> Option<Position> {
     let mut floor: Option<Position> = None;
     floor_pins_of(std::slice::from_ref(s), pinned, false, |_, p| {
@@ -734,8 +735,9 @@ pub(super) fn view_floor_of(
 /// moved is shown from `now_unix`; none clears it.
 ///
 /// Cost: one compare per view per hand-over (each flush, and every `STATS_PUBLISH_INTERVAL` while
-/// idle) and an `Arc` only when the floor moved, which the aggregator then shares by reference.
-/// Never per event.
+/// idle), with dedup pins borrowed rather than cloned. The selected floor is cloned at most once
+/// per view per hand-over, and an `Arc` is allocated only when the floor moved, which the aggregator
+/// then shares by reference. Never per event.
 pub(super) fn published_since(
     shown: &mut Option<Arc<(Position, u64)>>,
     floor: Option<Position>,
@@ -1216,10 +1218,10 @@ pub(super) fn set_write_budget(
 /// cursor before an XA transaction that is still open or prepared (`held` is `true` for the save,
 /// see the method for why its rows must be re-read after a restart). Split from the method so the
 /// rule a restart depends on can be tested without a server.
-pub(super) fn save_floor_of(
+pub(super) fn save_floor_of<'a>(
     boundary: &Position,
-    slots: &[Slot],
-    pinned: impl FnMut(u64) -> Option<Position>,
+    slots: &'a [Slot],
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     unresolved: Option<&Position>,
 ) -> Position {
     let mut floor = pending_floor_of(boundary, slots, pinned, true);
@@ -1240,7 +1242,7 @@ impl Engine {
         pending_floor_of(
             &self.boundary.to_position(),
             &self.slots,
-            |id| self.dedup.pinned(id),
+            |id| self.dedup.pinned_ref(id),
             held,
         )
     }
@@ -1432,7 +1434,7 @@ impl Engine {
         // read position, so its `None` is exactly the `pending_floor(false) >= read` this used to
         // ask first — the floor still costs one pass over the slots per second.
         let Some((pin, floor)) =
-            floor_pin_of(&read, &self.slots, |id| self.dedup.pinned(id), false)
+            floor_pin_of(&read, &self.slots, |id| self.dedup.pinned_ref(id), false)
         else {
             // Nothing read is unapplied: the engine publishes everything it has, the one state in
             // which a still position means nothing is wrong (an idle engine over a quiet source).
@@ -3920,7 +3922,7 @@ pub(super) mod tests {
         let older = pos("binlog.000003", 90);
         published_since(
             &mut shown,
-            view_floor_of(&slots[0], |_| Some(older.clone())),
+            view_floor_of(&slots[0], |_| Some(Cow::Owned(older.clone()))),
             170,
         );
         assert_eq!(
@@ -4902,7 +4904,12 @@ pub(super) mod tests {
         for (owed, idle) in [(0x0900_0000, 0x1000_0000), (0xF000_0000, 0x1_0000_0000)] {
             let floor = |since: Option<u64>, dedup: Option<u64>| {
                 let slots = [slot(Some(live(&p, false, since.map(lsn))), None)];
-                save_floor_of(&lsn(idle), &slots, |_| dedup.map(lsn), None)
+                save_floor_of(
+                    &lsn(idle),
+                    &slots,
+                    |_| dedup.map(|p| Cow::Owned(lsn(p))),
+                    None,
+                )
             };
             assert_eq!(floor(Some(owed), None), lsn(owed), "a pending row holds it");
             assert_eq!(floor(None, Some(owed)), lsn(owed), "so does a buffered key");

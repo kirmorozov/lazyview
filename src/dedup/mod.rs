@@ -1112,16 +1112,21 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         Completed::Done
     }
 
-    /// The oldest replay position `t` pins.
-    pub fn pinned(&self, t: TargetId) -> Option<P> {
+    /// The oldest replay position `t` pins, borrowed from the core.
+    pub fn pinned_ref(&self, t: TargetId) -> Option<&P> {
         let slot = self.slot(t)?;
         let tg = self.targets[slot].as_ref().unwrap();
         match (tg.buffer.pinned(), tg.seed_pin.as_ref()) {
-            (Some(a), Some(b)) => Some(std::cmp::min(a, b).clone()),
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b.clone()),
+            (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    /// The oldest replay position `t` pins.
+    pub fn pinned(&self, t: TargetId) -> Option<P> {
+        self.pinned_ref(t).cloned()
     }
 
     /// Where a restart must read from: the oldest pin of every target and prepare, else the boundary.
