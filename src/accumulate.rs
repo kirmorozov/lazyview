@@ -595,6 +595,26 @@ pub struct ViewDirty {
     pub(crate) totals: Arc<DirtyTotals>,
 }
 
+fn for_each_bounded<T>(iter: impl Iterator<Item = T>, left: &mut usize, mut f: impl FnMut(T)) {
+    for value in iter {
+        if *left == 0 {
+            break;
+        }
+        f(value);
+        *left -= 1;
+    }
+}
+
+fn remove_claimed<T: Eq + std::hash::Hash>(values: &mut Vec<T>, claimed: &[T]) -> usize {
+    if claimed.is_empty() || values.is_empty() {
+        return 0;
+    }
+    let claimed: HashSet<&T> = claimed.iter().collect();
+    let before = values.len();
+    values.retain(|value| !claimed.contains(value));
+    before - values.len()
+}
+
 impl ViewDirty {
     /// An empty buffer for a plan with `aliases` aliases.
     pub fn for_aliases(aliases: usize) -> ViewDirty {
@@ -637,6 +657,129 @@ impl ViewDirty {
         };
         out.rebalance();
         out
+    }
+
+    /// Clones at most `limit` keyed entries, leaving the rest of the source untouched. UNION lag
+    /// debt uses this at a refresh or retry boundary: the unrecorded keys stay in the source buffer
+    /// and are offered on a later round. The insertion helpers maintain the new buffer's totals and
+    /// supply the test-only work count; no full source collection is cloned or walked.
+    pub(crate) fn clone_keys_bounded(&self, limit: usize) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(self.images.len());
+        out.all = self.all;
+        out.rebuild = self.rebuild;
+        let mut left = limit.max(1);
+        self.clone_keys_bounded_into(&mut out, &mut left);
+        out.rebalance();
+        out
+    }
+
+    fn clone_keys_bounded_into(&self, out: &mut ViewDirty, left: &mut usize) {
+        for_each_bounded(self.units.ints.iter(), left, |v| {
+            out.insert_unit_int(crate::intset::to_i64(v));
+        });
+        for_each_bounded(self.units.keys.iter(), left, |key| {
+            out.insert_unit((*key).clone());
+        });
+        for (set, partial) in self.partial.iter().enumerate() {
+            for_each_bounded(partial.ints.iter(), left, |v| {
+                out.insert_partial_int(set, crate::intset::to_i64(v));
+            });
+            for_each_bounded(partial.keys.iter(), left, |key| {
+                out.insert_partial(set, (*key).clone());
+            });
+        }
+        for (alias, keys) in self.images.iter().enumerate() {
+            for_each_bounded(keys.iter(), left, |key| {
+                out.insert_image(alias, (*key).clone());
+            });
+        }
+        for (site, keys) in self.derive.iter().enumerate() {
+            for_each_bounded(keys.iter(), left, |key| {
+                out.insert_derive(site, (*key).clone());
+            });
+        }
+        for_each_bounded(self.marks.iter(), left, |mark| {
+            out.marks.push(mark.clone());
+            out.account_insert(KEY_BYTES, false);
+        });
+        for_each_bounded(self.holds.iter(), left, |hold| {
+            out.holds.push(hold.clone());
+            out.account_insert(KEY_BYTES, false);
+        });
+        for_each_bounded(self.name_pending.iter(), left, |name| {
+            out.name_pending.push(name.clone());
+            out.account_insert(KEY_BYTES, false);
+        });
+        for (branch, source) in self.branches.iter().enumerate() {
+            if out.branches.len() <= branch {
+                out.branches.resize_with(branch + 1, ViewDirty::default);
+            }
+            let target = &mut out.branches[branch];
+            if target.images.len() < source.images.len() {
+                target
+                    .images
+                    .resize_with(source.images.len(), KeySet::default);
+            }
+            target.all = source.all;
+            target.rebuild = source.rebuild;
+            source.clone_keys_bounded_into(target, left);
+        }
+    }
+
+    /// Removes exactly the keyed entries in `claimed` from this buffer. This is the counterpart of
+    /// [`Self::clone_keys_bounded`], so a bounded retry can leave every later key owed. Running
+    /// totals are adjusted at each removal rather than recomputed over the remaining buffer.
+    pub(crate) fn subtract_keys(&mut self, claimed: &ViewDirty) {
+        for v in claimed.units.ints.iter() {
+            self.remove_unit_int(crate::intset::to_i64(v));
+        }
+        for key in &claimed.units.keys {
+            self.remove_unit(key);
+        }
+        for (set, partial) in claimed.partial.iter().enumerate() {
+            for v in partial.ints.iter() {
+                self.remove_partial_int(set, crate::intset::to_i64(v));
+            }
+            for key in &partial.keys {
+                self.remove_partial(set, key);
+            }
+        }
+        for (alias, keys) in claimed.images.iter().enumerate() {
+            for key in keys {
+                self.remove_image(alias, key);
+            }
+        }
+        for (site, keys) in claimed.derive.iter().enumerate() {
+            for key in keys {
+                self.remove_derive(site, key);
+            }
+        }
+        let removed = remove_claimed(&mut self.marks, &claimed.marks);
+        self.account_vec_removal(removed);
+        let removed = remove_claimed(&mut self.holds, &claimed.holds);
+        self.account_vec_removal(removed);
+        let removed = remove_claimed(&mut self.name_pending, &claimed.name_pending);
+        self.account_vec_removal(removed);
+        if claimed.all {
+            self.all = false;
+            self.rebuild = false;
+        } else {
+            self.rebuild &= !claimed.rebuild;
+        }
+        for (branch, claimed) in claimed.branches.iter().enumerate() {
+            if let Some(dirty) = self.branches.get_mut(branch) {
+                dirty.subtract_keys(claimed);
+            }
+        }
+    }
+
+    fn account_vec_removal(&self, removed: usize) {
+        if removed == 0 {
+            return;
+        }
+        self.account(-(removed as isize), -((removed * KEY_BYTES) as isize), 0);
+        #[cfg(test)]
+        dirty_work::visit(removed);
     }
 
     /// Builds debt for exactly one failed refresh batch. The batch is borrowed because several
@@ -993,6 +1136,43 @@ impl ViewDirty {
         dirty_work::visit(visited);
     }
 
+    /// Extends alias images without recounting the destination. The incoming sets are consumed;
+    /// only newly inserted keys change the running totals.
+    pub(crate) fn extend_images(&mut self, other: Vec<KeySet>) {
+        if self.images.len() < other.len() {
+            self.images.resize_with(other.len(), KeySet::default);
+        }
+        let mut added = 0usize;
+        let mut visited = 0usize;
+        for (mine, theirs) in self.images.iter_mut().zip(other) {
+            visited += theirs.len();
+            let before = mine.len();
+            mine.extend(theirs);
+            added += mine.len() - before;
+        }
+        self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+        #[cfg(test)]
+        dirty_work::visit(visited);
+    }
+
+    /// Extends derivation keys with the same incremental accounting as alias images.
+    pub(crate) fn extend_derive(&mut self, other: Vec<KeySet>) {
+        if self.derive.len() < other.len() {
+            self.derive.resize_with(other.len(), KeySet::default);
+        }
+        let mut added = 0usize;
+        let mut visited = 0usize;
+        for (mine, theirs) in self.derive.iter_mut().zip(other) {
+            visited += theirs.len();
+            let before = mine.len();
+            mine.extend(theirs);
+            added += mine.len() - before;
+        }
+        self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+        #[cfg(test)]
+        dirty_work::visit(visited);
+    }
+
     pub fn insert_image(&mut self, alias: usize, key: Key) -> bool {
         if self.images.len() <= alias {
             self.images.resize_with(alias + 1, KeySet::default);
@@ -1013,6 +1193,32 @@ impl ViewDirty {
             self.account_insert(KEY_BYTES, false);
         }
         new
+    }
+
+    pub fn remove_image(&mut self, alias: usize, key: &Key) -> bool {
+        let Some(set) = self.images.get_mut(alias) else {
+            return false;
+        };
+        let removed = set.remove(key);
+        if removed {
+            self.account(-1, -(KEY_BYTES as isize), 0);
+            #[cfg(test)]
+            dirty_work::visit(1);
+        }
+        removed
+    }
+
+    pub fn remove_derive(&mut self, site: usize, key: &Key) -> bool {
+        let Some(set) = self.derive.get_mut(site) else {
+            return false;
+        };
+        let removed = set.remove(key);
+        if removed {
+            self.account(-1, -(KEY_BYTES as isize), 0);
+            #[cfg(test)]
+            dirty_work::visit(1);
+        }
+        removed
     }
 
     pub fn clear_derive(&mut self, site: usize) {
@@ -1093,6 +1299,29 @@ impl ViewDirty {
     /// images this view cannot read. `cache` is NOT folded here on purpose: its routes are a keyed
     /// structure, not a sum, and the arms that must not lose it keep it in the buffer (the rule of
     /// the engine's `kept_after_no_target_round`) instead.
+    /// Merges the key shapes carried by UNION branch debt without a destination-wide rebalance.
+    /// Resolved and failed UNION debt contains unit/partial keys (and optionally images/derive);
+    /// those incoming sets are consumed and only their new keys are accounted. The conservative
+    /// fallback preserves every other buffer kind for callers outside that invariant.
+    pub(crate) fn merge_union_debt(&mut self, other: ViewDirty) {
+        if !other.marks.is_empty()
+            || !other.holds.is_empty()
+            || !other.name_pending.is_empty()
+            || !other.branches.is_empty()
+        {
+            self.merge(other);
+            return;
+        }
+        self.extend_units(other.units);
+        for (set, partial) in other.partial.into_iter().enumerate() {
+            self.extend_partial(set, partial);
+        }
+        self.extend_images(other.images);
+        self.extend_derive(other.derive);
+        self.all |= other.all;
+        self.rebuild |= other.rebuild;
+    }
+
     pub fn merge(&mut self, other: ViewDirty) {
         self.merge_uncounted(other);
         self.rebalance();
@@ -6275,6 +6504,46 @@ mod tests {
             );
             assert_eq!(debt.key_count(), 32);
             assert_eq!(all.key_count(), owed);
+        }
+    }
+
+    /// UNION lag fan-out records one bounded chunk per target and per debt/posted copy. The
+    /// resolved set may be N or 10N keys, but the per-target visit count must not grow with N.
+    #[test]
+    fn union_lag_fanout_work_is_independent_of_resolved_total() {
+        const TARGETS: usize = 3;
+        const CHUNK: usize = 32;
+
+        for size in [1_000usize, 10_000] {
+            let mut resolved = ViewDirty::for_aliases(0);
+            for i in 0..size {
+                resolved.insert_unit_int(i as i64);
+            }
+            let chunk = resolved.clone_keys_bounded(CHUNK);
+            assert_eq!(chunk.key_count(), CHUNK);
+            resolved.subtract_keys(&chunk);
+            assert_eq!(resolved.key_count(), size - CHUNK);
+
+            // The one-owner split is deliberately outside this measurement. What remains is the
+            // work repeated for every lagging target: two bounded snapshots and two incremental
+            // merges, each visiting CHUNK incoming keys.
+            dirty_work::take();
+            let mut targets = Vec::new();
+            for _ in 0..TARGETS {
+                let mut dirty = ViewDirty::for_aliases(0);
+                let mut posted = ViewDirty::for_aliases(0);
+                dirty.merge_union_debt(chunk.clone_keys_bounded(CHUNK));
+                posted.merge_union_debt(chunk.clone_keys_bounded(CHUNK));
+                assert_eq!(dirty.key_count(), CHUNK);
+                assert_eq!(posted.key_count(), CHUNK);
+                targets.push((dirty, posted));
+            }
+            assert_eq!(targets.len(), TARGETS);
+            assert_eq!(
+                dirty_work::take(),
+                (TARGETS * 4 * CHUNK) as u64,
+                "lag fan-out visited resolved keys at size {size}"
+            );
         }
     }
 

@@ -1582,6 +1582,7 @@ impl Engine {
             return Vec::new();
         }
         let now = Instant::now();
+        let chunk_size = self.cfg.query_chunk.max(1);
         // Behind flags whose retry time came without a refresh handing them their units (a
         // one-target view: the skipped refresh has no target left to read the materialized
         // table from) become lag entries on their own (#215): the changes buffered now are what
@@ -1699,8 +1700,13 @@ impl Engine {
             let mut dirty = if union {
                 let mut root = ViewDirty::for_plan(&plan);
                 for (branch, debt) in &g.branch_dirty {
-                    claimed_branches.insert(*branch, debt.clone_keys());
-                    root.put_branch(*branch, debt.clone_keys());
+                    // Claim one bounded chunk, not the target's whole accumulated branch debt.
+                    // The original debt stays in `g`; a successful fold subtracts just this
+                    // snapshot, and later keys remain for the next retry.
+                    let claimed = debt.clone_keys_bounded(chunk_size);
+                    claimed_branches.insert(*branch, claimed.clone_keys_bounded(chunk_size));
+                    let aliases = claimed.images.len();
+                    root.branch_mut(*branch, aliases).merge_union_debt(claimed);
                 }
                 root
             } else {
@@ -1846,29 +1852,16 @@ impl Engine {
             let Some(dirty) = g.branch_dirty.get_mut(branch) else {
                 continue;
             };
-            if claimed_dirty.all {
-                dirty.all = false;
-                dirty.rebuild = false;
-            }
-            for v in claimed_dirty.units.ints.to_sorted_vec() {
-                dirty.remove_unit_int(crate::intset::to_i64(v));
-            }
-            for key in &claimed_dirty.units.keys {
-                dirty.remove_unit(key);
-            }
-            for (set, partial) in claimed_dirty.partial.iter().enumerate() {
-                for v in partial.ints.to_sorted_vec() {
-                    dirty.remove_partial_int(set, crate::intset::to_i64(v));
-                }
-                for key in &partial.keys {
-                    dirty.remove_partial(set, key);
-                }
-            }
+            dirty.subtract_keys(claimed_dirty);
         }
         // The claim's read may predate changes fed while it ran. Put those overlapping marks back
-        // only now, after the claim's own keys have been subtracted.
+        // only now, after the claim's own keys have been subtracted. The posted chunk is bounded;
+        // merge it incrementally so a large earlier debt is not recounted.
         for (branch, dirty) in std::mem::take(&mut g.branch_posted) {
-            g.branch_dirty.entry(branch).or_default().merge(dirty);
+            g.branch_dirty
+                .entry(branch)
+                .or_default()
+                .merge_union_debt(dirty);
         }
         g.branch_dirty.retain(|_, dirty| !dirty.is_empty());
         g.branch_dirty.is_empty()

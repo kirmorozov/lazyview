@@ -629,6 +629,7 @@ impl Engine {
         if l.plan.branches.is_some() {
             // UNION target debt is branch-scoped. Keep the ordinary lag map as the scheduler and
             // target-exclusion mechanism, but store only branch-local keys in each entry.
+            let chunk_size = self.cfg.query_chunk.max(1);
             for (t, e) in &r.failed {
                 if is_leader_hold(e) {
                     debug!(view = %name, target = %t,
@@ -670,31 +671,57 @@ impl Engine {
                     g.branch_dirty
                         .entry(*branch)
                         .or_default()
-                        .merge(debt.clone_keys());
+                        .merge_union_debt(debt.clone_keys_bounded(chunk_size));
                     g.branch_posted
                         .entry(*branch)
                         .or_default()
-                        .merge(debt.clone_keys());
+                        .merge_union_debt(debt.clone_keys_bounded(chunk_size));
+                }
+            }
+            // Split each resolved branch once. A lagging target receives only one bounded chunk;
+            // the owned remainder goes back to the live branch buffer and is offered on a later
+            // round. Failed-target debt needs no such split here: its original branch buffer was
+            // retained by the failed refresh, so the unrecorded part is already in that buffer.
+            let mut lag_chunks = BTreeMap::new();
+            if lagging.iter().any(|t| l.lag.contains_key(t.as_str())) {
+                for (branch, units) in std::mem::take(&mut r.branch_units) {
+                    if units.all {
+                        continue;
+                    }
+                    let mut units = Arc::try_unwrap(units)
+                        .expect("resolved UNION branch debt has a single owner");
+                    let chunk = units.clone_keys_bounded(chunk_size);
+                    let all = units.all;
+                    let rebuild = units.rebuild;
+                    units.subtract_keys(&chunk);
+                    units.all = all;
+                    units.rebuild = rebuild;
+                    if !units.is_empty() {
+                        let aliases = units.images.len();
+                        l.dirty.branch_mut(branch, aliases).merge_union_debt(units);
+                    }
+                    if !chunk.is_empty() {
+                        lag_chunks.insert(branch, Arc::new(chunk));
+                    }
                 }
             }
             // A target already behind also owes the keys resolved by this round. Whole-branch
-            // causes stay in the branch buffer; only named keys are fed to its lag entry.
+            // causes stay in the branch buffer; only named keys are fed to its lag entry. Both
+            // copies are bounded by `chunk_size`, and the merge is incremental even when the
+            // target already owes a large earlier debt.
             for t in lagging {
                 let Some(g) = l.lag.get_mut(t) else {
                     continue;
                 };
-                for (branch, units) in &r.branch_units {
-                    if units.all {
-                        continue;
-                    }
+                for (branch, units) in &lag_chunks {
                     g.branch_dirty
                         .entry(*branch)
                         .or_default()
-                        .merge(units.clone_keys());
+                        .merge_union_debt(units.clone_keys_bounded(chunk_size));
                     g.branch_posted
                         .entry(*branch)
                         .or_default()
-                        .merge(units.clone_keys());
+                        .merge_union_debt(units.clone_keys_bounded(chunk_size));
                 }
             }
             if !r.failed.is_empty() {
