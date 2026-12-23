@@ -2825,7 +2825,6 @@ pub(super) async fn build_task(
             let filled = mv::fill(
                 &mut src,
                 &src_peer,
-                &plan,
                 &layout,
                 &mut bt,
                 &name,
