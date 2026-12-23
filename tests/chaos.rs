@@ -8782,6 +8782,34 @@ async fn saved_row(db: &Db) -> Result<(lazyview::binlog::Position, u64)> {
     ))
 }
 
+/// A table of the scenario's schema that no view reads (#969): a change to it is a change the
+/// engine owes neither a target write nor, since #901, a position save of its own.
+const BYSTANDER: &str = "bystander";
+
+/// Creates [`BYSTANDER`]. Run before any engine starts: a DDL statement always arms a save, and
+/// the scenarios that touch the table want its row changes to be the only thing it adds.
+async fn create_bystander(c: &mut Conn) -> Result<()> {
+    exec(
+        c,
+        &format!("CREATE TABLE `{BYSTANDER}` (id INT PRIMARY KEY, n INT NOT NULL)"),
+    )
+    .await
+}
+
+/// One transaction on [`BYSTANDER`] alone: a row event of a table no view reads.
+async fn touch_bystander(db: &Db) -> Result<()> {
+    let mut c = db.conn().await?;
+    exec(
+        &mut c,
+        &format!(
+            "INSERT INTO `{BYSTANDER}` (id, n) VALUES (1, 1) ON DUPLICATE KEY UPDATE n = n + 1"
+        ),
+    )
+    .await?;
+    c.disconnect().await.ok();
+    Ok(())
+}
+
 /// What lies between the saved row (the delivery floor) and a source position (#587). The saved
 /// row can never reach the head of an idle source written to by its own engine: the save is itself
 /// a binlog write (`meta::save_position`, an `UPDATE _lazyview_status` on the control store, which
@@ -11564,6 +11592,7 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
             let mut c = db.conn().await?;
             ensure_lazyview_table(&mut c).await?;
             add_views(&mut c, &specs).await?;
+            create_bystander(&mut c).await?;
             c.disconnect().await.ok();
             // The old instance as a deployment runs it: its own process, its own health endpoint.
             let mut a = EngineProc::start(&ctx, &db, &LOCK_ENV).await?;
@@ -11591,6 +11620,17 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
             .await?;
             set_writers(&w1.0, true);
             let early = quiesce_writers(&mut w1).await?;
+            // #969: the source's newest change before the baseline is one no view reads. Since
+            // #901 such a transaction arms no position save — only the idle backstop
+            // (`idle_save_interval`, a minute at the shipped cadence) moves the saved row past it
+            // — so the holder at rest stands below it by design, and the bar must call that rest
+            // rather than wait the backstop out. The writers end wherever their seed and timing
+            // leave them (main run 51194797903, seed 562441337128: their last transaction touched
+            // only `sets_items`, which no view of this scenario reads); this pins that ending.
+            // The change goes in only once the holder has saved past everything a view reads,
+            // so no save its own target writes arm can cover it by chance.
+            wait_at_rest(&db, &a, "before the change no view reads").await?;
+            touch_bystander(&db).await?;
             let pre = wait_at_rest(&db, &a, "before the plug was pulled").await?;
             // Pull the plug: the process stops, its sockets stay open, and the server cannot know it is
             // gone — the only thing that can end its lock session is the lease.
