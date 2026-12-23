@@ -407,121 +407,118 @@ fn reg_idle_engine_quiet_beside_neighbor_ddl() {
 /// the two neighbor statements then prove both the first read and the restart's re-read are quiet.
 #[test]
 fn reg_idle_neighbor_ddl_resume_is_idempotent() {
-    scenario(
-        "reg_idle_neighbor_ddl_resume",
-        |ctx| async move {
-            let specs = [ViewSpec::new(
-                "r_idle",
-                Kind::Incremental,
-                "SELECT id, grp FROM entities",
-            )];
-            let ov = [("LAZYVIEW_POSITION_PERSIST_MS", "1000")];
-            let (db, mut a) = setup_views(
-                &ctx,
-                "reg_idle_resume",
-                IDLE_DDL,
-                &specs,
-                &ov,
-            )
-            .await?;
-            let side = ctx.new_db("reg_idle_resume_side").await?;
-            let mut src = db.conn().await?;
-            let mut side_c = side.conn().await?;
+    scenario("reg_idle_neighbor_ddl_resume", |ctx| async move {
+        let specs = [ViewSpec::new(
+            "r_idle",
+            Kind::Incremental,
+            "SELECT id, grp FROM entities",
+        )];
+        let ov = [("LAZYVIEW_POSITION_PERSIST_MS", "1000")];
+        let (db, mut a) = setup_views(&ctx, "reg_idle_resume", IDLE_DDL, &specs, &ov).await?;
+        let side = ctx.new_db("reg_idle_resume_side").await?;
+        let mut src = db.conn().await?;
+        let mut side_c = side.conn().await?;
 
-            // A real view-read write makes the next save due now. Wait for that save, not for a
-            // fixed window, and let its tail drain before measuring the unread DDL.
-            exec(&mut src, "UPDATE entities SET grp = grp + 1 WHERE id = 10").await?;
-            a.wait_caught_up(&mut src, t_catchup()).await?;
-            let saved_mark = server_position(&mut src).await?;
-            wait_until("the view-read save before the neighbor DDL", t_catchup(), || {
+        // A real view-read write makes the next save due now. Wait for that save, not for a
+        // fixed window, and let its tail drain before measuring the unread DDL.
+        exec(&mut src, "UPDATE entities SET grp = grp + 1 WHERE id = 10").await?;
+        a.wait_caught_up(&mut src, t_catchup()).await?;
+        let saved_mark = server_position(&mut src).await?;
+        wait_until(
+            "the view-read save before the neighbor DDL",
+            t_catchup(),
+            || {
                 let (db, mark) = (&db, saved_mark.clone());
                 async move { Ok(soakchaos::saved_position(db).await? >= mark) }
-            })
-            .await?;
-            wait_saves_quiet(&[&a]).await?;
-            let before_rows: Vec<(i64, i64)> =
-                typed_rows(&mut src, "SELECT id, grp FROM r_idle ORDER BY id").await?;
-            let saves0 = a.snapshot().position_saves;
-            let saved0 = soakchaos::saved_position(&db).await?;
+            },
+        )
+        .await?;
+        wait_saves_quiet(&[&a]).await?;
+        let before_rows: Vec<(i64, i64)> =
+            typed_rows(&mut src, "SELECT id, grp FROM r_idle ORDER BY id").await?;
+        let saves0 = a.snapshot().position_saves;
+        let saved0 = soakchaos::saved_position(&db).await?;
 
-            exec(&mut side_c, "CREATE TABLE aside (id INT PRIMARY KEY)").await?;
-            let ddl_at = server_position(&mut side_c).await?;
-            // Applied is the condition for the first read; it is deliberately not a saved-position
-            // wait. The unread DDL must leave both the row and the save counter where they were.
-            a.wait_applied(&ddl_at, t_catchup()).await?;
-            let saves1 = a.snapshot().position_saves;
-            let saved1 = soakchaos::saved_position(&db).await?;
-            ensure!(
-                saved1 < ddl_at,
-                "the unread DDL was saved before the crash: saved {saved1}, DDL {ddl_at}"
-            );
-            ensure!(
-                saves1 == saves0,
-                "the unread DDL armed a position save: {saves0} -> {saves1}"
-            );
-            a.crash().await?;
-            let saved_crash = soakchaos::saved_position(&db).await?;
-            ensure!(
-                saved_crash < ddl_at,
-                "the crash saved past the unread DDL: saved {saved_crash}, DDL {ddl_at}"
-            );
+        exec(&mut side_c, "CREATE TABLE aside (id INT PRIMARY KEY)").await?;
+        let ddl_at = server_position(&mut side_c).await?;
+        // Applied is the condition for the first read; it is deliberately not a saved-position
+        // wait. The unread DDL must leave both the row and the save counter where they were.
+        a.wait_applied(&ddl_at, t_catchup()).await?;
+        let saves1 = a.snapshot().position_saves;
+        let saved1 = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saved1 < ddl_at,
+            "the unread DDL was saved before the crash: saved {saved1}, DDL {ddl_at}"
+        );
+        ensure!(
+            saves1 == saves0,
+            "the unread DDL armed a position save: {saves0} -> {saves1}"
+        );
+        a.crash().await?;
+        let saved_crash = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saved_crash < ddl_at,
+            "the crash saved past the unread DDL: saved {saved_crash}, DDL {ddl_at}"
+        );
 
-            // The restart resumes from saved_crash, so reaching ddl_at proves that it re-read the
-            // neighbor's CREATE. A second unread DROP checks the same rule in the new process.
-            let mut b = ctx.start_engine(&db, &ov)?;
-            b.wait_applied(&ddl_at, t_catchup()).await?;
-            let saves_restart = b.snapshot().position_saves;
-            let saved_restart = soakchaos::saved_position(&db).await?;
-            ensure!(
+        // The restart resumes from saved_crash, so reaching ddl_at proves that it re-read the
+        // neighbor's CREATE. A second unread DROP checks the same rule in the new process.
+        let mut b = ctx.start_engine(&db, &ov)?;
+        b.wait_applied(&ddl_at, t_catchup()).await?;
+        let saves_restart = b.snapshot().position_saves;
+        let saved_restart = soakchaos::saved_position(&db).await?;
+        ensure!(
                 saved_restart < ddl_at,
                 "the restarted read of the unread DDL armed a save: saved {saved_restart}, DDL {ddl_at}"
             );
-            exec(&mut side_c, "DROP TABLE aside").await?;
-            let ddl2_at = server_position(&mut side_c).await?;
-            b.wait_applied(&ddl2_at, t_catchup()).await?;
-            let saves2 = b.snapshot().position_saves;
-            let saved2 = soakchaos::saved_position(&db).await?;
-            ensure!(
-                saves2 == saves_restart,
-                "the restarted unread DDL armed a position save: {saves_restart} -> {saves2}"
-            );
-            ensure!(
-                saved2 < ddl2_at,
-                "the restarted unread DROP was saved: saved {saved2}, DDL {ddl2_at}"
-            );
+        exec(&mut side_c, "DROP TABLE aside").await?;
+        let ddl2_at = server_position(&mut side_c).await?;
+        b.wait_applied(&ddl2_at, t_catchup()).await?;
+        let saves2 = b.snapshot().position_saves;
+        let saved2 = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saves2 == saves_restart,
+            "the restarted unread DDL armed a position save: {saves_restart} -> {saves2}"
+        );
+        ensure!(
+            saved2 < ddl2_at,
+            "the restarted unread DROP was saved: saved {saved2}, DDL {ddl2_at}"
+        );
 
-            wait_ready(&mut src, &mut b, &["r_idle"], t_ready()).await?;
-            verify(&ctx, &mut b, &db, &specs, "after unread DDL replay").await?;
-            let after_rows: Vec<(i64, i64)> =
-                typed_rows(&mut src, "SELECT id, grp FROM r_idle ORDER BY id").await?;
-            ensure!(
-                after_rows == before_rows,
-                "the neighbor DDL changed the view: before {before_rows:?}, after {after_rows:?}"
-            );
-            ensure!(
-                b.snapshot().full_rebuilds == 0,
-                "the unread DDL replay rebuilt a view: {}",
-                b.snapshot().full_rebuilds
-            );
-            let log = std::fs::read_to_string(&b.log_path)?;
-            ensure!(
-                log.contains("resuming existing materialized table"),
-                "the restart did not resume the existing view; log:\n{log}"
-            );
-            let bad: Vec<&str> = log
-                .lines()
-                .filter(|line| {
-                    line.split_whitespace()
-                        .any(|field| field == "WARN" || field == "ERROR")
-                })
-                .collect();
-            ensure!(bad.is_empty(), "WARN/ERROR after the restart: {bad:?}\n{log}");
-            ctx.log(format!(
-                "unread DDL replay: saves {saves0}->{saves1} before crash, {saves_restart}->{saves2} \
+        wait_ready(&mut src, &mut b, &["r_idle"], t_ready()).await?;
+        verify(&ctx, &mut b, &db, &specs, "after unread DDL replay").await?;
+        let after_rows: Vec<(i64, i64)> =
+            typed_rows(&mut src, "SELECT id, grp FROM r_idle ORDER BY id").await?;
+        ensure!(
+            after_rows == before_rows,
+            "the neighbor DDL changed the view: before {before_rows:?}, after {after_rows:?}"
+        );
+        ensure!(
+            b.snapshot().full_rebuilds == 0,
+            "the unread DDL replay rebuilt a view: {}",
+            b.snapshot().full_rebuilds
+        );
+        let log = std::fs::read_to_string(&b.log_path)?;
+        ensure!(
+            log.contains("resuming existing materialized table"),
+            "the restart did not resume the existing view; log:\n{log}"
+        );
+        let bad: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.split_whitespace()
+                    .any(|field| field == "WARN" || field == "ERROR")
+            })
+            .collect();
+        ensure!(
+            bad.is_empty(),
+            "WARN/ERROR after the restart: {bad:?}\n{log}"
+        );
+        ctx.log(format!(
+            "unread DDL replay: saves {saves0}->{saves1} before crash, {saves_restart}->{saves2} \
                  after restart; saved {saved0} < {ddl_at}; view rows unchanged"
-            ));
-            b.stop().await?;
-            Ok(())
-        },
-    )
+        ));
+        b.stop().await?;
+        Ok(())
+    })
 }

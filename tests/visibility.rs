@@ -645,11 +645,7 @@ async fn xa_tail_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path
 /// columns. The unread `vis_mark` table is setup only and is not the marker being waited on.
 async fn marker(c: &mut Conn, i: usize) -> Result<lazyview::source::Position> {
     let from = server_position(c).await?;
-    exec(
-        c,
-        &format!("INSERT INTO t (id, v) VALUES ({}, 1)", 100 + i),
-    )
-    .await?;
+    exec(c, &format!("INSERT INTO t (id, v) VALUES ({}, 1)", 100 + i)).await?;
     let events = rows(
         c,
         &format!("SHOW BINLOG EVENTS IN {} FROM {}", q(&from.file), from.pos),
