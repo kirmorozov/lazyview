@@ -91,22 +91,38 @@ pub(super) trait LockBeat: Send {
     /// server is simply away — try again on the next beat; any other `Err` means this instance
     /// was replaced.
     fn rejoin(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Gives leadership back at the engine's `stop` (never at the shutdown signal, #438): a lock
+    /// that dies with its session needs nothing, a lease row is released so a standby takes over
+    /// at its next beat ([`coord::LockSession::release`]).
+    fn release(&mut self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
     async fn beat(&mut self) -> Result<Beat> {
         if self.session.beat().await? {
             Ok(Beat::Held)
-        } else {
+        } else if self.session.named_lock() {
             Ok(Beat::Taken(format!(
                 "another session holds the leadership lock `{}` while we hold epoch {}",
                 self.lock_name, self.epoch
+            )))
+        } else {
+            Ok(Beat::Taken(format!(
+                "another instance took the leadership lease on `_lazyview_status` after ours ran out: the epoch moved past ours ({}) (#569)",
+                self.epoch
             )))
         }
     }
 
     async fn rejoin(&mut self) -> Result<()> {
         self.session.rejoin(&self.instance_id).await
+    }
+
+    async fn release(&mut self) {
+        self.session.release().await
     }
 }
 
@@ -154,6 +170,19 @@ impl LockTask {
         // Dropping the last sender is the stop signal: a `watch` answers `changed()` at once,
         // forever, on a closed channel — and `take` is how one drops it from here.
         drop(self.stop.take());
+    }
+}
+
+impl LockTask {
+    /// [`LockTask::stop`] at the end of a clean run, waiting until the beat task has ended, so what
+    /// it does as it ends — giving a lease row back (#569), closing the lock's session — is done
+    /// before the process leaves. Bounded by [`LockTask`]'s `wait`; the shutdown is never held by
+    /// a lock server that does not answer.
+    pub(super) async fn stop_and_wait(&mut self) {
+        self.stop();
+        if let Some(done) = self.done.take() {
+            let _ = tokio::time::timeout(self.wait, done).await;
+        }
     }
 }
 
@@ -477,9 +506,11 @@ pub(super) async fn beat_until_stop<D: LockBeat, F: WriteFence>(
                 Err(_) => watch_shutdown = false,
             },
             // The engine's loop is over (or the engine went): release the lock now rather than
-            // hold it until the lease does.
+            // hold it until the lease does. A lease row is given back here, on the session that
+            // still holds it; a named lock goes with the session, after this returns.
             _ = stop.changed() => {
                 stop_fencing(&mut fencing);
+                d.release().await;
                 return
             },
         }
