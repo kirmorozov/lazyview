@@ -961,6 +961,12 @@ pub(crate) fn derive_site(
 impl Derivation {
     /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
     /// placeholder takes them ([`crate::catalog::Column::bind`]).
+    ///
+    /// Cost (guard R3): once per derive chunk, the iterator walks r rows and C = `self.cols.len()`
+    /// plan-time columns, binding each key/column once into the collected parameter Vec.
+    /// `Column::bind` allocates once per value, so work and allocations are O(r*C); the caller
+    /// bounds r by per = (MAX_FILTER_PARAMS / C.max(1)).clamp(1, query_chunk), and no query is
+    /// issued here.
     pub(crate) fn params<'k>(
         &self,
         t: &crate::catalog::TableInfo,

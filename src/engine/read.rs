@@ -857,6 +857,13 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
 
 /// C-01 (#7) on any [`Reads`]: the same derivation statements, chunked the same way, on the
 /// caller's session (see [`Engine::derive_pending`] for what they are for).
+///
+/// Cost (guard R3): per flush, this walks the D dirty derivation sites and, for each nonempty
+/// site, its K dirty keys in chunks. It allocates the key vector, each chunk's SQL and bound
+/// parameter vector, and returned-row keys; a chunk has at most `per` rows, where `per` is
+/// clamped by `query_chunk` and MAX_FILTER_PARAMS / the plan-time derivation column count.
+/// It issues one source query per nonempty chunk (none for an empty site), and the walk is
+/// bounded by D, K, the chunk bound and the returned row width.
 pub(super) async fn derive_pending<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -1033,6 +1040,14 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
 
 /// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk
 /// of images per alias, from the shared [`LookupRun`] (see [`Engine::lookup`]).
+///
+/// Cost (guard R3): per flush/lookup run, setup walks P parts and their K input keys and the
+/// iterator emits one statement per combination of chunk indexes. It allocates the run's part,
+/// key and column vectors plus each statement's SQL/parameter vectors and each returned row key;
+/// it issues one source query per returned statement. P and the plan-time column counts bound the
+/// setup; each statement count is the product of ceil(K_i/per_i), with per_i clamped by
+/// query_chunk and MAX_FILTER_PARAMS/(P*columns_i), and each walk is bounded by those input-key
+/// counts and chunk/plan-time sizes.
 pub(super) async fn lookup<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -1122,6 +1137,12 @@ pub(super) struct LookupRun<'a> {
 impl<'a> LookupRun<'a> {
     /// One part per alias of `parts`. An alias whose image columns name no membership column
     /// cannot be looked up at all, which is the refusal both readers made identically.
+    ///
+    /// Cost (guard R3): once per lookup run, this walks P parts, K input keys and C plan-time
+    /// image columns, allocating the subs/key-reference/column-reference vectors and the counts
+    /// and at vectors (O(P + K + C) entries); it issues no query. P, K and C are bounded by the
+    /// plan aliases, changed KeySets and plan columns; per is computed from query_chunk and
+    /// MAX_FILTER_PARAMS/(P*C_i), so the subsequent walks are bounded by those sizes and chunks.
     pub(super) fn new(
         plan: &'a ViewPlan,
         parts: &[(usize, &'a KeySet)],

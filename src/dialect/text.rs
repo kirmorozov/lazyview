@@ -244,6 +244,13 @@ impl Template {
     }
 
     /// [`Self::fill`], appended to `out`.
+    ///
+    /// Cost (guard R3), derivation path (`Derivation::sql` -> `fill`): once per derive chunk,
+    /// `fill` allocates/grows the SQL String and `write` walks the S fixed template pieces. The
+    /// derivation's `Piece::More` evaluates n once and emits N = max(n, 2) - 1 copies of its row,
+    /// so the work and appended text are O(S + N * row width), with n = r <= per (query_chunk and
+    /// MAX_FILTER_PARAMS / the plan-time derivation column count). It binds no parameters and
+    /// issues no query itself.
     pub(crate) fn write(&self, out: &mut String, keys: &str, n: impl Fn(usize) -> usize) {
         self.branch(out, 0, keys, n);
     }
