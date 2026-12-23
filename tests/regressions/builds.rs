@@ -991,7 +991,9 @@ fn reg_definition_read_differently_is_refused() {
         ] {
             exec(
                 &mut c,
-                &format!("INSERT INTO _lazyview (name, definition) VALUES ('{name}', '{definition}')"),
+                &format!(
+                    "INSERT INTO _lazyview (name, definition) VALUES ('{name}', '{definition}')"
+                ),
             )
             .await?;
         }
