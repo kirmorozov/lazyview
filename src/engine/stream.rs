@@ -2631,10 +2631,67 @@ impl Engine {
                 //    save took. A statement over a table a view reads still arms the save and
                 //    re-plans as before (the ALTER on `t` of `visibility_ddl_drain_is_fenced`).
                 //
-                // Cost: per statement event, never per row event. The arm is one bool take and
-                // one OR, with no query and no allocation; the statement's analysis above
-                // (`statement_effects`, `on_tables_changed`) is bounded by its text and by the
-                // tables it names.
+                // Cost (per DDL Item::Statement/QUERY event, never per row). K = tables.len(),
+                // M = raw parsed names before dedup (bounded by the tokens produced, including
+                // executable comments), A = readahead.len(), and
+                // V = slots.len(). For slot v, W_v = wanted.len(); T_v/C_v bound either its live
+                // or next plan's tables/cascades. The common prefix is note_statement_dml
+                // (stream.rs:2764; DDL only borrows the first keyword), end_txn (stream.rs:2796;
+                // Cursor::from_position, dedup::Core::commit/Stage::commit and to_position at
+                // source/mod.rs:133,164, dedup/mod.rs:788 and dedup/stage.rs:200 clone file-name
+                // Strings; GTID or expired-prepare handling can allocate), and
+                // statement_effects (ddl.rs:54,129). The last tokenizes the text (and executable
+                // comments recursively, depth <=4; word Strings move into Tok), scans once, and
+                // dedups in O(M^2); it allocates token/Tok and parser/result Vecs, one uppercase
+                // keyword per sub-statement and two Strings per parsed name (dedup moves those
+                // Strings). fallback (ddl.rs:172) allocates its keyword/schema/"*" Strings;
+                // statement-format DML additionally allocates in
+                // note_statement_dml (keyword/table/schema Strings and its map entry).
+                //
+                // Empty tables or !ddl_in_stream skips the image-map/on_tables_changed/lost-table
+                // blocks. Otherwise on_heap (engine/mod.rs:80) allocates one boxed future; the
+                // image-map loop (binlog/stream.rs:897,905) does <=K removes or one clear.
+                // on_tables_changed (routes.rs:427) clears shapes/catalog in O(S+Cat) (their
+                // capacities), dropping entries without a query or new allocation, then:
+                //   * readahead filter/retain (routes.rs:450-456): O(A*K); clean <=A, one Vec
+                //     allocation and two String clones per clean entry (owned keys outlive retain).
+                //   * slots/wanted/plans (routes.rs:470-500): at most
+                //     O(K * sum_v(2*W_v + 2*(T_v+C_v))) comparisons, because every hit scans K
+                //     statement tables, wanted is scanned at most twice per slot (the error/waiting
+                //     fast path and the affected test), and each live/next plan scans its tables
+                //     and cascades. The own_defs check adds one K. todo allocates one Vec with
+                //     <=V entries.
+                //     For an affected view, tables.iter().all is nested in slots.iter().any;
+                //     with R_o=o.retired.len(), slot_uses (startup.rs:1835) also scans that list,
+                //     so the added worst case is O(Affected*K*(V+sum_o R_o)), Affected <=V
+                //     (<=O(V*K*V*(1+R)), R=max R_o). base_name (target/mod.rs:571) borrows.
+                //     hit_parts borrows the cascade parent fields: zero cascade-parent String
+                //     clones (the old temporary TableRef's two Strings are removed).
+                //
+                // The scan bound ends at todo. For each entry (<=V), the existing affected-view
+                // branch is additional: swap_in_place (build.rs:356) may scan V slots in idx_of
+                // (startup.rs:1319), clone held TableRef keys and deep TableInfo values
+                // (build.rs:385-396), and may flush (flush_dedup, flush.rs:967; due jobs can
+                // issue source/target SQL), fence (fence.rs:752), parse_and_plan (plan.rs:93;
+                // catalog queries on misses), and catalog_head (plan.rs:489; current_position
+                // query), then rebuild_routes (routes.rs:116), which allocates route/need/
+                // core_reads maps per affected plan. Otherwise stale_from (build.rs:476) scans
+                // H_v=table_heads.len() and clones its initial Position plus a table-head Position
+                // for each improvement; schedule_replan_at (plan.rs:457) may find the slot in V,
+                // clone one since Position and allocate a replan entry. DROP/TRUNCATE may call
+                // on_view_table_lost even with empty todo (build.rs:497): view_table_hits
+                // (build.rs:531) scans V slots, each live target list G_v=targets.len() and K
+                // tables, and allocates a result Vec, one name String and optionally one Position
+                // String per hit. These happen at most once per affected view per DDL; the SQL is
+                // the existing flush, catalog and fence work just named, never work added by the
+                // unchanged arm. after_boundary (lag.rs:1208) is common to every statement: it
+                // walks live lookbacks and, unless defs_dirty, slots/lag maps in pending_floor
+                // (lag.rs:548,1196), with Position clones at to_position, pending_floor_of and
+                // lower_pos (source/mod.rs:164; lag.rs:231,697), but no SQL query. The last bool
+                // take/OR has no query or allocation. Thus an unaffected DDL pays the text/dedup/
+                // cache work, the O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and
+                // common housekeeping; an affected DDL adds the nested product and the per-todo
+                // work above.
                 self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }

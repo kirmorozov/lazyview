@@ -433,11 +433,12 @@ impl Engine {
         self.shapes.clear();
         // The tables of this DDL whose rows since the last swap provably decoded with the layout
         // they had (no TABLE_MAP read in the read-ahead window); the window ends here.
-        let hit_t = |x: &TableRef| {
-            tables
-                .iter()
-                .any(|t| t.0 == x.0 && (t.1 == "*" || t.1 == x.1))
+        let hit_parts = |schema: &str, name: &str| {
+            tables.iter().any(|t| {
+                t.0.as_str() == schema && (t.1 == "*" || t.1.as_str() == name)
+            })
         };
+        let hit_t = |x: &TableRef| hit_parts(&x.0, &x.1);
         // A DDL against the definitions table itself (the management user's ALTER, or a drop of
         // the schema that holds it) asks for a reload. R3 cost (guard #320, finding 3): the one
         // pair (`defs_schema`, DEFS) goes through the same `hit_t` comparison this function
@@ -461,11 +462,7 @@ impl Engine {
                 self.catalog.invalidate(t);
             }
         }
-        let hit = |x: &TableRef| {
-            tables
-                .iter()
-                .any(|t| t.0 == x.0 && (t.1 == "*" || t.1 == x.1))
-        };
+        let hit = |x: &TableRef| hit_parts(&x.0, &x.1);
         let mut todo: Vec<(u64, bool)> = Vec::new();
         for s in self.slots.iter() {
             if (s.error.is_some() || s.waiting.is_some())
@@ -481,7 +478,7 @@ impl Engine {
                 p.tables.iter().any(hit)
                     || p.cascades
                         .iter()
-                        .any(|c| hit(&(c.parent.schema.clone(), c.parent.name.clone())))
+                        .any(|c| hit_parts(&c.parent.schema, &c.parent.name))
             };
             let affected = s.live.as_ref().map(|l| reads(&l.plan)).unwrap_or(false)
                 || s.next.as_ref().map(|n| reads(&n.plan)).unwrap_or(false)
