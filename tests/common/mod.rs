@@ -1136,12 +1136,35 @@ pub const SERVICE_KEYS: [&str; 3] = [
     "LAZYVIEW_SUPERVISOR",
 ];
 
+/// Engine settings shared by every scenario of one test binary. Each integration-test crate has
+/// its own copy of `common`, so this is process-wide for that binary and does not leak into other
+/// test binaries. The first caller fixes the setting; later callers must pass the same value.
+static ENGINE_DEFAULTS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// Installs the binary-wide engine settings before its first scenario starts an engine.
+pub fn set_engine_defaults(defaults: &[(&str, &str)]) {
+    let defaults: Vec<(String, String)> = defaults
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let current = ENGINE_DEFAULTS.get_or_init(|| defaults.clone());
+    assert_eq!(
+        current, &defaults,
+        "a test binary must use one shared engine-default setting"
+    );
+}
+
 /// The settings every engine the harness starts gets before its overrides, for the source `dsn`.
 /// Both kinds of engine take them from here: the one inside the test process
 /// ([`Ctx::start_engine`]) and the binary as a process of its own
 /// ([`engineproc::EngineProc::start_with`]), which add what is theirs alone.
 pub fn engine_env(dsn: &str, defaults: Defaults) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(shared) = ENGINE_DEFAULTS.get() {
+        for (k, v) in shared {
+            env.insert(k.clone(), v.clone());
+        }
+    }
     let engine_dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
         Ok(u) if !u.is_empty() => dsn_with_user(dsn, &u),
         _ => dsn.to_string(),
