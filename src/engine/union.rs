@@ -1,7 +1,7 @@
 //! UNION ALL engine support: one physical layout, one dirty buffer and one refresh per branch.
 //! Ordinary plans never enter this module; the synthetic plan carries `ViewPlan::branches`.
 
-use crate::accumulate::ViewDirty;
+use crate::accumulate::{KeySet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::engine::connect::SourceConnection;
@@ -218,7 +218,25 @@ impl Engine {
         out.work.source_queries = filled.source_queries;
         out.work.rows.inserted = filled.inserted;
         out.work.rows.deleted = filled.deleted;
-        dirty.all = !out.failed.is_empty();
+        if out.failed.is_empty() {
+            // The shadow copy answered the whole branch debt. Clear only the debt fields; the
+            // per-branch cascade cache and accounting stay with the branch. Retaining the keys
+            // would schedule the same branch forever.
+            let n = dirty.images.len();
+            dirty.units = Default::default();
+            dirty.images = vec![KeySet::default(); n];
+            dirty.derive.clear();
+            dirty.partial.clear();
+            dirty.marks.clear();
+            dirty.holds.clear();
+            dirty.name_pending.clear();
+            dirty.branches.clear();
+            dirty.all = false;
+            dirty.rebuild = false;
+        } else {
+            // A failed target still owes a fresh copy of this branch, not another branch.
+            dirty.all = true;
+        }
         Ok(out)
     }
 }
