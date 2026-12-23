@@ -988,9 +988,11 @@ impl Engine {
     /// the event path); `None` until the reader has consumed a GTID — a pre-GTID cursor text,
     /// byte for byte. `None` for the whole run too when the seed's claim could not be proven
     /// (`gtid_seed_unproven`): an unproven set must ride no save and anchor no dump.
-    /// On the adopted-cursor refusal path this is at most once per stream session; a session ends on
-    /// the error; the next starts after the reconnect backoff, never per event or row; `set_text`
-    /// counts the dirty render and clone.
+    /// On the adopted-cursor refusal path this is at most once per stream session: the event
+    /// `Some(Err)` always ends the session (`src/engine/stream.rs:1002`); a refused connect waits
+    /// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:787`); so at most one
+    /// handler run per `CONNECT.cap`. Never per event or row; `set_text` counts the dirty render
+    /// and clone.
     pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
         self.executed_renders
             .set_text(self.flavor, &self.executed, self.gtid_seed_unproven)
@@ -1101,9 +1103,11 @@ impl ExecutedRenders {
     }
 
     /// See [`Engine::executed_gtid_text`]. On the adopted-cursor refusal path this is at most once
-    /// per stream session; a session ends on the error; the next starts after the reconnect backoff,
-    /// never per event or row. A dirty render walks the set once and the returned cache text is
-    /// cloned once; both are counted.
+    /// per stream session: the event `Some(Err)` always ends the session
+    /// (`src/engine/stream.rs:1002`); a refused connect waits `Policy::CONNECT.cap` before the next
+    /// attempt (`src/engine/stream.rs:787`); so at most one handler run per `CONNECT.cap`. Never per
+    /// event or row. A dirty render walks the set once and the returned cache text is cloned once;
+    /// both are counted.
     pub(super) fn set_text(
         &mut self,
         flavor: crate::binlog::Flavor,

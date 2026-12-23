@@ -240,35 +240,6 @@ pub(super) fn stream_pause(end: Option<StreamEnd>, delivered: bool, streak: u32)
     }
 }
 
-/// The refusal handler's one-shot gate for one stream session. The session is reset only at the
-/// top of the reconnect loop; an error either returns from the handler or ends the read round.
-/// Keeping the gate at both call sites makes the frequency claim executable rather than a comment:
-/// a second refusal in the same session is refused before the handler future is even created.
-/// Cost: one boolean check on a refused connect or stream error, never on an ordinary event or row;
-/// at most once per stream session; a session ends on the error; the next starts after the reconnect
-/// backoff (`src/engine/stream.rs:812-823,1015-1038`).
-#[derive(Default)]
-struct RefusalSession {
-    handled: bool,
-}
-
-impl RefusalSession {
-    fn begin(&mut self) {
-        self.handled = false;
-    }
-
-    fn handle<F, T>(&mut self, f: F) -> Result<T>
-    where
-        F: FnOnce() -> T,
-    {
-        if self.handled {
-            bail!("the binlog refusal handler already ran in this stream session");
-        }
-        self.handled = true;
-        Ok(f())
-    }
-}
-
 impl Drop for StreamingGauge {
     fn drop(&mut self) {
         Metrics::set(&self.0.gauges.streaming, 0);
@@ -619,9 +590,7 @@ impl Engine {
         let mut switched: Option<anyhow::Error> = None;
         // Since when there is no stream, for the targets that are behind (`lag::source_was_away`).
         let mut away: Option<Instant> = None;
-        let mut refusal_session = RefusalSession::default();
         'reconnect: loop {
-            refusal_session.begin();
             // The core's boundary is where reading starts: on the first connect the resume
             // position, on a reconnect the last boundary. Buffered ids then pin real positions,
             // never the empty one that `pending_floor` ignores.
@@ -810,9 +779,7 @@ impl Engine {
                         break 'reconnect;
                     }
                     if Self::binlog_unusable(&e) {
-                        refusal_session
-                            .handle(|| self.on_missing_binlog(&e))?
-                            .await?;
+                        self.on_missing_binlog(&e).await?;
                         pos = self.boundary.to_position();
                         // A refused connect is a new session, not a tight retry loop: use the same
                         // connect-cap wait as the other failed connects before the next attempt.
@@ -1014,9 +981,7 @@ impl Engine {
                     }
                     Some(Err(e)) => {
                         if Self::binlog_unusable(&e) {
-                            refusal_session
-                                .handle(|| self.on_missing_binlog(&e))?
-                                .await?;
+                            self.on_missing_binlog(&e).await?;
                         } else if binlog::is_duplicate_server_id(&e) {
                             self.reroll_server_id();
                         } else if source::is_undecodable(&e) {
@@ -1377,11 +1342,9 @@ impl Engine {
     /// `LAZYVIEW_ON_MISSING_BINLOG` decides what it costs; on one that does not, nothing policy-wise
     /// explains it and only a fail is honest.
     ///
-    /// Cost (guard R3), adopted-cursor arm: at most once per stream session; a session ends on the
-    /// error; the next starts after the reconnect backoff. The `Some(Err)` arm calls the handler and
-    /// then breaks the read loop (`src/engine/stream.rs:1015-1038`), and round cleanup sleeps
-    /// (`src/engine/stream.rs:1223-1230`); the connect arm does the same after its cap wait
-    /// (`src/engine/stream.rs:812-823`). The one-shot `RefusalSession` gate is at both call sites.
+    /// Cost (guard R3), adopted-cursor arm: at most once per stream session: the event arm's Some(Err)
+    /// always ends the session (stream.rs:1002); a refused connect waits Policy::CONNECT.cap before
+    /// the next attempt (stream.rs:787); so at most one handler run per CONNECT.cap.
     /// On this path `executed_gtid_text` -> `set_text` -> `render_set` runs at that same frequency:
     /// a dirty render walks the set once and the cache clone is O(its text), with tokens rendered and
     /// bytes cloned counted at 1x/10x. `set_refused` then calls `dump_state_unnamed`, which scans
@@ -3758,30 +3721,6 @@ pub(super) mod tests {
     use crate::engine::build::tests::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
-
-    /// Each iteration is one refused connect and therefore one new stream session. The closure is
-    /// the handler invocation (in production it creates the handler future), so the count is the
-    /// number of handler runs, not a timer or a log-line count. A second attempt in the same session
-    /// is rejected before that closure runs; beginning the next session permits exactly one more.
-    #[test]
-    fn refused_connects_run_the_refusal_handler_once_per_session() {
-        const N: usize = 10;
-        let mut session = RefusalSession::default();
-        let mut handler_runs = 0;
-        for _ in 0..N {
-            session.begin();
-            session.handle(|| handler_runs += 1).unwrap();
-        }
-        assert_eq!(handler_runs, N, "N refused connects must run N handlers");
-        assert!(
-            session.handle(|| handler_runs += 1).is_err(),
-            "a second refusal in one session must not run the handler"
-        );
-        assert_eq!(handler_runs, N, "the rejected attempt ran no handler");
-        session.begin();
-        session.handle(|| handler_runs += 1).unwrap();
-        assert_eq!(handler_runs, N + 1, "only the new session runs again");
-    }
 
     /// The drain queue keeps its byte total and the file of its oldest events in step with
     /// pushes and pops, stops at its bounds and at the end of the stream, and gives back its
