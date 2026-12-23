@@ -550,11 +550,11 @@ pub(super) fn floor_pins_of<'a>(
     slots: &'a [Slot],
     mut pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
-    mut visit: impl FnMut(FloorPin<'a>, &Position),
+    mut visit: impl FnMut(FloorPin<'a>, Cow<'a, Position>),
 ) {
     for s in slots.iter().filter(|s| s.error.is_none()) {
         if let Some(p) = s.stale_since.as_ref() {
-            visit(FloorPin::Stale { def_id: s.def_id }, p);
+            visit(FloorPin::Stale { def_id: s.def_id }, Cow::Borrowed(p));
         }
         // A frozen live version holds the floor as a maintained one does. The freeze only says its
         // buffer is no longer being appended to and it is no longer refreshed: the table is still
@@ -564,10 +564,10 @@ pub(super) fn floor_pins_of<'a>(
         // never asked whether the version was frozen.
         if let Some(l) = s.live.as_ref() {
             if let Some(p) = l.since.as_ref() {
-                visit(FloorPin::LiveSince { def_id: s.def_id }, p);
+                visit(FloorPin::LiveSince { def_id: s.def_id }, Cow::Borrowed(p));
             }
             if let Some(p) = pinned(s.def_id) {
-                visit(FloorPin::Dedup { def_id: s.def_id }, p.as_ref());
+                visit(FloorPin::Dedup { def_id: s.def_id }, p);
             }
             // The images remembered for later lookups are held only for a version that will still
             // run them: a frozen one refreshes no more, and `after_boundary` stops pruning its
@@ -575,7 +575,7 @@ pub(super) fn floor_pins_of<'a>(
             // freeze instead of for the lookback window.
             if held && !l.frozen {
                 if let Some(p) = l.recent.floor() {
-                    visit(FloorPin::Lookback { def_id: s.def_id }, p);
+                    visit(FloorPin::Lookback { def_id: s.def_id }, Cow::Borrowed(p));
                 }
             }
             // The changes kept for targets that are behind, a target reported down included: they
@@ -596,13 +596,13 @@ pub(super) fn floor_pins_of<'a>(
                         target: t,
                         all: g.all,
                     },
-                    &g.since,
+                    Cow::Borrowed(&g.since),
                 );
             }
         }
         if held {
             if let Some(p) = s.next.as_ref().and_then(Next::images_floor) {
-                visit(FloorPin::Lookback { def_id: s.def_id }, p);
+                visit(FloorPin::Lookback { def_id: s.def_id }, Cow::Borrowed(p));
             }
         }
         if let Some(p) = building_floor(s) {
@@ -611,7 +611,7 @@ pub(super) fn floor_pins_of<'a>(
                     def_id: s.def_id,
                     catch_up: s.next.as_ref().is_some_and(|n| n.catch_up),
                 },
-                p,
+                Cow::Borrowed(p),
             );
         }
     }
@@ -683,13 +683,14 @@ pub(super) fn floor_pin_of<'a>(
     pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
 ) -> Option<(FloorPin<'a>, Position)> {
-    let mut best: Option<(FloorPin<'_>, Position)> = None;
+    let mut best: Option<(FloorPin<'a>, Cow<'a, Position>)> = None;
     floor_pins_of(slots, pinned, held, |kind, p| {
-        if best.as_ref().is_none_or(|(_, at)| p < at) {
-            best = Some((kind, p.clone()));
+        if best.as_ref().is_none_or(|(_, at)| p.as_ref() < at.as_ref()) {
+            best = Some((kind, p));
         }
     });
-    best.filter(|(_, at)| *at < *boundary)
+    best.filter(|(_, at)| at.as_ref() < boundary)
+        .map(|(kind, at)| (kind, at.into_owned()))
 }
 
 /// [`Engine::pending_floor`] over `slots` at `boundary`, without the rest of the engine (the
@@ -702,7 +703,9 @@ pub(super) fn pending_floor_of<'a>(
     held: bool,
 ) -> Position {
     let mut floor = boundary.clone();
-    floor_pins_of(slots, pinned, held, |_, p| lower_pos(&mut floor, Some(p)));
+    floor_pins_of(slots, pinned, held, |_, p| {
+        lower_pos(&mut floor, Some(p.as_ref()))
+    });
     floor
 }
 
@@ -719,13 +722,13 @@ pub(super) fn view_floor_of<'a>(
     s: &'a Slot,
     pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
 ) -> Option<Position> {
-    let mut floor: Option<Position> = None;
+    let mut floor: Option<Cow<'a, Position>> = None;
     floor_pins_of(std::slice::from_ref(s), pinned, false, |_, p| {
-        if !p.file.is_empty() && floor.as_ref().is_none_or(|f| p < f) {
-            floor = Some(p.clone());
+        if !p.file.is_empty() && floor.as_ref().is_none_or(|f| p.as_ref() < f.as_ref()) {
+            floor = Some(p);
         }
     });
-    floor
+    floor.map(Cow::into_owned)
 }
 
 /// `/stats`' `since` of a view after one hand-over to the aggregator, `shown` being what the last
@@ -735,9 +738,10 @@ pub(super) fn view_floor_of<'a>(
 /// moved is shown from `now_unix`; none clears it.
 ///
 /// Cost: one compare per view per hand-over (each flush, and every `STATS_PUBLISH_INTERVAL` while
-/// idle), with dedup pins borrowed rather than cloned. The selected floor is cloned at most once
-/// per view per hand-over, and an `Arc` is allocated only when the floor moved, which the aggregator
-/// then shares by reference. Never per event.
+/// idle). Pins are carried as borrowed `Cow` values while the minimum is selected, so the selected
+/// floor is cloned at most once per view per hand-over, when it is returned for publication. An
+/// `Arc` is allocated only when the floor moved, which the aggregator then shares by reference.
+/// Never per event.
 pub(super) fn published_since(
     shown: &mut Option<Arc<(Position, u64)>>,
     floor: Option<Position>,
