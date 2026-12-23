@@ -1917,6 +1917,7 @@ impl Engine {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            read_check: None,
             stats: Default::default(),
             applied_ts: 0,
         });

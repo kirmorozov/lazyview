@@ -299,20 +299,36 @@ impl SourceClock {
     /// Seconds `applied_ts` is behind the source, saturating:
     ///
     /// * `0` while the stream is at its head (a heartbeat proved it after the last change a view
-    ///   reads, see [`SourceClock::at_head`]), the reader is reading, and the view has applied
-    ///   every change read — an idle source, however long idle, is 0 seconds behind, which is
-    ///   what the old "position age" gauge could not say. Nothing in this branch is a clock
-    ///   reading, so nothing in it can round up (#522);
+    ///   reads, see [`SourceClock::at_head`]), the reader is reading, and the view is settled:
+    ///   it has applied every change read and has no work, build, error or wait of its own. An
+    ///   idle source, however long idle, is 0 seconds behind, which is what the old "position
+    ///   age" gauge could not say. Nothing in this branch is a clock reading, so nothing in it
+    ///   can round up (#522);
     /// * otherwise the age of the newest applied change on the source's clock, so a backlog
     ///   after an outage, a reader held by a build's budget, a reconnecting stream and a view
     ///   whose refresh keeps failing all show a number that grows with the time the source has
-    ///   been ahead.
-    pub(super) fn lag(&self, applied_ts: u64) -> u64 {
+    ///   been ahead. An unsettled view rounds that whole-second age up to at least 1: a pending
+    ///   change stamped in the last applied change's second must not read as zero merely because
+    ///   a heartbeat proved the source position (#561).
+    pub(super) fn lag(&self, applied_ts: u64, settled: bool) -> u64 {
         let applied = self.applied(applied_ts);
-        if self.at_head && self.reading && applied >= self.fed_ts {
+        if settled && self.at_head && self.reading && applied >= self.fed_ts {
+            return 0;
+        }
+        self.lag_at(applied_ts, self.now(), settled)
+    }
+
+    fn lag_at(&self, applied_ts: u64, now: u64, settled: bool) -> u64 {
+        let applied = self.applied(applied_ts);
+        if settled && self.at_head && self.reading && applied >= self.fed_ts {
             0
         } else {
-            self.now().saturating_sub(applied)
+            let lag = now.saturating_sub(applied);
+            if settled {
+                lag
+            } else {
+                lag.max(1)
+            }
         }
     }
 }
@@ -335,9 +351,9 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 3600, // the source's clock runs an hour ahead of the host's
         };
-        assert_eq!(caught.lag(2000), 0, "caught up, at head: 0");
+        assert_eq!(caught.lag(2000, true), 0, "caught up, at head: 0");
         assert_eq!(
-            caught.lag(0),
+            caught.lag(0, true),
             0,
             "nothing applied yet, measured against the gap head: 0"
         );
@@ -357,7 +373,7 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        let lag = c.lag(applied);
+        let lag = c.lag(applied, false);
         assert!(
             (29..=32).contains(&lag),
             "backlog lag {lag} is not ~30s of real age"
@@ -380,7 +396,7 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        let lag = c.lag(0);
+        let lag = c.lag(0, false);
         assert!(
             (38..=44).contains(&lag),
             "gap lag {lag} is not ~40s (the length of the gap)"
@@ -402,12 +418,12 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        assert_eq!(caught.lag(applied), 0, "caught up while reading: 0");
+        assert_eq!(caught.lag(applied, true), 0, "caught up while reading: 0");
         let held = SourceClock {
             reading: false,
             ..caught
         };
-        let lag = held.lag(applied);
+        let lag = held.lag(applied, true);
         assert!(
             (4..=8).contains(&lag),
             "held-reader lag {lag} is not ~5s and growing"
@@ -428,7 +444,7 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        let lag = c.lag(0);
+        let lag = c.lag(0, false);
         assert!(
             (5..=10).contains(&lag),
             "lag {lag} is not ~7s of age since the heartbeat (and never the age of the epoch)"
@@ -436,6 +452,32 @@ pub(super) mod clock_tests {
         assert!(
             lag < 60,
             "lag {lag} reads the epoch, not the last heartbeat"
+        );
+    }
+
+    /// #561: a pending change stamped in the last applied change's second must not read as
+    /// caught up merely because the heartbeat proved the source position. The explicit clock
+    /// keeps the whole-second boundary deterministic; a settled view keeps the idle zero.
+    #[test]
+    pub(crate) fn pending_same_second_is_not_zero() {
+        let stamp = 2_000;
+        let c = SourceClock {
+            fed_ts: stamp,
+            gap_ts: stamp,
+            head_ts: stamp,
+            at_head: true,
+            reading: true,
+            offset: 0,
+        };
+        assert_eq!(
+            c.lag_at(stamp, stamp, false),
+            1,
+            "a pending change in the applied change's second rounds up, never down to zero"
+        );
+        assert_eq!(
+            c.lag_at(stamp, stamp, true),
+            0,
+            "a settled view at the head keeps the idle-source zero"
         );
     }
 }
