@@ -13,6 +13,7 @@ use common::soakcheck::{
     quiesce_and_check, run_dir, scan_warns, soak_check_s, Attribution, Check, CheckRow, Ledger,
     Outage, Report, Window,
 };
+use common::soakengine::{Shipped, SoakEngine};
 use common::soakwork::{
     run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
     SOAK_TABLES,
@@ -245,6 +246,7 @@ fn soak_mode(mode: &'static str) {
             ctx.skip("set LAZYVIEW_TEST_SOAK_CONTAINERS to a server of its own to stop");
             return Ok(());
         }
+        let shipped = Shipped::version()?;
         let dir = run_dir();
         // `LAZYVIEW_TEST_SOAK_SEED` (a u64, decimal or `0x` hex) pins the run's seed: the replay
         // drill of `soak_minutes` replays a past run's schedule and workload from its reported
@@ -266,12 +268,22 @@ fn soak_mode(mode: &'static str) {
         // T7: the random toxic joins the schedule only in the long mode, only when the run
         // opted in, and only when the host's daemon is there to serve it (D6: never the smoke).
         let network = mode == "long" && soak_toxi() && toxi::endpoint().is_some();
+        ensure!(
+            !network || shipped.is_none(),
+            "LAZYVIEW_TEST_SOAK_TOXI needs the engine inside the test process: a release build ignores \
+             the settings that send it through the proxies, and the event would prove nothing"
+        );
         let events = if mode == "source_pause" {
             vec![(Duration::from_secs(10), Chaos::SourcePause)]
         } else {
             plan(seed, minutes, per_hour, network)
         };
         let mut report = Report::new(mode, seed, &ctx.server().base_dsn, ctx.flavor());
+        report.minutes = minutes;
+        report.version = match &shipped {
+            Some(v) => format!("{v}, the given binary as a process of its own"),
+            None => format!("{} inside the test process", report.version),
+        };
         let mut logs: Vec<PathBuf> = Vec::new();
         // What the events of the run account for: the counter budget (S2.4, #266), with the window
         // each stop/crash owns for a fence of the write it left in flight, and the source outages.
@@ -285,18 +297,22 @@ fn soak_mode(mode: &'static str) {
             events.len(),
             dir.display()
         ));
-        let out = soak_run(
-            &ctx,
+        let run = SoakRun {
+            ctx: &ctx,
             seed,
             minutes,
-            &events,
+            events: &events,
             check_s,
             sizes,
-            &mut report,
-            &mut logs,
-            &mut attribution,
-        )
-        .await;
+            report: &mut report,
+            logs: &mut logs,
+            attribution: &mut attribution,
+        };
+        let out = match &shipped {
+            Some(_) => soak_run::<Shipped>(run).await,
+            None => soak_run::<Engine>(run).await,
+        };
+        report.ended = Some(Instant::now());
         // The report is the evidence and `finish_run` (`mod.rs:856`) drops the schemas and the
         // engine log dir afterwards: write it on every path, including this one (F12).
         // A hard error out of `soak_run` is not a check row — an event that could not be
@@ -335,21 +351,34 @@ fn soak_mode(mode: &'static str) {
     });
 }
 
+/// What [`soak_run`] works with.
+struct SoakRun<'a> {
+    ctx: &'a Ctx,
+    seed: u64,
+    minutes: u32,
+    events: &'a [(Duration, Chaos)],
+    check_s: u64,
+    sizes: Sizes,
+    report: &'a mut Report,
+    logs: &'a mut Vec<PathBuf>,
+    attribution: &'a mut Attribution,
+}
+
 /// One soak run: the schema and the views, the paced writers, the seeded schedule of §3 and the
 /// checks of §4 on their own interval, then the counters of the report (§4) — the caller writes
 /// the report itself, on every path.
-#[allow(clippy::too_many_arguments)]
-async fn soak_run(
-    ctx: &Ctx,
-    seed: u64,
-    minutes: u32,
-    events: &[(Duration, Chaos)],
-    check_s: u64,
-    sizes: Sizes,
-    report: &mut Report,
-    logs: &mut Vec<PathBuf>,
-    attribution: &mut Attribution,
-) -> Result<()> {
+async fn soak_run<E: SoakEngine>(run: SoakRun<'_>) -> Result<()> {
+    let SoakRun {
+        ctx,
+        seed,
+        minutes,
+        events,
+        check_s,
+        sizes,
+        report,
+        logs,
+        attribution,
+    } = run;
     let specs = soak_views();
     ensure!(
         specs.len() >= 20,
@@ -367,14 +396,15 @@ async fn soak_run(
     // shape `soak_workload_is_deterministic` uses), with the engine's own health endpoint so
     // `/metrics` answers for the lag and memory samples (S2.6). The endpoint gets port `0` and the
     // soak reads the address it bound (issue #431), in `soakcheck`'s sample.
-    let (eng, _) = start_with_views(
+    let (mut eng, _) = start_engine_with_views::<E>(
         ctx,
         &db,
         &specs,
         &[("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY)],
     )
     .await?;
-    logs.push(eng.log_path.clone());
+    logs.push(eng.log_path().to_path_buf());
+    report.lives.push(eng.life());
 
     let n_writers = soak_writers();
     let per_writer = ((usize::try_from(soak_rate()).unwrap_or(1)) / n_writers).max(1) as u32;
@@ -382,7 +412,7 @@ async fn soak_run(
     let began = Instant::now();
     let deadline = began + Duration::from_secs(u64::from(minutes) * 60);
     let mut next_check = began + Duration::from_secs(check_s);
-    let mut window = Window::now(&eng);
+    let mut window = Window(eng.reading().await?.counters);
     // The run owns its engine until the tail. `run_event` takes it and hands back the one to
     // continue with, so an event that fails part-way (`EngineStop` on an engine that would not
     // come up, #347) leaves the run without one — and the tail still owes the report the counters
@@ -417,6 +447,7 @@ async fn soak_run(
                 writers: &mut writers,
                 ov: &ov,
                 logs,
+                lives: &mut report.lives,
                 approved: &mut approved,
                 attribution,
                 seed,
@@ -440,11 +471,14 @@ async fn soak_run(
                 Ok(v) => v,
                 Err(e) => break Err(e),
             };
-            eng = Some(next);
+            let next = eng.insert(next);
             // An event that stopped the engine handed back a new one, and `Snapshot::since`
             // subtracts (`metrics.rs:44`): a window opened on the old engine's counters would
             // underflow. Every counter table starts at the engine it measures.
-            window = Window::now(eng.as_ref().expect("the event handed one back"));
+            window = match next.reading().await {
+                Ok(r) => Window(r.counters),
+                Err(e) => break Err(e),
+            };
             fold(report, &row, began);
             report.events.push(Check {
                 name: kind.name(),
@@ -464,10 +498,15 @@ async fn soak_run(
             continue; // an event became due while waiting
         }
         next_check = Instant::now() + Duration::from_secs(check_s);
-        let (d, w) = window.roll(
-            eng.as_ref()
-                .expect("the run holds its engine until the tail"),
-        );
+        let now = eng
+            .as_mut()
+            .expect("the run holds its engine until the tail")
+            .reading()
+            .await;
+        let (d, w) = match now {
+            Ok(r) => window.roll(&r.counters),
+            Err(e) => break Err(e),
+        };
         window = w;
         for (name, value) in &d {
             if *value > 0 {
@@ -510,11 +549,14 @@ async fn soak_run(
     // with one, `None` after a chaos event consumed it and failed — then the harness's `Drop` kills
     // the process, and the counters of what did happen are still worth printing. #347's report had
     // neither: the `?` that ended the run skipped every line below.
-    if let Some(eng) = eng.take() {
-        let (d, _) = window.roll(&eng);
-        for (name, value) in &d {
-            if *value > 0 {
-                *totals.entry(*name).or_default() += *value;
+    if let Some(mut eng) = eng.take() {
+        // An engine that is gone has no counters to read; `out` says why the run ended.
+        if let Ok(r) = eng.reading().await {
+            let (d, _) = window.roll(&r.counters);
+            for (name, value) in &d {
+                if *value > 0 {
+                    *totals.entry(*name).or_default() += *value;
+                }
             }
         }
         if out.is_ok() {
@@ -540,16 +582,17 @@ async fn soak_run(
 fn fold(report: &mut Report, row: &CheckRow, began: Instant) {
     report.lag_secs.push(row.lag.settle_s);
     // An event whose check failed has no sample: a 0 would bend the memory trend.
-    if row.mem.rss_kib > 0 {
+    if row.mem.harness_kib > 0 {
         report
             .rss
-            .push((began.elapsed().as_secs_f64(), row.mem.rss_kib));
+            .push((began.elapsed().as_secs_f64(), row.mem.harness_kib));
         if let Some(h) = row.mem.heap {
             let at = began.elapsed().as_secs_f64();
             report.heap.push((at, h.used_kib));
         }
     }
     report.views = row.views.clone();
+    report.observe_rebuilds(&row.views);
 }
 
 /// Writes `report.md` / `report.json` and copies the engine logs next to them: `finish_run`
