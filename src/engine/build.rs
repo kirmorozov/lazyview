@@ -7,7 +7,9 @@ use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
-use crate::engine::fence::{is_leader_hold, leader_holds, LeaderHold, LEADER_HOLD_WORDS};
+use crate::engine::fence::{
+    is_leader_hold, leader_holds, leader_unconfirmed, LeaderHold, LEADER_HOLD_WORDS,
+};
 use crate::engine::flush::buffer_bytes;
 use crate::engine::lag::{
     holds_at_read, lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES,
@@ -1903,8 +1905,11 @@ impl Engine {
         // that does not answer, and an instance that has just lost its lock has no right to report
         // every target it maintains down. The entry keeps its whole-view debt and backs off one
         // step, so the catch-up starts on the first tick after the lock is confirmed again.
-        if leader_holds(&self.leader_state) {
-            debug!(view = %name, target = %t,
+        // The same holds while the gates are still open but a beat has gone unanswered (#938): they
+        // are sure to close before the lock is confirmed, and a catch-up paid before that is paid
+        // again for the write the closed gate refuses.
+        if leader_unconfirmed(&self.leader_state) {
+            debug!(view = %name, target = %t, writes_held = leader_holds(&self.leader_state),
                    "the whole view's catch-up is held by the leadership lock: no build started, \
                     nothing counted against the target");
             if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
@@ -2820,7 +2825,6 @@ pub(super) async fn build_task(
             let filled = mv::fill(
                 &mut src,
                 &src_peer,
-                &plan,
                 &layout,
                 &mut bt,
                 &name,

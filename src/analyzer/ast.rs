@@ -2,11 +2,13 @@
 
 use std::ops::ControlFlow;
 
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    visit_expressions, BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg,
+    visit_expressions, BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Join,
     JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select,
-    SelectItem, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit, Visitor,
+    SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
+    Visitor,
 };
 
 use super::ir::Pos;
@@ -67,6 +69,16 @@ fn call_of(name: &str, args: Vec<FunctionArg>) -> Expr {
     })
 }
 
+/// `EXISTS (select)`.
+pub(crate) fn exists(select: Select) -> Expr {
+    Expr::Exists {
+        subquery: Box::new(crate::dialect::text::query(SetExpr::Select(Box::new(
+            select,
+        )))),
+        negated: false,
+    }
+}
+
 /// `COUNT(*)`.
 pub(crate) fn count_rows() -> Expr {
     call_of(
@@ -82,6 +94,20 @@ pub(crate) fn cast(e: Expr, ty: DataType) -> Expr {
         expr: Box::new(e),
         data_type: ty,
         format: None,
+    }
+}
+
+/// `CASE WHEN condition THEN 1 END`.
+pub(crate) fn one_when(condition: Expr) -> Expr {
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: vec![CaseWhen {
+            condition,
+            result: number(1),
+        }],
+        else_result: None,
     }
 }
 

@@ -843,22 +843,28 @@ impl ReattachReader {
     /// and a last line without its newline is left for the next read because its writer has not
     /// finished it (`first_line_with` does the same).
     pub fn read(&mut self, m: &Metrics) -> ReattachSig {
-        use std::io::{BufRead, Seek, SeekFrom};
-        let mut sig = ReattachSig {
+        ReattachSig {
             streaming: Metrics::get(&m.gauges.streaming) == 1,
             rounds: Metrics::get(&m.stream_reconnect_transient)
                 + Metrics::get(&m.stream_reconnect_closed)
                 + Metrics::get(&m.stream_reconnect_silence)
                 + Metrics::get(&m.stream_reconnect_undecodable),
-            statements: self.statements,
+            statements: self.lines(),
             applied: m.applied(),
-        };
+        }
+    }
+
+    /// The [`REATTACH_LINES`] seen since this reader began, after reading what the log gained since
+    /// the last call: the part of [`Self::read`] that needs no in-process [`Metrics`], so an engine
+    /// that runs as a process of its own is measured by the same words (`soakengine::Shipped`).
+    pub fn lines(&mut self) -> u64 {
+        use std::io::{BufRead, Seek, SeekFrom};
         let Ok(file) = std::fs::File::open(&self.log_path) else {
-            return sig;
+            return self.statements;
         };
         let mut r = std::io::BufReader::new(file);
         if r.seek(SeekFrom::Start(self.from)).is_err() {
-            return sig;
+            return self.statements;
         }
         let mut buf = Vec::new();
         loop {
@@ -872,10 +878,9 @@ impl ReattachReader {
             let line = String::from_utf8_lossy(&buf);
             if REATTACH_LINES.iter().any(|n| line.contains(n)) {
                 self.statements += 1;
-                sig.statements = self.statements;
             }
         }
-        sig
+        self.statements
     }
 }
 

@@ -34,8 +34,11 @@
 #       and the job says so: that is a planned command change, and the `plans-change` label is its
 #       way through.
 #   scripts/golden-plans.sh extract <tree-dir> <out-dir>
-#       run scripts/extract-golden-corpus.py in <tree-dir>, writing corpus.tsv and catalog.tsv
-#       into <out-dir>. The lib test binary reads them through LAZYVIEW_GOLDEN_CORPUS_DIR.
+#       run the extractor belonging to this script against <tree-dir>, writing corpus.tsv and
+#       catalog.tsv into <out-dir>. GOLDEN_PLANS_TREE can point at a different code checkout: CI
+#       uses it when the script itself is loaded from gp/tool (the workflow commit), so an old PR
+#       head without the extractor is still scanned. The lib test binary reads the files through
+#       LAZYVIEW_GOLDEN_CORPUS_DIR.
 #   scripts/golden-plans.sh dump <lib-test-exe> <mysql|postgres> <out-file> <corpus-dir>
 #       run the command once, timed; judge the run (libtest result line, the test ran by name, the
 #       file exists with one `###` block per definition of <corpus-dir>/corpus.tsv) and print
@@ -43,7 +46,8 @@
 #   scripts/golden-plans.sh build <tree-dir> <target-dir>
 #       CI-side leg: cargo test --lib --no-run in <tree-dir> (a git-archive tree) and print the
 #       lib test executable's path. Plain cargo: the `golden plans` job installs the toolchain and
-#       restores the shared rust-cache around this call.
+#       restores the shared rust-cache around this call. A local CARGO wrapper (tmp/lvs-cargo.sh)
+#       can be supplied instead; it receives tree, target, log and the cargo arguments.
 #   scripts/golden-plans.sh exe <json-or-log-file>
 #       the lib test executable's path out of cargo's --message-format=json output (a merged log
 #       with progress lines works too: jq reads it line-tolerantly). The local script builds
@@ -54,7 +58,17 @@
 #       except with PLANS_CHANGE=1 (the `plans-change` label): then the diff is reported and the
 #       exit is 0 — the move was reviewed, that is what the label says.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+
+# The script and the code under comparison can live in different checkouts. CI loads this file
+# from gp/tool (the workflow commit) and sets GOLDEN_PLANS_TREE to the PR head checkout. Without
+# the override, preserve the local behaviour: both roots are the script's own repository.
+TOOL_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+if [ -n "${GOLDEN_PLANS_TREE:-}" ]; then
+  TREE_ROOT=$(cd "$GOLDEN_PLANS_TREE" && pwd)
+else
+  TREE_ROOT=$TOOL_ROOT
+fi
+cd "$TREE_ROOT"
 
 DUMP_TEST=analyzer::tests::golden_plans::golden_plan_corpus_dump
 GEN_FILES=(src/analyzer/tests/golden_plans.rs scripts/golden-plans.sh scripts/extract-golden-corpus.py)
@@ -73,32 +87,65 @@ exe_of_json() {
               and .profile?.test == true and .target?.kind? == ["lib"]) | .executable' "$1" | tail -1
 }
 
+# The cache key describes the command and the tools actually used. Scripts come from the
+# script's own checkout (the workflow commit in CI); the command comes from the code head when
+# it has one, with the workflow's command as the fallback for a head predating #874.
+gen_file() {
+  local f=$1
+  case $f in
+    scripts/*)
+      if [ -f "$TOOL_ROOT/$f" ]; then cat "$TOOL_ROOT/$f"; else printf 'ABSENT %s\n' "$f"; fi
+      ;;
+    *)
+      if [ -f "$f" ]; then
+        cat "$f"
+      elif [ -f "$TOOL_ROOT/$f" ]; then
+        cat "$TOOL_ROOT/$f"
+      else
+        printf 'ABSENT %s\n' "$f"
+      fi
+      ;;
+  esac
+}
+
 case "${1:-}" in
   key)
     sha=${2:?usage: golden-plans.sh key <commit-for-name>}
     sha=$(git rev-parse --verify -q "${sha}^{commit}") || die "key: no commit $2"
-    genhash=$( { for f in "${GEN_FILES[@]}"; do
-                   [ -f "$f" ] && cat "$f" || printf 'ABSENT %s\n' "$f"; done; } | sha256sum | cut -c1-16)
+    genhash=$( { for f in "${GEN_FILES[@]}"; do gen_file "$f"; done; } | sha256sum | cut -c1-16)
     echo "golden-plans-${sha}-${genhash}"
     ;;
   base-tree)
     dest=${2:?}; base=${3:?}; headref=${4:-HEAD}
     git rev-parse --verify -q "${base}^{commit}" >/dev/null || die "base-tree: no commit $base"
+    git rev-parse --verify -q "${headref}^{commit}" >/dev/null || die "base-tree: no commit $headref"
     case $dest in ""|.|/|"$PWD") die "base-tree: refuse to overwrite '$dest'";; esac
     rm -rf "$dest"; mkdir -p "$dest"
     git archive "$base" | tar -x -C "$dest"
-    git archive "$headref" -- "${OVERLAY[@]}" | tar -x -C "$dest"
+    if git cat-file -e "${headref}:src/analyzer/tests/golden_plans.rs" 2>/dev/null; then
+      git archive "$headref" -- "${OVERLAY[@]}" | tar -x -C "$dest"
+      command_from=$headref
+    else
+      # A PR head can predate #874. Its planner is still the code under comparison, but the
+      # golden command is tooling and comes from the workflow checkout instead of failing archive.
+      [ -f "$TOOL_ROOT/src/analyzer/tests/golden_plans.rs" ] \
+        || die "base-tree: $headref has no golden command and the workflow tree has none"
+      mkdir -p "$dest/src/analyzer/tests"
+      cp "$TOOL_ROOT/src/analyzer/tests/golden_plans.rs" "$dest/src/analyzer/tests/golden_plans.rs"
+      command_from="$TOOL_ROOT (workflow fallback)"
+    fi
     tests_rs="$dest/src/analyzer/tests.rs"
     [ -f "$tests_rs" ] || die "base-tree: $base has no src/analyzer/tests.rs to hang the command on"
     grep -q '^mod golden_plans;' "$tests_rs" || echo 'mod golden_plans;' >> "$tests_rs"
-    echo "base-tree: $base at $dest, command from $headref"
+    echo "base-tree: $base at $dest, command from $command_from"
     ;;
   extract)
     tree=${2:?usage: golden-plans.sh extract <tree-dir> <out-dir>}
     out=${3:?usage: golden-plans.sh extract <tree-dir> <out-dir>}
-    [ -f "$tree/scripts/extract-golden-corpus.py" ] || die "extract: $tree has no extractor"
+    tree=$(cd "$tree" && pwd)
+    [ -f "$TOOL_ROOT/scripts/extract-golden-corpus.py" ] || die "extract: $TOOL_ROOT has no extractor"
     mkdir -p "$out"
-    python3 "$tree/scripts/extract-golden-corpus.py" "$out"
+    python3 "$TOOL_ROOT/scripts/extract-golden-corpus.py" --root "$tree" "$out"
     ;;
   dump)
     exe=${2:?}; family=${3:?}; out=${4:?}; corpus_dir=${5:?usage: golden-plans.sh dump <exe> <family> <out-file> <corpus-dir>}
@@ -137,9 +184,15 @@ $(head -20 "$log")"
     [ -f "$tree/Cargo.toml" ] || die "build: $tree is not a cargo tree"
     mkdir -p "$target"
     t0=$(date +%s)
-    ( cd "$tree" && CARGO_TARGET_DIR="$target" cargo test --locked --lib --no-run \
-        --message-format=json > "$target/build.json" 2> "$target/build.err" ) \
-      || die "build: cargo test --lib --no-run failed in $tree (see $target/build.err)"
+    if [ -n "${CARGO:-}" ] && [ "$CARGO" != cargo ]; then
+      "$CARGO" "$tree" "$target" "$target/build.json" test --locked --lib --no-run \
+        --message-format=json || die "build: cargo test --lib --no-run failed in $tree (see $target/build.json)"
+      : > "$target/build.err"
+    else
+      ( cd "$tree" && CARGO_TARGET_DIR="$target" cargo test --locked --lib --no-run \
+          --message-format=json > "$target/build.json" 2> "$target/build.err" ) \
+        || die "build: cargo test --lib --no-run failed in $tree (see $target/build.err)"
+    fi
     echo "built the lib tests of $tree in $(( $(date +%s) - t0 ))s" >&2
     exe=$(exe_of_json "$target/build.json")
     [ -n "$exe" ] || die "build: no lib test executable in $target/build.json"

@@ -276,36 +276,26 @@ pub fn unrename_plan(db: &Db, mut p: lazyview::analyze::ViewPlan) -> lazyview::a
     for a in &mut p.aliases {
         a.name = name(&a.name);
         a.table = table(&a.table);
-        a.semi = a.semi.as_deref().map(sql);
-        a.subst_from = (sql(&a.subst_from.0), sql(&a.subst_from.1));
     }
     for c in &mut p.cascades {
         c.parent = table(&c.parent);
         c.child = (name(&c.child.0), name(&c.child.1));
     }
-    for v in [&mut p.projection, &mut p.unit_exprs] {
-        for s in v.iter_mut() {
-            *s = sql(s);
-        }
+    for s in &mut p.unit_exprs {
+        *s = sql(s);
+    }
+    for s in p.written.iter_mut().flatten() {
+        *s = sql(s);
     }
     for k in &mut p.lineage {
         for s in &mut k.exprs {
             *s = sql(s);
         }
     }
-    p.from_sql = sql(&p.from_sql);
-    p.full_select = sql(&p.full_select);
-    for o in [
-        &mut p.where_sql,
-        &mut p.group_sql,
-        &mut p.having_sql,
-        &mut p.order_limit_sql,
-        &mut p.window_sql,
-        &mut p.lookup_where_sql,
-    ] {
-        if let Some(s) = o.as_mut() {
-            *s = sql(s);
-        }
+    p.full_select = p.full_select.as_deref().map(sql);
+    let text = format!("CREATE VIEW v AS {}", sql(&p.query.to_string()));
+    if let Ok(d) = lazyview::analyze::parse_definition(&text) {
+        *p.query = d.query;
     }
     p
 }
