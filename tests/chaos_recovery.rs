@@ -534,8 +534,9 @@ fn sigstop_takeover(mid_statement: bool) {
         let backlog = burst(&db, seed, 1500).await?;
         recovery::wait_kill_point(&old, KillPoint::Steady, &backlog, &None, T_STREAM).await?;
         if mid_statement {
-            // A new session has prepared nothing yet, so its next position save has both packets. The
-            // write that makes one due is to a table no view reads: no row of a view moves with it.
+            // A new session has prepared nothing yet, so its next position save has both packets.
+            // The unread DDL/row below does not arm that save; the final view-read UPDATE does, so
+            // this leg holds a real save without relying on the idle backstop.
             meta_link.hold_prepare("SET `binlog_file` = ?, `binlog_pos` = ? WHERE");
             meta_link.cut();
             let mut c = db.conn().await?;
@@ -544,6 +545,9 @@ fn sigstop_takeover(mid_statement: bool) {
                 &[
                     "CREATE TABLE nobody_reads (id INT PRIMARY KEY)",
                     "INSERT INTO nobody_reads VALUES (1)",
+                    // Unread DDL and rows arm no save since #901/#982. This view-read row is the
+                    // explicit arm for the next position save that this leg is about to hold.
+                    "UPDATE items SET qty = qty WHERE id = 1",
                 ],
             )
             .await?;
@@ -1254,6 +1258,9 @@ fn m2_lost_answer_ends_the_statement() {
             &[
                 "CREATE TABLE nobody_reads (id INT PRIMARY KEY)",
                 "INSERT INTO nobody_reads VALUES (1)",
+                // The unread statements above arm no save. This view-read row explicitly arms the
+                // position save whose lost answer this leg measures.
+                "UPDATE items SET qty = qty WHERE id = 1",
             ],
         )
         .await?;

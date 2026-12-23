@@ -572,7 +572,9 @@ fn visibility_gtid_fence_covers_xa_commit() {
 /// ROLLBACK, each on an idle engine, each checked; then the saved set. Returns the engine's log.
 async fn xa_tail_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path::PathBuf> {
     let (mut c, mut eng) = start(ctx, db, specs).await?;
-    // No view reads it: a row here only makes the engine save past it.
+    // vis_mark is deliberately unread: its CREATE is an unread DDL in the stream. marker()
+    // writes t with an odd v instead, a view-read transaction that leaves v_even unchanged and
+    // arms the save by condition rather than by the idle backstop.
     exec(&mut c, "CREATE TABLE vis_mark (id INT PRIMARY KEY)").await?;
     let mut xa_gtids: Vec<String> = Vec::new();
     for (i, (xid, end)) in [
@@ -583,9 +585,9 @@ async fn xa_tail_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path
     .into_iter()
     .enumerate()
     {
-        // Nothing of the engine's own in flight: it saved past the marker (that save is visible),
-        // so the flush that reads the XA is the next thing it does and cannot land after the
-        // commit by being late.
+        // Nothing of the engine's own in flight: the view-read marker's save is visible, so the
+        // flush that reads the XA is the next thing it does and cannot land after the commit by
+        // being late. This is a condition wait, not a wait for the 60 s idle backstop.
         let mark = marker(&mut c, i).await?;
         wait_until("the engine to save past the marker", t_catchup(), || {
             let (db, mark) = (db, mark.clone());
@@ -637,10 +639,17 @@ async fn xa_tail_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path
     Ok(log)
 }
 
-/// Writes marker row `i` and returns the end of that transaction in the binlog (its XID event).
+/// Writes marker row `i` into `t` and returns the end of that transaction in the binlog (its XID
+/// event). `t` is read by [`view`], so this transaction arms the position save; its odd `v` keeps
+/// the row out of `v_even`, and the explicit column list also works after the later ALTERs add
+/// columns. The unread `vis_mark` table is setup only and is not the marker being waited on.
 async fn marker(c: &mut Conn, i: usize) -> Result<lazyview::source::Position> {
     let from = server_position(c).await?;
-    exec(c, &format!("INSERT INTO vis_mark VALUES ({i})")).await?;
+    exec(
+        c,
+        &format!("INSERT INTO t (id, v) VALUES ({}, 1)", 100 + i),
+    )
+    .await?;
     let events = rows(
         c,
         &format!("SHOW BINLOG EVENTS IN {} FROM {}", q(&from.file), from.pos),
@@ -651,7 +660,7 @@ async fn marker(c: &mut Conn, i: usize) -> Result<lazyview::source::Position> {
         let kind = e.get(2).cloned().flatten().unwrap_or_default();
         let info = e.get(5).cloned().flatten().unwrap_or_default();
         if kind == "Table_map" {
-            ours = info.contains(".vis_mark)");
+            ours = info.contains(".t)");
         } else if kind == "Xid" && ours {
             let pos = e.get(4).cloned().flatten().unwrap_or_default().parse()?;
             return Ok(lazyview::source::Position {
@@ -1019,6 +1028,7 @@ async fn ddl_drain_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::pa
     const TRIES: usize = 5;
     let (mut c, mut eng) =
         start_with(ctx, db, specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "3000")]).await?;
+    // As in `xa_tail_run`: vis_mark is unread setup; marker() uses a view-read row of t.
     exec(&mut c, "CREATE TABLE vis_mark (id INT PRIMARY KEY)").await?;
     let mut w = db.conn().await?;
     let mut held = false;
