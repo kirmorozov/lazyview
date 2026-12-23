@@ -6183,6 +6183,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn branch_totals_survive_detach_take_and_merge() {
+        let mut root = ViewDirty::for_aliases(0);
+        root.branch_mut(0, 0).insert_unit_int(1);
+        root.branch_mut(1, 0).insert_unit_int(2);
+        assert_eq!(root.key_count(), 2);
+
+        let mut branch = root.take_branch(0);
+        assert_eq!(root.key_count(), 1);
+        assert_eq!(branch.key_count(), 1);
+        branch.insert_unit_int(3);
+        assert_eq!(root.key_count(), 1, "a detached branch must not charge its old root");
+        root.put_branch(0, branch);
+        assert_eq!(root.key_count(), 3);
+
+        let taken = root.take();
+        assert_eq!(taken.key_count(), 3);
+        assert!(root.is_empty());
+        root.merge(taken);
+        assert_eq!(root.key_count(), 3);
+        assert_eq!(root.buffer_bytes(), 3 * INT_KEY_BYTES);
+    }
+
     /// A failed refresh's buffer goes back: nothing lost or dropped, images grown to the
     /// bigger side, all/rebuild or-ed, a repeated mark pushed once.
     #[test]
