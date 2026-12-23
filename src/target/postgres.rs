@@ -3728,6 +3728,7 @@ mod tests {
             primary,
             lineage: Vec::new(),
             epoch: Vec::new(),
+            reads: Default::default(),
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
@@ -4848,6 +4849,7 @@ mod live {
             primary: false,
             lineage: vec![vec![2]],
             epoch: vec![],
+            reads: Default::default(),
             identity: vec![0],
             partial: vec![vec![0]],
             key_budget: PG_KEY_BYTES,
@@ -5290,6 +5292,7 @@ mod live {
                 primary: false,
                 lineage: vec![],
                 epoch: vec![],
+                reads: Default::default(),
                 identity: vec![0],
                 partial: vec![],
                 key_budget: PG_KEY_BYTES,
@@ -5717,6 +5720,7 @@ mod live {
                 primary: false,
                 lineage: vec![],
                 epoch: vec![],
+                reads: Default::default(),
                 identity: vec![0],
                 partial: vec![],
                 key_budget: PG_KEY_BYTES,
@@ -5879,6 +5883,7 @@ mod live {
                 primary: true,
                 lineage: vec![],
                 epoch: vec![],
+                reads: Default::default(),
                 identity: vec![0],
                 partial: vec![],
                 key_budget: PG_KEY_BYTES,
@@ -5911,7 +5916,7 @@ mod live {
                 .unwrap();
             let pinned = Presence {
                 name: "_lv_c1".into(),
-                expr: String::new(),
+                expr: sqlparser::ast::Expr::value(sqlparser::ast::Value::Null),
                 fk: String::new(),
                 counts: None,
             };
