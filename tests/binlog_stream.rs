@@ -41,7 +41,7 @@ fn targets(test: &str) -> Vec<(String, String)> {
             .map(|s| (s.flavor, s.base_dsn))
             .collect(),
         None => {
-            println!("{test}: LAZYVIEW_TEST_DSNS not set, skipping");
+            common::skip_scenario(test, "LAZYVIEW_TEST_DSNS not set");
             vec![]
         }
     }
