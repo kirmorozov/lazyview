@@ -2,16 +2,6 @@ use super::*;
 
 pub(crate) use crate::analyzer::AGGREGATES;
 
-/// Placeholder table name used to render "FROM with one table replaced by literal rows".
-pub(crate) const SUBST_MARKER: &str = "__lv_subst_marker__";
-
-/// In the lookup template of a table of a semi-join subquery over several tables
-/// ([`AliasPlan::semi`]), the place of the subquery's table that is alias `alias` of the plan:
-/// that table, or its rows when a lookup substitutes it too.
-pub(crate) fn semi_table_marker(alias: usize) -> String {
-    format!("__lv_semi_table_{alias}__")
-}
-
 // The function vocabularies (NONDETERMINISTIC, NULL_STRICT, STAR_USING) live in the dialect
 // (`crate::dialect::mysql`), which travels with the copy set; these are the analyzer's old
 // paths, kept for the call sites `dialect-call-sites` closes.

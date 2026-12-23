@@ -599,62 +599,14 @@ pub(crate) fn new_parser(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
     Parser::new(&PROFILE).with_tokens_with_locations(tokens)
 }
 
-/// The expression of a rendered select item: without its trailing `AS <alias>`, if any. The
-/// backtick/double-quote/bare-alias rule is the family's answer (moved verbatim from
-/// `crate::mv`); PostgreSQL's alias forms arrive with `pgsrc-parse-profile`.
-pub(crate) fn item_expr(item: &str) -> &str {
-    let Some((expr, alias)) = item.rsplit_once(" AS ") else {
-        return item;
-    };
-    let alias = alias.trim();
-    let quoted = |o: char, c: char| {
-        alias.len() >= 2
-            && alias.starts_with(o)
-            && alias.ends_with(c)
-            && !alias[1..alias.len() - 1]
-                .replace(&format!("{c}{c}"), "")
-                .contains(c)
-    };
-    let bare = !alias.is_empty()
-        && alias
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$');
-    if quoted('`', '`') || quoted('"', '"') || bare {
-        expr
-    } else {
-        item
-    }
-}
-
 // The source-read renderings: reading TIMESTAMP columns as epoch seconds is the MySQL family's
 // answer (`UNIX_TIMESTAMP()` yields the epoch in the session zone, which is what carries a DST
 // fold through the round trip). The caller (`crate::mv`'s `Layout`) hands these its rendered data
 // and keeps no rendering of its own; the PostgreSQL forms arrive beside these, not as a
 // server-name branch at the call site.
 
-/// The source `SELECT` for the plan's already-rendered `SELECT`: `UNIX_TIMESTAMP(<expr>)`
-/// as `_lv_ts{k}` of each epoch column in front of the select list. (Applied to the
-/// expressions themselves: over the column of a derived table MySQL converts through the
-/// session's local time and loses the DST fold.) Returns `sql` unchanged when there are no
-/// epoch columns or it does not start with `SELECT ` (checked by `probe`: the SELECT of an
-/// incremental plan starts like this).
-pub(crate) fn source_select(sql: &str, epoch: &[(usize, String)]) -> String {
-    if epoch.is_empty() {
-        return sql.to_string();
-    }
-    let Some(rest) = sql.strip_prefix("SELECT ") else {
-        return sql.to_string();
-    };
-    let extra: Vec<String> = epoch
-        .iter()
-        .enumerate()
-        .map(|(k, (_, e))| format!("UNIX_TIMESTAMP({e}) AS `_lv_ts{k}`"))
-        .collect();
-    format!("SELECT {}, {rest}", extra.join(", "))
-}
-
 /// Column list that reads a materialized table: every name backtick-quoted, except the
-/// column positions in `epoch` (the TIMESTAMP columns read through [`source_select`]), which
+/// column positions in `epoch` (the TIMESTAMP columns read through their epochs), which
 /// come back as `UNIX_TIMESTAMP(name)`.
 pub(crate) fn read_list(names: &[String], epoch: &[usize]) -> String {
     names
@@ -669,41 +621,6 @@ pub(crate) fn read_list(names: &[String], epoch: &[usize]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// The TIMESTAMP columns of a probed plan with the expressions that compute them: `ts` holds
-/// the positions of the TIMESTAMP columns in the materialized layout (the caller's own
-/// type test), `projection` and `unit_exprs` are the plan's rendered items split by
-/// `n_visible` and `hidden`. Empty unless the plan is incremental, its SELECT starts with
-/// `SELECT `, and every TIMESTAMP column has a known expression (all-or-nothing: a layout
-/// without epochs reads none through [`source_select`]).
-pub(crate) fn epoch_prefix(
-    incremental: bool,
-    select_sql: &str,
-    projection: &[String],
-    unit_exprs: &[String],
-    ts: &[usize],
-    n_visible: usize,
-    hidden: &[usize],
-) -> Vec<(usize, String)> {
-    if !incremental || !select_sql.starts_with("SELECT ") {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for &i in ts {
-        let expr = if i < n_visible {
-            projection.get(i).cloned()
-        } else {
-            hidden
-                .get(i - n_visible)
-                .and_then(|&u| unit_exprs.get(u).cloned())
-        };
-        match expr {
-            Some(e) => out.push((i, e)),
-            None => return Vec::new(),
-        }
-    }
-    out
 }
 
 /// A `UNIX_TIMESTAMP()` result (`<seconds>[.<fraction>]`) as the UTC datetime; 0 is the zero
@@ -772,20 +689,6 @@ mod tests {
     fn parameter_renderings() {
         assert_eq!(placeholder(), "?");
         assert_eq!(json_param(), "CAST(? AS JSON)");
-    }
-
-    /// The expression of a rendered select item: the trailing alias comes off only where it
-    /// really is one (moved verbatim with [`item_expr`] from `crate::mv`).
-    #[test]
-    fn select_item_expressions() {
-        assert_eq!(item_expr("MAX(ts) AS mx"), "MAX(ts)");
-        assert_eq!(item_expr("MAX(`e`.`ts`) AS `m x`"), "MAX(`e`.`ts`)");
-        assert_eq!(item_expr("x AS `a``b`"), "x");
-        assert_eq!(item_expr("x AS \"q\""), "x");
-        assert_eq!(item_expr("CAST(x AS SIGNED)"), "CAST(x AS SIGNED)");
-        assert_eq!(item_expr("'a AS b'"), "'a AS b'");
-        assert_eq!(item_expr("`ev`.`ts`"), "`ev`.`ts`");
-        assert_eq!(item_expr("x AS `a` + 1"), "x AS `a` + 1");
     }
 
     /// JSON texts compare as the server stores them: a DECIMAL's scale and the formatting are
