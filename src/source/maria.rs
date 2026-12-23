@@ -10,6 +10,7 @@
 use std::collections::btree_map::Entry as BtreeEntry;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use anyhow::{anyhow, bail, Context, Result};
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
@@ -466,9 +467,11 @@ pub(crate) fn parse_gtid_set(text: &str) -> mysql::GtidSet {
 
 /// MariaDB's merge of one transaction's GTID (`domain-server-seq`, the text
 /// [`gtid`] renders from the stream's event) into the consumed set: the engine's call once per
-/// committed transaction. The key is the `domain-server` pair, the value one number — a known
-/// pair costs no allocation (map lookup + the in-place fast path of `mysql::merge_interval`),
-/// only a first-time pair allocates its key. A token that is not a well-formed
+/// committed transaction. The key is the `domain-server` pair, the value one number. Cost per
+/// transaction: a known pair is an O(log K) borrowed lookup plus the O(1) in-place fast path of
+/// `mysql::merge_interval`, with no key `String` allocation; only a vacant pair allocates its key
+/// (and its first interval vector). The pair is formatted into a 21-byte stack buffer, whose
+/// capacity is two `u32` decimal strings and one dash. A token that is not a well-formed
 /// `digits-digits-digits` returns `false` and changes nothing (dropped, never guessed).
 pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
     let mut f = gtid.trim().split('-');
@@ -483,21 +486,25 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
     ) else {
         return false;
     };
-    let key = format!("{d}-{s}");
-    match set.entry(key) {
-        BtreeEntry::Occupied(mut entry) => {
-            mysql::merge_interval(entry.get_mut(), n, n);
-            if entry.get().is_empty() {
-                entry.remove();
-            }
+    let mut key = super::StackKey::<21>::new();
+    if write!(&mut key, "{d}-{s}").is_err() {
+        return false;
+    }
+    let key = key.as_str();
+    if let Some(ivals) = set.get_mut(key) {
+        mysql::merge_interval(ivals, n, n);
+        if ivals.is_empty() {
+            set.remove(key);
         }
-        BtreeEntry::Vacant(entry) => {
-            let mut ivals = Vec::with_capacity(1);
-            mysql::merge_interval(&mut ivals, n, n);
-            if !ivals.is_empty() {
-                entry.insert(ivals);
-            }
-        }
+        return true;
+    }
+
+    // The borrowed stack key missed: this is the one place a key String is allocated.
+    let key = key.to_owned();
+    let mut ivals = Vec::with_capacity(1);
+    mysql::merge_interval(&mut ivals, n, n);
+    if !ivals.is_empty() {
+        set.insert(key, ivals);
     }
     true
 }
@@ -511,10 +518,14 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
 /// (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before the next
 /// attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`. The session
 /// start renders once only when the set changed and clones once; the handler reuses that text.
-/// Never per event or row.
+/// Never per event or row. Empty host-supplied interval vectors render no token; the stream's
+/// bounded-length caller has already charged those entries before this reporting render.
 pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (pair, ivals) in set {
+        if ivals.is_empty() {
+            continue;
+        }
         for (lo, hi) in ivals {
             work.tokens_rendered += 1;
             if !out.is_empty() {
@@ -534,28 +545,21 @@ pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::Render
 fn render_list_len_bounded_impl<'a>(
     entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
     limit: usize,
+    visits: Option<&mut usize>,
 ) -> Option<usize> {
-    let mut len: usize = 0;
-    let mut first = true;
-    for (pair, ivals) in entries {
-        for &(lo, hi) in ivals {
-            let token_len = pair.len() + 1 + mysql::decimal_len(lo) + 1 + mysql::decimal_len(hi);
-            let with_separator = token_len.checked_add(if first { 0 } else { 1 })?;
-            len = len.checked_add(with_separator)?;
-            if len > limit {
-                return None;
-            }
-            first = false;
-        }
-    }
-    Some(len)
+    mysql::render_len_bounded_impl(
+        entries,
+        limit,
+        |lo, hi| mysql::decimal_len(lo) + 1 + mysql::decimal_len(hi),
+        visits,
+    )
 }
 
-/// The byte length of [`render_list_counted`] without building its string. `None` means the length
-/// is over `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected
-/// before a render or a cache clone.
+/// The byte length of [`render_list_counted`] without building its string. `None` means the
+/// rendered length or the per-entry walk charges exceed `limit`; the walk stops there and allocates
+/// nothing. Every entry, including an empty host-supplied vector, pays its key length plus one.
 pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Option<usize> {
-    render_list_len_bounded_impl(set.iter(), limit)
+    render_list_len_bounded_impl(set.iter(), limit, None)
 }
 
 #[cfg(test)]
@@ -564,7 +568,7 @@ pub(super) fn render_list_len_bounded_counted(
     limit: usize,
     visits: &mut usize,
 ) -> Option<usize> {
-    render_list_len_bounded_impl(set.iter().inspect(|_| *visits += 1), limit)
+    render_list_len_bounded_impl(set.iter(), limit, Some(visits))
 }
 
 /// MariaDB's GTID dump: the `domain-server-seq` list of the start cursor's `[g=…]` text, in the

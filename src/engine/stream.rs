@@ -2784,8 +2784,9 @@ impl Engine {
     pub(super) fn end_txn(&mut self, pos: Position) -> Cursor {
         self.in_txn = false;
         // The commit arrived: the whole transaction was read (the stream is sequential), so
-        // its number joins the consumed set — once per transaction, the in-place fast path of
-        // `mysql::merge_interval`, allocation only for a first-time source id (ruling 6). An
+        // its number joins the consumed set — once per transaction. A known source id costs
+        // O(log K) for a borrowed lookup plus O(1) for `mysql::merge_interval`, with no key String
+        // allocation; only a vacant id allocates its key and first interval vector (ruling 6). An
         // XA transaction's prepared body waits in its `XaTxn` until it is resolved instead.
         if let Some(g) = self.pending_gtid.take() {
             if self.in_xa_txn {
@@ -2805,7 +2806,8 @@ impl Engine {
         std::mem::replace(&mut self.boundary, next)
     }
 
-    /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
+    /// `g` joins the consumed set. Known keys use an O(log K) borrowed lookup and the O(1)
+    /// in-place interval merge with no key allocation; only a vacant key allocates (ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
         if source::merge_gtid(self.flavor, &mut self.executed, g) {
             // The set grew: both render caches are stale (flags only — the render itself waits for

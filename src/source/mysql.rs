@@ -1560,9 +1560,10 @@ pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
 /// Merges one transaction's GTID (`uuid:gno`, or `uuid:tag:gno` for a tagged event) into the
 /// set the reader has **consumed**: the engine's call per `Item::Gtid`, once per committed
 /// transaction. The last `:` separates the number (the tag sits before it), the source id is
-/// everything up to the first `:`. A known source id costs no allocation (map lookup + the
-/// in-place fast path of [`merge_interval`]); only a first-time id allocates its key. Text that
-/// is not a well-formed `sid:number` returns `false` and changes nothing — dropped, never
+/// everything up to the first `:`. Cost per transaction: a known, normalised source id is an
+/// O(log K) borrowed lookup plus the O(1) in-place fast path of [`merge_interval`], with no key
+/// `String` allocation; only a vacant id allocates its key (and its first interval vector). Text
+/// that is not a well-formed `sid:number` returns `false` and changes nothing — dropped, never
 /// guessed (the caller keeps its older set, which under-claims and so stays safe).
 pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
     let Some((head, gno)) = gtid.rsplit_once(':') else {
@@ -1572,26 +1573,27 @@ pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
         return false;
     };
     let sid = match head.split(':').next() {
-        Some(s) => s.trim().to_ascii_lowercase(),
+        Some(s) => s.trim(),
         None => return false,
     };
-    if sid.is_empty() || uuid_bytes(&sid).is_none() {
+    let Some(key) = uuid_key(sid) else {
         return false;
+    };
+    let key = key.as_str();
+    if let Some(ivals) = set.get_mut(key) {
+        merge_interval(ivals, gno, gno);
+        if ivals.is_empty() {
+            set.remove(key);
+        }
+        return true;
     }
-    match set.entry(sid) {
-        BtreeEntry::Occupied(mut entry) => {
-            merge_interval(entry.get_mut(), gno, gno);
-            if entry.get().is_empty() {
-                entry.remove();
-            }
-        }
-        BtreeEntry::Vacant(entry) => {
-            let mut ivals = Vec::with_capacity(1);
-            merge_interval(&mut ivals, gno, gno);
-            if !ivals.is_empty() {
-                entry.insert(ivals);
-            }
-        }
+
+    // The borrowed stack key missed: this is the one place a key String is allocated.
+    let key = key.to_owned();
+    let mut ivals = Vec::with_capacity(1);
+    merge_interval(&mut ivals, gno, gno);
+    if !ivals.is_empty() {
+        set.insert(key, ivals);
     }
     true
 }
@@ -1611,10 +1613,16 @@ pub(crate) fn render_set(set: &GtidSet) -> String {
 }
 
 /// The counted render behind [`render_set`]. One token is counted per rendered interval and the
-/// final string length is the byte count; the counter itself allocates nothing.
+/// final string length is the byte count; the counter itself allocates nothing. A host-supplied
+/// empty interval vector renders no token. The stream's dirty-render caller has already charged
+/// every map entry, including these empty ones, in the bounded-length walk below; this function
+/// remains the unbounded reporting accessor for callers that must report an over-bound set.
 pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (sid, ivals) in set {
+        if ivals.is_empty() {
+            continue;
+        }
         for (lo, hi) in ivals {
             work.tokens_rendered += 1;
             if !out.is_empty() {
@@ -1642,32 +1650,78 @@ pub(crate) fn decimal_len(mut n: u64) -> usize {
     len
 }
 
-fn render_set_len_bounded_impl<'a>(
+/// The shared bounded-length walk for both GTID render grammars. Every map entry pays
+/// `key.len() + 1` before its intervals are considered, including an empty interval vector. The
+/// key charge is the first interval's key/colon charge too; later intervals pay it again because
+/// the renderer repeats the key. Thus `work_len` is the rendered length plus the charges of empty
+/// entries, while `rendered_len` is the actual output length. Peeking before each entry means an
+/// entry whose key alone exceeds the remaining budget is never visited or counted.
+pub(super) fn render_len_bounded_impl<'a>(
     entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
     limit: usize,
+    interval_numbers_len: impl Fn(u64, u64) -> usize,
+    mut visits: Option<&mut usize>,
 ) -> Option<usize> {
-    let mut len: usize = 0;
+    let mut entries = entries.peekable();
+    let mut work_len = 0usize;
+    let mut rendered_len = 0usize;
     let mut first = true;
-    for (sid, ivals) in entries {
-        for &(lo, hi) in ivals {
-            let token_len =
-                sid.len() + 1 + decimal_len(lo) + if hi > lo { 1 + decimal_len(hi) } else { 0 };
-            let with_separator = token_len.checked_add(if first { 0 } else { 1 })?;
-            len = len.checked_add(with_separator)?;
-            if len > limit {
+    while let Some((key, ivals)) = entries.peek() {
+        let key_len = key.len().checked_add(1)?;
+        let with_key = work_len.checked_add(key_len)?;
+        if with_key > limit {
+            return None;
+        }
+        let (key, ivals) = entries.next().expect("the peeked map entry exists");
+        if let Some(count) = visits.as_deref_mut() {
+            *count += 1;
+        }
+        work_len = with_key;
+        let mut first_interval = true;
+        for &(lo, hi) in ivals.iter() {
+            let numbers_len = interval_numbers_len(lo, hi);
+            let separator = usize::from(!first);
+            let token_len = key_len
+                .checked_add(numbers_len)?
+                .checked_add(separator)?;
+            // The entry's key charge was already paid above. Only the first interval reuses it;
+            // each later interval renders another copy of the key and therefore pays it again.
+            let charge = if first_interval {
+                numbers_len.checked_add(separator)?
+            } else {
+                token_len
+            };
+            work_len = work_len.checked_add(charge)?;
+            rendered_len = rendered_len.checked_add(token_len)?;
+            if work_len > limit || rendered_len > limit {
                 return None;
             }
             first = false;
+            first_interval = false;
         }
     }
-    Some(len)
+    Some(rendered_len)
 }
 
-/// The byte length of [`render_set`] without building its string. `None` means the length is over
-/// `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected before a
-/// render or a cache clone.
+fn render_set_len_bounded_impl<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
+    limit: usize,
+    visits: Option<&mut usize>,
+) -> Option<usize> {
+    render_len_bounded_impl(
+        entries,
+        limit,
+        |lo, hi| decimal_len(lo) + if hi > lo { 1 + decimal_len(hi) } else { 0 },
+        visits,
+    )
+}
+
+/// The byte length of [`render_set`] without building its string. `None` means either the rendered
+/// length or the per-entry walk charges exceed `limit`; the walk stops there and allocates nothing.
+/// Empty host-supplied entries therefore cannot make the walk unbounded: each one pays its key
+/// length plus one, and counted visits are at most `limit / shortest_key_len`.
 pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usize> {
-    render_set_len_bounded_impl(set.iter(), limit)
+    render_set_len_bounded_impl(set.iter(), limit, None)
 }
 
 #[cfg(test)]
@@ -1676,27 +1730,55 @@ pub(super) fn render_set_len_bounded_counted(
     limit: usize,
     visits: &mut usize,
 ) -> Option<usize> {
-    render_set_len_bounded_impl(set.iter().inspect(|_| *visits += 1), limit)
+    render_set_len_bounded_impl(set.iter(), limit, Some(visits))
+}
+
+/// The borrowed, lower-case key used by [`merge_gtid`]. A UUID has 32 hex digits and at most the
+/// four conventional hyphens, so 36 bytes are enough for the stack key. The validation pass is
+/// allocation-free as well; no temporary `Vec` is needed on the per-transaction path.
+fn uuid_key(text: &str) -> Option<super::StackKey<36>> {
+    let mut key = super::StackKey::new();
+    for byte in text.bytes() {
+        if byte != b'-' && !byte.is_ascii_hexdigit() {
+            return None;
+        }
+        if !key.push_byte(byte.to_ascii_lowercase()) {
+            return None;
+        }
+    }
+    if uuid_bytes(text).is_none() {
+        return None;
+    }
+    Some(key)
 }
 
 /// `xxxxxxxx-xxxx-…` (32 hex digits, hyphens optional, either case) → the 16 wire bytes; `None`
-/// for anything that is not a uuid. std only — the dump request must not drag a uuid crate into
-/// the copy set for one hex decode.
+/// for anything that is not a uuid. This is a stack-only decoder: the dump request must not drag
+/// a uuid crate or a temporary vector into the copy set for one hex decode.
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
-    let digits: Option<Vec<u32>> = text
-        .chars()
-        .filter(|c| *c != '-')
-        .map(|c| c.to_digit(16))
-        .collect();
-    let digits = digits?;
-    if digits.len() != 32 {
-        return None;
-    }
     let mut out = [0u8; 16];
-    for (i, pair) in digits.chunks(2).enumerate() {
-        out[i] = ((pair[0] << 4) | pair[1]) as u8;
+    let mut digits = 0usize;
+    let mut high = 0u8;
+    for c in text.chars() {
+        if c == '-' {
+            continue;
+        }
+        if digits == 32 {
+            return None;
+        }
+        let digit = c.to_digit(16)? as u8;
+        if digits % 2 == 0 {
+            high = digit;
+        } else {
+            out[digits / 2] = (high << 4) | digit;
+        }
+        digits += 1;
     }
-    Some(out)
+    if digits == 32 {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// The SID blocks of a MySQL-family GTID dump (`COM_BINLOG_DUMP_GTID`) from the cursor's

@@ -341,8 +341,9 @@ pub fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
 
 /// Merge one stream GTID (`uuid:gno` / `uuid:tag:gno`, or `domain-server-seq`) into the
 /// consumed set — the engine's per-committed-transaction call. The grammar is the flavor's;
-/// the cost note lives with each merge (in-place interval merge, allocation only for a
-/// first-time source id). `false` = not this flavor's grammar: the set is left untouched.
+/// each merge costs O(log K) for a borrowed known-key lookup plus O(1) for the in-place interval
+/// merge, with no key `String` allocation. A vacant key allocates one `String` (and its first
+/// interval vector). `false` = not this flavor's grammar: the set is left untouched.
 pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::merge_gtid(set, gtid),
@@ -393,6 +394,47 @@ pub(crate) fn consumed_state(flavor: Flavor, st: &GtidState) -> Option<&str> {
     }
 }
 
+/// A fixed-capacity ASCII buffer for a GTID map key. Formatting into this buffer keeps the
+/// per-transaction lookup allocation-free; an owned `String` is made only after a vacant lookup.
+pub(crate) struct StackKey<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackKey<N> {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push_byte(&mut self, byte: u8) -> bool {
+        if !byte.is_ascii() || self.len == N {
+            return false;
+        }
+        self.bytes[self.len] = byte;
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("GTID keys are ASCII")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackKey<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
+        if end > N || !s.is_ascii() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
 /// Stack-only counters for the adopted-cursor refusal render/cache path. The public render entry
 /// point supplies a dummy counter; the counted inner functions are shared with the crate's tests.
 #[derive(Default)]
@@ -407,7 +449,8 @@ pub(crate) struct RenderWork {
 /// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
 /// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
 /// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
-/// clones once; the handler reuses that text. Never per event or row.
+/// clones once; the handler reuses that text. Empty host-supplied interval vectors render no
+/// tokens; the stream's pre-render bounded walk charges those entries too. Never per event or row.
 pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     let mut work = RenderWork::default();
     render_set_counted(flavor, set, &mut work)
@@ -430,9 +473,11 @@ pub(crate) fn render_set_counted(
     }
 }
 
-/// The byte length of [`render_set`] without building its string. `None` means the length is over
-/// `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected before a
-/// render or a cache clone. The token spellings are the ones in `render_set_counted`.
+/// The byte length of [`render_set`] without building its string. `None` means the rendered length
+/// or the per-entry walk charges exceed `limit`; the walk stops there and allocates nothing, so an
+/// over-bound set is rejected before a render or a cache clone. Every map entry pays its key length
+/// plus one, including empty interval vectors; counted visits are bounded by `limit / shortest key`.
+/// The token spellings are the ones in `render_set_counted`.
 pub(crate) fn render_set_len_bounded(
     flavor: Flavor,
     set: &mysql::GtidSet,
@@ -2752,6 +2797,72 @@ mod tests {
     }
 
     #[test]
+    fn known_gtid_keys_allocate_no_strings_during_transaction_merges() {
+        use std::hint::black_box;
+
+        const N: usize = 64;
+        let uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+        let mut mysql_set = mysql::GtidSet::new();
+        mysql_set.insert(uuid.to_string(), vec![(1, 1)]);
+        let mysql_gtids = (2..=(N as u64 + 1))
+            .map(|n| format!("{uuid}:{n}"))
+            .collect::<Vec<_>>();
+        // Warm the lookup and decoder outside the counted window, repeating an existing gno.
+        assert!(mysql::merge_gtid(&mut mysql_set, &format!("{uuid}:1")));
+        let ((), mysql_allocations) = crate::alloc_measure::count(|| {
+            for gtid in &mysql_gtids {
+                assert!(black_box(mysql::merge_gtid(
+                    &mut mysql_set,
+                    black_box(gtid.as_str()),
+                )));
+            }
+        });
+        assert_eq!(
+            mysql_allocations, 0,
+            "{N} transactions on a known MySQL key must not allocate"
+        );
+        assert_eq!(
+            mysql_set.get(uuid).map(Vec::as_slice),
+            Some(&[(1, N as u64 + 1)][..])
+        );
+
+        let mut maria_set = mysql::GtidSet::new();
+        maria_set.insert("0-1".to_string(), vec![(1, 1)]);
+        let maria_gtids = (2..=(N as u64 + 1))
+            .map(|n| format!("0-1-{n}"))
+            .collect::<Vec<_>>();
+        assert!(maria::merge_gtid(&mut maria_set, "0-1-1"));
+        let ((), maria_allocations) = crate::alloc_measure::count(|| {
+            for gtid in &maria_gtids {
+                assert!(black_box(maria::merge_gtid(
+                    &mut maria_set,
+                    black_box(gtid.as_str()),
+                )));
+            }
+        });
+        assert_eq!(
+            maria_allocations, 0,
+            "{N} transactions on a known MariaDB key must not allocate"
+        );
+        assert_eq!(
+            maria_set.get("0-1").map(Vec::as_slice),
+            Some(&[(1, N as u64 + 1)][..])
+        );
+
+        // A vacant-key control proves that the counter still observes real insertion work.
+        let mut new_mysql_set = mysql_set.clone();
+        let new_uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429563";
+        let new_gtid = format!("{new_uuid}:1");
+        let (_, new_mysql_allocations) = crate::alloc_measure::count(|| {
+            assert!(mysql::merge_gtid(&mut new_mysql_set, &new_gtid));
+        });
+        assert!(
+            new_mysql_allocations > 0,
+            "the vacant-key control must allocate a key and its map entry"
+        );
+    }
+
+    #[test]
     fn gtid_sets_omit_empty_interval_lists() {
         let mysql = mysql::parse_gtid_set("bare:,bad:not-a-number,reversed:9-4,valid:1-2,valid:4");
         assert!(mysql.values().all(|ivals| !ivals.is_empty()));
@@ -2787,13 +2898,17 @@ mod tests {
             .join(",")
     }
 
-    fn counted_length_visits(flavor: Flavor, set: &mysql::GtidSet) -> (Option<usize>, usize) {
+    fn counted_length_visits(
+        flavor: Flavor,
+        set: &mysql::GtidSet,
+        limit: usize,
+    ) -> (Option<usize>, usize) {
         let mut visits = 0;
         let length = match flavor {
             Flavor::MySql | Flavor::Percona => {
-                mysql::render_set_len_bounded_counted(set, usize::MAX, &mut visits)
+                mysql::render_set_len_bounded_counted(set, limit, &mut visits)
             }
-            Flavor::MariaDb => maria::render_list_len_bounded_counted(set, usize::MAX, &mut visits),
+            Flavor::MariaDb => maria::render_list_len_bounded_counted(set, limit, &mut visits),
             Flavor::Postgres => unreachable!("PostgreSQL has no interval set"),
         };
         (length, visits)
@@ -2810,14 +2925,69 @@ mod tests {
             let large = super::parse_set(flavor, &large_input);
             assert!(small.is_empty() && large.is_empty());
 
-            let (small_len, small_visits) = counted_length_visits(flavor, &small);
-            let (large_len, large_visits) = counted_length_visits(flavor, &large);
+            let (small_len, small_visits) = counted_length_visits(flavor, &small, usize::MAX);
+            let (large_len, large_visits) = counted_length_visits(flavor, &large, usize::MAX);
             assert_eq!(small_len, Some(0));
             assert_eq!(large_len, Some(0));
             assert_eq!(small_visits, 0, "empty input keys must not be walked");
             assert_eq!(large_visits, 0, "empty input keys must not be walked");
             assert_eq!(super::render_set(flavor, &small), "");
             assert_eq!(super::render_set(flavor, &large), "");
+        }
+    }
+
+    fn host_empty_interval_set(flavor: Flavor, count: usize) -> mysql::GtidSet {
+        let mut set = mysql::GtidSet::new();
+        for i in 0..count {
+            let key = match flavor {
+                Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}"),
+                Flavor::MariaDb => format!("{}-1", 1000 + i),
+                _ => unreachable!("only the two binlog flavors have interval sets"),
+            };
+            // Deliberately bypass every parser and constructor: a host can build this public map.
+            set.insert(key, Vec::new());
+        }
+        set
+    }
+
+    #[test]
+    fn host_empty_interval_entries_stop_the_walk_and_render_nothing() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small = host_empty_interval_set(flavor, 4);
+            let large = host_empty_interval_set(flavor, 40);
+            let shortest_key = match flavor {
+                Flavor::MySql => 36,
+                Flavor::MariaDb => 6,
+                _ => unreachable!("only the two binlog flavors have interval sets"),
+            };
+            // Both sizes exceed the same two-entry budget. The rejected third entry is peeked,
+            // not visited, so the counted work is identical at 1x and 10x.
+            let limit = 2 * (shortest_key + 1);
+            let (small_len, small_visits) = counted_length_visits(flavor, &small, limit);
+            let (large_len, large_visits) = counted_length_visits(flavor, &large, limit);
+            assert_eq!(small_len, None);
+            assert_eq!(large_len, None);
+            assert_eq!(small_visits, 2);
+            assert_eq!(large_visits, small_visits);
+            assert!(small_visits <= limit / shortest_key);
+
+            // With no small limit the walk may finish, but empty values still produce no output
+            // or token/byte work in either flavor's renderer.
+            let (small_len, small_visits) =
+                counted_length_visits(flavor, &small, usize::MAX);
+            let (large_len, large_visits) =
+                counted_length_visits(flavor, &large, usize::MAX);
+            assert_eq!(small_len, Some(0));
+            assert_eq!(large_len, Some(0));
+            assert_eq!(small_visits, 4);
+            assert_eq!(large_visits, 40);
+            for set in [&small, &large] {
+                let mut work = super::RenderWork::default();
+                assert_eq!(super::render_set_counted(flavor, set, &mut work), "");
+                assert_eq!(work.tokens_rendered, 0);
+                assert_eq!(work.bytes_rendered, 0);
+                assert_eq!(super::render_set(flavor, set), "");
+            }
         }
     }
 
