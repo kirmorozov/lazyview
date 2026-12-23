@@ -40,7 +40,7 @@
 #   a test binary that printed `running N tests` but never its `test result:` line (it was killed
 #                             or crashed mid-run) -> the step fails: the tests after that point never
 #                             ran, and known reds before it must not make the run look complete;
-#   a `SKIP chaos…` line    -> the step fails: the steps set LAZYVIEW_TEST_STRICT=chaos_ (or
+#   a chaos `SKIP` line      -> the step fails: the steps set LAZYVIEW_TEST_STRICT=chaos_ (or
 #                             chaos_tgt_pg_), which turns a skip into a FAILED test, so a skip that
 #                             printed instead of failing means the step lost that env and the
 #                             scenario ran nowhere;
@@ -112,7 +112,8 @@ done
 #   V                     one test that produced a verdict (ok or FAILED)
 #   I                     a binary that printed `running N tests` and never its `test result:` line
 #   T<TAB><passed><TAB><failed>   a cargo `test result:` line, per test binary
-#   K<TAB><line>          a `SKIP chaos…` line (on its own or after `test <name> ... `)
+#   K<TAB><line>          a chaos SKIP line, by real name or bracketed tag (on its own or after
+#                         `test <name> ... `)
 # It streams the log; a `running N tests` header (libtest, per binary) resets it.
 # ---------------------------------------------------------------------------------------------
 gate_awk='

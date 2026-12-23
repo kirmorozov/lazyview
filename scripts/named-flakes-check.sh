@@ -53,12 +53,12 @@
 #      extractor, so moving a body out of ci.yml costs no name. The self-test proves both sides.
 #
 #   3. EVERY LAZYVIEW_TEST_STRICT VALUE COVERS SOMETHING. Each comma part of the value is a
-#      prefix (tests/common/mod.rs strict_applies); it must prefix at least one test of the
-#      step's scope — by test-name OR by the label a scenario prints on skip (the rec_*
-#      labels of tests/chaos_recovery.rs: the first string argument of scenario(),
-#      scenario_multi(), skip_scenario(), skip_multi(), servers_or_skip() and const TEST). A
-#      strict value that matches nothing is the switch lost silently: the step believes it
-#      refuses a skip it can never refuse.
+#      prefix (tests/common/mod.rs strict_applies_to); it must prefix at least one test of the
+#      step's scope — by the real full path, by its last segment, OR by the scenario tag a skip
+#      still prints in brackets (the rec_* labels of tests/chaos_recovery.rs: the first string
+#      argument of scenario(), scenario_multi(), skip_scenario(), skip_multi(), servers_or_skip()
+#      and const TEST). A strict value that matches nothing is the switch lost silently: the step
+#      believes it refuses a skip it can never refuse.
 #
 #   4. EVERY SCRIPT PATH IT NAMES EXISTS. In tests/**, src/**, scripts/**, docs/**, README.md
 #      and .github/**: a reader-command into the untracked host scratch — bash/sh/source of
@@ -161,9 +161,9 @@ nf_fns_awk='
 '
 
 # Skip labels: the first string literal of scenario("X" / scenario_multi("X" / skip_scenario("X"
-# / skip_multi("X" / servers_or_skip("X", and const TEST: &str = "X". These are the names strict
-# mode matches when a scenario skips (tests/common/mod.rs skip_scenario prints SKIP <test>), so
-# a strict prefix may legitimately cover a label and no fn. <label>\t<file>.
+# / skip_multi("X" / servers_or_skip("X", and const TEST: &str = "X". These tags remain visible in
+# brackets when they differ from the real libtest name, and strict mode still matches them as
+# today. A strict prefix may therefore cover a label and no fn. <label>\t<file>.
 nf_labels_awk='
   {
     if (match($0, /(scenario_multi|scenario|skip_scenario|skip_multi|servers_or_skip)[[:space:]]*\([[:space:]]*"/)) {
@@ -574,7 +574,8 @@ run_check() {
     # scope_files <scope> <fns|all> -> path of a one-name-per-line set for that scope.
     # scope: "" (every test in the tree), "*": every integration suite, "<bin> [<bin>...]": that
     # binary's own files plus tests/common, which every integration binary compiles in; lib -> src.
-    # all = test names plus the skip labels a strict prefix may cover.
+    # all = real test last segments plus scenario tags; full :: paths are resolved separately by
+    # strict_path_prefix, since this flat set intentionally does not duplicate the module chain.
     scope_files() {
       local key=$1 what=$2 out src
       out="$work/scope-$(printf '%s' "$key|$what" | tr -c 'A-Za-z0-9._-' '_')"
@@ -730,7 +731,9 @@ run_check() {
           # A trailing :: names a module; without it, the last segment may instead be a function
           # prefix. Try both shapes: `a::b` can prefix tests in module a::b or a function a::b... .
           resolve_chain "$root" "${p%::}" module && return 0
-          [[ $p == *:: ]] || resolve_chain "$root" "$p" prefix && return 0
+          if [[ $p != *:: ]]; then
+            resolve_chain "$root" "$p" prefix && return 0
+          fi
         else
           # With no ::, a module name is a real-path prefix too; function and tag prefixes were
           # already checked by has_prefix on the bare-name set.
@@ -877,8 +880,9 @@ run_check() {
               p=${p//[[:space:]]/}
               [ -n "$p" ] || continue
               [ "$p" = 1 ] && continue                          # strict=1 covers every test
-              has_prefix "$set_path" "$p" || \
+              if ! has_prefix "$set_path" "$p" && ! strict_path_prefix "$p" "$sc"; then
                 err "$wf" "$line" "LAZYVIEW_TEST_STRICT=${a}: prefix ${p} covers no test in $(scope_desc "$sc"): the strict switch refuses a skip that can never print (a lost or renamed name)"
+              fi
             done
             ;;
         esac
@@ -1332,6 +1336,20 @@ EOF
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- --color never 2>&1 | tee r.log
 EOF
   expect "a strict prefix over scenario labels passes" 0 "0 findings" "!::error"
+
+  # A strict prefix over a real module-qualified path passes too: the checker must not confuse it
+  # with a short scenario tag or require the path to be a flat function name.
+  fresh_repo
+  cat >>"$repo/.github/workflows/ci.yml" <<'EOF'
+  fullpath:
+    steps:
+      - name: full real path strict
+        env:
+          LAZYVIEW_TEST_STRICT: "pinned::,pinned::reg_theta_"
+        run: |
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv regressions -- --color never 2>&1 | tee r.log
+EOF
+  expect "a strict prefix over a full real path passes" 0 "0 findings" "!::error"
 
   # An --exact name that does not exist in the suite the step runs.
   fresh_repo

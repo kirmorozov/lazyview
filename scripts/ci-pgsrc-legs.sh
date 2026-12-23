@@ -73,7 +73,7 @@
 #                                                 assignment as a strict value of the leg's scope,
 #                                                 exactly as it read the inline LAZYVIEW_TEST_STRICT
 #                                                 of the step bodies this file replaced.
-#   PGSRC_SKIP_REFUSE=1                            Also refuse the printed `SKIP <name>:` line, by
+#   PGSRC_SKIP_REFUSE=1                            Also refuse the printed real-name/tag SKIP line, by
 #                                                 name, as the catalog and fn-vocab rows did (their
 #                                                 --nocapture logs carry the test's own skip prose).
 #   PGSRC_UNITS="<units>"                          The map units of the rows derived from the test

@@ -397,7 +397,10 @@ fn selftest_scenario_skip_names() {
     let run = |strict: Option<&str>| {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "--ignored", "selftest_scenario_skip_probe"])
-            .env("LAZYVIEW_TEST_DSNS", "mysql84=mysql://lv:lv@127.0.0.1:1/lvtest")
+            .env(
+                "LAZYVIEW_TEST_DSNS",
+                "mysql84=mysql://lv:lv@127.0.0.1:1/lvtest",
+            )
             .env_remove("CI")
             .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI")
             .env_remove("LAZYVIEW_TEST_STRICT");
@@ -421,7 +424,10 @@ fn selftest_scenario_skip_names() {
         assert!(text.contains(line), "missing {line:?}:\n{text}");
     }
     let (ok, text) = run(Some("selftest_scenario_skip_probe"));
-    assert!(!ok, "the exact real name must refuse the body skip:\n{text}");
+    assert!(
+        !ok,
+        "the exact real name must refuse the body skip:\n{text}"
+    );
     assert!(
         text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
             && text.contains("selftest_scenario_skip_probe [selftest_scenario_tag]"),

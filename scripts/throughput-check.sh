@@ -59,8 +59,9 @@ set -uo pipefail
 DEFAULT_SHAPES="simple join aggregate cascade setop"
 SHAPES=$DEFAULT_SHAPES
 # The four names of tests/bench_throughput.rs this script reads, and they are NOT interchangeable: the
-# `bench start` header and the SKIP line carry the label `run(Leg::Source, ...)` passes down to scenario()
+# `bench start` header carries the label `run(Leg::Source, ...)` passes down to scenario()
 # (`bench_throughput`), while libtest prints the `fn` name of the test (`bench_throughput_shapes`). A
+# SKIP line carries that real libtest name, with the scenario label in brackets when they differ. A
 # script that looks for one where the other is printed finds nothing: a source-leg nightly would publish
 # no table at all while a self-test that invented its own fixture name stayed green. --self-test reads all
 # four out of the suite and refuses to stay green when one of them moves here without moving there.
@@ -109,7 +110,7 @@ case $LEG in
   source|Source)
     LEG=source; LEG_LABEL=Source
     TEST=$TEST_SOURCE      # the name libtest prints for the test this leg runs
-    HDR_TEST=$HDR_SOURCE   # the `test=` the suite prints in its `bench start` header and its SKIP line
+    HDR_TEST=$HDR_SOURCE   # the scenario label in the `bench start` header and bracketed SKIP line
     ;;
   pg|PgTarget)
     LEG=pg; LEG_LABEL=PgTarget
