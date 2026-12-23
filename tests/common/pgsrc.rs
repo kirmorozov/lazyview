@@ -1063,7 +1063,7 @@ where
     F: Fn(Arc<Source>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let real_test = super::captured_test_name(test);
+    let real_test = super::real_test_name(test);
     let test_name = test.to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

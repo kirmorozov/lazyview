@@ -1257,31 +1257,35 @@ fn strict_spec() -> Option<String> {
         .filter(|v| !v.is_empty() && v != "0")
 }
 
-/// The libtest thread name, when the caller is running on libtest's test thread.
-fn current_thread_test_name() -> Option<String> {
-    std::thread::current().name().map(str::to_owned)
-}
-
-/// Capture the name at a harness entry point. A nested entry on a runtime worker inherits the
-/// enclosing scenario's name; on libtest's own test thread there is no task-local value, so the
-/// thread name is the one to capture.
-fn captured_test_name(tag: &str) -> String {
+/// The libtest name of the running test, `tag` when there is none. libtest runs every test on a
+/// thread named with the test's full path (`libtest_thread_name_probe` in tests/harness_selftest.rs
+/// pins that, with and without `--test-threads=1`), so a harness entry or a direct skip on the
+/// test thread reads it there. A scenario body runs on a Tokio worker instead: the name captured
+/// at its entry travels with it as a task-local and wins. A thread that is no test's own (`main`,
+/// `tokio-runtime-worker`, an unnamed one) falls back to the tag, as before.
+fn real_test_name(tag: &str) -> String {
     SCENARIO_TEST_NAME
-        .try_with(|name| name.clone())
+        .try_with(String::clone)
         .ok()
-        .or_else(current_thread_test_name)
+        .or_else(|| {
+            std::thread::current()
+                .name()
+                .filter(|n| is_test_path(n))
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| tag.to_string())
 }
 
-/// Resolve the name for a direct skip. A scenario body can be running on a Tokio worker, so its
-/// task-local name wins over that worker's thread name. Direct calls on the test thread use the
-/// thread name, and an unnamed non-libtest caller retains the old tag-only behaviour.
-fn scenario_test_name(tag: &str) -> String {
-    SCENARIO_TEST_NAME
-        .try_with(|name| name.clone())
-        .ok()
-        .or_else(current_thread_test_name)
-        .unwrap_or_else(|| tag.to_string())
+/// Whether a thread name has the shape of a libtest name: `::`-separated identifiers, and not the
+/// process's `main` thread.
+pub fn is_test_path(name: &str) -> bool {
+    name != "main"
+        && name.split("::").all(|seg| {
+            seg.chars()
+                .next()
+                .is_some_and(|c| c == '_' || c.is_alphabetic())
+                && seg.chars().all(|c| c == '_' || c.is_alphanumeric())
+        })
 }
 
 /// The name shown in a skip line and its strict refusal. The real libtest path is first; the
@@ -1338,7 +1342,7 @@ pub fn skip_line(tag: &str, real: &str, why: &str) -> String {
 /// (past the test harness's capture, so it shows for passing tests too), or panics with the
 /// reason when `LAZYVIEW_TEST_STRICT` covers either the tag or the real libtest name.
 pub fn skip_scenario(test: &str, why: &str) {
-    skip_scenario_named(test, &scenario_test_name(test), why);
+    skip_scenario_named(test, &real_test_name(test), why);
 }
 
 /// `skip_scenario` with the real name captured at the harness entry point.
@@ -1357,7 +1361,7 @@ where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let real_test = captured_test_name(test);
+    let real_test = real_test_name(test);
     let Some(servers) = servers() else {
         skip_scenario_named(
             test,
@@ -1389,7 +1393,7 @@ where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let real_test = captured_test_name(test);
+    let real_test = real_test_name(test);
     let Some(servers) = servers() else {
         skip_scenario_named(
             test,
@@ -1416,7 +1420,7 @@ where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let real_test = captured_test_name(test);
+    let real_test = real_test_name(test);
     let Some(servers) = servers() else {
         skip_multi_named(test, &real_test, n_peers + 1, 0);
         return;
@@ -1467,7 +1471,7 @@ pub fn multi_skip_allowed() -> bool {
 /// is counted in [`MULTI_SKIPPED`], which is printed once more at exit; the scenario fails
 /// instead when skipping is not allowed.
 pub fn skip_multi(test: &str, need: usize, have: usize) {
-    skip_multi_named(test, &scenario_test_name(test), need, have);
+    skip_multi_named(test, &real_test_name(test), need, have);
 }
 
 /// `skip_multi` with the real name captured at the harness entry point.

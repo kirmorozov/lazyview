@@ -29,6 +29,9 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// tests/common/mod.rs `real_test_name` reads a test's libtest name off its thread. These two pin
+/// that on the toolchain in use: the default run and a `--test-threads=1` run both give every test
+/// a thread named with its full path (a module-qualified one here).
 mod libtest_thread_name_probe {
     #[test]
     fn full_path_is_the_thread_name() {
@@ -37,6 +40,27 @@ mod libtest_thread_name_probe {
             actual.as_deref(),
             Some("libtest_thread_name_probe::full_path_is_the_thread_name"),
             "libtest must name each test thread with its full path"
+        );
+    }
+
+    #[test]
+    fn one_test_thread_names_it_too() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "libtest_thread_name_probe::full_path_is_the_thread_name",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run the probe with one test thread");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("test result: ok. 1 passed;"),
+            "--test-threads=1 must keep the full-path thread name:\n{text}"
         );
     }
 }
@@ -391,12 +415,14 @@ fn selftest_multi_skip_probe() {
 /// A scenario body runs on a Tokio worker, not on libtest's test thread. This parent runs an
 /// ignored child with a dummy DSN: the child skips before opening a connection, so the test proves
 /// the name captured at entry without needing a database. Both a direct skip and `Ctx::skip` must
-/// print the real libtest name, with the scenario tag in brackets.
+/// print the real libtest name, with the scenario tag in brackets, in a default run and in a
+/// `--test-threads=1` run; strict refuses by the exact real name, a prefix of it, or the tag.
 #[test]
 fn selftest_scenario_skip_names() {
-    let run = |strict: Option<&str>| {
+    let run = |strict: Option<&str>, threads: &[&str]| {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "--ignored", "selftest_scenario_skip_probe"])
+            .args(threads)
             .env(
                 "LAZYVIEW_TEST_DSNS",
                 "mysql84=mysql://lv:lv@127.0.0.1:1/lvtest",
@@ -415,28 +441,39 @@ fn selftest_scenario_skip_names() {
         );
         (out.status.success(), text)
     };
-    let (ok, text) = run(None);
-    assert!(ok, "the two visible skips should pass:\n{text}");
-    for line in [
-        "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: direct body",
-        "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: on mysql84: ctx body",
-    ] {
-        assert!(text.contains(line), "missing {line:?}:\n{text}");
+    for threads in [&[][..], &["--test-threads=1"][..]] {
+        let (ok, text) = run(None, threads);
+        assert!(
+            ok,
+            "{threads:?}: the two visible skips should pass:\n{text}"
+        );
+        for line in [
+            "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: direct body",
+            "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: on mysql84: ctx body",
+        ] {
+            assert!(
+                text.contains(line),
+                "{threads:?}: missing {line:?}:\n{text}"
+            );
+        }
     }
-    let (ok, text) = run(Some("selftest_scenario_skip_probe"));
-    assert!(
-        !ok,
-        "the exact real name must refuse the body skip:\n{text}"
-    );
-    assert!(
-        text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
-            && text.contains("selftest_scenario_skip_probe [selftest_scenario_tag]"),
-        "wrong refusal:\n{text}"
-    );
-    assert!(
-        !text.contains("SKIP selftest_scenario_skip_probe ["),
-        "the refused skip was printed instead:\n{text}"
-    );
+    for strict in [
+        "selftest_scenario_skip_probe",
+        "selftest_scenario_skip",
+        "selftest_scenario_tag",
+    ] {
+        let (ok, text) = run(Some(strict), &[]);
+        assert!(!ok, "STRICT={strict} must refuse the body skip:\n{text}");
+        assert!(
+            text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
+                && text.contains("selftest_scenario_skip_probe [selftest_scenario_tag]"),
+            "STRICT={strict}: wrong refusal:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIP selftest_scenario_skip_probe ["),
+            "STRICT={strict}: the refused skip was printed instead:\n{text}"
+        );
+    }
 }
 
 /// Child of `selftest_scenario_skip_names`; see `tests/harness-children.txt`.
@@ -1308,6 +1345,13 @@ fn selftest_strict_skip_rules() {
         skip_line(REAL, REAL, "no DSN"),
         "SKIP availability::reg_xa_view_defined_while_prepared: no DSN"
     );
+    // A module prefix of the real path covers it too.
+    assert!(strict_applies_to("availability::", TAG, REAL));
+    // Only a libtest-shaped thread name stands for the test; other threads fall back to the tag.
+    assert!(is_test_path(REAL) && is_test_path("reg_xa_def"));
+    for other in ["main", "tokio-runtime-worker", "", "a::", "::a", "1st"] {
+        assert!(!is_test_path(other), "{other:?} is no libtest name");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
