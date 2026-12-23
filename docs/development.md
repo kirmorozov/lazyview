@@ -784,21 +784,53 @@ The run's shape comes from the environment too, each with the default the soak p
 `LAZYVIEW_TEST_SOAK_TOXI=1` to draw the network-fault kind into the long mode's schedule (it needs
 the toxiproxy daemon as well).
 
+The soak uses the in-process engine by default. For a release run, set `LAZYVIEW_TEST_SOAK_ENGINE=process`,
+`LAZYVIEW_TEST_ENGINE_BIN` to the release binary to test, and `LAZYVIEW_TEST_SOAK_ENGINE_VERSION` to the bare
+version reported by `lazyview --version`; the harness checks the full `lazyview <version>` line. The published
+musl image uses a different allocator from the test build, so this form is the release check for that binary.
+A release build ignores the engine's `LAZYVIEW_TEST_*` hooks, and the network-fault event is refused in
+process mode when it is drawn because it needs those test-only proxy settings.
+
+Both forms start with deployment defaults for `LAZYVIEW_FULL_REFRESH_MS`, `LAZYVIEW_BATCH_WINDOW_MS`,
+`LAZYVIEW_HEARTBEAT_MS`, `LAZYVIEW_INSTANCE_ID` and `LAZYVIEW_SERVER_ID`, with no metrics token and the
+default text log, rather than the short timings of the ordinary in-process test engines (including their
+default `LAZYVIEW_FULL_REFRESH_MS=0`). The harness gives the normal engines `LAZYVIEW_DSN` and
+`LAZYVIEW_HEALTH_ADDR=127.0.0.1:0`; port `0` lets the kernel choose a port for each engine on a shared
+test host. The soak uses that endpoint for `/metrics`, and for `/stats` when the engine is a separate
+process. It also passes the run's `LAZYVIEW_SUPERVISOR` to every engine when that variable is set, before
+applying event-specific overrides (a CI leg; the release runner does not set one). The target-down event uses a
+dedicated engine with `LAZYVIEW_SUPERVISOR=off` so its checks measure the changes kept for a down target
+without the supervisor. In the in-process form it also sets `LAZYVIEW_TEST_LAG_HOLD_BYTES=1`; the process
+form does not set that hook, and release builds ignore it in any case.
+
 What a run is judged on. A check pauses the writers, waits (bounded) for the engine to apply the
 source's position, and only then compares every view with its oracle, both reads in one consistent
-snapshot: a view that still disagrees on its re-check ends the run there and then, because a schema
-that disagrees with its oracle is not worth 40 more hours, and an `ERROR` or `panicked at` line in the
+snapshot. Routine whole-view rebuilds of a view the engine keeps in `full` mode
+(`_lazyview_state.mode`) happen at most once per `LAZYVIEW_FULL_REFRESH_MS` while its tables change.
+Until that rebuild goes live, its oldest pending change holds the engine's reported and saved positions
+there, so the check's catch-up waits for the rebuild and the oracle comparison includes the full-mode
+view too. The harness allows one failed connect cycle and one timed-out statement, using the engine's
+timeout bounds, plus one full-refresh interval; the post-event settle check uses the same bound.
+
+A view that still disagrees on its re-check ends the run there and then, because a schema that
+disagrees with its oracle is not worth 40 more hours, and an `ERROR` or `panicked at` line in the
 engine log that check scans ends it the same way. The rest are rows of the report, read once the run
 is over: a `WARN` bucket outside the expected list, a rise of one of the four hard-budget counters
 (`refresh_errors`, `plans_timed_out`, `binlog_backpressure`, `supervisor_zombie_kills`) that no chaos
 event of the run owns, an incremental view rebuilt past the bar its events and the engine's own
 documented reasons earned, and the own check of a chaos event — that last row was read by nothing until
-#843, so a run whose `stop` event failed still printed `ALL_OK`. The long run adds the leak check: it
-fails when the process grew over the second half of the run by more than
-`LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB`, which is that half's least-squares slope times the length of that
-half, and it fails when the second half holds fewer than four samples. The first half is warm-up: its
-slope is printed, never judged. The figure is the `VmRSS` of the test process, which holds the engine
-inside it.
+#843, so a run whose `stop` event failed still printed `ALL_OK`.
+
+The long run adds the leak check. With the engine inside the test process, it uses the test process's
+heap in use when a heap series is available, otherwise its `VmRSS`. Growth over the second half of the
+run may not exceed `LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB`, which is that half's least-squares slope times
+the length of that half, and the second half needs at least four samples. The first half is warm-up:
+its slope is printed, never judged.
+
+With the engine as a process of its own, each engine process has its own `VmRSS` life series. The same
+growth and sample rules apply to lives of at least two hours; shorter lives are listed as `NOT JUDGED`,
+not passed. In a run of 24 hours or more, the schedule keeps engine-restarting events in the first half
+only, and the memory check fails if no process engine was eligible to judge.
 
 A source outage the run causes itself explains two things while it lasts, and nothing else: the
 `WARN` lines that name the lost server, and rises of `refresh_errors` and `supervisor_zombie_kills` —
@@ -815,6 +847,13 @@ directory under `tmp/out/lvs-soak/runs/` (`<utc>-smoke-<flavor>`, `<utc>-long-<h
 the path of the one-page `report.md` (with `report.json` and `samples.csv` beside it) that the
 harness writes under `tmp/out/lvs-soak/runs/`. The script exits non-zero when the run or one of its
 checks failed.
+
+The report separates whole-view rebuilds into `incremental: N` and `full-mode, by design …: M` in
+each check row and in the run's top-level rebuilds line (the cadence is printed as `every <interval>`
+or `on every flush`). `report.json` carries the same split under `whole_view_rebuilds`; when a rate is
+measurable, the run line and its JSON `line` string include rebuilds per full-mode view per minute.
+Full-mode views are expected to rebuild on that cadence while their tables change, and their rate is
+judged separately; incremental views remain subject to the per-view rebuild rule.
 
 ### The nightly scale report
 
