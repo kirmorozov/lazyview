@@ -75,10 +75,12 @@ fn reg_required_primary_key_server_key_or_one_refusal() {
     });
 }
 
-/// On MySQL 8.4, a keyless view whose own column is aliased `my_row_id` is refused by the
-/// server's GIPK rule, not by a name check in lazyview. The other keyless view in the same
+/// On a server with GIPK, a keyless view whose own column is aliased `my_row_id` is refused by
+/// the server's GIPK rule, not by a name check in lazyview. The other keyless view in the same
 /// configuration gets the server key and converges; the refused view says one ERROR and is not
-/// retried while the engine carries on.
+/// retried while the engine carries on. Where GIPK is absent, the column is ordinary: a key-
+/// requiring target refuses the keyless view once, and a target that does not require a key builds
+/// it exactly. Capability probes, not flavor names, choose the leg.
 #[test]
 fn reg_gipk_name_collision_is_one_server_refusal() {
     scenario(
@@ -95,13 +97,19 @@ fn reg_gipk_name_collision_is_one_server_refusal() {
             let vars: Vec<(String, String)> = typed_rows(
                 &mut admin,
                 "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('sql_require_primary_key', \
-             'sql_generate_invisible_primary_key')",
+             'sql_generate_invisible_primary_key', 'innodb_force_primary_key')",
             )
             .await?;
             let has = |n: &str| vars.iter().any(|(v, _)| v.eq_ignore_ascii_case(n));
             if !has("sql_require_primary_key") || !has("sql_generate_invisible_primary_key") {
-                ctx.skip("this collision leg needs MySQL's GIPK and sql_require_primary_key");
-                return Ok(());
+                let setting = if has("innodb_force_primary_key") {
+                    Some("innodb_force_primary_key")
+                } else if has("sql_require_primary_key") {
+                    Some("sql_require_primary_key")
+                } else {
+                    None
+                };
+                return without_gipk_leg(&ctx, &db, &mut admin, setting).await;
             }
             let mut globals = Globals::set(
                 &mut admin,
@@ -113,20 +121,7 @@ fn reg_gipk_name_collision_is_one_server_refusal() {
             )
             .await?;
             let outcome = async {
-            exec_all(&mut admin, &recovery::neutral_ddl()).await?;
-            let seed = recovery::seed_statements(ctx.sub_seed("seed"), 8);
-            exec_all(&mut admin, &seed).await?;
-            ensure_lazyview_table(&mut admin).await?;
-            let collision = recovery::View {
-                spec: ViewSpec::new(
-                    "v_gipk_name",
-                    Kind::Incremental,
-                    "SELECT i.id AS my_row_id, e.name AS name, l.tag AS tag, i.price AS price \
-                     FROM items i JOIN entities e ON e.id = i.entity_id \
-                     JOIN links l ON l.item_id = i.id",
-                ),
-                cols: vec!["my_row_id", "name", "tag", "price"],
-            };
+            let collision = named_collision_view();
             let other = recovery::View {
                 spec: ViewSpec::new(
                     "v_join",
@@ -137,8 +132,7 @@ fn reg_gipk_name_collision_is_one_server_refusal() {
                 ),
                 cols: vec!["id", "name", "tag", "price"],
             };
-            let specs = recovery::specs(&[collision.clone(), other.clone()]);
-            add_views(&mut admin, &specs).await?;
+            prepare_views(&ctx, &mut admin, &[collision.clone(), other.clone()]).await?;
 
             let mut eng = ctx.start_engine(&db, &[])?;
             let mut c = db.conn().await?;
@@ -198,6 +192,103 @@ fn reg_gipk_name_collision_is_one_server_refusal() {
             outcome.and(restored)
         },
     );
+}
+
+/// The keyless view whose first output column has the name MySQL reserves for its generated key.
+fn named_collision_view() -> recovery::View {
+    recovery::View {
+        spec: ViewSpec::new(
+            "v_gipk_name",
+            Kind::Incremental,
+            "SELECT i.id AS my_row_id, e.name AS name, l.tag AS tag, i.price AS price \
+             FROM items i JOIN entities e ON e.id = i.entity_id \
+             JOIN links l ON l.item_id = i.id",
+        ),
+        cols: vec!["my_row_id", "name", "tag", "price"],
+    }
+}
+
+/// The neutral source and one or more definitions, in the same shape as the GIPK leg above.
+async fn prepare_views(
+    ctx: &Ctx,
+    admin: &mut mysql_async::Conn,
+    views: &[recovery::View],
+) -> Result<()> {
+    exec_all(admin, &recovery::neutral_ddl()).await?;
+    let seed = recovery::seed_statements(ctx.sub_seed("seed"), 8);
+    exec_all(admin, &seed).await?;
+    ensure_lazyview_table(admin).await?;
+    let specs = recovery::specs(views);
+    add_views(admin, &specs).await?;
+    Ok(())
+}
+
+/// Build the name-only view where no key is required and check its rows against its definition.
+async fn build_named_collision(ctx: &Ctx, db: &Db, view: &recovery::View) -> Result<()> {
+    let mut eng = ctx.start_engine(db, &[])?;
+    let mut c = db.conn().await?;
+    wait_ready(&mut c, &mut eng, &["v_gipk_name"], t_ready()).await?;
+    recovery::assert_views_exact(db, std::slice::from_ref(view)).await?;
+    eng.stop().await
+}
+
+/// Without GIPK the aliased column has no special meaning. Prove both sides of that on the same
+/// capability: a key-requiring target refuses the keyless view once, then a fresh target with the
+/// requirement off builds the very same definition and keeps it exact.
+async fn without_gipk_leg(
+    ctx: &Ctx,
+    db: &Db,
+    admin: &mut mysql_async::Conn,
+    setting: Option<&str>,
+) -> Result<()> {
+    let view = named_collision_view();
+    let Some(setting) = setting else {
+        prepare_views(ctx, admin, std::slice::from_ref(&view)).await?;
+        return build_named_collision(ctx, db, &view).await;
+    };
+    let mut globals = Globals::set(admin, &db.dsn, &[(setting, "ON")]).await?;
+    let outcome = async {
+        prepare_views(ctx, admin, std::slice::from_ref(&view)).await?;
+        let mut eng = ctx.start_engine(db, &[])?;
+        let mut c = db.conn().await?;
+        let row = wait_state(&mut c, &mut eng, "v_gipk_name", "error", t_ready()).await?;
+        let why = row.last_error.unwrap_or_default();
+        ensure!(
+            why.contains("`v_gipk_name`") && why.contains(setting),
+            "the keyless view was not refused with its requirement: {why}"
+        );
+        let said = lines(&eng.log_path, "ERROR", "v_gipk_name", setting)?;
+        ensure!(
+            said.len() == 1,
+            "want one key-requirement ERROR for v_gipk_name, got {said:#?}"
+        );
+
+        // A later write must not cause another build or another ERROR.
+        let mut sc = db.conn().await?;
+        exec_all(
+            &mut sc,
+            &[
+                "INSERT INTO items (id, entity_id, qty, price) VALUES (11000, 1, 20, '1.00')",
+                "INSERT INTO links (id, item_id, tag) VALUES (11000, 11000, 'tx')",
+            ],
+        )
+        .await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        let said = lines(&eng.log_path, "ERROR", "v_gipk_name", setting)?;
+        ensure!(said.len() == 1, "the refused view was retried: {said:#?}");
+        eng.stop().await?;
+
+        // The name is ordinary once the target does not require a key. Use a fresh schema so the
+        // refused table's state cannot make this a resume rather than a real build.
+        exec(admin, &format!("SET GLOBAL {setting} = OFF")).await?;
+        let free_db = ctx.new_db("reg_gipk_collision_free").await?;
+        let mut free_admin = free_db.conn().await?;
+        prepare_views(ctx, &mut free_admin, std::slice::from_ref(&view)).await?;
+        build_named_collision(ctx, &free_db, &view).await
+    }
+    .await;
+    let restored = globals.restore(admin).await;
+    outcome.and(restored)
 }
 
 /// An existing keyless table is not a reason to rebuild an incremental view at startup. Build the
