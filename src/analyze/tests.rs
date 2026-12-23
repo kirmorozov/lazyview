@@ -9,6 +9,16 @@ fn full_reason(sql: &str) -> String {
     }
 }
 
+/// Plan through the query analyzer as one server family and return its Full reason.
+fn full_reason_for(sql: &str, family: Family) -> String {
+    let mut d = parse_definition(sql).unwrap();
+    d.family = family;
+    match crate::analyzer::plan(&d, "db", &catalog()).unwrap().mode {
+        Mode::Full(r) => r,
+        m => panic!("{sql}: expected Full on {family:?}, got {m:?}"),
+    }
+}
+
 fn p(sql: &str) -> ViewPlan {
     let d = parse_definition(sql).unwrap();
     plan_block(&d, "db", &catalog()).unwrap()
@@ -3463,6 +3473,24 @@ fn g8_unknown_function_names_refuse() {
         "{:?}",
         windowed.mode
     );
+}
+
+/// G8 also judges calls in nested query shapes on both families. The aliases are renamed so the
+/// coverage cannot pass by looking only at the outer projection or by accepting a plain SELECT.
+#[test]
+fn g8_unknown_functions_in_ctes_and_derived_tables_refuse_on_both_families() {
+    for family in [Family::Mysql, Family::Postgres] {
+        for sql in [
+            "CREATE VIEW v AS WITH c AS (SELECT made_up_fn(id) AS renamed FROM orders) SELECT x.renamed FROM c AS x",
+            "CREATE VIEW v AS SELECT d.renamed FROM (SELECT made_up_fn(id) AS renamed FROM orders) AS d",
+        ] {
+            let reason = full_reason_for(sql, family);
+            assert!(
+                reason.starts_with("unknown function MADE_UP_FN"),
+                "{family:?}: {sql}: {reason}"
+            );
+        }
+    }
 }
 
 /// G8 must not over-refuse: the common deterministic built-ins stay incremental on both

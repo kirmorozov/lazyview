@@ -751,6 +751,12 @@ fn scan_functions(
 /// The top-level ORDER BY is scanned only for a real top-N query, matching the block planner's
 /// existing rule. The body and CTEs are scanned separately so that the top-level ORDER BY is not
 /// accidentally classified as an ordinary expression.
+///
+/// Cost (guard R3): per classification of a definition/replan, never per row or event. With A AST
+/// nodes, the body, WITH, and optional top-N ORDER BY scans are at most three O(A) walks. Each of
+/// the F visited calls (F <= A) allocates a temporary uppercase name; a refusal allocates its reason
+/// String. No source-row or event collection is visited. The engine's routine query and set cost is
+/// documented at its call site in `engine/plan.rs`.
 pub(crate) fn determinism_reason(query: &Query, family: Family) -> Option<String> {
     let mut reason = None;
     scan_functions(query.body.as_ref(), family, false, &mut reason);

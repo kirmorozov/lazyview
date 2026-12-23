@@ -187,6 +187,16 @@ impl Engine {
             }
         }
         // Stored functions read tables lazyview cannot see.
+        // Cost (guard R3): per replan, never per row or event. A flush drains zero or more ready
+        // replans (at most one per queued definition in its ready snapshot), each caused by a DDL or
+        // catalog change (or a retry). For a definition with A AST nodes and C distinct calls,
+        // `function_calls` makes one O(A) walk and allocates its distinct-call collection in O(C).
+        // On the MySQL family with C > 0, one information_schema.ROUTINES query reads the catalog's
+        // R routine rows; the query owns its row Vec/Strings, and the foldhash set reuses those
+        // Strings after ASCII-folding while growing its buckets in O(R). Each call then costs one
+        // expected-O(1) lookup and, when the catalog is readable, at most two lowercase key Strings.
+        // PostgreSQL and C = 0 make no routines query. The planner's AST classification is bounded
+        // separately in `expr.rs`.
         let calls = analyze::function_calls(&parsed.query);
         if !calls.is_empty() {
             // G8: a failed catalog read is NOT an empty catalog. An unreadable catalog is kept
@@ -198,12 +208,24 @@ impl Engine {
             static ROUTINES_DENIED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             // information_schema.ROUTINES is the MySQL-family catalog. PostgreSQL sources use
-            // the per-dialect allow-list and must not be sent the MySQL catalog query.
-            let routines: Option<Vec<(String, String)>> = if self.src.is_postgres() {
+            // the per-dialect allow-list and must not be sent the MySQL catalog query. Fold the
+            // catalog keys once per replan; looking up each call then does not rescan the rows.
+            let routines: Option<HashSet<(String, String), foldhash::fast::RandomState>> = if self
+                .src
+                .is_postgres()
+            {
                 None
             } else {
                 match self.src.routines().await {
-                    Ok(r) => Some(r),
+                    Ok(r) => Some(
+                        r.into_iter()
+                            .map(|(mut schema, mut name)| {
+                                schema.make_ascii_lowercase();
+                                name.make_ascii_lowercase();
+                                (schema, name)
+                            })
+                            .collect(),
+                    ),
                     Err(e) => {
                         catalog_denied_once(&ROUTINES_DENIED, "information_schema.ROUTINES", &e);
                         None
@@ -222,10 +244,10 @@ impl Engine {
                          internal semi-join rewrite"
                     );
                 }
-                let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
+                let sch = sch.as_deref().unwrap_or(self.schema.as_str());
                 let stored = routines.as_ref().is_some_and(|r| {
-                    r.iter()
-                        .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f))
+                    let key = (sch.to_ascii_lowercase(), f.to_ascii_lowercase());
+                    r.contains(&key)
                 });
                 if stored {
                     bail!(
