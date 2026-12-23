@@ -440,9 +440,12 @@ mod tests {
         let mut root = Lookback::default();
         root.branch_mut(0)
             .remember(pos(500), pos(100), &[0], &imgs(&[&[10]]));
-        root.branch_mut(0)
-            .branch_mut(1)
-            .remember(pos(600), pos(200), &[0, 1], &imgs(&[&[20], &[21]]));
+        root.branch_mut(0).branch_mut(1).remember(
+            pos(600),
+            pos(200),
+            &[0, 1],
+            &imgs(&[&[20], &[21]]),
+        );
         root.branch_mut(1)
             .remember(pos(700), pos(300), &[0], &imgs(&[&[30]]));
         assert_eq!(root.key_count(), 4);
