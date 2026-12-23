@@ -29,7 +29,7 @@ use mysql_async::Opts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -565,9 +565,9 @@ struct Slot {
     rebuild_ack: Option<u64>,
     /// Hash of the definition whose planning timed out: not planned again until it changes.
     plan_timed_out: Option<String>,
-    /// What the first build of the slot's latest plan compares with the server's reading of the
-    /// definition ([`ReadCheck`]): set by each (re-)plan, taken by the build that replaces the
-    /// view's version (`start_next`), so routine rebuilds and target catch-ups never repeat it.
+    /// What a build of the slot's latest plan compares with the server's reading of the
+    /// definition ([`ReadCheck`]): set by each (re-)plan, carried by the builds that replace the
+    /// view's version until one has run it ([`Slot::read_check_for`]).
     read_check: Option<Arc<ReadCheck>>,
     /// Refresh results and builds since the last hand-over to `/stats` (see `publish_stats`).
     stats: crate::stats::Flush,
@@ -1148,6 +1148,22 @@ struct ReadDiffers(String);
 struct ReadCheck {
     def: analyze::ParsedDef,
     tables: HashMap<TableRef, Arc<TableInfo>>,
+    /// Set by the build that compared the two readings, whatever the outcome it logged.
+    ran: AtomicBool,
+}
+
+impl ReadCheck {
+    fn new(def: analyze::ParsedDef, tables: HashMap<TableRef, Arc<TableInfo>>) -> Self {
+        Self {
+            def,
+            tables,
+            ran: AtomicBool::new(false),
+        }
+    }
+
+    fn ran(&self) -> bool {
+        self.ran.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl std::fmt::Display for ReadDiffers {
@@ -2045,6 +2061,17 @@ struct PendingRefresh {
 }
 
 impl Slot {
+    /// The definition read check a build of this slot carries ([`ReadCheck`]): a build that
+    /// replaces the view's version (`new_version`) carries it until one of them has run it, so a
+    /// first build that failed before the check (its connection lost at the probe) leaves it to
+    /// its retry. A routine rebuild or a target's catch-up builds the version that was checked.
+    fn read_check_for(&mut self, new_version: bool) -> Option<Arc<ReadCheck>> {
+        if self.read_check.as_ref().is_some_and(|rc| rc.ran()) {
+            self.read_check = None;
+        }
+        self.read_check.clone().filter(|_| new_version)
+    }
+
     /// Whether the declaration `stmt` is recorded as failed on `target`.
     fn idx_failed_on(&self, target: &str, stmt: &str) -> bool {
         if self.idx_failed.is_empty() {

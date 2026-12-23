@@ -298,13 +298,7 @@ impl Engine {
         if !reasons.is_empty() && plan.is_incremental() {
             warn!(view = %plan.name, reasons = %reasons.join("; "), "reads a child of a cascading foreign key whose units cannot be derived from the parent; parent deletes/updates trigger an online rebuild");
         }
-        Ok((
-            plan,
-            ReadCheck {
-                def: parsed,
-                tables,
-            },
-        ))
+        Ok((plan, ReadCheck::new(parsed, tables)))
     }
 
     /// Plans off the loop's thread, within `LAZYVIEW_PLAN_TIMEOUT_MS`: a definition that plans

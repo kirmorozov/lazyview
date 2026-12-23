@@ -132,12 +132,7 @@ impl Engine {
             && self.slots[idx].live.as_ref().is_some_and(|l| {
                 Arc::ptr_eq(&l.plan, &plan) && l.name == name && l.targets == targets
             });
-        // The definition read check rides the first build of a plan (`Slot::read_check`): a
-        // routine rebuild or a target's catch-up builds a plan that was checked already.
-        let read_check = self.slots[idx]
-            .read_check
-            .take()
-            .filter(|_| !partial && !routine);
+        let read_check = self.slots[idx].read_check_for(!partial && !routine);
         // Side tables (`<name>__lv_new` / `__lv_old`) are only ever ours if a state row of this
         // definition exists for that name and target; the table itself if we created it.
         let state = if routine {
@@ -704,6 +699,10 @@ impl Engine {
                 }
                 n.done = Some(done.result);
                 n.lost = None;
+                // A check this build ran is owed by no later build (`Slot::read_check_for`).
+                if built && slots[i].read_check.as_ref().is_some_and(|rc| rc.ran()) {
+                    slots[i].read_check = None;
+                }
                 debug!(
                     view = %view,
                     generation,
@@ -2749,6 +2748,7 @@ pub(super) async fn build_task(
                     on_source(&src_peer, every, m, read).await?
                 }
             };
+            rc.ran.store(true, std::sync::atomic::Ordering::Relaxed);
             check_reading(rc, &src_schema, reading)?;
         }
         // The index budget of this view's tables: the tightest of the targets it is built into
