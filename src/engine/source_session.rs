@@ -1,5 +1,5 @@
 use crate::accumulate::UnitChunk;
-use crate::analyze::{ParsedDef, ViewPlan};
+use crate::analyze::ViewPlan;
 use crate::binlog::{self, Position, ServerInfo};
 use crate::cascade;
 use crate::catalog::{Catalog, TableInfo};
@@ -294,18 +294,6 @@ impl SourceConnection {
         .await
     }
 
-    pub(super) async fn server_reading(
-        &mut self,
-        schema: &str,
-        def: &ParsedDef,
-        lock_wait_s: u64,
-    ) -> Result<std::result::Result<String, String>> {
-        self.mysql("definition read check", async move |c| {
-            mv::server_reading(c, schema, def, lock_wait_s).await
-        })
-        .await
-    }
-
     pub(super) async fn seed_cache(
         &mut self,
         plan: &ViewPlan,
@@ -434,13 +422,6 @@ impl RoleConn<SourceConnection> {
         ) -> Result<Vanished>
     );
     role_operation!(probe(schema: &str, plan: &ViewPlan) -> Result<Layout>);
-    role_operation!(
-        server_reading(
-            schema: &str,
-            def: &ParsedDef,
-            lock_wait_s: u64,
-        ) -> Result<std::result::Result<String, String>>
-    );
     role_operation!(seed_cache(plan: &ViewPlan, skipped: &mut Vec<bool>) -> Result<cascade::Cache>);
     role_operation!(source_clock() -> Result<Option<i64>>);
     role_operation!(leftover_tables(schema: &str, prefix: &str) -> Result<Vec<String>>);

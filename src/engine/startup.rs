@@ -927,13 +927,7 @@ impl Engine {
             };
             for d in defs.iter().filter(|d| d.enabled) {
                 match e
-                    .parse_and_plan(
-                        &d.effective_definition(),
-                        &d.targets,
-                        None,
-                        &HashMap::new(),
-                        false,
-                    )
+                    .parse_and_plan(&d.effective_definition(), &d.targets, None, &HashMap::new())
                     .await
                 {
                     Ok(p) => {
@@ -1821,6 +1815,7 @@ impl Engine {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            read_check: None,
             stats: Default::default(),
             applied_ts: 0,
         });

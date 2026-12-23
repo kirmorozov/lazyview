@@ -446,6 +446,7 @@ pub(super) mod tests {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            read_check: None,
             stats: crate::stats::Flush::default(),
             applied_ts: 0,
             // #278: this view declares nothing, so the reconcile pass has nothing to converge

@@ -10,7 +10,7 @@ use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
-use crate::catalog::{Catalog, TableRef};
+use crate::catalog::{Catalog, TableInfo, TableRef};
 use crate::config::Config;
 use crate::coord;
 use crate::engine::indexes::decl_fingerprint;
@@ -565,6 +565,10 @@ struct Slot {
     rebuild_ack: Option<u64>,
     /// Hash of the definition whose planning timed out: not planned again until it changes.
     plan_timed_out: Option<String>,
+    /// What the first build of the slot's latest plan compares with the server's reading of the
+    /// definition ([`ReadCheck`]): set by each (re-)plan, taken by the build that replaces the
+    /// view's version (`start_next`), so routine rebuilds and target catch-ups never repeat it.
+    read_check: Option<Arc<ReadCheck>>,
     /// Refresh results and builds since the last hand-over to `/stats` (see `publish_stats`).
     stats: crate::stats::Flush,
     /// The source clock (`BinlogReader::event_ts`) of the newest change this view has applied:
@@ -1132,11 +1136,19 @@ impl std::fmt::Display for PlanTimedOut {
 
 impl std::error::Error for PlanTimedOut {}
 
-/// The server reads a definition differently from the analyzer ([`Engine::check_reading`]): the
+/// The server reads a definition differently from the analyzer ([`build::check_reading`]): the
 /// view is refused — one ERROR naming the difference, nothing built — and not retried on a
 /// backoff. A change of the definition, or a DDL on a table it reads, plans it again.
 #[derive(Debug)]
 struct ReadDiffers(String);
+
+/// The analyzer's reading of a definition, kept from its plan for the build's definition read
+/// check ([`build::check_reading`]): the statement as parsed and the tables it was planned over
+/// (their columns count a `*`).
+struct ReadCheck {
+    def: analyze::ParsedDef,
+    tables: HashMap<TableRef, Arc<TableInfo>>,
+}
 
 impl std::fmt::Display for ReadDiffers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
