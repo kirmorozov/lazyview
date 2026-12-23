@@ -630,13 +630,12 @@ fn extra_has(extra: &str, word: &str) -> bool {
         .any(|part| part.eq_ignore_ascii_case(word))
 }
 
-/// The catalog identity of MySQL's generated invisible primary key: the fixed name and type are
-/// necessary but not sufficient. The column must also be invisible and auto-increment, and it must
-/// be the sole column of the table's PRIMARY index. Thus a user column with the same name and type
-/// but without that metadata remains an ordinary column.
+/// The catalog identity of MySQL's generated invisible primary key: the exact type, invisible and
+/// auto-increment metadata, and sole-column PRIMARY key are necessary and sufficient here. The
+/// column's name is deliberately not part of this predicate; `layout_matches` checks the required
+/// first position and removes that column only when the layout has no primary key of its own.
 fn is_server_gipk<C: ColumnInfo>(column: &C) -> bool {
-    column.name().eq_ignore_ascii_case(GIPK_COLUMN)
-        && column.column_type().eq_ignore_ascii_case(GIPK_TYPE)
+    column.column_type().eq_ignore_ascii_case(GIPK_TYPE)
         && extra_has(column.extra(), "INVISIBLE")
         && extra_has(column.extra(), "auto_increment")
         && column.primary()
@@ -1340,6 +1339,31 @@ mod tests {
             !layout_matches(&l, &existing),
             "a visible, non-PK user column must not be discarded"
         );
+    }
+
+    /// The generated key's name is opaque. The same catalog shape under another name is still the
+    /// server's first-column key, while the fixed name with a different shape is an ordinary column.
+    #[test]
+    fn the_gipk_identity_uses_catalog_shape_not_its_name() {
+        let l = layout(vec![col("id", "int", "int")], 1, vec![], false);
+        let ordinary = TableColumn::new("id".to_string(), "int".to_string());
+        let generated = TableColumn {
+            name: "server_key".to_string(),
+            column_type: GIPK_TYPE.to_string(),
+            extra: "NOT NULL AUTO_INCREMENT INVISIBLE".to_string(),
+            primary: true,
+            primary_parts: 1,
+        };
+        assert!(layout_matches(&l, &[generated, ordinary.clone()]));
+
+        let named_but_different_shape = TableColumn {
+            name: GIPK_COLUMN.to_string(),
+            column_type: "int".to_string(),
+            extra: "NOT NULL AUTO_INCREMENT INVISIBLE".to_string(),
+            primary: true,
+            primary_parts: 1,
+        };
+        assert!(!layout_matches(&l, &[named_but_different_shape, ordinary]));
     }
 
     /// The row key a resume accepts is the key's COLUMNS, whichever order the table lists them in:

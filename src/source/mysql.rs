@@ -124,7 +124,7 @@ pub(crate) async fn gtid_wait_timeout(
     Ok(conn
         .exec_first(
             "SELECT WAIT_FOR_EXECUTED_GTID_SET(?, ?)",
-            (gtid.to_string(), ceil_s as i64),
+            (gtid, ceil_s as i64),
         )
         .await?)
 }

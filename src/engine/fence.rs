@@ -2,7 +2,6 @@
 use crate::binlog::{self, Position};
 use crate::catalog::TableRef;
 use crate::coord;
-use crate::engine::read::read_wait_target;
 use crate::engine::*;
 use crate::engine::{Beat, LeaderState, LeaderWriteGate, LockSessionBeat, Writes, XaTxn};
 use crate::metrics::Metrics;
@@ -768,14 +767,7 @@ impl Engine {
         // reader: a failed wait fails the reads of this flush (everything stays buffered for
         // the next one), it never answers from rows the reader has not applied.
         if self.read_role.is_some() {
-            let t = read_wait_target(
-                true,
-                // Inside the read-role check: the wait is going to run, so the render is wanted.
-                self.executed_wait_text(true).as_deref(),
-                self.last_gtid.as_deref(),
-            );
-            let Some(g) = t else { return Ok(true) };
-            match self.read_wait_on(&g).await {
+            match self.read_wait_on().await {
                 Ok(()) => return Ok(true),
                 Err(e) => {
                     if binlog::is_transient(&e) {
@@ -1005,9 +997,16 @@ impl Engine {
     /// default — is answered `None` **before any rendering**: no walk of the set, no `String`,
     /// nothing per flush. A caller that holds the endpoint (the flush's own fence, a read
     /// endpoint's build) passes `true`.
-    pub(super) fn executed_wait_text(&mut self, ask: bool) -> Option<String> {
+    pub(super) fn executed_wait_text(&mut self, ask: bool) -> Option<&str> {
         self.executed_renders
             .wait_text(ask, self.flavor, &self.executed, self.gtid_seed_unproven)
+    }
+
+    /// The owned form needed by a build task, which outlives the engine borrow that produced the
+    /// cached text. The read barrier borrows [`ExecutedRenders::wait_text`] directly and does not
+    /// pay for this copy.
+    pub(super) fn executed_wait_text_owned(&mut self, ask: bool) -> Option<String> {
+        self.executed_wait_text(ask).map(str::to_string)
     }
 }
 
@@ -1124,7 +1123,7 @@ impl ExecutedRenders {
         flavor: crate::binlog::Flavor,
         executed: &mysql::GtidSet,
         unproven: bool,
-    ) -> Option<String> {
+    ) -> Option<&str> {
         if !ask {
             return None;
         }
@@ -1137,7 +1136,7 @@ impl ExecutedRenders {
             };
             self.wait_dirty = false;
         }
-        self.wait.clone()
+        self.wait.as_deref()
     }
 }
 

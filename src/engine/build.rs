@@ -208,7 +208,7 @@ impl Engine {
         // had consumed at spawn, before the seed and the one big SELECT, on the read
         // connection; the probe DDL runs on a writer session of its own. `None` ⇒ today:
         // one connection, no wait.
-        // The *wait* text, not the set text ([`Engine::executed_wait_text`]): this string is
+        // The *wait* text, not the set text ([`Engine::executed_wait_text_owned`]): this string is
         // handed to the server as the argument of its timed wait, and on MariaDB the set form a
         // cursor carries is the interval grammar (`0-33511-1-9`), which its
         // `MASTER_GTID_WAIT` answers `ERROR 1941: Could not parse GTID list` — every build of a
@@ -218,7 +218,7 @@ impl Engine {
         // `ask` is this run's own read-role answer, asked before the render: a run with no read
         // endpoint builds no barrier at all below, so it renders no text for it either.
         let rb_target = self
-            .executed_wait_text(self.read_role.is_some())
+            .executed_wait_text_owned(self.read_role.is_some())
             .or_else(|| self.last_gtid.clone())
             .filter(|t| !t.is_empty());
         let rb = self.read_role.as_ref().map(|rr| ReadBarrier {
