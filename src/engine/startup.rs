@@ -1280,7 +1280,9 @@ impl Engine {
     /// per event or row. `set_refused` below scans the saved and node-state GTID tokens once each,
     /// O(T_saved + T_node). `saved_pairs` is bounded by the distinct `(domain, server)` pairs of the
     /// saved GTID state — the servers that ever wrote in those domains — so it is topology-sized,
-    /// never sized by events or rows. There is no interval merging, vector, or sort.
+    /// never sized by events or rows. The stream arm's render/cache leg is once per refused
+    /// dump/reconnect attempt with reconnect backoff, never per event; its tokens rendered and bytes
+    /// cloned are counted at 1x/10x. There is no interval merging, vector, or sort.
     pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Adopted> {
         let Some(set) = start.gtid().map(str::to_string) else {
             return Ok(Adopted::Unknown);
@@ -1351,10 +1353,11 @@ impl Engine {
     /// `dump_state_unnamed` scans the saved and node-state tokens once each, O(T_saved + T_node).
     /// `saved_pairs` is bounded by the distinct `(domain, server)` pairs of the saved GTID state —
     /// the servers that ever wrote in those domains — so it is topology-sized, never sized by events
-    /// or rows. The stream arm's `executed_gtid_text` returns/clones its cached rendering in O(its
-    /// text) (a dirty cache renders once per set change); the startup arm uses the saved cursor text
-    /// directly. All are bounded by the saved cursor and node GTID state already read, not by events
-    /// or rows.
+    /// or rows. The stream arm's `executed_gtid_text` -> `set_text` -> `render_set` leg is once per
+    /// refused dump/reconnect attempt with reconnect backoff, never per event; its dirty render and
+    /// cache clone are O(tokens + text), with tokens rendered and bytes cloned counted at 1x/10x.
+    /// The startup arm uses the saved cursor text directly. All are bounded by the saved cursor and
+    /// node GTID state already read, not by events or rows.
     pub(super) async fn set_refused(&mut self, set: &str, err: &anyhow::Error) -> String {
         let pair = if self.flavor.dump_anchor_needs_state() {
             match self.stream_role().gtid_state().await {

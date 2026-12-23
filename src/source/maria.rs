@@ -485,10 +485,13 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
 /// `domain-server-lo-hi` (a bare `domain-server-n` would mean the high-water mark `1..=n`,
 /// and the engine's intervals need not start at 1 when the reader joined mid-stream).
 /// The shape [`parse_gtid_set`] and `SET @slave_connect_state` both read. std only.
-pub(crate) fn render_list(set: &mysql::GtidSet) -> String {
+/// This counted render is used by the adopted-cursor refusal path. The counter is stack-only; the
+/// work is once per refused dump/reconnect attempt with reconnect backoff, never per event or row.
+pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (pair, ivals) in set {
         for (lo, hi) in ivals {
+            work.tokens_rendered += 1;
             if !out.is_empty() {
                 out.push(',');
             }
@@ -499,6 +502,7 @@ pub(crate) fn render_list(set: &mysql::GtidSet) -> String {
             out.push_str(&hi.to_string());
         }
     }
+    work.bytes_rendered = out.len();
     out
 }
 
@@ -531,7 +535,7 @@ pub(crate) fn dump_gtid_list(text: &str) -> Result<String> {
 }
 
 /// One `domain-server-hi` line per pair of `set`, the shape MariaDB's own list syntax is
-/// (`@@GLOBAL.gtid_binlog_state` prints exactly this). [`render_list`'s`]-interval form
+/// (`@@GLOBAL.gtid_binlog_state` prints exactly this). [`render_list_counted`]'s interval form
 /// (`domain-server-lo-hi`) is what a cursor's `[g=…]` text carries, and it is **not** what a
 /// server-side function reads: `MASTER_GTID_WAIT` answers `ERROR 1941 (HY000): Could not parse
 /// GTID list` for it, so a wait handed that text never learns anything about the reader. Both
@@ -590,15 +594,16 @@ pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
 /// Stack-only work counters for the counted two-size test. The public entry point supplies a dummy
 /// counter; production has no test-only branch and no counter allocation.
 #[derive(Default)]
-struct DumpStateWork {
-    tokens_parsed: usize,
-    set_inserts: usize,
-    lookups: usize,
-    saved_pairs: usize,
+pub(crate) struct DumpStateWork {
+    pub(crate) tokens_parsed: usize,
+    pub(crate) set_inserts: usize,
+    pub(crate) lookups: usize,
+    pub(crate) saved_pairs: usize,
 }
 
-/// The implementation behind [`dump_state_unnamed`].
-fn dump_state_unnamed_counted(
+/// The implementation behind [`dump_state_unnamed`], shared with the crate's counted refusal-path
+/// test. The counter is stack-only; production supplies a dummy through the public wrapper.
+pub(crate) fn dump_state_unnamed_counted(
     node_state: &str,
     saved: &str,
     work: &mut DumpStateWork,
@@ -654,7 +659,8 @@ fn dump_state_unnamed_counted(
 /// with the caller's reconnect backoff. `saved_pairs` is bounded by the distinct `(domain, server)`
 /// pairs of the saved GTID state — the servers that ever wrote in those domains — so it is
 /// topology-sized, never sized by events or rows. Both inputs are scanned once, O(T_saved + T_node),
-/// with no interval merging, vector, or sort.
+/// with no interval merging, vector, or sort. The companion render/cache leg is likewise once per
+/// refused dump/reconnect attempt with reconnect backoff, never per event or row.
 pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
     let mut work = DumpStateWork::default();
     dump_state_unnamed_counted(node_state, saved, &mut work)

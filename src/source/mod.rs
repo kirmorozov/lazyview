@@ -393,11 +393,33 @@ pub(crate) fn consumed_state(flavor: Flavor, st: &GtidState) -> Option<&str> {
     }
 }
 
+/// Stack-only counters for the adopted-cursor refusal render/cache path. The public render entry
+/// point supplies a dummy counter; the counted inner functions are shared with the crate's tests.
+#[derive(Default)]
+pub(crate) struct RenderWork {
+    pub(crate) tokens_rendered: usize,
+    pub(crate) bytes_rendered: usize,
+    pub(crate) bytes_cloned: usize,
+}
+
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
+/// On the adopted-cursor refusal path this runs once per refused dump/reconnect attempt, with the
+/// reconnect backoff, never per event or row; the cache owns when a later call reuses the text.
 pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
+    let mut work = RenderWork::default();
+    render_set_counted(flavor, set, &mut work)
+}
+
+/// The counted implementation behind [`render_set`]. Both flavor renderers account for their
+/// tokens and output bytes here; the engine's cache wrapper accounts for the returned `String` clone.
+pub(crate) fn render_set_counted(
+    flavor: Flavor,
+    set: &mysql::GtidSet,
+    work: &mut RenderWork,
+) -> String {
     match flavor {
-        Flavor::MySql | Flavor::Percona => mysql::render_set(set),
-        Flavor::MariaDb => maria::render_list(set),
+        Flavor::MySql | Flavor::Percona => mysql::render_set_counted(set, work),
+        Flavor::MariaDb => maria::render_list_counted(set, work),
         // The flavor renders no set: its `[g=…]` is an identity, written by the reader that owns
         // the slot, never rendered from this shape. An empty text is what an empty set renders
         // to, and the engine's GTID path never asks this flavor (its caps say `gtid: false`).

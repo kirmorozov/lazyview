@@ -916,6 +916,8 @@ impl Engine {
     /// the event path); `None` until the reader has consumed a GTID — a pre-GTID cursor text,
     /// byte for byte. `None` for the whole run too when the seed's claim could not be proven
     /// (`gtid_seed_unproven`): an unproven set must ride no save and anchor no dump.
+    /// On the adopted-cursor refusal path this is once per refused dump/reconnect attempt, with
+    /// the reconnect backoff, never per event or row; `set_text` counts the dirty render and clone.
     pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
         self.executed_renders
             .set_text(self.flavor, &self.executed, self.gtid_seed_unproven)
@@ -1025,23 +1027,42 @@ impl ExecutedRenders {
         }
     }
 
-    /// See [`Engine::executed_gtid_text`].
+    /// See [`Engine::executed_gtid_text`]. On the adopted-cursor refusal path this is once per
+    /// refused dump/reconnect attempt, with the reconnect backoff, never per event or row. A dirty
+    /// render walks the set once and the returned cache text is cloned once; both are counted.
     pub(super) fn set_text(
         &mut self,
         flavor: crate::binlog::Flavor,
         executed: &mysql::GtidSet,
         unproven: bool,
     ) -> Option<String> {
+        let mut work = crate::source::RenderWork::default();
+        self.set_text_counted(flavor, executed, unproven, &mut work)
+    }
+
+    /// The counted implementation behind [`set_text`], including the cache clone on both a dirty
+    /// render and a cache hit. The counter is stack-only and the public wrapper supplies a dummy.
+    pub(super) fn set_text_counted(
+        &mut self,
+        flavor: crate::binlog::Flavor,
+        executed: &mysql::GtidSet,
+        unproven: bool,
+        work: &mut crate::source::RenderWork,
+    ) -> Option<String> {
         if self.set_dirty {
             self.set = if executed.is_empty() || unproven {
                 None
             } else {
                 self.renders += 1;
-                Some(source::render_set(flavor, executed))
+                Some(source::render_set_counted(flavor, executed, work))
             };
             self.set_dirty = false;
         }
-        self.set.clone()
+        let cloned = self.set.clone();
+        if let Some(text) = &cloned {
+            work.bytes_cloned += text.len();
+        }
+        cloned
     }
 
     /// See [`Engine::executed_wait_text`]. The `ask` check runs **before** the cache, so the run
@@ -1168,6 +1189,130 @@ mod render_cache_tests {
             unproven.renders, 0,
             "an unproven set renders no text in either grammar"
         );
+    }
+
+    fn render_input(flavor: Flavor, pairs: usize) -> crate::source::mysql::GtidSet {
+        let text = (0..pairs)
+            .map(|i| match flavor {
+                Flavor::MariaDb => format!("{}-1-1-1", 1000 + i),
+                Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}:1-2"),
+                _ => unreachable!("only the two binlog flavors render a set"),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        source::parse_set(flavor, &text)
+    }
+
+    /// The saved state has two tokens per distinct pair; the node state has one missing token per
+    /// pair. The same saved state also drives the MariaDB render half of the refusal-path test.
+    fn dump_input(pairs: usize) -> (String, String) {
+        let mut saved = String::new();
+        let mut node = String::new();
+        for i in 0..pairs {
+            for _ in 0..2 {
+                if !saved.is_empty() {
+                    saved.push(',');
+                }
+                saved.push_str(&format!("{}-1-1", 1000 + i));
+            }
+            if !node.is_empty() {
+                node.push(',');
+            }
+            node.push_str(&format!("{}-1-1", 1000 + pairs + i));
+        }
+        (node, saved)
+    }
+
+    fn assert_render_linear(
+        flavor: Flavor,
+        small: &crate::source::mysql::GtidSet,
+        large: &crate::source::mysql::GtidSet,
+    ) {
+        let mut small_cache = ExecutedRenders::new();
+        let mut small_work = crate::source::RenderWork::default();
+        let small_text = small_cache
+            .set_text_counted(flavor, small, false, &mut small_work)
+            .expect("a non-empty proven set renders");
+        let mut large_cache = ExecutedRenders::new();
+        let mut large_work = crate::source::RenderWork::default();
+        let large_text = large_cache
+            .set_text_counted(flavor, large, false, &mut large_work)
+            .expect("a non-empty proven set renders");
+
+        assert_eq!(small_work.tokens_rendered, 4);
+        assert_eq!(large_work.tokens_rendered, 40);
+        assert_eq!(small_work.bytes_rendered, small_text.len());
+        assert_eq!(large_work.bytes_rendered, large_text.len());
+        assert_eq!(small_work.bytes_cloned, small_text.len());
+        assert_eq!(large_work.bytes_cloned, large_text.len());
+        assert_eq!(large_work.tokens_rendered, small_work.tokens_rendered * 10);
+        // Every rendered token has the same width in these fixtures. The only non-scaling part is
+        // the comma between tokens: N tokens have N-1 commas, so 10x is plus the constant 9.
+        assert_eq!(
+            large_work.bytes_rendered,
+            small_work.bytes_rendered * 10 + 9
+        );
+        assert_eq!(large_work.bytes_cloned, small_work.bytes_cloned * 10 + 9);
+
+        // A cache hit renders nothing but still pays for the returned String clone, which is the
+        // other half of the stream refusal handler's cost.
+        let mut hit_work = crate::source::RenderWork::default();
+        let hit = small_cache
+            .set_text_counted(flavor, small, false, &mut hit_work)
+            .expect("the cached text is present");
+        assert_eq!(hit, small_text);
+        assert_eq!(hit_work.tokens_rendered, 0);
+        assert_eq!(hit_work.bytes_rendered, 0);
+        assert_eq!(hit_work.bytes_cloned, small_text.len());
+    }
+
+    #[test]
+    fn refusal_render_cache_and_dump_work_are_linear_at_two_sizes() {
+        let (small_node, small_saved) = dump_input(4);
+        let (large_node, large_saved) = dump_input(40);
+        let small_maria = source::parse_set(Flavor::MariaDb, &small_saved);
+        let large_maria = source::parse_set(Flavor::MariaDb, &large_saved);
+        assert_render_linear(Flavor::MariaDb, &small_maria, &large_maria);
+        assert_render_linear(
+            Flavor::MySql,
+            &render_input(Flavor::MySql, 4),
+            &render_input(Flavor::MySql, 40),
+        );
+
+        let mut small_work = crate::source::maria::DumpStateWork::default();
+        let small = crate::source::maria::dump_state_unnamed_counted(
+            &small_node,
+            &small_saved,
+            &mut small_work,
+        );
+        let mut large_work = crate::source::maria::DumpStateWork::default();
+        let large = crate::source::maria::dump_state_unnamed_counted(
+            &large_node,
+            &large_saved,
+            &mut large_work,
+        );
+        assert!(small.is_some() && large.is_some());
+        let small_counts = [
+            small_work.tokens_parsed,
+            small_work.set_inserts,
+            small_work.lookups,
+            small_work.saved_pairs,
+        ];
+        let large_counts = [
+            large_work.tokens_parsed,
+            large_work.set_inserts,
+            large_work.lookups,
+            large_work.saved_pairs,
+        ];
+        assert_eq!(small_counts, [12, 8, 4, 4]);
+        assert_eq!(large_counts, [120, 80, 40, 40]);
+        for (small, large) in small_counts.into_iter().zip(large_counts) {
+            assert_eq!(
+                large,
+                small * 10,
+                "dump work did not scale linearly at 1x/10x"
+            );
+        }
     }
 }
 
