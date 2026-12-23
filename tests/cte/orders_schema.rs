@@ -226,10 +226,11 @@ fn schema_plan_check(db: &Db, case: &Case, plan: &ViewPlan) -> Option<String> {
         "sk_distinct_ab" => units(&["a", "b"]),
         "sk_not_in" => {
             let rewritten = plan
+                .clauses()
                 .where_sql
                 .as_deref()
                 .is_some_and(|w| w.contains("NOT EXISTS") && !w.contains("IS NULL"));
-            (!rewritten).then(|| format!("\n  {}: WHERE {:?}", case.name, plan.where_sql))
+            (!rewritten).then(|| format!("\n  {}: WHERE {:?}", case.name, plan.clauses().where_sql))
         }
         _ => None,
     }

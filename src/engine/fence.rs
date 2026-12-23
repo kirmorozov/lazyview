@@ -25,14 +25,52 @@ impl LeaderState {
     pub(super) fn active(answered: tokio::time::Instant, heartbeat: Duration) -> LeaderState {
         LeaderState::Active {
             until: answered + proof_window(heartbeat),
+            confirmed: true,
         }
     }
 
     /// Whether a new write may start now: `Active`, with its proof not yet run out. The clock read
     /// is `tokio`'s, the beat loop's own (#375); outside a paused test clock it is `std`'s.
     pub(super) fn allows_writes(&self) -> bool {
-        matches!(self, LeaderState::Active { until } if tokio::time::Instant::now() < *until)
+        matches!(self, LeaderState::Active { until, .. } if tokio::time::Instant::now() < *until)
     }
+
+    /// Whether the lock answered its last beat: writes are allowed and no beat has gone unanswered
+    /// since (#938).
+    pub(super) fn confirmed(&self) -> bool {
+        self.allows_writes()
+            && matches!(
+                self,
+                LeaderState::Active {
+                    confirmed: true,
+                    ..
+                }
+            )
+    }
+}
+
+/// A beat went unanswered: the lock is no longer confirmed, though the gates stay open until the
+/// proof runs out (ruling 1). This is a silent modification of the `watch`, like a renewal: no gate's
+/// verdict changes, so nothing is woken. An `Uncertain` or `Fenced` state is left as it is.
+pub(super) fn doubt_leader(state: &watch::Sender<LeaderState>) {
+    state.send_if_modified(|cur| {
+        if let LeaderState::Active { confirmed, .. } = cur {
+            *confirmed = false;
+        }
+        false
+    });
+}
+
+/// `true` while this instance may not start a whole-view catch-up: the gates are closed
+/// ([`leader_holds`]), or a beat has gone unanswered and the lock has not been confirmed since
+/// (#938). In the second case the gates are sure to close before the lock can be confirmed: after a
+/// deferred rejoin the next attempt comes after the proof has run out. A one-row view whose write the
+/// closed gate refuses owes its whole view again, so a catch-up built before the closure is built a
+/// second time after it. Held here, the catch-up starts once, after the lock is confirmed, and pays
+/// everything owed by then. The same `watch` borrow and clock read as [`leader_holds`], once per due
+/// catch-up, never per event.
+pub(crate) fn leader_unconfirmed(state: &watch::Receiver<LeaderState>) -> bool {
+    !state.borrow().confirmed()
 }
 
 /// How long an answered beat proves the lock (lv-super ruling 1, 2026-11-16): two periods. The
@@ -372,6 +410,9 @@ pub(super) async fn beat_until_stop<D: LockBeat, F: WriteFence>(
                     "leadership lock: beat failed ({}); rejoining",
                     e.root_cause()
                 );
+                // Unconfirmed from here until a beat or the rejoin answers (#938); the gates keep
+                // reading the proof's clock.
+                doubt_leader(state);
                 // The beat that just failed answered nothing, so the clock may already have run
                 // past the two-beat window: close the gates now, before (and independently of) the
                 // rejoin. The rejoin is itself bounded below, but this check fires the `Uncertain`
@@ -1242,6 +1283,9 @@ pub(super) mod lock_task_tests {
         gate: watch::Receiver<LeaderState>,
         /// Filled when the session is dropped: the moment the named lock is released.
         released: Arc<std::sync::Mutex<Option<Released>>>,
+        /// What the gates read at each rejoin, after the beat that failed: whether writes are allowed,
+        /// and whether the lock reads confirmed (#938).
+        at_rejoin: Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
     }
 
     /// The release of the named lock, seen from the session's side: when it was dropped and what
@@ -1287,6 +1331,11 @@ pub(super) mod lock_task_tests {
 
         async fn rejoin(&mut self) -> Result<()> {
             self.rejoins_done.fetch_add(1, Ordering::Relaxed);
+            let seen = {
+                let g = self.gate.borrow();
+                (g.allows_writes(), g.confirmed())
+            };
+            self.at_rejoin.lock().unwrap().push(seen);
             match self.rejoins.pop_front() {
                 None => Ok(()),
                 Some(Rejoin::Away) => Err(anyhow::Error::new(std::io::Error::new(
@@ -1323,6 +1372,8 @@ pub(super) mod lock_task_tests {
         published: Vec<LeaderState>,
         /// When the session, and the named lock with it, went.
         released: Released,
+        /// [`Scripted::at_rejoin`], one entry per rejoin.
+        at_rejoin: Vec<(bool, bool)>,
     }
 
     /// Runs the lock task over a script and reports what it left behind. The task ends by itself
@@ -1405,6 +1456,7 @@ pub(super) mod lock_task_tests {
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (tx, rx) = watch::channel(proven());
         let released = Arc::new(std::sync::Mutex::new(None));
+        let at_rejoin = Arc::new(std::sync::Mutex::new(Vec::new()));
         let d = Scripted {
             beats: beats.iter().copied().collect(),
             rejoins: rejoins.iter().cloned().collect(),
@@ -1413,6 +1465,7 @@ pub(super) mod lock_task_tests {
             rejoins_done: rejoins_done.clone(),
             gate: rx.clone(),
             released: released.clone(),
+            at_rejoin: at_rejoin.clone(),
         };
         let metrics = Arc::new(Metrics::default());
         let (sd, sd_rx) = watch::channel(false);
@@ -1469,6 +1522,7 @@ pub(super) mod lock_task_tests {
         );
         let state = (*rx.borrow()).clone();
         let states = std::mem::take(&mut *published.lock().unwrap());
+        let at_rejoin = std::mem::take(&mut *at_rejoin.lock().unwrap());
         let released = released.lock().unwrap().take();
         Run {
             state,
@@ -1478,6 +1532,7 @@ pub(super) mod lock_task_tests {
             fences: stops.load(Ordering::Relaxed),
             published: states,
             released: released.expect("the task's end drops the session"),
+            at_rejoin,
         }
     }
 
@@ -1651,6 +1706,7 @@ pub(super) mod lock_task_tests {
         );
         tx.send_replace(LeaderState::Active {
             until: tokio::time::Instant::now(),
+            confirmed: true,
         });
         assert!(
             leader_holds(&rx),
@@ -1681,6 +1737,7 @@ pub(super) mod lock_task_tests {
             rejoins_done: Arc::new(AtomicUsize::new(0)),
             gate: rx.clone(),
             released: Arc::new(std::sync::Mutex::new(None)),
+            at_rejoin: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1875,6 +1932,54 @@ pub(super) mod lock_task_tests {
         assert_eq!(r.rejoins, 2, "one per beat that could not be answered");
     }
 
+    /// #938: from a beat that went unanswered until a beat or a rejoin answers, the lock is not
+    /// confirmed. The gates still read the proof's clock (ruling 1), so writes go on, and the change
+    /// is published silently. A whole-view catch-up waits for the confirmation
+    /// ([`leader_unconfirmed`]): after a deferred rejoin the gates close before the next attempt can
+    /// confirm the lock, so a catch-up paid in between would be paid again.
+    #[test]
+    pub(crate) fn an_unanswered_beat_leaves_the_lock_unconfirmed_until_one_answers() {
+        let confirmed = |s: &LeaderState| {
+            matches!(
+                s,
+                LeaderState::Active {
+                    confirmed: true,
+                    ..
+                }
+            )
+        };
+        // A blip: the rejoin answers at once.
+        let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
+        assert_eq!(
+            r.at_rejoin,
+            [(true, false)],
+            "at the rejoin: writes allowed, the lock not confirmed"
+        );
+        assert_eq!(r.published, Vec::new(), "no gate's verdict changed");
+        assert!(
+            confirmed(&r.state),
+            "the rejoin confirmed it: {:?}",
+            r.state
+        );
+        // A lock server that is away: unconfirmed with the gates open, then closed, then confirmed
+        // by the beat that answers.
+        let r = drive(
+            &[Script::Held, Script::Lost, Script::Lost, Script::Held],
+            &[Rejoin::Away, Rejoin::Away],
+        );
+        assert_eq!(
+            r.at_rejoin,
+            [(true, false), (false, false)],
+            "the first rejoin within the proof, the second after it"
+        );
+        assert_eq!(verdicts(&r.published), ["uncertain", "active"]);
+        assert!(
+            confirmed(&r.state),
+            "the answered beat confirmed it: {:?}",
+            r.state
+        );
+    }
+
     /// A single unanswered beat is not two: one blip and a rejoin on the same epoch never closes a
     /// gate — the false alarm that would stall a healthy instance's refreshes (condition 2's worry,
     /// now for the gates too).
@@ -1941,6 +2046,7 @@ pub(super) mod lock_task_tests {
             (
                 LeaderState::Active {
                     until: tokio::time::Instant::now(),
+                    confirmed: true,
                 },
                 "a proof run out",
             ),
