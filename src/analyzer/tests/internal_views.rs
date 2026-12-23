@@ -515,6 +515,93 @@ fn union_all_branch_plans() {
 }
 
 #[test]
+fn union_all_equivalent_formulations_keep_branch_semantics() {
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let branches = |sql: &str| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        let super::Outcome::Branches(b) = super::analyze(&d, "db", &wide_catalog(), &opts).unwrap()
+        else {
+            panic!("expected branch plans for {sql}")
+        };
+        b
+    };
+    let modes =
+        |b: &crate::analyzer::Branches| b.plans.iter().map(|p| p.mode.clone()).collect::<Vec<_>>();
+    let base = branches(
+        "SELECT o.id, o.customer_id FROM orders o WHERE o.status = 'paid' \
+         UNION ALL SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY c.id",
+    );
+    for sql in [
+        // The CTE is inlined independently in each branch.
+        "WITH paid AS (SELECT id, customer_id FROM orders WHERE status = 'paid') \
+         SELECT id, customer_id FROM paid \
+         UNION ALL SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY c.id",
+        // Alias renaming changes names, not the branch plans or their source tables.
+        "SELECT x.id AS renamed_id, x.customer_id AS renamed_customer FROM orders x \
+         WHERE x.status = 'paid' \
+         UNION ALL SELECT y.id AS renamed_id, y.id AS renamed_customer FROM customers y \
+         GROUP BY y.id",
+    ] {
+        let b = branches(sql);
+        assert_eq!(modes(&b), modes(&base), "{sql}");
+        assert_eq!(b.plans.len(), base.plans.len(), "{sql}");
+        for (actual, expected) in b.plans.iter().zip(&base.plans) {
+            let mut actual_tables = actual.tables.clone();
+            let mut expected_tables = expected.tables.clone();
+            actual_tables.sort();
+            expected_tables.sort();
+            assert_eq!(actual_tables, expected_tables, "{sql}");
+        }
+    }
+
+    // Join order, ON versus WHERE, and comma joins are equivalent branch formulations too.
+    let join = branches(
+        "SELECT o.id AS order_id, c.id AS customer_id FROM orders o JOIN customers c ON c.id = o.customer_id \
+         UNION ALL SELECT o.id AS order_id, c.id AS customer_id FROM orders o JOIN customers c ON c.id = o.customer_id",
+    );
+    for sql in [
+        "SELECT c.id AS customer_id, o.id AS order_id FROM customers c JOIN orders o ON o.customer_id = c.id \
+         UNION ALL SELECT c.id AS customer_id, o.id AS order_id FROM customers c JOIN orders o ON o.customer_id = c.id",
+        "SELECT o.id AS order_id, c.id AS customer_id FROM orders o, customers c WHERE c.id = o.customer_id \
+         UNION ALL SELECT o.id AS order_id, c.id AS customer_id FROM orders o, customers c WHERE c.id = o.customer_id",
+    ] {
+        let b = branches(sql);
+        assert_eq!(b.plans.len(), join.plans.len(), "{sql}");
+        assert!(b.plans.iter().all(|p| p.mode == Mode::Spj), "{sql}");
+    }
+
+    // A derived table either retains the same branch semantics after inlining or is refused for
+    // the same derived-table reason when its alias is renamed.
+    for sql in [
+        "SELECT d.id, d.customer_id FROM (SELECT id, customer_id FROM orders \
+         WHERE status = 'paid') d UNION ALL SELECT c.id AS id, c.id AS customer_id \
+         FROM customers c GROUP BY c.id",
+        "SELECT x.id, x.customer_id FROM (SELECT id, customer_id FROM orders \
+         WHERE status = 'paid') x UNION ALL SELECT c.id AS id, c.id AS customer_id \
+         FROM customers c GROUP BY c.id",
+    ] {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        match super::analyze(&d, "db", &wide_catalog(), &opts).unwrap() {
+            super::Outcome::Branches(b) => {
+                assert_eq!(modes(&b), modes(&base), "{sql}");
+                assert_eq!(b.plans.len(), base.plans.len(), "{sql}");
+            }
+            super::Outcome::Plan(p) => {
+                assert!(
+                    matches!(&p.mode, Mode::Full(reason) if reason.to_ascii_lowercase().contains("derived")),
+                    "{sql}: {}",
+                    p.mode
+                );
+            }
+            _ => panic!("unexpected derived-table outcome for {sql}"),
+        }
+    }
+}
+
+#[test]
 fn union_all_keeps_a_deterministic_full_branch() {
     let opts = super::Options {
         branch_plans: true,

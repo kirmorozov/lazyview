@@ -766,4 +766,45 @@ pub(super) mod tests {
             &[false, false, true, false]
         ));
     }
+
+    #[test]
+    fn union_pending_counts_are_independent_at_two_sizes() {
+        use crate::catalog::test_catalog::wide_catalog;
+        use crate::datum::Datum;
+
+        for branches in [2usize, 10] {
+            let sql = format!(
+                "CREATE VIEW v AS {}",
+                (0..branches)
+                    .map(|i| format!("SELECT id FROM orders WHERE id > {i}"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            );
+            let def = crate::analyze::parse_definition(&sql).unwrap();
+            let plan = crate::analyze::plan(&def, "db", &wide_catalog()).unwrap();
+            assert!(plan.branches.is_some(), "{sql}");
+            let mut dirty = ViewDirty::for_plan(&plan);
+            for b in 0..branches {
+                dirty
+                    .branch_mut(b, 0)
+                    .mark(vec![Datum::Int(b as i64)].into());
+            }
+            assert_eq!(pending_ids(&dirty, &plan), branches as u64);
+            // A second check is served by the per-branch cache, not another recursive walk.
+            assert_eq!(pending_ids(&dirty, &plan), branches as u64);
+            dirty.branch_mut(0, 0).mark(vec![Datum::Int(999)].into());
+            assert_eq!(pending_ids(&dirty, &plan), branches as u64 + 1);
+        }
+
+        let def = crate::analyze::parse_definition(
+            "CREATE VIEW v AS SELECT id FROM orders UNION ALL SELECT id FROM customers",
+        )
+        .unwrap();
+        let plan = crate::analyze::plan(&def, "db", &wide_catalog()).unwrap();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        for i in 0..10 {
+            dirty.branch_mut(0, 0).mark(vec![Datum::Int(i)].into());
+        }
+        assert_eq!(pending_ids(&dirty, &plan), 10);
+    }
 }

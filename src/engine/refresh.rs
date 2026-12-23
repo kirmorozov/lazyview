@@ -271,7 +271,7 @@ impl Engine {
         // images all still in place ([`sweep::admit_whole_read`], review R-2'1). A round that also
         // owes a rebuild is not a whole-read round: the rebuild is served by the streamed build, whose
         // bytes the BUILD budget bounds, and `dirty.all` on such a round is paid by the rebuild.
-        let owes_all = l.dirty.all && !l.dirty.rebuild;
+        let owes_all = l.dirty.all && l.plan.branches.is_none() && !l.dirty.rebuild;
         let dirty = l.dirty.take();
         // C-01 (#7), R1: this round IS the re-read a refused row image was answered with, so
         // the latch of every table it reads opens again: rows refused from here on are changes

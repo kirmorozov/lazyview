@@ -310,4 +310,23 @@ mod tests {
         lb.prune(&pos(900));
         assert!(lb.is_empty());
     }
+
+    #[test]
+    fn union_lookback_key_count_is_cached_at_two_sizes() {
+        for (branches, keys) in [(1usize, 1usize), (10, 10)] {
+            let mut lb = Lookback::default();
+            for b in 0..branches {
+                for k in 0..keys {
+                    lb.branch_mut(b).remember(
+                        pos(1_000 + b as u64),
+                        pos(100 + k as u64),
+                        &[0],
+                        &imgs(&[&[k as i64]]),
+                    );
+                }
+            }
+            assert_eq!(lb.key_count(), branches * keys);
+            assert_eq!(lb.key_count(), branches * keys);
+        }
+    }
 }

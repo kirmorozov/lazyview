@@ -1314,6 +1314,26 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn union_buffer_bytes_scale_with_branches_and_keys() {
+        for (branches, keys) in [(1usize, 1usize), (10, 10)] {
+            let mut dirty = ViewDirty::for_aliases(0);
+            for b in 0..branches {
+                for k in 0..keys {
+                    dirty
+                        .branch_mut(b, 0)
+                        .units
+                        .insert_int((b * keys + k) as i64);
+                }
+            }
+            assert_eq!(
+                buffer_bytes(&dirty),
+                branches * keys * INT_KEY_BYTES,
+                "one pass per branch and buffered key, at both sizes"
+            );
+        }
+    }
+
     // ---- the per-flush catalog re-check of the PostgreSQL source (PR S3d) ------------------------
     //
     // The reader's half of the mechanism — the statement, the comparison, what the fingerprints are
