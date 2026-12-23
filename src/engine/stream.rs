@@ -2671,7 +2671,7 @@ impl Engine {
                 // The scan bound ends at todo. For each entry (<=V), the existing affected-view
                 // branch is additional: swap_in_place (build.rs:356) may scan V slots in idx_of
                 // (startup.rs:1319), clone held TableRef keys and deep TableInfo values
-                // (build.rs:387-398), and may flush (flush_dedup, flush.rs:967; due jobs can
+                // (build.rs:387-398), and may flush (flush_dedup, flush.rs:968; due jobs can
                 // issue source/target SQL), fence (fence.rs:752), parse_and_plan (plan.rs:93;
                 // catalog queries on misses), and catalog_head (plan.rs:489; current_position
                 // query), then rebuild_routes (routes.rs:116), which rebuilds
@@ -2689,7 +2689,7 @@ impl Engine {
                 // MySQL Item::Commit (XID/COMMIT and one-phase XA) at stream.rs:2561,
                 // Item::XaPrepare at :2451, Item::XaEnd at :2537, Item::Statement at :2725,
                 // Item::Incident at :2738 and a moved heartbeat at :2777; PostgreSQL
-                // PgItem::Commit at :1518; and flush.rs:941. Begin/Gtid/XaStart/Rows do not
+                // PgItem::Commit at :1518; and flush.rs:942. Begin/Gtid/XaStart/Rows do not
                 // call it directly, but COMMIT/XID does, so these walks can run once per
                 // transaction as well as on statement, incident, heartbeat and flush boundaries.
                 //
@@ -2713,7 +2713,7 @@ impl Engine {
                 // is the number of pin visits (P <= 4V + sum L_v), at most P+V+4 Position
                 // clones are made: P in lower_pos, at most V in dedup.pinned, and four fixed
                 // copies (read, pending_floor's to_position, pending_floor_of's initial floor,
-                // and applied(); source/mod.rs:164, lag.rs:231,697,1198, dedup/mod.rs:1116-1124,
+                // and applied(); source/mod.rs:164, lag.rs:231,697,1198, dedup/mod.rs:1142-1150,
                 // metrics.rs:1074-1079). The collection walks allocate no new collections;
                 // the final bool take/OR has no query or allocation. Thus an unaffected DDL pays
                 // the text/dedup/cache work, the O(K*(1+A+sum_v(...))) scan, the optional
