@@ -76,13 +76,12 @@ fn commit_sql(t: &str) -> String {
 /// When the table is missing and the account cannot CREATE it, the error names the GRANT or the
 /// setup run that fixes it — an operator deviation is one clear message, not a raw server error.
 pub async fn probe(conn: &mut Conn) -> Result<bool> {
-    let var: Option<Option<String>> = conn
-        .query_first("SELECT @@GLOBAL.binlog_order_commits")
-        .await?;
+    // A server without the optional commit-order variable has no commit-order fence.  `var_opt`
+    // turns only ER_UNKNOWN_SYSTEM_VARIABLE into `None`; every other failure remains an error.
+    let var = crate::source::mysql::var_opt(conn, "SELECT @@GLOBAL.binlog_order_commits").await?;
     let aurora: Option<(String, String)> = conn
         .query_first("SHOW STATUS LIKE 'aurora_enhanced_binlog'")
         .await?;
-    let var = var.flatten();
     let aurora = aurora.map(|(_, v)| v);
     if !ordered(var.as_deref(), aurora.as_deref()) {
         return Ok(false);

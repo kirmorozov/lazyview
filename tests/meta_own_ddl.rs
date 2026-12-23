@@ -276,18 +276,13 @@ fn meta_own_ddl_overview_warn_names_grant_not_raw_error() {
     });
 }
 
-/// The fence probe (`src/fence.rs::probe`) as an account without CREATE: when the fence table is
-/// missing, the error names the GRANT or the setup run — not a raw server error.
-/// Only runs on MySQL (MariaDB has no `binlog_order_commits` variable).
+/// The fence probe (`src/fence.rs::probe`) as an account without CREATE. Where the server has
+/// `binlog_order_commits`, a missing fence table and no CREATE must name the GRANT or setup run.
+/// Where that optional variable is absent, the probe instead rules the commit-order fence out and
+/// creates nothing; the server's own visibility fence remains the exact path.
 #[test]
 fn fence_probe_without_create_gets_clear_error() {
     scenario("fence_probe_no_create", |ctx| async move {
-        // MariaDB has no binlog_order_commits variable; skip.
-        if ctx.server().is_mariadb() {
-            ctx.skip("MariaDB has no binlog_order_commits variable");
-            return Ok(());
-        }
-
         let db = ctx.new_db("fence_no_create").await?;
 
         // The setup account creates the meta tables but NOT the fence table. Then drop it if it
@@ -298,6 +293,17 @@ fn fence_probe_without_create_gets_clear_error() {
             exec_all(&mut c, &["DROP TABLE IF EXISTS `_lazyview_fence`"]).await?;
             c.disconnect().await.ok();
         }
+
+        // Ask the server, not its lane name, which fence it offers.  MariaDB has no
+        // binlog_order_commits variable; MySQL and Percona have it.
+        let has_commit_order = {
+            let mut c = db.conn().await?;
+            let row: Option<(String, String)> = c
+                .query_first("SHOW GLOBAL VARIABLES LIKE 'binlog_order_commits'")
+                .await?;
+            c.disconnect().await.ok();
+            row.is_some()
+        };
 
         let (user, mut rc) = restricted_account(&db).await?;
         let result = async {
@@ -311,16 +317,39 @@ fn fence_probe_without_create_gets_clear_error() {
         rc.disconnect().await.ok();
         drop_restricted_account(&db, &user).await.ok();
 
-        // The probe must fail with a clear error naming the GRANT/setup run.
-        let err = result
-            .as_ref()
-            .err()
-            .with_context(|| "expected probe to fail (table missing + no CREATE), got Ok")?;
-        let msg = format!("{err:#}");
-        ensure!(
-            msg.contains("lazyview setup") || msg.contains("GRANT CREATE"),
-            "probe error does not name the fix:\n{msg}"
-        );
+        if has_commit_order {
+            // With the variable present, the probe must fail with a clear error naming the
+            // GRANT/setup run when the table is missing and CREATE is denied.
+            let err = result
+                .as_ref()
+                .err()
+                .with_context(|| "expected probe to fail (table missing + no CREATE), got Ok")?;
+            let msg = format!("{err:#}");
+            ensure!(
+                msg.contains("lazyview setup") || msg.contains("GRANT CREATE"),
+                "probe error does not name the fix:\n{msg}"
+            );
+        } else {
+            // Without the variable there is no commit-order fence to probe.  The honest answer is
+            // `Ok(false)`, not an unknown-variable error and not a skipped test; no fence table may
+            // appear as a side effect.
+            ensure!(
+                matches!(&result, Ok(false)),
+                "a server without binlog_order_commits must rule out the commit-order fence: {result:?}"
+            );
+            let mut c = db.conn().await?;
+            let n: Option<u64> = c
+                .exec_first(
+                    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    (&db.name, "_lazyview_fence"),
+                )
+                .await?;
+            c.disconnect().await.ok();
+            ensure!(
+                n.unwrap_or(0) == 0,
+                "the unavailable commit-order fence created _lazyview_fence"
+            );
+        }
         Ok(())
     });
 }
