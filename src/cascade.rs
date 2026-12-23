@@ -499,6 +499,100 @@ impl Cache {
     }
 }
 
+/// The merge-base implementations, retained only for the differential proof in
+/// `binlog::tests`. The `provable_omission` and `carries` bodies are verbatim from
+/// 807f9e8c; `readable` and `build_image_map` are the other sides of the same refactor.
+#[cfg(test)]
+pub(crate) mod merge_base {
+    use super::{ImageMap, Readable, RowImage, Skip, TableInfo};
+
+    /// The highest column index an image `omitted` columns shorter than `t` can still be read at,
+    /// or `None` when the shortening is not one the catalog can account for.
+    ///
+    /// A row event that omits a column leaves no hole in its image: it shortens it, so the values of
+    /// the columns it does carry stand in table order from slot 0 and no column of a shorter image
+    /// can be told absent by looking at it. The one shortening the catalog can prove without the
+    /// event is a table's VIRTUAL generated columns: neither server family writes them to an UPDATE
+    /// or DELETE image (issue #7), no route reads one (the planner inlines it into its base columns,
+    /// [`crate::catalog::Column::exact_key`]), and a VIRTUAL column can be neither updated nor
+    /// indexed, so no image can carry one in place of a real column and the columns before the first
+    /// of them are all present, in order, at their own index. A STORED column rules the shortening
+    /// out: the server writes it into some images and not into others, so the image's length says
+    /// nothing about which columns it holds.
+    fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
+        if omitted == 0 {
+            return t.columns.len().checked_sub(1);
+        }
+        let mut virtuals = 0;
+        let mut first = None;
+        for (i, c) in t.columns.iter().enumerate() {
+            match &c.generated {
+                Some(g) if !g.stored => {
+                    virtuals += 1;
+                    first.get_or_insert(i);
+                }
+                Some(_) => return None,
+                None => {}
+            }
+        }
+        (virtuals != 0 && virtuals == omitted).then(|| first.expect("counted one").saturating_sub(1))
+    }
+
+    fn carries(t: &TableInfo, r: RowImage<'_>, mut need: impl Iterator<Item = usize>) -> bool {
+        let Some(highest) = provable_omission(t, t.columns.len().saturating_sub(r.len())) else {
+            return false;
+        };
+        need.all(|k| k <= highest && r.readable_at(k))
+    }
+
+    pub(crate) fn readable(
+        t: &TableInfo,
+        r: RowImage<'_>,
+        image: Option<&ImageMap>,
+        mut need: impl Iterator<Item = usize>,
+    ) -> Readable {
+        let Some(im) = image else {
+            return if carries(t, r, need) {
+                Readable::Yes
+            } else {
+                Readable::Short
+            };
+        };
+        if r.len() != im.len() {
+            return Readable::Short;
+        }
+        let mut out = Readable::Yes;
+        for k in need {
+            match im.slot_of(k) {
+                None => out = Readable::NoSlot,
+                Some(s) if !r.readable_at(s) => return Readable::Short,
+                Some(_) => {}
+            }
+        }
+        out
+    }
+
+    pub(crate) fn build_image_map(info: &TableInfo, skip: Skip) -> ImageMap {
+        let column_of_slot: Vec<u16> = info
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, c)| match skip {
+                Skip::None => Some(ordinal as u16),
+                Skip::NonVirtual
+                    if c.generated.is_some() && !c.generated.as_ref().unwrap().stored =>
+                {
+                    None
+                }
+                Skip::NonVirtual => Some(ordinal as u16),
+                Skip::Base if c.generated.is_some() => None,
+                Skip::Base => Some(ordinal as u16),
+            })
+            .collect();
+        ImageMap::new(column_of_slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
