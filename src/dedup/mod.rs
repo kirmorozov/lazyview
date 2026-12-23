@@ -2110,8 +2110,16 @@ mod tests {
                 core.complete(jobs[0].id, JobResult::failed(None)),
                 Completed::Done
             );
-            assert_eq!(core.hops.in_flight(h), 0, "every taken link is forgotten at {n}");
-            assert_eq!(core.pending(t), owed, "the whole chunk is owed again at {n}");
+            assert_eq!(
+                core.hops.in_flight(h),
+                0,
+                "every taken link is forgotten at {n}"
+            );
+            assert_eq!(
+                core.pending(t),
+                owed,
+                "the whole chunk is owed again at {n}"
+            );
             assert_eq!(core.take_stats(t).items_retried, n as u64);
         }
     }
