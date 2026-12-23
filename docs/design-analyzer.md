@@ -130,8 +130,11 @@ Contract: `analyzer::analyze(def, schema, tables, opts) -> Outcome` with `Outcom
 `analyze::plan` calls) runs it with internal views and branch plans disabled and turns those
 outcomes into Full plans: an internal-view outcome's reason names the construct and the limit
 (internal views are shelved, §4), a branch-plan outcome's ends in `(needs branch plans)`.
-`ViewPlan` stays the executor contract; additions (`order_limit_sql`, `lookup_where_sql`,
-`AliasPlan.semi`, `AliasPlan.lookup_where`) are backward compatible.
+`ViewPlan` stays the executor contract. For an incremental view, `query` holds the flat SELECT as a
+tree, `units` the unit expressions, `lookup_where` the WHERE of weak lookups, and `semis` the
+semi-/anti-join subqueries. `src/analyze/follow.rs` derives the row, key and changed-row lookup
+statements from the plan's trees. `src/dialect/text.rs` turns those trees into templates when the
+plan or its column-type-dependent layout is finished; a refresh fills key filters and changed rows.
 
 ## 3. Taxonomy
 
@@ -174,7 +177,7 @@ outcomes into Full plans: an internal-view outcome's reason names the construct 
 | uncorrelated EXISTS / scalar subquery in WHERE | all units on a change of the subquery's tables | — | the predicate is one value for all rows |
 | window functions with PARTITION BY | **partitioned units**: unit = the PARTITION BY columns common to all windows (named windows resolved), reduced by keys like GROUP BY (a member the rest of the key determines adds nothing to the unit), not unique; filter before windowing keeps whole partitions | partition key; per-alias lineage (rows are 1:1 with source tuples) | window values of a partition depend only on its rows |
 | window without PARTITION BY | one unit (Global), **bounded recompute** (one query, diff; no swap) | — | the result is one partition |
-| named windows `… OVER w … WINDOW w AS (…)` | resolved like inline windows (partition from the named spec, also through `OVER (w ORDER BY …)`); the WINDOW clause is carried on the plan (`window_sql`) and rendered after HAVING in every refresh SELECT (L2) | as above | syntax |
+| named windows `… OVER w … WINDOW w AS (…)` | resolved like inline windows (partition from the named spec, also through `OVER (w ORDER BY …)`); the WINDOW clause stays in the plan's SELECT | as above | syntax |
 | top-N `ORDER BY … LIMIT n` | **bounded recompute**; the ORDER BY columns (plain, in expressions, aggregate inputs, of joined aliases) are read columns even when not projected, so an UPDATE of one reaches the recompute (L1): one unit (Global), the refresh query keeps `ORDER BY … LIMIT` (`order_limit_sql`). The ORDER BY goes through derived-table / CTE merges like the projection (L5). A subquery in it is traced: each table it reads becomes a recompute alias with the columns it names; the view's columns it correlates on are read columns (ORDER BY without LIMIT decides nothing and is not traced). Phase D: an internal `top-(n+B)` buffer view, changes ranked strictly below its last key skipped | one unit | the refresh recomputes the whole top-n; with ties at the boundary the definition itself picks rows arbitrarily (tests use a total ORDER BY) |
 | filter on a window result (top-N per partition) | Full ``… with a window function``; would need the window block as an internal partitioned view + outer filter as chained view (unit = partition key) (shelved, §4) | partition key | composition |
 | RIGHT JOIN at the start, STRAIGHT_JOIN, NATURAL JOIN, parenthesized inner joins | rewritten to LEFT JOIN / JOIN / USING (common columns) / one chain | normal | syntax; inner joins associate |
@@ -300,8 +303,8 @@ pushdown (MySQL 8.0.22+, MariaDB 10.2+) only affects rebuild speed. Naming diffe
   (`VIEW_CORPUS`, `src/catalog.rs`): incremental plans must be identical (Debug-equal ViewPlan),
   Full plans identical or listed as an improvement with the expected new mode; **metamorphic**
   (`src/analyzer/tests/cte_inlining.rs`) — CTE/derived form vs. hand-inlined form produce
-  identical plans (modulo `full_select`/`hash`); **per class** — strategy and exact reason text,
-  including every refusal.
+  identical plans (modulo `full_select`/`hash`; `full_select` is set for full plans only);
+  **per class** — strategy and exact reason text, including every refusal.
 * Integration (`tests/cte.rs` and its `cte/` files — the definitions of the taxonomy classes,
   `edge.rs`, `routes.rs`, `semi_joins.rs`, `virtuals.rs`, `json_keys.rs`; all 6 flavors,
   `LAZYVIEW_FULL_REFRESH_MS=0`,
@@ -330,7 +333,7 @@ pushdown (MySQL 8.0.22+, MariaDB 10.2+) only affects rebuild speed. Naming diffe
   block-planner additions that need no engine change: partitioned windows, bounded recompute
   (top-N, windows without PARTITION BY), semi/anti-join forward-key lookups (EXISTS template
   per alias, `AliasPlan.semi`; NOT IN with its NULL branches), NULL-side lookup weakening (weak
-  aliases filter with `lookup_where_sql` and carry no lineage), value units for PK-less
+  aliases filter with `lookup_where` and carry no lineage), value units for PK-less
   anchors, BIT units, DISTINCT/GROUP BY unit reduction by FD closure (`reduce_unit`),
   RIGHT/NATURAL/STRAIGHT, JSON group keys (typed unit filters and JSON-aware comparison on main).
 * **C** (engine, other owners; spec sent to the coordinator): branch plans for UNION ALL (one
