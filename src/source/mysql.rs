@@ -1558,8 +1558,9 @@ pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
 /// The set as canonical MySQL/Percona text (`uuid:1-5:10,uuid2:3` — the spelling
 /// `@@GLOBAL.gtid_executed` prints): the [`Cursor`](crate::source::Cursor) `[g=…]` render, the
 /// inverse of [`parse_gtid_set`] up to interval spelling. std only (the copy-set rule).
-/// On the adopted-cursor refusal path this is once per refused dump/reconnect attempt, with reconnect
-/// backoff, never per event or row; the counted inner render and cache clone have 1x/10x evidence.
+/// On the adopted-cursor refusal path this is at most once per stream session; a session ends on
+/// the error; the next starts after the reconnect backoff, never per event or row; the counted inner
+/// render and cache clone have 1x/10x evidence.
 pub(crate) fn render_set(set: &GtidSet) -> String {
     let mut work = super::RenderWork::default();
     render_set_counted(set, &mut work)

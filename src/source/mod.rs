@@ -403,8 +403,9 @@ pub(crate) struct RenderWork {
 }
 
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
-/// On the adopted-cursor refusal path this runs once per refused dump/reconnect attempt, with the
-/// reconnect backoff, never per event or row; the cache owns when a later call reuses the text.
+/// On the adopted-cursor refusal path this runs at most once per stream session; a session ends on
+/// the error; the next starts after the reconnect backoff, never per event or row; the cache owns
+/// when a later call reuses the text.
 pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     let mut work = RenderWork::default();
     render_set_counted(flavor, set, &mut work)

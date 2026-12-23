@@ -486,7 +486,8 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
 /// and the engine's intervals need not start at 1 when the reader joined mid-stream).
 /// The shape [`parse_gtid_set`] and `SET @slave_connect_state` both read. std only.
 /// This counted render is used by the adopted-cursor refusal path. The counter is stack-only; the
-/// work is once per refused dump/reconnect attempt with reconnect backoff, never per event or row.
+/// work is at most once per stream session; a session ends on the error; the next starts after the
+/// reconnect backoff (`src/engine/stream.rs`, `Some(Err)` and round-end pause), never per event or row.
 pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (pair, ivals) in set {
@@ -603,6 +604,10 @@ pub(crate) struct DumpStateWork {
 
 /// The implementation behind [`dump_state_unnamed`], shared with the crate's counted refusal-path
 /// test. The counter is stack-only; production supplies a dummy through the public wrapper.
+/// Cost (guard R3): the engine callers refuse `saved.len() > MAX_CURSOR_BYTES` before this walk;
+/// it runs at most once per stream session; a session ends on the error; the next starts after the
+/// reconnect backoff. Thus `saved_pairs <= 16,252,927 / 5 = 3,250,585` (five-byte shortest token),
+/// and the node-state scan is the only other linear input.
 pub(crate) fn dump_state_unnamed_counted(
     node_state: &str,
     saved: &str,
@@ -655,12 +660,17 @@ pub(crate) fn dump_state_unnamed_counted(
 /// domain. Public because the rule is the engine's own: a test that expects one anchor or the other
 /// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
 ///
-/// Cost when called by `Engine::set_refused` (guard R3): once per refused dump on the error path,
-/// with the caller's reconnect backoff. `saved_pairs` is bounded by the distinct `(domain, server)`
-/// pairs of the saved GTID state — the servers that ever wrote in those domains — so it is
-/// topology-sized, never sized by events or rows. Both inputs are scanned once, O(T_saved + T_node),
-/// with no interval merging, vector, or sort. The companion render/cache leg is likewise once per
-/// refused dump/reconnect attempt with reconnect backoff, never per event or row.
+/// Cost when called by `Engine::set_refused` (guard R3): at most once per stream session; a session
+/// ends on the error; the next starts after the reconnect backoff. Both inputs are scanned once,
+/// O(T_saved + T_node), with no interval merging, vector, or sort. The saved cursor column is
+/// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above `MAX_CURSOR_BYTES =
+/// 16,252,927` (`src/meta.rs:100-126,1914-1916`) — the stricter cursor sibling of #600's
+/// `state_text` guard (`src/meta.rs:205-220`). The shortest accepted positive MariaDB token is
+/// `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so `saved_pairs <= 16,252,927 / 5 =
+/// 3,250,585`; commas and cursor overhead only reduce it. Engine callers refuse an oversized
+/// in-memory set before this scan (`src/engine/startup.rs`, `src/engine/stream.rs`), so the walk is
+/// bounded by that schema limit. The companion render/cache leg has the same session frequency,
+/// never per event or row.
 pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
     let mut work = DumpStateWork::default();
     dump_state_unnamed_counted(node_state, saved, &mut work)
@@ -870,10 +880,10 @@ pub(crate) async fn can_resume(
 
 #[cfg(test)]
 mod tests {
-    use super::{dump_state_unnamed, dump_state_unnamed_counted, DumpStateWork};
+    use super::{dump_state_unnamed, dump_state_unnamed_counted, parse_gtid_token, DumpStateWork};
 
     /// Two saved tokens per distinct pair make the distinction between insert attempts and the
-    /// topology-sized set visible; node tokens are distinct and missing from the saved set.
+    /// distinct-pair set visible; node tokens are distinct and missing from the saved set.
     fn states(pairs: usize) -> (String, String) {
         let mut saved = String::new();
         let mut node = String::new();
@@ -930,5 +940,21 @@ mod tests {
         for (small, large) in small_counts.into_iter().zip(large_counts) {
             assert_eq!(large, small * 10, "work did not scale linearly at 1x/10x");
         }
+    }
+
+    /// The schema bound is arithmetic on the real saved-cursor limit, not a topology estimate.
+    /// `0-0-1` is the shortest accepted token with a positive high end (five bytes); commas and
+    /// the cursor's file/position wrapper can only make the pair count smaller.
+    #[test]
+    fn saved_pair_cap_uses_the_shortest_accepted_token() {
+        let (pair, lo, hi) = parse_gtid_token("0-0-1").expect("the shortest positive token parses");
+        assert_eq!((pair.as_str(), lo, hi), ("0-0", 1, 1));
+        assert_eq!("0-0-1".len(), 5);
+        assert_eq!(crate::meta::MAX_CURSOR_BYTES, 16_252_927);
+        assert_eq!(
+            crate::meta::MAX_CURSOR_BYTES / "0-0-1".len(),
+            3_250_585,
+            "16,252,927 saved bytes / 5 bytes per token"
+        );
     }
 }

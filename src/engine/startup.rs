@@ -1289,14 +1289,15 @@ impl Engine {
     /// Cost: one dump connection, opened and closed once per adopted start, on the start path (and
     /// one state read after a refusal, to name the pair).
     ///
-    /// Cost (guard R3): only on the error path, once for the final dump the server refused for an
-    /// adopted cursor under the start's connect policy, with the caller's reconnect backoff; never
-    /// per event or row. `set_refused` below scans the saved and node-state GTID tokens once each,
-    /// O(T_saved + T_node). `saved_pairs` is bounded by the distinct `(domain, server)` pairs of the
-    /// saved GTID state — the servers that ever wrote in those domains — so it is topology-sized,
-    /// never sized by events or rows. The stream arm's render/cache leg is once per refused
-    /// dump/reconnect attempt with reconnect backoff, never per event; its tokens rendered and bytes
-    /// cloned are counted at 1x/10x. There is no interval merging, vector, or sort.
+    /// Cost (guard R3): once for the final adopted-dump refusal under the start's connect policy;
+    /// the stream arm is at most once per stream session; a session ends on the error; the next
+    /// starts after the reconnect backoff. `set_refused` below scans the saved and node-state GTID
+    /// tokens once each, O(T_saved + T_node). The saved cursor column is `MEDIUMTEXT`
+    /// (`src/meta.rs:275`), and `save_position` refuses above `MAX_CURSOR_BYTES = 16,252,927`
+    /// (`src/meta.rs:100-126,1914-1916`). With the shortest accepted positive token `0-0-1`
+    /// (5 bytes, `src/source/maria.rs:409-431`), `saved_pairs <= 16,252,927 / 5 = 3,250,585`.
+    /// The stream arm's render/cache leg has that same session frequency; its tokens rendered and
+    /// bytes cloned are counted at 1x/10x. There is no interval merging, vector, or sort.
     pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Adopted> {
         let Some(set) = start.gtid().map(str::to_string) else {
             return Ok(Adopted::Unknown);
@@ -1362,17 +1363,31 @@ impl Engine {
     ///
     /// Cost: at most one state read, after a refused dump, on the stop's path.
     ///
-    /// Cost (guard R3): only on the error path, once per final adopted-dump refusal (with the
-    /// caller's start/reconnect handling and reconnect backoff), never per event or row.
-    /// `dump_state_unnamed` scans the saved and node-state tokens once each, O(T_saved + T_node).
-    /// `saved_pairs` is bounded by the distinct `(domain, server)` pairs of the saved GTID state —
-    /// the servers that ever wrote in those domains — so it is topology-sized, never sized by events
-    /// or rows. The stream arm's `executed_gtid_text` -> `set_text` -> `render_set` leg is once per
-    /// refused dump/reconnect attempt with reconnect backoff, never per event; its dirty render and
-    /// cache clone are O(tokens + text), with tokens rendered and bytes cloned counted at 1x/10x.
-    /// The startup arm uses the saved cursor text directly. All are bounded by the saved cursor and
-    /// node GTID state already read, not by events or rows.
+    /// Cost (guard R3): at most once per stream session; a session ends on the error; the next
+    /// starts after the reconnect backoff. The startup caller runs once for its final adopted-dump
+    /// refusal under `supervisor::retrying`, never per event or row. `dump_state_unnamed` scans the
+    /// saved and node-state tokens once each, O(T_saved + T_node). The saved cursor column is
+    /// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above
+    /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). The shortest accepted
+    /// positive MariaDB token is `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so
+    /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`; commas and cursor overhead only reduce it.
+    /// Oversized in-memory sets are refused before this scan (the check at the start of this
+    /// function). The stream arm's `executed_gtid_text` -> `set_text` -> `render_set` leg has the
+    /// same session frequency; its dirty render and cache clone are O(tokens + text), with tokens
+    /// rendered and bytes cloned counted at 1x/10x. The startup arm uses the saved cursor text
+    /// directly. There is no interval merging, vector, or sort.
     pub(super) async fn set_refused(&mut self, set: &str, err: &anyhow::Error) -> String {
+        // The saved cursor's schema wall is also the refusal path's work bound. Do not walk an
+        // oversized in-memory set: `save_position` would refuse that cursor instead of storing it
+        // (`src/meta.rs:1914-1916`), so there is no saved state to account for here.
+        if set.len() > meta::MAX_CURSOR_BYTES {
+            return format!(
+                "this server refused a dump by the saved GTID set ({err:#}); the set is {} bytes, \
+                 over the {}-byte binlog_cursor schema bound, so no domain scan was run",
+                set.len(),
+                meta::MAX_CURSOR_BYTES
+            );
+        }
         let pair = if self.flavor.dump_anchor_needs_state() {
             match self.stream_role().gtid_state().await {
                 Ok(st) => self
