@@ -96,6 +96,7 @@ impl Lag {
         self.posted = UnitSet::default();
         self.posted_partial = Vec::new();
         self.posted_all = false;
+        self.branch_posted.clear();
     }
 
     /// What this target is owed is the whole view from here on, and no list of keys beside it: the
@@ -103,6 +104,7 @@ impl Lag {
     pub(super) fn owe_whole_view(&mut self) {
         self.units = UnitSet::default();
         self.partial.clear();
+        self.branch_dirty.clear();
         self.clear_posted();
         self.all = true;
     }
@@ -389,6 +391,8 @@ pub(super) fn owe_excluded_target(
         posted: UnitSet::default(),
         posted_partial: Vec::new(),
         posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
         held_since: now,
         last_try: false,
         shed: false,
@@ -431,7 +435,19 @@ pub(super) fn owe_excluded_target(
 /// `all` entry held the reported position at `binlog.000003:817443` for the life of the process.
 /// A whole-view debt is never *free*: it costs at least one key set's worth of estimate.
 pub(super) fn lag_entry_held(g: &Lag) -> usize {
-    units_bytes(&g.units, &g.partial).max(units_bytes(&g.posted, &g.posted_partial))
+    let branch_bytes = g
+        .branch_dirty
+        .values()
+        .map(ViewDirty::buffer_bytes)
+        .sum::<usize>();
+    let posted_branch_bytes = g
+        .branch_posted
+        .values()
+        .map(ViewDirty::buffer_bytes)
+        .sum::<usize>();
+    units_bytes(&g.units, &g.partial)
+        .max(units_bytes(&g.posted, &g.posted_partial))
+        + branch_bytes.max(posted_branch_bytes)
         + (g.all as usize + g.posted_all as usize) * INT_KEY_BYTES
 }
 
@@ -1620,6 +1636,8 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
                 };
                 l.lag.entry(t).or_insert(seed);
             }
@@ -1666,14 +1684,29 @@ impl Engine {
             let Some(g) = kept.as_ref().or_else(|| l.lag.get(&t)) else {
                 continue;
             };
-            let mut dirty = ViewDirty {
-                units: g.units.clone(),
-                partial: g.partial.clone(),
-                images: vec![KeySet::default(); plan.aliases.len()],
-                all: g.all,
-                ..Default::default()
+            let union = plan.branches.is_some();
+            let mut claimed_branches = BTreeMap::new();
+            let mut dirty = if union {
+                let mut root = ViewDirty::for_plan(&plan);
+                for (branch, debt) in &g.branch_dirty {
+                    claimed_branches.insert(*branch, debt.clone_keys());
+                    root.put_branch(*branch, debt.clone_keys());
+                }
+                root
+            } else {
+                let mut dirty = ViewDirty {
+                    units: g.units.clone(),
+                    partial: g.partial.clone(),
+                    images: vec![KeySet::default(); plan.aliases.len()],
+                    all: g.all,
+                    ..Default::default()
+                };
+                dirty.rebalance();
+                dirty
             };
-            dirty.rebalance();
+            if union {
+                dirty.rebalance();
+            }
             out.push(LagRetry {
                 i,
                 // Assigned by whoever starts the retry (`lag_service`): a claim's id is what its
@@ -1687,6 +1720,7 @@ impl Engine {
                 claimed_units: g.units.clone(),
                 claimed_partial: g.partial.clone(),
                 claimed_all: g.all,
+                claimed_branches,
                 look: Lookback::default(),
                 kept,
                 build,
@@ -1753,6 +1787,8 @@ impl Engine {
     ) {
         g.units = UnitSet::default();
         g.partial.clear();
+        g.branch_dirty.clear();
+        g.branch_posted.clear();
         g.all = false;
         g.posted = UnitSet::default();
         g.posted_partial = Vec::new();
@@ -1790,6 +1826,45 @@ impl Engine {
             l.own_reads.remove(t);
         }
         self.rebuild_routes();
+    }
+
+    /// Subtracts a UNION branch claim without touching keys fed after the claim. Each branch is
+    /// removed only when its remaining buffer is empty; a whole-branch flag, when one was allowed,
+    /// is cleared without discarding newer named keys.
+    fn lag_subtract_branches(g: &mut Lag, claimed: &BTreeMap<usize, ViewDirty>) -> bool {
+        for (branch, claimed_dirty) in claimed {
+            let Some(dirty) = g.branch_dirty.get_mut(branch) else {
+                continue;
+            };
+            if claimed_dirty.all {
+                dirty.all = false;
+                dirty.rebuild = false;
+            }
+            for v in claimed_dirty.units.ints.to_sorted_vec() {
+                dirty.remove_unit_int(crate::intset::to_i64(v));
+            }
+            for key in &claimed_dirty.units.keys {
+                dirty.remove_unit(key);
+            }
+            for (set, partial) in claimed_dirty.partial.iter().enumerate() {
+                for v in partial.ints.to_sorted_vec() {
+                    dirty.remove_partial_int(set, crate::intset::to_i64(v));
+                }
+                for key in &partial.keys {
+                    dirty.remove_partial(set, key);
+                }
+            }
+        }
+        // The claim's read may predate changes fed while it ran. Put those overlapping marks back
+        // only now, after the claim's own keys have been subtracted.
+        for (branch, dirty) in std::mem::take(&mut g.branch_posted) {
+            g.branch_dirty.entry(branch).or_default().merge(dirty);
+        }
+        g.branch_dirty.retain(|_, dirty| !dirty.is_empty());
+        g.branch_dirty.is_empty()
+            && g.units.is_empty()
+            && g.partial.iter().all(UnitSet::is_empty)
+            && !g.all
     }
 
     /// Subtracts what a retry carried (the claim-time snapshot) from the group: while the
@@ -1883,6 +1958,8 @@ impl Engine {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
             held_since: Instant::now(),
             last_try: false,
             shed: false,
@@ -1958,9 +2035,14 @@ impl Engine {
             Ok(r) if r.failed.is_empty() => {
                 s.idx_collided.retain(|(x, _)| *x != t);
                 let def_id = s.def_id;
+                let union = plan.branches.is_some();
                 let owed_any = !retry.claimed_units.is_empty()
                     || retry.claimed_partial.iter().any(|s| !s.is_empty())
-                    || retry.claimed_all;
+                    || retry.claimed_all
+                    || retry
+                        .claimed_branches
+                        .values()
+                        .any(|dirty| !dirty.is_empty());
                 if owed_any {
                     target_takes_writes(&mut self.targets, &t);
                 }
@@ -1968,13 +2050,27 @@ impl Engine {
                 // ticks it ran through added to the group stay owed, and the catch-up is
                 // counted when the group empties (#214) or ends below.
                 let mut back = ViewDirty::default();
-                if !Self::lag_subtract(
-                    &mut g,
-                    &retry.claimed_units,
-                    &retry.claimed_partial,
-                    retry.claimed_all,
-                ) {
+                let subtracted = if union {
+                    Self::lag_subtract_branches(&mut g, &retry.claimed_branches)
+                } else {
+                    Self::lag_subtract(
+                        &mut g,
+                        &retry.claimed_units,
+                        &retry.claimed_partial,
+                        retry.claimed_all,
+                    )
+                };
+                if !subtracted {
                     g.answered();
+                    if union {
+                        // New keys fed while the claim ran remain branch-local debt. Keep the
+                        // entry and its backoff; never hand them to an unscoped whole-view retry.
+                        g.retry_at = Instant::now() + connect_retry_delay(g.failures.max(1));
+                        if let Some(l) = self.slots[i].live.as_mut() {
+                            l.lag.insert(t, g);
+                        }
+                        return;
+                    }
                     // #811: what it was not asked for waits until the group empties, and a slow target
                     // under load can stay a little behind for good. Past the target's own share the
                     // keys go as its key sets go: it owes the whole view, which the build fills.
@@ -1996,6 +2092,7 @@ impl Engine {
                     }
                     back.units = std::mem::take(&mut g.units);
                     back.partial = std::mem::take(&mut g.partial);
+                    back.rebalance();
                 }
                 debug!(view = %name, target = %t, handed_back = back.units.len(),
                        claimed = retry.claimed_units.ints.len() as usize + retry.claimed_units.keys.len(),
@@ -2370,6 +2467,25 @@ impl Engine {
                      `all` debt is `lag_build`'s, never a refresh (guard R1)",
                     g.name, g.t
                 );
+                if g.plan.branches.is_some() {
+                    // A synthetic plan cannot become an ordinary supervisor job. Run its
+                    // branch-scoped refresh through the same executor as the sequential retry,
+                    // then fold the result through `lag_end`.
+                    let result = self
+                        .refresh(
+                            i,
+                            &g.plan,
+                            &g.layout,
+                            &mut g.dirty,
+                            std::slice::from_ref(&g.t),
+                            &g.name,
+                            &mut g.look,
+                            None,
+                        )
+                        .await;
+                    self.lag_end(g, result).await;
+                    continue;
+                }
                 // The retry starts here: its claim clears the re-fed marks, so what it reads
                 // from now on it writes (#214; feeds after this moment post again).
                 if let Some(lg) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
@@ -3186,7 +3302,45 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn union_branch_claim_subtracts_only_its_owed_keys() {
+        let mut g = lag(("binlog.000001", 1), false);
+        let mut claimed = ViewDirty::for_aliases(0);
+        claimed.insert_unit_int(1);
+        claimed.insert_unit_int(2);
+        g.branch_dirty.insert(0, claimed.clone_keys());
+
+        // A change fed while the claim ran may name the same key again, plus a new key. It must
+        // survive the claim's subtraction rather than being mistaken for an already-paid key.
+        let mut posted = ViewDirty::for_aliases(0);
+        posted.insert_unit_int(1);
+        posted.insert_unit_int(3);
+        g.branch_posted.insert(0, posted);
+
+        assert!(!Engine::lag_subtract_branches(
+            &mut g,
+            &BTreeMap::from([(0, claimed)])
+        ));
+        let remaining = &g.branch_dirty[&0];
+        assert_eq!(remaining.key_count(), 2);
+        assert!(remaining.units.contains(&[Datum::Int(1)]));
+        assert!(remaining.units.contains(&[Datum::Int(3)]));
+        assert!(!remaining.units.contains(&[Datum::Int(2)]));
+        assert!(!remaining.all, "a target failure never makes branch-all debt");
+
+        let mut last = ViewDirty::for_aliases(0);
+        last.insert_unit_int(1);
+        last.insert_unit_int(3);
+        assert!(Engine::lag_subtract_branches(
+            &mut g,
+            &BTreeMap::from([(0, last)])
+        ));
+        assert!(g.branch_dirty.is_empty());
     }
 
     /// Guard R1 (owner rule 2026-11-26) at the site lv-super's verdict of 2026-11-27 named: the
@@ -4040,6 +4194,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
         };
         assert_eq!(
             lag_entry_held(&entry(false, false)),
@@ -4108,6 +4264,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
             },
         );
         l.lag.insert(
@@ -4131,6 +4289,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: true,
+                branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
             },
         );
         // And one that was emptied: it pins nothing, holds nothing, and must not appear.
@@ -4155,6 +4315,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
             },
         );
         let slots = [slot(Some(l), None)];
@@ -4236,6 +4398,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
         };
         l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its debt
         l.lag.insert("t2".to_string(), entry(false)); // still owed its catch-up
@@ -4355,6 +4519,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
         };
         l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its keys
         l.lag.insert("t2".to_string(), entry(false)); // still owed what it missed
@@ -4473,6 +4639,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
         };
         // A target owed a retry, and one whose retry is still backing off.
         let mut owed = live(&p, false, None);

@@ -1125,6 +1125,185 @@ async fn union_all_step(leg: &mut Leg, ctx: &Ctx, statements: &[&str], what: &st
     leg.verify(ctx, what).await
 }
 
+/// A failed target write keeps only the branch's owed keys. The retry deletes that one key, not
+/// the branch, and never turns the incremental UNION into a full rebuild.
+#[test]
+fn efficiency_union_all_target_failure_retries_only_owed_keys() {
+    scenario("efficiency_union_all_target_failure_retries_only_owed_keys", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "u_retry",
+            Kind::Incremental,
+            "SELECT id FROM orders WHERE status = 'paid' UNION ALL SELECT id FROM customers",
+        )];
+        let pre = ["INSERT INTO orders (id, customer_id, status, created_at) VALUES (990001, 1, 'paid', '2024-01-01 00:00:00')"];
+        let mut leg = start_leg(
+            &ctx,
+            "union_all_target_failure",
+            &specs,
+            Sizes::tiny(),
+            &pre,
+            &[("LAZYVIEW_BATCH_WINDOW_MS", "200")],
+            Family::Mysql,
+            None,
+        )
+        .await?;
+        leg.verify(&ctx, "initial UNION ALL target-failure build").await?;
+        let mut c = leg.db.conn().await?;
+        exec(
+            &mut c,
+            "CREATE TRIGGER u_retry_delete BEFORE DELETE ON u_retry FOR EACH ROW \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected union delete failure'",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "UPDATE orders SET status = 'new' WHERE id = 990001",
+        )
+        .await?;
+        let state_db = leg.db.clone();
+        wait_until(
+            "the UNION branch target failure to be recorded",
+            t_catchup(),
+            || {
+                let db = state_db.clone();
+                async move {
+                    let mut c = db.conn().await?;
+                    let states = view_state(&mut c, "u_retry").await?;
+                    Ok(states.iter().any(|s| {
+                        s.last_error.as_deref().is_some_and(|e| {
+                            e.contains("injected union delete failure")
+                        })
+                    }))
+                }
+            },
+        )
+        .await?;
+        let before_retry = leg.eng.snapshot();
+        exec(&mut c, "DROP TRIGGER u_retry_delete").await?;
+        leg.converge(&ctx, "retry only the owed UNION branch key", t_catchup())
+            .await?;
+        let d = leg.eng.snapshot().since(&before_retry);
+        ensure!(
+            d.full_rebuilds == 0,
+            "target failure caused a full rebuild: {}",
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            d.mv_rows_deleted == 1,
+            "the retry must delete exactly the one owed key, not the branch: {}",
+            fmt_snapshot(&d)
+        );
+        leg.verify(&ctx, "UNION branch converged after key-only retry").await?;
+        leg.eng.stop().await?;
+        c.disconnect().await.ok();
+        Ok(())
+    });
+}
+
+/// Equivalent UNION ALL key shapes are refreshed through the same branch executor. The fixture
+/// uses neutral tables and covers composite keys, an omitted key component, expression group keys,
+/// and signed/unsigned/width-mixed integer keys.
+#[test]
+fn efficiency_union_all_equivalent_shapes() {
+    scenario("efficiency_union_all_equivalent_shapes", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "u_pair",
+                Kind::Incremental,
+                "SELECT a, b FROM pair UNION ALL SELECT a AS a, b AS b FROM pair",
+            ),
+            ViewSpec::new(
+                "u_partial",
+                Kind::Incremental,
+                "SELECT a FROM pair UNION ALL SELECT b FROM pair",
+            ),
+            ViewSpec::new(
+                "u_expr",
+                Kind::Incremental,
+                "SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0 \
+                 UNION ALL SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0",
+            ),
+            ViewSpec::new(
+                "u_types",
+                Kind::Incremental,
+                "SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM unsigned_entity \
+                 UNION ALL SELECT id AS k FROM small_entity UNION ALL SELECT id AS k FROM big_entity",
+            ),
+        ];
+        let pre = [
+            "CREATE TABLE pair (a INT, b INT, v INT, PRIMARY KEY (a, b))",
+            "CREATE TABLE signed_entity (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE unsigned_entity (id BIGINT UNSIGNED PRIMARY KEY, v INT)",
+            "CREATE TABLE small_entity (id SMALLINT PRIMARY KEY, v INT)",
+            "CREATE TABLE big_entity (id BIGINT PRIMARY KEY, v INT)",
+            "INSERT INTO pair VALUES (1, 2, 10), (3, 4, 20)",
+            "INSERT INTO signed_entity VALUES (1, 10), (3, 20)",
+            "INSERT INTO unsigned_entity VALUES (1, 10), (3, 20)",
+            "INSERT INTO small_entity VALUES (1, 10), (3, 20)",
+            "INSERT INTO big_entity VALUES (1, 10), (3, 20)",
+        ];
+        both_families(
+            &ctx,
+            "union_all_equivalent_shapes",
+            &specs,
+            Sizes::tiny(),
+            &pre,
+            &[
+                ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+                ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
+            ],
+            union_all_equivalent_shapes_body,
+        )
+        .await
+    });
+}
+
+async fn union_all_equivalent_shapes_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
+    leg.verify(&ctx, "initial equivalent-shape UNION ALL build").await?;
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "INSERT INTO pair VALUES (5, 6, 30)",
+            "INSERT INTO signed_entity VALUES (5, 30)",
+            "INSERT INTO unsigned_entity VALUES (5, 30)",
+            "INSERT INTO small_entity VALUES (5, 30)",
+            "INSERT INTO big_entity VALUES (5, 30)",
+        ],
+        "insert into every equivalent key shape",
+    )
+    .await?;
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "UPDATE pair SET v = 11 WHERE a = 1 AND b = 2",
+            "UPDATE signed_entity SET v = 11 WHERE id = 1",
+            "UPDATE unsigned_entity SET v = 11 WHERE id = 1",
+            "UPDATE small_entity SET v = 11 WHERE id = 1",
+            "UPDATE big_entity SET v = 11 WHERE id = 1",
+        ],
+        "update every equivalent key shape",
+    )
+    .await?;
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "DELETE FROM pair WHERE a = 3 AND b = 4",
+            "DELETE FROM signed_entity WHERE id = 3",
+            "DELETE FROM unsigned_entity WHERE id = 3",
+            "DELETE FROM small_entity WHERE id = 3",
+            "DELETE FROM big_entity WHERE id = 3",
+        ],
+        "delete from every equivalent key shape",
+    )
+    .await?;
+    leg.eng.stop().await?;
+    Ok(())
+}
+
 #[test]
 fn efficiency_union_all_branch_cost() {
     scenario("efficiency_union_all_branch_cost", |ctx| async move {

@@ -601,6 +601,115 @@ fn union_all_equivalent_formulations_keep_branch_semantics() {
     }
 }
 
+/// The branch planner does not depend on a particular key shape or integer representation.
+/// Equivalent formulations have the same execution shape; near misses that omit one part of a
+/// composite target key are treated the same way as one another.
+#[test]
+fn union_all_equivalent_key_shapes_and_integer_widths() {
+    use crate::catalog::{test_catalog::typed, Column};
+
+    let mut cat = wide_catalog();
+    let (key, pair) = typed(
+        "pair",
+        vec![
+            Column::simple("a", "int"),
+            Column::simple("b", "int"),
+            Column::simple("v", "int"),
+        ],
+        &[0, 1],
+    );
+    cat.insert(key, pair);
+    for (name, data_type, column_type) in [
+        ("signed_entity", "int", "int"),
+        ("unsigned_entity", "bigint", "bigint unsigned"),
+        ("small_entity", "smallint", "smallint"),
+        ("big_entity", "bigint", "bigint"),
+    ] {
+        let (key, table) = typed(
+            name,
+            vec![
+                Column::new("id", data_type, column_type, None, None, None, false),
+                Column::simple("v", "int"),
+            ],
+            &[0],
+        );
+        cat.insert(key, table);
+    }
+
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let kind = |mode: &Mode| match mode {
+        Mode::Spj => "spj",
+        Mode::Grouped => "grouped",
+        Mode::Global => "global",
+        Mode::Full(_) => "full",
+    };
+    let shape = |sql: &str| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        match super::analyze(&d, "db", &cat, &opts).unwrap() {
+            super::Outcome::Branches(b) => b
+                .plans
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}:{}",
+                        kind(&p.mode),
+                        p.rows_identified(),
+                        p.unit_exprs.len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+            super::Outcome::Plan(p) => format!(
+                "plan:{}:{}:{}",
+                kind(&p.mode),
+                p.rows_identified(),
+                p.unit_exprs.len()
+            ),
+            super::Outcome::NeedsInternal(_) => "internal".to_string(),
+        }
+    };
+    let same = |plain: &str, formulation: &str| {
+        assert_eq!(shape(plain), shape(formulation), "{formulation}");
+    };
+
+    // Composite target ids, including a branch that omits one component of that id.
+    same(
+        "SELECT a, b FROM pair UNION ALL SELECT a, b FROM pair",
+        "SELECT b AS b, a AS a FROM pair UNION ALL SELECT b AS b, a AS a FROM pair",
+    );
+    same(
+        "SELECT a FROM pair UNION ALL SELECT a FROM pair",
+        "SELECT b FROM pair UNION ALL SELECT b FROM pair",
+    );
+
+    // An expression group key is treated like the same key written through its alias; the plain
+    // column form has the same planning shape as its aliased form.
+    same(
+        "SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0 \
+         UNION ALL SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0",
+        "SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY k \
+         UNION ALL SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY k",
+    );
+    same(
+        "SELECT a AS k, COUNT(*) FROM pair GROUP BY a \
+         UNION ALL SELECT a AS k, COUNT(*) FROM pair GROUP BY a",
+        "SELECT a AS k, COUNT(*) FROM pair GROUP BY k \
+         UNION ALL SELECT a AS k, COUNT(*) FROM pair GROUP BY k",
+    );
+
+    // Signed, unsigned and different-width integer keys across branches do not change the
+    // branch planner's execution shape.
+    same(
+        "SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM signed_entity \
+         UNION ALL SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM signed_entity",
+        "SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM unsigned_entity \
+         UNION ALL SELECT id AS k FROM small_entity UNION ALL SELECT id AS k FROM big_entity",
+    );
+}
+
 #[test]
 fn union_all_keeps_a_deterministic_full_branch() {
     let opts = super::Options {

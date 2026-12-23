@@ -291,6 +291,9 @@ struct Lag {
     /// UNION branch key debt for this target. Ordinary plans leave it empty; a branch-scoped
     /// retry never turns it into an unscoped whole-view `all` debt.
     branch_dirty: BTreeMap<usize, ViewDirty>,
+    /// Changes fed to a UNION target after its current claim started. These overlap `branch_dirty`
+    /// and are merged back only after the claim's keys are subtracted.
+    branch_posted: BTreeMap<usize, ViewDirty>,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by
@@ -1958,6 +1961,11 @@ struct Refreshed {
     looked_up: ViewDirty,
     /// A write of it may have reached a table ([`supervisor::Outcome::reached`]).
     reached: bool,
+    /// Resolved keys per UNION branch, before the ordinary aggregate result is folded.
+    branch_units: BTreeMap<usize, ViewDirty>,
+    /// Exact key debt owed to a failed target, keyed by `(target, branch)`. A target failure never
+    /// turns this into a branch-wide delete; an allowed whole-branch cause stays in the branch buffer.
+    branch_debt: BTreeMap<(String, usize), ViewDirty>,
 }
 
 /// A live refresh between [`Engine::live_begin`] and [`Engine::live_end`].
@@ -2012,6 +2020,8 @@ struct LagRetry {
     claimed_units: UnitSet,
     claimed_partial: Vec<UnitSet>,
     claimed_all: bool,
+    /// Branch-scoped claim snapshot for a UNION retry; empty for an ordinary plan.
+    claimed_branches: BTreeMap<usize, ViewDirty>,
     look: Lookback,
     kept: Option<Lag>,
     p: Option<Result<PendingRefresh>>,

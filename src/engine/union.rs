@@ -59,9 +59,14 @@ impl Engine {
             let mut bp = branches.plans[b].clone();
             bp.branches = None;
             bp.branch = Some(b);
+            let aliases = bp.aliases.len();
+            let full_mode = matches!(bp.mode, Mode::Full(_));
+            // Only a pre-existing whole-branch cause (or a Full branch) may use the delete/copy
+            // executor. A target failure below does not participate in this decision.
+            let whole_branch = bd.all || full_mode;
             let branch_layout = mv::branch_layout(layout, plan, b);
             let branch_recent = recent.branch_mut(b);
-            let result = if bd.all || matches!(bp.mode, Mode::Full(_)) {
+            let result = if whole_branch {
                 self.refresh_full_branch(&bp, &branch_layout, &mut bd, targets, table, since)
                     .await
             } else {
@@ -79,19 +84,32 @@ impl Engine {
             };
             match result {
                 Ok(r) => {
+                    let mut resolved = ViewDirty::for_aliases(aliases);
+                    resolved.units = r.units.clone();
+                    resolved.partial = r.partial.clone();
+                    resolved.all = whole_branch;
+                    resolved.rebalance();
                     if !r.failed.is_empty() {
-                        // The failed target still owes this branch. Keep a branch-all debt and
-                        // retry that branch through the streaming path; do not create an ordinary
-                        // unscoped Lag entry or a whole-UNION rebuild.
-                        bd.all = true;
-                        bd.rebuild = false;
+                        if whole_branch {
+                            // This debt was allowed before the target failed; retain that cause.
+                            bd.all = true;
+                            bd.rebuild = false;
+                        } else {
+                            // An incremental target keeps exactly the keys it was asked for. The
+                            // lag retry is branch-scoped and never deletes the branch.
+                            for (target, _) in &r.failed {
+                                out.branch_debt
+                                    .insert((target.clone(), b), resolved.clone_keys());
+                            }
+                        }
                     }
+                    out.branch_units.insert(b, resolved);
                     Self::add_union_refresh(&mut out, r);
                     dirty.put_branch(b, bd);
                 }
                 Err(e) => {
-                    bd.all = true;
-                    bd.rebuild = false;
+                    // A source/read error keeps the branch's existing key debt. In particular, it
+                    // does not invent `all` for an incremental branch.
                     dirty.put_branch(b, bd);
                     return Err(e);
                 }

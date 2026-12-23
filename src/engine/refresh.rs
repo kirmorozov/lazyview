@@ -1,5 +1,5 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
@@ -23,6 +23,7 @@ use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -618,13 +619,8 @@ impl Engine {
         };
         self.flush_wrote.push((i, targets.to_vec()));
         if l.plan.branches.is_some() {
-            // UNION debt lives in dirty.branches, not in an ordinary unscoped Lag entry. The
-            // branch buffers were merged back by live_end before this call. Retry every target
-            // from that branch-local debt instead of asking the synthetic plan for a rebuild.
-            // Clearing the old exclusion maps is what makes that retry reach every target; the
-            // branch buffers, not a whole-view Lag::all, are the source of truth.
-            l.lag.clear();
-            l.behind.clear();
+            // UNION target debt is branch-scoped. Keep the ordinary lag map as the scheduler and
+            // target-exclusion mechanism, but store only branch-local keys in each entry.
             for (t, e) in &r.failed {
                 if is_leader_hold(e) {
                     debug!(view = %name, target = %t,
@@ -637,6 +633,60 @@ impl Engine {
                 } else {
                     note_target_write_err(&self.targets, &self.metrics, t, e);
                     warn!(view = %name, target = %t, "write failed: {e:#}; retrying the branch");
+                }
+                l.behind.remove(t.as_str());
+                let (failures, lock_waits, wait) = first_failure(e);
+                for ((debt_target, branch), debt) in &r.branch_debt {
+                    if debt_target != t {
+                        continue;
+                    }
+                    let g = l.lag.entry(t.clone()).or_insert(Lag {
+                        units: UnitSet::default(),
+                        partial: Vec::new(),
+                        all: false,
+                        since: floor.clone(),
+                        failures,
+                        lock_waits,
+                        retry_at: Instant::now() + wait,
+                        down: false,
+                        held_since: Instant::now(),
+                        last_try: false,
+                        shed: false,
+                        keys_shed: false,
+                        posted: UnitSet::default(),
+                        posted_partial: Vec::new(),
+                        posted_all: false,
+                        branch_dirty: BTreeMap::new(),
+                branch_posted: BTreeMap::new(),
+                    });
+                    g.branch_dirty
+                        .entry(*branch)
+                        .or_default()
+                        .merge(debt.clone_keys());
+                    g.branch_posted
+                        .entry(*branch)
+                        .or_default()
+                        .merge(debt.clone_keys());
+                }
+            }
+            // A target already behind also owes the keys resolved by this round. Whole-branch
+            // causes stay in the branch buffer; only named keys are fed to its lag entry.
+            for t in lagging {
+                let Some(g) = l.lag.get_mut(t) else {
+                    continue;
+                };
+                for (branch, units) in &r.branch_units {
+                    if units.all {
+                        continue;
+                    }
+                    g.branch_dirty
+                        .entry(*branch)
+                        .or_default()
+                        .merge(units.clone_keys());
+                    g.branch_posted
+                        .entry(*branch)
+                        .or_default()
+                        .merge(units.clone_keys());
                 }
             }
             if !r.failed.is_empty() {
@@ -696,6 +746,8 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                branch_dirty: BTreeMap::new(),
+                branch_posted: BTreeMap::new(),
             });
         }
         // Owed-set accounting (#214, lv-super ruling 2026-11-22): every target this refresh
@@ -756,6 +808,8 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                branch_dirty: BTreeMap::new(),
+                branch_posted: BTreeMap::new(),
                 },
             );
         }
@@ -1413,6 +1467,7 @@ impl Engine {
             looked_up,
             // Not told apart here: a key looked up twice costs a lookup.
             reached: true,
+            ..Default::default()
         })
     }
 
@@ -1892,13 +1947,16 @@ pub(super) fn finish_refresh(
         work,
         looked_up,
         reached: out.reached,
+        ..Default::default()
     })
 }
 
 /// Empties `dirty` once its refresh is through (a pending rebuild stays) and returns the keys the
 /// refresh looked up in the materialized rows: they move, nothing is copied.
 fn take_looked_up(dirty: &mut ViewDirty, rebuild: bool) -> ViewDirty {
-    let done = dirty.take();
+    let n = dirty.images.len();
+    let done = dirty.take_and_clear();
+    dirty.images = vec![KeySet::default(); n];
     dirty.rebuild = rebuild;
     let mut looked_up = ViewDirty {
         images: done.images,

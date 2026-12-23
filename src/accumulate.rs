@@ -621,6 +621,26 @@ impl ViewDirty {
         out
     }
 
+    /// Clones only the key debt, not the cascade cache or statistics. Used to snapshot a lag
+    /// claim while its original buffer stays in the target's lag map.
+    pub(crate) fn clone_keys(&self) -> ViewDirty {
+        let mut out = ViewDirty {
+            units: self.units.clone(),
+            images: self.images.clone(),
+            derive: self.derive.clone(),
+            partial: self.partial.clone(),
+            marks: self.marks.clone(),
+            holds: self.holds.clone(),
+            name_pending: self.name_pending.clone(),
+            all: self.all,
+            rebuild: self.rebuild,
+            branches: self.branches.iter().map(ViewDirty::clone_keys).collect(),
+            ..Default::default()
+        };
+        out.rebalance();
+        out
+    }
+
     fn ensure_branches(&mut self, count: usize) {
         if self.branches.len() < count {
             let first = self.branches.len();
@@ -767,8 +787,16 @@ impl ViewDirty {
         }
     }
 
+    fn has_whole_debt(&self) -> bool {
+        self.all
+            || self.rebuild
+            || self.branches.iter().any(ViewDirty::has_whole_debt)
+    }
+
+    /// Empty means no keyed debt and no whole-branch/rebuild flag. Key totals are O(1); only the
+    /// analyzer's fixed branch list is inspected for those two flags, never its key collections.
     pub fn is_empty(&self) -> bool {
-        !self.all && !self.rebuild && self.key_count() == 0
+        !self.has_whole_debt() && self.key_count() == 0
     }
 
     /// O(1) running key count. The debug-only recount checks the invariant without entering the
@@ -866,6 +894,7 @@ impl ViewDirty {
         if self.partial.len() <= set {
             self.partial.resize_with(set + 1, UnitSet::default);
         }
+        #[cfg(test)]
         let visited = other.len();
         let (keys, bytes) = self.partial[set].extend_counted(other);
         self.account(keys as isize, bytes as isize, keys as isize);
@@ -889,7 +918,30 @@ impl ViewDirty {
         removed
     }
 
+    pub fn remove_partial(&mut self, set: usize, key: &Key) -> bool {
+        let Some(partial) = self.partial.get_mut(set) else {
+            return false;
+        };
+        let (removed, bytes) = partial.remove_counted(key);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
+    pub fn remove_partial_int(&mut self, set: usize, i: i64) -> bool {
+        let Some(partial) = self.partial.get_mut(set) else {
+            return false;
+        };
+        let (removed, bytes) = partial.remove_int_counted(i);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
     pub fn extend_units(&mut self, other: UnitSet) {
+        #[cfg(test)]
         let visited = other.len();
         let (keys, bytes) = self.units.extend_counted(other);
         self.account(keys as isize, bytes as isize, keys as isize);
