@@ -70,11 +70,19 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
             )
         {
             if plan_reads_table(p, key) {
-                d.rebuild = true;
-                // A synthetic UNION plan rebuilds all of its branches together. Ordinary
-                // incremental plans use the whole-view flag here; a UNION uses the streamed
-                // rebuild so an unreadable image cannot leave one branch behind.
-                d.all = p.branches.is_none();
+                if let Some(branches) = &p.branches {
+                    // An unreadable image invalidates only the branches that read this table.
+                    // Keep the debt in those branch buffers; never turn it into a synthetic
+                    // whole-UNION rebuild.
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        if plan_reads_table(bp, key) {
+                            d.branch_mut(b, bp.aliases.len()).all = true;
+                        }
+                    }
+                } else {
+                    d.rebuild = true;
+                    d.all = true;
+                }
                 v.get_or_insert_with(|| since.clone());
                 marked += 1;
             }
@@ -237,33 +245,42 @@ impl Engine {
                                 }
                             }
                         }
-                        // Cascades are a safe whole-UNION rebuild fallback for now. They use the
-                        // existing Any route: mark_any marks the synthetic plan for a rebuild,
-                        // while ordinary branch aliases above stay branch-scoped.
-                        for c in &bp.cascades {
-                            let parent = (c.parent.schema.clone(), c.parent.name.clone());
-                            let nd = needs.entry(parent.clone()).or_default();
-                            nd.read_shape(&c.parent.columns);
-                            nd.omits(&c.parent.columns, self.image_layouts, self.refused_layout);
-                            nd.units.push(None);
-                            routes.entry(parent).or_default().push(RouteT {
-                                slot: si,
-                                next,
-                                kind: RouteKind::Any,
-                            });
-                            let nd = needs.entry(c.child.clone()).or_default();
-                            nd.read_shape(&c.child_table.columns);
-                            nd.omits(
-                                &c.child_table.columns,
-                                self.image_layouts,
-                                self.refused_layout,
-                            );
-                            nd.units.push(None);
-                            routes.entry(c.child.clone()).or_default().push(RouteT {
-                                slot: si,
-                                next,
-                                kind: RouteKind::Any,
-                            });
+                        // A cascade never uses RouteKind::Any for a UNION branch. The route
+                        // carries both coordinates, so an unreadable parent or child image can
+                        // only make this branch owe a branch-local refresh; it can never ask the
+                        // synthetic plan for a whole-UNION rebuild.
+                        for (ci, c) in bp.cascades.iter().enumerate() {
+                            if !c.traced {
+                                let parent = (c.parent.schema.clone(), c.parent.name.clone());
+                                let nd = needs.entry(parent.clone()).or_default();
+                                nd.read_shape(&c.parent.columns);
+                                nd.omits(
+                                    &c.parent.columns,
+                                    self.image_layouts,
+                                    self.refused_layout,
+                                );
+                                nd.units.push(None);
+                                routes.entry(parent).or_default().push(RouteT {
+                                    slot: si,
+                                    next,
+                                    kind: RouteKind::UnionCascade(b, ci),
+                                });
+                            }
+                            if c.map.is_some() {
+                                let nd = needs.entry(c.child.clone()).or_default();
+                                nd.read_shape(&c.child_table.columns);
+                                nd.omits(
+                                    &c.child_table.columns,
+                                    self.image_layouts,
+                                    self.refused_layout,
+                                );
+                                nd.units.push(None);
+                                routes.entry(c.child.clone()).or_default().push(RouteT {
+                                    slot: si,
+                                    next,
+                                    kind: RouteKind::UnionMapChild(b, ci),
+                                });
+                            }
                         }
                     }
                     continue;
@@ -383,7 +400,13 @@ impl Engine {
         }
         for si in stolen_cache {
             if let Some(l) = self.slots[si].live.as_mut().filter(|l| !l.frozen) {
-                l.dirty.rebuild = true;
+                if let Some(branches) = &l.plan.branches {
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        l.dirty.branch_mut(b, bp.aliases.len()).all = true;
+                    }
+                } else {
+                    l.dirty.rebuild = true;
+                }
                 if l.since.is_none() {
                     let b = self.boundary.to_position();
                     l.since = Some(b);

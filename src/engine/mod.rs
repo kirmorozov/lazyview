@@ -723,6 +723,10 @@ enum RouteKind {
     UnionFull(usize, usize),
     /// A Global branch `0`, alias `1`: recompute just that branch.
     UnionGlobal(usize, usize),
+    /// Parent of cascade `1` in UNION ALL branch `0`: feed only that branch.
+    UnionCascade(usize, usize),
+    /// Child of cascade `1` in UNION ALL branch `0`: feed only that branch.
+    UnionMapChild(usize, usize),
 }
 
 /// A table's short-image guard (review C-02), built with its `RouteT`s and aligned with them.

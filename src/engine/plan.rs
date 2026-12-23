@@ -569,6 +569,18 @@ impl Engine {
                 .and_then(|p| p.table_columns.get(ti))
                 .and_then(|c| c.as_ref())
                 .map(Vec::len),
+            RouteKind::UnionCascade(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.parent.columns.len()),
+            RouteKind::UnionMapChild(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.child_table.columns.len()),
             RouteKind::Any => None,
         };
         let mismatch =

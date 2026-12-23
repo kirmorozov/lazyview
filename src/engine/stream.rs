@@ -3081,10 +3081,13 @@ impl Engine {
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
         for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
             if let Some((plan, d, s)) = self.version_of(*r) {
-                if plan.branches.is_some() {
-                    // Any route of a UNION is its cascade/unknown-image fallback: rebuild the
-                    // synthetic plan, whose build fills every branch from one source read.
-                    d.rebuild = true;
+                if let Some(branches) = &plan.branches {
+                    // UNION routes are branch-scoped at construction. This defensive arm is only
+                    // for a non-row event with no branch coordinate: answer it with branch-local
+                    // refreshes, never by setting the synthetic plan's whole-view rebuild flag.
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        d.branch_mut(b, bp.aliases.len()).all = true;
+                    }
                 } else if plan.is_incremental() {
                     d.rebuild = true;
                 } else {
@@ -3114,8 +3117,13 @@ impl Engine {
         let blind: Vec<bool> = route
             .iter()
             .map(|r| {
-                matches!(r.kind, RouteKind::Cascade(_) | RouteKind::MapChild(_))
-                    && self.cache_with_core(r.slot, r.next)
+                matches!(
+                    r.kind,
+                    RouteKind::Cascade(_)
+                        | RouteKind::MapChild(_)
+                        | RouteKind::UnionCascade(..)
+                        | RouteKind::UnionMapChild(..)
+                ) && self.cache_with_core(r.slot, r.next)
             })
             .collect();
         for (before, after) in rows {
@@ -3210,6 +3218,38 @@ impl Engine {
                             after,
                             image,
                         )
+                    }
+                    RouteKind::UnionCascade(b, ci) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        let bd = dirty.branch_mut(b, bp.aliases.len());
+                        if blind[ri] {
+                            // The branch cache is missing, so this branch owes a fresh read of
+                            // itself. It is not a reason to rebuild every UNION branch.
+                            bd.all = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        } else {
+                            feed_cascade_with_image(bp, ci, bd, before, after, image)
+                        }
+                    }
+                    RouteKind::UnionMapChild(b, ci) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        let bd = dirty.branch_mut(b, bp.aliases.len());
+                        if blind[ri] {
+                            bd.all = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        } else {
+                            feed_map_with_image(bp, ci, bd, before, after, image)
+                        }
                     }
                     RouteKind::Any => continue,
                 };
@@ -3351,29 +3391,52 @@ impl Engine {
     ) -> Result<()> {
         Self::count_short_image(&self.metrics, key, kind, since);
         if let Some(route) = route {
+            // The route list is fixed when routes are rebuilt. Short images are rare, but even
+            // that rare path gets an explicit bound: no unbounded walk over routed views.
+            const MAX_SHORT_IMAGE_ROUTES: usize = 4096;
+            if route.len() > MAX_SHORT_IMAGE_ROUTES {
+                bail!(
+                    "short image has {} routes, over the plan-time bound {MAX_SHORT_IMAGE_ROUTES}",
+                    route.len()
+                );
+            }
             let is_union = route
                 .iter()
                 .any(|r| self.plan_of(*r).is_some_and(|p| p.branches.is_some()));
             if is_union {
-                // A short image cannot be decoded positionally for a branch plan. Refresh the
-                // affected branch whole (or rebuild the synthetic plan for an Any/cascade route);
-                // never guess which unit the missing columns belonged to.
+                // A short image cannot be decoded positionally for a branch plan. Mark only the
+                // affected branch for a fresh branch read; a cascade or mapped child keeps its
+                // own distrust fact as well. Never guess which unit the missing columns belonged
+                // to and never turn this into a synthetic whole-UNION rebuild.
                 for r in route {
                     let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
                         continue;
                     };
-                    if plan.branches.is_none() {
+                    let Some(branches) = &plan.branches else {
                         continue;
-                    }
+                    };
                     match r.kind {
                         RouteKind::UnionAlias(b, _) | RouteKind::UnionGlobal(b, _) => {
-                            let bp = &plan.branches.as_ref().expect("UNION route").plans[b];
+                            let bp = &branches.plans[b];
                             dirty.branch_mut(b, bp.aliases.len()).mark_all(bp);
                         }
                         RouteKind::UnionFull(b, _) => {
                             dirty.branch_mut(b, 0).all = true;
                         }
-                        _ => dirty.rebuild = true,
+                        RouteKind::UnionCascade(b, _) | RouteKind::UnionMapChild(b, _) => {
+                            let bp = &branches.plans[b];
+                            let bd = dirty.branch_mut(b, bp.aliases.len());
+                            bd.short_image();
+                            bd.cache.distrust = true;
+                            bd.all = true;
+                        }
+                        _ => {
+                            // No UNION route should reach this arm. If an old route does, keep
+                            // the debt branch-local rather than rebuilding the synthetic plan.
+                            for (b, bp) in branches.plans.iter().enumerate() {
+                                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                            }
+                        }
                     }
                     ver_since.get_or_insert_with(|| since.clone());
                 }

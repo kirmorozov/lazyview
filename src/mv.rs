@@ -1846,6 +1846,166 @@ async fn fill_inner(
     })
 }
 
+/// The result of one branch-local, streaming refresh. Only the live table's writes are counted;
+/// the temporary shadow used to stream the source is an implementation detail.
+#[derive(Default)]
+pub struct BranchFilled {
+    pub inserted: u64,
+    pub deleted: u64,
+    pub failed: Vec<(usize, anyhow::Error)>,
+    pub source_queries: u64,
+}
+
+async fn branch_sql_count(
+    conn: &mut crate::target::Conn,
+    kind: Kind,
+    schema: &str,
+    table: &str,
+    branch: usize,
+    opts: &crate::target::Opts,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+) -> Result<u64> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM {}.{} WHERE {} = {branch}",
+        crate::target::quote_ident(kind, schema),
+        crate::target::quote_ident(kind, table),
+        crate::target::quote_ident(kind, "_lv_branch")
+    );
+    Metrics::add(&metrics.mv_queries, 1);
+    target::while_answering(opts, kind, bound, metrics, async {
+        match conn {
+            crate::target::Conn::Mysql(c) => {
+                let n = c.exec_first::<i64, _>(sql, ()).await?.unwrap_or(0);
+                Ok(n as u64)
+            }
+            crate::target::Conn::Postgres(c) => {
+                let row = c.client.query_one(&sql, &[]).await?;
+                let n: i64 = row.get(0);
+                Ok(n as u64)
+            }
+        }
+    })
+    .await
+}
+
+async fn branch_sql_execute(
+    conn: &mut crate::target::Conn,
+    kind: Kind,
+    sql: String,
+    opts: &crate::target::Opts,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+) -> Result<()> {
+    Metrics::add(&metrics.mv_queries, 1);
+    target::while_answering(opts, kind, bound, metrics, async {
+        match conn {
+            crate::target::Conn::Mysql(c) => {
+                c.query_drop(sql).await?;
+                Ok(())
+            }
+            crate::target::Conn::Postgres(c) => {
+                c.client.batch_execute(&sql).await?;
+                Ok(())
+            }
+        }
+    })
+    .await
+}
+
+/// Copy one already-filled branch shadow into the live table in bounded INSERT batches. The temp
+/// identity column makes OFFSET pagination stable without ordering by JSON/BLOB values. The source
+/// was streamed into the shadow by `fill_inner`; neither side is collected in this process.
+#[allow(clippy::too_many_arguments)]
+async fn copy_branch(
+    target: &mut BuildTarget<'_>,
+    live_name: &str,
+    temp_base: &str,
+    layout: &Layout,
+    branch: usize,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+) -> Result<(u64, u64)> {
+    let kind = target.kind;
+    let schema = target.schema.clone();
+    let temp = crate::target::shadow_name(temp_base);
+    let deleted = branch_sql_count(
+        target.conn,
+        kind,
+        &schema,
+        live_name,
+        branch,
+        target.opts,
+        bound,
+        metrics,
+    )
+    .await?;
+    let inserted = branch_sql_count(
+        target.conn,
+        kind,
+        &schema,
+        &temp,
+        branch,
+        target.opts,
+        bound,
+        metrics,
+    )
+    .await?;
+    if hold() {
+        return Err(fill_hold(live_name, "is left to the instance that holds the lock"));
+    }
+    let live = format!(
+        "{}.{}",
+        crate::target::quote_ident(kind, &schema),
+        crate::target::quote_ident(kind, live_name)
+    );
+    let remote = format!(
+        "{}.{}",
+        crate::target::quote_ident(kind, &schema),
+        crate::target::quote_ident(kind, &temp)
+    );
+    let branch_col = crate::target::quote_ident(kind, "_lv_branch");
+    branch_sql_execute(
+        target.conn,
+        kind,
+        format!("DELETE FROM {live} WHERE {branch_col} = {branch}"),
+        target.opts,
+        bound,
+        metrics,
+    )
+    .await?;
+    let cols = layout
+        .cols
+        .iter()
+        .map(|c| crate::target::quote_ident(kind, &c.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let identity = crate::target::quote_ident(kind, "_lv_temp_id");
+    let batch = batch_rows.max(1) as u64;
+    let mut offset = 0u64;
+    while offset < inserted {
+        if hold() {
+            return Err(fill_hold(live_name, "stopped before a branch copy batch"));
+        }
+        branch_sql_execute(
+            target.conn,
+            kind,
+            format!(
+                "INSERT INTO {live} ({cols}) SELECT {cols} FROM {remote} \
+                 WHERE {branch_col} = {branch} ORDER BY {identity} LIMIT {batch} OFFSET {offset}"
+            ),
+            target.opts,
+            bound,
+            metrics,
+        )
+        .await?;
+        offset += batch;
+    }
+    Ok((inserted, deleted))
+}
+
 /// Fill every branch of a UNION ALL into the one shadow table. Each branch uses the common column
 /// layout with its own unit positions; a target that failed one branch is skipped for the others.
 #[allow(clippy::too_many_arguments)]
