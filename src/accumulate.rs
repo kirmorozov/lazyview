@@ -1616,11 +1616,14 @@ fn feed_mapped_cascade(
     // list; schema-bounded catalog walk without a map, O(parent_cols) with one). Building old/new
     // keys walks `parent_cols` and allocates one boxed key per side (plus datum bytes). Gap helpers
     // walk only the old/new FK bucket, bounded by the live kept-child count under that key (not a
-    // constant); `kept_under_new`'s nested walk is bounded by `child_cols` × `m.cols` (plan lists),
-    // and `expand` walks the returned rows and replays them through plan aliases/routes, allocating
+    // constant), and price each row's values with the `m.cols` bound; `kept_under_new`'s nested
+    // walk is bounded by `child_cols` × `m.cols` (plan lists) and clones selected rows/keys, and
+    // `expand` walks the returned rows and replays them through plan aliases/routes, allocating
     // kept images/replay buffers per row. Cache access is by hash key, not a full cache scan;
     // `cascade_budget_gap` is indexed by the plan's cascade count and `old.clone` is gap-only.
-    // No SQL query is issued here; naming and whole-view work are deferred to flush.
+    // The optional naming path's `push_once` scans `dirty.name_pending`, bounded by the distinct
+    // pending parent keys in the current flush (data-dependent), and may allocate. No SQL query
+    // is issued here; the naming read and whole-view work are deferred to flush.
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
     // ([`cascade::readable`]): a compacted parent image whose key has a slot is read, not charged.
     let read =
@@ -2455,8 +2458,9 @@ pub(crate) fn feed_map_with_image(
     // the update comparison walks `m.cols` and uses the existing slot-bounded row comparisons.
     // `kept_mapped` walks the map's filters and their constant-value lists, key, FK and stored
     // columns (all plan-fixed), and allocates the kept key and values Vec (plus datum bytes) per
-    // kept side; `old_key` may clone one boxed key. `cache_child` does old/new hash lookups and at
-    // most one entry/log update, with byte estimates bounded by that row's key/stored columns.
+    // kept side; `old_key` may clone one boxed key. `cache_child` does old/new hash lookups and
+    // one remove/put pair, or one seeding log entry; `ensure_route` grows only to the plan's
+    // cascade count, and byte estimates are bounded by that row's key/stored columns.
     // No SQL query is issued here; seeding and refresh work are deferred.
     // #321, on every layout ([`cascade::readable`]): an image that cannot be read at a column the map
     // decides with (the session left it out of the image, or updated it as a partial JSON
