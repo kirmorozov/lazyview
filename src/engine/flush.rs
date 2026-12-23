@@ -859,7 +859,7 @@ impl Engine {
                 self.take_answers(i).await;
                 if !together {
                     let t1 = Instant::now();
-                    self.refresh_live(i).await;
+                    Box::pin(self.refresh_live(i)).await;
                     slow.push((t1.elapsed(), "refresh", i));
                 }
             }

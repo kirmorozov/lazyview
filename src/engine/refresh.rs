@@ -588,7 +588,7 @@ impl Engine {
         &mut self,
         i: usize,
         name: &str,
-        r: Refreshed,
+        mut r: Refreshed,
         lagging: &[String],
         floor: Position,
         targets: &[String],
@@ -617,12 +617,39 @@ impl Engine {
             return;
         };
         self.flush_wrote.push((i, targets.to_vec()));
-        if l.plan.branches.is_some() && (!r.failed.is_empty() || !lagging.is_empty() || r.all) {
-            // Ordinary Lag units have no branch number. A failed, excluded, or whole-branch
-            // UNION refresh therefore becomes a whole-UNION streamed rebuild on the next round;
-            // it can never be mistyped as another branch's key debt.
-            l.dirty.rebuild = true;
-            l.since.get_or_insert_with(|| floor.clone());
+        if l.plan.branches.is_some() {
+            // UNION debt lives in dirty.branches, not in an ordinary unscoped Lag entry. The
+            // branch buffers were merged back by live_end before this call. Retry every target
+            // from that branch-local debt instead of asking the synthetic plan for a rebuild.
+            // Clearing the old exclusion maps is what makes that retry reach every target; the
+            // branch buffers, not a whole-view Lag::all, are the source of truth.
+            l.lag.clear();
+            l.behind.clear();
+            for (t, e) in &r.failed {
+                if is_leader_hold(e) {
+                    debug!(view = %name, target = %t,
+                           "write held by the leadership lock: {e:#}; the branch is owed it");
+                } else if supervisor::is_target_lost(e) {
+                    note_target_write_err(&self.targets, &self.metrics, t, e);
+                    if let Some(x) = self.targets.get_mut(t) {
+                        x.outage.lost(s.def_id, e);
+                    }
+                } else {
+                    note_target_write_err(&self.targets, &self.metrics, t, e);
+                    warn!(view = %name, target = %t, "write failed: {e:#}; retrying the branch");
+                }
+            }
+            if !r.failed.is_empty() {
+                s.retry_at = Some(Instant::now() + connect_retry_delay(1));
+            }
+            let all = r.all;
+            let work = r.work;
+            s.stats.refreshed(
+                std::mem::take(&mut r.units),
+                std::mem::take(&mut r.partial),
+                all,
+                &work,
+            );
             return;
         }
         // Outside the replay window a target that did not answer is owed the keys it was asked for
@@ -764,7 +791,7 @@ impl Engine {
             plan,
             layout: _,
             name,
-            dirty,
+            mut dirty,
             targets,
             lagging,
             recent,
@@ -854,6 +881,11 @@ impl Engine {
                     .since
                     .clone()
                     .unwrap_or_else(|| self.boundary.to_position());
+                if plan.branches.is_some() {
+                    // Only branch buffers return here. The root tally/cache belong to the live
+                    // version and must not be merged a second time after a successful refresh.
+                    l.dirty.merge_branch_buffers(&mut dirty);
+                }
                 self.note_refresh(i, &name, r, &lagging, floor, &targets);
                 let s = &mut self.slots[i];
                 let Some(l) = s.live.as_mut() else {

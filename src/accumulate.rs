@@ -1,7 +1,7 @@
 //! Buffered, de-duplicated change sets per view (hot path: hash/bitmap inserts only).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
@@ -388,6 +388,14 @@ fn or_join(parts: Vec<String>) -> String {
     }
 }
 
+/// Cached pending-key count for one UNION branch. The count is invalidated by `branch_mut`, so
+/// checking a different branch never walks this branch's sets again.
+#[derive(Default, Debug)]
+pub(crate) struct PendingBranch {
+    count: AtomicU64,
+    valid: AtomicBool,
+}
+
 /// Buffered changes for one view (one plan version).
 #[derive(Default, Debug)]
 pub struct ViewDirty {
@@ -467,6 +475,9 @@ pub struct ViewDirty {
     /// UNION plan keeps one buffer per analyzer branch so a table event can feed only the branches
     /// that read it.
     pub branches: Vec<ViewDirty>,
+    /// Per-branch pending-count cache. It is private implementation state; all mutation goes
+    /// through the methods below so a cached count cannot go stale.
+    pub(crate) pending: Vec<PendingBranch>,
 }
 
 impl ViewDirty {
@@ -493,6 +504,7 @@ impl ViewDirty {
 
     /// The dirty buffer of one UNION ALL branch, growing it if this is the first event for it.
     pub fn branch_mut(&mut self, branch: usize, aliases: usize) -> &mut ViewDirty {
+        self.invalidate_branch(branch);
         if self.branches.len() <= branch {
             self.branches.resize_with(branch + 1, ViewDirty::default);
         }
@@ -501,6 +513,81 @@ impl ViewDirty {
             d.images.resize_with(aliases, KeySet::default);
         }
         d
+    }
+
+    /// Invalidate one branch's cached pending count before taking or changing its buffer.
+    pub fn invalidate_branch(&mut self, branch: usize) {
+        if self.pending.len() <= branch {
+            self.pending.resize_with(branch + 1, PendingBranch::default);
+        }
+        self.pending[branch].valid.store(false, Ordering::Relaxed);
+    }
+
+    fn invalidate_all_branches(&mut self) {
+        for p in &self.pending {
+            p.valid.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Put a refreshed branch buffer back without overwriting changes merged while it ran.
+    pub fn put_branch(&mut self, branch: usize, other: ViewDirty) {
+        self.invalidate_branch(branch);
+        if self.branches.len() <= branch {
+            self.branches.resize_with(branch + 1, ViewDirty::default);
+        }
+        self.branches[branch].merge(other);
+    }
+
+    /// Merge only UNION branch buffers into the live root. Root tally/cache facts are deliberately
+    /// not duplicated by this operation.
+    pub fn merge_branch_buffers(&mut self, other: &mut ViewDirty) {
+        if other.branches.is_empty() {
+            return;
+        }
+        let count = other.branches.len();
+        if self.pending.len() < count {
+            self.pending.resize_with(count, PendingBranch::default);
+        }
+        if self.branches.len() < count {
+            self.branches.resize_with(count, ViewDirty::default);
+        }
+        for (b, mut branch) in other.branches.drain(..).enumerate() {
+            self.invalidate_branch(b);
+            self.branches[b].merge(std::mem::take(&mut branch));
+        }
+        other.pending.clear();
+    }
+
+    /// Pending unit count for one ordinary (non-synthetic) plan.
+    fn pending_plain(&self, plan: &ViewPlan) -> u64 {
+        (self.units.len() + self.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
+            + u64::from(self.all && matches!(plan.mode, Mode::Global))
+    }
+
+    /// Pending counts for a synthetic plan, cached independently per branch. A branch invalidated
+    /// by an event is recounted once; every other branch remains O(1) at the next check.
+    pub fn pending_for_branches(&self, plans: &[ViewPlan]) -> u64 {
+        let mut total = 0u64;
+        for (b, plan) in plans.iter().enumerate() {
+            let Some(dirty) = self.branches.get(b) else {
+                continue;
+            };
+            let cached = self
+                .pending
+                .get(b)
+                .filter(|p| p.valid.load(Ordering::Relaxed))
+                .map(|p| p.count.load(Ordering::Relaxed));
+            let count = cached.unwrap_or_else(|| {
+                let count = dirty.pending_plain(plan);
+                if let Some(p) = self.pending.get(b) {
+                    p.count.store(count, Ordering::Relaxed);
+                    p.valid.store(true, Ordering::Relaxed);
+                }
+                count
+            });
+            total += count;
+        }
+        total
     }
 
     pub fn is_empty(&self) -> bool {
@@ -544,6 +631,9 @@ impl ViewDirty {
     /// structure, not a sum, and the arms that must not lose it keep it in the buffer (the rule of
     /// the engine's `kept_after_no_target_round`) instead.
     pub fn merge(&mut self, other: ViewDirty) {
+        if !other.branches.is_empty() {
+            self.invalidate_all_branches();
+        }
         self.units.extend(other.units);
         if self.images.len() < other.images.len() {
             self.images.resize(other.images.len(), KeySet::default());
@@ -575,6 +665,11 @@ impl ViewDirty {
                 self.branches
                     .resize_with(other.branches.len(), ViewDirty::default);
             }
+            if self.pending.len() < self.branches.len() {
+                self.pending
+                    .resize_with(self.branches.len(), PendingBranch::default);
+            }
+            self.invalidate_all_branches();
             for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
                 mine.merge(theirs);
             }
@@ -658,6 +753,8 @@ impl ViewDirty {
         if out.images.len() < n {
             out.images.resize(n, KeySet::default());
         }
+        out.pending.clear();
+        self.pending.clear();
         out
     }
 }

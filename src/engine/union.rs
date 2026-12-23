@@ -1,19 +1,22 @@
 //! UNION ALL engine support: one physical layout, one dirty buffer and one refresh per branch.
 //! Ordinary plans never enter this module; the synthetic plan carries `ViewPlan::branches`.
 
-use crate::accumulate::{UnitChunk, ViewDirty};
+use crate::accumulate::ViewDirty;
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
+use crate::engine::connect::SourceConnection;
+use crate::engine::fence::leader_holds;
 use crate::engine::*;
 use crate::lookback::Lookback;
 use crate::mv::{self, Layout};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::sync::Arc;
 
 impl Engine {
     /// Refresh the dirty branches of a synthetic UNION ALL plan. Each recursive call is an
     /// ordinary single-plan refresh with a branch-scoped chunk; no branch's keys are ever handed
-    /// to another branch's plan or to the ordinary lag key sets.
+    /// to another branch's plan or to the ordinary lag key sets. A branch that owes a fresh read
+    /// uses the streaming shadow path below, so target debt never becomes a whole-UNION rebuild.
     pub(super) async fn refresh_union(
         &mut self,
         i: usize,
@@ -25,35 +28,35 @@ impl Engine {
         recent: &mut Lookback,
         since: Option<&Position>,
     ) -> Result<Refreshed> {
-        // The synthetic rebuild flag is answered by the normal streamed build of the whole UNION.
-        // Leaving it in the taken buffer lets live_end hand it to that build.
-        if dirty.rebuild {
-            return Ok(Refreshed::default());
-        }
         let branches = plan.branches.clone().expect("UNION plan without branches");
-        let whole = dirty.all;
-        dirty.all = false;
-        if whole {
+        // These two flags are not whole-UNION rebuild requests. Normalize them into branch-local
+        // debt; the shadow reader streams whichever branch owes the read.
+        if dirty.rebuild {
+            dirty.rebuild = false;
             for (b, bp) in branches.plans.iter().enumerate() {
                 dirty.branch_mut(b, bp.aliases.len()).all = true;
             }
         }
-        let mut out = Refreshed {
-            all: whole,
-            ..Default::default()
-        };
+        if dirty.all {
+            dirty.all = false;
+            for (b, bp) in branches.plans.iter().enumerate() {
+                dirty.branch_mut(b, bp.aliases.len()).all = true;
+            }
+        }
+        let mut out = Refreshed::default();
         for b in 0..branches.plans.len() {
             let has_work = dirty.branches.get(b).is_some_and(|d| !d.is_empty());
             if !has_work {
                 continue;
             }
+            dirty.invalidate_branch(b);
             let mut bd = dirty
                 .branches
                 .get_mut(b)
                 .map(std::mem::take)
                 .unwrap_or_default();
-            // An unknown branch trace is answered by a whole read of that branch, never by
-            // another branch's units.
+            // An unknown branch trace is answered by a fresh read of that branch, never by
+            // another branch's units and never by the synthetic plan's rebuild flag.
             if bd.rebuild {
                 bd.rebuild = false;
                 bd.all = true;
@@ -62,10 +65,8 @@ impl Engine {
             bp.branches = None;
             bp.branch = Some(b);
             let branch_layout = mv::branch_layout(layout, plan, b);
-            // Each branch has its own aliases and remembered images. Keep them in the synthetic
-            // version's Lookback handoff rather than combining them or dropping them at flush end.
             let branch_recent = recent.branch_mut(b);
-            let result = if matches!(bp.mode, Mode::Full(_)) {
+            let result = if bd.all || matches!(bp.mode, Mode::Full(_)) {
                 self.refresh_full_branch(&bp, &branch_layout, &mut bd, targets, table, since)
                     .await
             } else {
@@ -83,26 +84,26 @@ impl Engine {
             };
             match result {
                 Ok(r) => {
-                    Self::add_union_refresh(&mut out, r);
-                    if b < dirty.branches.len() {
-                        dirty.branches[b] = bd;
-                    } else {
-                        dirty.branches.push(bd);
+                    if !r.failed.is_empty() {
+                        // The failed target still owes this branch. Keep a branch-all debt and
+                        // retry that branch through the streaming path; do not create an ordinary
+                        // unscoped Lag entry or a whole-UNION rebuild.
+                        bd.all = true;
+                        bd.rebuild = false;
                     }
+                    Self::add_union_refresh(&mut out, r);
+                    dirty.put_branch(b, bd);
                 }
                 Err(e) => {
-                    if b < dirty.branches.len() {
-                        dirty.branches[b] = bd;
-                    } else {
-                        dirty.branches.push(bd);
-                    }
+                    bd.all = true;
+                    bd.rebuild = false;
+                    dirty.put_branch(b, bd);
                     return Err(e);
                 }
             }
         }
         // Unit and partial key sets are branch-local. Returning them as one ordinary Lag debt
-        // would be incorrect; note_refresh's UNION fallback rebuilds instead. The per-branch
-        // work counters still describe what actually ran.
+        // would be incorrect; UNION recovery keeps them in the branch buffers instead.
         out.units = Default::default();
         out.partial = Vec::new();
         out.looked_up = ViewDirty::default();
@@ -113,7 +114,7 @@ impl Engine {
         out.failed.extend(r.failed);
         // `r.all` belongs to this one branch (a Global recomputation or a whole-branch read).
         // It is not a whole-UNION debt: propagating it would turn every Full/Global branch refresh
-        // into a streamed rebuild of all branches. `out.all` is set only by `whole` above.
+        // into a streamed rebuild of all branches. Branch debt stays in `dirty.branches`.
         out.reached |= r.reached;
         out.work.ids_resolved += r.work.ids_resolved;
         out.work.source_queries += r.work.source_queries;
@@ -124,8 +125,9 @@ impl Engine {
         out.work.rows.unchanged += r.work.rows.unchanged;
     }
 
-    /// A Full branch is rebuilt in place: read its current rows, then diff only rows carrying
-    /// this branch number. The keyless diff preserves duplicate rows exactly.
+    /// Refresh one Full or explicitly branch-all UNION branch without collecting it in memory.
+    /// The source is streamed into a per-target shadow in `mv::fill` batches; only that branch is
+    /// then copied into the live table in bounded batches. Other branches are untouched.
     async fn refresh_full_branch(
         &mut self,
         plan: &ViewPlan,
@@ -136,28 +138,86 @@ impl Engine {
         _since: Option<&Position>,
     ) -> Result<Refreshed> {
         self.read_barrier().await?;
-        let fresh = self.caps.fresh_snapshot;
-        let rows = self
-            .src
-            .read_source(plan, layout, None, &self.metrics, fresh)
-            .await?;
-        let new = mv::prepare(layout, rows);
-        let branch = plan.branch.expect("Full branch without a branch number");
-        let chunk = UnitChunk::Branch(branch, None);
+        let branch = plan
+            .branch
+            .expect("branch-all UNION branch without a branch number");
         let mut out = Refreshed {
             all: true,
             ..Default::default()
         };
-        out.work.source_queries = 1;
+        let mut active = Vec::new();
         for t in targets {
-            match self
-                .apply_target(t, table, layout, plan, Some(&chunk), &new)
-                .await
-            {
-                Ok(a) => out.work.rows.applied(&a),
+            match self.target_conn(t).await {
+                Ok(_) => active.push(t.clone()),
                 Err(e) => out.failed.push((t.clone(), e)),
             }
         }
+        if active.is_empty() {
+            dirty.all = true;
+            return Ok(out);
+        }
+
+        // Split the role and target borrows before constructing the build targets. The source
+        // role remains the only owner of the source connection while the targets are filled.
+        let src = &mut self.src;
+        let target_map = &mut self.targets;
+        let src_opts = src.peer_opts().clone();
+        let metrics = self.metrics.clone();
+        let leader = self.leader_state.clone();
+        let batch_rows = self.cfg.write_batch_rows;
+        let bound = self.cfg.target_timeout;
+        let mut build_targets = Vec::new();
+        let mut build_names = Vec::new();
+        // Iterating the map yields disjoint mutable targets; collecting several `get_mut`
+        // borrows from one map would not be sound or accepted by Rust.
+        for (name, target) in target_map.iter_mut() {
+            if !active.iter().any(|t| t == name) {
+                continue;
+            }
+            let conn = target.conn.as_mut().expect("target connection missing");
+            let write = target
+                .settings
+                .as_ref()
+                .expect("target write settings missing")
+                .write;
+            build_names.push(name.clone());
+            build_targets.push(mv::BuildTarget {
+                conn,
+                schema: target.schema.clone(),
+                write,
+                opts: &target.opts,
+                kind: target.kind,
+            });
+        }
+        let hold = || leader_holds(&leader);
+        let filled = src
+            .run(async |source| {
+                let SourceConnection::Mysql(source) = source else {
+                    bail!("a UNION branch source stream requires a MySQL-family source");
+                };
+                mv::refresh_branch(
+                    source,
+                    &src_opts,
+                    plan,
+                    layout,
+                    &mut build_targets,
+                    table,
+                    branch,
+                    batch_rows,
+                    bound,
+                    &metrics,
+                    &hold,
+                )
+                .await
+            })
+            .await?;
+        drop(build_targets);
+        for (index, e) in filled.failed {
+            out.failed.push((build_names[index].clone(), e));
+        }
+        out.work.source_queries = filled.source_queries;
+        out.work.rows.inserted = filled.inserted;
+        out.work.rows.deleted = filled.deleted;
         dirty.all = !out.failed.is_empty();
         Ok(out)
     }

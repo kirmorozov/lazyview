@@ -823,6 +823,12 @@ impl<C> RoleConn<C> {
         self
     }
 
+    /// The endpoint options used by this role's liveness probes. Cloned for a streaming fill that
+    /// borrows the role and a separate set of target connections at the same time.
+    pub(super) fn peer_opts(&self) -> &target::Opts {
+        &self.peer
+    }
+
     /// One round trip, `f` on the connection, while the endpoint answers (see [`RoleConn`]).
     /// Costs one timer, and one probe connect per `LAZYVIEW_TARGET_TIMEOUT_MS` only while the
     /// round trip lasts longer than that. On a connection with a

@@ -29,17 +29,30 @@
 //! window, so they hold no more than the changes of that window.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::accumulate::KeySet;
 use crate::binlog::Position;
 
 /// Remembered images of one view version.
-#[derive(Default)]
 pub struct Lookback {
     held: Vec<Held>,
     /// A UNION ALL branch's independent lookback. Ordinary plans leave this empty; the synthetic
     /// plan keeps one entry per branch so aliases and remembered images are never mixed.
     branches: Vec<Lookback>,
+    /// Cached total, invalidated by every mutation of this lookback or one of its branches.
+    /// `usize::MAX` is the empty-cache sentinel; atomics keep engine futures `Send + Sync`.
+    key_count_cache: AtomicUsize,
+}
+
+impl Default for Lookback {
+    fn default() -> Self {
+        Self {
+            held: Vec::new(),
+            branches: Vec::new(),
+            key_count_cache: AtomicUsize::new(usize::MAX),
+        }
+    }
 }
 
 struct Held {
@@ -121,6 +134,7 @@ impl Lookback {
         aliases: &[usize],
         images: &[KeySet],
     ) {
+        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
         // Same-plan alias validity is the caller's invariant: every alias indexes `images`.
         debug_assert!(aliases.iter().all(|&a| a < images.len()));
         let mut kept = vec![KeySet::default(); images.len()];
@@ -138,6 +152,7 @@ impl Lookback {
 
     /// The independent lookback of UNION ALL branch `branch`, creating it on first use.
     pub fn branch_mut(&mut self, branch: usize) -> &mut Lookback {
+        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
         if self.branches.len() <= branch {
             self.branches.resize_with(branch + 1, Lookback::default);
         }
@@ -148,6 +163,7 @@ impl Lookback {
     /// change they could see has been combined with them. UNION branches prune independently;
     /// their vector positions stay stable because they are branch numbers, not a heap of entries.
     pub fn prune(&mut self, read: &Position) {
+        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
         self.held.retain(|h| h.until > *read);
         for branch in &mut self.branches {
             branch.prune(read);
@@ -165,11 +181,20 @@ impl Lookback {
     }
 
     pub fn key_count(&self) -> usize {
-        self.held
+        let cached = self.key_count_cache.load(Ordering::Relaxed);
+        if cached != usize::MAX {
+            return cached;
+        }
+        // One walk after a mutation, then O(1) for repeated floor/stat checks. The walk is
+        // bounded by remembered images plus analyzer branches, never by source rows.
+        let count = self
+            .held
             .iter()
             .map(|h| h.images.iter().map(HashSet::len).sum::<usize>())
             .sum::<usize>()
-            + self.branches.iter().map(Lookback::key_count).sum::<usize>()
+            + self.branches.iter().map(Lookback::key_count).sum::<usize>();
+        self.key_count_cache.store(count, Ordering::Relaxed);
+        count
     }
 
     pub fn is_empty(&self) -> bool {
@@ -179,7 +204,8 @@ impl Lookback {
     /// Adds `other`'s entries (a new target joined the live version). Branch entries merge by
     /// branch number: appending a second vector would make branch numbers ambiguous.
     pub fn extend(&mut self, other: Lookback) {
-        let Lookback { held, branches } = other;
+        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
+        let Lookback { held, branches, .. } = other;
         self.held.extend(held);
         if !branches.is_empty() {
             if self.branches.len() < branches.len() {

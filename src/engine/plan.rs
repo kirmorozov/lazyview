@@ -44,12 +44,7 @@ pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
 /// row.
 pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
     if let Some(branches) = &plan.branches {
-        return d
-            .branches
-            .iter()
-            .zip(&branches.plans)
-            .map(|(d, p)| pending_ids(d, p))
-            .sum();
+        return d.pending_for_branches(&branches.plans);
     }
     (d.units.len() + d.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
