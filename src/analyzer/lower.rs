@@ -342,7 +342,7 @@ pub(crate) fn full_plan(
         p = analyze::plan_block_or_full(def, schema, tables, Some(reason))?;
     }
     p.mode = Mode::Full(reason.to_string());
-    let scoped = super::referenced_tables(&def.query, schema);
+    let scoped = def.tables(schema);
     if p.tables != scoped {
         p.table_columns = vec![None; scoped.len()];
         p.tables = scoped;

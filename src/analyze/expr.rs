@@ -123,6 +123,7 @@ pub(crate) fn order_subquery_tables(
     o: &OrderBy,
     schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
+    names: crate::dialect::NameCase,
 ) -> Vec<(Arc<TableInfo>, Vec<bool>)> {
     struct Names {
         names: BTreeSet<String>,
@@ -188,7 +189,7 @@ pub(crate) fn order_subquery_tables(
                 all: false,
             };
             let _ = q.visit(&mut n);
-            for t in referenced_tables(q, schema) {
+            for t in crate::analyzer::tables_of(q, schema, names, crate::analyzer::Ctes::All) {
                 // Caller contract (`plan_block`: `tables` holds metadata for every table the
                 // query reads): a gap is a bug, not a silently skipped table.
                 let info = &tables[&t];

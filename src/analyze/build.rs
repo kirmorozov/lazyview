@@ -46,7 +46,7 @@ pub(crate) fn plan_block_or_full(
             def.name
         );
     }
-    let all_tables = crate::analyzer::tables_of(&def.query, default_schema, def.names);
+    let all_tables = def.tables(default_schema);
     for t in &all_tables {
         if METADATA_TABLES.iter().any(|m| m.eq_ignore_ascii_case(&t.1)) {
             bail!("lazyview metadata table `{}` cannot be a view source", t.1);
@@ -914,7 +914,7 @@ pub(crate) fn plan_block_or_full(
     // Tables read by subqueries in the ORDER BY of a top-N view: a change of a column they name
     // recomputes it, like a change of its own tables (cascades into them too).
     let order_tables = match (&order_usage, &top_n) {
-        (Some(o), Some(_)) => order_subquery_tables(o, default_schema, tables),
+        (Some(o), Some(_)) => order_subquery_tables(o, default_schema, tables, def.names),
         _ => Vec::new(),
     };
     let mut presence: Vec<Presence> = Vec::new();

@@ -47,6 +47,20 @@ pub struct ParsedDef {
     pub ignored: Vec<IgnoredClause>,
 }
 
+impl ParsedDef {
+    /// [`referenced_tables`] of the definition's query, with names matched by the source's rule
+    /// ([`ParsedDef::names`]): the tables the analyzer then resolves, so the caller loads exactly
+    /// those.
+    pub fn tables(&self, default_schema: &str) -> Vec<TableRef> {
+        crate::analyzer::tables_of(
+            &self.query,
+            default_schema,
+            self.names,
+            crate::analyzer::Ctes::All,
+        )
+    }
+}
+
 /// A definition script as the view's own statement and its follow-up statements (#278). A
 /// definition without a single statement (empty, blank, `;` alone, only comments) has neither:
 /// that is the error [`parse_definition`] gives it, never an empty list for a caller to index.

@@ -43,6 +43,7 @@ use ir::{Rel, Source};
 
 pub use internal::InternalView;
 pub use scope::referenced_tables;
+pub(crate) use scope::{tables_of, Ctes};
 pub use union::Branches;
 
 /// What the analyzer may ask of the engine.
