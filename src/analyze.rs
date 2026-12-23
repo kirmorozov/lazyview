@@ -33,12 +33,11 @@ mod plan;
 mod routes;
 mod vocab;
 
-pub(crate) use self::build::expand_star_over_using;
-pub(crate) use self::build::plan_block_or_full;
+pub(crate) use self::build::{expand_star_over_using, plan_block_normalized, plan_block_or_full};
 pub use self::build::{plan, plan_block, plan_engine};
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
-pub(crate) use self::expr::null_propagating;
+pub(crate) use self::expr::{determinism_reason, null_propagating};
 use self::parse::tokenize;
 pub use self::parse::{
     body_hash, body_hashes, decls_hash, definition_hash, definition_name, function_calls,
