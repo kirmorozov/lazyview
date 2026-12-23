@@ -46,7 +46,7 @@ pub(crate) fn plan_block_or_full(
             def.name
         );
     }
-    let all_tables = referenced_tables(&def.query, default_schema);
+    let all_tables = crate::analyzer::tables_of(&def.query, default_schema, def.names);
     for t in &all_tables {
         if METADATA_TABLES.iter().any(|m| m.eq_ignore_ascii_case(&t.1)) {
             bail!("lazyview metadata table `{}` cannot be a view source", t.1);
@@ -271,7 +271,7 @@ pub(crate) fn plan_block_or_full(
                 };
                 let (n, t) = aliases
                     .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&q))
+                    .find(|(n, _)| def.names.alias_eq(n, &q))
                     .ok_or_else(|| anyhow!("unknown table {q}.*"))?;
                 for c in t.columns.iter().filter(|c| !c.invisible) {
                     projection.push(SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
@@ -324,7 +324,10 @@ pub(crate) fn plan_block_or_full(
     }
     select.projection = projection;
 
-    let scope = Scope { aliases: &aliases };
+    let scope = Scope {
+        aliases: &aliases,
+        names: def.names,
+    };
     strip_column_schemas(select, &scope);
     // VIRTUAL generated columns have no value in the row images (lookups substitute literal
     // rows): every reference becomes the column's own expression over its base columns, before

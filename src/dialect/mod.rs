@@ -98,6 +98,66 @@ pub(crate) fn fold_name(family: Family, name: String, quoted: bool) -> String {
     }
 }
 
+/// How the source server matches the names a statement gives its FROM items, case included: a
+/// fact of the server, read at connect, which every name lookup of the analyzer follows (#979,
+/// #980). Columns are not in it: they match case-insensitively on every server.
+///
+/// The default is the rule of a server with `lower_case_table_names=0` (the Linux default, and
+/// every test server's) on the MySQL family and of every PostgreSQL server (which compares names
+/// after [`fold_name`]): names match exactly. Measured with `lower_case_table_names=0`: MySQL 8.4
+/// and MariaDB 10.11 keep the aliases `O` and `o` apart; MySQL 8.4 / 9.7 read `orders` in
+/// `WITH Orders AS (…) SELECT id FROM orders` as the base table, MariaDB 10.6 / 10.11 / 11.4 as
+/// the CTE (even written `` `orders` ``).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NameCase {
+    /// Table aliases (of a table, a derived table, a CTE reference) match whatever their case:
+    /// `lower_case_table_names` 1 or 2.
+    pub aliases_fold: bool,
+    /// A single-part FROM name matches a CTE name whatever its case: the aliases' rule, or the
+    /// source flavor's own ([`crate::source::SourceCaps::cte_names_fold_case`]).
+    pub ctes_fold: bool,
+}
+
+impl NameCase {
+    /// The rule of a server whose `@@lower_case_table_names` is `lower_case_table_names` and
+    /// whose flavor matches CTE names case-insensitively where `cte_names_fold_case`.
+    pub fn of(lower_case_table_names: u32, cte_names_fold_case: bool) -> NameCase {
+        let aliases_fold = lower_case_table_names != 0;
+        NameCase {
+            aliases_fold,
+            ctes_fold: aliases_fold || cte_names_fold_case,
+        }
+    }
+
+    /// Whether two table aliases name the same FROM item.
+    pub fn alias_eq(self, a: &str, b: &str) -> bool {
+        if self.aliases_fold {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    }
+
+    /// The form of a table alias that keys a map of aliases: two aliases have the same key exactly
+    /// when [`Self::alias_eq`] holds.
+    pub fn alias_key(self, a: &str) -> String {
+        if self.aliases_fold {
+            a.to_ascii_lowercase()
+        } else {
+            a.to_string()
+        }
+    }
+
+    /// Whether the single-part FROM name `name` refers to the CTE `cte`.
+    pub fn cte_eq(self, cte: &str, name: &str) -> bool {
+        if self.ctes_fold {
+            cte.eq_ignore_ascii_case(name)
+        } else {
+            cte == name
+        }
+    }
+}
+
 // The function vocabularies (PR S4c): the family's answer about a built-in call, so the analyzer
 // asks the dialect instead of naming `crate::dialect::mysql` at a plan-time decision. Every list is
 // the family's own data (see the group docs in `mysql` and `postgres`); what a group *means* for a

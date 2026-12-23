@@ -8,6 +8,10 @@ pub(crate) use crate::analyzer::object_table_ref;
 pub struct ParsedDef {
     /// The server family whose SQL this is.
     pub family: Family,
+    /// How the source server matches FROM names, case included (CTE names, table aliases): the
+    /// default (exact, a `lower_case_table_names=0` server of the MySQL family) until the engine
+    /// sets the rule it read from its source at connect.
+    pub names: crate::dialect::NameCase,
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<String>,
@@ -331,6 +335,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     let (decls, pk, refused, ignored) = super::decls::accept(&name, &columns, &query, parsed);
     Ok(ParsedDef {
         family,
+        names: crate::dialect::NameCase::default(),
         schema: parts.pop(),
         name,
         columns,

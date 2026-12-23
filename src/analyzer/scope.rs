@@ -5,7 +5,8 @@
 //!   `WITH orders AS (SELECT … FROM orders)` the body reads the base table. With `RECURSIVE`, a body
 //!   may reference itself (or a later CTE): such a CTE is recursive.
 //! * Only single-part names can refer to CTEs (`db.t` is always a table); the innermost
-//!   definition wins.
+//!   definition wins. Whether a name matches a CTE name whatever its case is the source server's
+//!   rule ([`NameCase`], #980): MySQL compares like table aliases, MariaDB ignores case.
 //! * Derived tables and subqueries see the CTEs of every enclosing query.
 
 use std::collections::{BTreeSet, HashMap};
@@ -20,9 +21,15 @@ use sqlparser::ast::{
 use super::ast::{exprs_of, join_constraint, object_table_ref, single_name, subqueries};
 use super::names::ident_name;
 use crate::catalog::TableRef;
+use crate::dialect::NameCase;
 
+/// The CTEs visible at one place of a statement, innermost first, and the server's rule for
+/// matching a FROM name to one of them.
 #[derive(Clone, Default)]
-pub(crate) struct Scope<'q>(Option<Rc<Node<'q>>>);
+pub(crate) struct Scope<'q> {
+    top: Option<Rc<Node<'q>>>,
+    names: NameCase,
+}
 
 struct Node<'q> {
     cte: Cte<'q>,
@@ -42,6 +49,12 @@ pub(crate) struct Cte<'q> {
 }
 
 impl<'q> Scope<'q> {
+    /// The scope of a statement's own query (no CTE visible yet) on a server matching names by
+    /// `names`.
+    pub(crate) fn new(names: NameCase) -> Scope<'q> {
+        Scope { top: None, names }
+    }
+
     /// The scope inside (the main body of) a query with this WITH clause.
     pub(crate) fn with_clause(&self, with: &'q With) -> Scope<'q> {
         let names: Vec<String> = with
@@ -61,20 +74,23 @@ impl<'q> Scope<'q> {
                     .collect(),
                 query: &c.query,
                 body: s.clone(),
-                recursive: with.recursive && reads_any(&c.query, &names[i..]),
+                recursive: with.recursive && mentions(&c.query, &names[i..], self.names),
             };
-            s = Scope(Some(Rc::new(Node { cte, parent: s })));
+            s = Scope {
+                top: Some(Rc::new(Node { cte, parent: s })),
+                names: self.names,
+            };
         }
         s
     }
 
     pub(crate) fn lookup(&self, name: &str) -> Option<&Cte<'q>> {
-        let mut cur = &self.0;
+        let mut cur = &self.top;
         while let Some(n) = cur {
-            if n.cte.name.eq_ignore_ascii_case(name) {
+            if self.names.cte_eq(&n.cte.name, name) {
                 return Some(&n.cte);
             }
-            cur = &n.parent.0;
+            cur = &n.parent.top;
         }
         None
     }
@@ -85,130 +101,206 @@ impl<'q> Scope<'q> {
     }
 }
 
-/// Whether `q` names one of `names` as a single-part table anywhere (syntactically).
-fn reads_any(q: &Query, names: &[String]) -> bool {
+/// Every base table (or view) a statement reads, with CTE names resolved lexically: a CTE name
+/// shadows a table only where the CTE is visible. Bodies of unreferenced CTEs count too (a
+/// superset, like the server's own validation of the statement). Names are matched by the
+/// default rule ([`NameCase::default`]); a definition's own rule is [`tables_of`]'s.
+pub fn referenced_tables(query: &Query, default_schema: &str) -> Vec<TableRef> {
+    tables_of(query, default_schema, NameCase::default(), Ctes::All)
+}
+
+/// Which CTE bodies [`tables_of`] reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ctes {
+    /// Every body, referenced or not ([`referenced_tables`]).
+    All,
+    /// Only the bodies of CTEs the statement references (directly or through another referenced
+    /// CTE): the tables its rows come from, which is what the server's stored text keeps (MySQL
+    /// drops an unreferenced CTE from `VIEW_DEFINITION`, MariaDB keeps it).
+    Referenced,
+}
+
+/// [`referenced_tables`] on a server matching names by `names`, reading the CTE bodies `ctes`
+/// says.
+pub(crate) fn tables_of(
+    query: &Query,
+    default_schema: &str,
+    names: NameCase,
+    ctes: Ctes,
+) -> Vec<TableRef> {
+    let mut w = Walk {
+        schema: default_schema,
+        ctes,
+        out: BTreeSet::new(),
+    };
+    w.query(query, &Scope::new(names));
+    w.out.into_iter().collect()
+}
+
+struct Walk<'s> {
+    schema: &'s str,
+    ctes: Ctes,
+    out: BTreeSet<TableRef>,
+}
+
+impl Walk<'_> {
+    fn query(&mut self, q: &Query, scope: &Scope) {
+        let inner = match &q.with {
+            Some(w) => {
+                let all = scope.with_clause(w);
+                let used = match self.ctes {
+                    Ctes::All => vec![true; w.cte_tables.len()],
+                    Ctes::Referenced => referenced_ctes(q, w, scope.names),
+                };
+                for (c, _) in w.cte_tables.iter().zip(used).filter(|(_, u)| *u) {
+                    // A recursive body sees the whole clause; a plain one only what precedes it.
+                    let body = match all.lookup(&ident_name(&c.alias.name)) {
+                        Some(cte) if !w.recursive => cte.body.clone(),
+                        _ => all.clone(),
+                    };
+                    self.query(&c.query, &body);
+                }
+                all
+            }
+            None => scope.clone(),
+        };
+        self.set(&q.body, &inner);
+        if let Some(o) = &q.order_by {
+            if let sqlparser::ast::OrderByKind::Expressions(es) = &o.kind {
+                for e in es {
+                    for sq in subqueries(&e.expr) {
+                        self.query(&sq, &inner);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, s: &SetExpr, scope: &Scope) {
+        match s {
+            SetExpr::Select(sel) => self.select(sel, scope),
+            SetExpr::Query(q) => self.query(q, scope),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.set(left, scope);
+                self.set(right, scope);
+            }
+            SetExpr::Values(v) => {
+                for row in &v.rows {
+                    for e in row.iter() {
+                        for sq in subqueries(e) {
+                            self.query(&sq, scope);
+                        }
+                    }
+                }
+            }
+            SetExpr::Table(t) => {
+                if let Some(name) = &t.table_name {
+                    // sqlparser 0.64: `table_name`/`schema_name` are `Option<Ident>` (were `Option<String>`);
+                    // `Ident::value` is the same unquoted text the `String` held, so the reference is identical.
+                    let name = name.value.clone();
+                    let schema_opt = t.schema_name.as_ref().map(|i| i.value.clone());
+                    let tref = (
+                        schema_opt.clone().unwrap_or_else(|| self.schema.to_string()),
+                        name.clone(),
+                    );
+                    if !(schema_opt.is_none() && scope.lookup(&name).is_some()) {
+                        self.out.insert(tref);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn select(&mut self, s: &Select, scope: &Scope) {
+        self.from(&s.from, scope);
+        for e in exprs_of(s) {
+            for sq in subqueries(e) {
+                self.query(&sq, scope);
+            }
+        }
+    }
+
+    fn from(&mut self, from: &[TableWithJoins], scope: &Scope) {
+        for twj in from {
+            self.factor(&twj.relation, scope);
+            for j in &twj.joins {
+                self.factor(&j.relation, scope);
+                if let Some(JoinConstraint::On(e)) = join_constraint(&j.join_operator) {
+                    for sq in subqueries(e) {
+                        self.query(&sq, scope);
+                    }
+                }
+            }
+        }
+    }
+
+    fn factor(&mut self, f: &TableFactor, scope: &Scope) {
+        match f {
+            TableFactor::Table { name, .. } => {
+                if scope.cte_for(name).is_none() {
+                    if let Some(t) = object_table_ref(name, self.schema) {
+                        self.out.insert(t);
+                    }
+                }
+            }
+            TableFactor::Derived { subquery, .. } => self.query(subquery, scope),
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => self.from(std::slice::from_ref(table_with_joins), scope),
+            _ => {}
+        }
+    }
+}
+
+/// Which CTEs of `q`'s WITH clause `w` the statement references: named in `q`'s body or ORDER BY,
+/// or in the body of a referenced CTE that sees it (a later one, any one of a RECURSIVE clause).
+/// Syntactic, so a name shadowed by an inner CTE still counts: it only ever keeps a body.
+fn referenced_ctes(q: &Query, w: &With, names: NameCase) -> Vec<bool> {
+    let ctes: Vec<String> = w
+        .cte_tables
+        .iter()
+        .map(|c| ident_name(&c.alias.name))
+        .collect();
+    let mut used: Vec<bool> = ctes
+        .iter()
+        .map(|n| {
+            let one = std::slice::from_ref(n);
+            mentions(&q.body, one, names) || q.order_by.as_ref().is_some_and(|o| mentions(o, one, names))
+        })
+        .collect();
+    // To a fixed point: each round adds at least one CTE or ends, so at most n rounds.
+    loop {
+        let mut grew = false;
+        for i in 0..ctes.len() {
+            if used[i] {
+                continue;
+            }
+            let readers = if w.recursive { 0 } else { i + 1 };
+            if (readers..ctes.len())
+                .any(|j| used[j] && mentions(&w.cte_tables[j].query, std::slice::from_ref(&ctes[i]), names))
+            {
+                used[i] = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            return used;
+        }
+    }
+}
+
+/// Whether `node` names one of `ctes` as a single-part table anywhere (syntactically).
+fn mentions<V: sqlparser::ast::Visit>(node: &V, ctes: &[String], names: NameCase) -> bool {
     let mut hit = false;
-    let _ = visit_relations(q, |r: &ObjectName| {
-        if single_name(r).is_some_and(|n| names.iter().any(|x| x.eq_ignore_ascii_case(&n))) {
+    let _ = visit_relations(node, |r: &ObjectName| {
+        if single_name(r).is_some_and(|n| ctes.iter().any(|x| names.cte_eq(x, &n))) {
             hit = true;
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     });
     hit
-}
-
-/// Every base table (or view) a statement reads, with CTE names resolved lexically: a CTE name
-/// shadows a table only where the CTE is visible. Bodies of unreferenced CTEs count too (a
-/// superset, like the server's own validation of the statement).
-pub fn referenced_tables(query: &Query, default_schema: &str) -> Vec<TableRef> {
-    let mut out = BTreeSet::new();
-    walk_query(query, &Scope::default(), default_schema, &mut out);
-    out.into_iter().collect()
-}
-
-fn walk_query(q: &Query, scope: &Scope, schema: &str, out: &mut BTreeSet<TableRef>) {
-    let inner = match &q.with {
-        Some(w) => {
-            let all = scope.with_clause(w);
-            for c in &w.cte_tables {
-                // A recursive body sees the whole clause; a plain one only what precedes it.
-                let body = match all.lookup(&ident_name(&c.alias.name)) {
-                    Some(cte) if !w.recursive => cte.body.clone(),
-                    _ => all.clone(),
-                };
-                walk_query(&c.query, &body, schema, out);
-            }
-            all
-        }
-        None => scope.clone(),
-    };
-    walk_set(&q.body, &inner, schema, out);
-    if let Some(o) = &q.order_by {
-        if let sqlparser::ast::OrderByKind::Expressions(es) = &o.kind {
-            for e in es {
-                for sq in subqueries(&e.expr) {
-                    walk_query(&sq, &inner, schema, out);
-                }
-            }
-        }
-    }
-}
-
-fn walk_set(s: &SetExpr, scope: &Scope, schema: &str, out: &mut BTreeSet<TableRef>) {
-    match s {
-        SetExpr::Select(sel) => walk_select(sel, scope, schema, out),
-        SetExpr::Query(q) => walk_query(q, scope, schema, out),
-        SetExpr::SetOperation { left, right, .. } => {
-            walk_set(left, scope, schema, out);
-            walk_set(right, scope, schema, out);
-        }
-        SetExpr::Values(v) => {
-            for row in &v.rows {
-                for e in row.iter() {
-                    for sq in subqueries(e) {
-                        walk_query(&sq, scope, schema, out);
-                    }
-                }
-            }
-        }
-        SetExpr::Table(t) => {
-            if let Some(name) = &t.table_name {
-                // sqlparser 0.64: `table_name`/`schema_name` are `Option<Ident>` (were `Option<String>`);
-                // `Ident::value` is the same unquoted text the `String` held, so the reference is identical.
-                let name = name.value.clone();
-                let schema_opt = t.schema_name.as_ref().map(|i| i.value.clone());
-                let tref = (
-                    schema_opt.clone().unwrap_or_else(|| schema.to_string()),
-                    name.clone(),
-                );
-                if !(schema_opt.is_none() && scope.lookup(&name).is_some()) {
-                    out.insert(tref);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn walk_select(s: &Select, scope: &Scope, schema: &str, out: &mut BTreeSet<TableRef>) {
-    walk_from(&s.from, scope, schema, out);
-    for e in exprs_of(s) {
-        for sq in subqueries(e) {
-            walk_query(&sq, scope, schema, out);
-        }
-    }
-}
-
-fn walk_from(from: &[TableWithJoins], scope: &Scope, schema: &str, out: &mut BTreeSet<TableRef>) {
-    for twj in from {
-        walk_factor(&twj.relation, scope, schema, out);
-        for j in &twj.joins {
-            walk_factor(&j.relation, scope, schema, out);
-            if let Some(JoinConstraint::On(e)) = join_constraint(&j.join_operator) {
-                for sq in subqueries(e) {
-                    walk_query(&sq, scope, schema, out);
-                }
-            }
-        }
-    }
-}
-
-fn walk_factor(f: &TableFactor, scope: &Scope, schema: &str, out: &mut BTreeSet<TableRef>) {
-    match f {
-        TableFactor::Table { name, .. } => {
-            if scope.cte_for(name).is_none() {
-                if let Some(t) = object_table_ref(name, schema) {
-                    out.insert(t);
-                }
-            }
-        }
-        TableFactor::Derived { subquery, .. } => walk_query(subquery, scope, schema, out),
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => walk_from(std::slice::from_ref(table_with_joins), scope, schema, out),
-        _ => {}
-    }
 }
 
 /// The largest join block of the statement once every CTE and derived table is inlined (each
