@@ -311,6 +311,10 @@ impl SourceClock {
     ///   change stamped in the last applied change's second must not read as zero merely because
     ///   a heartbeat proved the source position (#561).
     pub(super) fn lag(&self, applied_ts: u64, settled: bool) -> u64 {
+        let applied = self.applied(applied_ts);
+        if settled && self.at_head && self.reading && applied >= self.fed_ts {
+            return 0;
+        }
         self.lag_at(applied_ts, self.now(), settled)
     }
 
